@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { BRACKET_SET, clone } from './concept-fixtures.mjs'
 
 const { parseCard, CARD_KINDS, cardKindFromLanguage } = await import('../src/lib/blackboard-cards.ts')
-const { buildRequestText, conceptNumberText } = await import('../src/lib/concept-build.ts')
+const { conceptBoardLine, conceptBuildStatusText, conceptNumberText } = await import('../src/lib/concept-build.ts')
 const { cardVerdict } = await import('../src/lib/blackboard-line-state.ts')
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -144,16 +144,31 @@ test('a concept never colours the line marker: it is a proposal, not a verdict',
   assert.equal(cardVerdict(r.card), null)
 })
 
-test('the Build request names the concept and its set, and asks for the kernel build + certificate', () => {
+test('the build outcome names the concept and its set; only a built part carries a certificate', () => {
   const r = parse(BRACKET_SET)
   const set = r.card.card
-  const text = buildRequestText(set, set.concepts[1])
-  assert.match(text, /^Build concept B/)
-  assert.ok(text.includes('Flat plate on standoffs'))
-  assert.ok(text.includes('motor-bracket'))
-  assert.match(text, /certif/i)
-  // Mutation control: a different concept gives a different request.
-  assert.notEqual(buildRequestText(set, set.concepts[0]), text)
+  const b = set.concepts[1]
+  const built = { kind: 'built', part_id: 12, object_uuid: 'u', name: 'Flat plate on standoffs (concept B)', perception: { verdict: 'SOUND', cert: { sound: true } }, ops: 13 }
+  const line = conceptBoardLine(set, b, built)
+  assert.match(line, /^Concept B/)
+  assert.ok(line.includes('Flat plate on standoffs'))
+  assert.ok(line.includes('motor-bracket'))
+  assert.match(line, /deterministically/)
+  assert.match(line, /```roshera:soundness\n/)
+  // Mutation control: a different concept gives a different line.
+  assert.notEqual(conceptBoardLine(set, set.concepts[0], built), line)
+  // A refusal and a failure carry their reason verbatim and no certificate.
+  const refused = conceptBoardLine(set, b, { kind: 'refused', reason: 'step 1 carries a blend: X' })
+  assert.ok(refused.includes('step 1 carries a blend: X'))
+  assert.doesNotMatch(refused, /roshera:soundness/)
+  const failed = { kind: 'failed', at: 7, tool: 'boolean', error: 'POST /api/geometry/boolean → 422: {"error":"no"}', completed: 7, total: 13 }
+  assert.ok(conceptBoardLine(set, b, failed).includes('422: {"error":"no"}'))
+  assert.match(conceptBuildStatusText(failed), /op 8 of 13 \(boolean\)/)
+  assert.match(conceptBuildStatusText(failed), /7 ops before it are applied/)
+  // Built is not a pass: a defect the certificate found is said on the card too.
+  assert.match(conceptBuildStatusText({ ...built, perception: { verdict: 'UNSOUND', cert: { sound: false } } }), /UNSOUND/)
+  assert.doesNotMatch(conceptBuildStatusText(built), /UNSOUND/)
+  assert.match(conceptBuildStatusText({ ...built, perception: null }), /could not be read/)
 })
 
 test('every number reads as an estimate with its basis', () => {

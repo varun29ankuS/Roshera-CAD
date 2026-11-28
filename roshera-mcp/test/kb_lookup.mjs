@@ -488,7 +488,10 @@ console.log("(2) TIER 2: playbook chunks + tool_sequence resolve against the tab
     // The concept-board skills (2026-11-27, authored in kb_data.ts): concepts
     // before building on an open-ended request, the points of view, and a
     // worked derivation beside the view.
-    concepts: 961,
+    // 961 -> 1050 (2026-11-28): BUILD says the card's "Build this one" builds
+    // the recipe itself, deterministically, posts the outcome, and the agent
+    // never rebuilds a button-built concept by hand.
+    concepts: 1050,
     pov: 389,
     explain_with_maths: 270,
   };

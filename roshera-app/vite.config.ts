@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
@@ -15,6 +15,12 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    fs: {
+      // The concept board's "Build this one" runs roshera-mcp's own recipe ->
+      // program translation (src/lib/concept-run.ts imports its source), so the
+      // dev server must also serve that one directory beside the app.
+      allow: [searchForWorkspaceRoot(process.cwd()), path.resolve(__dirname, '../roshera-mcp/src')],
+    },
     proxy: {
       '/api': 'http://localhost:8081',
       // Agent Client Protocol. Without this the browser's /acp calls are

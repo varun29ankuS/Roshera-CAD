@@ -7,7 +7,12 @@ import { detectEnumeratedChoices } from '@/lib/blackboard-cards'
 import { classifyBlackboardContent } from '@/lib/blackboard-content'
 import { lineVerdict, type LineVerdict } from '@/lib/blackboard-line-state'
 import { useSceneStore } from '@/stores/scene-store'
-import type { BlackboardLine as Line } from '@/stores/blackboard-store'
+import { useBlackboardStore, type BlackboardLine as Line } from '@/stores/blackboard-store'
+import { fetchTransport, makeConceptBuildAction } from '@/lib/concept-run'
+import { refreshSceneFromServer } from '@/lib/ws-bridge'
+
+/** The API origin ('' = same origin, through the dev proxy). */
+const API_BASE = import.meta.env.VITE_API_URL || ''
 import { MessageMarkdown } from './MessageMarkdown'
 import { TurnStatusLine } from './TurnStatusLine'
 import { StreamingLineText } from './StreamingLineText'
@@ -273,15 +278,27 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
     // Queue-visible for the same reason as `selectChoice` above.
     void sendPrompt(value, processBlackboardMessage)
   }, [])
-  // A Concept card's "Build this one" (`cards/ConceptCard.tsx`): the request
-  // goes out as the user's next turn through the same queue-visible path;
-  // the agent builds the concept in the kernel and certifies it.
-  const requestBuild = useCallback((request: string) => {
-    void sendPrompt(request, processBlackboardMessage)
-  }, [])
+  // A Concept card's "Build this one" (`cards/ConceptCard.tsx`): built
+  // DETERMINISTICALLY -- the playbook's own recipe -> program translation run
+  // against the kernel's REST routes (`lib/concept-run.ts`), never a chat turn
+  // for the agent to reinterpret. The outcome goes on the board as a system
+  // line: the built part's kernel certificate, or the reason it was not built.
+  const buildConcept = useMemo(
+    () =>
+      makeConceptBuildAction({
+        // Looked up per call, so the auth interceptor installed on window.fetch
+        // (lib/auth.ts) always attaches the current token.
+        transport: fetchTransport((input, init) => window.fetch(input, init), API_BASE),
+        post: (text) => {
+          useBlackboardStore.getState().addLine(text, 'system')
+        },
+        refreshScene: refreshSceneFromServer,
+      }),
+    [],
+  )
   const cardActions = useMemo<CardActions>(
-    () => ({ selectChoice, sendDetectedChoice, requestBuild }),
-    [selectChoice, sendDetectedChoice, requestBuild],
+    () => ({ selectChoice, sendDetectedChoice, buildConcept }),
+    [selectChoice, sendDetectedChoice, buildConcept],
   )
 
   const isAgent = line.author === 'agent'

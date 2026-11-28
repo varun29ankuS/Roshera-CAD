@@ -1,4 +1,5 @@
 import { createContext } from 'react'
+import type { ConceptBuildAction } from '@/lib/concept-run'
 
 /**
  * Actions a typed card can trigger against its OWN Blackboard line: the
@@ -30,12 +31,15 @@ export interface CardActions {
    */
   sendDetectedChoice: (value: string) => void
   /**
-   * A Concept card's "Build this one" was clicked. `request` is the turn text
-   * (`lib/concept-build.ts` `buildRequestText`): it is sent as the user's
-   * next turn, exactly as if typed, and the AGENT builds the concept through
-   * the kernel and certifies it. The app never makes geometry from a concept.
+   * A Concept card's "Build this one" was clicked. Builds the concept
+   * DETERMINISTICALLY (`lib/concept-run.ts`): the playbook's own
+   * recipe -> program translation, run against the kernel's REST routes --
+   * never a chat turn for a language model to reinterpret. Resolves to the
+   * outcome (built / refused / failed) the card shows; the built part's kernel
+   * certificate goes on the board. The app never makes geometry itself: the
+   * kernel does, or the build refuses.
    */
-  requestBuild: (request: string) => void
+  buildConcept: ConceptBuildAction
 }
 
 export const CardActionsContext = createContext<CardActions | null>(null)

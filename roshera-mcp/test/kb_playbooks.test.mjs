@@ -411,6 +411,9 @@ console.log("(c) CONCEPTS: the concept-board skills and the recipe -> program ma
     [/REFUSES the build/, "refuses with the reason"],
     [/NOT certified/, "a concept is not certified"],
     [/estimate/, "numbers are estimates"],
+    // 2026-11-28: the card's button builds deterministically, by this mapping in code.
+    [/"Build this one"[\s\S]*deterministically/, "the button builds the recipe deterministically"],
+    [/Never rebuild/, "the agent never rebuilds a button-built concept by hand"],
   ];
   for (const [re, what] of want) (re.test(c) ? pass : fail)(`concepts text: ${what}`);
   const pv = String(skill.pov?.text ?? "");

@@ -10,6 +10,7 @@ import { MessageMarkdown } from '@/components/panels/MessageMarkdown'
 import { StreamingLineText } from '@/components/panels/StreamingLineText'
 import { RevealContext } from '@/components/panels/cards/reveal-context'
 import { CardActionsContext, type CardActions } from '@/components/panels/cards/card-actions-context'
+import { makeConceptBuildAction, type KernelTransport } from '@/lib/concept-run'
 import {
   useBlackboardStore,
   type AgentAttention,
@@ -822,9 +823,21 @@ const CONCEPT_BAD = card('concept', {
 })
 
 /**
- * The concept card at the widths it really meets. The live board's actions
- * send a turn; here they are captured and SHOWN instead, so "Build this one"
- * can be checked without spending an agent turn.
+ * The fixtures page has no kernel: every kernel call the concept build makes
+ * is answered 503 with this reason, so "Build this one" shows its real
+ * refused / failed path here and never fakes geometry.
+ */
+const NO_KERNEL: KernelTransport = async () => ({
+  status: 503,
+  text: JSON.stringify({ error: 'fixtures page: no kernel is connected here; on the live board this call goes to the kernel' }),
+})
+
+/**
+ * The concept card at the widths it really meets. "Build this one" runs the
+ * SAME deterministic action as the live board (lib/concept-run.ts) against a
+ * transport with no kernel behind it: a blended concept is refused by the
+ * translation before any call, any other stops at its first kernel call. The
+ * lines the board would get are captured and SHOWN.
  */
 function ConceptBoardDemo() {
   const [sent, setSent] = useState<string[]>([])
@@ -832,7 +845,11 @@ function ConceptBoardDemo() {
   const actions: CardActions = {
     selectChoice: (_source, value) => setSent((s) => [...s, value]),
     sendDetectedChoice: (value) => setSent((s) => [...s, value]),
-    requestBuild: (request) => setSent((s) => [...s, request]),
+    buildConcept: makeConceptBuildAction({
+      transport: NO_KERNEL,
+      post: (text) => setSent((s) => [...s, text]),
+      refreshScene: async () => {},
+    }),
   }
   return (
     <div>
@@ -866,10 +883,10 @@ function ConceptBoardDemo() {
       </CardActionsContext.Provider>
       <div className="mt-2 max-w-3xl rounded border border-dashed border-border/70 px-2 py-1 text-[11px]" data-concept-sent>
         <div className="text-muted-foreground">
-          Preview only -- nothing goes to the agent from this page. On the live board each line below is sent as your next turn:
+          Preview only -- no kernel here and nothing goes to the agent. On the live board each line below is posted to the board:
         </div>
         {sent.length === 0 ? (
-          <div className="text-muted-foreground/70">(no build requested yet)</div>
+          <div className="text-muted-foreground/70">(no build run yet)</div>
         ) : (
           sent.map((t, i) => (
             <div key={i} className="font-mono text-foreground/90">

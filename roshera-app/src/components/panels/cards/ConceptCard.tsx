@@ -5,7 +5,8 @@ import type { Concept } from '@/lib/concept-recipe'
 import { boundsOfSteps, estimateVolume, massGrams, prepareRecipe, type Bounds } from '@/lib/concept-sdf'
 import { loadPathSigma, loadPathStats, makerStats, type LoadPathStats, type MakerStats } from '@/lib/concept-pov'
 import { POV_CODE, type PovCode } from '@/lib/concept-glsl'
-import { buildRequestText, conceptNumberText, fmtEstimate, sizeEstimateText } from '@/lib/concept-build'
+import { conceptBuildStatusText, conceptNumberText, fmtEstimate, sizeEstimateText } from '@/lib/concept-build'
+import type { BuildProgress, ConceptBuildOutcome } from '@/lib/concept-run'
 import {
   DEFAULT_VIEW,
   drawSketch,
@@ -32,9 +33,12 @@ import { RevealContext } from './reveal-context'
  *    volume / mass by sampling the sketch's field; the agent's numbers with
  *    their stated basis);
  *  - each point of view (Load path, Maker) is a labelled heuristic;
- *  - "Build this one" never makes geometry here: it sends the request as the
- *    user's next turn and the agent builds the concept in the kernel, where
- *    it is certified like any part.
+ *  - "Build this one" never makes geometry here and never hands the recipe to
+ *    a language model: it runs the playbook's own recipe -> program
+ *    translation against the kernel (lib/concept-run.ts), deterministically,
+ *    and shows building / built / refused / failed as the kernel answered.
+ *    The built part's kernel certificate goes on the board as its own card;
+ *    the concept panel itself stays uncertified.
  *
  * Layout: three across when the card is at least 600 px wide; in the docked
  * Blackboard (320-520 px) the concepts stack, each a sketch beside its text.
@@ -42,6 +46,8 @@ import { RevealContext } from './reveal-context'
 
 type Pov = 'sketch' | 'load' | 'maker'
 type MakerMode = 'mill' | 'print'
+/** The Build button's state: untouched, running (op by op), or the kernel's outcome. */
+type BuildState = { kind: 'idle' } | { kind: 'building'; progress: BuildProgress | null } | ConceptBuildOutcome
 
 
 interface SketchProps {
@@ -329,7 +335,7 @@ function ConceptPanel({
   const [mode, setMode] = useState<MakerMode>('mill')
   const [load, setLoad] = useState<LoadPathStats | null>(null)
   const [maker, setMaker] = useState<MakerStats | null>(null)
-  const [sent, setSent] = useState(false)
+  const [build, setBuild] = useState<BuildState>({ kind: 'idle' })
   const bounds = useMemo(() => boundsOfSteps(prepareRecipe(concept.recipe)), [concept.recipe])
   const volume = useMemo(() => estimateVolume(concept.recipe).volume_mm3, [concept.recipe])
   const mass = density !== null ? massGrams(volume, density) : null
@@ -408,30 +414,47 @@ function ConceptPanel({
           ))}
         </ul>
         {concept.note && <div className="text-[11px] leading-snug text-foreground/80">{concept.note}</div>}
-        <div className="mt-auto pt-1">
+        <div className="mt-auto flex flex-col gap-1 pt-1">
           <button
             type="button"
-            disabled={actions === null || sent}
+            disabled={actions === null || build.kind !== 'idle'}
             title={
               actions === null
-                ? 'Only on the live board: the request goes to the agent, which builds it in the kernel'
-                : 'Ask the agent to build this concept in the kernel; the built part is then certified'
+                ? 'Only on the live board: the recipe is built in the kernel there'
+                : 'Build exactly this recipe in the kernel, by the playbook’s fixed translation; the built part is then certified'
             }
             onClick={(e) => {
               e.stopPropagation()
-              if (!actions) return
-              actions.requestBuild(buildRequestText(setLabel, concept))
-              setSent(true)
+              if (!actions || build.kind !== 'idle') return
+              setBuild({ kind: 'building', progress: null })
+              actions
+                .buildConcept(concept, setLabel, (progress) => setBuild({ kind: 'building', progress }))
+                .then((outcome) => setBuild(outcome))
+                .catch((err: unknown) =>
+                  setBuild({
+                    kind: 'failed',
+                    at: null,
+                    tool: null,
+                    error: err instanceof Error ? err.message : String(err),
+                    completed: 0,
+                    total: 0,
+                  }),
+                )
             }}
             className={cn(
-              'cad-focus rounded-md border px-2 py-0.5 text-[11px]',
-              sent
-                ? 'border-dashed border-border/70 text-muted-foreground'
-                : 'cad-row-hover border-border/70 text-foreground/90 disabled:cursor-not-allowed disabled:opacity-50',
+              'cad-focus self-start rounded-md border px-2 py-0.5 text-[11px]',
+              build.kind === 'idle'
+                ? 'cad-row-hover border-border/70 text-foreground/90 disabled:cursor-not-allowed disabled:opacity-50'
+                : 'border-dashed border-border/70 text-muted-foreground',
             )}
           >
-            {sent ? 'build requested — the agent builds and certifies it' : 'Build this one'}
+            {build.kind === 'idle' ? 'Build this one' : build.kind === 'building' ? 'building…' : build.kind}
           </button>
+          {build.kind !== 'idle' && (
+            <div className="break-words text-[11px] leading-snug text-muted-foreground" role="status" aria-live="polite">
+              {conceptBuildStatusText(build)}
+            </div>
+          )}
         </div>
       </div>
     </div>
