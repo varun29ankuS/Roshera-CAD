@@ -17,6 +17,10 @@ import { SectionCapHatch } from './SectionCapHatch'
 export function SectionCaps() {
   const sectionCaps = useSceneStore((s) => s.sectionCaps)
   const objects = useSceneStore((s) => s.objects)
+  // In the Sketch display mode the cap carries its own section lining in the
+  // theme's ink (SectionCap.tsx); the drawn-line hatch, a fixed dark grey,
+  // would hatch the cut twice and vanish on the dark theme's paper.
+  const sketchStyle = useSceneStore((s) => s.sketchStyle)
 
   if (sectionCaps.size === 0) return null
 
@@ -26,9 +30,11 @@ export function SectionCaps() {
     if (parent && !parent.visible) continue
     for (let i = 0; i < caps.length; i++) {
       nodes.push(<SectionCap key={`${solidId}:${i}`} cap={caps[i]} />)
-      nodes.push(
-        <SectionCapHatch key={`${solidId}:${i}:hatch`} cap={caps[i]} />,
-      )
+      if (!sketchStyle) {
+        nodes.push(
+          <SectionCapHatch key={`${solidId}:${i}:hatch`} cap={caps[i]} />,
+        )
+      }
     }
   }
 

@@ -40,6 +40,18 @@ export interface CardActions {
    * kernel does, or the build refuses.
    */
   buildConcept: ConceptBuildAction
+  /**
+   * The id of the Blackboard line the card sits on: a concept set the agent
+   * gave no id is filed under it, so its build records stay its own
+   * (`conceptSetKey`). Absent where there is no line (the fixtures page).
+   */
+  lineId?: string
+  /**
+   * Where a Concept card reads its build records (`findConceptBuild`). Absent
+   * on the live board, which reads the Blackboard store; the fixtures page
+   * passes the lines it captured instead, so it shows only its own builds.
+   */
+  buildLedger?: readonly { author: string; text: string }[]
 }
 
 export const CardActionsContext = createContext<CardActions | null>(null)

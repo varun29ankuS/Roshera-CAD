@@ -83,4 +83,94 @@ test('neither renderer keeps a private copy of the look', () => {
   assert.ok(viewport.includes('SKETCH_STYLE_GLSL'), 'the viewport material embeds the shared library')
   const renderer = src('lib/concept-renderer.ts')
   assert.doesNotMatch(renderer, /mix\(bg\.r, fg\.r/, 'colours come from sketch-style, not a copy')
+  // The section cap's cut face too: its lining comes from the shared library
+  // through sketch-material.ts, never a shader of its own.
+  for (const p of ['components/viewport/SectionCap.tsx', 'components/viewport/SectionCaps.tsx']) {
+    assert.doesNotMatch(src(p), /gl_FragCoord|fragmentShader|mod\(/, `${p} keeps no private hatch`)
+  }
+  assert.match(src('lib/sketch-material.ts'), /sketchSectionInk\(\)/, 'the cap lining is the shared rule')
+})
+
+// ─── Sketch mode gaps (Varun 2026-11-28: "fix the gaps") ────────────────────
+
+/** sRGB byte -> linear, the standard EOTF. */
+const lin = (c) => {
+  const v = c / 255
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+}
+const linRgb = (rgb) => rgb.map(lin)
+const sub = (a, b) => a.map((x, i) => x - b[i])
+const ok = (rgb) => S.linearToOklab(linRgb(rgb))
+
+test('OKLab: the round trip is the identity, and white is L = 1', () => {
+  const w = S.linearToOklab([1, 1, 1])
+  assert.ok(Math.abs(w[0] - 1) < 1e-4 && Math.abs(w[1]) < 1e-4 && Math.abs(w[2]) < 1e-4, JSON.stringify(w))
+  for (const c of [[0.2, 0.5, 0.9], [0.03, 0.03, 0.04], [0.8, 0.6, 0.02]]) {
+    const back = S.oklabToLinear(S.linearToOklab(c))
+    for (let i = 0; i < 3; i++) assert.ok(Math.abs(back[i] - c[i]) < 1e-6, `${c} -> ${back}`)
+  }
+})
+
+// Measured on the live app, 2026-11-28, on the heatsink's plate top
+// (roshera-app/.scratch/gaps/before-{dark,light}.json). Neither mode tone-maps:
+// the EffectComposer sets NoToneMapping and the programs in use carry no
+// TONE_MAPPING. The difference is WHERE the emissive glow lands -- added in
+// linear light to a lit grey in shaded mode, to near-black paper in Sketch.
+const DARK = { shadedPlain: [173, 175, 189], shadedSelected: [227, 221, 190], paper: [42, 44, 48], sketchSelectedBefore: [164, 153, 55] }
+const LIGHT = { shadedPlain: [196, 197, 209], shadedSelected: [238, 232, 209], paper: [231, 231, 230], sketchSelectedBefore: [255, 255, 230] }
+
+test('the defect, measured: the additive glow on dark paper shifts L about 2.7x what shaded mode shows', () => {
+  const shadedDL = ok(DARK.shadedSelected)[0] - ok(DARK.shadedPlain)[0]
+  const sketchDL = ok(DARK.sketchSelectedBefore)[0] - ok(DARK.paper)[0]
+  assert.ok(sketchDL > 2.5 * shadedDL, `shaded ΔL ${shadedDL.toFixed(3)}, sketch ΔL ${sketchDL.toFixed(3)}`)
+})
+
+test("the sketch glow is the shaded glow's own OKLab shift, applied to the sketch colour", () => {
+  const want = sub(ok(DARK.shadedSelected), ok(DARK.shadedPlain))
+  const out = S.sketchGlow(linRgb(DARK.paper), linRgb(DARK.shadedPlain), linRgb(DARK.shadedSelected))
+  const got = sub(S.linearToOklab(out), ok(DARK.paper))
+  for (let i = 0; i < 3; i++) assert.ok(Math.abs(got[i] - want[i]) < 2e-3, `Δ${'Lab'[i]} got ${got[i].toFixed(4)} want ${want[i].toFixed(4)}`)
+  // No glow, no change: an unselected fragment keeps its sketch colour.
+  const same = S.sketchGlow(linRgb(DARK.paper), linRgb(DARK.shadedPlain), linRgb(DARK.shadedPlain))
+  for (let i = 0; i < 3; i++) assert.ok(Math.abs(same[i] - lin(DARK.paper[i])) < 1e-6)
+})
+
+test('light theme: the paper is near white, so the lightness shift clips at L = 1 but the amber shift stays', () => {
+  const want = sub(ok(LIGHT.shadedSelected), ok(LIGHT.shadedPlain))
+  const out = S.sketchGlow(linRgb(LIGHT.paper), linRgb(LIGHT.shadedPlain), linRgb(LIGHT.shadedSelected))
+  for (const c of out) assert.ok(c >= 0 && c <= 1, `in gamut: ${out}`)
+  assert.ok(S.linearToOklab(out)[0] <= 1 + 1e-6)
+  const got = sub(S.linearToOklab(out), ok(LIGHT.paper))
+  assert.ok(got[2] > 0.6 * want[2], `the yellow (b) shift survives: got ${got[2].toFixed(4)} want ${want[2].toFixed(4)}`)
+  // Closer to the shaded shift than the additive glow was (it clipped to 255, 255, 230).
+  const before = sub(ok(LIGHT.sketchSelectedBefore), ok(LIGHT.paper))
+  const dist = (d) => Math.hypot(...sub(d, want))
+  assert.ok(dist(got) < dist(before), `residual ${dist(got).toFixed(4)} vs before ${dist(before).toFixed(4)}`)
+})
+
+test('a cut face is drawn in section lining: full-ink 45° lines, unlike any shading tone', () => {
+  // ISO 128-50 / ASME Y14.3: thin, evenly spaced lines at 45°. One direction
+  // ("/"), full ink -- the shading hatch is half-strength, so a cut face never
+  // reads as a lit surface.
+  assert.equal(S.SKETCH_SECTION_SLOPE, -1)
+  assert.equal(S.SKETCH_SECTION_INK, 1)
+  assert.ok(S.SKETCH_SECTION_INK > S.SKETCH_HATCH_INK)
+  let ink = 0
+  for (let x = 0; x < 40; x++) for (let y = 0; y < 40; y++) ink += S.sketchSectionInk(x + 0.5, y + 0.5)
+  assert.ok(ink > 0 && ink < 40 * 40, 'lines on paper, not a fill')
+  // Along "/" (x and y both +1) the ink repeats.
+  for (let k = 0; k < 6; k++) assert.equal(S.sketchSectionInk(3.5 + k, 3.5 + k), S.sketchSectionInk(3.5, 3.5))
+  assert.match(S.SKETCH_STYLE_GLSL, /\bsketchSectionInk\(/)
+  assert.match(S.SKETCH_STYLE_GLSL, /\bsketchGlow\(/)
+  assert.doesNotMatch(S.SKETCH_STYLE_GLSL, /sRGBTransfer|toneMapping|#include/, 'self-contained: the cards embed it in a raw shader')
+})
+
+test("the viewport sketch sits on the viewport's own background, the cards on the page's", () => {
+  assert.equal(S.SKETCH_VIEWPORT_PAPER_VAR, '--cad-viewport-bg')
+  const controller = src('components/viewport/SketchStyleController.tsx')
+  assert.match(controller, /sketchColors\(SKETCH_VIEWPORT_PAPER_VAR\)/, 'the viewport paper comes from the viewport background')
+  const viewport = src('components/viewport/CADViewport.tsx')
+  assert.ok(viewport.includes(`bg-[var(${S.SKETCH_VIEWPORT_PAPER_VAR})]`), 'and that is the variable the viewport is painted with')
+  // The cards keep the page background (their pixels must not move).
+  assert.match(src('components/panels/cards/ConceptCard.tsx'), /sketchColors\(\)/)
 })

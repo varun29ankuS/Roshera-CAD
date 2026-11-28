@@ -401,7 +401,8 @@ export interface ConceptBuildDeps {
 
 export type ConceptBuildAction = (
   concept: BuildableConcept,
-  set: Pick<ConceptSet, 'id' | 'title'>,
+  /** The set, with the key its build record is filed under (`conceptSetKey`). */
+  set: Pick<ConceptSet, 'id' | 'title'> & { key?: string },
   onProgress?: (p: BuildProgress) => void,
 ) => Promise<ConceptBuildOutcome>
 

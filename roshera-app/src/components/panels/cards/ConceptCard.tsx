@@ -5,8 +5,21 @@ import type { Concept } from '@/lib/concept-recipe'
 import { boundsOfSteps, estimateVolume, massGrams, prepareRecipe, type Bounds } from '@/lib/concept-sdf'
 import { loadPathSigma, loadPathStats, makerStats, type LoadPathStats, type MakerStats } from '@/lib/concept-pov'
 import { POV_CODE, type PovCode } from '@/lib/concept-glsl'
-import { conceptBuildStatusText, conceptNumberText, fmtEstimate, sizeEstimateText } from '@/lib/concept-build'
+import {
+  CONCEPT_BUILD_AGAIN_LABEL,
+  conceptBuildControl,
+  conceptBuildRecordOf,
+  conceptNumberText,
+  conceptSetKey,
+  findConceptBuild,
+  fmtEstimate,
+  recipeFingerprint,
+  sizeEstimateText,
+  type ConceptBuildView,
+  type FoundConceptBuild,
+} from '@/lib/concept-build'
 import type { BuildProgress, ConceptBuildOutcome } from '@/lib/concept-run'
+import { useBlackboardStore } from '@/stores/blackboard-store'
 import {
   DEFAULT_VIEW,
   drawSketch,
@@ -39,6 +52,10 @@ import { RevealContext } from './reveal-context'
  *    and shows building / built / refused / failed as the kernel answered.
  *    The built part's kernel certificate goes on the board as its own card;
  *    the concept panel itself stays uncertified.
+ *  - The outcome is a RECORD on the board (the system line the build posts,
+ *    `findConceptBuild`), read on every render, so a reload shows it too and
+ *    the button stays disabled: one click, one part. A second part from the
+ *    same recipe is the separate, labelled "Build again".
  *
  * Layout: three across when the card is at least 600 px wide; in the docked
  * Blackboard (320-520 px) the concepts stack, each a sketch beside its text.
@@ -46,8 +63,25 @@ import { RevealContext } from './reveal-context'
 
 type Pov = 'sketch' | 'load' | 'maker'
 type MakerMode = 'mill' | 'print'
-/** The Build button's state: untouched, running (op by op), or the kernel's outcome. */
-type BuildState = { kind: 'idle' } | { kind: 'building'; progress: BuildProgress | null } | ConceptBuildOutcome
+type BoardLines = readonly { author: string; text: string }[]
+
+/**
+ * The latest build record of this concept on the board (lib/concept-build.ts).
+ * The live board reads the Blackboard store; a card given a ledger (the
+ * fixtures page) reads that instead. The store selector returns a string, so
+ * the card re-renders only when the record itself changes.
+ */
+function useConceptBuildRecord(ledger: BoardLines | undefined, setKey: string, conceptId: string, fingerprint: string) {
+  const fromBoard = useBlackboardStore((s) => {
+    if (ledger) return null
+    const found = findConceptBuild(s.lines, setKey, conceptId, fingerprint)
+    return found === null ? null : JSON.stringify(found)
+  })
+  return useMemo<FoundConceptBuild | null>(
+    () => (ledger ? findConceptBuild(ledger, setKey, conceptId, fingerprint) : fromBoard === null ? null : JSON.parse(fromBoard)),
+    [ledger, setKey, conceptId, fingerprint, fromBoard],
+  )
+}
 
 
 interface SketchProps {
@@ -335,7 +369,45 @@ function ConceptPanel({
   const [mode, setMode] = useState<MakerMode>('mill')
   const [load, setLoad] = useState<LoadPathStats | null>(null)
   const [maker, setMaker] = useState<MakerStats | null>(null)
-  const [build, setBuild] = useState<BuildState>({ kind: 'idle' })
+  // Only a RUNNING build is the card's own state; its outcome is the board's
+  // record. `unrecorded` keeps an outcome whose record never reached the
+  // board (the post itself failed), so even then the button does not re-arm.
+  const [running, setRunning] = useState<{ progress: BuildProgress | null } | null>(null)
+  const [unrecorded, setUnrecorded] = useState<ConceptBuildOutcome | null>(null)
+  const runningRef = useRef(false)
+  const setKey = conceptSetKey(setLabel, actions?.lineId)
+  const fingerprint = useMemo(() => recipeFingerprint(concept.recipe), [concept.recipe])
+  const recorded = useConceptBuildRecord(actions?.buildLedger, setKey, concept.id, fingerprint)
+  const view: ConceptBuildView = running
+    ? { kind: 'building', progress: running.progress }
+    : recorded
+      ? { kind: 'done', ...recorded }
+      : unrecorded
+        ? { kind: 'done', record: conceptBuildRecordOf(unrecorded), builds: unrecorded.kind === 'built' ? 1 : 0 }
+        : { kind: 'idle' }
+  const control = conceptBuildControl(view, actions !== null)
+  const startBuild = () => {
+    if (!actions || runningRef.current) return
+    runningRef.current = true
+    setRunning({ progress: null })
+    actions
+      .buildConcept(concept, { id: setLabel.id, title: setLabel.title, key: setKey }, (progress) => setRunning({ progress }))
+      .then((outcome) => setUnrecorded(outcome))
+      .catch((err: unknown) =>
+        setUnrecorded({
+          kind: 'failed',
+          at: null,
+          tool: null,
+          error: err instanceof Error ? err.message : String(err),
+          completed: 0,
+          total: 0,
+        }),
+      )
+      .finally(() => {
+        runningRef.current = false
+        setRunning(null)
+      })
+  }
   const bounds = useMemo(() => boundsOfSteps(prepareRecipe(concept.recipe)), [concept.recipe])
   const volume = useMemo(() => estimateVolume(concept.recipe).volume_mm3, [concept.recipe])
   const mass = density !== null ? massGrams(volume, density) : null
@@ -415,44 +487,47 @@ function ConceptPanel({
         </ul>
         {concept.note && <div className="text-[11px] leading-snug text-foreground/80">{concept.note}</div>}
         <div className="mt-auto flex flex-col gap-1 pt-1">
-          <button
-            type="button"
-            disabled={actions === null || build.kind !== 'idle'}
-            title={
-              actions === null
-                ? 'Only on the live board: the recipe is built in the kernel there'
-                : 'Build exactly this recipe in the kernel, by the playbook’s fixed translation; the built part is then certified'
-            }
-            onClick={(e) => {
-              e.stopPropagation()
-              if (!actions || build.kind !== 'idle') return
-              setBuild({ kind: 'building', progress: null })
-              actions
-                .buildConcept(concept, setLabel, (progress) => setBuild({ kind: 'building', progress }))
-                .then((outcome) => setBuild(outcome))
-                .catch((err: unknown) =>
-                  setBuild({
-                    kind: 'failed',
-                    at: null,
-                    tool: null,
-                    error: err instanceof Error ? err.message : String(err),
-                    completed: 0,
-                    total: 0,
-                  }),
-                )
-            }}
-            className={cn(
-              'cad-focus self-start rounded-md border px-2 py-0.5 text-[11px]',
-              build.kind === 'idle'
-                ? 'cad-row-hover border-border/70 text-foreground/90 disabled:cursor-not-allowed disabled:opacity-50'
-                : 'border-dashed border-border/70 text-muted-foreground',
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              disabled={!control.primary.enabled}
+              title={
+                actions === null
+                  ? 'Only on the live board: the recipe is built in the kernel there'
+                  : view.kind === 'idle'
+                    ? 'Build exactly this recipe in the kernel, by the playbook’s fixed translation; the built part is then certified'
+                    : 'This concept’s build is recorded on the board'
+              }
+              onClick={(e) => {
+                e.stopPropagation()
+                if (control.primary.enabled) startBuild()
+              }}
+              className={cn(
+                'cad-focus rounded-md border px-2 py-0.5 text-[11px]',
+                view.kind === 'idle'
+                  ? 'cad-row-hover border-border/70 text-foreground/90 disabled:cursor-not-allowed disabled:opacity-50'
+                  : 'border-dashed border-border/70 text-muted-foreground',
+              )}
+            >
+              {control.primary.label}
+            </button>
+            {control.again && (
+              <button
+                type="button"
+                title="Build this recipe once more, as a second, separate part in the kernel"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  startBuild()
+                }}
+                className="cad-focus cad-row-hover rounded-md border border-border/70 px-2 py-0.5 text-[11px] text-foreground/90"
+              >
+                {CONCEPT_BUILD_AGAIN_LABEL}
+              </button>
             )}
-          >
-            {build.kind === 'idle' ? 'Build this one' : build.kind === 'building' ? 'building…' : build.kind}
-          </button>
-          {build.kind !== 'idle' && (
+          </div>
+          {control.status !== null && (
             <div className="break-words text-[11px] leading-snug text-muted-foreground" role="status" aria-live="polite">
-              {conceptBuildStatusText(build)}
+              {control.status}
             </div>
           )}
         </div>

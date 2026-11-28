@@ -850,6 +850,10 @@ function ConceptBoardDemo() {
       post: (text) => setSent((s) => [...s, text]),
       refreshScene: async () => {},
     }),
+    // The cards read their build records from the lines captured here, as the
+    // live board reads them from the Blackboard: a build shows its outcome and
+    // "Build again" until replay clears them.
+    buildLedger: sent.map((text) => ({ author: 'system', text })),
   }
   return (
     <div>

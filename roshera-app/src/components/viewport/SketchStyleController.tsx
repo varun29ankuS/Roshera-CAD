@@ -4,7 +4,14 @@ import { useThree } from '@react-three/fiber'
 import { useSceneStore } from '@/stores/scene-store'
 import { useThemeStore } from '@/stores/theme-store'
 import { viewportSketchUniforms } from '@/lib/sketch-material'
-import { nextReveal, prefersReducedMotion, revealStart, REVEAL_STEP_MS, sketchColors } from '@/lib/sketch-style'
+import {
+  nextReveal,
+  prefersReducedMotion,
+  revealStart,
+  REVEAL_STEP_MS,
+  SKETCH_VIEWPORT_PAPER_VAR,
+  sketchColors,
+} from '@/lib/sketch-style'
 
 /**
  * Keeps the viewport's Sketch display mode's ONE shared uniform set current
@@ -21,11 +28,13 @@ export function SketchStyleController() {
   const dpr = useThree((s) => s.viewport.dpr)
   const invalidate = useThree((s) => s.invalidate)
 
-  // Colours: read after the theme's class has reached the document.
+  // Colours: read after the theme's class has reached the document. The
+  // paper is mixed from the viewport's own background (the variable
+  // CADViewport is painted with), so the sketch sits on the paper you see.
   useEffect(() => {
     if (!on) return
     const frame = window.requestAnimationFrame(() => {
-      const c = sketchColors()
+      const c = sketchColors(SKETCH_VIEWPORT_PAPER_VAR)
       viewportSketchUniforms.uSketchInk.value.set(...c.ink)
       viewportSketchUniforms.uSketchFace.value.set(...c.face)
       invalidate()

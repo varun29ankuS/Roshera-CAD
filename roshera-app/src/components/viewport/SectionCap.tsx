@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react'
 import * as THREE from 'three'
 import { useSceneStore } from '@/stores/scene-store'
 import type { SectionCapMesh } from '@/lib/section-api'
+import { applySketchCapStyle, viewportSketchUniforms } from '@/lib/sketch-material'
 
 interface SectionCapProps {
   cap: SectionCapMesh
@@ -99,6 +100,12 @@ export function SectionCap({ cap }: SectionCapProps) {
   // across the cut surface as the camera moves. Geometry stays
   // mathematically on the plane — depth bias is a pure rasterizer
   // adjustment.
+  //
+  // In the Sketch display mode the cap is a cut face in the sketch: paper
+  // with section lining (45° lines in ink), from the shared sketch library
+  // (lib/sketch-material.ts) and the viewport's one uniform set, so it takes
+  // the theme's paper and ink and prints with the rest of the drawing.
+  const sketchStyle = useSceneStore((s) => s.sketchStyle)
   const material = useMemo(() => {
     const m = new THREE.MeshBasicMaterial({
       color,
@@ -107,8 +114,9 @@ export function SectionCap({ cap }: SectionCapProps) {
     m.polygonOffset = true
     m.polygonOffsetFactor = -8
     m.polygonOffsetUnits = -8
+    if (sketchStyle) applySketchCapStyle(m, viewportSketchUniforms)
     return m
-  }, [color])
+  }, [color, sketchStyle])
 
   // Dispose GPU resources on replacement/unmount — matching the discipline
   // in GdtAnnotations and ExtrudeGizmo. `cap` is rebuilt on every tick of

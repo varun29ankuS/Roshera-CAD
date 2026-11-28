@@ -14,7 +14,12 @@
  *   - tone and hatching from the shared light, in the viewer's frame (the
  *     standard shader's `normal` is a view-space normal);
  *   - paper and ink from the theme (shared uniforms, sRGB like the cards,
- *     converted once for Three's output transform; tone mapping off);
+ *     converted once for Three's output transform; tone mapping off); the
+ *     paper is mixed from the VIEWPORT's background, not the page's;
+ *   - the selection glow as the shaded modes' own perceived (OKLab) shift at
+ *     that fragment (`sketchGlow`), not emissive light added to the paper --
+ *     added to near-black paper it read far brighter than shaded;
+ *   - a section cap as a cut face in section lining (`applySketchCapStyle`);
  *   - ink on the silhouette where the surface turns away from the viewer
  *     (a mesh has no distance field to find it the cards' way) -- the creases
  *     are the part's edge lines, drawn in ink by CADMesh;
@@ -66,7 +71,22 @@ const SHADE = `
     float sketchLam = max(dot(sketchN, sketchL), 0.0);
     float sketchRim = 1.0 - smoothstep(${RIM_FROM.toFixed(2)}, ${RIM_TO.toFixed(2)}, abs(dot(sketchN, sketchV)));
     vec3 sketchCol = mix(uSketchFace, uSketchInk, max(sketchShadeInk(sketchLam), sketchRim));
-    outgoingLight = sRGBTransferEOTF(vec4(sketchCol, 1.0)).rgb + totalEmissiveRadiance;
+    vec3 sketchLin = sRGBTransferEOTF(vec4(sketchCol, 1.0)).rgb;
+    // The selection glow: what the shaded modes draw here without it and
+    // with it, applied as the same OKLab shift to the sketch colour. No glow,
+    // the plain sketch colour, untouched.
+    if (max(max(totalEmissiveRadiance.r, totalEmissiveRadiance.g), totalEmissiveRadiance.b) > 0.0) {
+      sketchLin = sketchGlow(sketchLin, outgoingLight - totalEmissiveRadiance, outgoingLight);
+    }
+    outgoingLight = sketchLin;
+  }
+  ${HOOK}`
+
+const SHADE_CAP = `
+  {
+    if (sketchUnrevealed(uSketchReveal, uSketchRes.y)) discard;
+    vec3 sketchCol = mix(uSketchFace, uSketchInk, sketchSectionInk());
+    outgoingLight = sRGBTransferEOTF(vec4(sketchCol, 1.0)).rgb;
   }
   ${HOOK}`
 
@@ -76,14 +96,39 @@ const SHADE = `
  * the chunk must fail loudly, never leave parts silently unsketched.
  */
 export function sketchifyFragment(fragmentShader: string): string {
+  return patchFragment(fragmentShader, SHADE)
+}
+
+/**
+ * A section cap's MeshBasicMaterial fragment shader drawn as a cut face in
+ * the sketch: paper with section lining (`sketchSectionInk`). Same hook, same
+ * refusal when it is missing.
+ */
+export function sketchifyCapFragment(fragmentShader: string): string {
+  return patchFragment(fragmentShader, SHADE_CAP)
+}
+
+function patchFragment(fragmentShader: string, shade: string): string {
   if (!fragmentShader.includes(HOOK)) throw new Error(`sketch material: no ${HOOK} in this fragment shader`)
   const main = fragmentShader.indexOf('void main()')
   if (main < 0) throw new Error('sketch material: no main() in this fragment shader')
   const withDecls = fragmentShader.slice(0, main) + DECLARATIONS + fragmentShader.slice(main)
-  return withDecls.replace(HOOK, SHADE)
+  return withDecls.replace(HOOK, shade)
 }
 
-const CACHE_KEY = 'roshera-sketch-style-v1'
+const CACHE_KEY = 'roshera-sketch-style-v2'
+const CAP_CACHE_KEY = 'roshera-sketch-cap-v1'
+
+/** Turn a section cap's material into a sketched cut face, sharing `uniforms`. */
+export function applySketchCapStyle(material: THREE.MeshBasicMaterial, uniforms: SketchUniforms): void {
+  material.toneMapped = false
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms)
+    shader.fragmentShader = sketchifyCapFragment(shader.fragmentShader)
+  }
+  material.customProgramCacheKey = () => CAP_CACHE_KEY
+  material.needsUpdate = true
+}
 
 /** Turn `material` into a sketched one, sharing `uniforms` with every other. */
 export function applySketchStyle(material: THREE.MeshStandardMaterial, uniforms: SketchUniforms): void {

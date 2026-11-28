@@ -297,8 +297,8 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
     [],
   )
   const cardActions = useMemo<CardActions>(
-    () => ({ selectChoice, sendDetectedChoice, buildConcept }),
-    [selectChoice, sendDetectedChoice, buildConcept],
+    () => ({ selectChoice, sendDetectedChoice, buildConcept, lineId: line.id }),
+    [selectChoice, sendDetectedChoice, buildConcept, line.id],
   )
 
   const isAgent = line.author === 'agent'

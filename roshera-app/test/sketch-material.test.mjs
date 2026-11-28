@@ -10,6 +10,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as THREE from 'three'
+import { readFileSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const M = await import('../src/lib/sketch-material.ts')
 const { displayModeOf, displayModeSettings } = await import('../src/lib/display-mode.ts')
@@ -52,4 +55,41 @@ test('display modes: shaded + edges, shaded, sketch', () => {
   assert.deepEqual(displayModeSettings('edges'), { edges: true, sketch: false })
   assert.deepEqual(displayModeSettings('shaded'), { edges: false, sketch: false })
   assert.deepEqual(displayModeSettings('sketch'), { edges: true, sketch: true })
+})
+
+test("the selection glow keeps the shaded modes' perceived shift, not an additive one on the paper", () => {
+  const out = M.sketchifyFragment(STANDARD)
+  // The injected shading block alone (the library above it and Three's own
+  // lighting code also mention these names).
+  const start = out.indexOf('if (sketchUnrevealed(uSketchReveal')
+  const block = out.slice(start, out.indexOf('#include <opaque_fragment>', start))
+  assert.ok(start > 0 && block.length > 0)
+  assert.match(block, /sketchGlow\(sketchLin, outgoingLight - totalEmissiveRadiance, outgoingLight\)/, 'the shaded modes\' own plain and glowing colour, through the shared OKLab rule')
+  assert.doesNotMatch(block, /\+\s*totalEmissiveRadiance/, 'no emissive light added to the paper')
+})
+
+test('a section cap in Sketch mode is drawn in section lining from the shared library', () => {
+  const BASIC = THREE.ShaderLib.basic.fragmentShader
+  const out = M.sketchifyCapFragment(BASIC)
+  assert.ok(out.includes('SKETCH_STYLE'), 'the shared library is in')
+  assert.ok(out.indexOf('sketchSectionInk(') < out.indexOf('#include <opaque_fragment>'))
+  assert.ok(out.includes('sketchUnrevealed('), 'the cut prints with the rest of the sketch')
+  assert.throws(() => M.sketchifyCapFragment('void main() { gl_FragColor = vec4(1.0); }'), /opaque_fragment/)
+  const uniforms = M.createSketchUniforms()
+  const cap = new THREE.MeshBasicMaterial({ color: 0x888888 })
+  M.applySketchCapStyle(cap, uniforms)
+  const shader = { fragmentShader: BASIC, vertexShader: THREE.ShaderLib.basic.vertexShader, uniforms: {} }
+  cap.onBeforeCompile(shader, null)
+  assert.equal(shader.uniforms.uSketchInk, uniforms.uSketchInk, "the cap shares the viewport's one uniform set")
+  const part = new THREE.MeshStandardMaterial()
+  M.applySketchStyle(part, uniforms)
+  assert.notEqual(cap.customProgramCacheKey(), part.customProgramCacheKey(), 'its own program, not the parts\'')
+})
+
+test('Sketch mode wires the cap: SectionCap patches its material, the drawn-line hatch steps aside', () => {
+  const v = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'components', 'viewport')
+  const cap = readFileSync(join(v, 'SectionCap.tsx'), 'utf8')
+  assert.match(cap, /applySketchCapStyle\(/)
+  const caps = readFileSync(join(v, 'SectionCaps.tsx'), 'utf8')
+  assert.match(caps, /sketchStyle/, 'the hard-coded #222 line hatch is not drawn over the sketch')
 })

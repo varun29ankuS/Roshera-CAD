@@ -265,6 +265,30 @@ test('the Build action runs the translation through the injected transport and p
   assert.doesNotMatch(posted[1], /roshera:soundness/, 'a refusal carries no certificate')
 })
 
+test('after a reload the board alone says the concept is built: the button stays disabled, Build again is offered', async () => {
+  const { findConceptBuild, conceptBuildControl, conceptSetKey, recipeFingerprint } = await import('../src/lib/concept-build.ts')
+  const k = fakeKernel()
+  const board = []
+  const build = makeConceptBuildAction({
+    transport: k.transport,
+    post: (text) => board.push({ author: 'system', text }),
+    refreshScene: async () => {},
+  })
+  const b = byId(PARSED, 'B')
+  const key = conceptSetKey(PARSED, 'bb-line')
+  const out = await build(b, { id: PARSED.id, title: PARSED.title, key })
+  assert.equal(out.kind, 'built')
+  // "Reload": nothing survives but the board's persisted lines.
+  const reloaded = JSON.parse(JSON.stringify(board))
+  const found = findConceptBuild(reloaded, key, b.id, recipeFingerprint(b.recipe))
+  assert.ok(found, 'the record outlives the card')
+  assert.equal(found.record.part_id, out.part_id)
+  const control = conceptBuildControl({ kind: 'done', ...found }, true)
+  assert.equal(control.primary.enabled, false, 'no silent second build')
+  assert.equal(control.again, true)
+  assert.match(control.status, new RegExp(`part ${out.part_id}\\)`))
+})
+
 test('the board wires Build to the deterministic action, never to a chat turn', () => {
   const line = readFileSync(join(here, '..', 'src', 'components', 'panels', 'BlackboardLine.tsx'), 'utf8')
   assert.match(line, /makeConceptBuildAction\(/, 'BlackboardLine builds through makeConceptBuildAction')
