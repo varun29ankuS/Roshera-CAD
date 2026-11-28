@@ -10,10 +10,12 @@ import {
   NoIntersectionIcon,
   OutwardIcon,
   TessellationIcon,
+  TopologyIcon,
   WatertightIcon,
 } from './cert-icons'
 import {
   invariantState,
+  topologyLabel,
   type InvariantValue,
   type SoundnessCard as SoundnessCardData,
 } from '@/lib/blackboard-cards'
@@ -52,6 +54,7 @@ type InvariantKey =
   | 'tessellation_clean'
   | 'mesh_quality_clean'
   | 'eyes_consistent'
+  | 'topology_consistent'
 
 /** Badge status and hover word per state. `na` is its own state: the check
  *  had nothing to judge on this part, which is neither a pass nor a fail. */
@@ -105,6 +108,13 @@ const INVARIANTS: ReadonlyArray<{
     name: 'Dual-view consistent',
     long: 'two independent synthetic viewpoints reconcile face coverage',
     icon: DualViewIcon,
+  },
+  {
+    key: 'topology_consistent',
+    name: 'Topology consistent',
+    long: 'lumps · tunnels · voids (Betti numbers) agree between the exact B-Rep and the mesh',
+    icon: TopologyIcon,
+    value: topologyLabel,
   },
 ]
 

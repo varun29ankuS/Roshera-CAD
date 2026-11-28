@@ -3301,27 +3301,40 @@ impl BRepModel {
             (key(&display_params) == key(&certificate_params))
                 .then(|| crate::tessellation::tessellate_solid(s, self, &display_params))
         });
-        let analysed = match &shared_mesh {
-            Some(mesh) => {
-                crate::harness::watertight::manifold_and_shell_orientation_report_of_mesh(
-                    self,
-                    solid_id,
-                    mesh,
-                    CERTIFICATE_MESH_WELD_EPS,
-                )
-            }
-            None => crate::harness::watertight::manifold_and_shell_orientation_report(
+        // The certification mesh: the shared one, or the solid meshed at the
+        // certification chord (what `manifold_and_shell_orientation_report`
+        // meshes) -- held here so the topology check reads the same mesh.
+        let own_certificate_mesh = if shared_mesh.is_some() {
+            None
+        } else {
+            self.solids
+                .get(solid_id)
+                .map(|s| crate::tessellation::tessellate_solid(&s, self, &certificate_params))
+        };
+        let certificate_mesh = shared_mesh.as_ref().or(own_certificate_mesh.as_ref());
+        let analysed = certificate_mesh.and_then(|mesh| {
+            crate::harness::watertight::manifold_and_shell_orientation_report_of_mesh(
                 self,
                 solid_id,
-                CERTIFICATE_MESH_CHORD,
+                mesh,
                 CERTIFICATE_MESH_WELD_EPS,
-            ),
-        };
+            )
+        });
+        lap("manifold+orientation mesh", t);
+        // TOPOLOGY: Betti numbers from the B-Rep and from this same mesh,
+        // counted independently (`harness::betti`).
+        let t = std::time::Instant::now();
+        let topology = crate::harness::betti::topology_certificate(
+            self,
+            solid_id,
+            analysed.as_ref().map(|(r, _)| r).zip(certificate_mesh),
+        );
+        drop(own_certificate_mesh);
+        lap("topology", t);
         let (report, misoriented_shells) = match analysed {
             Some((r, w)) => (Some(r), w),
             None => (None, Vec::new()),
         };
-        lap("manifold+orientation mesh", t);
         let shells_measured = report.is_some();
         let shells_outward = shells_measured && misoriented_shells.is_empty();
         let (open_by_face, fan_by_face, flip_by_face) = report
@@ -3574,6 +3587,19 @@ impl BRepModel {
                 mesh_quality.boundary_crossing_facets,
             ));
         }
+        if !topology.consistent.is_sound() {
+            let betti = |b: Option<crate::primitives::provenance::BettiNumbers>| {
+                b.map(|b| b.label()).unwrap_or_else(|| "not counted".into())
+            };
+            errors.push(format!(
+                "cert: topology_consistent={} — Betti numbers (lumps·tunnels·voids) B-Rep {} vs \
+                 mesh {}: {}",
+                topology.consistent.label(),
+                betti(topology.brep),
+                betti(topology.mesh),
+                topology.notes.join("; "),
+            ));
+        }
         // `model_debris_orphan_faces` (passed in) is MODEL-level debris
         // accounting — orphan faces owned by no solid. NOT
         // this part's fault and NOT ANDed into `is_sound()`; surfaced as its
@@ -3611,11 +3637,13 @@ impl BRepModel {
             eyes_consistent: eyes_consistent.is_sound(),
             tessellation: &tessellation,
             mesh_quality: &mesh_quality,
+            topology: &topology,
         });
         ValidityCertificate {
             blocking,
             peer_count,
             tolerant_edges: self.tolerant_edges_of(solid_id),
+            topology,
             brep_valid,
             watertight,
             manifold,
@@ -8135,6 +8163,7 @@ struct BlockingInputs<'a> {
     eyes_consistent: bool,
     tessellation: &'a crate::primitives::provenance::TessellationQuality,
     mesh_quality: &'a crate::primitives::provenance::MeshQuality,
+    topology: &'a crate::primitives::provenance::TopologyCertificate,
 }
 
 /// Every gated check that fails, on the faces it is on. A check that fails
@@ -8261,6 +8290,18 @@ fn blocking_evidence(
         if !named {
             on_solid(&mut out, "mesh_quality", Vec::new());
         }
+    }
+    if !x.topology.consistent.is_sound() {
+        // The two counts, side by side; a count not taken is left out.
+        let mut measured = Vec::new();
+        for (side, b) in [("brep", x.topology.brep), ("mesh", x.topology.mesh)] {
+            if let Some(b) = b {
+                measured.push((format!("{side}_b0"), b.b0 as f64));
+                measured.push((format!("{side}_b1"), b.b1 as f64));
+                measured.push((format!("{side}_b2"), b.b2 as f64));
+            }
+        }
+        on_solid(&mut out, "topology_consistent", measured);
     }
     out
 }

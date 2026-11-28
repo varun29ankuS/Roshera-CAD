@@ -206,6 +206,12 @@ export function registerPerceptionTools(server: ToolHost) {
                   // Feeds `sound` — an inconsistent dual-eye means the B-Rep cert and the
                   // mesh cert disagree; the solid is flagged UNSOUND.
                   eyes_consistent: cert?.eyes_consistent ?? "not_applicable",
+                  // Topology certificate: the Betti numbers (lumps, tunnels,
+                  // voids) from the exact B-Rep and from the mesh, and whether
+                  // they agree — "consistent" | "inconsistent" | "not_run"
+                  // (an older server that does not send it: not run).
+                  topology_consistent: cert?.topology_consistent ?? "not_run",
+                  topology: cert?.topology ?? null,
                   verdict: p?.verdict ??
                     (!valid
                       ? "BROKEN — B-Rep invalid (a real topological defect; see the image)"

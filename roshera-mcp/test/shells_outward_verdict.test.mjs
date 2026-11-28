@@ -64,6 +64,19 @@ check("a hot-path verdict that did not compute it reports it unverified", () => 
   assert.match(line, /unverified: shells-outward/);
 });
 
+// The topology certificate rides the same fixed key sets: an inconsistent
+// Betti count is named as the failed dimension, and the perception keeps it.
+check("disagreeing Betti numbers are named as the failed dimension", () => {
+  const line = core.compactVerdict({
+    ...allTrue,
+    shells_outward: true,
+    sound: false,
+    topology_consistent: "inconsistent",
+  });
+  assert.match(line, /UNSOUND/);
+  assert.match(line, /failed: topology/);
+});
+
 if (failures > 0) {
   console.log(`\n${failures} check(s) failed`);
   process.exit(1);

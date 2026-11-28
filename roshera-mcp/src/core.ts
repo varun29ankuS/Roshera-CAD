@@ -528,6 +528,9 @@ function perceptionFromBody(r: any): { perception: any; certified: boolean } | u
     // Dual-eye gate — null on cheap hot path (cert not run), real tri-state when
     // full cert is embedded (verify:true opt-in). Never fabricated.
     eyes_consistent: cert?.eyes_consistent ?? null,
+    // Topology certificate (B-Rep vs mesh Betti numbers) — full cert only.
+    topology_consistent: cert?.topology_consistent ?? null,
+    topology: cert?.topology ?? null,
     open_edges:
       fromCertified(r.open_edges ?? r.perception?.open_edges) ?? cert?.boundary_edges ?? null,
     nonmanifold_edges:
@@ -1122,6 +1125,8 @@ export async function perceive(partId: number | null): Promise<any> {
       tessellation_clean: cert?.tessellation_clean ?? null,
       mesh_quality_clean: cert?.mesh_quality_clean ?? null,
       euler_characteristic: cert?.euler_characteristic ?? null,
+      topology_consistent: cert?.topology_consistent ?? null,
+      topology: cert?.topology ?? null,
       open_edges: p?.open_edges ?? cert?.boundary_edges ?? null,
       nonmanifold_edges: p?.nonmanifold_edges ?? cert?.nonmanifold_edges ?? null,
       dims: p?.dims ?? null,
@@ -1259,6 +1264,8 @@ export function compactVerdict(p: any): string {
   if (p?.open_edges) facts.push(`⚠ ${p.open_edges} open edges`);
   if (p?.nonmanifold_edges) facts.push(`⚠ ${p.nonmanifold_edges} non-manifold edges`);
   if (p?.eyes_consistent === "inconsistent") failed.push("eyes-consistent");
+  // B-Rep and mesh Betti numbers disagree (a filled hole, a lost void).
+  if (p?.topology_consistent === "inconsistent") failed.push("topology");
   const tail = facts.length ? ` | ${facts.join(" | ")}` : "";
   // DOCUMENT-level context, prefixed loudly and BESIDE the part verdict below
   // — never softens or replaces it. Present only when the fetch this verdict

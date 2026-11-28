@@ -12,6 +12,7 @@ use super::raycast::raycast_all;
 use crate::math::{Point3, Vector3};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
+use crate::primitives::shell::ShellId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
@@ -73,11 +74,17 @@ pub fn nearest_boundary(
     solid_id: SolidId,
     p: Point3,
 ) -> Option<NearestBoundary> {
-    let solid = model.solids.get(solid_id)?;
-    let mut shells = vec![solid.outer_shell];
-    shells.extend_from_slice(&solid.inner_shells);
-    shells.extend_from_slice(&solid.peer_shells);
+    let shells = model.solids.get(solid_id)?.all_shells();
+    nearest_boundary_in_shells(model, &shells, p)
+}
 
+/// [`nearest_boundary`] over the faces of the given shells only.
+pub fn nearest_boundary_in_shells(
+    model: &BRepModel,
+    shells: &[ShellId],
+    p: Point3,
+) -> Option<NearestBoundary> {
+    let shells = shells.to_vec();
     let mut best: Option<NearestBoundary> = None;
     // Edges to try after the face pass, each attributed to the first face that
     // walks it (deterministic: shell/face/loop order is deterministic), so an
@@ -196,6 +203,16 @@ pub fn boundary_pseudonormal(
     solid_id: SolidId,
     nearest: &NearestBoundary,
 ) -> Option<Vector3> {
+    let shells = model.solids.get(solid_id)?.all_shells();
+    boundary_pseudonormal_in_shells(model, &shells, nearest)
+}
+
+/// [`boundary_pseudonormal`] over the faces of the given shells only.
+pub fn boundary_pseudonormal_in_shells(
+    model: &BRepModel,
+    shells: &[ShellId],
+    nearest: &NearestBoundary,
+) -> Option<Vector3> {
     let q = nearest.point;
     let tol = model.tolerance();
     // Outward unit normal of `face_id` at the boundary point `q`.
@@ -207,14 +224,10 @@ pub fn boundary_pseudonormal(
             .normalize()
             .ok()
     };
-    // Every face of the solid with the loop-edge lists it walks.
-    let solid = model.solids.get(solid_id)?;
-    let mut shells = vec![solid.outer_shell];
-    shells.extend_from_slice(&solid.inner_shells);
-    shells.extend_from_slice(&solid.peer_shells);
+    // Every face of the shells with the loop-edge lists it walks.
     let faces_walking = |pred: &dyn Fn(EdgeId) -> bool| -> Vec<(FaceId, Vec<(EdgeId, bool)>)> {
         let mut out = Vec::new();
-        for &sh in &shells {
+        for &sh in shells {
             let Some(shell) = model.shells.get(sh) else {
                 continue;
             };
@@ -309,10 +322,36 @@ pub(crate) fn inside_by_pseudonormal(
     nearest: &NearestBoundary,
 ) -> Option<bool> {
     let n = boundary_pseudonormal(model, solid_id, nearest)?;
+    pseudonormal_side(p, nearest, n)
+}
+
+/// `Some(true)` when `p` is behind the pseudonormal `n` at its nearest point.
+/// A side test needs a side: exactly on the tangent plane (a point ON the
+/// boundary, or numerically so) is not decided here.
+fn pseudonormal_side(p: Point3, nearest: &NearestBoundary, n: Vector3) -> Option<bool> {
     let s = (p - nearest.point).dot(&n);
-    // A side test needs a side: exactly on the tangent plane (a point ON the
-    // boundary, or numerically so) is not decided here.
     (s.abs() > 1e-12 * nearest.distance.max(1.0)).then_some(s < 0.0)
+}
+
+/// Which side of ONE shell `p` lies on, read from that shell's faces alone by
+/// the pseudonormal at `p`'s nearest point on it: `Some(true)` when `p` is on
+/// the side the shell's faces point AWAY from (the inside of a shell whose
+/// faces point outward; the outside of a cavity shell, whose faces point into
+/// the cavity). `None` when `p` is within `tol` of the shell, or no
+/// pseudonormal can be evaluated there -- never a guess, and no ray-parity
+/// fallback (the ray solver skips torus and NURBS faces).
+///
+/// Orientation-free containment follows from two readings: `p` lies in the
+/// bounded region the shell encloses exactly when its side differs from the
+/// side of a point far outside the shell.
+pub fn side_of_shell(model: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> Option<bool> {
+    let shells = [shell];
+    let nearest = nearest_boundary_in_shells(model, &shells, p)?;
+    if nearest.distance <= tol {
+        return None;
+    }
+    let n = boundary_pseudonormal_in_shells(model, &shells, &nearest)?;
+    pseudonormal_side(p, &nearest, n)
 }
 
 /// Classify `p`: `On` if within `tol` of the boundary, else `Inside`/`Outside`

@@ -37,7 +37,7 @@
  *   `watertight`, `manifold`, `shells_outward`, `self_intersection_free`,
  *   `construction_consistent`, `labels_consistent`, `tessellation_clean`,
  *   `mesh_quality_clean`, `euler_characteristic`, `eyes_consistent`,
- *   `open_edges`, `nonmanifold_edges`, `face_count`, `volume`, `errors`) —
+ *   `topology_consistent` + `topology` (B-Rep and mesh Betti numbers), `open_edges`, `nonmanifold_edges`, `face_count`, `volume`, `errors`) —
  *   tri-state per invariant: true / false / null-means-not-run; the
  *   consistency conjuncts arrive as consistent / inconsistent / not_applicable.
  * - `roshera:refusal`  → the refusal wire the backend already speaks: a
@@ -500,7 +500,25 @@ const consistency = z
   .union([z.enum(['consistent', 'inconsistent', 'not_applicable']), z.boolean()])
   .nullish()
 
-export type InvariantValue = boolean | 'consistent' | 'inconsistent' | 'not_applicable' | null | undefined
+/** The topology certificate's tri-state (`TopologyConsistency::label()` in
+ *  provenance.rs): `not_run` is its own word there, and reads as not run. */
+const topologyConsistency = z
+  .union([z.enum(['consistent', 'inconsistent', 'not_run']), z.boolean()])
+  .nullish()
+
+/** Betti numbers: lumps, tunnels, voids. */
+const bettiSchema = z.object({ b0: z.number(), b1: z.number(), b2: z.number() })
+
+export type BettiNumbers = z.infer<typeof bettiSchema>
+
+export type InvariantValue =
+  | boolean
+  | 'consistent'
+  | 'inconsistent'
+  | 'not_applicable'
+  | 'not_run'
+  | null
+  | undefined
 export type InvariantState = 'pass' | 'fail' | 'na' | 'not_run'
 
 /** How one invariant reads: proven, failed, not applicable, or not run. */
@@ -532,6 +550,8 @@ function liftSoundnessAliases(input: unknown): unknown {
     fill('open_edges', cert.boundary_edges)
     fill('nonmanifold_edges', cert.nonmanifold_edges)
     fill('errors', cert.errors)
+    fill('topology_consistent', cert.topology_consistent)
+    fill('topology', cert.topology)
   }
   return out
 }
@@ -554,6 +574,16 @@ export const soundnessCardSchema = z.preprocess(
     tessellation_clean: triState,
     mesh_quality_clean: triState,
     eyes_consistent: consistency,
+    /** B-Rep and mesh Betti numbers agree (absent on older payloads: not run). */
+    topology_consistent: topologyConsistency,
+    /** The two Betti counts behind `topology_consistent`; either may be null. */
+    topology: z
+      .object({
+        brep: bettiSchema.nullish(),
+        mesh: bettiSchema.nullish(),
+        notes: z.array(z.string()).nullish(),
+      })
+      .nullish(),
     euler_characteristic: z.number().nullish(),
     open_edges: z.number().nullish(),
     nonmanifold_edges: z.number().nullish(),
@@ -566,6 +596,24 @@ export const soundnessCardSchema = z.preprocess(
 )
 
 export type SoundnessCard = z.infer<typeof soundnessCardSchema>
+
+const bettiLabel = (b: BettiNumbers) => `${b.b0} · ${b.b1} · ${b.b2}`
+
+/** The Betti numbers (lumps · tunnels · voids) beside the topology line:
+ *  `1 · 4 · 0` when the B-Rep and mesh counts agree or only one was taken,
+ *  `1 · 4 · 0 ≠ 1 · 3 · 0` (B-Rep first) when they differ, nothing when
+ *  neither was. */
+export function topologyLabel(card: SoundnessCard): string | undefined {
+  const brep = card.topology?.brep
+  const mesh = card.topology?.mesh
+  if (brep && mesh) {
+    const same = brep.b0 === mesh.b0 && brep.b1 === mesh.b1 && brep.b2 === mesh.b2
+    return same ? bettiLabel(brep) : `${bettiLabel(brep)} ≠ ${bettiLabel(mesh)}`
+  }
+  if (brep) return bettiLabel(brep)
+  if (mesh) return bettiLabel(mesh)
+  return undefined
+}
 
 // ── Part summary (mass properties + placement + verdict) ──────────────
 //

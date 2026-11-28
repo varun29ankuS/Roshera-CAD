@@ -10738,6 +10738,8 @@ mod blend_closure_verdict_tests {
             closed: true,
             manifold: true,
             oriented: true,
+            component_tallies: Vec::new(),
+            triangle_component: Vec::new(),
         }
     }
 

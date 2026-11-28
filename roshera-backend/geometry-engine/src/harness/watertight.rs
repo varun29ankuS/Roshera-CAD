@@ -148,6 +148,34 @@ pub struct ManifoldReport {
     pub closed: bool,
     pub manifold: bool,
     pub oriented: bool,
+    /// Per connected component of the welded mesh (index = component), its
+    /// own V, E, F and open / fan edges: what the topology certificate reads
+    /// each surface's genus from. Sums to the mesh-wide counts.
+    pub component_tallies: Vec<MeshComponentTally>,
+    /// Per mesh triangle, the index of its component in
+    /// [`Self::component_tallies`]; `u32::MAX` for a triangle that welds to
+    /// a degenerate one (two corners on one welded vertex).
+    pub triangle_component: Vec<u32>,
+}
+
+/// One connected component of a welded mesh: the counts its Euler
+/// characteristic `V - E + F` is taken from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshComponentTally {
+    pub vertices: usize,
+    pub edges: usize,
+    pub triangles: usize,
+    /// Edges of this component bordering one triangle.
+    pub boundary_edges: usize,
+    /// Edges of this component bordering three or more triangles.
+    pub nonmanifold_edges: usize,
+}
+
+impl MeshComponentTally {
+    /// `V - E + F`: `2 - 2g` for a closed orientable surface of genus `g`.
+    pub fn euler_characteristic(&self) -> i64 {
+        self.vertices as i64 - self.edges as i64 + self.triangles as i64
+    }
 }
 
 impl ManifoldReport {
@@ -271,6 +299,36 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
         }
     }
 
+    // Connected components over vertices actually referenced by a live
+    // triangle (the union-find above is complete): each vertex's component
+    // index, components numbered in vertex order.
+    let mut vertex_component = vec![u32::MAX; welded_vertices];
+    let mut component_of_root = vec![u32::MAX; welded_vertices];
+    let mut component_tallies: Vec<MeshComponentTally> = Vec::new();
+    for (x, _) in used.iter().enumerate().filter(|(_, &u)| u) {
+        let r = find(&mut parent, x as u32) as usize;
+        if component_of_root[r] == u32::MAX {
+            component_of_root[r] = component_tallies.len() as u32;
+            component_tallies.push(MeshComponentTally::default());
+        }
+        let c = component_of_root[r];
+        vertex_component[x] = c;
+        component_tallies[c as usize].vertices += 1;
+    }
+    drop(component_of_root);
+    let mut triangle_component = vec![u32::MAX; mesh.triangles.len()];
+    for (ti, tri) in mesh.triangles.iter().enumerate() {
+        let a = welded_index[tri[0] as usize];
+        let b = welded_index[tri[1] as usize];
+        let c = welded_index[tri[2] as usize];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        let k = vertex_component[a as usize];
+        triangle_component[ti] = k;
+        component_tallies[k as usize].triangles += 1;
+    }
+
     // Undirected edges: both directions of a pair, grouped by sorting.
     let mut undirected: Vec<(u64, u32)> = directed
         .iter()
@@ -295,6 +353,19 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
         undirected_edges += 1;
         let group = &undirected[start..end];
         let incident: u32 = group.iter().map(|&(_, k)| directed[k as usize].2).sum();
+        // Both ends of an edge are in one component; `lo` is the packed high word.
+        let lo = (undirected[start].0 >> 32) as usize;
+        if let Some(t) = vertex_component
+            .get(lo)
+            .and_then(|&c| component_tallies.get_mut(c as usize))
+        {
+            t.edges += 1;
+            if incident == 1 {
+                t.boundary_edges += 1;
+            } else if incident > 2 {
+                t.nonmanifold_edges += 1;
+            }
+        }
         if incident == 1 || incident > 2 {
             let mut faces: Vec<u32> = Vec::new();
             if has_faces {
@@ -328,15 +399,8 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
     };
 
     // Components over vertices actually referenced by a live triangle.
-    let mut roots = std::collections::HashSet::new();
-    let mut v_count = 0i64;
-    for (x, &u) in used.iter().enumerate() {
-        if u {
-            v_count += 1;
-            roots.insert(find(&mut parent, x as u32));
-        }
-    }
-    let components = roots.len().max(1);
+    let v_count: i64 = component_tallies.iter().map(|t| t.vertices as i64).sum();
+    let components = component_tallies.len().max(1);
     let euler_characteristic = v_count - undirected_edges as i64 + live_triangles as i64;
 
     // The tessellator's own weld reports what it could not address. This
@@ -362,6 +426,8 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
         closed: boundary_edges == 0 && refused_weld_vertices == 0,
         manifold: nonmanifold_edges == 0,
         oriented: inconsistent_directed_edges == 0,
+        component_tallies,
+        triangle_component,
     })
 }
 
@@ -2575,11 +2641,23 @@ mod manifold_report_sort_tests {
             closed: boundary_edges == 0 && refused_weld_vertices == 0,
             manifold: nonmanifold_edges == 0,
             oriented: inconsistent_directed_edges == 0,
+            // Per-component tallies post-date the hash-map implementation;
+            // `same` compares everything else, and
+            // `component_tallies_sum_to_the_mesh_counts` pins these.
+            component_tallies: Vec::new(),
+            triangle_component: Vec::new(),
         })
     }
 
     fn same(mesh: &TriangleMesh, label: &str) {
-        let got = format!("{:?}", manifold_report_mesh(mesh, 1e-6));
+        let got = format!(
+            "{:?}",
+            manifold_report_mesh(mesh, 1e-6).map(|mut r| {
+                r.component_tallies.clear();
+                r.triangle_component.clear();
+                r
+            })
+        );
         let want = format!("{:?}", reference(mesh, 1e-6));
         assert_eq!(
             got, want,
@@ -2648,6 +2726,45 @@ mod manifold_report_sort_tests {
             two.face_map.push(*f + 1000);
         }
         same(&two, "two boxes");
+    }
+
+    /// Each component's own V, E, F: two disjoint boxes are two genus-0
+    /// surfaces (χ = 2 each), the per-component counts sum to the mesh-wide
+    /// ones, and every live triangle names its component.
+    #[test]
+    fn component_tallies_sum_to_the_mesh_counts() {
+        let boxed = solid_mesh(|b| b.create_box_3d(20.0, 30.0, 10.0).expect("box"));
+        let mut two = boxed.clone();
+        let offset = two.vertices.len() as u32;
+        for v in &boxed.vertices {
+            let mut w = *v;
+            w.position = w.position + Vector3::new(100.0, 0.0, 0.0);
+            two.vertices.push(w);
+        }
+        for (t, f) in boxed.triangles.iter().zip(&boxed.face_map) {
+            two.triangles
+                .push([t[0] + offset, t[1] + offset, t[2] + offset]);
+            two.face_map.push(*f + 1000);
+        }
+        let r = manifold_report_mesh(&two, 1e-6).expect("report");
+        assert_eq!(r.component_tallies.len(), 2);
+        for t in &r.component_tallies {
+            assert_eq!(t.euler_characteristic(), 2, "{t:?}");
+            assert_eq!((t.boundary_edges, t.nonmanifold_edges), (0, 0));
+        }
+        let sum = |f: fn(&MeshComponentTally) -> usize| -> usize {
+            r.component_tallies.iter().map(f).sum()
+        };
+        assert_eq!(sum(|t| t.edges), r.undirected_edges);
+        assert_eq!(sum(|t| t.triangles), r.triangles - r.degenerate_triangles);
+        assert_eq!(r.triangle_component.len(), two.triangles.len());
+        let half = boxed.triangles.len();
+        assert!(r.triangle_component[..half]
+            .iter()
+            .all(|&c| c == r.triangle_component[0]));
+        assert!(r.triangle_component[half..]
+            .iter()
+            .all(|&c| c == r.triangle_component[half] && c != r.triangle_component[0]));
     }
 }
 

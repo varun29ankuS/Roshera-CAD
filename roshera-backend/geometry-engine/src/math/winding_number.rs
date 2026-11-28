@@ -165,7 +165,13 @@ pub enum WindingClassification {
 /// independent classifier (the boolean's 3-ray vote / analytic
 /// membership) or surface a typed error — never treat it as a verdict.
 pub fn classify_by_winding(p: &Point3, triangles: &[[Point3; 3]]) -> WindingClassification {
-    let w = generalized_winding_number(p, triangles);
+    classify_winding_value(generalized_winding_number(p, triangles))
+}
+
+/// The §3.5 honesty-band verdict on an already-summed winding number `w`
+/// (for a caller that accumulates the solid angles itself, e.g. per mesh
+/// component in one pass over the triangles).
+pub fn classify_winding_value(w: f64) -> WindingClassification {
     let dist_to_threshold = (w.abs() - 0.5).abs();
     if dist_to_threshold <= GWN_CONFIDENCE_BAND {
         WindingClassification::LowConfidence { winding: w }

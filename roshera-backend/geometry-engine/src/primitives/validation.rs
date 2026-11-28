@@ -2104,7 +2104,15 @@ impl EulerTally {
 /// Count `solid` for the Euler-Poincare relation: see [`EulerTally`] and
 /// [`FaceBoundary`].
 pub fn euler_tally(model: &BRepModel, solid: &Solid) -> EulerTally {
-    let shells = solid_shells(solid);
+    euler_tally_of_shells(model, &solid_shells(solid))
+}
+
+/// [`euler_tally`] over the given shells only -- the count one shell's genus
+/// is read from (`characteristic() = 2 - 2g` for one closed orientable
+/// shell). The solid-wide [`euler_tally`] is this over every shell of the
+/// solid.
+pub fn euler_tally_of_shells(model: &BRepModel, shells: &[ShellId]) -> EulerTally {
+    let shells = shells.to_vec();
     let mut tally = EulerTally {
         shells: shells.len(),
         ..EulerTally::default()

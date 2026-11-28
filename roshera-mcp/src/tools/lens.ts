@@ -58,6 +58,8 @@ export const NEXT_STEP: Record<string, string> = {
   self_intersection_free: "The surface intersects itself; section_view to find where.",
   construction_consistent: "The solid no longer matches its source sketch.",
   eyes_consistent: "A recognised feature refers to a face the solid no longer has.",
+  topology_consistent:
+    "The B-Rep and the mesh count different lumps, tunnels or voids (Betti numbers): the mesh filled a hole, lost a void or opened up. The measured values name both counts; section_view through the hole or void the counts disagree on.",
 };
 
 function conjunctOf(e: LensEventWire): string | null {

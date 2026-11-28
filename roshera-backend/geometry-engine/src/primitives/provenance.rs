@@ -615,6 +615,85 @@ pub struct MisorientedShell {
     pub signed_volume: f64,
 }
 
+/// The Betti numbers of a solid region `M ⊂ R³`: `b0` connected pieces
+/// (lumps), `b1` independent tunnels (through-holes, handles), `b2` enclosed
+/// voids. See [`crate::harness::betti`] for how each is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BettiNumbers {
+    pub b0: usize,
+    pub b1: usize,
+    pub b2: usize,
+}
+
+impl BettiNumbers {
+    /// `b0·b1·b2`, the compact form the certificate surfaces print.
+    pub fn label(&self) -> String {
+        format!("{}·{}·{}", self.b0, self.b1, self.b2)
+    }
+}
+
+/// Tri-state verdict of the topology check: the B-Rep and mesh Betti numbers
+/// agree, disagree, or were not both measured. `NotRun` is never a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyConsistency {
+    /// Both counts were taken and all three numbers are equal.
+    Consistent,
+    /// Both counts were taken and differ, or the mesh is not a closed
+    /// 2-manifold and so bounds no solid whose numbers could agree.
+    Inconsistent,
+    /// No mesh, or no B-Rep count (a shell whose Euler characteristic is not
+    /// that of a closed orientable surface, or a nesting no exact
+    /// classification could decide).
+    NotRun,
+}
+
+impl TopologyConsistency {
+    /// Wire label: `"consistent"`, `"inconsistent"`, `"not_run"`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            TopologyConsistency::Consistent => "consistent",
+            TopologyConsistency::Inconsistent => "inconsistent",
+            TopologyConsistency::NotRun => "not_run",
+        }
+    }
+
+    /// `true` only for [`TopologyConsistency::Consistent`].
+    pub fn is_sound(&self) -> bool {
+        matches!(self, TopologyConsistency::Consistent)
+    }
+}
+
+/// The topology certificate: the solid's Betti numbers counted twice, from
+/// the exact B-Rep and from the tessellated mesh, independently, and whether
+/// they agree. A mesh that quietly fills a through-hole (`b1` drops) or loses
+/// a void (`b2` drops) disagrees with the B-Rep it was made from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyCertificate {
+    /// From the B-Rep: shells, each shell's genus from its own Euler count,
+    /// shell nesting by exact point classification. `None` when not countable.
+    pub brep: Option<BettiNumbers>,
+    /// From the welded mesh: connected surfaces, each one's genus from
+    /// `V − E + F`, nesting by the winding number. `None` when no mesh, or the
+    /// mesh is not a closed 2-manifold, or a nesting was undecidable.
+    pub mesh: Option<BettiNumbers>,
+    pub consistent: TopologyConsistency,
+    /// Why a count is missing, or where the two disagree. Empty when
+    /// `Consistent`.
+    pub notes: Vec<String>,
+}
+
+impl TopologyCertificate {
+    /// A check that did not run, with the reason.
+    pub fn not_run(note: impl Into<String>) -> Self {
+        Self {
+            brep: None,
+            mesh: None,
+            consistent: TopologyConsistency::NotRun,
+            notes: vec![note.into()],
+        }
+    }
+}
+
 /// The kernel's COMPUTED verdict on a solid — never written by the caller.
 /// `is_sound()` is the honest "this is a real, closed, manufacturable solid"
 /// gate: a valid B-Rep that is watertight and manifold.
@@ -725,6 +804,14 @@ pub struct ValidityCertificate {
     /// needs the solid finer than an edge named here (an exact mass property,
     /// a boolean or blend through that edge) has to take this into account.
     pub tolerant_edges: Vec<TolerantEdge>,
+    /// TOPOLOGY -- the solid's Betti numbers (lumps, tunnels, voids) from the
+    /// exact B-Rep and from the certification mesh, counted independently,
+    /// and whether they agree ([`crate::harness::betti`]). Only `Consistent`
+    /// is sound: a disagreement is a mesh that filled a hole or lost a void
+    /// (or a B-Rep that misfiled one), and `NotRun` is never a pass. Gated
+    /// after every currently-sound CADGenBench part (70/81, 2026-11-28) and
+    /// every test solid measured consistent.
+    pub topology: TopologyCertificate,
 }
 
 /// An edge tolerance above this (mm) is disclosed on the solid's certificate
@@ -752,6 +839,7 @@ impl ValidityCertificate {
             && self.eyes_consistent.is_sound()
             && self.tessellation.clean
             && self.mesh_quality.clean
+            && self.topology.consistent.is_sound()
     }
 }
 
@@ -801,6 +889,19 @@ impl GroundTruth {
             self.certificate.mesh_quality.min_angle_deg,
             self.certificate.mesh_quality.max_normal_deviation_deg,
             self.certificate.mesh_quality.boundary_crossing_facets,
+        ) + &format!(
+            " | topology={} b_brep={} b_mesh={}",
+            self.certificate.topology.consistent.label(),
+            self.certificate
+                .topology
+                .brep
+                .map(|b| b.label())
+                .unwrap_or_else(|| "-".into()),
+            self.certificate
+                .topology
+                .mesh
+                .map(|b| b.label())
+                .unwrap_or_else(|| "-".into()),
         ) + &if self.certificate.tolerant_edges.is_empty() {
             String::new()
         } else {
@@ -972,6 +1073,20 @@ impl ValidityCertificate {
             // A single-lump part: no sibling bodies to disclose.
             peer_count: 0,
             tolerant_edges: vec![],
+            topology: TopologyCertificate {
+                brep: Some(BettiNumbers {
+                    b0: 1,
+                    b1: 0,
+                    b2: 0,
+                }),
+                mesh: Some(BettiNumbers {
+                    b0: 1,
+                    b1: 0,
+                    b2: 0,
+                }),
+                consistent: TopologyConsistency::Consistent,
+                notes: vec![],
+            },
             blocking: vec![],
         }
     }
@@ -992,6 +1107,19 @@ mod tests {
         assert!(
             cert.is_sound(),
             "NotApplicable must not regress a sound part"
+        );
+    }
+
+    #[test]
+    fn topology_inconsistent_or_not_run_blocks_soundness() {
+        let mut cert = ValidityCertificate::fully_sound_for_test();
+        assert!(cert.is_sound());
+        cert.topology.consistent = TopologyConsistency::Inconsistent;
+        assert!(!cert.is_sound(), "disagreeing Betti numbers block is_sound");
+        cert.topology.consistent = TopologyConsistency::NotRun;
+        assert!(
+            !cert.is_sound(),
+            "a topology check that did not run is not a pass"
         );
     }
 }

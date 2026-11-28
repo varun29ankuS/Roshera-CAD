@@ -76,7 +76,26 @@ const CHECKS: ReadonlyArray<{
   { icon: "▦", name: "Tessellation clean", verdict: (o) => o.tessellation_clean },
   { icon: "◇", name: "Mesh quality", verdict: (o) => o.mesh_quality_clean },
   { icon: "◎", name: "Dual-view consistent", verdict: (o) => o.eyes_consistent },
+  {
+    icon: "⊚",
+    name: "Topology",
+    verdict: (o) => o.topology_consistent ?? o.cert?.topology_consistent,
+    value: (o) => topologyValue(o.topology ?? o.cert?.topology),
+  },
 ];
+
+/** Betti numbers `b0·b1·b2` (lumps · tunnels · voids). */
+const betti = (b: any): string | undefined =>
+  b && [b.b0, b.b1, b.b2].every((n) => typeof n === "number") ? `${b.b0}·${b.b1}·${b.b2}` : undefined;
+
+/** `b 1·4·0` when the B-Rep and mesh counts agree (or only one was taken),
+ *  `b 1·4·0 ≠ 1·3·0` (B-Rep first) when they differ. */
+function topologyValue(t: any): string | undefined {
+  const brep = betti(t?.brep);
+  const mesh = betti(t?.mesh);
+  if (brep && mesh) return brep === mesh ? `b ${brep}` : `b ${brep} ≠ ${mesh}`;
+  return brep || mesh ? `b ${brep ?? mesh}` : undefined;
+}
 
 const NAME_W = 25;
 const VALUE_W = 20;

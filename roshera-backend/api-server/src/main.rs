@@ -1272,7 +1272,7 @@ fn insert_certificate_not_run(
 ///
 /// `sound` here is the FULL verdict (`is_sound()` — brep_valid ∧ watertight ∧
 /// manifold ∧ oriented ∧ shells-outward ∧ self-intersection-free ∧ construction-consistent ∧
-/// tessellation-clean ∧ mesh-quality-clean), not the shallow B-Rep-only flag the
+/// tessellation-clean ∧ mesh-quality-clean ∧ topology-consistent), not the shallow B-Rep-only flag the
 /// lightweight perception reports.
 pub(crate) fn certificate_json(
     c: &geometry_engine::primitives::provenance::ValidityCertificate,
@@ -1332,6 +1332,17 @@ pub(crate) fn certificate_json(
             })),
         },
         "eyes_consistent":         c.eyes_consistent.label(),
+        // TOPOLOGY — the Betti numbers (lumps b0, tunnels b1, voids b2) from
+        // the exact B-Rep and from the certification mesh, counted
+        // independently. "consistent" | "inconsistent" | "not_run"; either
+        // count is null when it could not be taken (`notes` says why).
+        "topology_consistent":     c.topology.consistent.label(),
+        "topology": {
+            "consistent": c.topology.consistent.label(),
+            "brep": c.topology.brep.map(|b| serde_json::json!({"b0": b.b0, "b1": b.b1, "b2": b.b2})),
+            "mesh": c.topology.mesh.map(|b| serde_json::json!({"b0": b.b0, "b1": b.b1, "b2": b.b2})),
+            "notes": c.topology.notes,
+        },
         "errors":                  c.errors,
         // MODEL-level debris — faces live in the store but owned by no solid
         // (orphan topology a broken boolean can leave). NOT this part's fault
@@ -9995,6 +10006,30 @@ mod tests {
             "bare box must produce not_applicable; got {:?}",
             v["eyes_consistent"]
         );
+    }
+
+    /// The topology certificate reaches the wire: the verdict word, and both
+    /// Betti counts, which `verify_part` (roshera-mcp) and the app's
+    /// Soundness card read.
+    #[test]
+    fn certificate_json_includes_the_topology_certificate() {
+        use geometry_engine::primitives::topology_builder::{
+            BRepModel, GeometryId, TopologyBuilder,
+        };
+        let mut m = BRepModel::new();
+        let gid = TopologyBuilder::new(&mut m)
+            .create_box_3d(10.0, 10.0, 10.0)
+            .expect("box build must succeed");
+        let sid = match gid {
+            GeometryId::Solid(s) => s,
+            o => panic!("expected solid, got {o:?}"),
+        };
+        let v = certificate_json(&m.certify_solid(sid));
+        assert_eq!(v["topology_consistent"], serde_json::json!("consistent"));
+        let one = serde_json::json!({"b0": 1, "b1": 0, "b2": 0});
+        assert_eq!(v["topology"]["brep"], one, "{v}");
+        assert_eq!(v["topology"]["mesh"], one, "{v}");
+        assert_eq!(v["topology"]["consistent"], serde_json::json!("consistent"));
     }
 
     /// Task 67 — on the full-certificate path the top-level `open_edges` /

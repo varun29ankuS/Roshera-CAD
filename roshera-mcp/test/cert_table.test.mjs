@@ -75,6 +75,7 @@ check("every check is on its own line, its verdict at the end", () => {
     "Tessellation clean",
     "Mesh quality",
     "Dual-view consistent",
+    "Topology",
   ]) {
     const row = rowOf(SOUND, name);
     assert.match(row, /(✓|✗|n\/a|not run)$/, row);
@@ -106,6 +107,25 @@ check("a check with nothing to judge is n/a", () => {
   assert.match(rowOf(SOUND, "Dual-view consistent"), /n\/a$/);
   assert.match(rowOf({ ...SOUND, eyes_consistent: "inconsistent" }, "Dual-view consistent"), /✗$/);
   assert.match(rowOf({ ...SOUND, eyes_consistent: "consistent" }, "Dual-view consistent"), /✓$/);
+});
+
+check("the topology row shows the Betti numbers and the tri-state verdict", () => {
+  const agree = { brep: { b0: 1, b1: 4, b2: 0 }, mesh: { b0: 1, b1: 4, b2: 0 } };
+  const o = { ...SOUND, topology_consistent: "consistent", topology: agree };
+  assert.match(rowOf(o, "Topology"), /b 1·4·0\s+✓$/);
+  const differ = { brep: { b0: 1, b1: 4, b2: 0 }, mesh: { b0: 1, b1: 3, b2: 0 } };
+  assert.match(
+    rowOf({ ...SOUND, topology_consistent: "inconsistent", topology: differ }, "Topology"),
+    /b 1·4·0 ≠ 1·3·0\s*✗$/,
+  );
+  // Absent (an older server) and "not_run" are never a tick.
+  assert.match(rowOf(SOUND, "Topology"), /not run$/);
+  assert.match(rowOf({ ...SOUND, topology_consistent: "not_run" }, "Topology"), /not run$/);
+  // The nested full certificate is read when the top level lacks the field.
+  assert.match(
+    rowOf({ ...SOUND, cert: { topology_consistent: "consistent", topology: agree } }, "Topology"),
+    /b 1·4·0\s+✓$/,
+  );
 });
 
 check("every check line starts with its icon", () => {

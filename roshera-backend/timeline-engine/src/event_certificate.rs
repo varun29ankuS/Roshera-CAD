@@ -287,8 +287,8 @@ mod tests {
     use super::*;
     use crate::types::EventMetadata;
     use geometry_engine::primitives::provenance::{
-        ConstructionConsistency, EyesConsistency, LabelsConsistency, MeshQuality,
-        TessellationQuality, ValidityCertificate,
+        BettiNumbers, ConstructionConsistency, EyesConsistency, LabelsConsistency, MeshQuality,
+        TessellationQuality, TopologyCertificate, TopologyConsistency, ValidityCertificate,
     };
     use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
 
@@ -318,6 +318,20 @@ mod tests {
             model_debris_orphan_faces: 0,
             peer_count: 0,
             tolerant_edges: vec![],
+            topology: TopologyCertificate {
+                brep: Some(BettiNumbers {
+                    b0: 1,
+                    b1: 0,
+                    b2: 0,
+                }),
+                mesh: Some(BettiNumbers {
+                    b0: 1,
+                    b1: 0,
+                    b2: 0,
+                }),
+                consistent: TopologyConsistency::Consistent,
+                notes: vec![],
+            },
             blocking: vec![],
         }
     }

@@ -127,6 +127,16 @@ export const DualViewIcon = icon(
   </>,
 )
 
+/** Topology consistent: lumps, tunnels and voids -- a torus, the one-tunnel
+ *  solid, in outline. */
+export const TopologyIcon = icon(
+  'topology',
+  <>
+    <ellipse cx="8" cy="8" rx="6.25" ry="4.25" />
+    <path d="M4.75 7.5c1.8 1.5 4.7 1.5 6.5 0M6 8.4c1.2-.7 2.8-.7 4 0" />
+  </>,
+)
+
 /** Sheet sound: what is printed is true -- a checked shield. */
 export const SheetSoundIcon = icon(
   'sheet-sound',

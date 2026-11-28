@@ -149,6 +149,19 @@ fn main() {
                 let mut blocks: std::collections::BTreeMap<String, usize> = Default::default();
                 for sid in ids {
                     let cert = model.certify_solid(sid);
+                    // The topology certificate: B-Rep vs mesh Betti numbers.
+                    let betti =
+                        |b: Option<geometry_engine::primitives::provenance::BettiNumbers>| {
+                            b.map(|b| b.label()).unwrap_or_else(|| "-".into())
+                        };
+                    println!(
+                        "  {name} solid {sid} topology {} brep {} mesh {} sound {} {:?}",
+                        cert.topology.consistent.label(),
+                        betti(cert.topology.brep),
+                        betti(cert.topology.mesh),
+                        cert.is_sound(),
+                        cert.topology.notes
+                    );
                     if std::env::var("PROBE_SELFX").is_ok()
                         && cert
                             .blocking

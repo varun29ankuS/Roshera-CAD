@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const { parseCard, invariantState, isDfmReport } = await import('../src/lib/blackboard-cards.ts')
+const { parseCard, invariantState, isDfmReport, topologyLabel } = await import('../src/lib/blackboard-cards.ts')
 
 // verify_part output, verbatim from a live Blackboard line (2026-11-15).
 const soundness = {"part_id":12,"sound":true,"brep_valid":true,"brep_watertight":true,"manifold":true,"shells_outward":true,"misoriented_shells":[],"self_intersection_free":true,"tessellation_clean":true,"mesh_quality_clean":true,"construction_consistent":"not_applicable","eyes_consistent":"consistent","verdict":"SOUND — full kernel certificate clean (closed, manifold, self-intersection-free, mesh-quality-clean)","cert":{"sound":true,"brep_valid":true,"watertight":true,"manifold":true,"oriented":true,"self_intersection_free":true,"euler_characteristic":-8,"boundary_edges":0,"nonmanifold_edges":0,"inconsistent_directed_edges":0,"errors":[],"model_debris_orphan_faces":0}}
@@ -49,6 +49,39 @@ test('legacy boolean consistency still validates', () => {
 test('an unknown consistency word is refused, not guessed', () => {
   const r = parseCard('soundness', JSON.stringify({ ...soundness, eyes_consistent: 'probably' }))
   assert.equal(r.ok, false)
+})
+
+test('the topology certificate is read from the nested cert, with its Betti numbers', () => {
+  const topology = {
+    consistent: 'consistent',
+    brep: { b0: 1, b1: 4, b2: 0 },
+    mesh: { b0: 1, b1: 4, b2: 0 },
+    notes: [],
+  }
+  const card = parsed('soundness', {
+    ...soundness,
+    cert: { ...soundness.cert, topology_consistent: 'consistent', topology },
+  })
+  assert.equal(invariantState(card.topology_consistent), 'pass')
+  assert.equal(topologyLabel(card), '1 · 4 · 0')
+})
+
+test('disagreeing Betti numbers show both counts, B-Rep first, and fail', () => {
+  const card = parsed('soundness', {
+    ...soundness,
+    topology_consistent: 'inconsistent',
+    topology: { brep: { b0: 1, b1: 4, b2: 0 }, mesh: { b0: 1, b1: 3, b2: 0 } },
+  })
+  assert.equal(invariantState(card.topology_consistent), 'fail')
+  assert.equal(topologyLabel(card), '1 · 4 · 0 ≠ 1 · 3 · 0')
+})
+
+test('a payload without the topology field still renders, as not run', () => {
+  const card = parsed('soundness', soundness)
+  assert.equal(invariantState(card.topology_consistent), 'not_run')
+  assert.equal(topologyLabel(card), undefined)
+  const notRun = parsed('soundness', { ...soundness, topology_consistent: 'not_run' })
+  assert.equal(invariantState(notRun.topology_consistent), 'not_run')
 })
 
 test('the live DfmReport validates as a dfm card', () => {
