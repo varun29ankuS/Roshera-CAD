@@ -7,6 +7,7 @@ import { timelineAction } from '@/lib/history'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { sceneShortcutApplies } from '@/lib/workspaces'
 import { viewPresetForKey } from '@/lib/view-shortcuts'
+import { isTypingTarget } from '@/lib/typing-target'
 import { deleteParts } from '@/lib/delete-parts'
 import { confirmDialog } from '@/lib/app-dialog'
 import { useBlackboardStore } from '@/stores/blackboard-store'
@@ -126,11 +127,7 @@ export function useKeyboardShortcuts() {
         return
       }
 
-      if (
-        target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.isContentEditable
-      ) {
+      if (isTypingTarget(target)) {
         return
       }
 

@@ -20,6 +20,7 @@ import {
 } from '@/lib/concept-build'
 import type { BuildProgress, ConceptBuildOutcome } from '@/lib/concept-run'
 import { useBlackboardStore } from '@/stores/blackboard-store'
+import { useThemeStore } from '@/stores/theme-store'
 import {
   DEFAULT_VIEW,
   drawSketch,
@@ -103,6 +104,9 @@ function ConceptSketch({ concept, bounds, pov, maker, animate }: SketchProps) {
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
   const [noGl, setNoGl] = useState(false)
   const sigma = useMemo(() => loadPathSigma(bounds), [bounds])
+  // The ink and paper come from the theme's CSS colours at draw time
+  // (sketchColors), so a theme switch must redraw the sketch.
+  const theme = useThemeStore((s) => s.theme)
 
   // The sketch prints top to bottom in a few fixed steps, like the board.
   useEffect(() => {
@@ -156,7 +160,7 @@ function ConceptSketch({ concept, bounds, pov, maker, animate }: SketchProps) {
 
   useEffect(() => {
     draw()
-  }, [draw])
+  }, [draw, theme])
 
   const schedule = () => {
     if (frameRef.current !== null) return

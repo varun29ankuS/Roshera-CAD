@@ -106,7 +106,7 @@ const INVARIANTS: ReadonlyArray<{
   {
     key: 'eyes_consistent',
     name: 'Dual-view consistent',
-    long: 'two independent synthetic viewpoints reconcile face coverage',
+    long: 'every recognised feature references a live face of the part',
     icon: DualViewIcon,
   },
   {

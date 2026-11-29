@@ -81,10 +81,8 @@ export function CADViewport() {
   // Debounce is ~50 ms so a slider drag doesn't fire one request per
   // pixel; the request itself is cheap (read-only, kernel-side), but
   // the network round-trip dominates at high drag rates. `flipped`
-  // does not affect cap geometry (the kernel emits the same loop
-  // either way) so we deliberately omit it from the dependency list
-  // — flipping just inverts which solid half-space is culled, the
-  // caps stay put.
+  // is a dependency: it flips the plane normal sent below, and the
+  // kernel returns cap normals equal to that normal.
   useEffect(() => {
     if (!sectionView.enabled) {
       clearSectionCaps()
@@ -104,27 +102,8 @@ export function CADViewport() {
     planeNormal[axisIndex] = sign
     let cancelled = false
     const t = window.setTimeout(() => {
-       
-      console.log(
-        '[section] requesting preview',
-        'origin=',
-        planeOrigin,
-        'normal=',
-        planeNormal,
-      )
       fetchSectionPreview(planeOrigin, planeNormal)
         .then((caps) => {
-           
-          console.log(
-            '[section] got',
-            caps.length,
-            'caps:',
-            caps.map((c) => ({
-              solidId: c.solidId.slice(0, 8),
-              verts: c.vertices.length / 3,
-              tris: c.indices.length / 3,
-            })),
-          )
           if (!cancelled) setSectionCaps(caps)
         })
         .catch((err) => {

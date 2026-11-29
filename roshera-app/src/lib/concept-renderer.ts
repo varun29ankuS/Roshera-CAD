@@ -83,7 +83,10 @@ function getShared(): Shared | null {
     const canvas = document.createElement('canvas')
     const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: false, preserveDrawingBuffer: true })
     renderer.setClearColor(0x000000, 0)
-    canvas.addEventListener('webglcontextlost', () => {
+    canvas.addEventListener('webglcontextlost', (e) => {
+      // Let the browser restore the GPU after sleep or a reset; the next
+      // draw then builds a fresh shared renderer.
+      e.preventDefault()
       shared = null
       for (const m of materials.values()) m.dispose()
       materials.clear()
@@ -105,8 +108,15 @@ function zeroes(): THREE.Vector3[] {
   return Array.from({ length: MAX_LOAD_POINTS }, () => new THREE.Vector3())
 }
 
+/** Each recipe object's cache key, made once: an orbit redraws every frame. */
+const recipeKeys = new WeakMap<Recipe, string>()
+
 function materialFor(recipe: Recipe): THREE.ShaderMaterial {
-  const key = JSON.stringify(recipe)
+  let key = recipeKeys.get(recipe)
+  if (key === undefined) {
+    key = JSON.stringify(recipe)
+    recipeKeys.set(recipe, key)
+  }
   const hit = materials.get(key)
   if (hit) {
     materials.delete(key)
