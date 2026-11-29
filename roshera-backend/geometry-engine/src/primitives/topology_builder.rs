@@ -3533,11 +3533,21 @@ impl BRepModel {
             ));
         }
         if !self_intersection_free {
-            errors.push(
-                "cert: self_intersection_free=false — coarse-chord mesh self-intersection \
-                 detected"
-                    .to_string(),
-            );
+            if self_intersection.unresolved.is_empty() {
+                errors.push(
+                    "cert: self_intersection_free=false — coarse-chord mesh self-intersection \
+                     detected"
+                        .to_string(),
+                );
+            }
+            // The mesh and the measured depth disagree, or the depth could
+            // not be resolved against the bound: each case named, the way
+            // the topology certificate names a Betti mismatch.
+            for line in &self_intersection.unresolved {
+                errors.push(format!(
+                    "cert: self_intersection_free=false — unresolved: {line}"
+                ));
+            }
         }
         if matches!(
             construction_consistent,

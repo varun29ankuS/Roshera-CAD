@@ -152,9 +152,12 @@ fn main() {
                     // Crossings accepted under the one-micrometre bound.
                     for a in &cert.accepted_self_intersections {
                         println!(
-                            "  {name} accepted crossing faces {:?} depth {:.3e} bound {:.1e}",
-                            a.faces, a.depth, a.bound
+                            "  {name} accepted crossing faces {:?} depth {:.3e} +/- {:.1e} bound {:.1e}",
+                            a.faces, a.depth, a.error, a.bound
                         );
+                    }
+                    for e in cert.errors.iter().filter(|e| e.contains("unresolved")) {
+                        println!("  {name} {}", e.chars().take(420).collect::<String>());
                     }
                     // The topology certificate: B-Rep vs mesh Betti numbers.
                     let betti =

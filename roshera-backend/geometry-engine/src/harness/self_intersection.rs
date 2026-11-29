@@ -397,16 +397,20 @@ pub fn mesh_self_intersects(model: &BRepModel, solid: SolidId, chord: f64) -> bo
 /// other than this is self-intersecting.
 pub const SELF_INTERSECTION_DEPTH_BOUND: f64 = 1.0e-3;
 
-/// Two faces whose meshes cross but whose surfaces run through each other
-/// no deeper than [`SELF_INTERSECTION_DEPTH_BOUND`]: accepted, and named.
+/// Two faces whose meshes still cross at the finest affordable density but
+/// whose surfaces, measured, run through each other no deeper than
+/// [`SELF_INTERSECTION_DEPTH_BOUND`]: accepted, and named.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcceptedSelfIntersection {
     /// The two faces, lower id first.
     pub faces: (u32, u32),
-    /// How deep they run through each other, as measured ([`crossing_depth`])
-    /// (mm). Zero for faces that only touch (a blend tangent to its
-    /// neighbour, whose facets cross although the surfaces do not).
+    /// How deep they run through each other, as measured ([`FaceDepth`]):
+    /// the figure that counts every point of either face, whether or not it
+    /// is over the other face (mm). Zero for faces that only touch.
     pub depth: f64,
+    /// How far the measurement moved over its last refinements: its error
+    /// bar (mm). `depth + error` is what was held against the bound.
+    pub error: f64,
     /// The bound it was accepted against (mm).
     pub bound: f64,
 }
@@ -414,13 +418,20 @@ pub struct AcceptedSelfIntersection {
 /// The verdict of the self-intersection check, with what it accepted.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SelfIntersectionReport {
-    /// Two faces run through each other deeper than the bound (or the
-    /// crossing could not be measured).
+    /// Two faces run through each other deeper than the bound, or the
+    /// question could not be settled (see `unresolved`).
     pub intersects: bool,
     /// The crossings accepted as shallower than the bound, one per pair of
-    /// faces, sorted. Empty when `intersects` (a self-intersecting solid is
-    /// reported as that) and when no mesh crossing survived confirmation.
+    /// faces, sorted. Empty when `intersects`, and when the crossing went
+    /// away under a finer mesh -- that verdict uses no tolerance and accepts
+    /// nothing.
     pub accepted: Vec<AcceptedSelfIntersection>,
+    /// Why the verdict is "intersects" although no crossing deeper than the
+    /// bound was measured: the two measures (a finer mesh, the surfaces'
+    /// measured depth) disagree, or the depth could not be resolved. One
+    /// line per pair of faces, naming what each measure said. Empty for a
+    /// plain self-intersection and for a clean solid.
+    pub unresolved: Vec<String>,
 }
 
 /// [`mesh_self_intersects`] with what it accepted: see
@@ -514,37 +525,75 @@ const CONFIRM_PAIR_CAP: usize = 4096;
 /// Most distinct faces a confirmation re-tessellates; a crossing spread over
 /// more faces is kept as reported.
 const CONFIRM_FACE_BUDGET: usize = 16;
-/// Most triangles the finer re-tessellation of the involved faces may yield;
-/// over budget the coarse verdict is kept.
+/// Most triangles one finer re-tessellation of the involved faces may yield.
+/// Over budget at the first finer mesh, the coarse verdict is kept; at a
+/// later level, the last level that fitted speaks.
 const CONFIRM_TRIANGLE_BUDGET: usize = 200_000;
-/// Most crossing facet pairs of the finer mesh whose depth is measured; a
-/// crossing with more is kept as a self-intersection.
+/// Most crossing facet pairs whose depth is measured; a crossing with more
+/// is kept as a self-intersection.
 const DEPTH_PAIR_BUDGET: usize = 2048;
-/// Points per facet side the depth is sampled at ([`crossing_depth`]).
+/// Of each pair of faces' crossing facets, how many have their extremes
+/// searched for rather than read off the coarse grid: the ones the grid
+/// found deepest.
+const DEPTH_SEARCHED_FACETS: usize = 4;
+/// Points per facet side the depth is first sampled at, before the search
+/// for each extreme ([`facet_extremes`]).
 const DEPTH_SAMPLES: usize = 6;
+/// Halvings of the step in the search for an extreme: the last step is
+/// 1/32 of the first.
+const DEPTH_SEARCH_HALVINGS: usize = 5;
+/// Further, finer meshes tried after the first confirmation mesh while the
+/// crossing persists: each a quarter of the chord, half the angle and twice
+/// the segments of the one before (chord/64, /256, /1024 of the audit
+/// chord), within [`CONFIRM_TRIANGLE_BUDGET`].
+const FINER_LEVELS: usize = 3;
+/// A point whose nearest point on the other face's surface is not a
+/// perpendicular foot (the surface patch ends before it) is read only when
+/// it is this near the patch (mm); further off, it says nothing about the
+/// two faces running through each other.
+const OFF_PATCH_REACH: f64 = 0.05;
 
-/// Re-test a coarse "self-intersecting" verdict on EXACTLY the faces whose
-/// triangles crossed (`pairs`, indices into `coarse`), re-tessellated at the
-/// finer `params` by `tessellate` (one face at a time into a shared mesh, so
-/// their common edges share samples and weld). Returns the confirmed verdict.
+/// Settle a coarse "self-intersecting" verdict on EXACTLY the faces whose
+/// triangles crossed (`pairs`, indices into `coarse`), by two measures that
+/// share nothing but the faces:
 ///
-/// A crossing between two disjoint surfaces closer to each other than their
-/// facets' sagitta (a void 0.1 inside the curved wall of an R = 50 drum,
-/// where a 24-segment wall sags about 0.43) is a CHORD ARTIFACT: at a finer
-/// chord those faces no longer cross. A genuine self-intersection crosses at
-/// every density. The coarse verdict is overturned ONLY when the finer mesh
-/// of every involved face exists and those faces no longer cross; it stands
-/// when the pair list reached [`CONFIRM_PAIR_CAP`] (crossings beyond it were
-/// never examined), when the crossing involves more than
-/// [`CONFIRM_FACE_BUDGET`] faces, when
-/// the finer mesh exceeds [`CONFIRM_TRIANGLE_BUDGET`] triangles, when any
-/// involved face is missing or re-tessellates to nothing, or when the finer
-/// mesh still crosses.
+/// 1. **A finer mesh.** The faces are meshed again at `params` by
+///    `tessellate` (one face at a time into a shared mesh, so their common
+///    edges share samples and weld), and, while they still cross, up to
+///    [`FINER_LEVELS`] times finer still. A crossing between two surfaces
+///    closer to each other than their facets' sagitta (a void 0.1 inside
+///    the curved wall of an R = 50 drum, where a 24-segment wall sags about
+///    0.43) is a CHORD ARTIFACT: at a finer chord those faces no longer
+///    cross. A crossing that goes away is no self-intersection, by no
+///    tolerance, and nothing is accepted.
+/// 2. **The surfaces' measured depth** ([`FaceDepth`]): how far points OF
+///    one face get on both sides of the other face's surface.
 ///
-/// A crossing the finer mesh keeps is then MEASURED
-/// ([`crossing_depth`]): where no pair of faces runs through each other
-/// deeper than [`SELF_INTERSECTION_DEPTH_BOUND`], the verdict is "does not
-/// intersect" and every such pair is returned as accepted, with its depth.
+/// The verdict:
+/// * the finer mesh is clean -> free. (Past the first confirmation mesh,
+///   "clean" also means that facets of different faces which share a corner
+///   do not cross -- the ordinary scan prunes those, and they are exactly
+///   where two adjacent faces would cross.) The measured depth must agree:
+///   a mesh within its chord of both surfaces cannot miss them running
+///   through each other deeper than twice that chord. If the depth says
+///   they do, the two measures DISAGREE and the verdict is "intersects",
+///   with the disagreement named.
+/// * the mesh still crosses at the finest level afforded -> the depth
+///   decides. Deeper than [`SELF_INTERSECTION_DEPTH_BOUND`] over the faces
+///   themselves: intersects. Within the bound even counting the points that
+///   are beside the other face rather than over it, error bar included:
+///   accepted, and named with its depth and error. Anything between -- the
+///   depth over the faces is within the bound but points beside the other
+///   face would put it over, or the error bar straddles the bound -- is
+///   UNRESOLVED: "intersects", with what each figure said.
+///
+/// Crossings among separate groups of faces are settled separately, each
+/// within the budgets. The coarse verdict stands, as before, when the pair list reached
+/// [`CONFIRM_PAIR_CAP`] (crossings beyond it were never examined), when the
+/// crossing involves more than [`CONFIRM_FACE_BUDGET`] faces, when the
+/// first finer mesh exceeds [`CONFIRM_TRIANGLE_BUDGET`] triangles, when any
+/// involved face is missing or re-tessellates to nothing, and when a
+/// crossing that persists cannot be measured.
 fn judge_crossings(
     model: &BRepModel,
     coarse: &TriangleMesh,
@@ -552,120 +601,639 @@ fn judge_crossings(
     params: &TessellationParams,
     tessellate: &dyn Fn(u32, &TessellationParams, &EdgeSampleCache, &mut TriangleMesh),
 ) -> SelfIntersectionReport {
-    let stands = SelfIntersectionReport {
+    let stands = || SelfIntersectionReport {
         intersects: true,
-        accepted: Vec::new(),
+        ..SelfIntersectionReport::default()
     };
-    let Some(finer) = finer_mesh_of_crossing_faces(model, coarse, pairs, params, tessellate) else {
-        return stands;
+    let Some(faces) = crossing_faces(coarse, pairs) else {
+        return stands();
     };
-    let crossing = crossing_pairs(&finer, DEPTH_PAIR_BUDGET + 1);
+    // The established confirmation: every involved face meshed again, once,
+    // together. Clean there: free, nothing further asked.
+    let Some(first) = finer_mesh_of_faces(model, &faces, params, tessellate) else {
+        return stands();
+    };
+    let crossing = crossing_pairs(&first, CONFIRM_PAIR_CAP);
+    if trace_enabled() {
+        eprintln!(
+            "[self-intersection] faces {faces:?} first finer mesh: chord {:.3e}, {} facets, {} crossing pair(s)",
+            params.chord_tolerance,
+            first.triangles.len(),
+            crossing.len()
+        );
+    }
     if crossing.is_empty() {
         return SelfIntersectionReport::default();
     }
-    if crossing.len() > DEPTH_PAIR_BUDGET {
-        return stands;
+    if crossing.len() >= CONFIRM_PAIR_CAP {
+        return stands();
     }
-    // The deepest crossing of each pair of faces.
-    let mut deepest: HashMap<(u32, u32), f64> = HashMap::new();
-    for (i, j) in crossing {
-        let (Some(&fa), Some(&fb)) = (finer.face_map.get(i), finer.face_map.get(j)) else {
-            return stands;
+
+    // What still crosses is settled one GROUP of faces at a time -- faces
+    // joined by a crossing; a part with four separate shallow contacts is
+    // four small questions, each with the whole budget, not one large one.
+    let face_of = |t: usize| first.face_map.get(t).copied();
+    let mut group: HashMap<u32, u32> = HashMap::new(); // face -> group's lowest face
+    for &(i, j) in &crossing {
+        let (Some(fa), Some(fb)) = (face_of(i), face_of(j)) else {
+            return stands();
         };
-        let corners = |t: usize| finer.triangles[t].map(|v| finer.vertices[v as usize].position);
-        let Some(depth) = crossing_depth(model, fa, corners(i), fb, corners(j)) else {
-            return stands;
-        };
-        if depth > SELF_INTERSECTION_DEPTH_BOUND {
-            return stands;
+        let (ga, gb) = (
+            group.get(&fa).copied().unwrap_or(fa),
+            group.get(&fb).copied().unwrap_or(fb),
+        );
+        let lowest = ga.min(gb);
+        group.insert(fa, lowest);
+        group.insert(fb, lowest);
+        for g in group.values_mut() {
+            if *g == ga || *g == gb {
+                *g = lowest;
+            }
         }
-        let slot = deepest.entry((fa.min(fb), fa.max(fb))).or_insert(0.0);
-        *slot = slot.max(depth);
     }
-    let mut accepted: Vec<AcceptedSelfIntersection> = deepest
-        .into_iter()
-        .map(|(faces, depth)| AcceptedSelfIntersection {
-            faces,
-            depth,
-            bound: SELF_INTERSECTION_DEPTH_BOUND,
-        })
-        .collect();
-    accepted.sort_by_key(|a| a.faces);
-    SelfIntersectionReport {
-        intersects: false,
-        accepted,
+    let mut groups: Vec<u32> = group.values().copied().collect();
+    groups.sort_unstable();
+    groups.dedup();
+
+    let mut report = SelfIntersectionReport::default();
+    let mut plainly_intersects = false;
+    for g in groups {
+        let mut members: Vec<u32> = group
+            .iter()
+            .filter(|(_, &of)| of == g)
+            .map(|(&f, _)| f)
+            .collect();
+        members.sort_unstable();
+        let here: Vec<(usize, usize)> = crossing
+            .iter()
+            .copied()
+            .filter(|&(i, _)| face_of(i).is_some_and(|f| members.contains(&f)))
+            .collect();
+        match settle_group(model, &members, &first, here, params, tessellate) {
+            Settled::Free => {}
+            Settled::Accepted(accepted) => report.accepted.extend(accepted),
+            Settled::Intersects => plainly_intersects = true,
+            Settled::Unresolved(lines) => report.unresolved.extend(lines),
+        }
+    }
+    if plainly_intersects || !report.unresolved.is_empty() {
+        return SelfIntersectionReport {
+            intersects: true,
+            accepted: Vec::new(),
+            // A plain self-intersection is reported as that; what else was
+            // unresolved on the same solid is still said.
+            unresolved: report.unresolved,
+        };
+    }
+    report.accepted.sort_by_key(|a| a.faces);
+    report
+}
+
+/// How one group of crossing faces was settled ([`judge_crossings`]).
+enum Settled {
+    /// A finer mesh does not cross, and the measured depth agrees.
+    Free,
+    /// The mesh crosses at every density afforded; the depth is within the
+    /// bound, error bar and points beside the other face included.
+    Accepted(Vec<AcceptedSelfIntersection>),
+    /// The faces run through each other deeper than the bound.
+    Intersects,
+    /// Not settled: the measures disagree, the depth does not resolve
+    /// against the bound, or the budget ran out. One line per case.
+    Unresolved(Vec<String>),
+}
+
+/// Settle the crossing among `faces` (one group), which the first finer
+/// mesh `first` still shows as `crossing` (pairs of its triangles): finer
+/// meshes of just these faces, then the measured depth.
+fn settle_group(
+    model: &BRepModel,
+    faces: &[u32],
+    first: &TriangleMesh,
+    crossing: Vec<(usize, usize)>,
+    params: &TessellationParams,
+    tessellate: &dyn Fn(u32, &TessellationParams, &EdgeSampleCache, &mut TriangleMesh),
+) -> Settled {
+    // A crossing that is plainly deep needs no finer mesh. The depth over
+    // the faces is read from points OF each face against the other face
+    // itself, so it does not depend on the mesh it is sampled under: where
+    // it is already past the bound, the faces run through each other, and
+    // meshing them three times finer would only cost (a wall folded through
+    // itself took the certificate from seconds to minutes).
+    if plainly_deep(model, first, &crossing) {
+        return Settled::Intersects;
+    }
+
+    // Measure 1: finer and finer meshes of these faces.
+    let mut level_params = params.clone();
+    let mut last: (std::borrow::Cow<'_, TriangleMesh>, Vec<(usize, usize)>) =
+        (std::borrow::Cow::Borrowed(first), crossing);
+    let mut clean_at: Option<f64> = None;
+    for level in 1..=FINER_LEVELS {
+        level_params = TessellationParams {
+            chord_tolerance: level_params.chord_tolerance / 4.0,
+            max_angle_deviation: level_params.max_angle_deviation / 2.0,
+            max_segments: level_params.max_segments * 2,
+            ..level_params
+        };
+        let Some(finer) = finer_mesh_of_faces(model, faces, &level_params, tessellate) else {
+            break; // over budget: the last level that could be meshed speaks
+        };
+        let mut crossing = crossing_pairs(&finer, DEPTH_PAIR_BUDGET + 1);
+        crossing.extend(shared_corner_crossings(&finer, DEPTH_PAIR_BUDGET + 1));
+        if trace_enabled() {
+            eprintln!(
+                "[self-intersection] faces {faces:?} level {level}: chord {:.3e}, {} facets, {} crossing pair(s)",
+                level_params.chord_tolerance,
+                finer.triangles.len(),
+                crossing.len()
+            );
+        }
+        if crossing.is_empty() {
+            clean_at = Some(level_params.chord_tolerance);
+            break;
+        }
+        last = (std::borrow::Cow::Owned(finer), crossing);
+    }
+    let (mesh, crossing) = last;
+
+    // Measure 2: the surfaces' depth, where the last crossing mesh crossed.
+    let depths = if crossing.len() > DEPTH_PAIR_BUDGET {
+        None
+    } else {
+        face_depths(model, &mesh, &crossing)
+    };
+    if trace_enabled() {
+        eprintln!(
+            "[self-intersection] faces {faces:?}: mesh clean at {clean_at:?}; {} crossing pair(s) measured: {depths:?}",
+            crossing.len()
+        );
+    }
+
+    if let Some(chord) = clean_at {
+        // Free by the mesh. The depth has to agree with it.
+        let disagreements: Vec<String> = depths
+            .iter()
+            .flatten()
+            .filter(|(_, d)| d.over_the_face - d.error > 2.0 * chord)
+            .map(|(faces, d)| {
+                format!(
+                    "faces {} and {}: their meshes do not cross at a chord of {:.3e} mm, but \
+                     points of one are measured {:.3e} mm (+/- {:.1e}) on both sides of the \
+                     other -- the two measures disagree",
+                    faces.0, faces.1, chord, d.over_the_face, d.error
+                )
+            })
+            .collect();
+        return if disagreements.is_empty() {
+            Settled::Free
+        } else {
+            Settled::Unresolved(disagreements)
+        };
+    }
+
+    let Some(depths) = depths else {
+        // A face crossing itself has no depth to be shallow in: a plain
+        // self-intersection. Anything else that could not be measured ran
+        // out of budget, and says so.
+        let folded = crossing
+            .iter()
+            .any(|&(i, j)| mesh.face_map.get(i) == mesh.face_map.get(j));
+        if folded || crossing.len() <= DEPTH_PAIR_BUDGET {
+            return Settled::Intersects;
+        }
+        return Settled::Unresolved(vec![format!(
+            "faces {faces:?}: their meshes still cross at a chord of {:.3e} mm ({} facets, \
+             more than {} crossing facet pairs), neither removed by a finer mesh nor \
+             measurable within the budget -- not settled",
+            level_params.chord_tolerance,
+            mesh.triangles.len(),
+            DEPTH_PAIR_BUDGET
+        )]);
+    };
+    let bound = SELF_INTERSECTION_DEPTH_BOUND;
+    let mut accepted = Vec::new();
+    let mut unresolved = Vec::new();
+    for (faces, d) in depths {
+        if d.over_the_face - d.error > bound {
+            return Settled::Intersects; // a self-intersection, plainly
+        }
+        if d.samples > 0 && d.counting_beside + d.error < bound {
+            accepted.push(AcceptedSelfIntersection {
+                faces,
+                depth: d.counting_beside,
+                error: d.error,
+                bound,
+            });
+        } else {
+            unresolved.push(format!(
+                "faces {} and {}: their meshes cross at every density tried; over the faces \
+                 themselves they run {:.3e} mm through each other, counting points beside the \
+                 other face {:.3e} mm, +/- {:.1e} ({} points read) -- not resolved against the \
+                 bound of {:.1e} mm",
+                faces.0, faces.1, d.over_the_face, d.counting_beside, d.error, d.samples, bound
+            ));
+        }
+    }
+    if unresolved.is_empty() {
+        Settled::Accepted(accepted)
+    } else {
+        Settled::Unresolved(unresolved)
     }
 }
 
-/// How deep two faces run through each other where facet `ta` of face `fa`
-/// crosses facet `tb` of face `fb` (mm); `None` where that cannot be
-/// measured (the same face crossing itself, a missing face or surface, a
-/// point that does not project).
-///
-/// Measured on the SURFACES, not the facets: two facets of faces that only
-/// touch -- a blend tangent to its neighbour -- cross by as much as their
-/// chords sag, whatever the surfaces do. Each facet is lifted, at
-/// [`DEPTH_SAMPLES`] points a side, onto its own face's surface, and each
-/// lifted point's signed distance to the OTHER face's surface is taken. A
-/// facet whose points are all on one side of the other surface does not run
-/// through it there: zero. One whose points are on both sides runs through
-/// it by the lesser of the two extremes -- how far it gets on the side less
-/// of it is on. The depth of the crossing is the GREATER of the two facets'
-/// figures, so that one face lying wholly to one side of the other excuses
-/// nothing: a face meshed outside its own outline (an untrimmed fallback
-/// grid) is far through its neighbour by this measure although the
-/// neighbour never crosses it.
-///
-/// The surfaces are read untrimmed, and the depth is sampled. Both can
-/// misstate it either way: a point's closest point on the other surface may
-/// lie outside that face (nearer or further than any point of the face),
-/// and the deepest point may fall between samples. The figure is a
-/// measurement, not a bound, and is reported as one.
-fn crossing_depth(
-    model: &BRepModel,
-    fa: u32,
-    ta: [Point3; 3],
-    fb: u32,
-    tb: [Point3; 3],
-) -> Option<f64> {
-    if fa == fb {
-        return None; // a face folded through itself is not a shallow contact
-    }
-    let surface_of = |f: u32| {
-        model
-            .faces
-            .get(f)
-            .and_then(|face| model.surfaces.get(face.surface_id))
+/// Crossing facet pairs read by [`plainly_deep`], spread evenly over the
+/// crossing.
+const DEPTH_QUICK_PAIRS: usize = 32;
+
+/// Whether some of the crossing facet `pairs` of `mesh` already show their
+/// two faces running through each other, over the faces themselves, deeper
+/// than [`SELF_INTERSECTION_DEPTH_BOUND`] -- read on the coarse grid of up
+/// to [`DEPTH_QUICK_PAIRS`] pairs, nothing searched for. `false` settles
+/// nothing: the crossing goes on to the finer meshes and the full
+/// measurement.
+fn plainly_deep(model: &BRepModel, mesh: &TriangleMesh, pairs: &[(usize, usize)]) -> bool {
+    let _scope = crate::tessellation::surface::MembershipCacheScope::enter(model);
+    let corners = |t: usize| mesh.triangles[t].map(|v| mesh.vertices[v as usize].position);
+    let stride = pairs.len().div_ceil(DEPTH_QUICK_PAIRS).max(1);
+    pairs.iter().step_by(stride).any(|&(i, j)| {
+        let (Some(&fa), Some(&fb)) = (mesh.face_map.get(i), mesh.face_map.get(j)) else {
+            return false;
+        };
+        if fa == fb {
+            return false;
+        }
+        [(fa, i, fb), (fb, j, fa)]
+            .into_iter()
+            .any(|(own, t, other)| {
+                facet_extremes(model, own, &corners(t), other, false)
+                    .is_some_and(|d| d.over_the_face > SELF_INTERSECTION_DEPTH_BOUND)
+            })
+    })
+}
+
+/// `ROSHERA_SELFX_TRACE` set: print each level of the finer-mesh ladder and
+/// the measured depths of every settled crossing.
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROSHERA_SELFX_TRACE").is_some())
+}
+
+/// Facet pairs of DIFFERENT faces that share exactly one corner and cross
+/// (indices into `mesh.triangles`), at most `cap`. [`crossing_pairs`] prunes
+/// every pair that shares a corner, since facets that meet at a vertex touch
+/// there; but two adjacent faces that run through each other do so in the
+/// facets along their common edge, which share its samples. The crossing
+/// test is strict (an edge of one through the interior of the other), so
+/// the shared corner itself is not a crossing.
+fn shared_corner_crossings(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
+    const Q: f64 = 1.0 / crate::math::tolerance::authority::SELF_INTERSECTION_WELD_GRID;
+    let key = |p: &Point3| -> (i64, i64, i64) {
+        (
+            (p.x * Q).round() as i64,
+            (p.y * Q).round() as i64,
+            (p.z * Q).round() as i64,
+        )
     };
-    let (sa, sb) = (surface_of(fa)?, surface_of(fb)?);
-    let tolerance = crate::math::Tolerance::default();
-    let through = |t: &[Point3; 3],
-                   own: &dyn crate::primitives::surface::Surface,
-                   other: &dyn crate::primitives::surface::Surface|
-     -> Option<f64> {
-        let (mut one_side, mut other_side) = (0.0_f64, 0.0_f64);
-        for i in 0..=DEPTH_SAMPLES {
-            for j in 0..=(DEPTH_SAMPLES - i) {
-                let (a, b) = (
-                    i as f64 / DEPTH_SAMPLES as f64,
-                    j as f64 / DEPTH_SAMPLES as f64,
-                );
-                let on_facet = t[0] + (t[1] - t[0]) * a + (t[2] - t[0]) * b;
-                let (u, v) = own.closest_point(&on_facet, tolerance).ok()?;
-                let p = own.point_at(u, v).ok()?;
-                let (u, v) = other.closest_point(&p, tolerance).ok()?;
-                let (q, n) = (other.point_at(u, v).ok()?, other.normal_at(u, v).ok()?);
-                let signed = (p - q).dot(&n);
-                if !signed.is_finite() {
-                    return None;
+    let corners = |t: usize| mesh.triangles[t].map(|v| mesh.vertices[v as usize].position);
+    let keys: Vec<[(i64, i64, i64); 3]> = (0..mesh.triangles.len())
+        .map(|t| {
+            let c = corners(t);
+            [key(&c[0]), key(&c[1]), key(&c[2])]
+        })
+        .collect();
+    let mut at_corner: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for (t, ks) in keys.iter().enumerate() {
+        for k in ks {
+            at_corner.entry(*k).or_default().push(t);
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for sharing in at_corner.values() {
+        for (x, &i) in sharing.iter().enumerate() {
+            for &j in sharing.iter().skip(x + 1) {
+                let (lo, hi) = (i.min(j), i.max(j));
+                if lo == hi || mesh.face_map.get(lo) == mesh.face_map.get(hi) {
+                    continue;
                 }
-                one_side = one_side.max(signed);
-                other_side = other_side.max(-signed);
+                let shared = keys[lo].iter().filter(|k| keys[hi].contains(k)).count();
+                if shared != 1 || !seen.insert((lo, hi)) {
+                    continue;
+                }
+                if triangles_intersect(corners(lo), corners(hi)) {
+                    found.push((lo, hi));
+                    if found.len() >= cap {
+                        return found;
+                    }
+                }
             }
         }
-        Some(one_side.min(other_side))
-    };
-    Some(through(&ta, sa, sb)?.max(through(&tb, sb, sa)?))
+    }
+    found.sort_unstable();
+    found
+}
+
+/// How deep two faces run through each other, measured on their SURFACES
+/// where their facets cross.
+///
+/// Two facets of faces that only touch -- a blend tangent to its neighbour
+/// -- cross by as much as their chords sag, whatever the surfaces do; the
+/// depth is not read off the facets. Points of each facet are lifted onto
+/// that face's own surface and KEPT ONLY IF THEY ARE ON THE FACE: a facet
+/// along a face's outline overshoots it by its chord, and a point lifted
+/// from the overshoot is a point of the neighbour's ground, not of this
+/// face (CADGenBench part 204: a sphere strip 0.045 mm wide whose facets
+/// reach 0.08 mm past it, over the blend beside it; read there, the sphere
+/// is 1.9 micrometres through the blend, and no point of the strip is). For
+/// each point kept, its signed distance to the other face's surface is
+/// taken. A face whose points are all on one side of the other does not run
+/// through it: zero. One with points on both sides runs through it by the
+/// lesser of the two extremes -- how far it gets on the side less of it is
+/// on. The depth of the pair is the greater of the two faces' figures.
+///
+/// Two figures are kept, because where a point's foot is matters:
+/// * `over_the_face`: counting only points whose foot is a perpendicular
+///   foot ON the other (trimmed) face. This is the faces themselves running
+///   through each other.
+/// * `counting_beside`: counting every point read, also those beside the
+///   other face (their foot is on its surface past its outline, or the
+///   surface patch ends before them). A face that pierces another right at
+///   its outline has the points of its far side beside the other face, not
+///   over it; dropping them would read that piercing as zero. They are
+///   never dropped: they are what makes a depth UNRESOLVED when the two
+///   figures fall on different sides of the bound.
+///
+/// Each extreme is searched for, not sampled: from the best of a coarse
+/// grid of the facet, by steps that halve [`DEPTH_SEARCH_HALVINGS`] times.
+/// `error` is how far the figures still moved over the last two halvings.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct FaceDepth {
+    over_the_face: f64,
+    counting_beside: f64,
+    error: f64,
+    /// Points of either face read at all (zero: nothing was measured).
+    samples: usize,
+}
+
+/// One point of a face read against the other face's surface.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    signed: f64,
+    /// The foot is a perpendicular foot on the other trimmed face.
+    over: bool,
+}
+
+/// [`FaceDepth`] of every pair of faces among the crossing facet `pairs`
+/// of `mesh`, sorted by face pair; `None` where a crossing cannot be
+/// measured (a face crossing itself, a missing face or surface).
+fn face_depths(
+    model: &BRepModel,
+    mesh: &TriangleMesh,
+    pairs: &[(usize, usize)],
+) -> Option<Vec<((u32, u32), FaceDepth)>> {
+    let _scope = crate::tessellation::surface::MembershipCacheScope::enter(model);
+    let corners = |t: usize| mesh.triangles[t].map(|v| mesh.vertices[v as usize].position);
+    // Every crossing facet read on the coarse grid first: (face pair, own
+    // face, facet, other face, grid figures).
+    let mut read: Vec<((u32, u32), u32, usize, u32, FaceDepth)> = Vec::new();
+    for &(i, j) in pairs {
+        let (fa, fb) = (*mesh.face_map.get(i)?, *mesh.face_map.get(j)?);
+        if fa == fb {
+            return None; // a face folded through itself is not a shallow contact
+        }
+        let key = (fa.min(fb), fa.max(fb));
+        read.push((
+            key,
+            fa,
+            i,
+            fb,
+            facet_extremes(model, fa, &corners(i), fb, false)?,
+        ));
+        read.push((
+            key,
+            fb,
+            j,
+            fa,
+            facet_extremes(model, fb, &corners(j), fa, false)?,
+        ));
+    }
+    // Then, for each pair of faces, the extremes of the facets the grid
+    // found deepest (by either figure) are searched for.
+    let mut by_pair: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (k, entry) in read.iter().enumerate() {
+        by_pair.entry(entry.0).or_default().push(k);
+    }
+    let mut deepest: HashMap<(u32, u32), FaceDepth> = HashMap::new();
+    for (key, members) in by_pair {
+        let mut searched: Vec<usize> = Vec::new();
+        for figure in [
+            (|d: &FaceDepth| d.over_the_face) as fn(&FaceDepth) -> f64,
+            |d: &FaceDepth| d.counting_beside,
+        ] {
+            let mut order = members.clone();
+            order.sort_by(|&x, &y| {
+                figure(&read[y].4)
+                    .partial_cmp(&figure(&read[x].4))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for &k in order.iter().take(DEPTH_SEARCHED_FACETS) {
+                if figure(&read[k].4) > 0.0 && !searched.contains(&k) {
+                    searched.push(k);
+                }
+            }
+        }
+        let slot = deepest.entry(key).or_default();
+        for &k in &members {
+            let (_, own, facet, other, grid) = read[k];
+            let d = if searched.contains(&k) {
+                facet_extremes(model, own, &corners(facet), other, true)?
+            } else {
+                grid
+            };
+            slot.over_the_face = slot.over_the_face.max(d.over_the_face);
+            slot.counting_beside = slot.counting_beside.max(d.counting_beside);
+            slot.error = slot.error.max(d.error);
+            slot.samples += grid.samples;
+        }
+    }
+    let mut out: Vec<((u32, u32), FaceDepth)> = deepest.into_iter().collect();
+    out.sort_by_key(|(faces, _)| *faces);
+    Some(out)
+}
+
+/// The point of face `own` under barycentric `(a, b)` of `facet`, read
+/// against face `other`'s surface; `None` if the lifted point is not on
+/// face `own`, cannot be projected, or is beyond the other surface's patch
+/// by more than [`OFF_PATCH_REACH`].
+fn read_point(
+    model: &BRepModel,
+    own: u32,
+    facet: &[Point3; 3],
+    other: u32,
+    (a, b): (f64, f64),
+) -> Option<Reading> {
+    let tolerance = crate::math::Tolerance::default();
+    let (own_face, other_face) = (model.faces.get(own)?, model.faces.get(other)?);
+    let own_surface = model.surfaces.get(own_face.surface_id)?;
+    let other_surface = model.surfaces.get(other_face.surface_id)?;
+    let on_facet = facet[0] + (facet[1] - facet[0]) * a + (facet[2] - facet[0]) * b;
+    let (u, v) = own_surface.closest_point(&on_facet, tolerance).ok()?;
+    if !crate::tessellation::surface::point_inside_face_uv_scoped(u, v, own_face, model) {
+        return None; // not a point of this face
+    }
+    let p = own_surface.point_at(u, v).ok()?;
+    let (u, v) = other_surface.closest_point(&p, tolerance).ok()?;
+    let (q, n) = (
+        other_surface.point_at(u, v).ok()?,
+        other_surface.normal_at(u, v).ok()?,
+    );
+    let gap = (p - q).magnitude();
+    let signed = (p - q).dot(&n);
+    if !signed.is_finite() {
+        return None;
+    }
+    // A perpendicular foot: the gap is all along the normal.
+    let perpendicular = gap <= 1e-12 || signed.abs() >= 0.999 * gap;
+    if !perpendicular && gap > OFF_PATCH_REACH {
+        return None;
+    }
+    let over = perpendicular
+        && crate::tessellation::surface::point_inside_face_uv_scoped(u, v, other_face, model);
+    Some(Reading { signed, over })
+}
+
+/// The depth figures of the points of face `own` under `facet`, against
+/// face `other` (see [`FaceDepth`]); `None` if a face or surface is missing.
+/// With `search`, each extreme is climbed to from the coarse grid's best;
+/// without, the grid's own figures are returned (error bar zero: nothing
+/// was refined).
+fn facet_extremes(
+    model: &BRepModel,
+    own: u32,
+    facet: &[Point3; 3],
+    other: u32,
+    search: bool,
+) -> Option<FaceDepth> {
+    model.faces.get(own)?;
+    model.faces.get(other)?;
+    let read = |at: (f64, f64)| read_point(model, own, facet, other, at);
+    // The coarse grid: the best start for each of the four extremes
+    // (either side; over the other face only, or anywhere).
+    let mut samples = 0usize;
+    // [positive over, negative over, positive any, negative any]
+    let mut best: [Option<((f64, f64), f64)>; 4] = [None; 4];
+    for i in 0..=DEPTH_SAMPLES {
+        for j in 0..=(DEPTH_SAMPLES - i) {
+            let at = (
+                i as f64 / DEPTH_SAMPLES as f64,
+                j as f64 / DEPTH_SAMPLES as f64,
+            );
+            let Some(r) = read(at) else {
+                continue;
+            };
+            samples += 1;
+            for (k, value) in [
+                r.over.then_some(r.signed),
+                r.over.then_some(-r.signed),
+                Some(r.signed),
+                Some(-r.signed),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Some(value) = value else {
+                    continue;
+                };
+                if best[k].is_none_or(|(_, held)| value > held) {
+                    best[k] = Some((at, value));
+                }
+            }
+        }
+    }
+    // Each extreme searched for from its start.
+    let mut extreme = [(0.0_f64, 0.0_f64); 4]; // (value, error)
+    for k in 0..4 {
+        let Some((start, value)) = best[k] else {
+            continue;
+        };
+        if value <= 0.0 {
+            continue; // no point on this side at all
+        }
+        let objective = |at: (f64, f64)| -> Option<f64> {
+            let r = read(at)?;
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            (k >= 2 || r.over).then_some(sign * r.signed)
+        };
+        extreme[k] = if search {
+            climb(&objective, start, value)
+        } else {
+            (value, 0.0)
+        };
+    }
+    let lesser = |x: (f64, f64), y: (f64, f64)| if x.0 <= y.0 { x } else { y };
+    let (over, beside) = (
+        lesser(extreme[0], extreme[1]),
+        lesser(extreme[2], extreme[3]),
+    );
+    Some(FaceDepth {
+        over_the_face: over.0,
+        counting_beside: beside.0.max(over.0),
+        error: over.1.max(beside.1),
+        samples,
+    })
+}
+
+/// Climb `objective` over a facet's barycentric triangle from `start`
+/// (where it is `value`): try the six neighbours a step away, move to the
+/// best while one is better, halve the step when none is, for
+/// [`DEPTH_SEARCH_HALVINGS`] halvings. Returns the value reached and how
+/// much of it was gained over the last two halvings (the error bar: what a
+/// further refinement might still add).
+fn climb(
+    objective: &dyn Fn((f64, f64)) -> Option<f64>,
+    start: (f64, f64),
+    value: f64,
+) -> (f64, f64) {
+    let (mut at, mut held) = (start, value);
+    let mut step = 1.0 / DEPTH_SAMPLES as f64;
+    let mut at_halving = vec![held];
+    for _ in 0..DEPTH_SEARCH_HALVINGS {
+        step *= 0.5;
+        // At most a few moves per step size: the grid already put the start
+        // within a step of the extreme.
+        for _ in 0..4 {
+            let mut better: Option<((f64, f64), f64)> = None;
+            for (da, db) in [
+                (step, 0.0),
+                (-step, 0.0),
+                (0.0, step),
+                (0.0, -step),
+                (step, -step),
+                (-step, step),
+            ] {
+                let next = (at.0 + da, at.1 + db);
+                if next.0 < 0.0 || next.1 < 0.0 || next.0 + next.1 > 1.0 {
+                    continue;
+                }
+                if let Some(v) = objective(next) {
+                    if v > better.map_or(held, |(_, b)| b) {
+                        better = Some((next, v));
+                    }
+                }
+            }
+            match better {
+                Some((next, v)) => {
+                    at = next;
+                    held = v;
+                }
+                None => break,
+            }
+        }
+        at_halving.push(held);
+    }
+    let two_back = at_halving[at_halving.len().saturating_sub(3)];
+    (held, (held - two_back).max(0.0))
 }
 
 /// [`judge_crossings`]'s verdict alone (kept for the tests of the
@@ -681,16 +1249,9 @@ fn confirm_crossings(
     judge_crossings(model, coarse, pairs, params, tessellate).intersects
 }
 
-/// The faces whose coarse triangles crossed, meshed again at `params` into
-/// one mesh (with its face map); `None` wherever the coarse verdict has to
-/// stand (see [`judge_crossings`]).
-fn finer_mesh_of_crossing_faces(
-    model: &BRepModel,
-    coarse: &TriangleMesh,
-    pairs: &[(usize, usize)],
-    params: &TessellationParams,
-    tessellate: &dyn Fn(u32, &TessellationParams, &EdgeSampleCache, &mut TriangleMesh),
-) -> Option<TriangleMesh> {
+/// The faces the coarse crossing `pairs` involve, sorted; `None` wherever
+/// the coarse verdict has to stand (see [`judge_crossings`]).
+fn crossing_faces(coarse: &TriangleMesh, pairs: &[(usize, usize)]) -> Option<Vec<u32>> {
     // A list that reached the collection cap is TRUNCATED: crossings beyond
     // it were never examined and their faces never re-tested, so clearing the
     // examined ones proves nothing about the rest. The coarse verdict stands.
@@ -700,15 +1261,11 @@ fn finer_mesh_of_crossing_faces(
     let mut faces: Vec<u32> = Vec::new();
     for &(i, j) in pairs {
         for t in [i, j] {
-            match coarse.face_map.get(t) {
-                Some(&f) => {
-                    if !faces.contains(&f) {
-                        faces.push(f);
-                    }
-                }
-                // A crossing triangle that cannot be attributed to a face
-                // cannot be re-tested: the coarse verdict stands.
-                None => return None,
+            // A crossing triangle that cannot be attributed to a face
+            // cannot be re-tested: the coarse verdict stands.
+            let f = *coarse.face_map.get(t)?;
+            if !faces.contains(&f) {
+                faces.push(f);
             }
         }
         if faces.len() > CONFIRM_FACE_BUDGET {
@@ -716,10 +1273,21 @@ fn finer_mesh_of_crossing_faces(
         }
     }
     faces.sort_unstable();
+    Some(faces)
+}
 
+/// `faces` meshed at `params` into one mesh (with its face map); `None` if
+/// a face is missing or meshes to nothing, or the mesh exceeds
+/// [`CONFIRM_TRIANGLE_BUDGET`].
+fn finer_mesh_of_faces(
+    model: &BRepModel,
+    faces: &[u32],
+    params: &TessellationParams,
+    tessellate: &dyn Fn(u32, &TessellationParams, &EdgeSampleCache, &mut TriangleMesh),
+) -> Option<TriangleMesh> {
     let cache = EdgeSampleCache::new(params);
     let mut finer = TriangleMesh::new();
-    for &face_id in &faces {
+    for &face_id in faces {
         model.faces.get(face_id)?;
         let before = finer.triangles.len();
         tessellate(face_id, params, &cache, &mut finer);
