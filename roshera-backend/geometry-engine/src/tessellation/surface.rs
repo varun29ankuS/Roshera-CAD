@@ -3777,6 +3777,12 @@ fn tessellate_spherical_polygon(
             };
             let as_stored = length(&|k| k);
             let as_sorted = length(&|k| order[k]);
+            if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
+                eprintln!(
+                    "[tess] sphere polygon face {}: rim of {m} samples out of loop order, {as_stored:.4} long as stored, {as_sorted:.4} sorted",
+                    face.id
+                );
+            }
             if as_sorted > as_stored * (1.0 + 1e-9) {
                 let mut from_edges = TriangleMesh::new();
                 if super::curved_cdt::tessellate_curved_cdt(
@@ -3830,6 +3836,12 @@ fn tessellate_spherical_polygon(
                         );
                         return true;
                     }
+                }
+                if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
+                    eprintln!(
+                        "[tess] sphere polygon face {}: neither chart meshed it from its edges; the fan stands",
+                        face.id
+                    );
                 }
             }
         }
@@ -3992,33 +4004,44 @@ fn tessellate_spherical_face(
         None => return,
     };
 
+    // `ROSHERA_TESS_TRACE`: which of the paths below meshed the face.
+    let meshed_by = |path: &str| {
+        if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
+            eprintln!("[tess] sphere face {} meshed by the {path} path", face.id);
+        }
+    };
     // Boundary-conforming cap path: a sphere region bounded by a single cut
     // circle welds to its adjoining planar hole and is watertight, unlike the
     // membership-gated grid below. Falls through for untrimmed / multi-loop
     // sphere faces.
     if tessellate_spherical_cap(face, model, surface, _cache, params, mesh) {
+        meshed_by("cap");
         return;
     }
     // Outer arc-loop + cut-circle holes (#88 multi-component poke-through):
     // must run before `central`, which ignores the outer loop and would mesh
     // over the lens region the outer boundary excludes.
     if tessellate_spherical_holed_region(face, model, surface, _cache, params, mesh) {
+        meshed_by("holed region");
         return;
     }
     // Multi-hole central region: sphere minus N caps, grid + boundary-loop
     // stitch to each hole's rim.
     if tessellate_spherical_central(face, model, surface, _cache, params, mesh) {
+        meshed_by("central");
         return;
     }
     // Arc-bounded spherical polygon (a face of a mutually-intersecting cut-circle
     // arrangement — e.g. a corner-poke spherical triangle).
     if tessellate_spherical_polygon(face, model, surface, _cache, params, mesh) {
+        meshed_by("polygon");
         return;
     }
     // Large region bounded by a single small outer arc-loop (sphere minus a small
     // lens — the edge-poke union complement). The centroid fan above rejects it
     // (rim near-antipodal to the centroid); grid + winding membership + rim stitch.
     if tessellate_spherical_large_region(face, model, surface, _cache, params, mesh) {
+        meshed_by("large region");
         return;
     }
 
@@ -4067,6 +4090,7 @@ fn tessellate_spherical_face(
                 for t in &trimmed.triangles {
                     mesh.add_triangle(base + t[0], base + t[1], base + t[2]);
                 }
+                meshed_by("curved-CDT");
                 return;
             }
             Ok(()) => {}
@@ -4082,6 +4106,7 @@ fn tessellate_spherical_face(
 
     // Special handling for poles to avoid degeneracies
     if near_north_pole || near_south_pole {
+        meshed_by("pole grid");
         tessellate_spherical_with_poles(
             face,
             model,
@@ -4097,6 +4122,7 @@ fn tessellate_spherical_face(
             mesh,
         );
     } else {
+        meshed_by("regular grid");
         // Regular grid tessellation for non-polar regions
         tessellate_spherical_regular(
             face, model, surface, u_min, u_max, v_min, v_max, u_steps, v_steps, mesh,
@@ -8324,12 +8350,27 @@ fn tessellate_nurbs_skin_lateral(
     if s_a.len() < 4 || s_b.len() < 4 {
         return false;
     }
-    // Classify v=0 vs v=1 by proximity of each ring's seam point to S(0,0)/S(0,1).
-    let p00 = match surface.point_at(0.0, 0.0) {
+    // The surface's own parameter domain: an imported wall's knots need not
+    // run over [0, 1] (CADGenBench part 126: u over [0, 2 pi]). Rows sampled
+    // at u = i / n then covered one radian of the ring and the rim bands
+    // fanned the whole rim onto it: facets across the part, 90-110 degrees
+    // off the wall.
+    let ((u_lo, u_hi), (v_lo, v_hi)) = surface.parameter_bounds();
+    if !(u_lo.is_finite() && u_hi.is_finite() && v_lo.is_finite() && v_hi.is_finite())
+        || u_hi <= u_lo
+        || v_hi <= v_lo
+    {
+        return false;
+    }
+    let at_u = |fraction: f64| u_lo + (u_hi - u_lo) * fraction;
+    let at_v = |fraction: f64| v_lo + (v_hi - v_lo) * fraction;
+    // Classify the v_lo vs v_hi rim by proximity of each ring's seam point to
+    // S(u_lo, v_lo) / S(u_lo, v_hi).
+    let p00 = match surface.point_at(u_lo, v_lo) {
         Ok(p) => p,
         Err(_) => return false,
     };
-    let p01 = match surface.point_at(0.0, 1.0) {
+    let p01 = match surface.point_at(u_lo, v_hi) {
         Ok(p) => p,
         Err(_) => return false,
     };
@@ -8343,14 +8384,14 @@ fn tessellate_nurbs_skin_lateral(
     let bottom_ring = &bottom_s[..bottom_s.len() - 1];
     let top_ring = &top_s[..top_s.len() - 1];
 
-    // v-resolution: chord-driven along the (curved) seam at u=0.
+    // v-resolution: chord-driven along the (curved) seam at u = u_lo.
     let m_bands = {
         let probe = 32;
         let mut prev = p00;
         let mut length = 0.0;
         for k in 1..=probe {
-            let v = k as f64 / probe as f64;
-            if let Ok(p) = surface.point_at(0.0, v) {
+            let v = at_v(k as f64 / probe as f64);
+            if let Ok(p) = surface.point_at(u_lo, v) {
                 length += (p - prev).magnitude();
                 prev = p;
             }
@@ -8366,7 +8407,7 @@ fn tessellate_nurbs_skin_lateral(
         pts.iter()
             .enumerate()
             .map(|(k, p)| {
-                let u = k as f64 / count as f64;
+                let u = at_u(k as f64 / count as f64);
                 let normal = surface
                     .normal_at(u, v)
                     .map(|nn| nn * orient_sign)
@@ -8381,12 +8422,12 @@ fn tessellate_nurbs_skin_lateral(
     };
 
     let mut rows: Vec<Vec<u32>> = Vec::with_capacity(m_bands + 1);
-    rows.push(push_ring(mesh, bottom_ring, 0.0));
+    rows.push(push_ring(mesh, bottom_ring, v_lo));
     for j in 1..m_bands {
-        let v = j as f64 / m_bands as f64;
+        let v = at_v(j as f64 / m_bands as f64);
         let mut row = Vec::with_capacity(n_u);
         for i in 0..n_u {
-            let u = i as f64 / n_u as f64;
+            let u = at_u(i as f64 / n_u as f64);
             let p = match surface.point_at(u, v) {
                 Ok(p) => p,
                 Err(_) => return false,
@@ -8403,10 +8444,10 @@ fn tessellate_nurbs_skin_lateral(
         }
         rows.push(row);
     }
-    rows.push(push_ring(mesh, top_ring, 1.0));
+    rows.push(push_ring(mesh, top_ring, v_hi));
 
     // The rim rows are the edges' samples (any start, direction and
-    // spacing); the rows between are the surface's own grid from u = 0.
+    // spacing); the rows between are the surface's own grid from u = u_lo.
     let last_band = rows.len() - 2;
     for band in 0..rows.len() - 1 {
         let (lo, hi) = (rows[band].clone(), rows[band + 1].clone());
@@ -16412,5 +16453,183 @@ mod imported_flat_ruled_face_tests {
                 "a facet faces into the solid: {n:?} against outward {outward:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod skin_lateral_domain_tests {
+    //! A closed NURBS wall meshed by the structured skin-lateral grid, whose
+    //! knots do not run over [0, 1]. CADGenBench part 126's two lateral walls
+    //! are periodic NURBS with u over [0, 2 pi]: the grid's interior rows were
+    //! sampled at u = i / n, so they covered one radian of the ring, and the
+    //! rim bands fanned the whole rim onto that radian -- facets 170-205 mm
+    //! long cutting across the part, 90-110 degrees off the wall.
+    use super::tessellate_face;
+    use crate::math::nurbs::NurbsSurface as MathNurbs;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::curve::{Circle, Line, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::GeneralNurbsSurface;
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::edge_cache::EdgeSampleCache;
+    use crate::tessellation::{TessellationParams, TriangleMesh};
+
+    const RADIUS: f64 = 10.0;
+    const HEIGHT: f64 = 20.0;
+
+    /// A radius-10, height-20 cylinder about +Z as an exact rational NURBS
+    /// (nine-point circle in u, a line in v), its u knots running over
+    /// `[0, u_span]`, bounded the way a STEP wall is: the two rim circles
+    /// and the seam line at u = 0, walked twice.
+    fn nurbs_wall(u_span: f64) -> (BRepModel, u32) {
+        let mut model = BRepModel::new();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, w),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, w),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+        ];
+        let control_points: Vec<Vec<Point3>> = ring
+            .iter()
+            .map(|&(x, y, _)| {
+                vec![
+                    Point3::new(RADIUS * x, RADIUS * y, 0.0),
+                    Point3::new(RADIUS * x, RADIUS * y, HEIGHT),
+                ]
+            })
+            .collect();
+        let weights: Vec<Vec<f64>> = ring.iter().map(|&(_, _, w)| vec![w, w]).collect();
+        let knots_u: Vec<f64> = [
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ]
+        .iter()
+        .map(|k| k * u_span)
+        .collect();
+        let nurbs = MathNurbs::new(
+            control_points,
+            weights,
+            knots_u,
+            vec![0.0, 0.0, 1.0, 1.0],
+            2,
+            1,
+        )
+        .expect("nurbs cylinder");
+        let sid = model.surfaces.add(Box::new(GeneralNurbsSurface { nurbs }));
+        let bottom_v = model
+            .vertices
+            .add_unchecked_with_tolerance(RADIUS, 0.0, 0.0, 1e-6);
+        let top_v = model
+            .vertices
+            .add_unchecked_with_tolerance(RADIUS, 0.0, HEIGHT, 1e-6);
+        let circle_edge = |model: &mut BRepModel, z: f64, v: u32| {
+            let circle = Circle::new(Point3::new(0.0, 0.0, z), Vector3::Z, RADIUS).expect("circle");
+            let cid = model.curves.add(Box::new(circle));
+            model.edges.add(Edge::new(
+                0,
+                v,
+                v,
+                cid,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ))
+        };
+        let bottom = circle_edge(&mut model, 0.0, bottom_v);
+        let top = circle_edge(&mut model, HEIGHT, top_v);
+        let seam_curve = model.curves.add(Box::new(Line::new(
+            Point3::new(RADIUS, 0.0, 0.0),
+            Point3::new(RADIUS, 0.0, HEIGHT),
+        )));
+        let seam = model.edges.add(Edge::new(
+            0,
+            bottom_v,
+            top_v,
+            seam_curve,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(bottom, true);
+        lp.add_edge(seam, true);
+        lp.add_edge(top, false);
+        lp.add_edge(seam, false);
+        let lid = model.loops.add(lp);
+        let fid = model
+            .faces
+            .add(Face::new(0, sid, lid, FaceOrientation::Forward));
+        (model, fid)
+    }
+
+    /// Each facet of the wall's mesh against the wall's outward (radial)
+    /// direction at its centroid: the cosine of the angle between them.
+    fn facings(mesh: &TriangleMesh) -> Vec<f64> {
+        mesh.triangles
+            .iter()
+            .filter_map(|t| {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+                let n = (b - a).cross(&(c - a)).normalize().ok()?;
+                let radial = Vector3::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, 0.0)
+                    .normalize()
+                    .ok()?;
+                Some(n.dot(&radial))
+            })
+            .collect()
+    }
+
+    /// The wall with knots over [0, 2 pi], as part 126's walls are: every
+    /// facet lies on the wall, facing out of it.
+    #[test]
+    fn a_wall_with_knots_over_two_pi_meshes_round_its_whole_ring() {
+        let (model, fid) = nurbs_wall(std::f64::consts::TAU);
+        let face = model.faces.get(fid).expect("face");
+        let params = TessellationParams {
+            max_edge_length: 2.0,
+            max_angle_deviation: 0.1,
+            chord_tolerance: 0.01,
+            min_segments: 3,
+            max_segments: 100,
+        };
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the wall meshes");
+        let facings = facings(&mesh);
+        let off: Vec<f64> = facings.iter().copied().filter(|&f| f < 0.9).collect();
+        assert!(
+            off.is_empty(),
+            "{} of {} facets stand more than 25 degrees off the wall: {:?}",
+            off.len(),
+            facings.len(),
+            off.iter().take(8).collect::<Vec<_>>()
+        );
+    }
+
+    /// The same wall with knots over [0, 1] (the domain the grid assumed)
+    /// meshes the same way.
+    #[test]
+    fn a_wall_with_unit_knots_still_meshes_round_its_whole_ring() {
+        let (model, fid) = nurbs_wall(1.0);
+        let face = model.faces.get(fid).expect("face");
+        let params = TessellationParams {
+            max_edge_length: 2.0,
+            max_angle_deviation: 0.1,
+            chord_tolerance: 0.01,
+            min_segments: 3,
+            max_segments: 100,
+        };
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the wall meshes");
+        let off = facings(&mesh).into_iter().filter(|&f| f < 0.9).count();
+        assert_eq!(off, 0, "every facet lies on the wall");
     }
 }

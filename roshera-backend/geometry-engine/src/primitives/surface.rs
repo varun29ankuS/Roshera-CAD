@@ -5958,9 +5958,10 @@ impl Surface for SurfaceOfRevolution {
         // `side` is +1 for the reference half-plane and -1 for the one across
         // the axis; the result is the profile parameter and how far the
         // profile is from the rotated-back query there.
-        let project_on_side = |side: f64| -> (f64, f64) {
-            let target =
-                self.axis_origin + self.axis_direction * height + ref_dir * (side * radius);
+        // The query turned onto the meridian half-plane `dir`, projected onto
+        // the profile curve.
+        let project_on_meridian = |dir: Vector3| -> (f64, f64) {
+            let target = self.axis_origin + self.axis_direction * height + dir * radius;
             if let Ok((u, _)) = self.profile_curve.closest_point(&target, _tolerance) {
                 let u = u.clamp(0.0, 1.0);
                 if let Ok(on_profile) = self.profile_curve.point_at(u) {
@@ -5982,6 +5983,7 @@ impl Surface for SurfaceOfRevolution {
             }
             (best_u, best_dist)
         };
+        let project_on_side = |side: f64| -> (f64, f64) { project_on_meridian(ref_dir * side) };
         let (near_u, near_dist) = project_on_side(1.0);
 
         // A profile that crosses the axis has points on BOTH sides of it, and
@@ -6010,6 +6012,82 @@ impl Surface for SurfaceOfRevolution {
             (near_u, v)
         };
 
+        // `point_at` turns each profile point about the axis from ITS OWN
+        // azimuth (`evaluate_full`), so the turn is measured from the
+        // azimuth of the profile point the query lies on. For a profile in
+        // one meridian plane that is the reference meridian (or the one
+        // across the axis, half a turn round, as chosen above) and nothing
+        // below changes. A profile that twists about the axis -- an
+        // imported SURFACE_OF_REVOLUTION may sweep any curve (CADGenBench
+        // part 249) -- was measured from its start's azimuth instead, and
+        // the projection came back up to its twist round the axis: the
+        // face's boundary was charted 2 mm from where it lies and its mesh
+        // folded there. On such a profile the projection above (in 3D, onto
+        // the reference meridian) is only a start: the profile point the
+        // query lies on is the one at its height and radius -- the distance
+        // in the meridian half-plane, which does not depend on azimuth -- so
+        // that is solved for from there (Gauss-Newton on `(h(u), r(u))`),
+        // and the turn is measured from that point's own azimuth.
+        let meridian_of = |u: f64| -> Option<(f64, f64, Vector3)> {
+            let p = self.profile_curve.point_at(u).ok()?;
+            Some(self.decompose_profile_point(p))
+        };
+        let off_axis = |r: f64| r > 1e-12 * (1.0 + radius);
+        let (mut best_u, mut v) = (best_u, v);
+        let twisted = meridian_of(best_u)
+            .is_some_and(|(_, r, dir)| off_axis(r) && dir.dot(&ref_dir).abs() < 1.0 - 1e-12);
+        if twisted && radius > 1e-15 {
+            let dir_q = radial * (1.0 / radius);
+            const MERIDIAN_STEPS: usize = 32;
+            const STEP: f64 = 1e-7;
+            let miss = |u: f64| {
+                meridian_of(u)
+                    .map(|(h, r, _)| ((h - height).hypot(r - radius), h - height, r - radius))
+            };
+            for _ in 0..MERIDIAN_STEPS {
+                let Some((err, eh, er)) = miss(best_u) else {
+                    break;
+                };
+                if err <= 1e-12 * (1.0 + radius) {
+                    break;
+                }
+                let (ua, ub) = ((best_u - STEP).max(0.0), (best_u + STEP).min(1.0));
+                let (Some((ha, ra, _)), Some((hb, rb, _))) = (meridian_of(ua), meridian_of(ub))
+                else {
+                    break;
+                };
+                let (dh, dr) = ((hb - ha) / (ub - ua), (rb - ra) / (ub - ua));
+                let g2 = dh * dh + dr * dr;
+                if !(g2 > 0.0) {
+                    break;
+                }
+                let mut du = -(eh * dh + er * dr) / g2;
+                let mut accepted = None;
+                for _ in 0..12 {
+                    let next = (best_u + du).clamp(0.0, 1.0);
+                    if miss(next).is_some_and(|(e, _, _)| e < err) {
+                        accepted = Some(next);
+                        break;
+                    }
+                    du *= 0.5;
+                }
+                let Some(next) = accepted else {
+                    break;
+                };
+                let settled = (next - best_u).abs() <= 1e-15;
+                best_u = next;
+                if settled {
+                    break;
+                }
+            }
+            if let Some((_, r, dir_u)) = meridian_of(best_u) {
+                if off_axis(r) {
+                    let binormal = self.axis_direction.cross(&dir_u);
+                    let turn = dir_q.dot(&binormal).atan2(dir_q.dot(&dir_u));
+                    v = turn.rem_euclid(std::f64::consts::TAU);
+                }
+            }
+        }
         Ok((best_u, v.clamp(0.0, self.angle)))
     }
 

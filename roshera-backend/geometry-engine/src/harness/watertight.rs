@@ -951,14 +951,31 @@ fn facet_footpoint(
         }
         _ => previous,
     };
-    if let Some(seed) = seed {
-        if let Ok(uv) = surface.closest_point_near(centroid, seed, tol) {
-            if is_footpoint(surface, centroid, uv, reach) {
-                return Some(uv);
-            }
+    let local = seed.and_then(|seed| surface.closest_point_near(centroid, seed, tol).ok());
+    if let Some(uv) = local {
+        if is_footpoint(surface, centroid, uv, reach) {
+            return Some(uv);
         }
     }
-    surface.closest_point(centroid, tol).ok()
+    let global = surface.closest_point(centroid, tol).ok()?;
+    // The footpoint is the NEAREST surface point, and the global search finds
+    // it from a grid of seeds, so it can settle farther away than the local
+    // answer it was asked to check. Beside a patch edge where the
+    // parametrisation folds back on itself it settled on the edge row, a
+    // hundred times farther than the local answer, and the normal there is
+    // the fold's, turned over (CADGenBench part 241: 42 facets lying on
+    // their surface judged off it, and an inverted one would have passed).
+    // A local answer within reach that lands nearer than the global one is
+    // the better footpoint; one beyond reach is a wrong branch, as before.
+    let miss = |uv: (f64, f64)| {
+        surface
+            .point_at(uv.0, uv.1)
+            .map_or(f64::INFINITY, |q| q.distance(centroid))
+    };
+    Some(match local {
+        Some(near) if miss(near) <= reach && miss(near) < miss(global) => near,
+        _ => global,
+    })
 }
 
 /// Is `uv` a footpoint of `p` within `reach`: the surface point there is
@@ -2309,6 +2326,168 @@ mod sub_tolerance_facet_tests {
         let (mesh, normals) = mesh_with_inverted(1.0);
         let q =
             tessellation_quality_with_normals(&BRepModel::new(), &mesh, &normals).expect("quality");
+        assert_eq!(q.off_surface_facets, 1, "{q:?}");
+        assert!(!q.clean, "{q:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod footpoint_choice_tests {
+    //! A facet is judged against the surface normal at the FOOTPOINT of its
+    //! centroid: the surface point nearest it. CADGenBench part 241's NURBS
+    //! blends fold back on themselves in a strip 0.01 mm wide along one edge
+    //! (`du x dv` changes sign 0.0002 in from `v = 0`), so the normal in that
+    //! strip is turned over. The local footpoint search from a facet's own
+    //! parameters landed 1e-5 mm from the centroid of a facet lying on the
+    //! surface, but a hair short of the 1e-6 orthogonality test, so the
+    //! global search ran -- and settled on the folded edge row, 0.002 mm
+    //! away, 100 times farther. Its turned-over normal was taken, and 42
+    //! facets lying on their surface were counted as off it.
+    use super::{facet_true_normals, tessellation_quality_with_normals};
+    use crate::math::{MathResult, Matrix4, Point3, Tolerance, Vector3};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::surface::{
+        OffsetSurface, Plane, Surface, SurfaceIntersectionResult, SurfacePoint, SurfaceType,
+    };
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::{MeshVertex, TriangleMesh};
+
+    /// Width of the folded strip along `v = 0`.
+    const HEM: f64 = 1e-3;
+
+    /// How far short of the footpoint the local search stops (mm): near, but
+    /// the miss lies along the surface, not normal to it.
+    const SHORT: f64 = 1e-5;
+
+    /// The plane z = 0, `(u, v) -> (u, v, 0)`, folded back along its `v = 0`
+    /// edge: below `v = HEM` its normal is turned over. Its footpoint
+    /// searches behave as part 241's did: the local one stops `SHORT` past
+    /// the footpoint along `v`, the global one lands on the edge row `v = 0`.
+    #[derive(Debug)]
+    struct Hemmed {
+        plane: Plane,
+    }
+
+    impl Surface for Hemmed {
+        fn surface_type(&self) -> SurfaceType {
+            self.plane.surface_type()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn Surface> {
+            Box::new(Hemmed {
+                plane: self.plane.clone(),
+            })
+        }
+        fn evaluate_full(&self, u: f64, v: f64) -> MathResult<SurfacePoint> {
+            let mut sp = self.plane.evaluate_full(u, v)?;
+            sp.normal = self.normal_at(u, v)?;
+            Ok(sp)
+        }
+        fn point_at(&self, u: f64, v: f64) -> MathResult<Point3> {
+            self.plane.point_at(u, v)
+        }
+        fn normal_at(&self, _u: f64, v: f64) -> MathResult<Vector3> {
+            Ok(if v < HEM { -Vector3::Z } else { Vector3::Z })
+        }
+        fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
+            ((0.0, 10.0), (0.0, 10.0))
+        }
+        fn is_closed_u(&self) -> bool {
+            false
+        }
+        fn is_closed_v(&self) -> bool {
+            false
+        }
+        fn transform(&self, matrix: &Matrix4) -> Box<dyn Surface> {
+            self.plane.transform(matrix)
+        }
+        fn type_name(&self) -> &'static str {
+            "NurbsSurface"
+        }
+        fn closest_point(&self, point: &Point3, _tolerance: Tolerance) -> MathResult<(f64, f64)> {
+            Ok((point.x, 0.0))
+        }
+        fn closest_point_near(
+            &self,
+            point: &Point3,
+            _seed: (f64, f64),
+            _tolerance: Tolerance,
+        ) -> MathResult<(f64, f64)> {
+            Ok((point.x, point.y + SHORT))
+        }
+        fn offset(&self, distance: f64) -> Box<dyn Surface> {
+            self.plane.offset(distance)
+        }
+        fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
+            self.plane.offset_exact(distance, tolerance)
+        }
+        fn offset_variable(
+            &self,
+            distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
+            tolerance: Tolerance,
+        ) -> MathResult<Box<dyn Surface>> {
+            self.plane.offset_variable(distance_fn, tolerance)
+        }
+        fn intersect(
+            &self,
+            other: &dyn Surface,
+            tolerance: Tolerance,
+        ) -> Vec<SurfaceIntersectionResult> {
+            self.plane.intersect(other, tolerance)
+        }
+    }
+
+    /// One facet on the hemmed plane, clear of the hem, with these corners
+    /// (in the plane, so `(x, y)` is also its `(u, v)`), as a mesher emits it:
+    /// each vertex carries its parameters.
+    fn one_facet(corners: [(f64, f64); 3]) -> (BRepModel, TriangleMesh) {
+        let mut model = BRepModel::new();
+        let surface = model.surfaces.add(Box::new(Hemmed {
+            plane: Plane::xy(0.0),
+        }));
+        let face = model
+            .faces
+            .add(Face::new(0, surface, 0, FaceOrientation::Forward));
+        let mut mesh = TriangleMesh::new();
+        let ids: Vec<u32> = corners
+            .iter()
+            .map(|&(x, y)| {
+                mesh.add_vertex(MeshVertex {
+                    position: Point3::new(x, y, 0.0),
+                    normal: Vector3::Z,
+                    uv: Some((x, y)),
+                })
+            })
+            .collect();
+        mesh.add_triangle(ids[0], ids[1], ids[2]);
+        mesh.face_map.push(face);
+        (model, mesh)
+    }
+
+    /// A facet lying on the surface, wound with its normal, 0.3 mm and more
+    /// from the hem: the local footpoint is 1e-5 mm off, the global one
+    /// 0.6 mm off on the hem. It is judged at the nearer, and agrees.
+    #[test]
+    fn a_facet_is_judged_at_the_nearer_footpoint() {
+        let (model, mesh) = one_facet([(0.0, 0.3), (1.0, 0.3), (0.5, 1.2)]);
+        let q =
+            tessellation_quality_with_normals(&model, &mesh, &facet_true_normals(&model, &mesh))
+                .expect("quality");
+        assert_eq!(q.off_surface_facets, 0, "{q:?}");
+        assert!(q.clean, "{q:?}");
+    }
+
+    /// The same facet wound against the surface is turned over at its
+    /// nearest footpoint too: still a defect.
+    #[test]
+    fn a_facet_turned_against_its_nearest_footpoint_still_fails() {
+        let (model, mesh) = one_facet([(0.0, 0.3), (0.5, 1.2), (1.0, 0.3)]);
+        let q =
+            tessellation_quality_with_normals(&model, &mesh, &facet_true_normals(&model, &mesh))
+                .expect("quality");
         assert_eq!(q.off_surface_facets, 1, "{q:?}");
         assert!(!q.clean, "{q:?}");
     }

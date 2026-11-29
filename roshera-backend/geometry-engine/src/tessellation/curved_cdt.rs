@@ -4767,7 +4767,17 @@ pub(crate) fn tessellate_curved_cdt(
     };
     let mut kept_turned = turned;
     let mut chosen = native;
-    if turned > 0 {
+    // A native mesh with no facet turned can still have facets standing on
+    // edge to the band: a needle long round the ring whose chord sags
+    // deeper into the tube than the needle is wide (CADGenBench part 249:
+    // R 135 / r 1, facets 8.7 by 0.05 mm, 88-91 degrees off the surface).
+    // Chord error, corner normals and chart shape all pass such a facet;
+    // the rescaled chart, whose triangles are not needles on the surface,
+    // does not make it. So such a band is meshed again in that chart as
+    // well, and that mesh kept only if it too has no facet turned and has
+    // fewer standing.
+    let standing = attempt.standing;
+    if turned > 0 || standing > 0 {
         if let (Some((mut outer, mut inners)), Some(chart)) =
             (rescaled, ScaledChart::for_face(surface, &all_uv, true))
         {
@@ -4797,7 +4807,9 @@ pub(crate) fn tessellate_curved_cdt(
                 bbox,
                 &mut scaled_attempt,
             ) {
-                if turned_scaled < turned {
+                let fewer_standing =
+                    turned == 0 && turned_scaled == 0 && scaled_attempt.standing < standing;
+                if turned_scaled < turned || fewer_standing {
                     chosen = scaled;
                     kept_turned = turned_scaled;
                     attempt = scaled_attempt;
@@ -5059,6 +5071,10 @@ fn turned_boundary_facets<S: MeshChart + ?Sized>(
 struct ChartAttempt {
     /// The boundary segments that failed the mesh as emitted.
     clashes: Vec<Vec<[Point3; 2]>>,
+    /// Facets of the mesh as emitted that face their surface less squarely
+    /// than [`FLIPPED_FACET_MIN_FACING`] -- standing more than 60 degrees off
+    /// it, the turned ones included.
+    standing: usize,
     /// The same vertices re-divided by [`flip_edges_under_turned_facets`],
     /// present only when that leaves fewer facets turned.
     swapped: Option<SwappedMesh>,
@@ -5086,7 +5102,9 @@ fn settle_attempt(
     outcome: Result<usize, CurvedCdtError>,
     attempt: ChartAttempt,
 ) -> Result<(), CurvedCdtError> {
-    let ChartAttempt { clashes, swapped } = attempt;
+    let ChartAttempt {
+        clashes, swapped, ..
+    } = attempt;
     let (outcome, clashes) = match (outcome, swapped) {
         (Ok(turned), Some(better)) if turned > 0 && better.turned < turned => {
             mesh.triangles.truncate(triangle_base);
@@ -5240,6 +5258,22 @@ fn mesh_in_chart<S: MeshChart + ?Sized>(
     //   (chart_sign == -1) ∧ (orientation Backward) → keep (a,b,c)
     //   otherwise                                   → swap to (a,c,b)
     let keep_winding = (chart_sign == 1) == face.orientation.is_forward();
+    attempt.standing = final_triangles
+        .iter()
+        .filter(|&&tri| {
+            facet_facing(
+                tri,
+                &final_pts2d,
+                &outer,
+                &inners,
+                surface,
+                face,
+                chart_sign,
+                &mut cache,
+            )
+            .is_some_and(|facing| facing < FLIPPED_FACET_MIN_FACING)
+        })
+        .count();
     if turned > 0 {
         attempt.clashes.extend(turned_boundary_facets(
             &final_triangles,
@@ -7992,6 +8026,180 @@ mod turned_facet_tests {
                 .count(),
             0,
             "every facet refers to a point that is there"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod standing_facet_tests {
+    //! A thin torus band meshed in its native chart, where a unit of `u` is
+    //! a hundred and more times longer on the surface than a unit of `v`
+    //! (CADGenBench part 249: ring radius 135, tube radius 1). Delaunay
+    //! makes triangles that are well shaped in the chart, which are needles
+    //! on the surface; where a needle is long round the ring and narrow
+    //! across the tube, the chord round the ring sags farther into the tube
+    //! than the needle is wide, and the facet stands on edge to the surface
+    //! (part 249: 8.7 mm by 0.05 mm, 88-91 degrees off its surface). Chord
+    //! error, corner normals and the chart's own triangle shape all pass
+    //! such a facet; only its facing shows it.
+    use super::*;
+    use crate::primitives::curve::{Arc, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::Torus;
+    use crate::primitives::topology_builder::BRepModel;
+
+    const BIG: f64 = 135.0;
+    const SMALL: f64 = 1.0;
+
+    /// A fillet quarter of the torus running `sweep` radians round the ring:
+    /// round the ring at the outer equator (radius BIG + SMALL, z = 0),
+    /// across the tube at ring angle `sweep`, back round the ring along the
+    /// top of the tube (radius BIG, z = SMALL), back across the tube at ring
+    /// angle 0.
+    fn quarter_band(sweep: f64) -> (BRepModel, u32) {
+        let mut m = BRepModel::new();
+        let (c, s) = (sweep.cos(), sweep.sin());
+        let outer = BIG + SMALL;
+        let a = m.vertices.add(outer, 0.0, 0.0);
+        let b = m.vertices.add(outer * c, outer * s, 0.0);
+        let cc = m.vertices.add(BIG * c, BIG * s, SMALL);
+        let d = m.vertices.add(BIG, 0.0, SMALL);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let arc_edge = |m: &mut BRepModel,
+                        sweep: f64,
+                        centre: Point3,
+                        normal: Vector3,
+                        x_axis: Vector3,
+                        r: f64,
+                        from: u32,
+                        to: u32| {
+            let arc = Arc::with_x_axis(centre, normal, x_axis, r, 0.0, sweep).expect("arc");
+            let cid = m.curves.add(Box::new(arc));
+            m.edges.add(Edge::new(
+                0,
+                from,
+                to,
+                cid,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ))
+        };
+        let p = Point3::new;
+        let radial = Vector3::new(c, s, 0.0);
+        let e0 = arc_edge(
+            &mut m,
+            sweep,
+            p(0.0, 0.0, 0.0),
+            Vector3::Z,
+            Vector3::X,
+            outer,
+            a,
+            b,
+        );
+        let e1 = arc_edge(
+            &mut m,
+            quarter,
+            p(BIG * c, BIG * s, 0.0),
+            Vector3::new(s, -c, 0.0),
+            radial,
+            SMALL,
+            b,
+            cc,
+        );
+        let e2 = arc_edge(
+            &mut m,
+            sweep,
+            p(0.0, 0.0, SMALL),
+            Vector3::Z,
+            Vector3::X,
+            BIG,
+            d,
+            cc,
+        );
+        let e3 = arc_edge(
+            &mut m,
+            quarter,
+            p(BIG, 0.0, 0.0),
+            -Vector3::Y,
+            Vector3::X,
+            SMALL,
+            a,
+            d,
+        );
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(e0, true);
+        lp.add_edge(e1, true);
+        lp.add_edge(e2, false);
+        lp.add_edge(e3, false);
+        let lid = m.loops.add(lp);
+        let torus = Torus::new(Point3::ZERO, Vector3::Z, BIG, SMALL).expect("torus");
+        let sid = m.surfaces.add(Box::new(torus));
+        let fid = m
+            .faces
+            .add(Face::new(0, sid, lid, FaceOrientation::Forward));
+        (m, fid)
+    }
+
+    /// The facets of `mesh` standing more than 60 degrees off the torus
+    /// (turned ones included), judged at the footpoint of each centroid.
+    fn standing_facets(mesh: &TriangleMesh) -> Vec<(f64, [(f64, f64); 3])> {
+        let torus = Torus::new(Point3::ZERO, Vector3::Z, BIG, SMALL).expect("torus");
+        let tol = Tolerance::default();
+        mesh.triangles
+            .iter()
+            .filter_map(|tri| {
+                let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].position);
+                let n = (b - a).cross(&(c - a)).normalize().ok()?;
+                let centre = Point3::new(
+                    (a.x + b.x + c.x) / 3.0,
+                    (a.y + b.y + c.y) / 3.0,
+                    (a.z + b.z + c.z) / 3.0,
+                );
+                let (u, v) = torus.closest_point(&centre, tol).ok()?;
+                let facing = n.dot(&torus.normal_at(u, v).ok()?);
+                let uv = |p: Point3| torus.closest_point(&p, tol).unwrap_or((f64::NAN, f64::NAN));
+                (facing < FLIPPED_FACET_MIN_FACING)
+                    .then(|| (facing.acos().to_degrees(), [uv(a), uv(b), uv(c)]))
+            })
+            .collect()
+    }
+
+    /// Part 249's band, at the parameters its 580 mm part is meshed with
+    /// (chord and edge cap floored to the part's size): no facet of it may
+    /// stand on edge to the surface -- within 15 degrees of perpendicular to
+    /// it. Meshed in the native chart, 121 of its facets stood more than 60
+    /// degrees off, up to 89. What the rescaled chart leaves past 60 degrees
+    /// (three, 60.4-60.7) are slivers of the other kind: a point 0.002 mm
+    /// inside the rim, under a 2.9 mm rim chord (CADGenBench part 142); they
+    /// still face the surface.
+    #[test]
+    fn a_thin_torus_band_has_no_facet_standing_on_edge() {
+        let (model, fid) = quarter_band(1.8);
+        let face = model.faces.get(fid).expect("face");
+        let surface = model.surfaces.get(face.surface_id).expect("surface");
+        let params = TessellationParams {
+            max_edge_length: 2.9,
+            max_angle_deviation: 0.1,
+            chord_tolerance: 0.29,
+            min_segments: 3,
+            max_segments: 100,
+        };
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_curved_cdt(surface, face, &model, &params, &cache, &mut mesh)
+            .expect("the band meshes");
+        assert!(!mesh.triangles.is_empty(), "the band meshes");
+        let standing = standing_facets(&mesh);
+        let on_edge: Vec<_> = standing.iter().filter(|(deg, _)| *deg > 75.0).collect();
+        assert!(
+            on_edge.is_empty(),
+            "{} of {} facets stand on edge to the band ({} more than 60 degrees off): {on_edge:?}",
+            on_edge.len(),
+            mesh.triangles.len(),
+            standing.len()
         );
     }
 }

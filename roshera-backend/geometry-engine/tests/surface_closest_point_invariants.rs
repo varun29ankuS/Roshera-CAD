@@ -166,3 +166,47 @@ macro_rules! torus_roundtrip_test {
 torus_roundtrip_test!(torus_rt_z_4_1, 0.0, 0.0, 1.0, 4.0, 1.0);
 torus_roundtrip_test!(torus_rt_z_5_2, 0.0, 0.0, 1.0, 5.0, 2.0);
 torus_roundtrip_test!(torus_rt_x_3_1, 1.0, 0.0, 0.0, 3.0, 1.0);
+
+// =====================================================================
+// Surface of revolution.
+// =====================================================================
+
+/// A surface of revolution whose profile does NOT lie in one meridian plane
+/// (an imported SURFACE_OF_REVOLUTION may sweep any curve; CADGenBench part
+/// 249's twists about its axis): here a straight line from radius 10 at
+/// azimuth 0 to radius 10 at azimuth 0.6 rad, 5 up -- a hyperboloid of one
+/// sheet. `point_at` turns each profile point from ITS OWN azimuth; the
+/// projection measured the turn from the profile's start, so on this surface
+/// it came back up to 0.6 rad round the axis (6 mm on part 249's 2.3 mm
+/// misses), and the face's boundary was charted where it is not.
+#[test]
+fn revolution_of_a_profile_off_one_meridian_plane_round_trips() {
+    use geometry_engine::primitives::curve::Line;
+    use geometry_engine::primitives::surface::SurfaceOfRevolution;
+    let (c, s) = (0.6f64.cos(), 0.6f64.sin());
+    let profile = Line::new(pt(10.0, 0.0, 0.0), pt(10.0 * c, 10.0 * s, 5.0));
+    let rev = SurfaceOfRevolution::new(
+        pt(0.0, 0.0, 0.0),
+        vc(0.0, 0.0, 1.0),
+        Box::new(profile),
+        std::f64::consts::TAU,
+    )
+    .expect("revolution");
+    assert_roundtrip(&rev, (0.0, 1.0), (0.0, 1.0), "skew revolution");
+}
+
+/// The same with a profile in one meridian plane: unchanged.
+#[test]
+fn revolution_of_a_planar_profile_round_trips() {
+    use geometry_engine::primitives::curve::Line;
+    use geometry_engine::primitives::surface::SurfaceOfRevolution;
+    let profile = Line::new(pt(10.0, 0.0, 0.0), pt(6.0, 0.0, 5.0));
+    let rev = SurfaceOfRevolution::new(
+        pt(0.0, 0.0, 0.0),
+        vc(0.0, 0.0, 1.0),
+        Box::new(profile),
+        std::f64::consts::TAU,
+    )
+    .expect("revolution");
+    assert_roundtrip(&rev, (0.0, 1.0), (0.0, 1.0), "planar revolution");
+}
