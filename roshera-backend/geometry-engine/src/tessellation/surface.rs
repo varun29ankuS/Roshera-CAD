@@ -890,23 +890,25 @@ fn tessellate_planar_face(
         // can point inward — flipping the disk and breaking the weld with the
         // adjoining curved face. A true `Plane` surface has a reliable constant
         // normal, so align Newell to it before applying the orientation sign.
-        // (RuledSurface-planar faces keep the Newell-only path — their
-        // analytic normal at a UV midpoint is the unreliable one.)
         if surface.type_name() == "Plane" {
             if let Ok(eval) = surface.evaluate_full(0.0, 0.0) {
                 if n.dot(&eval.normal) < 0.0 {
                     n = -n;
                 }
             }
-        } else if surface.type_name() == "SurfaceOfRevolution" {
-            // A nearly flat patch of a revolution lands here too, and the
-            // loop of an IMPORTED face is wound about the face's OUTWARD
-            // normal, not the surface's: Newell times the sense then turns
-            // every Backward patch inside out (five faces of CADGenBench
-            // part 127, against all their neighbours). Align Newell to the
+        } else {
+            // Any other surface reaching the flat mesher (a flat
+            // `RuledSurface` extrusion wall, a nearly flat patch of a
+            // revolution): the loop of an IMPORTED face is wound about the
+            // face's OUTWARD normal, not the surface's, so Newell times the
+            // sense turns every Backward face inside out (five revolution
+            // faces of CADGenBench part 127 and eight flat ruled walls of
+            // part 211, against all their neighbours). Align Newell to the
             // surface's own normal where the loop actually is -- the mean
             // over the loop's samples, each projected onto the surface, not
-            // a parameter midpoint -- before applying the sense.
+            // a parameter midpoint (which, on a polyline-ruled wall, can land
+            // in another segment) -- before applying the sense. When no
+            // sample projects, the sum is zero and Newell stands.
             let outer = &all_vertices[outer_start..outer_end];
             let stride = (outer.len() / 32).max(1);
             let surface_side = outer
@@ -4038,6 +4040,45 @@ fn tessellate_spherical_face(
     let radius = estimate_sphere_radius(surface).max(crate::math::constants::EPSILON);
     let u_steps = arc_steps_for_quality(u_span, radius, params);
     let v_steps = arc_steps_for_quality(v_span, radius, params);
+
+    // A trimmed patch clear of both poles that no sphere mesher above takes
+    // (e.g. an imported band whose rims are `Arc` chains rather than single
+    // `Circle`s, with no boolean apex hint): mesh it from its edges through
+    // curved-CDT, whose boundary is the edges' cached samples, so it welds to
+    // the faces across those edges. The membership-gated grid below keeps
+    // grid points NEAR the rim instead, and its boundary meets nothing
+    // (CADGenBench part 208: 928 and 1478 open mesh edges per sphere face).
+    // Pole regions keep the grid paths: a loop around a pole does not close
+    // in the (u, v) chart. On refusal the grid below is the fallback, as
+    // before.
+    if !(near_north_pole || near_south_pole) && face_has_a_trim_edge(face, model) {
+        let mut trimmed = TriangleMesh::new();
+        match super::curved_cdt::tessellate_curved_cdt(
+            surface,
+            face,
+            model,
+            params,
+            _cache,
+            &mut trimmed,
+        ) {
+            Ok(()) if !trimmed.triangles.is_empty() => {
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.extend(trimmed.vertices.iter().copied());
+                for t in &trimmed.triangles {
+                    mesh.add_triangle(base + t[0], base + t[1], base + t[2]);
+                }
+                return;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "curved_cdt refused trimmed sphere face {:?}: {:?}; falling back to the grid",
+                    face.id,
+                    e
+                );
+            }
+        }
+    }
 
     // Special handling for poles to avoid degeneracies
     if near_north_pole || near_south_pole {
@@ -15309,10 +15350,14 @@ mod face_membership_cost_tests {
         let per_trim = projections.swap(0, Ordering::Relaxed);
         assert!(per_trim > 0, "the trim is projected through closest_point");
 
-        let params = TessellationParams::default();
-        let cache = EdgeSampleCache::new(&params);
+        // The membership-gated grid itself (a trimmed patch clear of the
+        // poles now meshes from its edges through curved-CDT first; the grid
+        // is its fallback, and the path whose cost this test guards).
         let mut mesh = TriangleMesh::new();
-        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        let surface = model.surfaces.get(surface_id).expect("surface");
+        let (u0, u1, v0, v1) = get_face_parameter_bounds(&face, &model);
+        projections.store(0, Ordering::Relaxed);
+        tessellate_spherical_regular(&face, &model, surface, u0, u1, v0, v1, 0, 0, &mut mesh);
         let used = projections.load(Ordering::Relaxed);
         assert!(!mesh.triangles.is_empty(), "the patch meshes");
         assert!(
@@ -16135,5 +16180,237 @@ mod torus_patch_tests {
         }
         let sides: usize = side_counts.iter().map(|c| c - 1).sum();
         assert_eq!(boundary, sides, "the boundary is exactly the four sides");
+    }
+}
+
+#[cfg(test)]
+mod sphere_trimmed_band_tests {
+    use super::*;
+    use crate::primitives::curve::{Arc as ArcCurve, Curve, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::Sphere;
+    use std::collections::HashMap;
+
+    /// A circle on the r = 10 sphere in the plane `x = h`, split into two
+    /// `Arc` edges (not one `Circle`): returns the two edge ids.
+    fn split_rim(model: &mut BRepModel, h: f64) -> [u32; 2] {
+        let rho = (100.0 - h * h).sqrt();
+        let c = Point3::new(h, 0.0, 0.0);
+        let a = ArcCurve::new(c, Vector3::X, rho, 0.0, std::f64::consts::PI).expect("arc");
+        let b = ArcCurve::new(
+            c,
+            Vector3::X,
+            rho,
+            std::f64::consts::PI,
+            std::f64::consts::PI,
+        )
+        .expect("arc");
+        let p0 = a.point_at(0.0).expect("p0");
+        let p1 = a.point_at(1.0).expect("p1");
+        let v0 = model.vertices.add(p0.x, p0.y, p0.z);
+        let v1 = model.vertices.add(p1.x, p1.y, p1.z);
+        let ca = model.curves.add(Box::new(a));
+        let cb = model.curves.add(Box::new(b));
+        let ea = model.edges.add(Edge::new(
+            0,
+            v0,
+            v1,
+            ca,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        let eb = model.edges.add(Edge::new(
+            0,
+            v1,
+            v0,
+            cb,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        [ea, eb]
+    }
+
+    /// CADGenBench part 208's sphere faces, in miniature: a spherical band
+    /// clear of both poles and straddling the chart's `u = 0` seam, whose
+    /// outer and inner boundaries are each a circle split into two `Arc`
+    /// edges. Every special sphere mesher declines it (the rims are not
+    /// single `Circle`s and an imported face carries no apex hint), so it
+    /// reached the membership-gated lat-long grid, whose boundary is grid
+    /// points near the rim rather than the rim's own cached samples: the
+    /// neighbours that share those edges had nothing to weld to (928 and
+    /// 1478 open mesh edges per face on 208). The face must mesh so its
+    /// boundary IS its edges' cached samples, facing outward.
+    #[test]
+    fn a_seam_straddling_sphere_band_bounded_by_arcs_conforms_to_its_edges() {
+        let mut model = BRepModel::new();
+        let sid = model
+            .surfaces
+            .add(Box::new(Sphere::new(Point3::ORIGIN, 10.0).expect("sphere")));
+        let outer_edges = split_rim(&mut model, 4.0);
+        let inner_edges = split_rim(&mut model, 8.0);
+        // Seen from +X (the band's outward side) the outer rim runs
+        // counter-clockwise and the hole clockwise.
+        let mut outer = Loop::new(0, LoopType::Outer);
+        outer.add_edge(outer_edges[0], true);
+        outer.add_edge(outer_edges[1], true);
+        let mut inner = Loop::new(0, LoopType::Inner);
+        inner.add_edge(inner_edges[1], false);
+        inner.add_edge(inner_edges[0], false);
+        let outer_id = model.loops.add(outer);
+        let inner_id = model.loops.add(inner);
+        let mut face = Face::new(0, sid, outer_id, FaceOrientation::Forward);
+        face.inner_loops.push(inner_id);
+        let fid = model.faces.add(face);
+        let face = model.faces.get(fid).expect("face").clone();
+
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the band meshes");
+
+        let key = |p: Point3| {
+            (
+                (p.x * 1e8).round() as i64,
+                (p.y * 1e8).round() as i64,
+                (p.z * 1e8).round() as i64,
+            )
+        };
+        // Every rim segment of the edges' cached samples.
+        let mut rim_segments = 0usize;
+        let mut rim_points = std::collections::HashSet::new();
+        for &e in outer_edges.iter().chain(inner_edges.iter()) {
+            let s = cache.get_or_compute(e, &model);
+            rim_segments += s.len() - 1;
+            for &p in s.iter() {
+                rim_points.insert(key(p));
+            }
+        }
+        let mut uses: HashMap<_, usize> = HashMap::new();
+        for t in &mesh.triangles {
+            let ps = t.map(|i| key(mesh.vertices[i as usize].position));
+            for k in 0..3 {
+                let (a, b) = (ps[k], ps[(k + 1) % 3]);
+                *uses.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
+            }
+        }
+        let boundary: Vec<_> = uses
+            .iter()
+            .filter(|(_, &n)| n == 1)
+            .map(|(e, _)| *e)
+            .collect();
+        let off_rim = boundary
+            .iter()
+            .filter(|(a, b)| !rim_points.contains(a) || !rim_points.contains(b))
+            .count();
+        assert_eq!(
+            off_rim,
+            0,
+            "{off_rim} of {} boundary mesh edges do not run between cached rim samples",
+            boundary.len()
+        );
+        assert_eq!(
+            boundary.len(),
+            rim_segments,
+            "the mesh boundary is exactly the rims' cached segments"
+        );
+        // And it faces outward (a Forward sphere face).
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+            let n = (b - a).cross(&(c - a));
+            let m = Vector3::new(
+                (a.x + b.x + c.x) / 3.0,
+                (a.y + b.y + c.y) / 3.0,
+                (a.z + b.z + c.z) / 3.0,
+            );
+            assert!(n.dot(&m) > 0.0, "a facet faces into the sphere");
+        }
+    }
+}
+
+#[cfg(test)]
+mod imported_flat_ruled_face_tests {
+    use super::*;
+    use crate::primitives::curve::Line;
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::RuledSurface;
+
+    /// CADGenBench part 211: flat `RuledSurface` faces (a STEP linear
+    /// extrusion) with sense Backward, whose loops are wound about the FACE's
+    /// outward normal as STEP writes them. The flat-face mesher took Newell's
+    /// normal of that loop and multiplied it by the sense again, so every
+    /// such face came out inside out -- facing against the true surface
+    /// normal on all its facets and against every neighbour (74 to 76
+    /// off-surface facets on each of eight faces). The fill must face the
+    /// face's outward side: the surface normal times the sense.
+    #[test]
+    fn a_backward_flat_ruled_face_wound_about_its_outward_side_meshes_outward() {
+        let mut model = BRepModel::new();
+        let ruled = RuledSurface::new(
+            Box::new(Line::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            )),
+            Box::new(Line::new(
+                Point3::new(0.0, 0.0, 5.0),
+                Point3::new(10.0, 0.0, 5.0),
+            )),
+        );
+        let surface_normal = ruled.normal_at(0.5, 0.5).expect("surface normal");
+        let sid = model.surfaces.add(Box::new(ruled));
+        let outward = -surface_normal; // a Backward face
+
+        // Wind the four corners counter-clockwise about the outward side.
+        let mut corners = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 5.0),
+            Point3::new(0.0, 0.0, 5.0),
+        ];
+        let turn = (corners[1] - corners[0]).cross(&(corners[2] - corners[1]));
+        if turn.dot(&outward) < 0.0 {
+            corners.reverse();
+        }
+        let ids: Vec<_> = corners
+            .iter()
+            .map(|p| model.vertices.add(p.x, p.y, p.z))
+            .collect();
+        let mut lp = Loop::new(0, LoopType::Outer);
+        for k in 0..4 {
+            let curve = model
+                .curves
+                .add(Box::new(Line::new(corners[k], corners[(k + 1) % 4])));
+            let edge = model.edges.add(Edge::new_auto_range(
+                0,
+                ids[k],
+                ids[(k + 1) % 4],
+                curve,
+                EdgeOrientation::Forward,
+            ));
+            lp.add_edge(edge, true);
+        }
+        let lid = model.loops.add(lp);
+        let fid = model
+            .faces
+            .add(Face::new(0, sid, lid, FaceOrientation::Backward));
+        let face = model.faces.get(fid).expect("face").clone();
+
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the face meshes");
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+            let n = (b - a).cross(&(c - a));
+            assert!(
+                n.dot(&outward) > 0.0,
+                "a facet faces into the solid: {n:?} against outward {outward:?}"
+            );
+        }
     }
 }

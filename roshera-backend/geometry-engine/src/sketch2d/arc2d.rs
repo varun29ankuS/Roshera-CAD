@@ -186,8 +186,10 @@ impl Arc2d {
         let mid = start.midpoint(end);
         let half_chord = chord_length / 2.0;
 
-        // Distance from midpoint to center
-        let h = (radius * radius - half_chord * half_chord).sqrt();
+        // Distance from midpoint to center. The guard above admits a chord up
+        // to `2r + tol`; within that tolerance the chord is a diameter, so the
+        // radicand is clamped at 0 rather than letting `sqrt` return NaN.
+        let h = (radius * radius - half_chord * half_chord).max(0.0).sqrt();
 
         // Direction perpendicular to chord
         let chord_dir = Vector2d::from_points(start, end).normalize()?;
@@ -791,6 +793,45 @@ mod tests {
         assert!(arc.contains_point(&p1, &tol));
         assert!(arc.contains_point(&p2, &tol));
         assert!(arc.contains_point(&p3, &tol));
+    }
+
+    /// A chord longer than `2r` by less than the tolerance is admitted by the
+    /// radius guard, so it must be treated as a diameter: the centre is the
+    /// chord midpoint, never `NaN` from `sqrt` of a negative radicand.
+    #[test]
+    fn test_arc_from_endpoints_radius_chord_over_diameter_within_tolerance_is_finite() {
+        let tol = STRICT_TOLERANCE.distance();
+        let radius = 5.0;
+        let start = Point2d::new(0.0, 0.0);
+        let end = Point2d::new(2.0 * radius + tol / 2.0, 0.0);
+
+        let arc = Arc2d::from_endpoints_radius(&start, &end, radius, true, false).unwrap();
+
+        assert!(
+            arc.center.x.is_finite() && arc.center.y.is_finite(),
+            "centre must be finite, got ({}, {})",
+            arc.center.x,
+            arc.center.y
+        );
+        assert!(arc.start_angle.is_finite() && arc.end_angle.is_finite());
+        let mid = start.midpoint(&end);
+        assert!((arc.center.x - mid.x).abs() < tol && (arc.center.y - mid.y).abs() < tol);
+        let sp = arc.start_point();
+        let ep = arc.end_point();
+        assert!(
+            sp.distance_to(&start) < tol,
+            "start drifted {}",
+            sp.distance_to(&start)
+        );
+        assert!(
+            ep.distance_to(&end) < tol,
+            "end drifted {}",
+            ep.distance_to(&end)
+        );
+        assert!(
+            (arc.sweep_angle() - PI).abs() < 1e-6,
+            "a diameter chord sweeps pi"
+        );
     }
 
     #[test]
