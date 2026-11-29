@@ -318,6 +318,7 @@ mod tests {
             model_debris_orphan_faces: 0,
             peer_count: 0,
             tolerant_edges: vec![],
+            accepted_self_intersections: vec![],
             topology: TopologyCertificate {
                 brep: Some(BettiNumbers {
                     b0: 1,

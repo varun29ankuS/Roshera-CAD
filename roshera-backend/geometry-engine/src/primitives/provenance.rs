@@ -804,6 +804,20 @@ pub struct ValidityCertificate {
     /// needs the solid finer than an edge named here (an exact mass property,
     /// a boolean or blend through that edge) has to take this into account.
     pub tolerant_edges: Vec<TolerantEdge>,
+    /// The pairs of faces whose meshes cross but which run through each
+    /// other no deeper than
+    /// [`crate::harness::self_intersection::SELF_INTERSECTION_DEPTH_BOUND`]
+    /// (one micrometre), each with its measured depth and that bound.
+    ///
+    /// `self_intersection_free` is true for a solid with entries here: the
+    /// crossings were accepted, under a deliberate tolerance. This field is
+    /// what says so -- "free of self-intersection" on such a solid means
+    /// "to within one micrometre, at these faces". It does not block
+    /// [`ValidityCertificate::is_sound`]; it qualifies it. Empty for a solid
+    /// whose faces do not cross at all, and for one that self-intersects
+    /// (which is reported as that).
+    pub accepted_self_intersections:
+        Vec<crate::harness::self_intersection::AcceptedSelfIntersection>,
     /// TOPOLOGY -- the solid's Betti numbers (lumps, tunnels, voids) from the
     /// exact B-Rep and from the certification mesh, counted independently,
     /// and whether they agree ([`crate::harness::betti`]). Only `Consistent`
@@ -913,6 +927,21 @@ impl GroundTruth {
                     .tolerant_edges
                     .iter()
                     .map(|e| e.tolerance)
+                    .fold(0.0_f64, f64::max)
+            )
+        } + &if self.certificate.accepted_self_intersections.is_empty() {
+            String::new()
+        } else {
+            // Accepted-crossing disclosure: free of self-intersection only
+            // to within the stated bound, at these faces.
+            format!(
+                " | ⚠ {} face pair(s) cross within {:.1e} mm, deepest {:.3e} mm",
+                self.certificate.accepted_self_intersections.len(),
+                crate::harness::self_intersection::SELF_INTERSECTION_DEPTH_BOUND,
+                self.certificate
+                    .accepted_self_intersections
+                    .iter()
+                    .map(|a| a.depth)
                     .fold(0.0_f64, f64::max)
             )
         } + &if self.certificate.peer_count > 0 {
@@ -1073,6 +1102,7 @@ impl ValidityCertificate {
             // A single-lump part: no sibling bodies to disclose.
             peer_count: 0,
             tolerant_edges: vec![],
+            accepted_self_intersections: vec![],
             topology: TopologyCertificate {
                 brep: Some(BettiNumbers {
                     b0: 1,

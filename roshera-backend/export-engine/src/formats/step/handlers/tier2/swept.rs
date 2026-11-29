@@ -41,7 +41,7 @@ use ruststep::ast::Record;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
 use geometry_engine::primitives::{
-    curve::{Circle, Curve, Line, NurbsCurve},
+    curve::{Circle, Curve, Ellipse, Line, NurbsCurve},
     surface::{RuledSurface, SurfaceOfRevolution},
 };
 
@@ -434,6 +434,28 @@ fn resolve_profile_curve_native(
         );
         if let Ok(c) = Circle::new(center, normal, circ.radius) {
             return Some(Box::new(c));
+        }
+    }
+    // Full ellipse from a cached ELLIPSE template (an elliptic cylinder: the
+    // wall an oblique cut or an oval pocket is written as -- CADGenBench part
+    // 133, whose four such walls left it with no solid at all). As its exact
+    // rational quadratic B-spline, which runs the same way round the
+    // placement's axis as the ellipse does and is parameterised on [0, 1],
+    // the domain the swept surfaces read their profile over; the kernel's
+    // own `Ellipse` is parameterised by angle.
+    if let Some(ellipse) = ctx.caches.step_ellipses.get(&instance).copied() {
+        let p = ellipse.placement;
+        let center = Point3::new(p.origin[0], p.origin[1], p.origin[2]);
+        let x = Vector3::new(p.x[0], p.x[1], p.x[2]);
+        let z = Vector3::new(p.z[0], p.z[1], p.z[2]);
+        if let Ok(e) = Ellipse::new(
+            center,
+            x,
+            z.cross(&x),
+            ellipse.semi_axis_1,
+            ellipse.semi_axis_2,
+        ) {
+            return Some(Box::new(e.to_nurbs()));
         }
     }
     // Unit-length segment from a cached LINE template. STEP's LINE is

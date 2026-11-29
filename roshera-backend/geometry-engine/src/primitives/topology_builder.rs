@@ -3370,8 +3370,9 @@ impl BRepModel {
         // Self-intersection at a COARSE chord (gross self-overlap is visible at
         // low density; keeps the O(n²) pair scan cheap for this on-demand check).
         let t = std::time::Instant::now();
-        let self_intersection_free =
-            !crate::harness::self_intersection::mesh_self_intersects(self, solid_id, 0.5);
+        let self_intersection =
+            crate::harness::self_intersection::self_intersection_report(self, solid_id, 0.5);
+        let self_intersection_free = !self_intersection.intersects;
         lap("self-intersection", t);
         let t = std::time::Instant::now();
         // FIX 2 — cross-entity consistency: is the solid's linked construction
@@ -3643,6 +3644,7 @@ impl BRepModel {
             blocking,
             peer_count,
             tolerant_edges: self.tolerant_edges_of(solid_id),
+            accepted_self_intersections: self_intersection.accepted,
             topology,
             brep_valid,
             watertight,

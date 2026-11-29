@@ -295,16 +295,18 @@ pub enum ValidationWarning {
         distance: f64,
         message: String,
     },
-    /// Two CONSECUTIVE edges of a planar face's loop cross inside the
-    /// tolerance zone of the vertex they share (`location` names the face
-    /// and that vertex): `distance` from the vertex, against a zone of
-    /// radius `tolerance`. Inside that zone the two curves' order is not
-    /// defined, so this is the vertex and not an overlap of the face -- but
-    /// it is said, every time. Edges that are not neighbours, and any
-    /// crossing outside the zone, are a blocking self-overlap instead.
+    /// Two CONSECUTIVE edges of a planar face's loop cross on their way to
+    /// the vertex they share (`location` names the face and that vertex)
+    /// and overlap there by `depth` -- the furthest they get from each
+    /// other between the crossing and the vertex -- which is within that
+    /// vertex's tolerance zone, `tolerance`. Inside that zone the two
+    /// curves' order is not defined, so this is the vertex and not an
+    /// overlap of the face -- but it is said, every time. Edges that are not
+    /// neighbours, and any overlap deeper than the zone, are a blocking
+    /// self-overlap instead.
     TolerantVertexCrossing {
         location: EntityLocation,
-        distance: f64,
+        depth: f64,
         tolerance: f64,
     },
 }
@@ -1016,7 +1018,7 @@ impl ParallelValidator {
                                     edge_id: None,
                                     vertex_id: Some(c.vertex),
                                 },
-                                distance: c.distance,
+                                depth: c.depth,
                                 tolerance: c.tolerance,
                             });
                         }
@@ -3324,13 +3326,13 @@ impl std::fmt::Display for ValidationWarning {
             }
             ValidationWarning::TolerantVertexCrossing {
                 location,
-                distance,
+                depth,
                 tolerance,
             } => {
                 write!(
                     f,
-                    "two consecutive edges of planar face {:?} cross {:.3e} from their shared vertex {:?}, inside its tolerance zone of {:.3e}",
-                    location.face_id, distance, location.vertex_id, tolerance
+                    "two consecutive edges of planar face {:?} cross before their shared vertex {:?} and overlap there to a depth of {:.3e}, within its tolerance zone of {:.3e}",
+                    location.face_id, location.vertex_id, depth, tolerance
                 )
             }
         }

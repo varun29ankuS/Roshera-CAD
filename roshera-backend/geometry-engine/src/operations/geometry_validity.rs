@@ -89,20 +89,31 @@ pub const TOLERANT_VERTEX_CEILING: f64 = 0.05;
 /// self-overlapping.
 const MAX_CROSSINGS_EXAMINED: usize = 64;
 
-/// Two consecutive edges of a planar face's loop crossing INSIDE the
-/// tolerance zone of the vertex they share. Within that zone the two curves'
-/// order is not defined -- the vertex is where they meet, to that tolerance
-/// -- so this is the vertex, not an overlap of the face. It is never silent:
-/// the validator reports each one.
+/// Two consecutive edges of a planar face's loop crossing each other on
+/// their way to the vertex they share, without ever getting further apart
+/// than that vertex's tolerance zone. Between the crossing and the vertex
+/// the two curves run on the wrong sides of each other; how far apart they
+/// get there -- the DEPTH of the overlap -- is what the tolerance speaks to.
+/// Within the zone the two curves' order is not defined: the vertex is where
+/// they meet, to that tolerance, so this is the vertex, not an overlap of
+/// the face. It is never silent: the validator reports each one.
+///
+/// The depth, not how far ALONG the edges the crossing sits. Two edges that
+/// meet at a needle-sharp corner cross at their end mismatch divided by the
+/// corner's angle: a mismatch of 0.0006 mm at a corner of half a degree
+/// puts the crossing 0.07 mm up the needle, while the curves are never more
+/// than that 0.0006 mm apart (CADGenBench part 211, whose file declares its
+/// geometry uncertain to 0.02 mm).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TolerantVertexCrossing {
     pub face: FaceId,
     pub vertex: crate::primitives::vertex::VertexId,
-    /// How far from the vertex the two edges cross (mm).
-    pub distance: f64,
-    /// The radius of the zone it was judged against: the largest tolerance
-    /// carried by the vertex and the two edges, held to
-    /// [`TOLERANT_VERTEX_CEILING`].
+    /// The depth of the overlap: the furthest the two edges get from each
+    /// other between where they cross and where they end at the vertex
+    /// (mm).
+    pub depth: f64,
+    /// The zone it was judged against: the largest tolerance carried by the
+    /// vertex and the two edges, held to [`TOLERANT_VERTEX_CEILING`].
     pub tolerance: f64,
 }
 
@@ -127,7 +138,8 @@ pub fn planar_face_self_intersects(model: &BRepModel, fid: FaceId) -> bool {
 }
 
 /// The crossings of planar face `fid`'s outline that are only a tolerant
-/// vertex: consecutive edges, inside the zone. Empty for an exact face.
+/// vertex: consecutive edges, no deeper than the zone. Empty for an exact
+/// face.
 pub fn tolerant_vertex_crossings(model: &BRepModel, fid: FaceId) -> Vec<TolerantVertexCrossing> {
     planar_face_outline(model, fid).at_tolerant_vertices
 }
@@ -167,11 +179,13 @@ struct OutlinePoint {
 ///
 /// In the second outline two segments that properly cross are an overlap,
 /// with one exception: both belong to two CONSECUTIVE edges (or the joint
-/// between them) and they cross within the tolerance zone of the vertex
-/// those edges share. That zone's radius is the largest tolerance the
-/// vertex and the two edges carry, never more than
+/// between them) and, from where they cross to where they end at the vertex
+/// those edges share, the two never get further apart than that vertex's
+/// tolerance zone ([`TolerantVertexCrossing`]: the overlap's depth, not how
+/// far along the edges the crossing is). The zone is the largest tolerance
+/// the vertex and the two edges carry, never more than
 /// [`TOLERANT_VERTEX_CEILING`]. Edges that are not neighbours, an edge
-/// crossing itself, and any crossing outside the zone are overlaps.
+/// crossing itself, and any overlap deeper than the zone are overlaps.
 pub fn planar_face_outline(model: &BRepModel, fid: FaceId) -> PlanarOutlineFinding {
     let established = planar_face_outline_closed(model, fid, JointClosing::OntoNextStart);
     if !established.self_overlaps {
@@ -334,9 +348,10 @@ pub fn planar_face_outline_closed(
     finding
 }
 
-/// If outline segments `a` and `b` (each named by its first point) cross
-/// inside the tolerance zone of a vertex shared by the two consecutive loop
-/// edges they belong to, that crossing; `None` when it is an overlap.
+/// If outline segments `a` and `b` (each named by its first point) belong
+/// to two consecutive loop edges and the overlap between their crossing and
+/// the vertex those edges share is no deeper than that vertex's tolerance
+/// zone, that crossing; `None` when it is an overlap.
 #[allow(clippy::too_many_arguments)]
 fn crossing_at_tolerant_vertex(
     model: &BRepModel,
@@ -357,8 +372,8 @@ fn crossing_at_tolerant_vertex(
         return None;
     }
     let t = ((b0.0 - a0.0) * (b1.1 - b0.1) - (b0.1 - a0.1) * (b1.0 - b0.0)) / denom;
-    let (s0, s1) = (pa.point, pts[(a + 1) % m].point);
-    let crossing = s0 + (s1 - s0) * t.clamp(0.0, 1.0);
+    let t = t.clamp(0.0, 1.0);
+    let crossing = (a0.0 + (a1.0 - a0.0) * t, a0.1 + (a1.1 - a0.1) * t);
 
     // The joints the pair could be about: joint k lies between loop edge k
     // and loop edge k + 1, and holds edge k's body, the joint segment after
@@ -396,18 +411,88 @@ fn crossing_at_tolerant_vertex(
                 .max(finite(edge.tolerance))
                 .max(finite(next_edge.tolerance))
                 .min(TOLERANT_VERTEX_CEILING);
-            let distance = (crossing - vertex.point()).magnitude();
-            if distance <= zone {
+            let depth = overlap_depth(pts, p2d, a, b, k, crossing);
+            if depth <= zone {
                 return Some(TolerantVertexCrossing {
                     face: fid,
                     vertex: vertex_id,
-                    distance,
+                    depth,
                     tolerance: zone,
                 });
             }
         }
     }
     None
+}
+
+/// How deep two consecutive loop edges overlap between the point where
+/// outline segments `a` and `b` cross (`crossing`) and joint `k`, the end
+/// of loop edge `k` and start of the next: the furthest either edge gets
+/// from the other over that stretch.
+///
+/// From the crossing the outline runs along the arriving edge to its end,
+/// steps across the joint, and comes back along the leaving edge to the
+/// crossing: a closed sliver. Its two sides are the arriving side (the
+/// crossing, then the samples of edge `k` after it) and the leaving side
+/// (the samples of the next edge up to the crossing, then the crossing);
+/// the depth is the greatest distance from a point of either side to the
+/// other side.
+fn overlap_depth(
+    pts: &[OutlinePoint],
+    p2d: &[(f64, f64)],
+    a: usize,
+    b: usize,
+    k: usize,
+    crossing: (f64, f64),
+) -> f64 {
+    let m = pts.len();
+    // The segment on the arriving edge comes first along the outline; the
+    // sliver is the outline from the point after it to the first point of
+    // the other segment (round the end of the list if the joint is there).
+    let arriving = |i: usize| pts[i].edge == k;
+    let (first, second) = match (arriving(a), arriving(b)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => (a.min(b), a.max(b)),
+    };
+    let (mut arriving_side, mut leaving_side) = (vec![crossing], Vec::new());
+    let mut i = (first + 1) % m;
+    loop {
+        if arriving(i) {
+            arriving_side.push(p2d[i]);
+        } else {
+            leaving_side.push(p2d[i]);
+        }
+        if i == second {
+            break;
+        }
+        i = (i + 1) % m;
+    }
+    leaving_side.push(crossing);
+    let to_polyline = |p: (f64, f64), line: &[(f64, f64)]| -> f64 {
+        if line.len() == 1 {
+            return (p.0 - line[0].0).hypot(p.1 - line[0].1);
+        }
+        line.windows(2)
+            .map(|w| point_segment_distance_2d(p, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let one_way = |from: &[(f64, f64)], to: &[(f64, f64)]| -> f64 {
+        from.iter().map(|&p| to_polyline(p, to)).fold(0.0, f64::max)
+    };
+    one_way(&arriving_side, &leaving_side).max(one_way(&leaving_side, &arriving_side))
+}
+
+/// The distance from `p` to the segment `a`-`b` in the plane.
+fn point_segment_distance_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - (a.0 + dx * t)).hypot(p.1 - (a.1 + dy * t))
 }
 
 /// Newell's best-fit normal of a 3D point ring; `None` if degenerate.

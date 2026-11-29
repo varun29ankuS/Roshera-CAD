@@ -149,6 +149,13 @@ fn main() {
                 let mut blocks: std::collections::BTreeMap<String, usize> = Default::default();
                 for sid in ids {
                     let cert = model.certify_solid(sid);
+                    // Crossings accepted under the one-micrometre bound.
+                    for a in &cert.accepted_self_intersections {
+                        println!(
+                            "  {name} accepted crossing faces {:?} depth {:.3e} bound {:.1e}",
+                            a.faces, a.depth, a.bound
+                        );
+                    }
                     // The topology certificate: B-Rep vs mesh Betti numbers.
                     let betti =
                         |b: Option<geometry_engine::primitives::provenance::BettiNumbers>| {

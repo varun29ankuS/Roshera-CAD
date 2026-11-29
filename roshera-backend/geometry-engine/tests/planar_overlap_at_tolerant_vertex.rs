@@ -3,14 +3,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! A planar face overlaps itself when two parts of its boundary pass through
-//! each other. Two CONSECUTIVE edges crossing inside the tolerance zone of
-//! the vertex they share are not that: within the zone their order is not
-//! defined, the vertex is where they meet. An imported part's edges carry
-//! tolerances of up to 0.05 mm, and at a sharp corner their curves' ends,
-//! a micrometre apart, cross a few micrometres from the vertex. Everything
-//! else is still an overlap: edges that are not neighbours (wherever they
-//! cross, a vertex's zone included), an edge crossing itself, and
-//! neighbours crossing outside the zone.
+//! each other. Two CONSECUTIVE edges that cross on their way to the vertex
+//! they share, and never get further apart there than that vertex's
+//! tolerance zone, are not that: within the zone their order is not defined,
+//! the vertex is where they meet. What is measured is the DEPTH of the
+//! overlap -- the furthest the two edges get from each other between the
+//! crossing and the vertex -- not how far along the edges the crossing
+//! sits: at a needle-sharp corner a sub-micrometre mismatch of the curves'
+//! ends puts the crossing far up the needle. An imported part's edges carry
+//! tolerances of up to 0.05 mm. Everything else is still an overlap: edges
+//! that are not neighbours (wherever they cross), an edge crossing itself,
+//! and neighbours overlapping deeper than the zone.
 //!
 //! The outline is read two ways (`JointClosing`). The established way
 //! follows each edge up to where the NEXT edge starts; it is judged first,
@@ -22,12 +25,13 @@
 //! * part 201 -- certifies. The established reading swung a straight edge,
 //!   whose neighbour began 23 micrometres off its end, across a third edge
 //!   0.07 mm from the far corner; the own-end reading does not cross.
-//! * part 243 -- its planar faces pass (B-Rep valid); the part is still
-//!   unsound for other reasons.
+//! * part 243 -- its planar faces pass.
 //! * part 250 -- kept: simple under the established reading, crossing under
 //!   the own-end one, which is why the established one is asked first.
-//! * part 211 -- NOT covered. Its consecutive edges cross about 0.03 mm from
-//!   their vertex against a zone of 0.02 mm, so it is still an overlap.
+//! * part 211 -- its needle corners (edges doubling back at 179.2 to 179.5
+//!   degrees, ends 0.0002 to 0.0006 mm apart, crossing up to 0.023 mm along)
+//!   are overlaps under 0.001 mm deep, against the 0.02 mm the file declares
+//!   its geometry uncertain to. Measured by depth they are the vertex.
 
 use geometry_engine::math::nurbs::{interpolate_nurbs_curve, ParameterizationType};
 use geometry_engine::math::{Point3, Vector3};
@@ -142,8 +146,8 @@ fn consecutive_edges_crossing_inside_their_vertex_zone_are_the_vertex() {
     let c = reported[0];
     assert_eq!(c.vertex, vertices[2], "at the corner vertex");
     assert!(
-        c.distance > 0.004 && c.distance < 0.009,
-        "with how far from it the edges cross: {c:?}"
+        c.depth > 0.0005 && c.depth < 0.002,
+        "with how deep the overlap is -- the 0.001 the straight edge starts off the corner: {c:?}"
     );
     assert!((c.tolerance - 0.02).abs() < 1e-12, "and the zone: {c:?}");
 }
@@ -157,11 +161,108 @@ fn the_same_crossing_with_exact_edges_is_an_overlap() {
     assert!(tolerant_vertex_crossings(&model, face).is_empty());
 }
 
-/// Ten times the size: the edges cross 0.06 mm from the vertex. No tolerance
-/// reaches that far -- the zone is held to 0.05 mm whatever an edge claims.
+/// Sixty times the size: the straight edge starts 0.06 mm off the corner,
+/// so the overlap is 0.06 mm deep. No tolerance reaches that far -- the zone
+/// is held to 0.05 mm whatever an edge claims.
 #[test]
 fn a_crossing_beyond_the_ceiling_is_an_overlap_whatever_the_tolerance() {
-    let (model, face, _) = sharp_corner(10.0, 0.2);
+    let (model, face, _) = sharp_corner(60.0, 0.2);
+    assert!(planar_face_self_intersects(&model, face));
+    assert!(tolerant_vertex_crossings(&model, face).is_empty());
+}
+
+/// A needle: two straight edges meeting at the origin at an angle of a
+/// twentieth of a degree, the leaving one's curve starting `mismatch` to
+/// the side of the vertex so that the two run through each other. They
+/// cross about `mismatch / 0.0008` up the needle -- 1.2 mm for a mismatch of
+/// a micrometre -- and are never further apart than the mismatch on the way
+/// down from there. (The arriving edge is given as a fitted curve along its
+/// line, so that it is sampled along its length as an imported edge is.)
+fn needle(mismatch: f64, tolerance: f64) -> (BRepModel, u32, Vec<u32>) {
+    let down: Vec<Point3> = (0..=8)
+        .map(|k| {
+            let t = 1.0 - k as f64 / 8.0;
+            Point3::new(0.004 * t, 10.0 * t, 0.0)
+        })
+        .collect();
+    planar_face(
+        vec![
+            ((0.004, 10.0), through(&down)),
+            ((0.0, 0.0), line((mismatch, 0.0), (-0.004, 10.0))),
+            ((-0.004, 10.0), line((-0.004, 10.0), (0.004, 10.0))),
+        ],
+        tolerance,
+    )
+}
+
+/// The crossing is far along the edges -- 1.2 mm, sixty times the zone --
+/// and the overlap is shallow, a twentieth of the zone. It is the vertex,
+/// and is reported with its depth. (Judged by how far along the crossing
+/// sits, this was an overlap.)
+#[test]
+fn a_needle_joint_crossing_far_along_but_shallow_is_the_vertex() {
+    let (model, face, vertices) = needle(0.001, 0.02);
+    let own_ends = planar_face_outline_closed(&model, face, JointClosing::OwnEnds);
+    assert!(
+        planar_face_outline_closed(&model, face, JointClosing::OntoNextStart).self_overlaps,
+        "the fixture crosses under the established reading, so the rule is what decides"
+    );
+    assert!(
+        !planar_face_self_intersects(&model, face),
+        "an overlap 0.001 deep at a vertex of tolerance 0.02 is the vertex: {own_ends:?}"
+    );
+    let reported = tolerant_vertex_crossings(&model, face);
+    assert_eq!(reported.len(), 1, "and it is reported: {reported:?}");
+    let c = reported[0];
+    assert_eq!(c.vertex, vertices[1], "at the needle's point");
+    assert!(
+        (c.depth - 0.001).abs() < 1e-5,
+        "with its depth, the mismatch: {c:?}"
+    );
+    assert!((c.tolerance - 0.02).abs() < 1e-12, "and the zone: {c:?}");
+}
+
+/// The same needle with the edges' ends 0.03 apart: deeper than the zone of
+/// 0.02, an overlap.
+#[test]
+fn a_needle_joint_overlapping_deeper_than_the_zone_is_an_overlap() {
+    let (model, face, _) = needle(0.03, 0.02);
+    assert!(planar_face_self_intersects(&model, face));
+    assert!(tolerant_vertex_crossings(&model, face).is_empty());
+}
+
+/// A crossing NEAR the vertex that is deep. A small arc of radius 0.05
+/// arrives at the origin heading down the Y axis (the corner of
+/// `sharp_corner`); the leaving edge's curve starts 0.03 to the side of the
+/// vertex and cuts across the arc 0.01 from it. Measured along the edge the
+/// crossing is inside the zone of 0.02; the two edges' ends are 0.03 apart,
+/// outside it. An overlap. (Judged by how far along the crossing sits, this
+/// was excused.)
+#[test]
+fn a_deep_overlap_crossing_near_the_vertex_is_an_overlap() {
+    let r = 0.05;
+    let arc: Vec<Point3> = (0..=48)
+        .map(|k| {
+            let a = std::f64::consts::FRAC_PI_2 * (1.0 - k as f64 / 48.0);
+            Point3::new(-r + r * a.cos(), r * a.sin(), 0.0)
+        })
+        .collect();
+    // From 0.03 to the side of the vertex, through the arc's point 0.01 up
+    // from it, and on.
+    let (start, far) = ((-0.03, -0.005), (9.975, 5.17));
+    let (model, face, _) = planar_face(
+        vec![
+            ((-5.0, 5.0), line((-5.0, 5.0), (-r, r))),
+            ((-r, r), through(&arc)),
+            ((0.0, 0.0), line(start, far)),
+            (far, line(far, (-5.0, 5.0))),
+        ],
+        0.02,
+    );
+    assert!(
+        planar_face_outline_closed(&model, face, JointClosing::OntoNextStart).self_overlaps,
+        "the fixture crosses under the established reading, so the rule is what decides"
+    );
     assert!(planar_face_self_intersects(&model, face));
     assert!(tolerant_vertex_crossings(&model, face).is_empty());
 }

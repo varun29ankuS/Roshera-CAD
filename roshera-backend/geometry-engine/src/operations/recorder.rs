@@ -1286,6 +1286,7 @@ mod tests {
             blocking: vec![],
             peer_count: 0,
             tolerant_edges: vec![],
+            accepted_self_intersections: vec![],
             topology: ValidityCertificate::fully_sound_for_test().topology,
         }
     }
