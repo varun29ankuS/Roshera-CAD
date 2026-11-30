@@ -26,18 +26,32 @@ import Part
 STEP = os.environ["ORACLE_STEP"]
 OUT = os.environ["ORACLE_OUT"]
 BOP = os.environ.get("ORACLE_BOP") == "1"
-EDGE_SAMPLES = 16
+EDGE_DEFLECTION = 0.005  # mm: each edge's box is true to this
+EDGE_MIN_SAMPLES = 16
+EDGE_SURFACE_CHECKS = 400  # per edge, for the distance to the surface
 FACE_SAMPLES = 48
 MESH_DEFLECTION = 0.05
 
 
 def edge_points(face):
+    """Each edge of `face` with points along it, placed by deflection, so a
+    long or winding edge is sampled along all of it. Seventeen evenly spaced
+    parameters fell in one quadrant of CADGenBench 238's 1612 mm helical
+    edges and made their faces' boxes 16 mm too small."""
     for e in face.Edges:
         if e.Length < 1e-12:
             continue
-        a, b = e.ParameterRange
-        for k in range(EDGE_SAMPLES + 1):
-            yield e, e.valueAt(a + (b - a) * k / EDGE_SAMPLES)
+        try:
+            points = e.discretize(Deflection=EDGE_DEFLECTION)
+        except Exception:
+            points = []
+        if len(points) <= EDGE_MIN_SAMPLES:
+            a, b = e.ParameterRange
+            points = [
+                e.valueAt(a + (b - a) * k / EDGE_MIN_SAMPLES)
+                for k in range(EDGE_MIN_SAMPLES + 1)
+            ]
+        yield e, points
 
 
 def surface_summary(surf):
@@ -84,16 +98,18 @@ for index, face in enumerate(shape.Faces):
     hi = [float("-inf")] * 3
     worst = 0.0
     edge_tol = 0.0
-    for e, p in edge_points(face):
+    for e, points in edge_points(face):
         edge_tol = max(edge_tol, e.Tolerance)
-        for k, c in enumerate((p.x, p.y, p.z)):
-            lo[k] = min(lo[k], c)
-            hi[k] = max(hi[k], c)
-        try:
-            u, v = surf.parameter(p)
-            worst = max(worst, surf.value(u, v).distanceToPoint(p))
-        except Exception:
-            worst = float("inf")
+        for p in points:
+            for k, c in enumerate((p.x, p.y, p.z)):
+                lo[k] = min(lo[k], c)
+                hi[k] = max(hi[k], c)
+        for p in points[:: max(1, len(points) // EDGE_SURFACE_CHECKS)]:
+            try:
+                u, v = surf.parameter(p)
+                worst = max(worst, surf.value(u, v).distanceToPoint(p))
+            except Exception:
+                worst = float("inf")
     try:
         points, _ = face.tessellate(MESH_DEFLECTION)
     except Exception:

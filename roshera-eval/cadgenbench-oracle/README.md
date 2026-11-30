@@ -24,6 +24,8 @@ FreeCAD 1.0 is at `C:\Program Files\FreeCAD 1.0\bin\freecadcmd.exe`. The CADGenB
 
    Faces are paired by the box round their edges. On CADGenBench files our face ids match OCCT's face order, but the tool does not rely on that.
 
+   OCCT's edge points are placed by deflection (0.005 mm), not at a fixed count. The first version took 17 evenly spaced points per edge. On 238's 1612 mm helical edges those fell in one quadrant, so face 359's box came out 16 mm too small and looked like an edge we read wrongly. It was not.
+
 ## Reading OCCT's own checks
 
 - `isValid()` (BRepCheck) passing does not test whether faces cross.
