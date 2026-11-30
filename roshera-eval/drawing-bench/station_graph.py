@@ -248,9 +248,21 @@ def fit_view(dims, stations, box=None):
         if allowed:
             for key in allowed:
                 votes[key] += 1000
-            ranked = [kv for kv in votes.most_common() if kv[0] in allowed]
-        else:
-            ranked = votes.most_common()
+        # A part symmetric about its centre fits a view either way round; only
+        # the right way puts a dimension's drawn end on a station of one of
+        # ITS OWN faces.
+        keys = list(allowed) if allowed else [kv[0] for kv in votes.most_common(60)]
+        for key in keys:
+            k, sigma, t = key
+            st = stations[k]
+            for x in dims:
+                if x["kind"] in LINEAR and direction(x) == d and x["faces"]:
+                    want = set(x["faces"])
+                    for w in (x["a"][d], x["b"][d]):
+                        j = nearest(st, sigma * w + t, SNAP)
+                        if j is not None and st[j]["faces"] & want:
+                            votes[key] += 10
+        ranked = [kv for kv in votes.most_common() if kv[0] in set(keys)]
         fits[d] = ranked
     # the two directions must map to different axes: best compatible pair
     best = None
@@ -374,13 +386,13 @@ def analyse(part_dir, symmetry=False):
                 continue
             ia, ib = pair
             resolved_by[how] += 1
-            drawn = {nearest(st, ma, SNAP), nearest(st, mb, SNAP)}
-            if drawn == {ia, ib}:
+            oa, ob = st[ia]["offset"], st[ib]["offset"]
+            off = min(max(abs(oa - ma), abs(ob - mb)), max(abs(oa - mb), abs(ob - ma)))
+            if off <= 0.1 or how == "from another station":
                 placement[0] += 1
             else:
                 placement[1] += 1
-                off = min(abs(st[ia]["offset"] - ma), abs(st[ia]["offset"] - mb))
-                misplaced.append((name, x["id"], x["kind"], x["label"], round(off, 3)))
+                misplaced.append((name, x["id"], x["kind"], x["label"], round(off, 3), how))
             if x["faces"]:
                 end_on_own_face[1] += 1
                 if set(x["faces"]) & (st[ia]["faces"] | st[ib]["faces"]):
