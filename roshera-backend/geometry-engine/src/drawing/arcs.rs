@@ -19,9 +19,12 @@
 //!   is not a drilled hole and gets no hole-table row;
 //! * an arc of **half a turn or less** is stated by one `"radius"` record
 //!   (`R15`), anchored on the arc. Its centre offsets and its length are kept
-//!   only when the arc is NOT tangent to its neighbours at both ends: a
-//!   tangent round is located by the faces it blends and is as long as they
-//!   are; a notch cut into an edge is located by its centre.
+//!   unless the arc is a ROUND: tangent to its neighbours along both of its
+//!   sides (the edges that run along its axis; its ends may run into
+//!   anything) and covering less than half a turn. A round is located by the
+//!   faces it blends and is as long as they are; a notch cut into an edge is
+//!   located by its centre, and so is a slot's end, tangent to walls that
+//!   face each other.
 //!
 //! The same table feeds the sheet ([`super::dimensioning::convention_records`])
 //! and the certificate's re-measurement
@@ -34,8 +37,7 @@ use std::collections::HashSet;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::readable::adjacency::{
-    attributed_adjacency_graph, rim_circle, same_surface, AttributedAdjacencyGraph, EdgeConvexity,
-    FaceGeometry,
+    attributed_adjacency_graph, same_surface, AttributedAdjacencyGraph, EdgeConvexity, FaceGeometry,
 };
 use crate::readable::dimensions::feature_dim_pid;
 use crate::readable::{bore_face_ids, extract_dimensions, DimensionRecord};
@@ -66,8 +68,9 @@ pub(crate) struct CylinderWall {
     pub mid_radial: [f64; 3],
     /// `[min, max]` station of the wall along its axis from `origin`.
     pub stations: [f64; 2],
-    /// Every straight side edge of the arc meets its neighbour tangentially
-    /// (and there are at least two): a corner round, not a notch.
+    /// Every side edge of the arc -- an edge along its axis -- meets its
+    /// neighbour tangentially, there are at least two, and the arc covers
+    /// less than half a turn: a corner round, not a notch or a slot's end.
     pub tangent_ends: bool,
 }
 
@@ -190,10 +193,16 @@ fn walls_of(model: &BRepModel, g: &AttributedAdjacencyGraph) -> Vec<CylinderWall
                     stations = [stations[0].min(s), stations[1].max(s)];
                     azimuths.push(dot(d, y).atan2(dot(d, x)));
                 }
-                // A side edge leaves the wall for another surface and is not
-                // one of its end rims.
+                // A side edge leaves the wall for another surface ALONG the
+                // axis: a generator, where a round meets the faces it blends.
+                // Every other edge is an end -- a rim circle on a face square
+                // to the axis, or wherever else the arc runs out (a cone, a
+                // slanted face): an end does not make a round a notch.
+                // (Counting every non-rim edge as a side, part 104's R3
+                // fillet, whose end runs into a countersink's cone, kept a
+                // position.)
                 let leaves = !faces.contains(&other) && !arc.same_surface;
-                if leaves && rim_circle(model, arc.edge, origin, axis).is_none() {
+                if leaves && runs_along_axis(model, edge, origin, axis, radius) {
                     side_edges += 1;
                     all_tangent &= arc.convexity == EdgeConvexity::Tangent;
                     if super::dimensioning::draw_profile_enabled() {
@@ -242,10 +251,50 @@ fn walls_of(model: &BRepModel, g: &AttributedAdjacencyGraph) -> Vec<CylinderWall
             coverage,
             mid_radial,
             stations,
-            tangent_ends: coverage < tau && side_edges >= 2 && all_tangent,
+            tangent_ends: coverage < ROUND_MAX && side_edges >= 2 && all_tangent,
         });
     }
     walls
+}
+
+/// The widest turn a round covers. A round blends two faces that meet at a
+/// corner, so it covers less than half a turn; an arc tangent along both
+/// sides to walls that FACE each other -- a slot's end -- covers exactly
+/// half a turn, rounds no corner, and is located by its centre.
+const ROUND_MAX: f64 = std::f64::consts::PI - 1e-6;
+
+/// `edge` runs along the cylinder `(origin, axis, radius)`: every point of
+/// it at one azimuth (one generator line), and it has length along the axis.
+fn runs_along_axis(
+    model: &BRepModel,
+    edge: &crate::primitives::edge::Edge,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+) -> bool {
+    const SAMPLES: usize = 8;
+    let tol = model.tolerance().distance().max(1e-6 * radius.max(1.0));
+    let mut first: Option<[f64; 3]> = None;
+    let mut stations = [f64::INFINITY, f64::NEG_INFINITY];
+    for i in 0..=SAMPLES {
+        let Ok(p) = edge.evaluate(i as f64 / SAMPLES as f64, &model.curves) else {
+            return false;
+        };
+        let d = sub([p.x, p.y, p.z], origin);
+        let s = dot(d, axis);
+        stations = [stations[0].min(s), stations[1].max(s)];
+        let radial = sub(d, scale(axis, s));
+        match first {
+            None => first = Some(radial),
+            Some(r0) => {
+                let off = sub(radial, r0);
+                if dot(off, off).sqrt() > tol {
+                    return false;
+                }
+            }
+        }
+    }
+    stations[1] - stations[0] > tol
 }
 
 /// The faces of the solid's DRILLED bores: concave cylinders that close.

@@ -312,6 +312,7 @@ impl EntityHandler for UnitDeclarationHandler {
             // 1 metre = 1000 mm; prefix scales further.
             let mm_per_source = si.prefix_mult * 1000.0;
             ctx.caches.length_units.insert(instance, mm_per_source);
+            record_si_length_name(instance, mm_per_source, ctx);
             HandlerOutcome::Resolved
         } else if scan.has_plane_angle && si.kind == SiKind::PlaneAngle {
             // SI base for plane angle is radian.
@@ -330,6 +331,7 @@ impl EntityHandler for UnitDeclarationHandler {
                     ctx.caches
                         .length_units
                         .insert(instance, si.prefix_mult * 1000.0);
+                    record_si_length_name(instance, si.prefix_mult * 1000.0, ctx);
                     HandlerOutcome::Resolved
                 }
                 SiKind::PlaneAngle => {
@@ -449,6 +451,11 @@ fn resolve_conversion(
             }
         };
         ctx.caches.length_units.insert(instance, value * base_scale);
+        if let Some((name, _)) = &scan.conversion {
+            ctx.caches
+                .length_unit_names
+                .insert(instance, name.trim().to_lowercase());
+        }
         HandlerOutcome::Resolved
     } else if scan.has_plane_angle {
         let base_scale = match ctx.caches.angle_units.get(&base_unit_ref) {
@@ -529,6 +536,25 @@ impl EntityHandler for UnitContextHandler {
                 };
             }
         };
+
+        // Only the contexts the solids are modelled in set the import's
+        // units. Contexts are dispatched in `#N` order and each one used to
+        // overwrite the scale, so a later context nothing is modelled in
+        // decided it (NIST FTC 07's inch solid came in with its inch numbers
+        // as millimetres). A file with no solid representation keeps the
+        // old rule: its contexts apply in order.
+        let in_use = {
+            let solid = ctx
+                .caches
+                .solid_contexts
+                .get_or_insert_with(|| solid_contexts(registry));
+            solid.is_empty() || solid.contains(&instance)
+        };
+        if !in_use {
+            return HandlerOutcome::Skipped {
+                reason: "no solid is modelled in this representation context",
+            };
+        }
 
         let mut applied_units = false;
         let mut applied_uncertainty = false;
@@ -622,6 +648,12 @@ fn apply_unit_assignment(
         if let Some(scale) = ctx.caches.length_units.get(&unit_ref) {
             new_unit.length = *scale;
             applied_length = true;
+            // The unit the file declares its lengths in. The geometry is
+            // read in millimetres whatever it is; which unit a sheet states
+            // is the user's choice, not decided here.
+            if let Some(name) = ctx.caches.length_unit_names.get(&unit_ref) {
+                ctx.report.source_unit = Some(name.clone());
+            }
         } else if let Some(scale) = ctx.caches.angle_units.get(&unit_ref) {
             new_unit.angle_radians_per_source = *scale;
             applied_angle = true;
@@ -633,10 +665,85 @@ fn apply_unit_assignment(
 
     if applied_length || applied_angle {
         ctx.unit = new_unit;
+        if applied_length
+            && ctx
+                .caches
+                .solid_contexts
+                .as_ref()
+                .is_some_and(|s| s.contains(&instance))
+        {
+            ctx.caches
+                .solid_context_length_units
+                .insert(instance, new_unit.length);
+        }
         true
     } else {
         false
     }
+}
+
+/// Record the declared name of an SI length unit from its scale (mm per
+/// unit). A prefix with no common symbol records nothing.
+fn record_si_length_name(instance: u64, mm_per_source: f64, ctx: &mut ImportContext<'_>) {
+    let name = [
+        (1.0e-6, "nm"),
+        (1.0e-3, "um"),
+        (1.0, "mm"),
+        (10.0, "cm"),
+        (100.0, "dm"),
+        (1.0e3, "m"),
+        (1.0e6, "km"),
+    ]
+    .iter()
+    .find(|(scale, _)| ((mm_per_source - scale) / scale).abs() < 1e-12)
+    .map(|(_, name)| (*name).to_string());
+    if let Some(name) = name {
+        ctx.caches.length_unit_names.insert(instance, name);
+    }
+}
+
+/// The `context_of_items` of every representation (`*_REPRESENTATION(name,
+/// items, context)`, simple or a complex's constituent) whose items include
+/// a solid: a `MANIFOLD_SOLID_BREP` or a `BREP_WITH_VOIDS`.
+fn solid_contexts(registry: &EntityRegistry) -> std::collections::HashSet<u64> {
+    use ruststep::ast::Name;
+    let entity_ref = |p: &Parameter| match p {
+        Parameter::Ref(Name::Entity(id)) => Some(*id),
+        _ => None,
+    };
+    let is_solid = |id: u64| {
+        registry.get(id).is_some_and(|e| {
+            matches!(
+                e.kind.primary_name(),
+                "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS"
+            )
+        })
+    };
+    let mut out = std::collections::HashSet::new();
+    for entity in registry.iter() {
+        let records: Vec<&Record> = match &entity.kind {
+            EntityKind::Simple(r) => vec![r],
+            EntityKind::Complex(rs) => rs.iter().collect(),
+        };
+        for rec in records {
+            if !rec.name.ends_with("REPRESENTATION") {
+                continue;
+            }
+            let Parameter::List(fields) = &rec.parameter else {
+                continue;
+            };
+            let [_, Parameter::List(items), context] = fields.as_slice() else {
+                continue;
+            };
+            let Some(context) = entity_ref(context) else {
+                continue;
+            };
+            if items.iter().filter_map(entity_ref).any(is_solid) {
+                out.insert(context);
+            }
+        }
+    }
+    out
 }
 
 /// Walk the `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#u))` parameter,
@@ -923,6 +1030,85 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.message.contains("malformed SI_UNIT")));
+    }
+
+    /// Two representation contexts, as NIST FTC 07 has them: the solid's
+    /// (#20) in inches -- `CONVERSION_BASED_UNIT('INCH')` of 2.54 CENTI-metre
+    /// -- and an orphan millimetre one numbered after it (#60). Contexts are
+    /// dispatched in `#N` order and each overwrote the import scale, so the
+    /// orphan won: the inch part kept its inch numbers in a millimetre model
+    /// (R0.12 where the part is R3.048). The solid's own context scales it.
+    ///
+    /// Mutation: apply every context's units again -> 1.0 -> RED.
+    #[test]
+    fn the_solids_own_context_scales_it_not_a_later_orphan() {
+        let src = wrap(
+            "#11=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.));\
+             #12=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\
+             #13=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#11);\
+             #14=(CONVERSION_BASED_UNIT('INCH',#13) LENGTH_UNIT() NAMED_UNIT(*));\
+             #20=(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+                  GLOBAL_UNIT_ASSIGNED_CONTEXT((#14,#12)) \
+                  REPRESENTATION_CONTEXT('',''));\
+             #30=MANIFOLD_SOLID_BREP('',#31);\
+             #40=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#30),#20);\
+             #51=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\
+             #60=(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+                  GLOBAL_UNIT_ASSIGNED_CONTEXT((#51,#12)) \
+                  REPRESENTATION_CONTEXT('','3D'));",
+        );
+        let ex = parse_step(&src, "test").unwrap();
+        let reg = EntityRegistry::build(&ex);
+        let mut dispatch = EntityDispatch::new();
+        register(&mut dispatch);
+        let mut model = BRepModel::new();
+        let mut report = ImportReport::new();
+        let mut ctx = ImportContext::new(&mut model, &mut report);
+        let _ = dispatch.run_all(&reg, &mut ctx);
+        let inch = ctx.caches.length_units.get(&14).copied().unwrap_or(0.0);
+        assert!((inch - 25.4).abs() < 1e-9, "2.54 cm is 25.4 mm, got {inch}");
+        assert!(
+            (ctx.unit.length - 25.4).abs() < 1e-9,
+            "the solid is modelled in inches: scale {}, report = {:?}",
+            ctx.unit.length,
+            report.warnings
+        );
+    }
+
+    /// The mirror: the solid on the millimetre context (#20) and an orphan
+    /// INCH context numbered after it (#60). Before, the orphan won and a
+    /// millimetre part was scaled up 25.4 times.
+    #[test]
+    fn a_later_orphan_inch_context_does_not_scale_a_millimetre_solid() {
+        let src = wrap(
+            "#11=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\
+             #12=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\
+             #20=(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+                  GLOBAL_UNIT_ASSIGNED_CONTEXT((#11,#12)) \
+                  REPRESENTATION_CONTEXT('',''));\
+             #30=MANIFOLD_SOLID_BREP('',#31);\
+             #40=SHAPE_REPRESENTATION('',(#30),#20);\
+             #51=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.));\
+             #52=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#51);\
+             #53=(CONVERSION_BASED_UNIT('INCH',#52) LENGTH_UNIT() NAMED_UNIT(*));\
+             #60=(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+                  GLOBAL_UNIT_ASSIGNED_CONTEXT((#53,#12)) \
+                  REPRESENTATION_CONTEXT('','3D'));",
+        );
+        let ex = parse_step(&src, "test").unwrap();
+        let reg = EntityRegistry::build(&ex);
+        let mut dispatch = EntityDispatch::new();
+        register(&mut dispatch);
+        let mut model = BRepModel::new();
+        let mut report = ImportReport::new();
+        let mut ctx = ImportContext::new(&mut model, &mut report);
+        let _ = dispatch.run_all(&reg, &mut ctx);
+        assert!(
+            (ctx.unit.length - 1.0).abs() < 1e-12,
+            "the solid is modelled in millimetres: scale {}, report = {:?}",
+            ctx.unit.length,
+            report.warnings
+        );
     }
 
     #[test]

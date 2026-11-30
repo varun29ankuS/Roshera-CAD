@@ -176,6 +176,30 @@ pub fn import_step_text_uncertified(
     if prof {
         eprintln!("[import-profile] build geometry {:?}", t.elapsed());
     }
+    // Every length is read in ONE scale. Solids modelled in contexts of
+    // different length units cannot all be read right by it: refuse, by
+    // name, rather than read some of them in the wrong unit.
+    let mut scales: Vec<(u64, f64)> = caches
+        .solid_context_length_units
+        .iter()
+        .map(|(&c, &s)| (c, s))
+        .collect();
+    scales.sort_by_key(|&(c, _)| c);
+    if let Some(&(first_ctx, first)) = scales.first() {
+        if let Some(&(other_ctx, other)) = scales
+            .iter()
+            .find(|&&(_, s)| (s - first).abs() > 1e-12 * first.abs().max(s.abs()))
+        {
+            return Err(ExportError::ExportFailed {
+                reason: format!(
+                    "STEP file {source_hint}: its solids are modelled in representation \
+                     contexts of different length units (#{first_ctx}: {first} mm per unit, \
+                     #{other_ctx}: {other} mm per unit); one import scale cannot read both, \
+                     so the import is refused rather than read in the wrong unit"
+                ),
+            });
+        }
+    }
     report.roots_resolved = roots_with_solids;
     report.solids_in_roots = total_root_solids;
     // Each repair pass is timed under ROSHERA_IMPORT_PROFILE: together they
@@ -1911,6 +1935,78 @@ mod imp1_tests {
         assert!(report.ok);
         assert_eq!(report.roots_resolved, 1);
         assert_eq!(report.solids_in_roots, 1);
+    }
+
+    /// The unit cube modelled in INCHES -- `CONVERSION_BASED_UNIT('INCH')`
+    /// of 2.54 CENTI-metre, as NIST FTC 07 states it -- with an orphan
+    /// millimetre context (#991, referenced by nothing) numbered after the
+    /// cube's own (#904).
+    fn inch_cube_with_orphan_mm_context() -> String {
+        unit_cube_with_root("ADVANCED_BREP_SHAPE_REPRESENTATION").replace(
+            "#900=(NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.)LENGTH_UNIT());",
+            "#895=(NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.)LENGTH_UNIT());\
+             #896=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#895);\
+             #900=(CONVERSION_BASED_UNIT('INCH',#896)LENGTH_UNIT()NAMED_UNIT(*));",
+        ) + "#990=(NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.)LENGTH_UNIT());\
+             #991=(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
+                   GLOBAL_UNIT_ASSIGNED_CONTEXT((#990,#901,#902))\
+                   REPRESENTATION_CONTEXT('orphan','3D'));"
+    }
+
+    /// A 1-inch cube is 25.4 mm on a side in the kernel, whatever other
+    /// contexts the file carries. The orphan millimetre context used to be
+    /// applied last (contexts are dispatched in `#N` order) and the cube came
+    /// in 1 mm on a side -- inch numbers in a millimetre model.
+    #[test]
+    fn an_inch_cube_beside_an_orphan_mm_context_imports_25_4_mm_on_a_side() {
+        let src = ap242_step(&inch_cube_with_orphan_mm_context());
+        let (model, report) = import_step_text_with_report(&src, "inch-cube").unwrap();
+        assert_eq!(model.solids.len(), 1, "{:?}", report.warnings);
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut lo = [f64::INFINITY; 3];
+        for (_, v) in model.vertices.iter() {
+            for k in 0..3 {
+                hi[k] = hi[k].max(v.position[k]);
+                lo[k] = lo[k].min(v.position[k]);
+            }
+        }
+        for k in 0..3 {
+            assert!(
+                (hi[k] - lo[k] - 25.4).abs() < 1e-9,
+                "axis {k}: the cube is {} mm, a 1-inch cube is 25.4 mm",
+                hi[k] - lo[k]
+            );
+        }
+        // The file's declared unit is recorded; the unit a sheet states is
+        // the user's to choose, so the import leaves the model's document
+        // unit (what a sheet prints) at its default.
+        assert_eq!(report.source_unit.as_deref(), Some("inch"));
+        assert_eq!(
+            model.document_unit(),
+            geometry_engine::units::LengthUnit::default()
+        );
+    }
+
+    /// One import scale cannot read a solid claimed by an inch context and a
+    /// millimetre one: the import is refused, by name, rather than reading
+    /// it in whichever unit came last.
+    #[test]
+    fn a_solid_in_two_contexts_of_different_units_is_refused() {
+        let src = ap242_step(
+            &(inch_cube_with_orphan_mm_context()
+                + "#302=SHAPE_REPRESENTATION('mm copy',(#161),#991);"),
+        );
+        let err = match import_step_text_with_report(&src, "mixed-units") {
+            Ok((model, _)) => panic!(
+                "a solid in contexts of two length units imported ({} solids)",
+                model.solids.len()
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("length unit"),
+            "the refusal names the unit conflict: {err}"
+        );
     }
 
     #[tokio::test]

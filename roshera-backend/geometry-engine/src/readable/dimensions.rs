@@ -16,7 +16,7 @@
 use crate::math::{Point3, Vector3};
 use crate::primitives::face::Face;
 use crate::primitives::solid::SolidId;
-use crate::primitives::surface::{Cone, Cylinder, Sphere};
+use crate::primitives::surface::{Cone, Cylinder, Plane, RuledSurface, Sphere, Torus};
 use crate::primitives::topology_builder::BRepModel;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -309,61 +309,500 @@ fn solid_edges(model: &BRepModel, solid_id: SolidId) -> Vec<u32> {
     edges
 }
 
-/// World AABB from edge-CURVE samples (exact curves, not the mesh / vertices).
+/// The solid's world AABB, EXACT: every value is a point ON the part.
+///
+/// Each edge contributes its ends and the points inside its parameter range
+/// where a world coordinate is extreme: a line its ends; a circle or arc the
+/// analytic points `c ± r·ŵ` (ŵ the world axis projected into its plane) that
+/// the edge's sweep reaches; an ellipse the analytic parameters where a
+/// coordinate's derivative vanishes; any other curve the roots of each
+/// coordinate's derivative, bracketed densely and refined by bisection. A
+/// face whose boundary does not bound it -- a sphere, a torus, a free-form
+/// bulge -- contributes its own extremes, each only where the face's trim
+/// holds it.
+///
+/// (It used to sample 49 points per edge: on a circle seamed half a step off
+/// the world axes every extreme fell r·(1 − cos 3.75°) short -- "37.49" for a
+/// 37.50 -- and every sphere face added its centre ± radius on every axis,
+/// on the face or not.)
 fn world_aabb(model: &BRepModel, solid_id: SolidId) -> Option<Aabb> {
+    use crate::primitives::curve::NurbsCurve;
+    // The trim tests below project each face's loops once, not per point.
+    let _membership = crate::tessellation::surface::MembershipCacheScope::enter(model);
     let mut aabb = Aabb::new();
+    // Every edge's ends and the analytic extremes first; the curves that need
+    // a root search after, so a NURBS whose control hull cannot pass the box
+    // on an axis is not searched on it.
+    let mut searched: Vec<(&dyn crate::primitives::curve::Curve, f64, f64)> = Vec::new();
     for eid in solid_edges(model, solid_id) {
-        let edge = match model.edges.get(eid) {
-            Some(e) => e,
-            None => continue,
+        let Some(edge) = model.edges.get(eid) else {
+            continue;
         };
-        let curve = match model.curves.get(edge.curve_id) {
-            Some(c) => c,
-            None => continue,
+        let Some(curve) = model.curves.get(edge.curve_id) else {
+            continue;
         };
         let r = edge.param_range;
-        // 48 samples captures a full circle's ±radius extent to <0.1% of r.
-        for k in 0..=48 {
-            let t = r.start + (r.end - r.start) * (k as f64 / 48.0);
-            if let Ok(p) = curve.point_at(t) {
-                aabb.add([p.x, p.y, p.z]);
-            }
+        let (t0, t1) = (r.start.min(r.end), r.start.max(r.end));
+        if !analytic_curve_extremes(curve, t0, t1, &mut aabb) {
+            searched.push((curve, t0, t1));
         }
     }
 
-    // Edgeless closed analytic surfaces (a full sphere has NO seam edge, so the
-    // edge loop above contributes nothing) — add their exact ±radius envelope
-    // so extents stay sound. Cylinders/cones are bounded by cap/base edges and
-    // are already covered.
-    if let Some(solid) = model.solids.get(solid_id) {
-        let mut shells = vec![solid.outer_shell];
-        shells.extend_from_slice(&solid.inner_shells);
-        shells.extend_from_slice(&solid.peer_shells);
-        for sh in shells {
-            let shell = match model.shells.get(sh) {
-                Some(s) => s,
-                None => continue,
-            };
-            for &fid in &shell.faces {
-                let face = match model.faces.get(fid) {
-                    Some(f) => f,
-                    None => continue,
-                };
-                if let Some(surf) = model.surfaces.get(face.surface_id) {
-                    if let Some(sph) = surf.as_any().downcast_ref::<Sphere>() {
-                        let (c, r) = (sph.center, sph.radius);
-                        aabb.add([c.x - r, c.y - r, c.z - r]);
-                        aabb.add([c.x + r, c.y + r, c.z + r]);
-                    }
+    let faces = solid_faces(model, solid_id);
+    // Analytic surfaces first, so the free-form search below can skip a face
+    // whose control hull cannot pass the box found so far.
+    let mut free_form: Vec<u32> = Vec::new();
+    for &fid in &faces {
+        let Some(face) = model.faces.get(fid) else {
+            continue;
+        };
+        let Some(surface) = model.surfaces.get(face.surface_id) else {
+            continue;
+        };
+        let any = surface.as_any();
+        if any.downcast_ref::<Plane>().is_some()
+            || any.downcast_ref::<Cylinder>().is_some()
+            || any.downcast_ref::<Cone>().is_some()
+            || any.downcast_ref::<RuledSurface>().is_some()
+        {
+            // Ruled: a world coordinate is linear along every ruling, so
+            // its extreme over the face is on the face's boundary.
+            continue;
+        }
+        let edgeless = face_edges(model, face).is_empty();
+        let on_face = |p: [f64; 3]| {
+            edgeless
+                || crate::queries::lmd::footpoint_in_face(
+                    model,
+                    fid,
+                    &Point3::new(p[0], p[1], p[2]),
+                )
+        };
+        let candidates = if let Some(sph) = any.downcast_ref::<Sphere>() {
+            sphere_extremes(sph)
+        } else if let Some(tor) = any.downcast_ref::<Torus>() {
+            match torus_extremes(tor) {
+                Some(c) => c,
+                None => {
+                    free_form.push(fid);
+                    continue;
                 }
             }
+        } else {
+            free_form.push(fid);
+            continue;
+        };
+        for (i, sign, ring) in candidates {
+            // Every point of a ring has the same extreme coordinate; one
+            // that cannot grow the box needs no trim test.
+            let Some(first) = ring.first() else {
+                continue;
+            };
+            if aabb.any
+                && ((sign > 0.0 && first[i] <= aabb.max[i] + BOX_GROWTH)
+                    || (sign < 0.0 && first[i] >= aabb.min[i] - BOX_GROWTH))
+            {
+                continue;
+            }
+            if let Some(&p) = ring.iter().find(|&&p| on_face(p)) {
+                aabb.add(p);
+            }
         }
+    }
+    for (curve, t0, t1) in searched {
+        let axes = match curve.as_any().downcast_ref::<NurbsCurve>() {
+            Some(n) => hull_passes(n.control_points.iter().copied(), &aabb),
+            None => [true; 3],
+        };
+        curve_root_extremes(curve, t0, t1, axes, &mut aabb);
+    }
+    for fid in free_form {
+        surface_interior_extremes(model, fid, &mut aabb);
     }
 
     if aabb.any {
         Some(aabb)
     } else {
         None
+    }
+}
+
+/// Every face id of the solid (outer, inner and peer shells).
+fn solid_faces(model: &BRepModel, solid_id: SolidId) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Some(solid) = model.solids.get(solid_id) else {
+        return out;
+    };
+    let mut shells = vec![solid.outer_shell];
+    shells.extend_from_slice(&solid.inner_shells);
+    shells.extend_from_slice(&solid.peer_shells);
+    for sh in shells {
+        if let Some(shell) = model.shells.get(sh) {
+            out.extend_from_slice(&shell.faces);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+const WORLD_AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// How far (mm) past the box found so far a candidate extreme must lie
+/// before it is worth a trim test or a root search. A face's extreme that
+/// is also on its boundary is found twice -- by the edge and by the surface
+/// -- and the two computations differ in the last bits; growing the box by
+/// less than this changes no stated value.
+const BOX_GROWTH: f64 = 1e-9;
+
+fn p3a(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// Add `curve`'s two ends on `[t0, t1]` and, for a line, a circle, an arc or
+/// an ellipse, the points inside the range where a world coordinate is
+/// extreme. `false` for any other curve, whose extremes need
+/// [`curve_root_extremes`].
+fn analytic_curve_extremes(
+    curve: &dyn crate::primitives::curve::Curve,
+    t0: f64,
+    t1: f64,
+    aabb: &mut Aabb,
+) -> bool {
+    use crate::primitives::curve::{Arc, Circle, Ellipse, Line};
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    for t in [t0, t1] {
+        if let Ok(p) = curve.point_at(t) {
+            out.push(p3a(p));
+        }
+    }
+    let any = curve.as_any();
+    let done = if any.downcast_ref::<Line>().is_some() {
+        true
+    } else if let Some(a) = any.downcast_ref::<Arc>() {
+        circle_extremes(curve, a.center, a.normal, a.radius, t0, t1, &mut out);
+        true
+    } else if let Some(c) = any.downcast_ref::<Circle>() {
+        circle_extremes(curve, c.center(), c.normal(), c.radius(), t0, t1, &mut out);
+        true
+    } else if let Some(e) = any.downcast_ref::<Ellipse>() {
+        // C(t) = c + A cos t + B sin t: coordinate i is extreme where
+        // -A_i sin t + B_i cos t = 0, i.e. t = atan2(B_i, A_i) + k·π.
+        let a = e.major_axis * e.major_length;
+        let b = e.minor_axis * e.minor_length;
+        for (ai, bi) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+            if ai.hypot(bi) <= f64::EPSILON {
+                continue;
+            }
+            let base = bi.atan2(ai);
+            let pi = std::f64::consts::PI;
+            let mut k = ((t0 - base) / pi).ceil();
+            while base + k * pi <= t1 {
+                if let Ok(p) = curve.point_at(base + k * pi) {
+                    out.push(p3a(p));
+                }
+                k += 1.0;
+            }
+        }
+        true
+    } else {
+        false
+    };
+    for p in out {
+        aabb.add(p);
+    }
+    done
+}
+
+/// Per world axis: can a point inside the convex hull of `points` lie
+/// outside the box on that axis? (Every axis while the box is empty.)
+fn hull_passes(points: impl Iterator<Item = Point3>, aabb: &Aabb) -> [bool; 3] {
+    if !aabb.any {
+        return [true; 3];
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in points {
+        for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(c);
+            hi[i] = hi[i].max(c);
+        }
+    }
+    [0, 1, 2].map(|i| hi[i] > aabb.max[i] + BOX_GROWTH || lo[i] < aabb.min[i] - BOX_GROWTH)
+}
+
+/// The points of `curve` on `[t0, t1]` where a world coordinate on one of
+/// `axes` is extreme: the roots of its derivative, bracketed on a dense grid
+/// (eight samples per knot of a NURBS) and refined by bisection.
+fn curve_root_extremes(
+    curve: &dyn crate::primitives::curve::Curve,
+    t0: f64,
+    t1: f64,
+    axes: [bool; 3],
+    aabb: &mut Aabb,
+) {
+    use crate::primitives::curve::NurbsCurve;
+    if !axes.iter().any(|&a| a) || !(t1 > t0) {
+        return;
+    }
+    let n = match curve.as_any().downcast_ref::<NurbsCurve>() {
+        Some(c) => (8 * c.knots.len()).max(32),
+        None => 128,
+    };
+    let ts: Vec<f64> = (0..=n)
+        .map(|k| t0 + (t1 - t0) * (k as f64 / n as f64))
+        .collect();
+    let d: Vec<Option<Vector3>> = ts
+        .iter()
+        .map(|&t| curve.evaluate(t).ok().map(|cp| cp.derivative1))
+        .collect();
+    let comp = |v: Vector3, i: usize| [v.x, v.y, v.z][i];
+    for i in (0..3).filter(|&i| axes[i]) {
+        for k in 0..n {
+            let (Some(da), Some(db)) = (d[k], d[k + 1]) else {
+                continue;
+            };
+            let (ga, gb) = (comp(da, i), comp(db, i));
+            if ga == 0.0 {
+                if let Ok(p) = curve.point_at(ts[k]) {
+                    aabb.add(p3a(p));
+                }
+                continue;
+            }
+            if ga * gb >= 0.0 {
+                continue;
+            }
+            let (mut lo, mut hi, mut glo) = (ts[k], ts[k + 1], ga);
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if !(mid > lo && mid < hi) {
+                    break;
+                }
+                let Ok(g) = curve.evaluate(mid).map(|cp| comp(cp.derivative1, i)) else {
+                    break;
+                };
+                if g == 0.0 {
+                    lo = mid;
+                    hi = mid;
+                    break;
+                }
+                if (g > 0.0) == (glo > 0.0) {
+                    lo = mid;
+                    glo = g;
+                } else {
+                    hi = mid;
+                }
+            }
+            if let Ok(p) = curve.point_at(0.5 * (lo + hi)) {
+                aabb.add(p3a(p));
+            }
+        }
+    }
+}
+
+/// The points `c ± r·ŵ` of a circle (centre `c`, unit normal `n`, radius `r`;
+/// ŵ each world axis projected into its plane) that the curve reaches on
+/// `[t0, t1]`. The sweep is read off the curve itself -- its start point and
+/// its tangent there, its angular rate `|C'| / r` -- so it holds whatever the
+/// curve's own parametrisation, as long as its angle is linear in `t` (an
+/// arc's and a circle's are).
+fn circle_extremes(
+    curve: &dyn crate::primitives::curve::Curve,
+    c: Point3,
+    n: Vector3,
+    r: f64,
+    t0: f64,
+    t1: f64,
+    out: &mut Vec<[f64; 3]>,
+) {
+    let Ok(start) = curve.evaluate(t0) else {
+        return;
+    };
+    let Ok(n) = n.normalize() else {
+        return;
+    };
+    let speed = start.derivative1.magnitude();
+    if !(r > 0.0 && speed > 0.0) {
+        return;
+    }
+    let (Ok(a), Ok(b)) = (
+        (start.position - c).normalize(),
+        start.derivative1.normalize(),
+    ) else {
+        return;
+    };
+    let sweep = (t1 - t0) * speed / r;
+    let tau = std::f64::consts::TAU;
+    for e in WORLD_AXES {
+        let e = Vector3::new(e[0], e[1], e[2]);
+        let w = e - n * e.dot(&n);
+        let Ok(w) = w.normalize() else {
+            // The coordinate is constant round the circle.
+            continue;
+        };
+        for s in [1.0, -1.0] {
+            let d = w * s;
+            let mut phi = d.dot(&b).atan2(d.dot(&a));
+            if phi < 0.0 {
+                phi += tau;
+            }
+            if phi <= sweep + 1e-12 {
+                out.push(p3a(c + d * r));
+            }
+        }
+    }
+}
+
+/// Extreme candidates of a face along each world direction: `(axis index,
+/// sign, points)`, every point extreme along it (one, or a ring).
+type ExtremeCandidates = Vec<(usize, f64, Vec<[f64; 3]>)>;
+
+/// A sphere's six extremes, `c ± r` on each world axis.
+fn sphere_extremes(s: &Sphere) -> ExtremeCandidates {
+    let mut out = Vec::with_capacity(6);
+    for (i, e) in WORLD_AXES.iter().enumerate() {
+        for sign in [1.0, -1.0] {
+            let d = Vector3::new(e[0], e[1], e[2]) * sign;
+            out.push((i, sign, vec![p3a(s.center + d * s.radius)]));
+        }
+    }
+    out
+}
+
+/// A torus's extremes along each world direction ±e: the point
+/// `c + R·û + r·e` (û the direction projected square to the axis). Along the
+/// axis the extreme is a whole circle; every point of it is extreme, so the
+/// circle is offered as a ring of candidates and any one of them the face
+/// holds will do. `None` for a torus this does not describe (a negative or
+/// zero radius), which is searched as a free-form face instead.
+fn torus_extremes(t: &Torus) -> Option<ExtremeCandidates> {
+    let (big, small) = (t.major_radius, t.minor_radius);
+    if !(big >= 0.0 && small > 0.0) {
+        return None;
+    }
+    let k = t.axis.normalize().ok()?;
+    let mut out = Vec::with_capacity(6);
+    for (i, e) in WORLD_AXES.iter().enumerate() {
+        for sign in [1.0, -1.0] {
+            let d = Vector3::new(e[0], e[1], e[2]) * sign;
+            let perp = d - k * d.dot(&k);
+            match perp.normalize() {
+                Ok(u) if perp.magnitude() > 1e-12 => {
+                    out.push((i, sign, vec![p3a(t.center + u * big + d * small)]));
+                }
+                _ => {
+                    // d is along the axis: the circle c + r·d + R·(any û).
+                    let seed = if k.x.abs() < 0.9 {
+                        Vector3::X
+                    } else {
+                        Vector3::Y
+                    };
+                    let u = (seed - k * seed.dot(&k)).normalize().ok()?;
+                    let w = k.cross(&u);
+                    let ring = (0..64)
+                        .map(|j| {
+                            let a = std::f64::consts::TAU * j as f64 / 64.0;
+                            p3a(t.center + d * small + (u * a.cos() + w * a.sin()) * big)
+                        })
+                        .collect();
+                    out.push((i, sign, ring));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Extremes of a free-form face strictly inside its parameter domain: the
+/// critical points of each world coordinate, found by Newton's method from a
+/// grid of seeds over the face's `(u, v)` bounds and kept where the face's
+/// trim holds them. Extremes on the boundary are the edges'. A NURBS face
+/// whose control hull cannot pass the box found so far in a direction is not
+/// searched in it (its convex hull holds it).
+fn surface_interior_extremes(model: &BRepModel, fid: u32, aabb: &mut Aabb) {
+    use crate::primitives::surface::GeneralNurbsSurface;
+    const SEEDS: usize = 6;
+    let Some(face) = model.faces.get(fid) else {
+        return;
+    };
+    let Some(surface) = model.surfaces.get(face.surface_id) else {
+        return;
+    };
+    let [u0, u1, v0, v1] = if face.uv_bounds_are_measured() {
+        face.uv_bounds
+    } else {
+        let ((a, b), (c, d)) = surface.parameter_bounds();
+        [a, b, c, d]
+    };
+    if !([u0, u1, v0, v1].iter().all(|x| x.is_finite()) && u1 > u0 && v1 > v0) {
+        return;
+    }
+    let nurbs = surface.as_any().downcast_ref::<GeneralNurbsSurface>();
+    for (i, e) in WORLD_AXES.iter().enumerate() {
+        for sign in [1.0, -1.0] {
+            if let Some(g) = nurbs {
+                let pts = g.nurbs.control_points.iter().flatten().copied();
+                if !hull_passes(pts, aabb)[i] {
+                    continue;
+                }
+            }
+            let d = Vector3::new(e[0], e[1], e[2]) * sign;
+            for a in 0..SEEDS {
+                for b in 0..SEEDS {
+                    let mut u = u0 + (u1 - u0) * (a as f64 + 0.5) / SEEDS as f64;
+                    let mut v = v0 + (v1 - v0) * (b as f64 + 0.5) / SEEDS as f64;
+                    // Every iterate is a point of the surface, so one the
+                    // trim holds is a point of the part whether or not
+                    // Newton has settled; one that would leave the domain is
+                    // the boundary's, and the edges have it.
+                    let mut in_domain = true;
+                    for _ in 0..30 {
+                        let Ok(sp) = surface.evaluate_full(u, v) else {
+                            in_domain = false;
+                            break;
+                        };
+                        let (gu, gv) = (d.dot(&sp.du), d.dot(&sp.dv));
+                        let (huu, huv, hvv) = (d.dot(&sp.duu), d.dot(&sp.duv), d.dot(&sp.dvv));
+                        let det = huu * hvv - huv * huv;
+                        if !(det.abs() > 1e-300) {
+                            break;
+                        }
+                        let du = -(hvv * gu - huv * gv) / det;
+                        let dv = -(huu * gv - huv * gu) / det;
+                        let (nu, nv) = (u + du, v + dv);
+                        if !(nu > u0 && nu < u1 && nv > v0 && nv < v1) {
+                            in_domain = false;
+                            break;
+                        }
+                        u = nu;
+                        v = nv;
+                        if du.abs() <= 1e-13 * (u1 - u0) && dv.abs() <= 1e-13 * (v1 - v0) {
+                            break;
+                        }
+                    }
+                    if !in_domain {
+                        continue;
+                    }
+                    let Ok(p) = surface.point_at(u, v) else {
+                        continue;
+                    };
+                    let p = p3a(p);
+                    // Only a point that would grow the box needs the trim
+                    // test (the costly part).
+                    let grows = !aabb.any
+                        || (0..3).any(|k| {
+                            p[k] > aabb.max[k] + BOX_GROWTH || p[k] < aabb.min[k] - BOX_GROWTH
+                        });
+                    if grows
+                        && crate::tessellation::surface::point_inside_face_uv_scoped(
+                            u, v, face, model,
+                        )
+                    {
+                        aabb.add(p);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -527,7 +966,6 @@ fn sharp_axial_extent(
     axis: Vector3,
     (lo, hi): (f64, f64),
 ) -> (f64, f64) {
-    use crate::primitives::surface::{Plane, Torus};
     let edge_faces = edge_faces_of(model, solid_id);
     let station = |p: Point3| (p - origin).dot(&axis);
     let is_blend = |fid: u32| {
@@ -782,6 +1220,19 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                     sharp_axial_extent(model, solid_id, fid, face, cyl.origin, axis, (lo, hi));
                 let length = (shi - slo).abs();
                 if length > 1e-9 {
+                    // A view draws a length from `anchor - axis * L/2` to
+                    // `anchor + axis * L/2`, so its anchor is half way between
+                    // the two stations it measures -- the SHARP ones, not the
+                    // trimmed face's middle (the two differ whenever a blend
+                    // at one end carried its station across: a 5 between
+                    // planes at 19 and 24 was drawn 17 .. 22). The diameter
+                    // keeps its anchor on the face.
+                    let smid = 0.5 * (slo + shi);
+                    let length_anchor = [
+                        cyl.origin.x + axis.x * smid + rd.x * cyl.radius,
+                        cyl.origin.y + axis.y * smid + rd.y * cyl.radius,
+                        cyl.origin.z + axis.z * smid + rd.z * cyl.radius,
+                    ];
                     out.push(DimensionRecord {
                         id: id(),
                         kind: "length".into(),
@@ -789,7 +1240,7 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                         unit: unit_suffix.into(),
                         label: format!("L {}", unit.format_len_bare(length)),
                         entities: vec![fid],
-                        anchor,
+                        anchor: length_anchor,
                         direction: [axis.x, axis.y, axis.z],
                         axis: Some(axis_arr),
                         pid: feature_dim_pid(model, &[fid], "length"),
@@ -1254,8 +1705,6 @@ fn covers_zero(covers: Option<(f64, f64)>) -> bool {
 /// A face that matches neither exactly gets no callout -- never an
 /// approximate one.
 fn blend_records(model: &BRepModel, solid_id: SolidId) -> Vec<BlendCallout> {
-    use crate::primitives::surface::{Plane, Torus};
-
     let Some(solid) = model.solids.get(solid_id) else {
         return Vec::new();
     };
@@ -1545,11 +1994,16 @@ fn blend_records(model: &BRepModel, solid_id: SolidId) -> Vec<BlendCallout> {
 /// blind holes ("Ø30 ↧ 8" and "Ø30 ↧ 15") on the live mounting plate.
 ///
 /// Walls are merged when their diameters agree, their axes coincide, and
-/// their axial spans touch or overlap. The surviving diameter record names
-/// every face and sits at the merged span's mid-height; the merged length is
-/// the union span; position records of the absorbed faces fold into the
-/// survivor's. Different diameters (a counterbore over its drill) never
-/// merge.
+/// their axial spans touch or overlap. A wall's span is what its LENGTH
+/// record measures: the length's anchor sits half way between its two
+/// stations. (It used to be read as the diameter's anchor -- the trimmed
+/// face's middle -- plus or minus half the length, which carries its ends
+/// across any blend: a chamfered wall's span came out shifted, and two walls
+/// whose planes are 35 apart merged into a "36".) The surviving diameter
+/// record names every face and keeps its anchor on its own face; the merged
+/// length is the union span, anchored at its middle; position records of the
+/// absorbed faces fold into the survivor's. Different diameters (a
+/// counterbore over its drill) never merge.
 fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
     const TOL: f64 = 1e-3;
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1587,17 +2041,30 @@ fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
             on_axis[1] - axis[1] * mid,
             on_axis[2] - axis[2] * mid,
         ];
+        // The wall's length names its faces -- and, when two walls of one
+        // cylinder share their sharp span (one length, deduped), the other
+        // wall's too, while their diameters, on different trimmed faces,
+        // stay apart.
         let len = rows
             .iter()
-            .position(|l| l.kind == "length" && l.entities == d.entities);
-        let half = len.map(|j| 0.5 * rows[j].value).unwrap_or(0.0);
+            .position(|l| l.kind == "length" && d.entities.iter().all(|e| l.entities.contains(e)));
+        // The span the length measures: its anchor (on the wall, square off
+        // the axis from it) is at the middle of its two stations.
+        let (lo, hi) = match len {
+            Some(j) => {
+                let at = dot(rows[j].anchor, axis);
+                let half = 0.5 * rows[j].value;
+                (at - half, at + half)
+            }
+            None => (mid, mid),
+        };
         walls.push(Wall {
             dia: i,
             len,
             axis,
             foot,
-            lo: mid - half,
-            hi: mid + half,
+            lo,
+            hi,
         });
     }
 
@@ -1678,6 +2145,8 @@ fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
         let mid = 0.5 * (lo + hi);
         let survivor = members[0];
         let (dia_i, len_i) = (walls[survivor].dia, walls[survivor].len);
+        // Only the length moves (to the middle of the union span); the
+        // diameter stays where it is, on its own face.
         let shift = mid - 0.5 * (walls[survivor].lo + walls[survivor].hi);
         let moved = |p: [f64; 3]| {
             [
@@ -1686,7 +2155,6 @@ fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
                 p[2] + axis[2] * shift,
             ]
         };
-        rows[dia_i].anchor = moved(rows[dia_i].anchor);
         rows[dia_i].entities = faces.clone();
         if let Some(j) = len_i {
             rows[j].anchor = moved(rows[j].anchor);
@@ -1710,7 +2178,9 @@ fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
         }
         for &w in &members[1..] {
             drop.insert(walls[w].dia);
-            if let Some(j) = walls[w].len {
+            // A length the survivor shares (one deduped length naming both
+            // walls) is the merged length, not an absorbed one.
+            if let Some(j) = walls[w].len.filter(|&j| Some(j) != len_i) {
                 drop.insert(j);
             }
         }
@@ -1891,6 +2361,214 @@ mod tests {
             merged.len(),
             2,
             "records with different values must not merge: {merged:?}"
+        );
+    }
+
+    // ── The part box is exact, not sampled ────────────────────────────────────
+
+    /// A Ø20 cylinder turned 3.75° about its own axis: its rim circles start
+    /// half a 7.5° step off the world axes, so a 49-point sample of each rim
+    /// never lands on an extreme and the box came out r·(1 − cos 3.75°) =
+    /// 0.0214 mm short on every side (CADGenBench part 122 printed "37.49"
+    /// for a 37.50). The box is the circle's true extent, and a position
+    /// measured from its corner is exactly the radius.
+    #[test]
+    fn a_cylinder_seamed_between_the_samples_has_its_exact_box() {
+        use crate::math::Matrix4;
+        use crate::operations::transform::{transform_solid, TransformOptions};
+        let mut m = BRepModel::new();
+        let c = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::ZERO, Vector3::Z, 10.0, 20.0)
+            .expect("cyl"));
+        transform_solid(
+            &mut m,
+            c,
+            Matrix4::rotation_z(3.75_f64.to_radians()),
+            TransformOptions::default(),
+        )
+        .expect("turn the seam off the sampling grid");
+        let dims = extract_dimensions(&m, c);
+        for (axis, want) in [(0usize, 20.0), (1, 20.0), (2, 20.0)] {
+            let e = dims
+                .iter()
+                .find(|d| d.kind == "extent" && d.direction[axis] > 0.5)
+                .unwrap_or_else(|| panic!("extent on axis {axis}: {dims:?}"));
+            assert!(
+                (e.value - want).abs() < 1e-9,
+                "extent on axis {axis}: {} (short by {:.3e}), the cylinder is {want}",
+                e.value,
+                want - e.value
+            );
+        }
+        let positions: Vec<f64> = dims
+            .iter()
+            .filter(|d| d.kind == "position")
+            .map(|d| d.value)
+            .collect();
+        assert!(!positions.is_empty(), "the axis is located: {dims:?}");
+        for p in positions {
+            assert!(
+                (p - 10.0).abs() < 1e-9,
+                "the axis is one radius from the box corner: {p}"
+            );
+        }
+    }
+
+    /// A Ø20 sphere with everything above z = 4 cut away. Its box is
+    /// x, y ∈ [-10, 10] (the equator is on the face) and z ∈ [-10, 4]: the
+    /// top pole is NOT on the face. Every sphere face used to add its centre
+    /// ± radius on every axis, so the box claimed z up to 10 (a 20, not 14).
+    #[test]
+    fn a_cut_sphere_takes_only_the_extremes_on_its_face() {
+        use crate::math::Matrix4;
+        use crate::operations::transform::{transform_solid, TransformOptions};
+        let mut m = BRepModel::new();
+        let ball = sid(TopologyBuilder::new(&mut m)
+            .create_sphere_3d(Point3::ZERO, 10.0)
+            .expect("sphere"));
+        let knife = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(60.0, 60.0, 60.0)
+            .expect("knife"));
+        transform_solid(
+            &mut m,
+            knife,
+            Matrix4::from_translation(&Vector3::new(0.0, 0.0, 34.0)),
+            TransformOptions::default(),
+        )
+        .expect("lift the knife to z >= 4");
+        let part = boolean_operation(
+            &mut m,
+            ball,
+            knife,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .expect("cut the top off");
+        let dims = extract_dimensions(&m, part);
+        for (axis, want) in [(0usize, 20.0), (1, 20.0), (2, 14.0)] {
+            let e = dims
+                .iter()
+                .find(|d| d.kind == "extent" && d.direction[axis] > 0.5)
+                .unwrap_or_else(|| panic!("extent on axis {axis}: {dims:?}"));
+            assert!(
+                (e.value - want).abs() < 1e-9,
+                "extent on axis {axis}: {}, the cut sphere is {want}",
+                e.value
+            );
+        }
+    }
+
+    /// The curve paths the parts above do not reach, each to the exact
+    /// extreme: an ellipse arc's, from its derivative's analytic roots, and
+    /// a NURBS's, from the root search -- a cubic Bezier whose y peaks off
+    /// every sample, at t = (5 - sqrt 7) / 6, while its control hull reaches 3.
+    #[test]
+    fn an_ellipse_arc_and_a_nurbs_reach_their_true_extremes() {
+        use crate::primitives::curve::{Ellipse, NurbsCurve};
+        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let e = Ellipse::new(
+            Point3::ZERO,
+            Vector3::new(c, s, 0.0),
+            Vector3::new(-s, c, 0.0),
+            10.0,
+            4.0,
+        )
+        .expect("ellipse");
+        // On t in [-1, 1.5] both maxima are inside the range: x at
+        // atan2(-4 sin30, 10 cos30) = -0.23, y at atan2(4 cos30, 10 sin30)
+        // = 0.61.
+        let mut bb = Aabb::new();
+        assert!(analytic_curve_extremes(&e, -1.0, 1.5, &mut bb));
+        let x_max = (100.0 * c * c + 16.0 * s * s).sqrt();
+        let y_max = (100.0 * s * s + 16.0 * c * c).sqrt();
+        assert!(
+            (bb.max[0] - x_max).abs() < 1e-12,
+            "x {} vs {x_max}",
+            bb.max[0]
+        );
+        assert!(
+            (bb.max[1] - y_max).abs() < 1e-12,
+            "y {} vs {y_max}",
+            bb.max[1]
+        );
+
+        let cubic = NurbsCurve::new(
+            3,
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 3.0, 0.0),
+                Point3::new(3.0, 1.0, 0.0),
+                Point3::new(4.0, 0.0, 0.0),
+            ],
+            vec![1.0; 4],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .expect("cubic");
+        let mut bb = Aabb::new();
+        assert!(!analytic_curve_extremes(&cubic, 0.0, 1.0, &mut bb));
+        // The ends span x 0 .. 4 and y = 0: only y's hull passes the box.
+        assert_eq!(
+            hull_passes(cubic.control_points.iter().copied(), &bb),
+            [false, true, false]
+        );
+        curve_root_extremes(&cubic, 0.0, 1.0, [true, true, true], &mut bb);
+        // y(t) = 9 t (1 - t)^2 + 3 t^2 (1 - t); y'(t) = 9 - 30 t + 18 t^2.
+        let t = (5.0 - 7.0_f64.sqrt()) / 6.0;
+        let y_peak = 9.0 * t * (1.0 - t).powi(2) + 3.0 * t * t * (1.0 - t);
+        assert!(
+            (bb.max[1] - y_peak).abs() < 1e-12,
+            "y peak {} vs {y_peak}",
+            bb.max[1]
+        );
+        assert!((bb.max[0] - 4.0).abs() < 1e-12 && bb.min[1].abs() < 1e-12);
+    }
+
+    /// Two walls of one Ø20 cylinder (axis Z) whose sharp spans agree --
+    /// both 0 .. 30 -- but whose trimmed faces differ: one LENGTH (deduped,
+    /// naming both faces) and two diameters on different faces. They are one
+    /// wall: one diameter naming both faces, one length 30 between 0 and 30.
+    /// Matched only by an EQUAL face list, neither diameter found its length
+    /// and the two walls stayed two.
+    ///
+    /// Mutation: match a wall's length by equal faces again -> two
+    /// diameters -> RED.
+    #[test]
+    fn walls_sharing_one_deduped_length_merge_into_one() {
+        let rec =
+            |id: &str, kind: &str, value: f64, faces: Vec<u32>, anchor: [f64; 3]| DimensionRecord {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                value,
+                unit: "mm".to_string(),
+                label: format!("L {value:.2}"),
+                entities: faces,
+                anchor,
+                direction: if kind == "length" {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                },
+                axis: Some([0.0, 0.0, 1.0]),
+                pid: None,
+                datum: None,
+            };
+        let rows = vec![
+            // Trimmed 2 .. 28 and 5 .. 25: diameters at z = 15 and 15.5.
+            rec("d0", "diameter", 20.0, vec![7], [10.0, 0.0, 15.0]),
+            rec("d1", "diameter", 20.0, vec![11], [10.0, 0.0, 15.5]),
+            rec("d2", "length", 30.0, vec![7, 11], [10.0, 0.0, 15.0]),
+        ];
+        let out = merge_coaxial_walls(rows);
+        let dias: Vec<&DimensionRecord> = out.iter().filter(|d| d.kind == "diameter").collect();
+        let lens: Vec<&DimensionRecord> = out.iter().filter(|d| d.kind == "length").collect();
+        assert_eq!(dias.len(), 1, "one wall: {out:?}");
+        assert_eq!(dias[0].entities, vec![7, 11]);
+        assert_eq!(lens.len(), 1, "one length: {out:?}");
+        assert!((lens[0].value - 30.0).abs() < 1e-12);
+        let ends = [-1.0, 1.0].map(|s| lens[0].anchor[2] + s * 0.5 * lens[0].value);
+        assert!(
+            ends[0].abs() < 1e-12 && (ends[1] - 30.0).abs() < 1e-12,
+            "{ends:?}"
         );
     }
 }

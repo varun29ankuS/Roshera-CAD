@@ -251,6 +251,22 @@ pub struct ResolutionCaches {
     /// or any complex carrying `LENGTH_UNIT`). Resolved during the
     /// `Unit` phase by [`super::handlers::tier1::units`].
     pub length_units: HashMap<u64, f64>,
+    /// Source `#N` of a length unit → the unit as the file declares it:
+    /// `"mm"`, `"cm"`, `"m"`, … for an SI unit, the conversion's own name in
+    /// lower case (`"inch"`, `"foot"`) for a conversion-based one.
+    pub length_unit_names: HashMap<u64, String>,
+    /// The representation contexts the file's solids are modelled in: the
+    /// `context_of_items` of every representation whose items include a
+    /// `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS`. Found once, on the first
+    /// context the unit phase meets (`None` until then). Only these contexts
+    /// set the import's unit scale: a file may carry other contexts -- an
+    /// annotation's, or one nothing references -- in other units (NIST FTC
+    /// 07: the solid in inches beside an orphan millimetre context).
+    pub solid_contexts: Option<HashSet<u64>>,
+    /// Solid context `#N` → the length scale (mm per source unit) it
+    /// assigned. Two different scales are a file one import scale cannot
+    /// read, and the import refuses it.
+    pub solid_context_length_units: HashMap<u64, f64>,
     /// Source `#N` → radians-per-source-unit for a plane-angle-typed
     /// unit (`SI_UNIT($,.RADIAN.)`, `CONVERSION_BASED_UNIT('DEGREE',…)`).
     pub angle_units: HashMap<u64, f64>,

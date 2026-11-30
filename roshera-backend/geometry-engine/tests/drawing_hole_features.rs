@@ -1186,6 +1186,101 @@ fn a_bore_through_plate_and_boss_is_one_through_hole() {
     );
 }
 
+/// The merged bore of plate and boss, chamfered 1 mm at its top rim, is 28
+/// long -- from the boss bottom (z = -18) to the plate top (z = 10) -- and is
+/// drawn between those planes. Each wall's span used to be read as its
+/// TRIMMED middle plus or minus half its SHARP length: the plate wall (trimmed
+/// -10 .. 9, sharp -10 .. 10) became -10.5 .. 9.5, so the merged bore read
+/// 27.5 and ended half a millimetre short of both planes. Found on a
+/// CADGenBench sheet as a "36" between two walls whose planes are 35 apart.
+#[test]
+fn a_chamfered_bore_through_plate_and_boss_is_one_length_between_its_planes() {
+    use geometry_engine::operations::chamfer::{chamfer_edges, ChamferOptions, ChamferType};
+    use geometry_engine::primitives::surface::Cylinder;
+    use geometry_engine::readable::dimensions::extract_dimensions;
+    let mut m = BRepModel::new();
+    let mut s = plate(&mut m);
+    let bore = cyl(&mut m, 0.0, 0.0, -11.0, 15.0, 22.0);
+    s = cut(&mut m, s, bore);
+    let boss = cyl(&mut m, 0.0, 0.0, -18.0, 20.0, 8.0);
+    s = boolean_operation(&mut m, s, boss, BooleanOp::Union, BooleanOptions::default()).unwrap();
+    let bore2 = cyl(&mut m, 0.0, 0.0, -19.0, 15.0, 9.0);
+    s = cut(&mut m, s, bore2);
+    // The bore's top rim: curved edges on the r = 15 circle at z = 10.
+    let top_rim: Vec<u32> = m
+        .edges
+        .iter()
+        .filter(|(_, e)| {
+            m.vertices.get(e.start_vertex).is_some_and(|v| {
+                let p = v.position;
+                (p[2] - 10.0).abs() < 1e-6 && (p[0].hypot(p[1]) - 15.0).abs() < 1e-6
+            }) && m
+                .curves
+                .get(e.curve_id)
+                .is_some_and(|c| !c.is_linear(geometry_engine::math::Tolerance::default()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!top_rim.is_empty(), "fixture: the bore's top rim");
+    chamfer_edges(
+        &mut m,
+        s,
+        top_rim,
+        ChamferOptions {
+            chamfer_type: ChamferType::EqualDistance(1.0),
+            distance1: 1.0,
+            distance2: 1.0,
+            ..Default::default()
+        },
+    )
+    .expect("a 1 mm chamfer on the bore's top rim");
+    assert!(
+        m.certify_solid(s).is_sound(),
+        "fixture must be a sound part"
+    );
+    let walls: Vec<u32> = m
+        .faces
+        .iter()
+        .filter(|(_, f)| {
+            m.surfaces.get(f.surface_id).is_some_and(|sf| {
+                sf.as_any()
+                    .downcast_ref::<Cylinder>()
+                    .is_some_and(|c| (c.radius - 15.0).abs() < 1e-9)
+            })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        walls.len() >= 2,
+        "fixture: two coaxial bore walls {walls:?}"
+    );
+    let dims = extract_dimensions(&m, s);
+    let length = dims
+        .iter()
+        .find(|d| d.kind == "length" && walls.iter().all(|w| d.entities.contains(w)))
+        .unwrap_or_else(|| {
+            panic!(
+                "one length naming every bore wall {walls:?}: {:?}",
+                dims.iter()
+                    .filter(|d| d.kind == "length")
+                    .map(|d| (&d.label, &d.entities))
+                    .collect::<Vec<_>>()
+            )
+        });
+    // The ends a view draws: anchor -/+ direction * value / 2.
+    let end = |s: f64| length.anchor[2] + s * length.direction[2] * 0.5 * length.value;
+    let (lo, hi) = (end(-1.0).min(end(1.0)), end(-1.0).max(end(1.0)));
+    assert!(
+        (length.value - 28.0).abs() < 1e-9,
+        "the bore is 28 long (z = -18 .. 10), not {}",
+        length.value
+    );
+    assert!(
+        (lo + 18.0).abs() < 1e-9 && (hi - 10.0).abs() < 1e-9,
+        "the bore's length is drawn from z = {lo} to z = {hi}; its planes are at -18 and 10"
+    );
+}
+
 /// The live mounting plate, rebuilt: 120 x 80 x 15, a Ø40 x 8 boss under it,
 /// a Ø30 bore through both (two cuts, as the agent made it), and four Ø6.6
 /// THRU holes counterbored Ø11 x 6.5 from the top on a 100 x 60 pattern. Its

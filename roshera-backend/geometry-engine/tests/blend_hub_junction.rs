@@ -359,6 +359,53 @@ fn a_blended_hub_is_dimensioned_to_its_sharp_corners() {
     );
 }
 
+/// The hub's 20 is drawn between the planes it measures: the flange top
+/// (z = 12) and the hub top (z = 32). Its value was carried across the R3
+/// fillet and the 0.5 chamfer to those planes, but its anchor stayed at the
+/// middle of the TRIMMED face (z = 15 .. 31.5, mid 23.25), so the projected
+/// dimension ran 13.25 .. 33.25 -- off both planes. Found on CADGenBench
+/// sheets (a "5" drawn 17 .. 22 between planes at 19 and 24).
+#[test]
+fn a_blended_hubs_length_is_drawn_between_the_planes_it_measures() {
+    use geometry_engine::drawing::dimensioning::visible_dimensions;
+    use geometry_engine::drawing::types::ProjectionType;
+    use geometry_engine::primitives::surface::Cylinder;
+    let (m, part) = blended_hub(0.5, 3.0);
+    let hub_face = m
+        .faces
+        .iter()
+        .find(|(_, f)| {
+            m.surfaces.get(f.surface_id).is_some_and(|s| {
+                s.as_any()
+                    .downcast_ref::<Cylinder>()
+                    .is_some_and(|c| (c.radius - 22.5).abs() < 1e-9)
+            })
+        })
+        .map(|(id, _)| id)
+        .expect("the hub's cylinder face");
+    let front = visible_dimensions(&m, part, ProjectionType::Front, 1e-3);
+    let length = front
+        .iter()
+        .find(|d| d.kind == "length" && d.entities.contains(&hub_face))
+        .unwrap_or_else(|| {
+            panic!(
+                "the hub's length in FRONT: {:?}",
+                front
+                    .iter()
+                    .map(|d| (&d.kind, &d.label, &d.entities))
+                    .collect::<Vec<_>>()
+            )
+        });
+    // FRONT draws model Z upward (view v): both ends on the measured planes.
+    let (lo, hi) = (length.a[1].min(length.b[1]), length.a[1].max(length.b[1]));
+    assert!(
+        (lo - 12.0).abs() < 1e-9 && (hi - 32.0).abs() < 1e-9,
+        "the hub's {} is drawn from z = {lo} to z = {hi}; the planes it measures are at 12 and 32",
+        length.label
+    );
+    assert!((length.value - 20.0).abs() < 1e-9, "value {}", length.value);
+}
+
 /// The hub with a `chamfer` mm equal-distance chamfer on its top rim, then an
 /// R`fillet` junction fillet (the order the live hub was built in).
 fn blended_hub(chamfer: f64, fillet: f64) -> (BRepModel, SolidId) {
