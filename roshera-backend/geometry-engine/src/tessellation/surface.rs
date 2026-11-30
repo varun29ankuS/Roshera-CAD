@@ -152,6 +152,71 @@ pub(crate) fn cylinder_err_may_take_untrimmed_grid(e: &super::curved_cdt::Curved
     }
 }
 
+/// Does `face` enclose nothing: no hole, and its outer loop's boundary --
+/// the edges' cached samples, in loop order -- walks every chord once each
+/// way, out and straight back along itself?
+///
+/// Import can leave such a face. CADGenBench part 246's face 191 is a
+/// cylinder sliver 0.003 mm wide between two rulings, inside the file's
+/// 5 um vertex tolerance: the vertices at each end were merged, the two
+/// short closing curves fell away, and the loop became two straight edges
+/// between the same two vertices, one walked each way. There is no surface
+/// between them. Curved-CDT refused the two-point outline
+/// (`DegenerateLoop`) and the cylinder's fallback gridded an untrimmed band
+/// of the wall, whose rim met none of its neighbours: 16 open mesh edges.
+/// Meshed as nothing, the two edges' samples -- the same points, snapped
+/// to the same vertices -- are left to the faces across them, which then
+/// meet there; if they do not, the open edges are still counted.
+///
+/// Chords are matched as the weld matches points (within
+/// `MESH_WELD_CAP`), each used once, and they must come from different
+/// edges: a loop that walks one edge twice (a seam) is left to the meshers,
+/// because on a closed surface a loop of seams bounds the whole of it.
+fn outline_encloses_nothing(face: &Face, model: &BRepModel, cache: &EdgeSampleCache) -> bool {
+    if !face.inner_loops.is_empty() {
+        return false;
+    }
+    let Some(lp) = model.loops.get(face.outer_loop) else {
+        return false;
+    };
+    if lp.edges.is_empty() {
+        return false;
+    }
+    // A SEAM -- one edge walked out and back -- doubles back too, yet on a
+    // surface that closes on itself a loop of seams alone bounds all of it:
+    // a whole torus is its two seam circles, each walked once each way, and
+    // a whole sphere its seam meridian. Only an outline whose doubled
+    // chords belong to DIFFERENT edges is read as enclosing nothing (the
+    // torus in `poke_matrix`'s contained cell vanished when seams counted).
+    let mut seen = std::collections::HashSet::with_capacity(lp.edges.len());
+    if !lp.edges.iter().all(|&e| seen.insert(e)) {
+        return false;
+    }
+    let rim = loop_rim_samples(lp, model, cache);
+    let n = rim.len();
+    if n < 2 {
+        return false;
+    }
+    let same = |a: Point3, b: Point3| {
+        (a - b).magnitude() <= crate::math::tolerance::authority::MESH_WELD_CAP
+    };
+    let mut used = vec![false; n];
+    for k in 0..n {
+        if used[k] {
+            continue;
+        }
+        let (a, b) = (rim[k], rim[(k + 1) % n]);
+        let partner =
+            (0..n).find(|&j| j != k && !used[j] && same(rim[j], b) && same(rim[(j + 1) % n], a));
+        let Some(j) = partner else {
+            return false;
+        };
+        used[k] = true;
+        used[j] = true;
+    }
+    true
+}
+
 /// Tessellate a face into triangles
 pub fn tessellate_face(
     face: &Face,
@@ -165,6 +230,12 @@ pub fn tessellate_face(
         Some(s) => s,
         None => return,
     };
+    // A face whose outline encloses nothing has nothing to mesh. Every
+    // mesher below would take its doubled-back outline for a region (or
+    // refuse it and fall back to an untrimmed grid of the surface).
+    if outline_encloses_nothing(face, model, cache) {
+        return;
+    }
 
     match surface.type_name() {
         "Plane" => tessellate_planar_face(face, model, params, cache, mesh),
@@ -3649,6 +3720,48 @@ fn sphere_turned_to_face(
     (a.dot(&b) > 0.0).then_some(turned)
 }
 
+/// [`loop_rim_samples`] of the loop's RIM alone, when the loop has an
+/// EXCURSION: it walks out along some edges and straight back along the same
+/// edges, each the other way (a seam from the rim up to a pole and down
+/// again). The excursion lies inside the face. It is cancelled as in
+/// reducing a word: an edge followed at once by itself the other way goes,
+/// the loop is closed round, and that repeats. `None` for a loop with no
+/// excursion (or nothing but one).
+fn loop_rim_without_excursions(
+    loop_data: &crate::primitives::r#loop::Loop,
+    model: &BRepModel,
+    cache: &EdgeSampleCache,
+) -> Option<Vec<Point3>> {
+    type Use = (crate::primitives::edge::EdgeId, bool);
+    let entries: Vec<Use> = loop_data
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| (e, loop_data.orientations.get(i).copied().unwrap_or(true)))
+        .collect();
+    let cancels = |a: Use, b: Use| a.0 == b.0 && a.1 != b.1;
+    let mut kept: Vec<Use> = Vec::with_capacity(entries.len());
+    for &entry in &entries {
+        if kept.last().is_some_and(|&top| cancels(top, entry)) {
+            kept.pop();
+        } else {
+            kept.push(entry);
+        }
+    }
+    while kept.len() >= 2 && cancels(kept[kept.len() - 1], kept[0]) {
+        kept.pop();
+        kept.remove(0);
+    }
+    if kept.len() == entries.len() || kept.is_empty() {
+        return None;
+    }
+    let mut rim_only = crate::primitives::r#loop::Loop::new(loop_data.id, loop_data.loop_type);
+    for (eid, forward) in kept {
+        rim_only.add_edge(eid, forward);
+    }
+    Some(loop_rim_samples(&rim_only, model, cache))
+}
+
 /// Tessellate an arc-bounded spherical POLYGON (a face of a mutually-intersecting
 /// cut-circle arrangement — the corner-poke case, where the region is a spherical
 /// triangle/quad bounded by circle arcs with no inner holes).
@@ -3688,6 +3801,9 @@ fn tessellate_spherical_polygon(
     let osign = face.orientation.sign();
 
     let rim = loop_rim_samples(lp, model, cache);
+    // The rim without the loop's EXCURSIONS -- a seam walked from the rim
+    // out to the pole and straight back. `Some` only when the loop has one.
+    let rim_only = loop_rim_without_excursions(lp, model, cache);
     let m = rim.len();
     if m < 3 {
         return false;
@@ -3717,6 +3833,8 @@ fn tessellate_spherical_polygon(
         }
     }
 
+    // Whether the azimuth sort below found the rim out of loop order.
+    let mut out_of_order = false;
     // Order the rim by azimuth around the centroid so the fan always sees a
     // SIMPLE (non-self-crossing) boundary, independent of the order/handedness
     // in which the boundary arcs were concatenated into the loop. The faces
@@ -3769,6 +3887,7 @@ fn tessellate_spherical_polygon(
         // stands as before.
         let in_loop_order = (0..m).all(|k| (order[(k + 1) % m] + m - order[k]) % m == 1)
             || (0..m).all(|k| (order[k] + m - order[(k + 1) % m]) % m == 1);
+        out_of_order = !in_loop_order;
         if !in_loop_order {
             let length = |idx: &dyn Fn(usize) -> usize| -> f64 {
                 (0..m)
@@ -3848,6 +3967,37 @@ fn tessellate_spherical_polygon(
         rim = order.iter().map(|&i| rim[i]).collect();
         dirs = order.iter().map(|&i| dirs[i]).collect();
     }
+    // A loop with an EXCURSION that sorts out of order is fanned from its rim
+    // alone, in loop order. The seam's samples are in the stored rim, so the
+    // sort has no true order to find: collapsing the seam's return leg makes
+    // the sorted rim SHORTER than the stored one, which read as a repair and
+    // fanned a scrambled boundary (CADGenBench part 211, sphere faces 95 and
+    // 120: 23 open mesh edges). The seam is walked twice by this face and lies
+    // inside it, so no other face's mesh needs its samples. Which path the
+    // face takes is still decided on the WHOLE rim, as before: a loop whose
+    // sort comes out longer is meshed from its edges first (CADGenBench part
+    // 240's sphere faces, which certify that way), and only if both charts
+    // refuse does its fan take the rim alone.
+    if let Some(only) = rim_only.filter(|_| out_of_order) {
+        if only.len() < 3 {
+            return false;
+        }
+        dirs = only
+            .iter()
+            .map(|&p| (p - o).normalize().unwrap_or(Vector3::Z))
+            .collect();
+        cdir = match dirs.iter().fold(Vector3::ZERO, |a, &d| a + d).normalize() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if let Some(hint) = model.cap_apex_hint.get(&face.id) {
+            if let Ok(d) = (*hint.value() - o).normalize() {
+                cdir = d;
+            }
+        }
+        rim = only;
+    }
+    let m = rim.len();
     // The concentric-ring fan slerps every rim point toward the centroid, so it
     // fills any star-shaped (from the centroid) spherical polygon whose rim sits
     // strictly within the open hemisphere antipodal to NONE of it — i.e. every
@@ -3858,6 +4008,47 @@ fn tessellate_spherical_polygon(
     // Reject only that. The earlier π/2 cap wrongly bounced the large sphere-
     // OUTSIDE union faces to a non-conforming fallback mesher, so their arc rims
     // didn't weld to the box-corner caps and the corner detached in the mesh.
+    let max_ang = dirs
+        .iter()
+        .map(|&d| d.dot(&cdir).clamp(-1.0, 1.0).acos())
+        .fold(0.0_f64, f64::max);
+    if max_ang >= std::f64::consts::PI * 0.95 {
+        return false;
+    }
+    // A fan apex a hair off one of the sphere's poles is put ON the pole.
+    // Left a hair off it, the apex is a corner at an arbitrary-looking u
+    // beside the pole, and the fan facet across from it has an edge running
+    // straight over the pole to a corner half a period away -- a facet the
+    // certificate reads as bridging the face, with nothing at the pole to say
+    // otherwise (CADGenBench part 211, sphere face 110: apex 1.3 um off the
+    // pole, the part's last blocker). Only a pole closer to the apex than half
+    // the fan's innermost ring step toward the NEAREST rim point is taken: the
+    // region then holds it inside its innermost ring all round, and the move
+    // is smaller than any facet. (Measured from the farthest rim point
+    // instead, a sliver over a pole had its apex dragged out to the pole beside
+    // its long edge, and its fan no longer met that edge.)
+    let min_ang = dirs
+        .iter()
+        .map(|&d| d.dot(&cdir).clamp(-1.0, 1.0).acos())
+        .fold(f64::INFINITY, f64::min);
+    let inner_step = min_ang / arc_steps_for_quality(max_ang, r, params).max(2) as f64;
+    let (_, (v_lo, v_hi)) = surface.parameter_bounds();
+    for v in [v_lo, v_hi] {
+        let (Ok(pole), Ok(across)) = (
+            surface.point_at(0.0, v),
+            surface.point_at(std::f64::consts::PI, v),
+        ) else {
+            continue;
+        };
+        if (pole - across).magnitude() > 1e-9 * (1.0 + r) {
+            continue; // not a pole: u moves the point there
+        }
+        if let Ok(d) = (pole - o).normalize() {
+            if d.dot(&cdir).clamp(-1.0, 1.0).acos() < 0.5 * inner_step {
+                cdir = d;
+            }
+        }
+    }
     let max_ang = dirs
         .iter()
         .map(|&d| d.dot(&cdir).clamp(-1.0, 1.0).acos())
@@ -8363,18 +8554,39 @@ fn tessellate_nurbs_skin_lateral(
         return false;
     }
     let at_u = |fraction: f64| u_lo + (u_hi - u_lo) * fraction;
-    let at_v = |fraction: f64| v_lo + (v_hi - v_lo) * fraction;
-    // Classify the v_lo vs v_hi rim by proximity of each ring's seam point to
-    // S(u_lo, v_lo) / S(u_lo, v_hi).
-    let p00 = match surface.point_at(u_lo, v_lo) {
+    // The face's own band of v, between the v its two rims sit at -- read
+    // off the rims' samples, not the surface's domain. A skin's face need
+    // not span its surface's whole v: CADGenBench part 126's faces 200 and
+    // 222 are the band v in [0, 0.266]. Rows laid over the whole domain and
+    // the last joined back to the upper rim folded a band over the face
+    // (100 and 200 mesh edges walked the same way by two facets).
+    let ring_v = |samples: &[Point3]| -> Option<f64> {
+        let last = samples.len().saturating_sub(1);
+        let mut vs: Vec<f64> = (0..5)
+            .filter_map(|k| {
+                surface
+                    .closest_point(&samples[k * last / 4], Tolerance::default())
+                    .ok()
+                    .map(|(_, v)| v)
+                    .filter(|v| v.is_finite())
+            })
+            .collect();
+        vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        vs.get(vs.len() / 2).copied()
+    };
+    let (Some(v_a), Some(v_b)) = (ring_v(&s_a), ring_v(&s_b)) else {
+        return false;
+    };
+    if !(v_a != v_b) {
+        return false;
+    }
+    let a_is_bottom = v_a < v_b;
+    let (band_lo, band_hi) = if a_is_bottom { (v_a, v_b) } else { (v_b, v_a) };
+    let at_v = |fraction: f64| band_lo + (band_hi - band_lo) * fraction;
+    let p00 = match surface.point_at(u_lo, band_lo) {
         Ok(p) => p,
         Err(_) => return false,
     };
-    let p01 = match surface.point_at(u_lo, v_hi) {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    let a_is_bottom = (s_a[0] - p00).magnitude() <= (s_a[0] - p01).magnitude();
     let (bottom_s, top_s): (&[Point3], &[Point3]) = if a_is_bottom {
         (&s_a, &s_b)
     } else {
@@ -8422,7 +8634,7 @@ fn tessellate_nurbs_skin_lateral(
     };
 
     let mut rows: Vec<Vec<u32>> = Vec::with_capacity(m_bands + 1);
-    rows.push(push_ring(mesh, bottom_ring, v_lo));
+    rows.push(push_ring(mesh, bottom_ring, band_lo));
     for j in 1..m_bands {
         let v = at_v(j as f64 / m_bands as f64);
         let mut row = Vec::with_capacity(n_u);
@@ -8444,7 +8656,7 @@ fn tessellate_nurbs_skin_lateral(
         }
         rows.push(row);
     }
-    rows.push(push_ring(mesh, top_ring, v_hi));
+    rows.push(push_ring(mesh, top_ring, band_hi));
 
     // The rim rows are the edges' samples (any start, direction and
     // spacing); the rows between are the surface's own grid from u = u_lo.
@@ -16631,5 +16843,557 @@ mod skin_lateral_domain_tests {
         assert!(!mesh.triangles.is_empty(), "the wall meshes");
         let off = facings(&mesh).into_iter().filter(|&f| f < 0.9).count();
         assert_eq!(off, 0, "every facet lies on the wall");
+    }
+}
+
+#[cfg(test)]
+mod encloses_nothing_tests {
+    use super::tessellate_face;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::curve::{Circle, Line, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::Cylinder;
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::edge_cache::EdgeSampleCache;
+    use crate::tessellation::{TessellationParams, TriangleMesh};
+
+    fn line_edge(model: &mut BRepModel, a: u32, b: u32) -> u32 {
+        let pa = model.vertices.get_position(a).expect("vertex");
+        let pb = model.vertices.get_position(b).expect("vertex");
+        let line = Line::new(
+            Point3::new(pa[0], pa[1], pa[2]),
+            Point3::new(pb[0], pb[1], pb[2]),
+        );
+        let cid = model.curves.add(Box::new(line));
+        model.edges.add(Edge::new(
+            0,
+            a,
+            b,
+            cid,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ))
+    }
+
+    fn mesh_of(model: &BRepModel, face: &Face) -> TriangleMesh {
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(face, model, &params, &cache, &mut mesh);
+        mesh
+    }
+
+    /// CADGenBench part 246, face 191: a cylinder sliver 0.003 mm wide
+    /// between two rulings, inside the file's 5 um vertex tolerance. Import
+    /// merged the vertices at each end, the two short closing curves fell
+    /// away, and the loop is two straight edges between the SAME two
+    /// vertices, one walked each way: it encloses nothing. It must mesh to
+    /// nothing -- the faces across its two edges meet on their shared
+    /// samples -- not to an untrimmed band of the wall whose rim meets none
+    /// of its neighbours (16 open mesh edges on the part).
+    #[test]
+    fn a_face_whose_outline_goes_out_and_back_meshes_to_nothing() {
+        let mut model = BRepModel::new();
+        let cyl = Cylinder::new(Point3::ORIGIN, Vector3::Z, 1.0).expect("cylinder");
+        let sid = model.surfaces.add(Box::new(cyl));
+        // A ruling, slightly skewed as the merged vertices leave it.
+        let (a0, a1) = (1.3329_f64, 1.3322_f64);
+        let p = model
+            .vertices
+            .add_unchecked_with_tolerance(a0.cos(), a0.sin(), -21.291, 5e-3);
+        let q = model
+            .vertices
+            .add_unchecked_with_tolerance(a1.cos(), a1.sin(), -26.978, 5e-3);
+        let there = line_edge(&mut model, p, q);
+        let back = line_edge(&mut model, p, q);
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(there, true);
+        lp.add_edge(back, false);
+        let lid = model.loops.add(lp);
+        let face = Face::new(0, sid, lid, FaceOrientation::Forward);
+
+        let mesh = mesh_of(&model, &face);
+        assert!(
+            mesh.triangles.is_empty(),
+            "an outline that goes out and comes straight back encloses nothing, \
+             yet {} facets were meshed for it",
+            mesh.triangles.len()
+        );
+    }
+
+    /// The control: a full band of the same wall -- two rims and the seam
+    /// walked once each way -- also walks an edge out and back, but its rims
+    /// enclose the wall between them, and it still meshes.
+    #[test]
+    fn a_band_whose_seam_goes_out_and_back_still_meshes() {
+        let mut model = BRepModel::new();
+        let cyl = Cylinder::new(Point3::ORIGIN, Vector3::Z, 1.0).expect("cylinder");
+        let sid = model.surfaces.add(Box::new(cyl));
+        let rim = |model: &mut BRepModel, z: f64| -> (u32, u32) {
+            let circle = Circle::new(Point3::new(0.0, 0.0, z), Vector3::Z, 1.0).expect("circle");
+            let cid = model.curves.add(Box::new(circle));
+            let v = model
+                .vertices
+                .add_unchecked_with_tolerance(1.0, 0.0, z, 1e-6);
+            let e = model.edges.add(Edge::new(
+                0,
+                v,
+                v,
+                cid,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ));
+            (e, v)
+        };
+        let (bottom, vb) = rim(&mut model, 0.0);
+        let (top, vt) = rim(&mut model, 2.0);
+        let seam = line_edge(&mut model, vb, vt);
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(bottom, true);
+        lp.add_edge(seam, true);
+        lp.add_edge(top, false);
+        lp.add_edge(seam, false);
+        let lid = model.loops.add(lp);
+        let face = Face::new(0, sid, lid, FaceOrientation::Forward);
+
+        let mesh = mesh_of(&model, &face);
+        assert!(
+            !mesh.triangles.is_empty(),
+            "the band encloses the wall and meshes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod periodic_nurbs_chart_tests {
+    use super::tessellate_face;
+    use crate::math::nurbs::NurbsSurface;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::curve::{Circle, Line, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::GeneralNurbsSurface;
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::edge_cache::EdgeSampleCache;
+    use crate::tessellation::{TessellationParams, TriangleMesh};
+
+    /// A radius-10, 10-high NURBS cylinder CLOSED IN V: u runs up the axis
+    /// (degree 1), v round a rational full circle from (10, 0, z) (degree 2).
+    fn wall() -> GeneralNurbsSurface {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, h),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, h),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, h),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, h),
+            (1.0, 0.0, 1.0),
+        ];
+        let poles = [0.0, 10.0]
+            .iter()
+            .map(|&z| {
+                ring.iter()
+                    .map(|&(x, y, _)| Point3::new(10.0 * x, 10.0 * y, z))
+                    .collect()
+            })
+            .collect();
+        let weights = vec![ring.iter().map(|&(_, _, w)| w).collect::<Vec<f64>>(); 2];
+        GeneralNurbsSurface {
+            nurbs: NurbsSurface::new(
+                poles,
+                weights,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+                ],
+                1,
+                2,
+            )
+            .expect("wall"),
+        }
+    }
+
+    /// The whole wall as one face: its two rims and its seam, the bottom rim
+    /// walked `bottom_forward` (round with v when true, against it when not).
+    fn wall_face(model: &mut BRepModel, bottom_forward: bool) -> Face {
+        let sid = model.surfaces.add(Box::new(wall()));
+        let mut rim = |z: f64| -> (u32, u32) {
+            let circle = Circle::new(Point3::new(0.0, 0.0, z), Vector3::Z, 10.0).expect("circle");
+            let cid = model.curves.add(Box::new(circle));
+            let v = model
+                .vertices
+                .add_unchecked_with_tolerance(10.0, 0.0, z, 1e-6);
+            let e = model.edges.add(Edge::new(
+                0,
+                v,
+                v,
+                cid,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ));
+            (e, v)
+        };
+        let (bottom, vb) = rim(0.0);
+        let (top, vt) = rim(10.0);
+        let line = Line::new(Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 10.0));
+        let cid = model.curves.add(Box::new(line));
+        let seam = model.edges.add(Edge::new(
+            0,
+            vb,
+            vt,
+            cid,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(bottom, bottom_forward);
+        lp.add_edge(seam, true);
+        lp.add_edge(top, !bottom_forward);
+        lp.add_edge(seam, false);
+        let lid = model.loops.add(lp);
+        Face::new(0, sid, lid, FaceOrientation::Forward)
+    }
+
+    /// CADGenBench part 246 (faces 609, 611: NURBS cones closed in v): an
+    /// outline walked against v is unwrapped to v in [-1, 0], outside the
+    /// surface's knot domain [0, 1], and every point the mesher put inside
+    /// it was evaluated there -- where a NURBS evaluator clamps to v = 0, the
+    /// seam. Half the facets folded onto the seam line, turned against the
+    /// wall. Walked either way round, the wall must mesh to the wall: its
+    /// full area, every facet facing the same way.
+    #[test]
+    fn a_nurbs_wall_closed_in_v_meshes_whole_walked_either_way() {
+        for bottom_forward in [true, false] {
+            let mut model = BRepModel::new();
+            let face = wall_face(&mut model, bottom_forward);
+            let params = TessellationParams::default();
+            let cache = EdgeSampleCache::new(&params);
+            let mut mesh = TriangleMesh::new();
+            tessellate_face(&face, &model, &params, &cache, &mut mesh);
+            let (mut area, mut outward, mut inward) = (0.0, 0usize, 0usize);
+            for t in &mesh.triangles {
+                let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+                let n = (b - a).cross(&(c - a));
+                area += 0.5 * n.magnitude();
+                let m = (a + b + c) / 3.0;
+                let radial = Vector3::new(m.x, m.y, 0.0);
+                if n.dot(&radial) > 0.0 {
+                    outward += 1;
+                } else {
+                    inward += 1;
+                }
+            }
+            let exact = std::f64::consts::TAU * 10.0 * 10.0;
+            assert!(
+                (area - exact).abs() <= 0.01 * exact && outward.min(inward) == 0,
+                "bottom rim walked {}: area {area:.3} of {exact:.3}, facets {outward} one way \
+                 and {inward} the other",
+                if bottom_forward {
+                    "with v"
+                } else {
+                    "against v"
+                }
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod skin_lateral_band_tests {
+    use super::tessellate_face;
+    use crate::math::nurbs::NurbsSurface;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::curve::{Circle, Line, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::GeneralNurbsSurface;
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::edge_cache::EdgeSampleCache;
+    use crate::tessellation::{TessellationParams, TriangleMesh};
+
+    /// A radius-10 NURBS cylinder CLOSED IN U (a rational full circle from
+    /// (10, 0, z)), its v running z = 0 .. 10 over [0, 1].
+    fn wall() -> GeneralNurbsSurface {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, h),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, h),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, h),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, h),
+            (1.0, 0.0, 1.0),
+        ];
+        GeneralNurbsSurface {
+            nurbs: NurbsSurface::new(
+                ring.iter()
+                    .map(|&(x, y, _)| {
+                        vec![
+                            Point3::new(10.0 * x, 10.0 * y, 0.0),
+                            Point3::new(10.0 * x, 10.0 * y, 10.0),
+                        ]
+                    })
+                    .collect(),
+                ring.iter().map(|&(_, _, w)| vec![w, w]).collect(),
+                vec![
+                    0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+                ],
+                vec![0.0, 0.0, 1.0, 1.0],
+                2,
+                1,
+            )
+            .expect("wall"),
+        }
+    }
+
+    /// CADGenBench part 126, faces 200 and 222: a skin lateral (closed in u)
+    /// whose face is only the band v in [0, 0.266] of its surface, between
+    /// two rims and a seam. The ring stitch laid its rows over the WHOLE v
+    /// domain and then joined the last row back to the upper rim: a band
+    /// folded back over the face (100-200 mesh edges walked the same way by
+    /// two facets). The band must mesh to the band: every vertex between
+    /// its rims, its area, every facet facing one way.
+    #[test]
+    fn a_skin_lateral_trimmed_in_v_meshes_only_its_band() {
+        let mut model = BRepModel::new();
+        let sid = model.surfaces.add(Box::new(wall()));
+        let mut rim = |z: f64| -> (u32, u32) {
+            let circle = Circle::new(Point3::new(0.0, 0.0, z), Vector3::Z, 10.0).expect("circle");
+            let cid = model.curves.add(Box::new(circle));
+            let v = model
+                .vertices
+                .add_unchecked_with_tolerance(10.0, 0.0, z, 1e-6);
+            let e = model.edges.add(Edge::new(
+                0,
+                v,
+                v,
+                cid,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ));
+            (e, v)
+        };
+        let (bottom, vb) = rim(0.0);
+        let (top, vt) = rim(2.5);
+        let line = Line::new(Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 2.5));
+        let cid = model.curves.add(Box::new(line));
+        let seam = model.edges.add(Edge::new(
+            0,
+            vb,
+            vt,
+            cid,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(seam, false);
+        lp.add_edge(bottom, true);
+        lp.add_edge(seam, true);
+        lp.add_edge(top, false);
+        let lid = model.loops.add(lp);
+        let face = Face::new(0, sid, lid, FaceOrientation::Forward);
+
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        let highest = mesh
+            .vertices
+            .iter()
+            .map(|v| v.position.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (mut area, mut outward, mut inward) = (0.0, 0usize, 0usize);
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+            let n = (b - a).cross(&(c - a));
+            area += 0.5 * n.magnitude();
+            let m = (a + b + c) / 3.0;
+            if n.dot(&Vector3::new(m.x, m.y, 0.0)) > 0.0 {
+                outward += 1;
+            } else {
+                inward += 1;
+            }
+        }
+        let exact = std::f64::consts::TAU * 10.0 * 2.5;
+        assert!(
+            !mesh.triangles.is_empty()
+                && highest <= 2.5 + 1e-9
+                && (area - exact).abs() <= 0.01 * exact
+                && outward.min(inward) == 0,
+            "highest vertex z {highest:.4} (rim at 2.5), area {area:.3} of {exact:.3}, \
+             facets {outward} one way and {inward} the other"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sphere_seam_excursion_tests {
+    use super::{patch_boundary_is_the_outline, tessellate_face};
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::curve::{Line, ParameterRange};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+    use crate::primitives::face::{Face, FaceOrientation};
+    use crate::primitives::r#loop::{Loop, LoopType};
+    use crate::primitives::surface::Sphere;
+    use crate::primitives::topology_builder::BRepModel;
+    use crate::tessellation::edge_cache::EdgeSampleCache;
+    use crate::tessellation::{TessellationParams, TriangleMesh};
+
+    /// The point of the radius-10 sphere about the origin at angular
+    /// distance `r` from the direction at colatitude `t`, azimuth `a`, on
+    /// bearing `phi` (0: toward the +Z pole).
+    fn on_sphere(t: f64, a: f64, r: f64, phi: f64) -> Point3 {
+        let c = Vector3::new(t.sin() * a.cos(), t.sin() * a.sin(), t.cos());
+        let east = Vector3::Z.cross(&c).normalize().expect("off the pole");
+        let north = c.cross(&east);
+        let d = c * r.cos() + (north * phi.cos() + east * phi.sin()) * r.sin();
+        let d = d.normalize().expect("unit");
+        Point3::new(10.0 * d.x, 10.0 * d.y, 10.0 * d.z)
+    }
+
+    fn line_edge(model: &mut BRepModel, a: u32, b: u32) -> u32 {
+        let pa = model.vertices.get_position(a).expect("vertex");
+        let pb = model.vertices.get_position(b).expect("vertex");
+        let line = Line::new(
+            Point3::new(pa[0], pa[1], pa[2]),
+            Point3::new(pb[0], pb[1], pb[2]),
+        );
+        let cid = model.curves.add(Box::new(line));
+        model.edges.add(Edge::new(
+            0,
+            a,
+            b,
+            cid,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ))
+    }
+
+    /// CADGenBench part 211, sphere face 110: a patch round the sphere's
+    /// pole whose rim's centroid -- the fan's apex -- fell 1.3 um off the
+    /// pole. The fan then had a corner a hair from the pole at u = 0 and an
+    /// edge running straight over the pole to a corner at u = pi: the
+    /// certificate's mesh-quality check read it as a facet bridging the face
+    /// (the one blocker left on the part). Judged by that check, the patch
+    /// must have no bridging facet.
+    #[test]
+    fn a_polar_fan_whose_centroid_is_a_hair_off_the_pole_bridges_nothing() {
+        let mut model = BRepModel::new();
+        let sphere = Sphere::new(Point3::ORIGIN, 10.0).expect("sphere");
+        let sid = model.surfaces.add(Box::new(sphere));
+        // Twelve rim points 0.2 rad round a centre 1.3e-4 rad off the pole.
+        let rim: Vec<u32> = (0..12)
+            .map(|k| {
+                let phi = k as f64 * std::f64::consts::TAU / 12.0;
+                let q = on_sphere(1.3e-4, 0.4, 0.2, phi);
+                model
+                    .vertices
+                    .add_unchecked_with_tolerance(q.x, q.y, q.z, 1e-6)
+            })
+            .collect();
+        let mut lp = Loop::new(0, LoopType::Outer);
+        for k in 0..12 {
+            let e = line_edge(&mut model, rim[k], rim[(k + 1) % 12]);
+            lp.add_edge(e, true);
+        }
+        let lid = model.loops.add(lp);
+        let fid = model
+            .faces
+            .add(Face::new(0, sid, lid, FaceOrientation::Forward));
+        let face = model.faces.get(fid).expect("face").clone();
+
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the polar patch meshes");
+        mesh.face_map = vec![fid; mesh.triangles.len()];
+        let quality =
+            crate::harness::watertight::mesh_quality_of_mesh(&model, &mesh).expect("judged");
+        assert_eq!(
+            quality.boundary_crossing_facets, 0,
+            "the polar fan has facets read as bridging the face: {quality:?}"
+        );
+    }
+
+    /// CADGenBench part 211, sphere faces 95 and 120: the face holds the
+    /// sphere's pole, and its loop walks a seam from the rim up to the pole
+    /// and straight back down before going round the rim. The polygon
+    /// mesher sorted the WHOLE loop -- seam samples included -- by azimuth;
+    /// the sort, collapsing the seam's return leg, came out shorter than the
+    /// stored loop and was taken for a repair; the fan then joined samples
+    /// that are not neighbours on the boundary (23 open mesh edges on the
+    /// part). The seam is walked twice by its own face and lies inside it:
+    /// the patch must be bounded by exactly the rim.
+    #[test]
+    fn a_polar_patch_with_a_seam_excursion_is_bounded_by_its_rim() {
+        let mut model = BRepModel::new();
+        let sphere = Sphere::new(Point3::ORIGIN, 10.0).expect("sphere");
+        let sid = model.surfaces.add(Box::new(sphere));
+        let vertex = |model: &mut BRepModel, p: Point3| {
+            model
+                .vertices
+                .add_unchecked_with_tolerance(p.x, p.y, p.z, 1e-6)
+        };
+        // The rim: twelve points 0.2 rad round a centre 0.1 rad off the
+        // pole, so the pole is inside it and off its centre.
+        let rim: Vec<u32> = (0..12)
+            .map(|k| {
+                let phi = (10.0_f64).to_radians() + k as f64 * std::f64::consts::TAU / 12.0;
+                let p = on_sphere(0.1, std::f64::consts::PI, 0.2, phi);
+                vertex(&mut model, p)
+            })
+            .collect();
+        // The seam: from rim point 0 straight to the pole, in three steps.
+        let r0 = model.vertices.get_position(rim[0]).expect("rim 0");
+        let along = |s: f64| {
+            let q = Vector3::new(
+                r0[0] * (1.0 - s),
+                r0[1] * (1.0 - s),
+                r0[2] * (1.0 - s) + 10.0 * s,
+            )
+            .normalize()
+            .expect("unit");
+            Point3::new(10.0 * q.x, 10.0 * q.y, 10.0 * q.z)
+        };
+        let m1 = vertex(&mut model, along(1.0 / 3.0));
+        let m2 = vertex(&mut model, along(2.0 / 3.0));
+        let pole = vertex(&mut model, Point3::new(0.0, 0.0, 10.0));
+        let s1 = line_edge(&mut model, rim[0], m1);
+        let s2 = line_edge(&mut model, m1, m2);
+        let s3 = line_edge(&mut model, m2, pole);
+        let mut lp = Loop::new(0, LoopType::Outer);
+        lp.add_edge(s1, true);
+        lp.add_edge(s2, true);
+        lp.add_edge(s3, true);
+        lp.add_edge(s3, false);
+        lp.add_edge(s2, false);
+        lp.add_edge(s1, false);
+        for k in 0..12 {
+            let e = line_edge(&mut model, rim[k], rim[(k + 1) % 12]);
+            lp.add_edge(e, true);
+        }
+        let lid = model.loops.add(lp);
+        let face = Face::new(0, sid, lid, FaceOrientation::Forward);
+
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let mut mesh = TriangleMesh::new();
+        tessellate_face(&face, &model, &params, &cache, &mut mesh);
+        assert!(!mesh.triangles.is_empty(), "the polar patch meshes");
+        assert!(
+            patch_boundary_is_the_outline(&face, &model, &cache, &mesh, 0),
+            "the patch's mesh is not bounded by its rim ({} facets)",
+            mesh.triangles.len()
+        );
     }
 }

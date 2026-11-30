@@ -5160,6 +5160,154 @@ impl GeneralNurbsSurface {
         }
         (u, v, dist)
     }
+
+    /// Is `(u, v)` a local footpoint of `point`: along each parameter the
+    /// miss is normal to the tangent (to `floor` mm, or 1e-6 of the miss), or
+    /// the parameter sits on its bound with the distance growing into the
+    /// domain? This is the stationarity condition of the squared distance
+    /// on the parameter rectangle. It says nothing about OTHER basins.
+    fn is_local_footpoint(&self, point: &Point3, u: f64, v: f64, floor: f64) -> bool {
+        let ((u_min, u_max), (v_min, v_max)) = self.parameter_bounds();
+        let e = self.nurbs.evaluate_derivatives(u, v, 1, 1);
+        let (Some(su), Some(sv)) = (e.du, e.dv) else {
+            return false;
+        };
+        let r = e.point - *point;
+        let miss = r.magnitude();
+        let slack = floor.max(1e-6 * miss);
+        let settled = |t: Vector3, x: f64, lo: f64, hi: f64| {
+            let len = t.magnitude();
+            if !(len > 0.0) {
+                return true;
+            }
+            // d(|r|^2)/dx = 2 r.t: positive grows the miss as x increases.
+            let g = r.dot(&t) / len;
+            g.abs() <= slack || (x <= lo && g > 0.0) || (x >= hi && g < 0.0)
+        };
+        settled(su, u, u_min, u_max) && settled(sv, v, v_min, v_max)
+    }
+
+    /// The footpoint of `point`, CERTIFIED nearest by the strong convex-hull
+    /// property, starting from the seeded search's answer `best` =
+    /// `(distance, u, v)`.
+    ///
+    /// The seeded search starts from an 11 x 11 grid over the whole domain.
+    /// On a surface with many knot spans that grid can miss the right span
+    /// altogether, and the local solver then settles on a TRUE local
+    /// footpoint in the wrong basin: orthogonal, at a stationary distance,
+    /// and wrong. On CADGenBench part 238, eleven thread flanks (rational
+    /// degree (1, 2), 161 knots in v: twenty turns of 45-degree arcs) sent
+    /// OCCT's face points 1.3 mm away, to the next turn of the thread, and up
+    /// to 7.2 mm away, to a patch corner; part 242's hooked blend (face 848,
+    /// knots crowding u = 1) sent them 0.08 mm away, to a corner. An
+    /// orthogonality test passes every one of those answers, so it cannot be
+    /// the gate. A LOWER BOUND can: with positive weights, the surface over
+    /// one knot span lies inside the box of that span's (p+1) x (q+1)
+    /// control points, so no point of a span whose box is `lb` from `point`
+    /// is nearer than `lb`.
+    ///
+    /// Cost. An answer within `floor` (the tolerance) of the point is
+    /// returned at once: no surface point is nearer than zero. Otherwise each
+    /// span's box is measured (arithmetic on the control points, no
+    /// evaluation); the span(s) holding the answer are covered by the solve
+    /// that settled there when the answer is a local footpoint; and only
+    /// spans whose box is nearer than the answer (less the tolerance) are
+    /// searched, nearest first, each from the best of nine samples inside
+    /// it, stopping as soon as the next box is no nearer than the best
+    /// answer. A right answer from the seeded search leaves no box nearer
+    /// than itself except its own span's, so it costs the box pass alone.
+    fn hull_certified_footpoint(
+        &self,
+        point: &Point3,
+        best: (f64, f64, f64),
+        tolerance: Tolerance,
+    ) -> (f64, f64, f64) {
+        let floor = tolerance.distance();
+        if best.0 <= floor {
+            return best;
+        }
+        let n = &self.nurbs;
+        let (p, q) = (n.degree_u, n.degree_v);
+        let n_u = n.control_points.len();
+        let n_v = n.control_points.first().map_or(0, |r| r.len());
+        let (ku, kv) = (n.knots_u.values(), n.knots_v.values());
+        // The hull bound needs a well-formed net with positive weights;
+        // without them it proves nothing, and the seeded answer stands.
+        let well_formed = n_u > p
+            && n_v > q
+            && ku.len() == n_u + p + 1
+            && kv.len() == n_v + q + 1
+            && n.weights.len() == n_u
+            && n.control_points.iter().all(|r| r.len() == n_v)
+            && n.weights
+                .iter()
+                .all(|r| r.len() == n_v && r.iter().all(|w| w.is_finite() && *w > 0.0));
+        if !well_formed {
+            return best;
+        }
+        // Non-empty knot spans: index k (poles k-p..=k) and its interval.
+        let spans = |knots: &[f64], degree: usize, count: usize| -> Vec<(usize, f64, f64)> {
+            (degree..count)
+                .filter(|&k| knots[k] < knots[k + 1])
+                .map(|k| (k, knots[k], knots[k + 1]))
+                .collect()
+        };
+        let spans_u = spans(ku, p, n_u);
+        let spans_v = spans(kv, q, n_v);
+        let covers_answer = self.is_local_footpoint(point, best.1, best.2, floor);
+        let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+        for (a, &(k_u, u0, u1)) in spans_u.iter().enumerate() {
+            for (b, &(k_v, v0, v1)) in spans_v.iter().enumerate() {
+                if covers_answer && (u0..=u1).contains(&best.1) && (v0..=v1).contains(&best.2) {
+                    continue;
+                }
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for row in &n.control_points[k_u - p..=k_u] {
+                    for c in &row[k_v - q..=k_v] {
+                        lo[0] = lo[0].min(c.x);
+                        hi[0] = hi[0].max(c.x);
+                        lo[1] = lo[1].min(c.y);
+                        hi[1] = hi[1].max(c.y);
+                        lo[2] = lo[2].min(c.z);
+                        hi[2] = hi[2].max(c.z);
+                    }
+                }
+                let gap = |x: f64, l: f64, h: f64| (l - x).max(x - h).max(0.0);
+                let lb = (gap(point.x, lo[0], hi[0]).powi(2)
+                    + gap(point.y, lo[1], hi[1]).powi(2)
+                    + gap(point.z, lo[2], hi[2]).powi(2))
+                .sqrt();
+                if lb < best.0 - floor {
+                    candidates.push((lb, a, b));
+                }
+            }
+        }
+        candidates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut best = best;
+        for (lb, a, b) in candidates {
+            if lb >= best.0 - floor {
+                break;
+            }
+            let (_, u0, u1) = spans_u[a];
+            let (_, v0, v1) = spans_v[b];
+            let mut seed = (f64::INFINITY, u0, v0);
+            for i in 0..3 {
+                let u = u0 + (u1 - u0) * (2 * i + 1) as f64 / 6.0;
+                for j in 0..3 {
+                    let v = v0 + (v1 - v0) * (2 * j + 1) as f64 / 6.0;
+                    let d = n.evaluate(u, v).point.distance(point);
+                    if d < seed.0 {
+                        seed = (d, u, v);
+                    }
+                }
+            }
+            let (fu, fv, d) = self.footpoint_from(point, (seed.1, seed.2), tolerance);
+            if d < best.0 {
+                best = (d, fu, fv);
+            }
+        }
+        best
+    }
 }
 
 impl Surface for GeneralNurbsSurface {
@@ -5455,8 +5603,15 @@ impl Surface for GeneralNurbsSurface {
                 best = Some((d, fu, fv));
             }
         }
+        // The seeded answer is a local footpoint, not yet the nearest: a
+        // grid this coarse can miss whole knot spans. Certify it against
+        // every span's convex hull, and search the spans that could hold a
+        // nearer point.
         match best {
-            Some((_, u, v)) => Ok((u, v)),
+            Some(found) => {
+                let (_, u, v) = self.hull_certified_footpoint(point, found, tolerance);
+                Ok((u, v))
+            }
             None => Ok(((u_min + u_max) * 0.5, (v_min + v_max) * 0.5)),
         }
     }

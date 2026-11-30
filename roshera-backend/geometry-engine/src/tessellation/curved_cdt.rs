@@ -603,6 +603,16 @@ const MAX_UNTANGLE_POCKET: usize = 32;
 /// unwrapped to the seed's period branch, so a periodic face's outline stays
 /// continuous. A sample genuinely on a pole is left to
 /// [`take_pole_parameters_from_neighbours`].
+///
+/// The outline's `(u, v)` are UNWRAPPED past a periodic seam, so both the
+/// residual and the seeds are taken in the surface's own domain
+/// ([`into_domain`]): a NURBS evaluator clamps a parameter outside it.
+/// Measured at its unwrapped parameter, a sample sitting on its footpoint
+/// just past the seam read as a miss, was searched again from neighbours
+/// clamped the same way, and landed on the domain's corner (CADGenBench
+/// part 246, faces 609 and 611: NURBS cones closed in v; their outlines ran
+/// back along themselves and both faces meshed to nothing, 246 open mesh
+/// edges on their neighbours).
 fn research_missed_footpoints(
     surface: &dyn Surface,
     points_3d: &[Point3],
@@ -612,7 +622,9 @@ fn research_missed_footpoints(
     (u_period, v_period): (Option<f64>, Option<f64>),
 ) {
     let n_pts = points_uv.len().min(points_3d.len()).min(on_pole.len());
-    let residual = |i: usize, (u, v): (f64, f64)| -> f64 {
+    let periods = (u_period, v_period);
+    let residual = |i: usize, uv: (f64, f64)| -> f64 {
+        let (u, v) = into_domain(surface, uv, periods);
         surface
             .point_at(u, v)
             .map_or(f64::INFINITY, |q| (q - points_3d[i]).magnitude())
@@ -646,9 +658,11 @@ fn research_missed_footpoints(
         };
         let mut best = (here, points_uv[i]);
         for seed in [neighbour(-1), neighbour(1)].into_iter().flatten() {
-            if let Ok((u, v)) =
-                surface.closest_point_near(&points_3d[i], seed, Tolerance::default())
-            {
+            if let Ok((u, v)) = surface.closest_point_near(
+                &points_3d[i],
+                into_domain(surface, seed, periods),
+                Tolerance::default(),
+            ) {
                 let uv = (
                     unwrap_to(u, seed.0, u_period),
                     unwrap_to(v, seed.1, v_period),
@@ -661,6 +675,24 @@ fn research_missed_footpoints(
         }
         points_uv[i] = best.1;
     }
+}
+
+/// `(u, v)` folded into the surface's own parameter domain along each
+/// periodic direction (`periods`, as the outline was unwrapped with): the
+/// same point, at the parameter the surface's evaluator and local solver
+/// are defined on. An analytic surface reads any angle alike; a NURBS one
+/// clamps a parameter outside its knot domain to the domain's edge.
+fn into_domain(
+    surface: &dyn Surface,
+    (u, v): (f64, f64),
+    (u_period, v_period): (Option<f64>, Option<f64>),
+) -> (f64, f64) {
+    let ((u_lo, _), (v_lo, _)) = surface.parameter_bounds();
+    let fold = |x: f64, lo: f64, period: Option<f64>| match period {
+        Some(t) if t > 0.0 && lo.is_finite() => lo + (x - lo).rem_euclid(t),
+        _ => x,
+    };
+    (fold(u, u_lo, u_period), fold(v, v_lo, v_period))
 }
 
 /// A boundary sample is ON A POLE in u when sweeping u over its whole domain
@@ -1474,6 +1506,95 @@ impl MeshChart for dyn Surface {
     }
 }
 
+/// Where a chart's `(u, v)` must be folded back into the surface's own
+/// domain before the surface is evaluated: `(domain start, period)` along
+/// each periodic direction of a NURBS surface, `None` otherwise.
+///
+/// A face's outline is unwrapped past a periodic seam, so its chart can
+/// reach outside the surface's parameter domain -- an outline walked
+/// against `v` round a surface closed in `v` lies in `v` in `[-1, 0]` for a
+/// domain `[0, 1]`. An analytic surface evaluates any angle alike; a NURBS
+/// evaluator CLAMPS a parameter outside its knot domain to the domain's
+/// edge, so every interior point of such a chart landed on the seam and
+/// half the facets folded onto it, turned against the wall (CADGenBench
+/// part 246, faces 609 and 611). Folded by whole periods the point is the
+/// same point of the surface, read where its evaluator is defined. The
+/// periods are the ones the outline was unwrapped with.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PeriodicFold {
+    u: Option<(f64, f64)>,
+    v: Option<(f64, f64)>,
+}
+
+impl PeriodicFold {
+    /// The fold `surface`'s chart needs: none unless it is a NURBS surface
+    /// closed on itself.
+    pub(crate) fn of(surface: &dyn Surface) -> Self {
+        if surface.type_name() != "NurbsSurface" {
+            return Self::default();
+        }
+        let ((u_lo, _), (v_lo, _)) = surface.parameter_bounds();
+        let along = |lo: f64, period: Option<f64>| {
+            period
+                .filter(|&t| t > 0.0 && t.is_finite() && lo.is_finite())
+                .map(|t| (lo, t))
+        };
+        Self {
+            u: along(u_lo, effective_period_u_tess(surface)),
+            v: along(v_lo, effective_period_v_tess(surface)),
+        }
+    }
+
+    pub(crate) fn is_identity(&self) -> bool {
+        self.u.is_none() && self.v.is_none()
+    }
+
+    /// `(u, v)` moved by whole periods into the surface's domain.
+    pub(crate) fn apply(&self, u: f64, v: f64) -> (f64, f64) {
+        let fold = |x: f64, along: Option<(f64, f64)>| match along {
+            Some((lo, t)) => lo + (x - lo).rem_euclid(t),
+            None => x,
+        };
+        (fold(u, self.u), fold(v, self.v))
+    }
+}
+
+/// The native chart of a surface whose evaluator does not read its own
+/// periods ([`PeriodicFold`]): `(u, v)` are folded into the domain before
+/// every evaluation, and emitted vertices carry the folded `(u, v)` -- the
+/// parameters the surface's own solver and evaluator are defined on.
+pub(crate) struct FoldedChart<'a> {
+    inner: &'a dyn Surface,
+    fold: PeriodicFold,
+}
+
+impl MeshChart for FoldedChart<'_> {
+    fn evaluate_full(&self, u: f64, v: f64) -> MathResult<SurfacePoint> {
+        let (u, v) = self.fold.apply(u, v);
+        Surface::evaluate_full(self.inner, u, v)
+    }
+    fn point_at(&self, u: f64, v: f64) -> MathResult<Point3> {
+        let (u, v) = self.fold.apply(u, v);
+        Surface::point_at(self.inner, u, v)
+    }
+    fn normal_at(&self, u: f64, v: f64) -> MathResult<Vector3> {
+        let (u, v) = self.fold.apply(u, v);
+        Surface::normal_at(self.inner, u, v)
+    }
+    fn is_developable(&self) -> bool {
+        Surface::is_developable(self.inner)
+    }
+    fn type_name(&self) -> &'static str {
+        Surface::type_name(self.inner)
+    }
+    fn native_uv(&self, u: f64, v: f64) -> (f64, f64) {
+        self.fold.apply(u, v)
+    }
+    fn rulings_along_v(&self) -> bool {
+        false
+    }
+}
+
 /// The face's outward normal at chart `(u, v)`: the chart's surface normal
 /// signed by the face orientation (what `Face::normal_at` computes for the
 /// native chart).
@@ -1589,6 +1710,9 @@ pub(crate) struct ScaledChart<'a> {
     inner: &'a dyn Surface,
     su: f64,
     sv: f64,
+    /// Native `(u, v)` folded into the domain before evaluation (a periodic
+    /// NURBS surface; see [`PeriodicFold`]).
+    fold: PeriodicFold,
 }
 
 /// Above this ratio of mean `|dP/du|` to mean `|dP/dv|` (either way) a
@@ -1667,7 +1791,12 @@ impl<'a> ScaledChart<'a> {
         if turning * extent <= STRAIGHT_TURNING {
             return None;
         }
-        Some(Self { inner, su, sv })
+        Some(Self {
+            inner,
+            su,
+            sv,
+            fold: PeriodicFold::of(inner),
+        })
     }
 
     /// Native `(u, v)` -> chart.
@@ -1678,7 +1807,8 @@ impl<'a> ScaledChart<'a> {
 
 impl MeshChart for ScaledChart<'_> {
     fn evaluate_full(&self, x: f64, y: f64) -> MathResult<SurfacePoint> {
-        let mut e = Surface::evaluate_full(self.inner, x / self.su, y / self.sv)?;
+        let (u, v) = self.fold.apply(x / self.su, y / self.sv);
+        let mut e = Surface::evaluate_full(self.inner, u, v)?;
         e.du = e.du * (1.0 / self.su);
         e.dv = e.dv * (1.0 / self.sv);
         e.duu = e.duu * (1.0 / (self.su * self.su));
@@ -1687,10 +1817,12 @@ impl MeshChart for ScaledChart<'_> {
         Ok(e)
     }
     fn point_at(&self, x: f64, y: f64) -> MathResult<Point3> {
-        Surface::point_at(self.inner, x / self.su, y / self.sv)
+        let (u, v) = self.fold.apply(x / self.su, y / self.sv);
+        Surface::point_at(self.inner, u, v)
     }
     fn normal_at(&self, x: f64, y: f64) -> MathResult<Vector3> {
-        Surface::normal_at(self.inner, x / self.su, y / self.sv)
+        let (u, v) = self.fold.apply(x / self.su, y / self.sv);
+        Surface::normal_at(self.inner, u, v)
     }
     fn is_developable(&self) -> bool {
         false
@@ -1699,7 +1831,7 @@ impl MeshChart for ScaledChart<'_> {
         Surface::type_name(self.inner)
     }
     fn native_uv(&self, x: f64, y: f64) -> (f64, f64) {
-        (x / self.su, y / self.sv)
+        self.fold.apply(x / self.su, y / self.sv)
     }
     fn rulings_along_v(&self) -> bool {
         false
@@ -4737,16 +4869,37 @@ pub(crate) fn tessellate_curved_cdt(
     let rescaled = (surface.type_name() == "Torus").then(|| (outer.clone(), inners.clone()));
     let mut native = TriangleMesh::new();
     let mut attempt = ChartAttempt::default();
-    let native_outcome = mesh_in_chart(
-        surface,
-        face,
-        params,
-        &mut native,
-        outer,
-        inners,
-        outer_bbox,
-        &mut attempt,
-    );
+    // A periodic NURBS surface is meshed in its native chart folded into its
+    // own domain: the unwrapped outline can lie outside it, where its
+    // evaluator clamps ([`PeriodicFold`]). Every other surface is meshed in
+    // its native chart as it always was.
+    let fold = PeriodicFold::of(surface);
+    let native_outcome = if fold.is_identity() {
+        mesh_in_chart(
+            surface,
+            face,
+            params,
+            &mut native,
+            outer,
+            inners,
+            outer_bbox,
+            &mut attempt,
+        )
+    } else {
+        mesh_in_chart(
+            &FoldedChart {
+                inner: surface,
+                fold,
+            },
+            face,
+            params,
+            &mut native,
+            outer,
+            inners,
+            outer_bbox,
+            &mut attempt,
+        )
+    };
     let turned = match &native_outcome {
         Ok(turned) => *turned,
         Err(_) => {
@@ -7577,6 +7730,114 @@ mod missed_footpoint_tests {
             "sample 3 at {:?}, belongs at ({}, 1.0) on its neighbours' branch",
             uv[3],
             us[3]
+        );
+    }
+
+    /// A NURBS cylinder closed in u over [0, 1]: a rational full circle of
+    /// radius 10 (z 0..10), starting and ending at (10, 0, z). Unlike an
+    /// analytic cylinder, its evaluator CLAMPS a parameter outside [0, 1].
+    fn nurbs_ring() -> crate::primitives::surface::GeneralNurbsSurface {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, h),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, h),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, h),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, h),
+            (1.0, 0.0, 1.0),
+        ];
+        let nurbs = crate::math::nurbs::NurbsSurface::new(
+            ring.iter()
+                .map(|&(x, y, _)| {
+                    vec![
+                        Point3::new(10.0 * x, 10.0 * y, 0.0),
+                        Point3::new(10.0 * x, 10.0 * y, 10.0),
+                    ]
+                })
+                .collect(),
+            ring.iter().map(|&(_, _, w)| vec![w, w]).collect(),
+            vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            vec![0.0, 0.0, 1.0, 1.0],
+            2,
+            1,
+        )
+        .unwrap_or_else(|e| panic!("ring: {e}"));
+        crate::primitives::surface::GeneralNurbsSurface { nurbs }
+    }
+
+    /// Loop samples on the NURBS ring just either side of its seam, each at
+    /// its footpoint, unwrapped past u = 1 as the walk leaves them. Like an
+    /// imported edge's samples they lie a little off the surface (0.1 um,
+    /// along the axis), far inside any tolerance.
+    fn across_the_seam(
+        ring: &crate::primitives::surface::GeneralNurbsSurface,
+    ) -> (Vec<Point3>, Vec<(f64, f64)>) {
+        let uv: Vec<(f64, f64)> = (0..5)
+            .map(|k| (0.96 + 0.02 * k as f64, 5.0 / 10.0))
+            .collect();
+        let pts = uv
+            .iter()
+            .map(|&(u, v)| {
+                ring.point_at(u.rem_euclid(1.0), v)
+                    .unwrap_or_else(|e| panic!("eval: {e:?}"))
+                    + Vector3::new(0.0, 0.0, 1e-7)
+            })
+            .collect();
+        (pts, uv)
+    }
+
+    /// CADGenBench part 246 (faces 609, 611: NURBS cones closed in v): a
+    /// sample unwrapped past the seam is ON its footpoint, but measured at
+    /// its unwrapped parameter -- which the NURBS evaluator clamps to the
+    /// domain's edge -- it read as a miss, was searched again from seeds
+    /// clamped the same way, and landed on the domain corner. Its outline
+    /// then ran back along itself and the face meshed to nothing.
+    #[test]
+    fn a_footpoint_unwrapped_past_a_nurbs_seam_is_not_a_miss() {
+        let ring = nurbs_ring();
+        let (pts, mut uv) = across_the_seam(&ring);
+        let before = uv.clone();
+        research_missed_footpoints(
+            &ring,
+            &pts,
+            &mut uv,
+            &[false; 5],
+            &[0.0; 5],
+            (Some(1.0), None),
+        );
+        for (k, (got, want)) in uv.iter().zip(&before).enumerate() {
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "sample {k} was on its footpoint at {want:?} and was moved to {got:?}"
+            );
+        }
+    }
+
+    /// And a real miss past a NURBS seam is repaired onto its neighbours'
+    /// branch, as on the analytic cylinder above.
+    #[test]
+    fn a_miss_past_a_nurbs_seam_is_repaired_on_its_neighbours_branch() {
+        let ring = nurbs_ring();
+        let (pts, mut uv) = across_the_seam(&ring);
+        let right = uv[3];
+        uv[3] = (0.4, 0.5); // a miss across the ring
+        research_missed_footpoints(
+            &ring,
+            &pts,
+            &mut uv,
+            &[false; 5],
+            &[0.0; 5],
+            (Some(1.0), None),
+        );
+        assert!(
+            (uv[3].0 - right.0).abs() < 1e-6 && (uv[3].1 - right.1).abs() < 1e-6,
+            "sample 3 at {:?}, belongs at {right:?} on its neighbours' branch",
+            uv[3]
         );
     }
 }
