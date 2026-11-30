@@ -208,7 +208,9 @@ impl DrawingManager {
 
     /// Allocate a fresh, empty drawing owned by `owner`, on `sheet` (a
     /// [`geometry_engine::drawing::Sheet`], or a bare [`SheetSize`] laid
-    /// landscape). Returns its UUID.
+    /// landscape). Returns its UUID. The route (`create_drawing`) builds the
+    /// sheet, has the policy decide on it, then [`Self::insert`]s it.
+    #[cfg(test)]
     pub fn create(
         &self,
         name: impl Into<String>,
@@ -431,6 +433,9 @@ pub struct CreateDrawingResponse {
 pub struct PartDrawingResponse {
     pub id: Uuid,
     pub quality: DrawingQualityReport,
+    /// The drawing policy's decision (`make_drawing`), with the new sheet's
+    /// facts.
+    pub policy: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -534,6 +539,10 @@ pub struct AddViewResponse {
     /// (aligned with the view it was taken from); false when that line had
     /// no room and the nearest free spot was used.
     pub aligned: bool,
+    /// The sheet's certificate before -> after (`policy::sheet::feedback`).
+    pub feedback: serde_json::Value,
+    /// The drawing policy's decision.
+    pub policy: serde_json::Value,
 }
 
 /// Query parameters accepted by every sheet-export route
@@ -599,11 +608,18 @@ fn not_found(id: Uuid) -> ApiError {
 /// `ActiveModel`-consuming route already gives that header) rather than
 /// being silently ignored as it was before this fix — reported as a
 /// deliberate, minor behaviour change, not an oversight.
+///
+/// The drawing policy decides (`make_drawing`) on the facts of the new
+/// sheet, read from its certificate against the owner's model, before it is
+/// registered; the decision is recorded on its `drawing.create` event.
 pub async fn create_drawing(
     State(state): State<AppState>,
-    ActiveModelKeyed(_model_handle, owner): ActiveModelKeyed,
+    ActiveModelKeyed(model_handle, owner): ActiveModelKeyed,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<CreateDrawingRequest>,
 ) -> Result<Json<CreateDrawingResponse>, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     if req.name.trim().is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
@@ -627,16 +643,28 @@ pub async fn create_drawing(
             .with_hint("Give the custom width and height the way up you want, or omit orientation."));
         }
     }
-    let id = state.drawings.create(req.name, sheet, owner.clone());
+    let mut drawing = Drawing::new(req.name, sheet);
+    stamp_issue_date(&mut drawing);
+    let (reading, _) = crate::policy::sheet::SheetReading::certify(model_handle, &drawing).await?;
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::MakeDrawing,
+        &crate::policy::Resource::Sheet(drawing.id.0),
+        &crate::policy::NewSheetFacts::of(&reading),
+    )?;
+    let id = state.drawings.insert(drawing, owner.clone());
     record_under_owner_document(&owner, || {
         state.drawings.record_event(
-            RecordedOperation::new("drawing.create")
-                .with_parameters(serde_json::json!({
-                    "name": name,
-                    "sheet_size": sheet.size,
-                    "orientation": sheet.orientation,
-                }))
-                .with_output_drawing(id),
+            decision.stamp(
+                RecordedOperation::new("drawing.create")
+                    .with_parameters(serde_json::json!({
+                        "name": name,
+                        "sheet_size": sheet.size,
+                        "orientation": sheet.orientation,
+                    }))
+                    .with_output_drawing(id),
+            ),
         );
     });
     Ok(Json(CreateDrawingResponse { id }))
@@ -693,6 +721,8 @@ pub async fn get_drawing(
 pub async fn rename_drawing(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<RenameDrawingRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let new_name = req.name.trim().to_string();
@@ -703,6 +733,14 @@ pub async fn rename_drawing(
         ));
     }
     let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::Rename,
+        &crate::policy::Resource::Sheet(id),
+        &crate::policy::NoFacts {},
+    )?;
     let old_name = {
         let mut guard = handle.write().await;
         let prev = guard.name.clone();
@@ -710,24 +748,32 @@ pub async fn rename_drawing(
         prev
     };
     state.drawings.record_event(
-        RecordedOperation::new("drawing.rename")
-            .with_parameters(serde_json::json!({
-                "old_name": old_name,
-                "new_name": new_name,
-            }))
-            .with_input_drawing(id)
-            .with_output_drawing(id),
+        decision.stamp(
+            RecordedOperation::new("drawing.rename")
+                .with_parameters(serde_json::json!({
+                    "old_name": old_name,
+                    "new_name": new_name,
+                }))
+                .with_input_drawing(id)
+                .with_output_drawing(id),
+        ),
     );
     Ok(Json(
         serde_json::json!({ "success": true, "id": id, "name": new_name }),
     ))
 }
 
+/// `PATCH /api/drawings/{id}/title-block`. The drawing policy decides on the
+/// candidate title block: approving a sheet (writing `approved_by`) is a
+/// person's act (`authority.agent_cannot_approve`).
 pub async fn update_title_block(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<UpdateTitleBlockRequest>,
 ) -> Result<Json<TitleBlock>, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     // Reject obvious nonsense up-front; the renderer can survive bad
     // values but the user would never see why their sheet label looked
     // weird.
@@ -749,9 +795,11 @@ pub async fn update_title_block(
     }
 
     let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
-    let updated = {
+    let (updated, decision) = {
         let mut guard = handle.write().await;
-        let tb = &mut guard.title_block;
+        let approved_before = guard.title_block.approved_by.clone();
+        let mut candidate = guard.title_block.clone();
+        let tb = &mut candidate;
         if let Some(v) = req.drawn_by {
             tb.drawn_by = v;
         }
@@ -788,39 +836,80 @@ pub async fn update_title_block(
         if tb.sheet_count < tb.sheet_index {
             tb.sheet_count = tb.sheet_index;
         }
-        tb.clone()
+        // The fact is read off the candidate: does it change who approved?
+        let decision = crate::policy::authorize(
+            &state,
+            &principal,
+            crate::policy::DrawingAction::SetTitleBlock,
+            &crate::policy::Resource::Sheet(id),
+            &crate::policy::TitleBlockFacts {
+                sets_approval: candidate.approved_by != approved_before,
+            },
+        )?;
+        guard.title_block = candidate.clone();
+        (candidate, decision)
     };
 
     state.drawings.record_event(
-        RecordedOperation::new("drawing.title_block.update")
-            .with_parameters(serde_json::json!({
-                "title_block": &updated,
-            }))
-            .with_input_drawing(id)
-            .with_output_drawing(id),
+        decision.stamp(
+            RecordedOperation::new("drawing.title_block.update")
+                .with_parameters(serde_json::json!({
+                    "title_block": &updated,
+                }))
+                .with_input_drawing(id)
+                .with_output_drawing(id),
+        ),
     );
 
     Ok(Json(updated))
 }
 
+/// `DELETE /api/drawings/{id}`. The drawing policy decides
+/// (`delete_drawing`) before the sheet leaves the registry; the decision is
+/// recorded on its `drawing.delete` event.
 pub async fn delete_drawing(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.drawings.get(&id).is_none() {
+        return Err(not_found(id));
+    }
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::DeleteDrawing,
+        &crate::policy::Resource::Sheet(id),
+        &crate::policy::NoFacts {},
+    )?;
     state.drawings.delete(&id).ok_or_else(|| not_found(id))?;
     state.drawings.record_event(
-        RecordedOperation::new("drawing.delete")
-            .with_parameters(serde_json::json!({}))
-            .with_input_drawing(id),
+        decision.stamp(
+            RecordedOperation::new("drawing.delete")
+                .with_parameters(serde_json::json!({}))
+                .with_input_drawing(id),
+        ),
     );
     Ok(Json(serde_json::json!({ "success": true, "id": id })))
 }
 
+/// `POST /api/drawings/{id}/views` -- add a view of the drawing's part.
+///
+/// The view is projected off the sheet's lock; then, under the sheet's
+/// write lock, it is placed, the sheet with it is certified against the
+/// drawing's own model beside the sheet without it, and the drawing policy
+/// decides (`add_view`) on those facts before it is added and recorded.
 pub async fn add_view(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     Json(req): Json<AddViewRequest>,
 ) -> Result<Json<AddViewResponse>, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     if req.name.trim().is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
@@ -1000,13 +1089,16 @@ pub async fn add_view(
         })?
     };
 
+    // From here to the recording, the sheet's write lock is held: the view
+    // is placed on, judged against and added to the same sheet.
+    let mut sheet = handle.write().await;
+    let snapshot = sheet.clone();
     // No position given: the kernel finds free space for the view near the
     // one it was taken from, or refuses -- a view is never stacked on another.
     let mut view = view;
     // Whether the view sits where the projection convention puts it.
     let mut aligned = req.position_mm.is_some();
     if req.position_mm.is_none() {
-        let snapshot = handle.read().await.clone();
         // Projection convention first: third angle puts LEFT to the left of
         // the view it was taken from, on its row (first angle mirrors it);
         // only when that line has no room does the nearest free spot do.
@@ -1045,51 +1137,101 @@ pub async fn add_view(
     let polyline_count = view.polylines.len();
     let name = view.name.clone();
 
-    let mut guard = handle.write().await;
-    guard.add_view(view);
-    drop(guard);
-
+    let mut candidate = snapshot.clone();
+    candidate.add_view(view);
+    let (before, _) =
+        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &snapshot).await?;
+    let (after, _) =
+        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &candidate).await?;
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::AddView,
+        &crate::policy::Resource::Sheet(id),
+        crate::policy::sheet::change_facts(&before, &after, false, false),
+        waiver.reason(),
+    )?;
+    *sheet = candidate;
     state.drawings.record_event(
-        RecordedOperation::new("drawing.add_view")
-            .with_parameters(serde_json::json!({
-                "name": name,
-                "source": source,
-                "projection": projection,
-                "position_mm": position,
-                "scale": scale,
-                "polyline_count": polyline_count,
-            }))
-            .with_input_drawing(id)
-            .with_output_view(view_id.0),
+        decision.stamp(
+            RecordedOperation::new("drawing.add_view")
+                .with_parameters(serde_json::json!({
+                    "name": name,
+                    "source": source,
+                    "projection": projection,
+                    "position_mm": position,
+                    "scale": scale,
+                    "polyline_count": polyline_count,
+                }))
+                .with_input_drawing(id)
+                .with_output_view(view_id.0),
+        ),
     );
+    drop(sheet);
 
     Ok(Json(AddViewResponse {
         view_id: view_id.0,
         aligned,
+        feedback: crate::policy::sheet::feedback(&before, &after),
+        policy: decision.facet(),
     }))
 }
 
+/// `DELETE /api/drawings/{id}/views/{view_id}` -- take a view off the sheet.
+///
+/// Under the sheet's write lock the view is removed from a copy, both sheets
+/// are certified against the drawing's own model (without it no facts can be
+/// read, and nothing is authorized on facts nobody measured), and the
+/// drawing policy decides (`remove_view`) before the copy replaces the sheet.
+/// The answer's `feedback` says when the sheet stops stating a dimension.
 pub async fn remove_view(
     State(state): State<AppState>,
     Path((id, view_id)): Path<(Uuid, Uuid)>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
-    let removed = {
-        let mut guard = handle.write().await;
-        guard.remove_view(ProjectedViewId(view_id))
-    };
-    if !removed {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let (owner, handle) = state
+        .drawings
+        .get_with_owner(&id)
+        .ok_or_else(|| not_found(id))?;
+    let model = resolve_owner_model(&state, &owner)
+        .await
+        .ok_or_else(|| ApiError::drawing_owner_unresolvable(id, &owner))?;
+    let mut sheet = handle.write().await;
+    let mut candidate = sheet.clone();
+    if !candidate.remove_view(ProjectedViewId(view_id)) {
         return Err(ApiError::new(
             ErrorCode::SolidNotFound,
             format!("view {view_id} not found in drawing {id}"),
         ));
     }
+    let (before, _) =
+        crate::policy::sheet::SheetReading::certify(Arc::clone(&model), &sheet).await?;
+    let (after, _) = crate::policy::sheet::SheetReading::certify(model, &candidate).await?;
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::RemoveView,
+        &crate::policy::Resource::Sheet(id),
+        crate::policy::sheet::change_facts(&before, &after, false, false),
+        waiver.reason(),
+    )?;
+    *sheet = candidate;
     state.drawings.record_event(
-        RecordedOperation::new("drawing.remove_view")
-            .with_parameters(serde_json::json!({ "view_id": view_id }))
-            .with_input_drawing(id),
+        decision.stamp(
+            RecordedOperation::new("drawing.remove_view")
+                .with_parameters(serde_json::json!({ "view_id": view_id }))
+                .with_input_drawing(id),
+        ),
     );
-    Ok(Json(serde_json::json!({ "success": true })))
+    drop(sheet);
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "feedback": crate::policy::sheet::feedback(&before, &after),
+        "policy": decision.facet(),
+    })))
 }
 
 /// `PATCH /api/drawings/{id}/views/{view_id}` -- an engineer's edit to one
@@ -1110,18 +1252,34 @@ pub async fn remove_view(
 /// `aligned` is MEASURED after the edit: `true`/`false` for a view with a
 /// projection line (FRONT: all its projected views on theirs), `null` for a
 /// view without one (an isometric).
+///
+/// The drawing policy decides (`update_view`) on the certificates of the
+/// sheet before and after the edit, against the drawing's own model, under
+/// the same write lock as the edit: a refused edit is rolled back before the
+/// lock is released, so nobody ever reads it.
 pub async fn update_view(
     State(state): State<AppState>,
     Path((id, view_id)): Path<(Uuid, Uuid)>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     Json(edit): Json<ViewEdit>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let (owner, handle) = state
+        .drawings
+        .get_with_owner(&id)
+        .ok_or_else(|| not_found(id))?;
+    let model = resolve_owner_model(&state, &owner)
+        .await
+        .ok_or_else(|| ApiError::drawing_owner_unresolvable(id, &owner))?;
     let mut placement = None;
     // What the history records: the edit with its placement resolved.
     let mut recorded = edit.clone();
     let mut moves: Option<Vec<ViewMove>> = None;
+    let mut guard = handle.write().await;
+    let unedited = guard.clone();
     let (view, aligned, moved_views) = {
-        let mut guard = handle.write().await;
         if edit.position_mm.is_some() {
             let resolved = guard
                 .edit_view(ProjectedViewId(view_id), &edit)
@@ -1201,16 +1359,44 @@ pub async fn update_view(
             .collect();
         (view, aligned, moved_views)
     };
+    // The facts of the edit, then the decision; a refusal (or facts that
+    // cannot be read) puts the sheet back before the lock is released.
+    let edited = guard.clone();
+    let judged = async {
+        let (before, _) =
+            crate::policy::sheet::SheetReading::certify(Arc::clone(&model), &unedited).await?;
+        let (after, _) = crate::policy::sheet::SheetReading::certify(model, &edited).await?;
+        let decision = crate::policy::authorize_sheet(
+            &state,
+            &principal,
+            crate::policy::DrawingAction::UpdateView,
+            &crate::policy::Resource::Sheet(id),
+            crate::policy::sheet::change_facts(&before, &after, false, false),
+            waiver.reason(),
+        )?;
+        Ok::<_, ApiError>((decision, before, after))
+    }
+    .await;
+    let (decision, before, after) = match judged {
+        Ok(j) => j,
+        Err(e) => {
+            *guard = unedited;
+            return Err(e);
+        }
+    };
     let mut params = serde_json::to_value(&recorded).unwrap_or_else(|_| serde_json::json!({}));
     params["view_id"] = serde_json::json!(view_id);
     if let Some(m) = &moves {
         params["moves"] = serde_json::json!(m);
     }
     state.drawings.record_event(
-        RecordedOperation::new("drawing.view.update")
-            .with_parameters(params)
-            .with_input_drawing(id),
+        decision.stamp(
+            RecordedOperation::new("drawing.view.update")
+                .with_parameters(params)
+                .with_input_drawing(id),
+        ),
     );
+    drop(guard);
     let projected = matches!(
         (edit.position_mm, recorded.position_mm),
         (Some(asked), Some(went)) if asked != went
@@ -1223,6 +1409,8 @@ pub async fn update_view(
         "requested_position_mm": edit.position_mm,
         "projected": projected,
         "moved_views": moved_views,
+        "feedback": crate::policy::sheet::feedback(&before, &after),
+        "policy": decision.facet(),
     })))
 }
 
@@ -1815,10 +2003,13 @@ async fn drawing_svg_for_solid(
 pub async fn create_part_drawing(
     State(state): State<AppState>,
     ActiveModelKeyed(model_handle, owner): ActiveModelKeyed,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<SolidId>,
     Query(q): Query<PartDrawingQuery>,
 ) -> Result<Json<PartDrawingResponse>, Response> {
-    create_part_drawing_inner(state, model_handle, owner, id, Uuid::nil(), q).await
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    create_part_drawing_inner(state, model_handle, owner, principal, id, Uuid::nil(), q).await
 }
 
 /// `POST /api/parts/uuid/{uuid}/drawing` — UUID-keyed wrapper. The
@@ -1829,13 +2020,16 @@ pub async fn create_part_drawing(
 pub async fn create_part_drawing_by_uuid(
     State(state): State<AppState>,
     ActiveModelKeyed(model_handle, owner): ActiveModelKeyed,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Path(uuid): Path<Uuid>,
     Query(q): Query<PartDrawingQuery>,
 ) -> Result<Json<PartDrawingResponse>, Response> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     let solid_id = state
         .get_local_id(&uuid)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    create_part_drawing_inner(state, model_handle, owner, solid_id, uuid, q).await
+    create_part_drawing_inner(state, model_handle, owner, principal, solid_id, uuid, q).await
 }
 
 /// Widened to `Result<_, Response>` rather than `Result<_, ApiError>`
@@ -1849,14 +2043,20 @@ pub async fn create_part_drawing_by_uuid(
 /// a route this task was not asked to otherwise touch. `.into_response()`
 /// is appended at each existing `Err` site instead, byte-identical to
 /// today; only the NEW refusal below is a genuine `ApiError` body.
+///
+/// The drawing policy decides (`make_drawing`) on the new sheet's facts --
+/// its certificate against the model it was drawn from -- before it is
+/// registered; the decision rides its `drawing.create_from_part` event.
 async fn create_part_drawing_inner(
     state: AppState,
     model_handle: std::sync::Arc<RwLock<BRepModel>>,
     owner: ModelKey,
+    principal: crate::policy::Principal,
     solid_id: SolidId,
     part_uuid: Uuid,
     q: PartDrawingQuery,
 ) -> Result<Json<PartDrawingResponse>, Response> {
+    let certify_against = Arc::clone(&model_handle);
     // Concern A (2026-08-15 closeout) — the solid-soundness gate, BEFORE
     // the (expensive) HLR/dimensioning pipeline runs. This is the literal
     // exploit the review named: `POST /api/parts/{id}/drawing` on a
@@ -1926,6 +2126,17 @@ async fn create_part_drawing_inner(
     drawing.stabilize_view_ids();
     let drawing_name = drawing.name.clone();
     let drawn_on = drawing.sheet();
+    let (reading, _) = crate::policy::sheet::SheetReading::certify(certify_against, &drawing)
+        .await
+        .map_err(|e| e.into_response())?;
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::MakeDrawing,
+        &crate::policy::Resource::Sheet(drawing.id.0),
+        &crate::policy::NewSheetFacts::of(&reading),
+    )
+    .map_err(|e| e.into_response())?;
     let drawing_id = state.drawings.insert(drawing, owner.clone());
     // L3 (2026-08-16 residuals): this route also gates on `acknowledge_
     // unsound` (`refuse_unsound_solid` above), and its event ALREADY
@@ -1948,40 +2159,42 @@ async fn create_part_drawing_inner(
             q.acknowledge_unsound,
             || {
                 state.drawings.record_event(
-                    RecordedOperation::new("drawing.create_from_part")
-                        .with_parameters({
-                            let mut p = serde_json::json!({
-                                // The sheet's name, so a rebuild from history
-                                // restores it (drawing_history).
-                                "name": drawing_name,
-                                "solid_id": solid_id,
-                                "part_uuid": part_uuid,
-                                // The paper the sheet was drawn on (a record;
-                                // a rebuild searches again).
-                                "sheet_size": drawn_on.size,
-                                "drawn_orientation": drawn_on.orientation,
-                                "quality_passed": quality.passed,
-                                "quality_issues": quality.issues.len(),
-                                "acknowledge_unsound": q.acknowledge_unsound,
-                                "projection": q.projection.unwrap_or_default(),
-                            });
-                            // The orientation ASKED FOR, only when one was:
-                            // a rebuild keeps it (replay reads this key); a
-                            // sheet without one is left to the search there
-                            // as it was here.
-                            if let Some(o) = q.orientation {
-                                p["orientation"] = serde_json::json!(o);
-                            }
-                            p
-                        })
-                        // #32: record the source solid as an INPUT so the
-                        // feature-DAG projection links the sheet downstream
-                        // of its part. A mould on the part then marks the
-                        // drawing dirty and RE-DERIVES it (option a);
-                        // without this edge the sheet would read as
-                        // `Unaffected` and never follow the geometry.
-                        .with_input_solids(std::iter::once(solid_id as u64))
-                        .with_output_drawing(drawing_id),
+                    decision.stamp(
+                        RecordedOperation::new("drawing.create_from_part")
+                            .with_parameters({
+                                let mut p = serde_json::json!({
+                                    // The sheet's name, so a rebuild from history
+                                    // restores it (drawing_history).
+                                    "name": drawing_name,
+                                    "solid_id": solid_id,
+                                    "part_uuid": part_uuid,
+                                    // The paper the sheet was drawn on (a record;
+                                    // a rebuild searches again).
+                                    "sheet_size": drawn_on.size,
+                                    "drawn_orientation": drawn_on.orientation,
+                                    "quality_passed": quality.passed,
+                                    "quality_issues": quality.issues.len(),
+                                    "acknowledge_unsound": q.acknowledge_unsound,
+                                    "projection": q.projection.unwrap_or_default(),
+                                });
+                                // The orientation ASKED FOR, only when one was:
+                                // a rebuild keeps it (replay reads this key); a
+                                // sheet without one is left to the search there
+                                // as it was here.
+                                if let Some(o) = q.orientation {
+                                    p["orientation"] = serde_json::json!(o);
+                                }
+                                p
+                            })
+                            // #32: record the source solid as an INPUT so the
+                            // feature-DAG projection links the sheet downstream
+                            // of its part. A mould on the part then marks the
+                            // drawing dirty and RE-DERIVES it (option a);
+                            // without this edge the sheet would read as
+                            // `Unaffected` and never follow the geometry.
+                            .with_input_solids(std::iter::once(solid_id as u64))
+                            .with_output_drawing(drawing_id),
+                    ),
                 );
             },
         );
@@ -1990,6 +2203,7 @@ async fn create_part_drawing_inner(
     Ok(Json(PartDrawingResponse {
         id: drawing_id,
         quality,
+        policy: decision.facet(),
     }))
 }
 
@@ -2051,11 +2265,23 @@ async fn live_events(state: &AppState) -> Vec<timeline_engine::TimelineEvent> {
 /// dimensions, added and removed views, moved views that still fit -- is
 /// replayed over the new paper from its own recorded events, and what no
 /// longer applies there is listed in `not_applied`.
+///
+/// The candidate is built BEFORE anything is recorded: the history is
+/// replayed with the very `drawing.set_sheet` event this change would record
+/// appended in memory. Both sheets are certified against the drawing's own
+/// model and the drawing policy decides on those facts; the event is recorded
+/// only when the change is authorized, and the sheet installed is exactly the
+/// candidate that was judged. The answer's `feedback` says loudly when the
+/// new paper leaves a dimension off (`completeness_lost`, `newly_unplaced`).
 pub async fn set_sheet(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     Json(req): Json<SetSheetRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     let (owner, handle) = state
         .drawings
         .get_with_owner(&id)
@@ -2174,24 +2400,33 @@ pub async fn set_sheet(
         }
     };
 
-    // Recorded first, then the sheet is rebuilt from its history, so every
-    // edit authored on it is replayed over the new paper exactly as an undo
-    // or a restart will replay it.
-    state.drawings.record_event(
-        RecordedOperation::new(timeline_engine::replay::DRAWING_SET_SHEET_KIND)
-            // The replay's own type, so what is recorded is what it reads.
-            .with_parameters(
-                serde_json::to_value(timeline_engine::replay::PinnedSheet {
-                    sheet_size: sheet.size,
-                    orientation: sheet.orientation,
-                    scale,
-                })
-                .unwrap_or_else(|_| serde_json::json!({})),
-            )
-            .with_input_drawing(id)
-            .with_output_drawing(id),
-    );
-    let events = live_events(&state).await;
+    // The event this change records, built now: the sheet is rebuilt from
+    // the history WITH it appended (in memory), so every edit authored on it
+    // is replayed over the new paper exactly as an undo or a restart will
+    // replay it -- and the result is judged before anything is recorded.
+    let op = RecordedOperation::new(timeline_engine::replay::DRAWING_SET_SHEET_KIND)
+        // The replay's own type, so what is recorded is what it reads.
+        .with_parameters(
+            serde_json::to_value(timeline_engine::replay::PinnedSheet {
+                sheet_size: sheet.size,
+                orientation: sheet.orientation,
+                scale,
+            })
+            .unwrap_or_else(|_| serde_json::json!({})),
+        )
+        .with_input_drawing(id)
+        .with_output_drawing(id);
+    let mut events = live_events(&state).await;
+    events.push(timeline_engine::TimelineEvent {
+        id: timeline_engine::EventId::new(),
+        sequence_number: events.last().map(|e| e.sequence_number + 1).unwrap_or(0),
+        timestamp: chrono::Utc::now(),
+        author: timeline_engine::Author::System,
+        operation: timeline_engine::recorder_bridge::to_timeline_operation(&op),
+        inputs: timeline_engine::OperationInputs::default(),
+        outputs: Default::default(),
+        metadata: timeline_engine::EventMetadata::default(),
+    });
     let frames = Arc::clone(&state.frames);
     let rebuild = tokio::task::spawn_blocking(move || {
         timeline_engine::drawing_history::rebuild_drawings(&events, &frames)
@@ -2232,6 +2467,24 @@ pub async fn set_sheet(
         after.title_block.date = before.title_block.date.clone();
     }
     stamp_issue_date(&mut after);
+
+    // The facts: the certificate of the sheet as it stands and of the
+    // candidate, against the drawing's own model. Decided before anything
+    // is recorded; a refusal leaves the history and the sheet as they were.
+    let (reading_before, _) =
+        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &before).await?;
+    let (reading_after, cert_after) =
+        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &after).await?;
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::SetSheet,
+        &crate::policy::Resource::Sheet(id),
+        crate::policy::sheet::change_facts(&reading_before, &reading_after, false, false),
+        waiver.reason(),
+    )?;
+    state.drawings.record_event(decision.stamp(op));
+
     let quality = verify_drawing(&after);
     let views: Vec<serde_json::Value> = after
         .views
@@ -2245,10 +2498,11 @@ pub async fn set_sheet(
             })
         })
         .collect();
-    *handle.write().await = after.clone();
-    // The certificate re-runs on the new sheet, against the live part.
-    let certificate = certify_off_lock(model_handle, after).await.ok();
+    *handle.write().await = after;
+    let certificate = Some(cert_after);
     Ok(Json(serde_json::json!({
+        "feedback": crate::policy::sheet::feedback(&reading_before, &reading_after),
+        "policy": decision.facet(),
         "success": true,
         "id": id,
         "sheet": {
@@ -4162,6 +4416,8 @@ mod tests {
         let resp = AddViewResponse {
             view_id: Uuid::nil(),
             aligned: false,
+            feedback: serde_json::Value::Null,
+            policy: serde_json::Value::Null,
         };
         let v = serde_json::to_value(resp).unwrap();
         assert_eq!(

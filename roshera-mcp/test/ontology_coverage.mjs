@@ -7,10 +7,13 @@
 // The fallback cannot distinguish "deliberately meta" from "nobody classified
 // this yet"; this file makes that distinction explicit and loud.
 //
-// The invariant: `"meta"` is NEVER an explicit value in BENCH_OF — it is ONLY
-// produced by the fallback. So `metaFor(name).bench === "meta"` is exactly the
-// set of tools that took the fallback path, and every member must be on the
-// allowlist below (each with a structural justification) or this gate fails.
+// The invariant: a tool on the `meta` bench either took the fallback path (no
+// BENCH_OF entry) or is EXPLICITLY classified `meta` in BENCH_OF. Every
+// fallback tool must be on DELIBERATELY_META (the funnel, always on); every
+// explicit-meta tool must be on EXPLICIT_META with its reason (2026-11-30: the
+// ontology lookups -- no workbench() exposes the meta bench, so they are
+// reached through the funnel in minimal mode, directly in full mode). Any
+// other meta tool fails this gate.
 //
 // Node-runnable WITHOUT a live backend; exercises the gate build in test/.build
 // (build first: `npm run test:gates:build`; never the deployable dist/).
@@ -66,6 +69,14 @@ const DELIBERATELY_META = {
   invoke: "the funnel's dispatcher — reaches every bench, belongs to none",
 };
 
+// Tools classified `meta` IN BENCH_OF (not by the fallback), each with why it
+// is meta and how it is reached. No workbench() call exposes `meta`, so each is
+// reached through find_tool/describe_tool/invoke in minimal mode.
+const EXPLICIT_META = {
+  ontology_resolve: "a lookup about words and tools (the ontology graph), not a bench's verb; reached via find_tool/invoke",
+  ontology_issue_fix: "a lookup about issue kinds and tools (the ontology graph), not a bench's verb; reached via find_tool/invoke",
+};
+
 const table = buildTable();
 const names = table.names();
 
@@ -82,7 +93,7 @@ for (const n of names) {
   for (const [bench, tools] of rows)
     console.log(`      ${bench.padEnd(9)} ${String(tools.length).padStart(3)}`);
   console.log(`      ${"TOTAL".padEnd(9)} ${String(names.length).padStart(3)}`);
-  const fallthrough = (byBench.get("meta") ?? []).length;
+  const fallthrough = (byBench.get("meta") ?? []).filter((n) => !(n in explicitBenchTable())).length;
   pass(
     `census: ${names.length} tools, ${names.length - fallthrough} explicitly ` +
       `classified, ${fallthrough} on the fallback path`,
@@ -92,7 +103,18 @@ for (const n of names) {
 // ─────────────────────────────────────────────────────────────────────────────
 console.log("(o1) total classification: no tool reaches the fallback unlisted");
 {
-  const fallthrough = (byBench.get("meta") ?? []).sort();
+  const explicitTable = explicitBenchTable();
+  const fallthrough = (byBench.get("meta") ?? []).filter((n) => !(n in explicitTable)).sort();
+  const explicitMeta = (byBench.get("meta") ?? []).filter((n) => n in explicitTable).sort();
+  for (const n of explicitMeta)
+    if (n in EXPLICIT_META) pass(`'${n}' explicitly meta: ${EXPLICIT_META[n]}`);
+    else
+      fail(
+        `'${n}' is classified 'meta' in BENCH_OF but not on EXPLICIT_META — no workbench ` +
+          `exposes the meta bench; give it a real bench, or allowlist it here with how it is reached`,
+      );
+  for (const n of Object.keys(EXPLICIT_META))
+    if (!explicitMeta.includes(n)) fail(`EXPLICIT_META names '${n}' but it is not an explicit meta tool — stale entry`);
 
   // Every fallback tool must be deliberately meta — this is THE drift gate.
   const unclassified = fallthrough.filter((n) => !(n in DELIBERATELY_META));
@@ -181,7 +203,10 @@ console.log("(o3) ratchet floor (encodes observed reality, never aspiration)");
 // as its scored spaces.
 // Raised 128 → 129 (2026-11-20): drawing_look ("drawing") — the sheet, or one
 // space of it, as an image.
-const FLOOR_TOTAL = 129;
+// Raised 129 → 145 (2026-11-30): the measured size after ontology_resolve and
+// ontology_issue_fix ("meta", explicit) -- the floor had not followed the
+// layout verbs, sim tools, timeline_* and drawing_set_sheet that landed since.
+const FLOOR_TOTAL = 145;
 if (names.length >= FLOOR_TOTAL)
   pass(`registry size ${names.length} ≥ floor ${FLOOR_TOTAL}`);
 else
@@ -262,7 +287,7 @@ console.log("(o5) MCP↔backend bench parity (parsed from agent_registry.rs, no 
   }
 
   if (rustSource !== null) {
-    const BENCH_WORDS = ["Core", "Sketch", "Assembly", "Drawing", "Analysis", "Simulate", "Labels", "Timeline"];
+    const BENCH_WORDS = ["Core", "Sketch", "Assembly", "Drawing", "Analysis", "Simulate", "Labels", "Timeline", "Meta"];
     const T_CALL = new RegExp(
       `^[ \\t]*t\\(\\s*[\\r\\n]+[ \\t]*"([a-zA-Z0-9_]+)",[ \\t]*[\\r\\n]+[ \\t]*(${BENCH_WORDS.join("|")}),`,
       "gm",

@@ -4005,3 +4005,122 @@ fn ring_plate_breakout_bores_are_stated_not_tabled() {
         cert.omissions
     );
 }
+
+/// ISO 129-1 "each dimension once" counts only what the sheet STATES. A
+/// duplicate marked as a reference dimension (inked in parentheses, the
+/// tolerance kind `reference` of a dimension edit) is a reference, not a
+/// second statement; a suppressed duplicate is not on the sheet at all. A
+/// plain duplicate is still stated twice. Found 2026-11-30: the check read
+/// the views' dimensions and never their edits, so the drawing policy's
+/// `std.iso129_1.dimension_once` refused a reference duplicate and could not
+/// see a suppressed one put back.
+///
+/// Mutation: drop the reference arm of the "stated" test in
+/// `check_redundant_dimensions` -> the reference cases are flagged -> RED;
+/// drop the suppressed arm -> the suppressed case is flagged -> RED.
+#[test]
+fn a_reference_or_suppressed_duplicate_is_not_stated_twice() {
+    use geometry_engine::drawing::dimension_edit::{DimTolerance, DimensionEdit, Waiver};
+
+    fn keyed(mut d: Dimension2d, key: &str) -> Dimension2d {
+        d.key = Some(key.to_string());
+        d
+    }
+    // The cross-view pair of `redundant_dimension_cross_view_flagged`, keyed.
+    let cross = || {
+        let mut d = Drawing::new("ReferenceCrossView", SheetSize::A3);
+        d.add_view(rect_view(
+            "FRONT",
+            ProjectionType::Front,
+            [80.0, 150.0],
+            100.0,
+            80.0,
+            vec![keyed(
+                dim_with_entities("Ø10.00", [20.0, 40.0], [20.0, 40.0], "diameter", vec![1, 2]),
+                "k-front",
+            )],
+        ));
+        d.add_view(rect_view(
+            "TOP",
+            ProjectionType::Top,
+            [80.0, 260.0],
+            100.0,
+            80.0,
+            vec![keyed(
+                dim_with_entities("Ø10.00", [20.0, 40.0], [20.0, 40.0], "diameter", vec![1, 2]),
+                "k-top",
+            )],
+        ));
+        d
+    };
+    // The same-interval pair of `redundant_dimension_same_view_same_interval_flagged`, keyed.
+    let same = || {
+        let mut d = Drawing::new("ReferenceSameView", SheetSize::A3);
+        d.add_view(rect_view(
+            "FRONT",
+            ProjectionType::Front,
+            [100.0, 100.0],
+            100.0,
+            60.0,
+            vec![
+                keyed(dim("100.00a", [5.0, -6.0], [95.0, -6.0]), "k-a"),
+                keyed(dim("100.00b", [5.0, -6.0], [95.0, -6.0]), "k-b"),
+            ],
+        ));
+        d
+    };
+    let stated_twice = |d: &Drawing| {
+        verify_drawing(d)
+            .issues
+            .iter()
+            .filter(|i| {
+                i.kind == DrawingIssueKind::RedundantDimension
+                    && (i.message.contains("appears in both")
+                        || i.message.contains("bracket the same interval"))
+            })
+            .count()
+    };
+    let reference = DimensionEdit {
+        tolerance: Some(DimTolerance::Reference),
+        ..DimensionEdit::default()
+    };
+    let suppressed = DimensionEdit {
+        suppressed: Some(Waiver {
+            by: "V. Sharma".to_string(),
+            reason: "stated in TOP".to_string(),
+        }),
+        ..DimensionEdit::default()
+    };
+
+    // Plain duplicates: each stated twice.
+    assert_eq!(stated_twice(&cross()), 1, "a plain cross-view duplicate");
+    assert_eq!(stated_twice(&same()), 1, "a plain same-interval duplicate");
+
+    // One of each pair marked a reference: stated once.
+    let mut d = cross();
+    d.apply_dimension_edit("k-top", reference.clone());
+    assert_eq!(stated_twice(&d), 0, "a reference duplicate across views");
+    let mut d = same();
+    d.apply_dimension_edit("k-b", reference.clone());
+    assert_eq!(stated_twice(&d), 0, "a reference duplicate in one view");
+
+    // Suppressed: off the sheet.
+    let mut d = cross();
+    d.apply_dimension_edit("k-top", suppressed);
+    assert_eq!(stated_twice(&d), 0, "a suppressed duplicate");
+
+    // A tolerance that is not `reference` states the value as much as none.
+    let mut d = cross();
+    d.apply_dimension_edit(
+        "k-top",
+        DimensionEdit {
+            tolerance: Some(DimTolerance::Symmetric { pm: 0.1 }),
+            ..DimensionEdit::default()
+        },
+    );
+    assert_eq!(
+        stated_twice(&d),
+        1,
+        "a toleranced duplicate is still a duplicate"
+    );
+}

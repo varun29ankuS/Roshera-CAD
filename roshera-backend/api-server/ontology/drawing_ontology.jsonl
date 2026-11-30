@@ -1,0 +1,67 @@
+{"concept":"Sheet","summary":"One engineering drawing on one paper size and scale: views, dimensions, tables, title block (geometry-engine drawing::Drawing)."}
+{"concept":"View","summary":"One projected view of the part on a sheet: FRONT, TOP, RIGHT, a section, a detail or the isometric (drawing::ProjectedView)."}
+{"concept":"Dimension","summary":"One size or location stated on a view, measured from the model and certified against it (drawing::Dimension)."}
+{"concept":"Station","summary":"A plane position along an axis that lengths are measured between; a length dimension ties two (drawing-bench station graph; axial wall stations in drawing/arcs.rs)."}
+{"concept":"Datum","summary":"A datum feature the part's GD&T references, shown on the sheet as a datum symbol (gdt datum reference frame)."}
+{"concept":"Feature","summary":"A recognised feature of the part, such as a bore or a hole pattern, that the sheet sizes and locates (drawing::hole_features)."}
+{"concept":"Table","summary":"A table on the sheet, such as the hole table listing every bore with its size and position (drawing::hole_table)."}
+{"concept":"Issue","summary":"A layout finding the sheet's quality check reports, with its kind, severity and view (drawing::verify DrawingIssue)."}
+{"relation":"Has","from":"Sheet","to":"View"}
+{"relation":"Has","from":"Sheet","to":"Table"}
+{"relation":"Has","from":"View","to":"Dimension"}
+{"relation":"Has","from":"View","to":"Datum"}
+{"relation":"Has","from":"Feature","to":"Station"}
+{"relation":"Measures","from":"Dimension","to":"Station"}
+{"relation":"Measures","from":"Dimension","to":"Feature"}
+{"acts_on":"make_drawing","concepts":["Sheet"]}
+{"acts_on":"drawing_set_sheet","concepts":["Sheet"]}
+{"acts_on":"drawing_set_projection","concepts":["Sheet","View"]}
+{"acts_on":"drawing_set_title","concepts":["Sheet"]}
+{"acts_on":"drawing_export_sheet","concepts":["Sheet"]}
+{"acts_on":"drawing_read_semantics","concepts":["Sheet"]}
+{"acts_on":"drawing_spaces","concepts":["Sheet","View","Issue"]}
+{"acts_on":"drawing_look","concepts":["Sheet","View"]}
+{"acts_on":"drawing_query","concepts":["Dimension","Feature","Datum"]}
+{"acts_on":"drawing_move_view","concepts":["View"]}
+{"acts_on":"drawing_remove_view","concepts":["View"]}
+{"acts_on":"drawing_dimensions","concepts":["Dimension"]}
+{"acts_on":"drawing_dimension_properties","concepts":["Dimension"]}
+{"acts_on":"drawing_set_dimension","concepts":["Dimension","Feature"]}
+{"acts_on":"drawing_move_dimension","concepts":["Dimension"]}
+{"acts_on":"drawing_align","concepts":["Dimension"]}
+{"acts_on":"drawing_remove_dimension","concepts":["Dimension"]}
+{"acts_on":"drawing_reattach_leader","concepts":["Dimension"]}
+{"acts_on":"iso286_limits","concepts":["Dimension"]}
+{"acts_on":"gdt_datum","concepts":["Datum"]}
+{"acts_on":"gdt_datum_update","concepts":["Datum"]}
+{"acts_on":"gdt_datum_delete","concepts":["Datum"]}
+{"acts_on":"gdt_fcf","concepts":["Feature"]}
+{"acts_on":"gdt_fcf_update","concepts":["Feature"]}
+{"acts_on":"gdt_fcf_delete","concepts":["Feature"]}
+{"acts_on":"ontology_issue_fix","concepts":["Issue"]}
+{"issue":"no_views","summary":"The drawing carries no views at all.","fixed_by":["make_drawing"]}
+{"issue":"empty_view","summary":"A view projected to zero edges: nothing to see.","fixed_by":["drawing_remove_view"]}
+{"issue":"view_outside_frame","summary":"A view's geometry runs past the inner drawing frame.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
+{"issue":"view_overlaps_title_block","summary":"A view's geometry overlaps the title block.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
+{"issue":"view_overlap","summary":"Two views' geometry overlap.","fixed_by":["drawing_move_view"]}
+{"issue":"sheet_underutilized","summary":"The views cover too little of the printable area: the part reads tiny on oversized paper.","fixed_by":["drawing_set_sheet"]}
+{"issue":"projection_misaligned","summary":"The projected views are off their projection lines (TOP not above FRONT, RIGHT not beside it).","fixed_by":["drawing_move_view"]}
+{"issue":"dimension_on_geometry","summary":"A dimension sits on the part silhouette instead of clear of it.","fixed_by":["drawing_move_dimension"]}
+{"issue":"dimension_label_collision","summary":"Two dimension labels in one view overlap.","fixed_by":["drawing_move_dimension"]}
+{"issue":"undimensioned_view","summary":"A view shows geometry but carries no dimensions.","fixed_by":["drawing_remove_view"]}
+{"issue":"view_label_collision","summary":"A view label overlaps other text or another view's geometry.","fixed_by":["drawing_move_view"]}
+{"issue":"gdt_symbol_collision","summary":"Two GD&T items (datum symbols, feature control frames) overlap.","fixed_by":["drawing_reattach_leader"]}
+{"issue":"redundant_dimension","summary":"The same dimension is stated more than once on the sheet.","fixed_by":["drawing_remove_dimension"]}
+{"issue":"iso_orientation_mismatch","summary":"The isometric's shaded raster and its wireframe are drawn through different cameras: a renderer defect, not a layout choice.","fixed_by":[]}
+{"issue":"hole_table_collision","summary":"The hole table sits on other ink: a view, a view title, the notes or the title block.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
+{"word":"sheet","domain":"drawing","denotes":["Sheet"]}
+{"word":"paper","domain":"drawing","denotes":["Sheet"]}
+{"word":"view","domain":"drawing","denotes":["View"]}
+{"word":"dimension","domain":"drawing","denotes":["Dimension"]}
+{"word":"tolerance","domain":"drawing","denotes":["Dimension"]}
+{"word":"station","domain":"drawing","denotes":["Station"]}
+{"word":"datum","domain":"drawing","denotes":["Datum"]}
+{"word":"feature","domain":"drawing","denotes":["Feature"]}
+{"word":"table","domain":"drawing","denotes":["Table"]}
+{"word":"issue","domain":"drawing","denotes":["Issue"]}
+{"word":"finding","domain":"drawing","denotes":["Issue"]}

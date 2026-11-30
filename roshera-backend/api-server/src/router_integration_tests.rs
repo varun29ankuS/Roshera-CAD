@@ -230,6 +230,9 @@ pub(crate) async fn make_test_state_with_database(
         // mode existed. `intent_required_mode_tests` builds its own state
         // with `IntentPosture::Required` explicitly where it needs it.
         intent_posture: crate::IntentPosture::Optional,
+        // Four-eyes off, as an installation starts (tests that need it on
+        // set it on their own state).
+        four_eyes: false,
         verification_ledger: std::sync::Arc::new(
             crate::verification_scope::VerificationLedger::new(),
         ),

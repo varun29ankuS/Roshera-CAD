@@ -46,6 +46,15 @@ const NON_DIMENSIONAL_KEYS: &[&str] = &["timestamp", "solid_id", "solid_a", "sol
 /// rather than resizing it, so it is never probed as a dimension's driver.
 const DIRECTION_KEY_PREFIXES: &[&str] = &["axis_", "dir_", "direction_", "normal_"];
 
+/// An audit record of the document, not a feature of its part: a person's
+/// approval of a value change (`approval.requested` / `.granted` /
+/// `.declined` / `.used`) or a drawing-policy refusal (`policy.denied`),
+/// recorded by api-server's `policy` module. Its numbers (the value
+/// approved, the facts a refusal was decided on) are never sizes of the part.
+pub fn is_audit_kind(command_type: &str) -> bool {
+    command_type.starts_with("approval.") || command_type.starts_with("policy.")
+}
+
 fn is_dimensional(key: &str) -> bool {
     !NON_DIMENSIONAL_KEYS.contains(&key)
         && !DIRECTION_KEY_PREFIXES.iter().any(|p| key.starts_with(p))
@@ -219,6 +228,7 @@ fn numeric_parameters(events: &[TimelineEvent]) -> Vec<(u64, Uuid, String, Strin
         // "could not tell what drives it" (2026-11-19).
         if is_param_meta(command_type)
             || command_type.starts_with("drawing.")
+            || is_audit_kind(command_type)
             || command_type.starts_with("gdt.")
             || command_type.starts_with("gdt_")
             || command_type == crate::import_replay::IMPORT_STEP_KIND

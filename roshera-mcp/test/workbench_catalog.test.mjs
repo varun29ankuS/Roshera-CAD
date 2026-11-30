@@ -13,7 +13,7 @@
 //
 // Run: npm run test:gates:build && node test/workbench_catalog.test.mjs
 
-import { buildTableWithControls, MINIMAL_SURFACE } from "./.build/surface.js";
+import { buildTableWithControls, MINIMAL_SURFACE, META_SURFACE } from "./.build/surface.js";
 import { SWITCHABLE_BENCHES } from "./.build/workbench.js";
 import { gist } from "./.build/metatools.js";
 
@@ -60,8 +60,9 @@ const cat = jsonOf(await wb.handler({ mode: "catalog" }));
 console.log("(c2) live marks = what is callable now");
 {
   const live = new Set(cat.benches.flatMap((b) => b.tools.filter((t) => t.live).map((t) => t.name)));
-  const metaNames = cat.benches.find((b) => b.bench === "meta").tools.map((t) => t.name);
-  const expected = new Set([...MINIMAL_SURFACE.filter((n) => table.has(n)), ...metaNames]);
+  // The funnel is always live; other meta-bench tools (ontology_*) are not
+  // mounted in minimal mode, so they are reached through invoke, not live.
+  const expected = new Set([...MINIMAL_SURFACE.filter((n) => table.has(n)), ...META_SURFACE]);
   const extra = [...live].filter((n) => !expected.has(n));
   const absent = [...expected].filter((n) => !live.has(n));
   if (extra.length === 0 && absent.length === 0) pass(`core_only: ${live.size} tools marked live = the minimal surface`);

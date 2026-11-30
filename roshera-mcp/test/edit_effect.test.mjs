@@ -62,6 +62,26 @@ const stub = http.createServer((req, res) => {
       quality = clean;
       return send({ projection: "first" });
     }
+    if (req.method === "PATCH" && url === `/api/drawings/${DRAWING}/sheet`) {
+      // Smaller paper: the layout check stays clean, but one dimension has no
+      // room any more -- the certificate goes complete -> incomplete (the
+      // 11-30 composition test: "no new layout issues" while complete:false).
+      quality = clean;
+      return send({
+        sheet: { sheet_size: "A3", scale: 0.5 },
+        certificate: { sound: true, complete: false, counts: {} },
+        feedback: {
+          certificate_before: { sound: true, complete: true },
+          certificate_after: { sound: true, complete: false },
+          completeness_lost: true,
+          soundness_lost: false,
+          newly_unplaced: [
+            { key: "k1", view: "FRONT", kind: "length", label: "42", reason: "no room on the sheet to draw it" },
+          ],
+          note: "THE SHEET IS NO LONGER COMPLETE: 1 dimension(s) it stated are now left off (42); fix them or tell the engineer before going on",
+        },
+      });
+    }
     res.writeHead(404);
     res.end("{}");
   });
@@ -99,6 +119,21 @@ check("an edit that clears an issue says it resolved it", () => {
   assert.equal(r2.sheet_effect.layout_passes, true);
   assert.equal(r2.sheet_effect.new_issues.length, 0);
   assert.equal(r2.sheet_effect.resolved_issues.length, 1);
+});
+
+const r3 = firstJson(await call("drawing_set_sheet", { drawing_id: DRAWING, sheet_size: "A3", scale: 0.5 }));
+check("an edit that makes the sheet incomplete never says 'no new layout issues'", () => {
+  assert.ok(r3.sheet_effect, "the answer carries the sheet effect");
+  assert.equal(r3.sheet_effect.new_issues.length, 0, "the layout check itself is clean");
+  assert.doesNotMatch(r3.sheet_effect.note, /no new layout issues/);
+  assert.match(r3.sheet_effect.note, /NO LONGER COMPLETE/);
+  assert.equal(r3.sheet_effect.completeness_lost, true);
+  assert.deepEqual(r3.sheet_effect.certificate, {
+    before: { sound: true, complete: true },
+    after: { sound: true, complete: false },
+  });
+  assert.equal(r3.sheet_effect.newly_unplaced.length, 1);
+  assert.equal(r3.sheet_effect.newly_unplaced[0].label, "42");
 });
 
 stub.close();

@@ -5910,6 +5910,19 @@ mod tests {
                     .map(|kind| vec![kind.to_string()])
                     .unwrap_or_default()
             }),
+            // `RecordedOperation::new(kind)` in the drawing policy's
+            // approvals: the values of its `*_EVENT` consts (approval.* and
+            // policy.*). All dotted audit records (no B-Rep arm, never a
+            // size: `dimension_drive::is_audit_kind`), excluded exactly like
+            // the dotted kinds above.
+            ("api-server/src/policy/approvals.rs", "kind", |code| {
+                code.split("_EVENT: &str = \"")
+                    .skip(1)
+                    .filter_map(|rest| rest.split('"').next())
+                    .filter(|kind| !kind.contains('.'))
+                    .map(str::to_string)
+                    .collect()
+            }),
             // `RecordedOperation::new(timeline_engine::replay::DRAWING_SET_SHEET_KIND)`:
             // the sheet route records this crate's own sheet-pin kind, a
             // dotted drawing event (replayed by `drawing_history`, no B-Rep

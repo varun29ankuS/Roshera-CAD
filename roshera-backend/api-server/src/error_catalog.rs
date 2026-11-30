@@ -496,6 +496,29 @@ pub enum ErrorCode {
     /// Mapped to HTTP 405. Non-retryable — the client must change
     /// endpoint, not just retry.
     MethodNotAllowed,
+    /// A drawing change the Cedar policy (`api-server/src/policy/`) refuses:
+    /// who asked (`details.principal`), for what (`details.action`), on
+    /// which facts the kernel computed on the candidate (`details.facts`)
+    /// and the ids of the policies that refused it (`details.policies`,
+    /// with each standards rule's clause in `details.clauses`). Nothing was
+    /// changed or recorded. Mapped to HTTP 403. Non-retryable: the same
+    /// request on the same sheet earns the same refusal; the caller changes
+    /// the request or a person confirms it (POST /api/approvals).
+    PolicyDenied,
+    /// The ontology sidecar (`omnigraph-server`, started by
+    /// `roshera-backend/scripts/ontology.ps1`) did not answer, or answered
+    /// with an error. `details.url` names where it was asked. Never a
+    /// fallback answer. Mapped to HTTP 503 and retryable: started, the same
+    /// request succeeds.
+    OntologyUnavailable,
+    /// No approval request has this id (`GET` / `POST
+    /// /api/approvals/requests/{id}...`). Mapped to HTTP 404. Non-retryable.
+    ApprovalRequestNotFound,
+    /// A decision on an approval request that is no longer pending (already
+    /// approved, declined, used, or lapsed): nothing was decided.
+    /// `details.state` names where it stands. Mapped to HTTP 409.
+    /// Non-retryable: the request does not become pending again.
+    ApprovalRequestNotPending,
 
     // ── Durability ────────────────────────────────────────────────
     /// A record whose whole purpose is to OUTLIVE the process — a named
@@ -586,7 +609,8 @@ impl ErrorCode {
             | ErrorCode::SheetQuality
             | ErrorCode::DrawingOwnerUnresolvable
             | ErrorCode::ViewPlacementRefused
-            | ErrorCode::LayoutVerbRefused => StatusCode::CONFLICT,
+            | ErrorCode::LayoutVerbRefused
+            | ErrorCode::ApprovalRequestNotPending => StatusCode::CONFLICT,
             ErrorCode::IdempotencyBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
 
             // Well-formed request, semantically unacceptable value —
@@ -601,7 +625,8 @@ impl ErrorCode {
             | ErrorCode::PartNotFound
             | ErrorCode::TransactionNotFound
             | ErrorCode::BranchNotFound
-            | ErrorCode::DocumentNotFound => StatusCode::NOT_FOUND,
+            | ErrorCode::DocumentNotFound
+            | ErrorCode::ApprovalRequestNotFound => StatusCode::NOT_FOUND,
 
             ErrorCode::KernelError
             | ErrorCode::TessellationEmpty
@@ -617,7 +642,8 @@ impl ErrorCode {
             // preflight-fetch failure — see the variant doc. A 503, not a
             // 500: the server could not produce an answer this time, not
             // that the request itself is malformed.
-            | ErrorCode::SheetUncertified => StatusCode::SERVICE_UNAVAILABLE,
+            | ErrorCode::SheetUncertified
+            | ErrorCode::OntologyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
 
             ErrorCode::AiCredentialInvalid
             | ErrorCode::AiModelRejected
@@ -633,7 +659,7 @@ impl ErrorCode {
             // in time and was abandoned.
             ErrorCode::OpTimeout => StatusCode::GATEWAY_TIMEOUT,
 
-            ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
+            ErrorCode::PermissionDenied | ErrorCode::PolicyDenied => StatusCode::FORBIDDEN,
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
@@ -716,6 +742,11 @@ impl ErrorCode {
             | ErrorCode::ViewPlacementRefused
             // The same verb on the same sheet earns the same refusal.
             | ErrorCode::LayoutVerbRefused
+            // The same change on the same sheet earns the same decision.
+            | ErrorCode::PolicyDenied
+            // A request that does not exist, or is decided, stays so.
+            | ErrorCode::ApprovalRequestNotFound
+            | ErrorCode::ApprovalRequestNotPending
             | ErrorCode::PermissionDenied
             | ErrorCode::MethodNotAllowed => false,
 
@@ -737,6 +768,8 @@ impl ErrorCode {
             // Reported once, by the refusal itself: a retry proceeds over
             // the history as it now actually is.
             | ErrorCode::RecordingFailed
+            // Started, the same question is answered.
+            | ErrorCode::OntologyUnavailable
             | ErrorCode::Internal => true,
         }
     }
@@ -797,6 +830,10 @@ impl ErrorCode {
             ErrorCode::AcpForbiddenSessionMeta => "acp_forbidden_session_meta",
             ErrorCode::PermissionDenied => "permission_denied",
             ErrorCode::MethodNotAllowed => "method_not_allowed",
+            ErrorCode::PolicyDenied => "policy_denied",
+            ErrorCode::OntologyUnavailable => "ontology_unavailable",
+            ErrorCode::ApprovalRequestNotFound => "approval_request_not_found",
+            ErrorCode::ApprovalRequestNotPending => "approval_request_not_pending",
             ErrorCode::DurabilityPersistFailed => "durability_persist_failed",
             ErrorCode::RecordingFailed => "recording_failed",
             ErrorCode::Internal => "internal_error",
@@ -858,6 +895,10 @@ impl ErrorCode {
             ErrorCode::AcpForbiddenSessionMeta,
             ErrorCode::PermissionDenied,
             ErrorCode::MethodNotAllowed,
+            ErrorCode::PolicyDenied,
+            ErrorCode::OntologyUnavailable,
+            ErrorCode::ApprovalRequestNotFound,
+            ErrorCode::ApprovalRequestNotPending,
             ErrorCode::DurabilityPersistFailed,
             ErrorCode::RecordingFailed,
             ErrorCode::Internal,

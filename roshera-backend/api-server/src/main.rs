@@ -78,9 +78,13 @@ mod intent_required_mode_tests;
 mod kernel_state;
 mod lens_routes;
 mod metrics;
+mod ontology;
 #[cfg(test)]
 mod open_snapshot_tests;
 mod part_mgr;
+mod policy;
+#[cfg(test)]
+mod policy_route_tests;
 mod protocol; // ClientMessage/ServerMessage protocol (WebSocket is just transport)
 mod reconcile_task;
 #[cfg(test)]
@@ -292,6 +296,13 @@ pub struct AppState {
     /// (absent-is-legal, `documents.rs:56-78`'s explicit design decision;
     /// flipping this is an explicit opt-in, never a default).
     intent_posture: IntentPosture,
+
+    /// Four-eyes on approvals (a per-installation option, OFF by default):
+    /// the person deciding an agent's approval request must not be the user
+    /// it was made under (`policy/policies/authority.cedar`,
+    /// `authority.four_eyes`). Read once at startup from `ROSHERA_FOUR_EYES`
+    /// (`1`/`true`), like the postures above.
+    pub four_eyes: bool,
 
     /// Gate 6 (2026-11-04): per-agent-session tally of geometry changes not
     /// yet verified — written by `require_declared_intent`, read and settled
@@ -10599,6 +10610,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         permission_manager,
         auth_posture: auth_middleware::AuthPosture::from_env(),
         intent_posture: IntentPosture::from_env(),
+        four_eyes: policy::four_eyes_from_env(),
         verification_ledger: Arc::new(verification_scope::VerificationLedger::new()),
         cache_manager,
         timeline,
@@ -10764,16 +10776,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(state);
 
-    // Start server
-    let addr = "0.0.0.0:8081";
+    // Start server. `SERVER_PORT` runs a second instance beside the usual one
+    // (a debug build checked against a live release server); unset, 8081 as
+    // always. A value that is not a port refuses to boot rather than quietly
+    // taking 8081 -- and the port the other server holds.
+    let port: u16 = match std::env::var("SERVER_PORT") {
+        Ok(raw) => raw
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("SERVER_PORT='{raw}' is not a port: {e}"))?,
+        Err(_) => 8081,
+    };
+    let addr = format!("0.0.0.0:{port}");
     tracing::info!("Starting Roshera CAD API server on {}", addr);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
 
     // Roshera startup banner — the orange 🅡 mark (filled-circle R) printed once
     // the server is actually listening. ANSI truecolor orange (#FF8C00).
     println!(
-        "\n  \x1b[1;38;2;255;140;0m🅡  ROSHERA\x1b[0m   \x1b[38;5;245magent-native geometry kernel\x1b[0m\n     \x1b[38;5;245mlistening on\x1b[0m http://localhost:8081\n"
+        "\n  \x1b[1;38;2;255;140;0m🅡  ROSHERA\x1b[0m   \x1b[38;5;245magent-native geometry kernel\x1b[0m\n     \x1b[38;5;245mlistening on\x1b[0m http://localhost:{port}\n"
     );
 
     axum::serve(listener, app).await?;
@@ -11556,6 +11578,29 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/drawings/{id}/query",
             post(drawing_mgr::drawing_query_handler),
         )
+        // A person's confirmation of one drawing change (policy::approvals):
+        // only a Human principal creates one; an agent presents its id.
+        .route("/api/approvals", post(policy::approvals::create_approval))
+        // An agent's value change refused for want of a person opens an
+        // approval request; the person decides it in the app; every step is
+        // a timeline event (policy::approvals).
+        .route(
+            "/api/approvals/requests",
+            get(policy::approvals::list_requests),
+        )
+        .route(
+            "/api/approvals/requests/{id}",
+            get(policy::approvals::get_request),
+        )
+        .route(
+            "/api/approvals/requests/{id}/decision",
+            post(policy::approvals::decide_request),
+        )
+        // The ontology graph, read from the Omnigraph sidecar (ontology.rs):
+        // a typed refusal naming the URL when it is not running.
+        .route("/api/ontology/resolve", get(ontology::resolve))
+        .route("/api/ontology/issue-fix", get(ontology::issue_fix))
+        .route("/api/ontology/explain", get(ontology::explain))
         // Part documents — one per frontend tab. CRUD on the registry;
         // geometry/sketch endpoints continue to route through the
         // legacy `state.model` until P.2 wires per-part extraction.
@@ -12075,7 +12120,9 @@ pub(crate) fn build_router(state: AppState) -> Router {
             // A parameter edit re-derives geometry: building, under the same
             // intent rule and gate-6 bookkeeping as every other change (the
             // MCP gate has always counted `timeline_mould` as one).
-            post(crate::handlers::timeline::mould_parameter).route_layer(
+            // `mould_route` asks the drawing policy first: an agent's value
+            // change waits on a person's approval (policy::approvals).
+            post(crate::handlers::timeline::mould_route).route_layer(
                 axum::middleware::from_fn_with_state(intent_gate.clone(), require_declared_intent),
             ),
         )
@@ -12087,7 +12134,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/timeline/resketch",
-            post(crate::handlers::timeline::resketch_feature).route_layer(
+            post(crate::handlers::timeline::resketch_route).route_layer(
                 axum::middleware::from_fn_with_state(intent_gate.clone(), require_declared_intent),
             ),
         )
@@ -12095,7 +12142,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         // mould and refused when it would break what is built on it.
         .route(
             "/api/timeline/suppress",
-            post(crate::handlers::timeline::suppress_feature).route_layer(
+            post(crate::handlers::timeline::suppress_route).route_layer(
                 axum::middleware::from_fn_with_state(intent_gate.clone(), require_declared_intent),
             ),
         )

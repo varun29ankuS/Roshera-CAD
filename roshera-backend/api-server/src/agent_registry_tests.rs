@@ -36,6 +36,9 @@ use tower::ServiceExt;
 /// exactly one of these.
 const ALLOWED_BENCHES: &[&str] = &[
     "core", "sketch", "assembly", "drawing", "analysis", "simulate", "labels", "timeline",
+    // The ontology lookups (2026-11-30); the MCP's funnel tools share the
+    // bench but are MCP-only.
+    "meta",
 ];
 
 /// The tool names `roshera-mcp` classifies today, read from ITS OWN table.

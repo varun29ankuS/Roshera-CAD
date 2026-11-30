@@ -15,6 +15,7 @@ import { z } from "zod";
 import {
   api,
   apiBytes,
+  approvalRequestRefusal,
   ok,
   fail,
   imageFreshness,
@@ -78,13 +79,40 @@ async function withSheetEffect<T>(
   const before = await layoutLines(drawingId);
   const result = await edit();
   const after = await layoutLines(drawingId);
+  // The backend's certificate before -> after (2026-11-30): a change that
+  // leaves a dimension off the sheet, or makes it untrue, is the louder fact.
+  // set_sheet once answered "no new layout issues" while it quietly made the
+  // sheet complete:false; the layout check alone cannot see that.
+  const fb = (result as any)?.feedback;
+  const lost = fb?.completeness_lost === true || fb?.soundness_lost === true;
+  const certificate =
+    fb && fb.certificate_before && fb.certificate_after
+      ? { before: fb.certificate_before, after: fb.certificate_after }
+      : null;
+  const unplaced: any[] = Array.isArray(fb?.newly_unplaced) ? fb.newly_unplaced : [];
+  const certificatePart = {
+    certificate,
+    completeness_lost: fb?.completeness_lost ?? null,
+    soundness_lost: fb?.soundness_lost ?? null,
+    newly_unplaced: unplaced,
+  };
   if (before === null || after === null) {
-    return { result, sheet_effect: null };
+    return {
+      result,
+      sheet_effect: fb ? { layout_passes: null, ...certificatePart, note: fb.note ?? null } : null,
+    };
   }
   const was = new Set(before.lines);
   const now = new Set(after.lines);
   const created = after.lines.filter((l) => !was.has(l));
   const resolved = before.lines.filter((l) => !now.has(l));
+  const note = lost
+    ? String(fb.note)
+    : created.length > 0
+      ? "this edit created layout issues: fix them (move_mm, or tell the engineer) before going on"
+      : unplaced.length > 0
+        ? String(fb.note)
+        : "no new layout issues";
   return {
     result,
     sheet_effect: {
@@ -92,10 +120,8 @@ async function withSheetEffect<T>(
       new_issues: created,
       resolved_issues: resolved,
       open_issues: after.lines.length,
-      note:
-        created.length > 0
-          ? "this edit created layout issues: fix them (move_mm, or tell the engineer) before going on"
-          : "no new layout issues",
+      ...certificatePart,
+      note,
     },
   };
 }
@@ -205,19 +231,35 @@ export function registerDrawingTools(server: ToolHost): void {
       "drawing_read_semantics) to a new size. The one recorded parameter that " +
       "drives it is found by measurement, changed, and the part and sheet " +
       "rebuild. Refused typed when none drives it (imported parts), several do, " +
-      "or the size is unreachable.",
+      "or the size is unreachable. Changing a value is the engineer's call: an " +
+      "agent's edit is refused (policy) and the refusal names an approval " +
+      "request; once the person approves it in the app, call again with " +
+      "approval_request_id (one use, exactly this change).",
     {
       drawing_id: z.string().uuid().describe("drawing_id from make_drawing"),
       dimension_id: z.string().describe("dimension id from drawing_read_semantics"),
       value: z.number().describe("new size (mm; degrees for an angle)"),
+      approval_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe("a person's direct approval of exactly this change (POST /api/approvals, sent by the person)"),
+      approval_request_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe("the approval request a refusal of this change named, after the person approved it in the app"),
     },
-    async ({ drawing_id, dimension_id, value }) => {
+    async ({ drawing_id, dimension_id, value, approval_id, approval_request_id }) => {
       try {
+        const body: Record<string, unknown> = { value };
+        if (approval_id !== undefined) body.approval_id = approval_id;
+        if (approval_request_id !== undefined) body.approval_request_id = approval_request_id;
         const { result: r, sheet_effect } = await withSheetEffect(drawing_id, () =>
           api(
             "POST",
             `/api/drawings/${drawing_id}/dimensions/${encodeURIComponent(dimension_id)}`,
-            { value },
+            body,
             180_000,
           ),
         );
@@ -226,10 +268,11 @@ export function registerDrawingTools(server: ToolHost): void {
           dimension: r?.dimension ?? null,
           driver: r?.driver ?? null,
           sound: r?.mould?.is_sound ?? null,
+          policy: r?.policy ?? null,
           sheet_effect,
         });
       } catch (e) {
-        return fail(e);
+        return approvalRequestRefusal(e) ?? fail(e);
       }
     },
   );
@@ -323,7 +366,7 @@ export function registerDrawingTools(server: ToolHost): void {
         .describe("move the text / dimension line [right, down] in sheet mm from its automatic place; [0,0] puts it back"),
       suppress: z.boolean().optional().describe("true takes it off the sheet (needs by); false puts it back"),
       by: z.string().optional().describe("who suppresses it (required with suppress=true)"),
-      reason: z.string().optional().describe("why it is suppressed"),
+      reason: z.string().optional().describe("why it is suppressed (an agent must say: refused by policy without one)"),
     },
     async (a) => {
       try {

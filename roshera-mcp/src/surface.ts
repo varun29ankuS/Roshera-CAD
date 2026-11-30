@@ -27,6 +27,7 @@ import { registerGdtTools } from "./tools/gdt.js";
 import { registerDrawingTools } from "./tools/drawing.js";
 import { registerDrawingHandsTools } from "./tools/drawing_hands.js";
 import { registerKbTools } from "./tools/kb.js";
+import { registerOntologyTools } from "./tools/ontology.js";
 
 /**
  * The core modeling + perception verbs always in the default surface, plus the
@@ -108,8 +109,12 @@ export const CORE_SURFACE = [
   "psketch_plane_from_face",
 ];
 
-/** The 3 meta-tools — the fixed-cost funnel to the long tail. */
-export const META_SURFACE = ["find_tool", "describe_tool", "invoke"];
+/**
+ * The 3 meta-tools — the fixed-cost funnel to the long tail. Defined in
+ * registry.ts (workbench.ts needs it too, and surface.ts imports workbench.ts).
+ */
+export { META_SURFACE } from "./registry.js";
+import { META_SURFACE } from "./registry.js";
 
 /** Core + meta = the minimal-complete default exposure (~18 tools). */
 export const MINIMAL_SURFACE = [...CORE_SURFACE, ...META_SURFACE];
@@ -158,6 +163,10 @@ export function buildTableWithControls(served: ServedRegistry | null = loadCheck
   // CORE_SURFACE / MINIMAL_SURFACE, so the knowledge base costs the resident
   // minimal surface zero tokens; discovery rides find_tool, dispatch invoke.
   registerKbTools(table);
+  // The ontology graph (Omnigraph sidecar, through api-server): exact word
+  // meanings and issue-kind fixes. Full table only, on the meta bench; reached
+  // through invoke in minimal mode like kb_lookup.
+  registerOntologyTools(table);
   // Composition tools (S3/S4) — registered into the SAME table so find_tool
   // surfaces them and the token bill counts them.
   const workbench = new Workbench(table, MINIMAL_SURFACE, resolveSurfaceMode());

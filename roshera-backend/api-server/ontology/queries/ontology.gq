@@ -1,0 +1,118 @@
+// The stored queries the Omnigraph sidecar serves to api-server (src/ontology.rs).
+// api-server sends parameters only, never query source.
+
+// What a bare verb means in a domain: exactly one tool, or nothing.
+query resolve_verb($word: String, $domain: String)
+    @description("The one tool a bare verb means in a domain, or no row.") {
+    match {
+        $m: Meaning { word: $word, domain: $domain }
+        $m resolves $t
+    }
+    return { $t.name as tool, $t.bench as bench, $t.effects as effects }
+}
+
+// The concepts a word names in a domain.
+query word_concepts($word: String, $domain: String)
+    @description("The concepts a word names in a domain.") {
+    match {
+        $m: Meaning { word: $word, domain: $domain }
+        $m denotes $c
+    }
+    return { $c.name as concept, $c.summary as summary }
+    order { $c.name asc }
+}
+
+// The tools that act on the concepts a word names in a domain.
+query word_tools($word: String, $domain: String)
+    @description("The tools acting on the concepts a word names in a domain.") {
+    match {
+        $m: Meaning { word: $word, domain: $domain }
+        $m denotes $c
+        $t actsOn $c
+    }
+    return { $c.name as concept, $t.name as tool, $t.bench as bench, $t.effects as effects }
+    order { $c.name asc, $t.name asc }
+}
+
+// Every meaning a word has, across domains: the ambiguity list.
+query senses($word: String)
+    @description("Every domain a word has a meaning in.") {
+    match {
+        $m: Meaning { word: $word }
+    }
+    return { $m.domain as domain, $m.key as key, $m.source as source }
+    order { $m.key asc }
+}
+
+// One issue kind the layout check reports, or no row.
+query issue_kind($kind: String)
+    @description("An issue kind of the layout check and what it means.") {
+    match {
+        $i: IssueKind { kind: $kind }
+    }
+    return { $i.kind as kind, $i.summary as summary }
+}
+
+// The tools that fix an issue kind.
+query issue_fixers($kind: String)
+    @description("The tools that fix an issue kind.") {
+    match {
+        $i: IssueKind { kind: $kind }
+        $i fixedBy $t
+    }
+    return { $t.name as tool, $t.bench as bench, $t.effects as effects }
+    order { $t.name asc }
+}
+
+// One concept, or no row.
+query concept($name: String)
+    @description("A concept and its one-line summary.") {
+    match {
+        $c: Concept { name: $name }
+    }
+    return { $c.name as concept, $c.summary as summary }
+}
+
+// What a concept has, measures and affects.
+query concept_out($name: String)
+    @description("The concepts a concept has, measures or affects.") {
+    match {
+        $c: Concept { name: $name }
+        $c $e:(has | measures | affects) $x
+    }
+    return { $e.@type as relation, $x.name as concept }
+    order { $x.name asc }
+}
+
+// What has, measures or affects a concept.
+query concept_in($name: String)
+    @description("The concepts that have, measure or affect a concept.") {
+    match {
+        $c: Concept { name: $name }
+        $x $e:(has | measures | affects) $c
+    }
+    return { $e.@type as relation, $x.name as concept }
+    order { $x.name asc }
+}
+
+// The tools that act on a concept.
+query concept_tools($name: String)
+    @description("The tools that act on a concept.") {
+    match {
+        $c: Concept { name: $name }
+        $t actsOn $c
+    }
+    return { $t.name as tool, $t.bench as bench, $t.effects as effects }
+    order { $t.name asc }
+}
+
+// The standards rules that constrain a concept.
+query concept_rules($name: String)
+    @description("The standards rules that constrain a concept.") {
+    match {
+        $c: Concept { name: $name }
+        $r constrains $c
+    }
+    return { $r.id as rule, $r.clause as clause, $r.summary as summary }
+    order { $r.id asc }
+}

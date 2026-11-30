@@ -1,0 +1,210 @@
+// Who may change a drawing, and on what facts.
+//
+// The schema every policy in `policies/` is validated against (strict mode,
+// `policy::engine`) and every request is checked against before it is
+// authorized. Context attributes are FACTS THE KERNEL COMPUTES on the
+// candidate result (the sheet as it would be after the change), never values
+// the caller supplies; see `policy::SheetFacts` and the routes that build them.
+namespace Roshera {
+    // A person at the app: a credential minted for a human, sent without the
+    // `X-Roshera-Agent` header.
+    entity Human;
+
+    // An agent: a credential minted for an agent, any request carrying
+    // `X-Roshera-Agent`, or a credential whose kind is unknown (an unknown
+    // kind is never treated as a person).
+    entity Agent;
+
+    // One registered drawing, by its id.
+    entity Sheet;
+
+    // One dimension of a sheet, as `<drawing id>/<dimension id or key>`.
+    entity Dimension in [Sheet];
+
+    // One recorded parameter of the part's history, as
+    // `<branch>/<event id>/<parameter key>`: what a mould changes.
+    entity Parameter;
+
+    // One feature of the part's history, as `<branch>/<its steps>`: what a
+    // resketch or a delete changes.
+    entity Feature;
+
+    // The facts of a change to a sheet, read from the sheet certificate and
+    // the layout check of the sheet before and of the candidate after.
+    type SheetChange = {
+        // The certificate's `sound` before and after: everything the sheet
+        // states is true of the live model.
+        sound_before: Bool,
+        sound_after: Bool,
+        // The certificate's `complete` before and after: nothing the model
+        // has is left off the sheet unsigned.
+        complete_before: Bool,
+        complete_after: Bool,
+        // How many `redundant_dimension` findings the layout check reports.
+        redundant_before: Long,
+        redundant_after: Long,
+        // The change takes a dimension off the sheet (a suppression).
+        suppresses: Bool,
+        // That suppression carries a non-empty reason.
+        reason_given: Bool,
+        // The request carries a person's stated reason for proceeding
+        // despite a drafting standard (`waiver_reason`). Only a Human's
+        // waiver lifts a `std.*` rule; never an agent's, never
+        // `authority.no_unsound_commit`.
+        waiver_given: Bool,
+    };
+
+    // The facts of a person's approval act.
+    type ApprovalAct = {
+        // The credential is an interactive person session (a login, or the
+        // dev bypass), not an API key: approvals come only from a person at
+        // the app.
+        interactive: Bool,
+        // Four-eyes is on for this installation (`ROSHERA_FOUR_EYES`).
+        four_eyes: Bool,
+        // The person deciding is the user under whom the request was made.
+        decider_is_requester: Bool,
+    };
+
+    // The facts of a value change: the kernel's plan (or the history) moves
+    // the value, and a person's approval of exactly this change came with
+    // the request.
+    type ValueChange = {
+        // The value after differs from the value now.
+        changes_value: Bool,
+        // An approval of exactly this change -- same action, resource and
+        // value, approved, unused, not lapsed -- was presented.
+        human_confirmed: Bool,
+    };
+
+    // The facts of a new sheet, read from its certificate and layout check.
+    type NewSheet = {
+        sound_after: Bool,
+        complete_after: Bool,
+        redundant_after: Long,
+    };
+
+    // Change the PART's value behind a sheet dimension (the mould).
+    action set_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Dimension],
+        context: ValueChange,
+    };
+
+    // Change a recorded parameter of the part (POST /api/timeline/mould).
+    action mould appliesTo {
+        principal: [Human, Agent],
+        resource: [Parameter],
+        context: ValueChange,
+    };
+
+    // A feature's sketch edited (POST /api/timeline/resketch).
+    action resketch appliesTo {
+        principal: [Human, Agent],
+        resource: [Feature],
+        context: {},
+    };
+
+    // A feature deleted (POST /api/timeline/suppress).
+    action suppress_feature appliesTo {
+        principal: [Human, Agent],
+        resource: [Feature],
+        context: {},
+    };
+
+    // A new sheet: the standard sheet of a part, or an empty one.
+    action make_drawing appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: NewSheet,
+    };
+
+    // A view added to a sheet (POST /api/drawings/{id}/views).
+    action add_view appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // A view taken off a sheet (DELETE /api/drawings/{id}/views/{view}).
+    action remove_view appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // A view's scale, place, name or hidden lines
+    // (PATCH /api/drawings/{id}/views/{view}).
+    action update_view appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // A sheet deleted (DELETE /api/drawings/{id}).
+    action delete_drawing appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: {},
+    };
+
+    // Tolerance, text, move or suppression of one sheet dimension.
+    action annotate_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Dimension],
+        context: SheetChange,
+    };
+
+    // First- or third-angle arrangement.
+    action set_projection appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // Other paper or another scale.
+    action set_sheet appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // One layout verb (move, align, re-route, remove a view or a dimension).
+    action layout appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // The sheet's title.
+    action rename appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: {},
+    };
+
+    // The ISO 7200 title block fields.
+    action set_title_block appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: {
+            // The change writes the approval field.
+            sets_approval: Bool,
+        },
+    };
+
+    // Record a person's approval of one change (POST /api/approvals).
+    action create_approval appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet, Dimension, Parameter],
+        context: ApprovalAct,
+    };
+
+    // Approve or decline an agent's approval request
+    // (POST /api/approvals/requests/{id}/decision).
+    action decide_approval appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet, Dimension, Parameter],
+        context: ApprovalAct,
+    };
+}

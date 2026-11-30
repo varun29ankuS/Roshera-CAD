@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react'
 
 /**
- * Line icons for certificate rows -- and only for them.
+ * Line icons for certificate rows (and the certificate-style rows of the
+ * Approval card) -- and only for them.
  *
  * The app's icon set is rendered colour artwork (components/ui/icons.tsx),
  * right for tools and wrong for a column of checks: at 16 px beside a
@@ -170,5 +171,47 @@ export const SheetPaperIcon = icon(
   <>
     <path d="M3.5 1.75h6l3 3v9.5h-9z" />
     <path d="M9.5 1.75v3h3" />
+  </>,
+)
+
+// The Approval card's request rows (ApprovalCard.tsx) are certificate-style
+// rows too -- icon, claim, value -- so they take the same quiet line icons.
+
+/** A value changed: from a stop, an arrow to the new value. */
+export const ValueChangeIcon = icon(
+  'value-change',
+  <>
+    <path d="M2.25 5v6" />
+    <path d="M2.25 8h10.5" />
+    <path d="m10 5.25 2.75 2.75L10 10.75" />
+  </>,
+)
+
+/** A dimension: two extension lines and the arrowed line between them. */
+export const DimensionIcon = icon(
+  'dimension',
+  <>
+    <path d="M2.25 3v10M13.75 3v10" />
+    <path d="M2.25 8h11.5" />
+    <path d="M4.5 6.5 2.25 8l2.25 1.5M11.5 6.5 13.75 8l-2.25 1.5" />
+  </>,
+)
+
+/** A drawing: a sheet with its title block. */
+export const DrawingSheetIcon = icon(
+  'drawing-sheet',
+  <>
+    <rect x="1.75" y="2.75" width="12.5" height="10.5" />
+    <path d="M8.75 13.25v-3h5.5" />
+  </>,
+)
+
+/** The agent that asked: a head with one antenna. */
+export const AgentIcon = icon(
+  'agent',
+  <>
+    <rect x="3" y="5.25" width="10" height="8" rx="1.5" />
+    <path d="M8 2.25v3" />
+    <path d="M6 9.25h.01M10 9.25h.01" />
   </>,
 )

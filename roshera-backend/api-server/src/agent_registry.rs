@@ -60,6 +60,11 @@ pub enum Bench {
     Labels,
     Timeline,
     Simulate,
+    /// Tools about the tools and the words: `roshera-mcp`'s fallback bench,
+    /// which holds its funnel (find_tool / describe_tool / invoke, MCP-only,
+    /// never in this table) and the ontology lookups (ontology_resolve,
+    /// ontology_issue_fix, 2026-11-30), which ARE served here.
+    Meta,
 }
 
 impl Bench {
@@ -73,6 +78,7 @@ impl Bench {
             Bench::Labels => "labels",
             Bench::Timeline => "timeline",
             Bench::Simulate => "simulate",
+            Bench::Meta => "meta",
         }
     }
 }
@@ -762,7 +768,7 @@ fn raw_tools() -> Vec<ToolSpec> {
             Timeline,
             Experimental,
             Curated,
-            "Edit a recorded parameter and re-derive the model (#64 parametric DAG); the edit is appended as a param.mould override event.",
+            "Edit a recorded parameter and re-derive the model (#64 parametric DAG); the edit is appended as a param.mould override event. An agent's value change is refused (policy) with an approval request; after the person approves it in the app, call again with approval_request_id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -770,7 +776,8 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "target_event_id": {"type": "string", "description": "event UUID to edit (with `parameter`)"},
                     "parameter": {"type": "string", "description": "raw numeric parameter key on the target event, e.g. 'radius'"},
                     "name": {"type": "string", "description": "stable parameter name to target (see bind_parameter_name)"},
-                    "branch": {"type": "string", "default": "main"}
+                    "branch": {"type": "string", "default": "main"},
+                    "approval_request_id": {"type": "string", "format": "uuid", "description": "the approval request a refusal of this mould named, after the person approved it in the app"}
                 },
                 "required": ["value"]
             }),
@@ -1286,13 +1293,15 @@ fn raw_tools() -> Vec<ToolSpec> {
             Drawing,
             Experimental,
             Curated,
-            "Edit the part from its drawing: set a sheet dimension to a new size; the one recorded parameter that drives it is changed and the part and sheet rebuild. Refused typed when none or several drive it.",
+            "Edit the part from its drawing: set a sheet dimension to a new size; the one recorded parameter that drives it is changed and the part and sheet rebuild. Refused typed when none or several drive it, and (policy) for an agent until the person approves the approval request the refusal names; then call again with approval_request_id.",
             json!({
                 "type": "object",
                 "properties": {
                     "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
                     "dimension_id": {"type": "string", "description": "dimension id from drawing_read_semantics"},
-                    "value": {"type": "number", "description": "new size (mm; degrees for an angle)"}
+                    "value": {"type": "number", "description": "new size (mm; degrees for an angle)"},
+                    "approval_id": {"type": "string", "format": "uuid", "description": "a person's direct approval of exactly this change (POST /api/approvals, sent by the person)"},
+                    "approval_request_id": {"type": "string", "format": "uuid", "description": "the approval request a refusal of this change named, after the person approved it in the app"}
                 },
                 "required": ["drawing_id", "dimension_id", "value"]
             }),
@@ -1965,6 +1974,37 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "required": ["kind", "key"]
             }),
         ),
+        // The ontology graph (GET /api/ontology/resolve and /issue-fix,
+        // ontology.rs, over the Omnigraph sidecar): exact lookups, no ranking.
+        t(
+            "ontology_resolve",
+            Meta,
+            Experimental,
+            Curated,
+            "What a word means in a domain, from the ontology graph: the one tool a bare verb is there, the concepts the word names and the tools acting on them; no domain lists every domain it has a meaning in. Refused typed when the ontology server is not running.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "word": {"type": "string", "minLength": 1, "maxLength": 64, "description": "one word, e.g. 'datum', 'export', 'pin'"},
+                    "domain": {"type": "string", "enum": ["core", "sketch", "assembly", "drawing", "analysis", "simulate", "labels", "timeline", "meta"], "description": "the domain (bench) to read it in; omit to list every sense"}
+                },
+                "required": ["word"]
+            }),
+        ),
+        t(
+            "ontology_issue_fix",
+            Meta,
+            Experimental,
+            Curated,
+            "Issue kind -> remedy, from the ontology graph: a kind the drawing quality check reports (dimension_label_collision, redundant_dimension, hole_table_collision, ...) -> its meaning and the remedying tools, or none. Refused typed when the ontology server is not running.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "minLength": 1, "maxLength": 64, "description": "an issue kind, e.g. 'redundant_dimension'"}
+                },
+                "required": ["kind"]
+            }),
+        ),
         t(
             "ground_truth",
             Analysis,
@@ -2464,6 +2504,7 @@ fn build_registry() -> Value {
         Bench::Labels,
         Bench::Timeline,
         Bench::Simulate,
+        Bench::Meta,
     ] {
         let n = tools
             .iter()
@@ -2506,6 +2547,7 @@ mod tests {
     fn every_tool_has_an_allowed_bench_and_unique_name() {
         let allowed = [
             "core", "sketch", "assembly", "drawing", "analysis", "labels", "timeline", "simulate",
+            "meta",
         ];
         let tools = raw_tools();
         let mut seen = std::collections::HashSet::new();
@@ -2602,7 +2644,9 @@ mod tests {
         // changed between two steps, on the exact solid.
         // 127 -> 128 (2026-11-26): drawing_set_sheet -- an existing sheet put
         // on other paper or another scale (PATCH /api/drawings/{id}/sheet).
-        assert_eq!(tools.len(), 128, "expected 128 tools, got {}", tools.len());
+        // 128 -> 130 (2026-11-30): ontology_resolve + ontology_issue_fix (meta)
+        // -- exact lookups in the ontology graph (GET /api/ontology/*).
+        assert_eq!(tools.len(), 130, "expected 130 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -2619,7 +2663,7 @@ mod tests {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 140, "128 table rows + 12 assembly definitions");
+        assert_eq!(tools.len(), 142, "130 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

@@ -1,0 +1,455 @@
+//! The shipped policies, decided on facts: who may make which change.
+//!
+//! Each test names the rule it pins; deleting or weakening that rule in the
+//! `.cedar` file turns it RED (the mutation each was proven with).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use axum::http::HeaderValue;
+
+fn human() -> Principal {
+    Principal {
+        kind: PrincipalType::Human,
+        user_id: "user_varun".to_string(),
+        agent: None,
+        basis: "credential_human",
+    }
+}
+
+fn agent() -> Principal {
+    Principal {
+        kind: PrincipalType::Agent,
+        user_id: "dev-insecure".to_string(),
+        agent: Some("Claude".to_string()),
+        basis: "agent_header",
+    }
+}
+
+fn dim() -> Resource {
+    Resource::Dimension(Uuid::nil(), "d3".to_string())
+}
+
+fn sheet() -> Resource {
+    Resource::Sheet(Uuid::nil())
+}
+
+/// A sheet change that keeps the sheet as sound, complete and free of
+/// repeats as it was.
+fn quiet() -> SheetFacts {
+    SheetFacts {
+        sound_before: true,
+        sound_after: true,
+        complete_before: true,
+        complete_after: true,
+        redundant_before: 0,
+        redundant_after: 0,
+        suppresses: false,
+        reason_given: false,
+        waiver_given: false,
+    }
+}
+
+fn decide<F: Serialize>(p: &Principal, a: DrawingAction, r: &Resource, f: &F) -> PolicyDecision {
+    engine()
+        .expect("the shipped policy loads")
+        .authorize(p, a, r, f)
+        .expect("a well-formed request is decided")
+}
+
+/// The shipped schema and policies parse, validate in strict mode, and every
+/// rule carries the `@id` a refusal cites.
+#[test]
+fn the_shipped_policies_load_and_validate_strictly() {
+    let e = engine().expect("policy loads");
+    for id in [
+        "authority.human_may_edit",
+        "authority.agent_may_arrange",
+        "authority.agent_value_needs_human",
+        "authority.agent_suppression_needs_reason",
+        "authority.agent_cannot_approve",
+        "authority.approval_is_human",
+        "authority.no_unsound_commit",
+        "std.iso129_1.dimension_once",
+        "authority.approval_needs_interactive_session",
+        "authority.four_eyes",
+    ] {
+        assert!(e.rules.contains_key(id), "rule {id} is shipped");
+    }
+    let std_rule = &e.rules["std.iso129_1.dimension_once"];
+    assert_eq!(std_rule.clause.as_deref(), Some("ISO 129-1 §5.1"));
+}
+
+/// authority.agent_value_needs_human: an agent may not change a part's
+/// value without a person's confirmation; with one it may; a person may.
+#[test]
+fn an_agent_changes_a_value_only_with_a_persons_confirmation() {
+    let unconfirmed = ValueFacts {
+        changes_value: true,
+        human_confirmed: false,
+    };
+    let d = decide(&agent(), DrawingAction::SetDimension, &dim(), &unconfirmed);
+    assert!(!d.allowed());
+    assert_eq!(d.policies, vec!["authority.agent_value_needs_human"]);
+    let err = d.into_result().expect_err("refused");
+    assert_eq!(err.code, ErrorCode::PolicyDenied);
+    assert!(
+        err.error.contains("authority.agent_value_needs_human"),
+        "{}",
+        err.error
+    );
+
+    let confirmed = ValueFacts {
+        changes_value: true,
+        human_confirmed: true,
+    };
+    assert!(decide(&agent(), DrawingAction::SetDimension, &dim(), &confirmed).allowed());
+    assert!(decide(&human(), DrawingAction::SetDimension, &dim(), &unconfirmed).allowed());
+    // A plan that moves nothing changes no value.
+    let still = ValueFacts {
+        changes_value: false,
+        human_confirmed: false,
+    };
+    assert!(decide(&agent(), DrawingAction::SetDimension, &dim(), &still).allowed());
+}
+
+/// authority.no_unsound_commit: nobody makes a sound sheet unsound; an
+/// already-unsound sheet stays editable.
+#[test]
+fn nobody_commits_a_change_that_makes_the_sheet_unsound() {
+    let breaks = SheetFacts {
+        sound_after: false,
+        ..quiet()
+    };
+    for p in [human(), agent()] {
+        for a in [
+            DrawingAction::Layout,
+            DrawingAction::SetSheet,
+            DrawingAction::SetProjection,
+            DrawingAction::AnnotateDimension,
+        ] {
+            let r = if a == DrawingAction::AnnotateDimension {
+                dim()
+            } else {
+                sheet()
+            };
+            let d = decide(&p, a, &r, &breaks);
+            assert!(!d.allowed(), "{:?} {:?}", p.kind, a);
+            assert_eq!(d.policies, vec!["authority.no_unsound_commit"]);
+        }
+    }
+    let already = SheetFacts {
+        sound_before: false,
+        sound_after: false,
+        ..quiet()
+    };
+    assert!(decide(&agent(), DrawingAction::Layout, &sheet(), &already).allowed());
+    assert!(decide(&agent(), DrawingAction::Layout, &sheet(), &quiet()).allowed());
+}
+
+/// authority.agent_suppression_needs_reason.
+#[test]
+fn an_agents_suppression_carries_its_reason() {
+    let silent = SheetFacts {
+        suppresses: true,
+        reason_given: false,
+        ..quiet()
+    };
+    let d = decide(&agent(), DrawingAction::AnnotateDimension, &dim(), &silent);
+    assert_eq!(d.policies, vec!["authority.agent_suppression_needs_reason"]);
+    let d = decide(&agent(), DrawingAction::Layout, &sheet(), &silent);
+    assert!(!d.allowed());
+    let reasoned = SheetFacts {
+        reason_given: true,
+        ..silent
+    };
+    assert!(decide(
+        &agent(),
+        DrawingAction::AnnotateDimension,
+        &dim(),
+        &reasoned
+    )
+    .allowed());
+    assert!(decide(&human(), DrawingAction::AnnotateDimension, &dim(), &silent).allowed());
+}
+
+/// authority.agent_cannot_approve and authority.approval_is_human.
+#[test]
+fn approving_and_confirming_are_a_persons_acts() {
+    let approves = TitleBlockFacts {
+        sets_approval: true,
+    };
+    let d = decide(&agent(), DrawingAction::SetTitleBlock, &sheet(), &approves);
+    assert_eq!(d.policies, vec!["authority.agent_cannot_approve"]);
+    assert!(decide(&human(), DrawingAction::SetTitleBlock, &sheet(), &approves).allowed());
+    let fills = TitleBlockFacts {
+        sets_approval: false,
+    };
+    assert!(decide(&agent(), DrawingAction::SetTitleBlock, &sheet(), &fills).allowed());
+
+    let d = decide(
+        &agent(),
+        DrawingAction::CreateApproval,
+        &dim(),
+        &at_the_app(),
+    );
+    assert_eq!(d.policies, vec!["authority.approval_is_human"]);
+    assert!(decide(
+        &human(),
+        DrawingAction::CreateApproval,
+        &dim(),
+        &at_the_app()
+    )
+    .allowed());
+}
+
+/// std.iso129_1.dimension_once: a change may not add a repeat dimension;
+/// the refusal cites the clause.
+#[test]
+fn a_change_that_states_a_dimension_twice_is_refused_citing_iso_129() {
+    let repeats = SheetFacts {
+        redundant_after: 1,
+        ..quiet()
+    };
+    let d = decide(&human(), DrawingAction::SetSheet, &sheet(), &repeats);
+    assert_eq!(d.policies, vec!["std.iso129_1.dimension_once"]);
+    assert_eq!(d.clauses[0].clause.as_deref(), Some("ISO 129-1 §5.1"));
+    let err = d.into_result().expect_err("refused");
+    assert!(err.error.contains("ISO 129-1"), "{}", err.error);
+    // Fewer repeats than before is an improvement, not a breach.
+    let fewer = SheetFacts {
+        redundant_before: 2,
+        redundant_after: 1,
+        ..quiet()
+    };
+    assert!(decide(&agent(), DrawingAction::SetSheet, &sheet(), &fewer).allowed());
+}
+
+/// A person at the app, deciding a request someone else made, four-eyes off.
+fn at_the_app() -> ApprovalActFacts {
+    ApprovalActFacts {
+        interactive: true,
+        four_eyes: false,
+        decider_is_requester: false,
+    }
+}
+
+/// authority.approval_needs_interactive_session: an API key cannot approve
+/// or decide, even one minted for a person. Mutation: delete the forbid ->
+/// RED.
+#[test]
+fn approvals_come_only_from_an_interactive_person_session() {
+    let scripted = ApprovalActFacts {
+        interactive: false,
+        ..at_the_app()
+    };
+    for a in [DrawingAction::CreateApproval, DrawingAction::DecideApproval] {
+        let d = decide(&human(), a, &dim(), &scripted);
+        assert!(!d.allowed(), "{a:?}");
+        assert_eq!(
+            d.policies,
+            vec!["authority.approval_needs_interactive_session"]
+        );
+        assert!(
+            decide(&human(), a, &dim(), &at_the_app()).allowed(),
+            "{a:?}"
+        );
+    }
+    // The fact: an API key is not a session, whatever its principal kind.
+    let key = AuthInfo {
+        is_api_key: true,
+        ..auth(PrincipalKind::Human)
+    };
+    assert!(!interactive(Some(&key)));
+    assert!(interactive(Some(&auth(PrincipalKind::Human))));
+    assert!(!interactive(None));
+}
+
+/// authority.four_eyes: with four-eyes on, the requester's own user may not
+/// decide; another user may; with it off, anyone may. Mutation: drop
+/// `context.four_eyes &&` -> the off case is refused -> RED.
+#[test]
+fn four_eyes_refuses_the_requesters_own_decision_only_when_on() {
+    let own = ApprovalActFacts {
+        decider_is_requester: true,
+        ..at_the_app()
+    };
+    assert!(decide(&human(), DrawingAction::DecideApproval, &dim(), &own).allowed());
+    let own_on = ApprovalActFacts {
+        four_eyes: true,
+        ..own
+    };
+    let d = decide(&human(), DrawingAction::DecideApproval, &dim(), &own_on);
+    assert_eq!(d.policies, vec!["authority.four_eyes"]);
+    let other_on = ApprovalActFacts {
+        four_eyes: true,
+        ..at_the_app()
+    };
+    assert!(decide(&human(), DrawingAction::DecideApproval, &dim(), &other_on).allowed());
+    assert!(four_eyes_from(
+        |k| (k == "ROSHERA_FOUR_EYES").then(|| "1".to_string())
+    ));
+    assert!(!four_eyes_from(|_| None));
+    assert!(!four_eyes_from(
+        |k| (k == "ROSHERA_FOUR_EYES").then(|| "0".to_string())
+    ));
+}
+
+/// A person's stated reason lifts a drafting standard (std.*), never an
+/// authority rule, never for an agent. Mutation: drop the `unless` from
+/// dimension_once.cedar -> the waived case is refused -> RED.
+#[test]
+fn a_persons_waiver_lifts_a_standard_and_nothing_else() {
+    let repeats = SheetFacts {
+        redundant_after: 1,
+        ..quiet()
+    };
+    let waived = SheetFacts {
+        waiver_given: true,
+        ..repeats
+    };
+    assert!(!decide(&human(), DrawingAction::Layout, &sheet(), &repeats).allowed());
+    assert!(decide(&human(), DrawingAction::Layout, &sheet(), &waived).allowed());
+    let d = decide(&agent(), DrawingAction::Layout, &sheet(), &waived);
+    assert_eq!(d.policies, vec!["std.iso129_1.dimension_once"]);
+    let breaks = SheetFacts {
+        sound_after: false,
+        waiver_given: true,
+        ..quiet()
+    };
+    let d = decide(&human(), DrawingAction::Layout, &sheet(), &breaks);
+    assert_eq!(d.policies, vec!["authority.no_unsound_commit"]);
+}
+
+/// Every decision carries the digest of the rule bundle that made it: the
+/// SHA-256 of the schema and the policy files, which changes when any rule's
+/// text does. Mutation: hash the schema alone -> the edited-rule digest
+/// equals the shipped one -> RED.
+#[test]
+fn every_decision_carries_the_rule_bundle_digest() {
+    let e = engine().expect("policy loads");
+    let shipped = bundle_digest(SCHEMA_SRC, POLICY_FILES);
+    assert_eq!(e.digest(), shipped);
+    assert_eq!(shipped.len(), 64);
+    assert!(shipped.chars().all(|c| c.is_ascii_hexdigit()));
+    let mut edited: Vec<(&str, String)> = POLICY_FILES
+        .iter()
+        .map(|(f, t)| (*f, (*t).to_string()))
+        .collect();
+    edited[0].1 = edited[0]
+        .1
+        .replace("authority.agent_value_needs_human", "authority.renamed");
+    let edited_refs: Vec<(&str, &str)> = edited.iter().map(|(f, t)| (*f, t.as_str())).collect();
+    assert_ne!(
+        bundle_digest(SCHEMA_SRC, &edited_refs),
+        shipped,
+        "an edited rule shows"
+    );
+    let d = decide(&agent(), DrawingAction::Rename, &sheet(), &NoFacts {});
+    assert_eq!(d.bundle_digest, shipped);
+    assert_eq!(d.facet()["bundle_digest"], shipped);
+}
+
+/// A permit names the permits that applied, and stamps the event.
+#[test]
+fn a_permit_is_recorded_on_the_event() {
+    let d = decide(&agent(), DrawingAction::Rename, &sheet(), &NoFacts {});
+    assert!(d.allowed());
+    assert_eq!(d.policies, vec!["authority.agent_may_arrange"]);
+    let op = d.stamp(RecordedOperation::new("drawing.rename"));
+    let facet = op.facets.to_json();
+    assert_eq!(facet[POLICY_FACET]["decision"], "allow");
+    assert_eq!(facet[POLICY_FACET]["principal"]["kind"], "agent");
+    assert_eq!(facet[POLICY_FACET]["action"], "rename");
+}
+
+fn headers(agent: Option<&str>) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    if let Some(a) = agent {
+        h.insert("x-roshera-agent", HeaderValue::from_str(a).expect("header"));
+    }
+    h
+}
+
+fn auth(principal: PrincipalKind) -> AuthInfo {
+    AuthInfo {
+        user_id: "user_x".to_string(),
+        session_id: None,
+        permissions: Vec::new(),
+        roles: Vec::new(),
+        is_api_key: false,
+        principal,
+    }
+}
+
+/// The principal comes from the identity the server already has: a person
+/// only with a human credential and no agent header; the header only ever
+/// makes a caller an agent; an unknown credential kind is not a person.
+#[test]
+fn the_principal_is_derived_from_the_credential_and_the_agent_header() {
+    let h = Principal::of_request(Some(&auth(PrincipalKind::Human)), &headers(None));
+    assert_eq!(
+        (h.kind, h.basis),
+        (PrincipalType::Human, "credential_human")
+    );
+    let a = Principal::of_request(Some(&auth(PrincipalKind::Human)), &headers(Some("Claude")));
+    assert_eq!((a.kind, a.basis), (PrincipalType::Agent, "agent_header"));
+    assert_eq!(a.agent.as_deref(), Some("Claude"));
+    let k = Principal::of_request(
+        Some(&auth(PrincipalKind::Agent {
+            model: "goose:sonnet".to_string(),
+        })),
+        &headers(None),
+    );
+    assert_eq!(
+        (k.kind, k.basis),
+        (PrincipalType::Agent, "credential_agent")
+    );
+    let u = Principal::of_request(Some(&auth(PrincipalKind::Unspecified)), &headers(None));
+    assert_eq!(u.kind, PrincipalType::Agent);
+    let blank = Principal::of_request(Some(&auth(PrincipalKind::Human)), &headers(Some("  ")));
+    assert_eq!(
+        blank.kind,
+        PrincipalType::Human,
+        "an empty header names no agent"
+    );
+    let none = Principal::of_request(None, &headers(None));
+    assert_eq!(none.kind, PrincipalType::Agent);
+}
+
+/// The sheet feedback says loudly when completeness is lost.
+#[test]
+fn feedback_names_lost_completeness_and_the_dimensions_left_off() {
+    use geometry_engine::drawing::{DimensionOmission, OmissionReason};
+    let omission = DimensionOmission {
+        view: "FRONT".to_string(),
+        owner_view: Some(0),
+        key: Some("k1".to_string()),
+        kind: "length".to_string(),
+        label: "42".to_string(),
+        value: 42.0,
+        unit: "mm".to_string(),
+        entities: Vec::new(),
+        pid: None,
+        reason: OmissionReason::NotPlaced,
+        waiver: None,
+    };
+    let before = sheet::SheetReading {
+        sound: true,
+        complete: true,
+        redundant: 0,
+        omitted: Vec::new(),
+    };
+    let after = sheet::SheetReading {
+        sound: true,
+        complete: false,
+        redundant: 0,
+        omitted: vec![omission],
+    };
+    let fb = sheet::feedback(&before, &after);
+    assert_eq!(fb["completeness_lost"], true);
+    assert_eq!(fb["newly_unplaced"][0]["label"], "42");
+    assert!(fb["note"].as_str().unwrap().contains("NO LONGER COMPLETE"));
+    let same = sheet::feedback(&before, &before);
+    assert_eq!(same["note"], "the certificate is unchanged");
+}

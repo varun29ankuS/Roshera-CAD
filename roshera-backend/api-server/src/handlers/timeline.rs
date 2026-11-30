@@ -2690,6 +2690,18 @@ pub struct MouldRequest {
     /// feature split (two almost-coincident cylinders).
     #[serde(default)]
     pub linked: Vec<LinkedMould>,
+    /// The drawing policy's decision that authorized this mould, when a
+    /// drawing route made it (`drawing_edit::edit_dimension`). Recorded on
+    /// the appended `param.mould` event as its `roshera.policy` facet,
+    /// beside (never inside) its `params`. Never read from a request body:
+    /// a caller cannot claim a decision.
+    #[serde(skip)]
+    pub policy: Option<serde_json::Value>,
+    /// An approval request a person approved: an agent's mould that changes
+    /// a value is refused without one (`authority.agent_value_needs_human`),
+    /// and the refusal answers the id of the request it opened. Single use.
+    #[serde(default)]
+    pub approval_request_id: Option<Uuid>,
 }
 
 /// One linked member of a mould: an event and its parameter.
@@ -2759,8 +2771,129 @@ pub async fn get_editable_parameters(
     Ok(Json(serde_json::json!({ "parameters": parameters })))
 }
 
+/// The target a mould names, resolved on the branch's history: (sequence,
+/// event id, parameter key, its value now). `None` when it does not resolve
+/// or is not an editable size -- the mould then refuses it typed, with
+/// nothing changed, so there is no change for the policy to judge.
+fn mould_target(
+    events: &[TimelineEvent],
+    request: &MouldRequest,
+) -> Option<(u64, Uuid, String, f64, String)> {
+    let (sequence, parameter) = match request.name.as_deref() {
+        Some(name) => NameBindings::collect(events).resolve(name)?,
+        None => {
+            let id = Uuid::parse_str(request.target_event_id.as_deref()?).ok()?;
+            let e = events.iter().find(|e| e.id.0 == id)?;
+            (e.sequence_number, request.parameter.clone()?)
+        }
+    };
+    let now = timeline_engine::dimension_drive::editable_parameters(events)
+        .into_iter()
+        .find(|p| p.sequence == sequence && p.key == parameter)?;
+    Some((sequence, now.event_id, parameter, now.value, now.command))
+}
+
+/// `POST /api/timeline/mould` -- the ROUTE: the drawing policy decides
+/// (`mould`) before [`mould_parameter`] commits.
+///
+/// Changing a part's value is a person's decision: an agent's mould that
+/// moves the value (the history's current value of the parameter differs
+/// from the one asked for) is refused (`authority.agent_value_needs_human`)
+/// unless it presents `approval_request_id`, a request a person approved
+/// for exactly this parameter and value. The refusal opens that request
+/// (`approval.requested`) and answers its id; the retry spends it
+/// (`approval.used`); every refusal is recorded `policy.denied`. The
+/// decision rides the `param.mould` event's `roshera.policy` facet. A mould
+/// whose target does not resolve is passed through to the mould's own typed
+/// refusal (nothing changes).
+pub async fn mould_route(
+    State(state): State<AppState>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    Json(mut request): Json<MouldRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    // A branch reference that does not parse changes nothing: the mould
+    // answers it (400) as it always has.
+    let branch_ref = request
+        .branch_id
+        .clone()
+        .unwrap_or_else(|| "main".to_string());
+    let Ok(branch_id) = resolve_branch_ref(&branch_ref) else {
+        return mould_parameter(State(state), Json(request))
+            .await
+            .into_response();
+    };
+    let _ = state.timeline_recorder.settle().await;
+    let events = {
+        let timeline = state.timeline.read().await;
+        let mut all = timeline
+            .get_branch_events(&branch_id, None, None)
+            .unwrap_or_default();
+        all.sort_by_key(|e| e.sequence_number);
+        all
+    };
+    let mut grant = None;
+    if let Some((sequence, event_id, parameter, current, command)) = mould_target(&events, &request)
+    {
+        let branch = if branch_id == BranchId::main() {
+            "main".to_string()
+        } else {
+            branch_id.0.to_string()
+        };
+        let from = crate::policy::approvals::compact_number(current);
+        let to = crate::policy::approvals::compact_number(request.value);
+        let decided = crate::policy::approvals::decide_value_change(
+            &state,
+            &principal,
+            crate::policy::approvals::ValueChange {
+                action: crate::policy::DrawingAction::Mould,
+                binding: crate::policy::approvals::Binding::Parameter {
+                    branch,
+                    target_event_id: event_id,
+                    parameter: parameter.clone(),
+                },
+                value: request.value,
+                changes_value: (request.value - current).abs() > 1e-9 * current.abs().max(1.0),
+                summary: format!(
+                    "{command} {parameter} from {from} to {to} (history step {sequence})"
+                ),
+                change: Some(crate::policy::approvals::Change {
+                    from,
+                    to,
+                    unit: None,
+                }),
+                approval_id: None,
+                approval_request_id: request.approval_request_id,
+            },
+        )
+        .await;
+        let g = match decided {
+            Ok(g) => g,
+            Err(refusal) => return refusal.into_response(),
+        };
+        request.policy = Some(g.decision.facet());
+        grant = Some(g);
+    }
+    match mould_parameter(State(state.clone()), Json(request)).await {
+        Ok((status, Json(body))) => {
+            if status == StatusCode::OK {
+                if let Some(g) = grant {
+                    g.used(&state, serde_json::json!({ "override_event_id": body["override_event_id"].clone() }));
+                }
+            }
+            (status, Json(body)).into_response()
+        }
+        // The mould's own refusal; an approval held for it is released.
+        Err(status) => status.into_response(),
+    }
+}
+
 /// `POST /api/timeline/mould` — edit a recorded parameter and re-derive
-/// (#64 Parametric-DAG, Slices 2-3).
+/// (#64 Parametric-DAG, Slices 2-3). The route is [`mould_route`], which
+/// authorizes first; a drawing route that already decided
+/// (`drawing_edit::edit_dimension`) calls this directly with its decision.
 ///
 /// The edit is applied by APPENDING a `param.mould` override event and
 /// full-replaying the branch with the override folded in — the original
@@ -2884,6 +3017,17 @@ pub async fn mould_parameter(
         outputs: Default::default(),
         metadata: EventMetadata::default(),
     };
+    // The decision that authorized it rides the event's facets, beside its
+    // params: replay reads `params` only, so the edit itself is unchanged.
+    if let (Some(decision), Operation::Generic { parameters, .. }) =
+        (&request.policy, &mut mould_event.operation)
+    {
+        if let Some(envelope) = parameters.as_object_mut() {
+            let mut facets = serde_json::Map::new();
+            facets.insert(crate::policy::POLICY_FACET.to_string(), decision.clone());
+            envelope.insert("facets".to_string(), serde_json::Value::Object(facets));
+        }
+    }
     // Linked members of the same feature: resolved and validated like the
     // target, appended right after it.
     let mut linked_events: Vec<TimelineEvent> = Vec::new();
@@ -3241,6 +3385,45 @@ pub struct SuppressRequest {
     pub branch_id: Option<String>,
     /// The feature's steps (a chapter's `events`).
     pub target_sequences: Vec<u64>,
+}
+
+/// `POST /api/timeline/suppress` -- the ROUTE: the drawing policy decides
+/// (`suppress_feature`) first. Deleting a feature changes the part, a
+/// person's act: an agent is refused (`authority.agent_part_edit_needs_human`,
+/// recorded `policy.denied`), a person goes on to [`suppress_feature`].
+pub async fn suppress_route(
+    State(state): State<AppState>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<SuppressRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let steps = request
+        .target_sequences
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let resource = crate::policy::Resource::Feature {
+        branch: request
+            .branch_id
+            .clone()
+            .unwrap_or_else(|| "main".to_string()),
+        steps,
+    };
+    if let Err(refusal) = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::SuppressFeature,
+        &resource,
+        &crate::policy::NoFacts {},
+    ) {
+        return refusal.into_response();
+    }
+    suppress_feature(State(state), Json(request))
+        .await
+        .into_response()
 }
 
 /// `POST /api/timeline/suppress` -- DELETE a feature (Varun 2026-11-14:
@@ -3687,6 +3870,39 @@ pub struct ResketchRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub branch_id: Option<String>,
+}
+
+/// `POST /api/timeline/resketch` -- the ROUTE: the drawing policy decides
+/// (`resketch`) first. A new outline changes the part, a person's act: an
+/// agent is refused (`authority.agent_part_edit_needs_human`, recorded
+/// `policy.denied`), a person goes on to [`resketch_feature`].
+pub async fn resketch_route(
+    State(state): State<AppState>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<ResketchRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let resource = crate::policy::Resource::Feature {
+        branch: request
+            .branch_id
+            .clone()
+            .unwrap_or_else(|| "main".to_string()),
+        steps: request.target_sequence.to_string(),
+    };
+    if let Err(refusal) = crate::policy::authorize(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::Resketch,
+        &resource,
+        &crate::policy::NoFacts {},
+    ) {
+        return refusal.into_response();
+    }
+    resketch_feature(State(state), Json(request))
+        .await
+        .into_response()
 }
 
 /// `POST /api/timeline/resketch` -- apply an edited sketch to its feature:

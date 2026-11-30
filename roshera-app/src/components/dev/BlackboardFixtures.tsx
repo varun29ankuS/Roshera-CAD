@@ -6,6 +6,7 @@ import {
   RotateCcw,
 } from '@/components/ui/icons'
 import { Blackboard } from '@/components/panels/Blackboard'
+import { ApprovalFixtures } from './ApprovalFixtures'
 import { MessageMarkdown } from '@/components/panels/MessageMarkdown'
 import { StreamingLineText } from '@/components/panels/StreamingLineText'
 import { RevealContext } from '@/components/panels/cards/reveal-context'
@@ -1264,6 +1265,13 @@ export function BlackboardFixtures({ onExit }: BlackboardFixturesProps) {
           note="Three concepts before anything is built, each a rotatable sketch of its SDF recipe with a point of view (load path, maker) and estimates. Drag a sketch to turn it. Build this one is captured below instead of sent."
         >
           <ConceptBoardDemo />
+        </Section>
+
+        <Section
+          title="Approval card -- a change the policy holds for a person"
+          note="The agent asked to change a value; the backend's policy refuses it until a person approves. Pending, pressed (sending), failed, approved, declined and expired, newest first, plus a request the app could not read. Read through the real parse and reducer; the open cards' buttons run the real decision call against no server."
+        >
+          <ApprovalFixtures />
         </Section>
 
         <Section

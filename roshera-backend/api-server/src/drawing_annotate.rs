@@ -23,7 +23,9 @@
 
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     response::Json,
+    Extension,
 };
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
@@ -36,8 +38,11 @@ use geometry_engine::drawing::SheetReadbackCertificate;
 use geometry_engine::gdt::iso286::{self, FitRefusal};
 use geometry_engine::operations::recorder::RecordedOperation;
 
+use crate::auth_middleware::AuthInfo;
 use crate::drawing_mgr::{certify_off_lock, resolve_owner_model, RecordedOperationDrawingExt};
 use crate::error_catalog::{ApiError, ErrorCode};
+use crate::policy::sheet::{change_facts, feedback, SheetReading};
+use crate::policy::{DrawingAction, Principal, Resource};
 use crate::AppState;
 
 /// The history event one dimension annotation is recorded as.
@@ -236,10 +241,26 @@ pub async fn list_dimensions(
 ///
 /// The response gives the dimension as now inked and the sheet's certificate
 /// summary (`sound`, `complete`, the omissions), so a client shows the effect
-/// of the edit without a second call.
+/// of the edit without a second call, and `feedback`: the certificate before
+/// -> after and the dimensions the edit newly leaves off the sheet.
+///
+/// The edit is made on a copy (the candidate), both sheets are certified
+/// against the drawing's own model, and the drawing policy decides on those
+/// facts (an agent's suppression must carry its reason; nobody may make a
+/// sound sheet unsound) before the copy replaces the sheet.
+///
+/// Atomic: the sheet's write lock is held from the copy to the commit and
+/// the recording, so two annotations of one sheet are applied one after the
+/// other, each to the sheet the other left -- never two copies of the same
+/// sheet, the second overwriting the first. (The lock is the drawing's
+/// `tokio` lock; certification takes the model's read lock inside it, and no
+/// path takes a drawing's lock while holding its model's write lock.)
 pub async fn annotate_dimension(
     State(state): State<AppState>,
     Path((id, dim)): Path<(Uuid, String)>,
+    auth: Option<Extension<AuthInfo>>,
+    headers: HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     Json(req): Json<AnnotateDimensionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if req.is_empty() {
@@ -248,72 +269,132 @@ pub async fn annotate_dimension(
             "nothing to change: give tolerance, prefix, suffix, text_shift_mm or suppressed",
         ));
     }
-    let handle = state
+    let principal = Principal::of_request(auth.as_deref(), &headers);
+    let (owner, handle) = state
         .drawings
-        .get(&id)
+        .get_with_owner(&id)
         .ok_or_else(|| drawing_not_found(id))?;
+    let model = resolve_owner_model(&state, &owner)
+        .await
+        .ok_or_else(|| ApiError::drawing_owner_unresolvable(id, &owner))?;
+
+    // Check, authorize and commit under the one write lock.
+    let mut sheet = handle.write().await;
+    let snapshot = sheet.clone();
+    #[cfg(test)]
+    annotate_race_hook::pause(id).await;
 
     // A reference that is on no view may be the key of an omitted dimension:
-    // ask the certificate, off the sheet lock.
-    let snapshot = handle.read().await.clone();
+    // the certificate of the sheet as it stands says.
+    let (before, before_cert) = SheetReading::certify(model.clone(), &snapshot).await?;
     let on_sheet = snapshot.find_dimension(&dim).is_some();
-    let known_omitted_key = if on_sheet {
-        false
-    } else {
-        certificate_of(&state, id, snapshot)
-            .await?
-            .is_some_and(|c| {
-                c.omissions
-                    .iter()
-                    .any(|o| o.key.as_deref() == Some(dim.as_str()))
-            })
-    };
-
-    let (key, edit, shown, after) = {
-        let mut guard = handle.write().await;
-        let edit = req.applied_to(guard.dimension_edit(&dim));
-        let key = guard
-            .set_dimension_edit(&dim, edit.clone(), known_omitted_key)
-            .map_err(|e| edit_refusal(id, &dim, e))?;
-        let view_name = guard
-            .views
+    let known_omitted_key = !on_sheet
+        && before_cert
+            .omissions
             .iter()
-            .find(|v| {
-                v.dimensions
-                    .iter()
-                    .any(|d| d.key.as_deref() == Some(key.as_str()))
-            })
-            .map(|v| v.name.clone())
-            .unwrap_or_default();
-        let shown = if on_sheet {
-            let layout = geometry_engine::drawing::layout::compute_layout(&guard);
-            let placed = guard
-                .find_dimension(&key)
-                .is_some_and(|d| layout.dimensions.iter().any(|p| p.dim_id == d.id));
-            dimension_json(&guard, &view_name, placed, &key)
-        } else {
-            serde_json::json!({ "key": key, "placed": false, "edit": edit })
-        };
-        (key, edit, shown, guard.clone())
+            .any(|o| o.key.as_deref() == Some(dim.as_str()));
+
+    // The candidate: the edit made on a copy.
+    let mut candidate = snapshot;
+    let edit = req.applied_to(candidate.dimension_edit(&dim));
+    let key = candidate
+        .set_dimension_edit(&dim, edit.clone(), known_omitted_key)
+        .map_err(|e| edit_refusal(id, &dim, e))?;
+    let (after, after_cert) = SheetReading::certify(model, &candidate).await?;
+    let (suppresses, reason_given) = match &req.suppressed {
+        Some(Some(w)) => (true, !w.reason.trim().is_empty()),
+        _ => (false, false),
     };
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        DrawingAction::AnnotateDimension,
+        &Resource::Dimension(id, dim.clone()),
+        change_facts(&before, &after, suppresses, reason_given),
+        waiver.reason(),
+    )?;
 
+    let view_name = candidate
+        .views
+        .iter()
+        .find(|v| {
+            v.dimensions
+                .iter()
+                .any(|d| d.key.as_deref() == Some(key.as_str()))
+        })
+        .map(|v| v.name.clone())
+        .unwrap_or_default();
+    let shown = if on_sheet {
+        let layout = geometry_engine::drawing::layout::compute_layout(&candidate);
+        let placed = candidate
+            .find_dimension(&key)
+            .is_some_and(|d| layout.dimensions.iter().any(|p| p.dim_id == d.id));
+        dimension_json(&candidate, &view_name, placed, &key)
+    } else {
+        serde_json::json!({ "key": key, "placed": false, "edit": edit })
+    };
+    *sheet = candidate;
+
+    // Recorded before the lock is released: the history holds the edits in
+    // the order they were applied.
     state.drawings.record_event(
-        RecordedOperation::new(DIMENSION_UPDATE_EVENT)
-            .with_parameters(serde_json::json!({
-                "key": key,
-                "dimension_id": dim,
-                "edit": edit,
-            }))
-            .with_input_drawing(id),
+        decision.stamp(
+            RecordedOperation::new(DIMENSION_UPDATE_EVENT)
+                .with_parameters(serde_json::json!({
+                    "key": key,
+                    "dimension_id": dim,
+                    "edit": edit,
+                }))
+                .with_input_drawing(id),
+        ),
     );
+    drop(sheet);
 
-    let certificate = certificate_of(&state, id, after).await?;
     Ok(Json(serde_json::json!({
         "success": true,
         "drawing_id": id,
         "dimension": shown,
-        "certificate": certificate.as_ref().map(certificate_summary),
+        "certificate": certificate_summary(&after_cert),
+        "feedback": feedback(&before, &after),
+        "policy": decision.facet(),
     })))
+}
+
+/// Test seam: hold an annotation of one drawing after it has read the sheet
+/// and before it certifies, so a test can drive a second edit into that
+/// window (the lost-update interleaving).
+#[cfg(test)]
+pub(crate) mod annotate_race_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    /// `(read, proceed)`: the annotation signals `read` once it has its copy
+    /// of the sheet, then waits for `proceed`.
+    pub(crate) type Gate = (Arc<Notify>, Arc<Notify>);
+
+    fn gates() -> &'static Mutex<HashMap<Uuid, Gate>> {
+        static GATES: OnceLock<Mutex<HashMap<Uuid, Gate>>> = OnceLock::new();
+        GATES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Arm the gate for the next annotation of `drawing`.
+    pub(crate) fn install(drawing: Uuid) -> Gate {
+        let gate: Gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        if let Ok(mut map) = gates().lock() {
+            map.insert(drawing, gate.clone());
+        }
+        gate
+    }
+
+    pub(super) async fn pause(drawing: Uuid) {
+        let gate = gates().lock().ok().and_then(|mut m| m.remove(&drawing));
+        if let Some((read, proceed)) = gate {
+            read.notify_one();
+            proceed.notified().await;
+        }
+    }
 }
 
 /// Query of `GET /api/iso286`.

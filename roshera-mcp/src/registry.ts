@@ -328,6 +328,8 @@ const EXPERIMENTAL = new Set<string>([
   "sim_session",
   "sim_materials",
   "kb_lookup",
+  "ontology_resolve",
+  "ontology_issue_fix",
 ]);
 
 const BENCH_OF: Record<string, Bench> = {
@@ -492,7 +494,21 @@ const BENCH_OF: Record<string, Bench> = {
   // question is per-decision, not per-feature, so it does not earn
   // minimal-surface residency.
   ask_choice: "labels",
+  // meta -- the ontology graph (Omnigraph sidecar, through api-server): what a
+  // word means in a domain, which tool fixes an issue kind. Listed here, not
+  // left to the `meta` fallback, so the backend registry's drift gate checks
+  // them (agent_registry_tests reads this table).
+  ontology_resolve: "meta",
+  ontology_issue_fix: "meta",
 };
+
+/**
+ * The 3 funnel meta-tools (find_tool, describe_tool, invoke): resident in the
+ * minimal surface, omitted from the full one, never in the kernel registry.
+ * Not every `meta`-bench tool is one of them (ontology_resolve and
+ * ontology_issue_fix are ordinary table tools on that bench).
+ */
+export const META_SURFACE = ["find_tool", "describe_tool", "invoke"];
 
 /** Bench + stability for a tool name. Meta-tools default to the `meta` bench. */
 export function metaFor(name: string): ToolMeta {

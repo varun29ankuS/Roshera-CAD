@@ -735,6 +735,48 @@ function parseCatalogError(body: string): CatalogError | null {
 }
 
 /**
+ * A value change refused because a PERSON must approve it (backend policy
+ * `authority.agent_value_needs_human`, 2026-11-30): the refusal opened an
+ * approval request (`details.approval_request`). The agent is told the
+ * request id, that the person approves it in the Roshera app, and to call
+ * the same tool again with the same arguments plus `approval_request_id`.
+ * `null` for any other failure (the caller falls back to its own path).
+ * Used by `drawing_set_dimension` and `timeline_mould`.
+ */
+export function approvalRequestRefusal(e: unknown): {
+  content: { type: "text"; text: string }[];
+  isError: true;
+  structuredContent: Record<string, unknown>;
+} | null {
+  if (!(e instanceof ApiError) || e.status !== 403) return null;
+  const catalog = parseCatalogError(e.body);
+  if (catalog?.error_code !== "policy_denied") return null;
+  const details = (catalog.details ?? {}) as Record<string, any>;
+  const request = details.approval_request as Record<string, any> | undefined;
+  const id = typeof request?.id === "string" ? request.id : null;
+  if (id === null) return null;
+  const what = typeof request?.summary === "string" && request.summary ? ` (${request.summary})` : "";
+  const text =
+    `REFUSED by policy authority.agent_value_needs_human: changing this value is the ` +
+    `engineer's decision, and nothing was changed. Approval request ${id} is waiting for ` +
+    `them${what}. Ask the person to approve request ${id} in the Roshera app, then call ` +
+    `this tool again with the same arguments plus approval_request_id: "${id}". It ` +
+    `confirms this one change, once.`;
+  return {
+    content: [{ type: "text" as const, text }],
+    isError: true as const,
+    structuredContent: {
+      reason: text,
+      error_code: "policy_denied",
+      retryable: false,
+      approval_request_id: id,
+      approval_request: request,
+      details,
+    },
+  };
+}
+
+/**
  * Compute a legible, structured-data-driven retry hint for the one catalog
  * code whose backend constructor deliberately carries NO `hint`:
  * `ApiError::blend_failed` (error_catalog.rs) is the only named constructor

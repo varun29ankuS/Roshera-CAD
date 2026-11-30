@@ -195,9 +195,12 @@ fn issue_line(f: &geometry_engine::drawing::Finding) -> Value {
 pub async fn layout_verb(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
     headers: HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     let Json(raw) = body.map_err(|e| ApiError::new(ErrorCode::InvalidParameter, e.body_text()))?;
     let verb: LayoutVerb = serde_json::from_value(raw.clone()).map_err(|e| {
         ApiError::new(
@@ -233,9 +236,30 @@ pub async fn layout_verb(
     };
     let assessed = planned.map_err(|r| refused(id, name, r))?;
 
-    // The certificate gate, against the owner's live model.
+    // The certificate gate, against the owner's live model: first the
+    // drawing policy on the certificates' facts (it names the rule that
+    // refuses), then the kernel's own gate (a value no longer stated).
     let cert_before = certify_off_lock(model.clone(), before.clone()).await?;
     let cert_after = certify_off_lock(model, assessed.plan.drawing.clone()).await?;
+    let reading_before = crate::policy::sheet::SheetReading::of(&cert_before);
+    let reading_after = crate::policy::sheet::SheetReading::of(&cert_after);
+    let (suppresses, reason_given) = match &verb {
+        LayoutVerb::RemoveDimension { reason, .. } => (true, !reason.trim().is_empty()),
+        _ => (false, false),
+    };
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::Layout,
+        &crate::policy::Resource::Sheet(id),
+        crate::policy::sheet::change_facts(
+            &reading_before,
+            &reading_after,
+            suppresses,
+            reason_given,
+        ),
+        waiver.reason(),
+    )?;
     hands::certificate_gate(&cert_before, &cert_after).map_err(|r| refused(id, name, r))?;
 
     // Commit: the verb's edit, applied as the history replays it.
@@ -304,16 +328,18 @@ pub async fn layout_verb(
     // One event: the verb, its edit (what replay applies) and the frames
     // (what a replay of the session shows).
     state.drawings.record_event(
-        RecordedOperation::new(hands::LAYOUT_UPDATE_EVENT)
-            .with_parameters(json!({
-                "verb": name,
-                "request": raw,
-                "edit": edit,
-                "done": assessed.plan.done,
-                "show": { "act": act, "judge": judge },
-            }))
-            .with_input_drawing(id)
-            .with_output_drawing(id),
+        decision.stamp(
+            RecordedOperation::new(hands::LAYOUT_UPDATE_EVENT)
+                .with_parameters(json!({
+                    "verb": name,
+                    "request": raw,
+                    "edit": edit,
+                    "done": assessed.plan.done,
+                    "show": { "act": act, "judge": judge },
+                }))
+                .with_input_drawing(id)
+                .with_output_drawing(id),
+        ),
     );
 
     // An agent's hands are shown: act, then judge (an act with nothing to
@@ -345,6 +371,8 @@ pub async fn layout_verb(
         "issues_created": delta.issues_created.iter().map(issue_line).collect::<Vec<_>>(),
         "issues_resolved": delta.issues_resolved.iter().map(issue_line).collect::<Vec<_>>(),
         "certificate": certificate_summary(&cert_after),
+        "feedback": crate::policy::sheet::feedback(&reading_before, &reading_after),
+        "policy": decision.facet(),
         "act": act,
         "judge": judge,
         "caption": assessed.act.caption,

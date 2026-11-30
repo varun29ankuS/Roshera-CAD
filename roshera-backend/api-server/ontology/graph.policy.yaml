@@ -1,0 +1,31 @@
+# The ontology graph's own Cedar policy (Omnigraph's allow-only bundle).
+#
+# api-server only reads. It is granted `read` and `invoke_query` (a stored
+# read needs both); Omnigraph has no "stored queries only" read, so `read`
+# also admits inline GQ on /query -- api-server's client sends stored-query
+# calls only (src/ontology.rs). No `change` for it: nothing api-server holds
+# can write. The seed is loaded by scripts/ontology.ps1 through the served
+# graph (Omnigraph's data commands refuse an inline s3:// root): the server is
+# started with a one-shot token for the loader actor, kept only in the
+# script's memory, the seed is posted to /graphs/roshera/load, and the server
+# is restarted with the reader's token alone, so while it serves api-server
+# no bearer token maps to the loader.
+version: 1
+groups:
+  readers: [act-roshera-api]
+  loaders: [act-roshera-seed]
+rules:
+  - id: api-server-reads
+    allow:
+      actors: { group: readers }
+      actions: [read]
+      branch_scope: any
+  - id: api-server-invokes-stored-queries
+    allow:
+      actors: { group: readers }
+      actions: [invoke_query]
+  - id: seed-loader-changes
+    allow:
+      actors: { group: loaders }
+      actions: [change]
+      branch_scope: any

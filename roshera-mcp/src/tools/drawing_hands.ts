@@ -201,12 +201,13 @@ export function registerDrawingHandsTools(server: ToolHost): void {
     "drawing_remove_dimension",
     "REMOVE A DIMENSION THE SHEET STATES ELSEWHERE, as a signed, recorded " +
       "suppression. Refused when the sheet would no longer state its value " +
-      "(a waiver of a needed value is the engineer's: drawing_dimension_properties).",
+      "(a waiver of a needed value is the engineer's: drawing_dimension_properties), " +
+      "and (policy) for an agent that gives no reason.",
     {
       drawing_id: drawingId,
       dimension: z.string().describe("dimension id from drawing_dimensions"),
       by: z.string().describe("who removes it"),
-      reason: z.string().optional().describe("why"),
+      reason: z.string().optional().describe("why (an agent must say)"),
     },
     async ({ drawing_id, dimension, by, reason }) =>
       hand(drawing_id, { verb: "remove_dimension", dimension, by, reason: reason ?? "" }),

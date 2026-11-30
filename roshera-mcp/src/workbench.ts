@@ -21,6 +21,7 @@ import {
   ToolTable,
   ToolHost,
   Bench,
+  META_SURFACE,
   metaFor,
   estimateTokens,
   noteBenchEntered,
@@ -207,7 +208,10 @@ export class Workbench {
    */
   exposedNames(): string[] {
     if (this.mode === "full") {
-      return this.table.names().filter((n) => metaFor(n).bench !== "meta");
+      // Every tool but the funnel -- exactly what index.ts mounts in full
+      // mode (surface.ts exposedNamesFor). Not "every non-meta-bench tool":
+      // the meta bench also holds ordinary tools (ontology_*), mounted too.
+      return this.table.names().filter((n) => !META_SURFACE.includes(n));
     }
     const core = this.minimalPresent();
     const bench = this.active ? this.benchToolNames(this.active) : [];
@@ -269,7 +273,10 @@ export class Workbench {
         return {
           name,
           does: gist(e?.description ?? "", CATALOG_GIST_MAX),
-          ...(live.has(name) || b === "meta" ? { live: true } : {}),
+          // The funnel is always live (resident in minimal, its job done by
+          // the full surface itself in full mode); other meta-bench tools
+          // are live only when exposed.
+          ...(live.has(name) || META_SURFACE.includes(name) ? { live: true } : {}),
         };
       });
       return { bench: b, for: BENCH_PURPOSE[b], tool_count: tools.length, tools };

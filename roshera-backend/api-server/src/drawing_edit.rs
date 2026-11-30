@@ -13,11 +13,21 @@
 //! Refused, never approximated: a dimension with no persistent id, one no
 //! recorded parameter drives (an imported part's), one several drive, and a
 //! size the part cannot take.
+//!
+//! Both routes ask the drawing policy (`crate::policy`) before they commit.
+//! Changing a part's value is a person's decision: an AGENT's edit that moves
+//! the value is refused (`authority.agent_value_needs_human`) unless it
+//! presents a person's approval of exactly that change. The refusal opens an
+//! approval request (`approval.requested`) and answers its id; the person
+//! approves it in the app; the agent retries with `approval_request_id`
+//! (single use, recorded `approval.used`). A person's direct approval
+//! (`POST /api/approvals`) is presented as `approval_id`.
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Json,
+    Extension,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -27,9 +37,13 @@ use timeline_engine::dimension_drive::{
 };
 use timeline_engine::BranchId;
 
-use crate::drawing_mgr::RecordedOperationDrawingExt;
+use crate::auth_middleware::AuthInfo;
+use crate::drawing_mgr::{resolve_owner_model, RecordedOperationDrawingExt};
 use crate::error_catalog::{ApiError, ErrorCode};
 use crate::handlers::timeline::{mould_parameter, MouldRequest};
+use crate::policy::approvals::{self, Binding, ValueChange};
+use crate::policy::sheet::{change_facts, feedback, SheetReading};
+use crate::policy::{DrawingAction, Principal, Resource};
 use crate::AppState;
 
 /// Body of `POST /api/drawings/{id}/dimensions/{dim_id}`.
@@ -37,6 +51,33 @@ use crate::AppState;
 pub struct EditDimensionRequest {
     /// The size the dimension should read (mm, or degrees for an angle).
     pub value: f64,
+    /// A person's direct approval of exactly this change (`POST
+    /// /api/approvals`), presented by an agent. A person's own edit needs
+    /// none.
+    #[serde(default)]
+    pub approval_id: Option<Uuid>,
+    /// An approval request a person approved (the id a refusal of this
+    /// change answered), presented by the agent retrying it.
+    #[serde(default)]
+    pub approval_request_id: Option<Uuid>,
+}
+
+/// The sheet's reading against its owner model, or why there is none. The
+/// feedback of a value edit is best effort: the edit itself is gated by the
+/// mould's own soundness check, not by this reading.
+async fn reading_of(state: &AppState, id: Uuid) -> Result<SheetReading, String> {
+    let (owner, handle) = state
+        .drawings
+        .get_with_owner(&id)
+        .ok_or_else(|| format!("drawing {id} is no longer registered"))?;
+    let model = resolve_owner_model(state, &owner)
+        .await
+        .ok_or_else(|| format!("drawing {id}'s owner does not resolve"))?;
+    let drawing = handle.read().await.clone();
+    SheetReading::certify(model, &drawing)
+        .await
+        .map(|(r, _)| r)
+        .map_err(|e| e.error)
 }
 
 fn refusal(code: ErrorCode, message: String, gate: &str, details: serde_json::Value) -> ApiError {
@@ -160,11 +201,19 @@ pub async fn dimension_driver(
 
 /// `POST /api/drawings/{id}/dimensions/{dim_id}` — set a dimension's size by
 /// editing the parameter that drives it.
+///
+/// The plan is made first (the kernel's candidate: which parameter moves, to
+/// what); then the policy decides on its facts (`changes_value` from the
+/// plan, `human_confirmed` from a valid approval); only then is the mould
+/// committed, with the decision recorded on its `param.mould` event.
 pub async fn edit_dimension(
     State(state): State<AppState>,
     Path((id, dim_id)): Path<(Uuid, String)>,
+    auth: Option<Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<EditDimensionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     if !req.value.is_finite() {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
@@ -174,7 +223,7 @@ pub async fn edit_dimension(
     let handle = state.drawings.get(&id).ok_or_else(|| {
         ApiError::new(ErrorCode::SolidNotFound, format!("drawing {id} not found"))
     })?;
-    let (pid, from) = {
+    let (pid, from, kind, label, unit, sheet_name) = {
         let drawing = handle.read().await;
         let dim = drawing
             .views
@@ -198,7 +247,14 @@ pub async fn edit_dimension(
                 serde_json::json!({ "dimension": dim_id }),
             )
         })?;
-        (pid, dim.value)
+        (
+            pid,
+            dim.value,
+            dim.kind.clone(),
+            dim.label.clone(),
+            dim.unit.clone(),
+            drawing.name.clone(),
+        )
     };
 
     let branch_id = BranchId::main();
@@ -285,6 +341,38 @@ pub async fn edit_dimension(
     };
 
     let planned_at = started.elapsed();
+
+    // The policy, on the plan's facts. A value the plan leaves where it is
+    // changes nothing; anything else is the part's value moving. A refusal
+    // for want of a person opens the approval request and answers its id.
+    let changes_value = (plan.new_parameter_value - plan.driver.value).abs()
+        > 1e-9 * plan.driver.value.abs().max(1.0);
+    let change = approvals::dimension_change(&kind, &label, &unit, from, target);
+    let grant = approvals::decide_value_change(
+        &state,
+        &principal,
+        ValueChange {
+            action: DrawingAction::SetDimension,
+            binding: Binding::Dimension {
+                drawing_id: id,
+                dimension_id: dim_id.clone(),
+                pid: Some(pid.clone()),
+            },
+            value: target,
+            changes_value,
+            summary: format!(
+                "{kind} {} to {} on sheet '{sheet_name}' (changes the part: {}.{})",
+                change.from, change.to, plan.driver.command, plan.driver.parameter
+            ),
+            change: Some(change),
+            approval_id: req.approval_id,
+            approval_request_id: req.approval_request_id,
+        },
+    )
+    .await?;
+    let decision = grant.decision.clone();
+    let before = reading_of(&state, id).await;
+
     let (status, Json(mould)) = mould_parameter(
         State(state.clone()),
         Json(MouldRequest {
@@ -304,6 +392,10 @@ pub async fn edit_dimension(
                     parameter: l.parameter.clone(),
                 })
                 .collect(),
+            policy: Some(decision.facet()),
+            // Decided above (on this sheet dimension): the approval, if any,
+            // was already checked and is spent below.
+            approval_request_id: None,
         }),
     )
     .await
@@ -334,7 +426,14 @@ pub async fn edit_dimension(
         total_ms = started.elapsed().as_millis() as u64,
         "dimension edit timings"
     );
+    // The approval did its work; it is not good for another change.
+    grant.used(
+        &state,
+        serde_json::json!({ "dimension": dim_id, "pid": pid, "to": target }),
+    );
     // Read the regenerated sheet back: the dimension, by its persistent id.
+    // The mould re-registers the sheet, so it is looked up again.
+    let handle = state.drawings.get(&id).unwrap_or(handle);
     let shown = {
         let drawing = handle.read().await;
         drawing
@@ -344,8 +443,17 @@ pub async fn edit_dimension(
             .find(|d| d.pid.as_deref() == Some(pid.as_str()))
             .map(|d| d.value)
     };
+    // What the edit did to the sheet's certificate, when both readings exist.
+    let sheet_feedback = match (before, reading_of(&state, id).await) {
+        (Ok(b), Ok(a)) => feedback(&b, &a),
+        (Err(why), _) | (_, Err(why)) => {
+            serde_json::json!({ "unavailable": true, "reason": why })
+        }
+    };
 
     Ok(Json(serde_json::json!({
+        "policy": decision.facet(),
+        "feedback": sheet_feedback,
         "success": true,
         "dimension": { "id": dim_id, "pid": pid, "from": from, "to": target, "sheet_value": shown },
         "driver": {
@@ -377,37 +485,57 @@ pub struct SetProjectionRequest {
 pub async fn set_projection(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<Extension<AuthInfo>>,
+    headers: HeaderMap,
+    waiver: axum::extract::Query<crate::policy::WaiverQuery>,
     Json(req): Json<SetProjectionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let handle = state.drawings.get(&id).ok_or_else(|| {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
+    let (owner, handle) = state.drawings.get_with_owner(&id).ok_or_else(|| {
         ApiError::new(ErrorCode::SolidNotFound, format!("drawing {id} not found"))
     })?;
-    let quality = {
-        let mut drawing = handle.write().await;
-        let mut candidate = drawing.clone();
-        geometry_engine::drawing::set_projection(&mut candidate, req.projection).map_err(
-            |reason| {
-                refusal(
-                    ErrorCode::InvalidParameter,
-                    format!("drawing {id} cannot be re-arranged: {reason}"),
-                    "projection_not_switchable",
-                    serde_json::json!({ "drawing": id }),
-                )
-            },
-        )?;
-        *drawing = candidate;
-        geometry_engine::drawing::verify_drawing(&drawing)
-    };
+    // The facts are the certificate of the sheet before and of the
+    // candidate, against the drawing's own model: without it none can be
+    // read, and no change is authorized on facts nobody measured.
+    let model = resolve_owner_model(&state, &owner)
+        .await
+        .ok_or_else(|| ApiError::drawing_owner_unresolvable(id, &owner))?;
+    let current = handle.read().await.clone();
+    let mut candidate = current.clone();
+    geometry_engine::drawing::set_projection(&mut candidate, req.projection).map_err(|reason| {
+        refusal(
+            ErrorCode::InvalidParameter,
+            format!("drawing {id} cannot be re-arranged: {reason}"),
+            "projection_not_switchable",
+            serde_json::json!({ "drawing": id }),
+        )
+    })?;
+    let (before, _) = SheetReading::certify(model.clone(), &current).await?;
+    let (after, _) = SheetReading::certify(model, &candidate).await?;
+    let decision = crate::policy::authorize_sheet(
+        &state,
+        &principal,
+        DrawingAction::SetProjection,
+        &Resource::Sheet(id),
+        change_facts(&before, &after, false, false),
+        waiver.reason(),
+    )?;
+    let quality = geometry_engine::drawing::verify_drawing(&candidate);
+    *handle.write().await = candidate;
     state.drawings.record_event(
-        geometry_engine::operations::recorder::RecordedOperation::new("drawing.set_projection")
-            .with_parameters(serde_json::json!({ "projection": req.projection }))
-            .with_input_drawing(id)
-            .with_output_drawing(id),
+        decision.stamp(
+            geometry_engine::operations::recorder::RecordedOperation::new("drawing.set_projection")
+                .with_parameters(serde_json::json!({ "projection": req.projection }))
+                .with_input_drawing(id)
+                .with_output_drawing(id),
+        ),
     );
     Ok(Json(serde_json::json!({
         "success": true,
         "id": id,
         "projection": req.projection,
         "quality": quality,
+        "feedback": feedback(&before, &after),
+        "policy": decision.facet(),
     })))
 }

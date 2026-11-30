@@ -309,6 +309,9 @@ const READ_ONLY = new Set<string>([
   "invoke",
   "workbench",
   "cad_program",
+  // GETs on the ontology graph: they touch no model, sheet or history.
+  "ontology_resolve",
+  "ontology_issue_fix",
 ]);
 
 /** Read-only: listed above, or a served tool whose definition says so. */

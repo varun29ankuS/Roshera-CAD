@@ -83,6 +83,19 @@ pub struct AuthInfo {
 /// mounts routes and nothing more; only `ROSHERA_DEV_INSECURE` moves the
 /// auth posture. Overloading a convenience flag with an auth bypass is
 /// exactly how a bypass gets shipped by accident.
+/// What every boot under [`AuthPosture::InsecureDevBypass`] says, in the log
+/// AND on stderr (whatever `RUST_LOG` filters). It names the drawing
+/// policy's consequence: the dev credential is minted for a person, so a
+/// caller without `X-Roshera-Agent` is a PERSON to the policy
+/// (`policy::Principal::of_request`) and may change part values and approve
+/// agents' requests.
+pub const INSECURE_DEV_WARNING: &str = "ROSHERA_DEV_INSECURE is set — authentication is \
+     DISABLED. Every request is granted full permissions without a credential, and the \
+     drawing policy treats every caller that sends no X-Roshera-Agent header as a PERSON: \
+     it may change part values and approve agents' approval requests with no one signed \
+     in. This is a local-development convenience and MUST NOT be set in any deployment \
+     that fronts real users, runs a pilot, or is reachable from a network.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPosture {
     /// Enforce a valid credential on every non-exempt request. Missing
@@ -103,13 +116,10 @@ impl AuthPosture {
     pub fn from_env() -> Self {
         let posture = Self::from_env_with(|k| std::env::var(k).ok());
         if posture == AuthPosture::InsecureDevBypass {
-            tracing::warn!(
-                target: "api_server.auth.insecure",
-                "ROSHERA_DEV_INSECURE is set — authentication is DISABLED. Every \
-                 request is granted full permissions without a credential. This \
-                 is a local-development convenience and MUST NOT be set in any \
-                 deployment that fronts real users or is reachable from a network."
-            );
+            tracing::warn!(target: "api_server.auth.insecure", "{INSECURE_DEV_WARNING}");
+            // Also straight to stderr: a log filter (`RUST_LOG=error`) must
+            // not make the bypass silent.
+            eprintln!("\n  WARNING: {INSECURE_DEV_WARNING}\n");
         }
         posture
     }
@@ -1085,6 +1095,35 @@ mod tests {
             AuthPosture::Required,
             "ROSHERA_DEV_BRIDGE must not disable authentication"
         );
+    }
+
+    /// The dev bypass's credential is a person's: with no `X-Roshera-Agent`
+    /// header the drawing policy reads the caller as a PERSON (the dev
+    /// convenience, kept), with one as an agent -- and the boot warning says
+    /// so, in words naming the header and the person. Mutation: drop the
+    /// policy sentence from INSECURE_DEV_WARNING -> RED.
+    #[test]
+    fn the_dev_bypass_makes_a_headerless_caller_a_person_and_the_warning_says_so() {
+        let dev = dev_auth_info();
+        let none = axum::http::HeaderMap::new();
+        let person = crate::policy::Principal::of_request(Some(&dev), &none);
+        assert_eq!(person.kind, crate::policy::PrincipalType::Human);
+        let mut tagged = axum::http::HeaderMap::new();
+        tagged.insert("x-roshera-agent", "Claude".parse().expect("header"));
+        let agent = crate::policy::Principal::of_request(Some(&dev), &tagged);
+        assert_eq!(agent.kind, crate::policy::PrincipalType::Agent);
+        for words in [
+            "ROSHERA_DEV_INSECURE",
+            "X-Roshera-Agent",
+            "PERSON",
+            "approve",
+            "pilot",
+        ] {
+            assert!(
+                INSECURE_DEV_WARNING.contains(words),
+                "the boot warning names '{words}': {INSECURE_DEV_WARNING}"
+            );
+        }
     }
 
     // =================================================================

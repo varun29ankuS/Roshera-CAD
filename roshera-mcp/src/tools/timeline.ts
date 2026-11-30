@@ -5,7 +5,15 @@
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { api, ok, fail, ApiError, CONFIRM, confirmationRequired } from "../core.js";
+import {
+  api,
+  ok,
+  fail,
+  ApiError,
+  CONFIRM,
+  confirmationRequired,
+  approvalRequestRefusal,
+} from "../core.js";
 import { typedErrorResult, type GateDecision } from "../gates.js";
 
 /**
@@ -87,7 +95,9 @@ export function registerTimelineTools(server: ToolHost) {
       "edit is APPENDED as a param.mould override; the branch re-derives (append-" +
       "only; PIDs survive). An edit that breaks a downstream feature is REFUSED " +
       "with a typed verdict. Target by target_event_id+parameter, or a `name` " +
-      "bound via bind_parameter_name.",
+      "bound via bind_parameter_name. Changing a value is the engineer's call: an " +
+      "agent's mould is refused (policy) and the refusal names an approval request; " +
+      "once the person approves it in the app, call again with approval_request_id.",
     {
       value: z.number().describe("the new dimensional value"),
       target_event_id: z
@@ -103,8 +113,13 @@ export function registerTimelineTools(server: ToolHost) {
         .optional()
         .describe("stable parameter name to target (see bind_parameter_name)"),
       branch: z.string().default("main").describe("timeline branch id ('main' = trunk)"),
+      approval_request_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe("the approval request a refusal of this mould named, after the person approved it in the app"),
     },
-    async ({ value, target_event_id, parameter, name, branch }) => {
+    async ({ value, target_event_id, parameter, name, branch, approval_request_id }) => {
       try {
         // #29 — address the branch's LIVE session directly (no session_id):
         // the mould reconciles the live/active model on `branch` the same way
@@ -117,10 +132,11 @@ export function registerTimelineTools(server: ToolHost) {
           parameter,
           name,
           value,
+          ...(approval_request_id !== undefined ? { approval_request_id } : {}),
         });
         return ok(r);
       } catch (e) {
-        return refusalOrFail(e);
+        return approvalRequestRefusal(e) ?? refusalOrFail(e);
       }
     },
   );

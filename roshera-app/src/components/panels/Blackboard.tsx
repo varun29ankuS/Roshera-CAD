@@ -3,6 +3,9 @@ import { useChapters } from '@/hooks/use-chapters'
 import { suggestPrompts } from '@/lib/suggestions'
 import { PermissionCard, PermissionStrip } from './PermissionCard'
 import { useAcpPermissionStore } from '@/stores/acp-permission-store'
+import { ApprovalCountBadge, ApprovalStack } from './cards/ApprovalCard'
+import { approvals, useApprovalPolling, useApprovals } from '@/stores/approvals-store'
+import { awaitingCount } from '@/lib/approvals'
 import { useBlackboardStore } from '@/stores/blackboard-store'
 import { useAcpSessionStore } from '@/stores/acp-session-store'
 import { useWSStore } from '@/stores/ws-store'
@@ -157,6 +160,15 @@ function ModelPicker({
   )
 }
 
+/** The approval requests the agent is waiting on (cards/ApprovalCard.tsx).
+ *  Its own component so a poll re-renders the cards, not the whole board. */
+function LiveApprovals() {
+  const board = useApprovals((s) => s.board)
+  return (
+    <ApprovalStack board={board} onDecide={approvals.decide} onDismiss={approvals.dismiss} onSeen={approvals.seen} />
+  )
+}
+
 /**
  * `docked`: the Blackboard as a full-height column on the right of the
  * viewport (Varun 2026-11-13: "I like it be docked to the right side"). The
@@ -272,6 +284,22 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   const pendingPermissions = useAcpPermissionStore((s) => s.pending)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
+  // Approval requests: the agent asked to change a value and the policy is
+  // holding it for a person. Polled while the board is open (see
+  // stores/approvals-store.ts for why a poll); the header counts what waits
+  // on you, so a request is seen however far the board is scrolled.
+  useApprovalPolling(isPanelOpen)
+  const approvalsWaiting = useApprovals((s) => awaitingCount(s.board))
+  const approvalCards = useApprovals((s) => s.board.cards.length)
+  const approvalsRef = useRef<HTMLDivElement>(null)
+  const showApprovals = useCallback(() => {
+    const box = approvalsRef.current
+    if (!box) return
+    const target = box.querySelector<HTMLElement>('[data-approval-open]') ?? box
+    target.scrollIntoView({ block: 'start' })
+    target.focus({ preventScroll: true })
+  }, [])
+
   // Autosize the composer to its content (recall can change the value
   // without an input event, so this tracks `draft`, not keystrokes). The
   // cap matches the `max-h-40` on the textarea.
@@ -382,7 +410,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   useEffect(() => {
     const el = scrollRef.current
     if (el && followTailRef.current) el.scrollTop = el.scrollHeight
-  }, [lines, agentAttention, overrideHeight, isProcessing])
+  }, [lines, agentAttention, overrideHeight, isProcessing, approvalCards])
 
   // The kernel's answer to each turn (`lib/turn-evidence.ts`), computed
   // over the WHOLE notebook rather than per checkpoint section: the agent
@@ -537,6 +565,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
       <div className="flex h-10 shrink-0 items-center gap-3 border-b border-border px-3">
         <div className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 text-[12.5px] font-semibold">Blackboard</span>
+          <ApprovalCountBadge count={approvalsWaiting} onShow={showApprovals} />
           {/* Attention state, legible without reading the board. */}
           {agentAttention === 'writing' && (
             <span className="flex shrink-0 items-center gap-1 text-[11px] text-primary/90">
@@ -788,6 +817,12 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
               <PermissionCard request={req} />
             </div>
           ))}
+
+          {/* Changes the agent asked for and the policy holds for a person:
+              at the tail with the other asks, newest first. */}
+          <div ref={approvalsRef} tabIndex={-1} className="px-3 focus:outline-none">
+            <LiveApprovals />
+          </div>
         </div>
       </div>
 

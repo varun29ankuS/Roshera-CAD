@@ -1473,7 +1473,12 @@ impl OperationRecorder for TimelineRecorder {
 /// record is NOT part of this replay envelope — the drain worker projects
 /// it into an `EventCertificate` and stores it on the event's metadata
 /// instead.
-fn to_timeline_operation(record: &RecordedOperation) -> Operation {
+///
+/// Public so a caller can build the EXACT event a record will become before
+/// recording it: `api-server`'s `PATCH /api/drawings/{id}/sheet` replays the
+/// history with its candidate `drawing.set_sheet` appended, decides on that
+/// sheet, and records only when the change is authorized.
+pub fn to_timeline_operation(record: &RecordedOperation) -> Operation {
     let mut envelope = serde_json::Map::new();
     envelope.insert("params".to_string(), record.parameters.clone());
     envelope.insert(

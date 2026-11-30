@@ -40,8 +40,8 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
   "timeline_conflicts", "timeline_history", "timeline_scrub",
   // reading labels and the notebook
   "blackboard_list", "label_list", "label_resolve",
-  // finding tools
-  "describe_tool", "find_tool",
+  // finding tools, and what words and issue kinds mean
+  "describe_tool", "find_tool", "ontology_resolve", "ontology_issue_fix",
 ]);
 
 /** Tools that only ADD: nothing that exists is changed or removed. */

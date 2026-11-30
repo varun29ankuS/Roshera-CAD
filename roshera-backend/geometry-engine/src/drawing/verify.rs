@@ -560,6 +560,21 @@ fn check_alignment(
 ///    same orientation (H or V) have interval endpoints that coincide within
 ///    0.5 mm in sheet space. This catches "10.00 plate-thickness + 10.00
 ///    bore-length both stacked on the same vertical interval in FRONT".
+/// Does the sheet STATE this dimension? Not when the edit authored on it
+/// marks it a reference dimension (inked in parentheses: given for
+/// information, not a second statement of the size) or takes it off the
+/// sheet (a suppression). Only stated dimensions can be stated twice.
+fn states(drawing: &Drawing, d: &super::dimensioning::Dimension2d) -> bool {
+    let edit = d.key.as_ref().and_then(|k| drawing.dimension_edits.get(k));
+    !edit.is_some_and(|e| {
+        e.suppressed.is_some()
+            || matches!(
+                e.tolerance,
+                Some(super::dimension_edit::DimTolerance::Reference)
+            )
+    })
+}
+
 fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>) {
     // Build the tabled-face-id set from the drawing's hole sites (same set
     // that `place_dimensions` uses to suppress rendering). Position dims for
@@ -584,7 +599,7 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
         let mut entity_key: HashMap<Key, Vec<String>> = HashMap::new();
         for v in &drawing.views {
             for d in &v.dimensions {
-                if d.entities.is_empty() {
+                if d.entities.is_empty() || !states(drawing, d) {
                     continue;
                 }
                 // Tabled-position exception: skip position dims for tabled bores.
@@ -658,7 +673,11 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
             label: String,
         }
         let mut lins: Vec<Lin> = Vec::new();
-        for d in v.dimensions.iter().filter(|d| !stated_by_table(d)) {
+        for d in v
+            .dimensions
+            .iter()
+            .filter(|d| !stated_by_table(d) && states(drawing, d))
+        {
             let dx = (d.a[0] - d.b[0]).abs();
             let dy = (d.a[1] - d.b[1]).abs();
             // An arc's radius is a leader on that arc, not an interval: two

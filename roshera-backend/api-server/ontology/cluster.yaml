@@ -1,0 +1,14 @@
+# The Omnigraph deployment api-server reads its ontology from.
+# Applied by roshera-backend/scripts/ontology.ps1 to a cluster root OUTSIDE the
+# repo (%LOCALAPPDATA%\Roshera\ontology by default) and served by
+# omnigraph-server on 127.0.0.1. One graph, its stored queries, its own policy.
+version: 1
+state: { backend: cluster, lock: true }
+graphs:
+  roshera:
+    schema: roshera.pg
+    queries: queries/
+policies:
+  graph-access:
+    file: graph.policy.yaml
+    applies_to: [roshera]

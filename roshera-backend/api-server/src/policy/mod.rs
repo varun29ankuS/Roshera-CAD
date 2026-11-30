@@ -1,0 +1,885 @@
+//! Cedar policy for drawing changes: authority and standards, decided before
+//! the kernel's candidate is committed.
+//!
+//! Spec 2026-11-30 drawing-agent-toolkit, sections 4 and 4b. Every mutating
+//! drawing route the MCP drawing tools call
+//!
+//! 1. builds its candidate (the sheet or the plan as it would be after the
+//!    change) with the logic it always had;
+//! 2. derives the FACTS of that candidate from the kernel -- the sheet
+//!    certificate's `sound` / `complete` before and after, the layout check's
+//!    redundant-dimension count, whether the plan moves a value -- never from
+//!    the caller;
+//! 3. asks [`PolicyEngine::authorize`] whether this principal may make this
+//!    change on these facts;
+//! 4. commits, or refuses with [`ErrorCode::PolicyDenied`] naming the policy
+//!    ids that refused it (nothing changed; the refusal itself is recorded
+//!    on the document's timeline as a `policy.denied` event naming the
+//!    principal and the policy ids);
+//! 5. records the decision on the timeline event it already records
+//!    ([`PolicyDecision::stamp`], facet `roshera.policy`).
+//!
+//! A value change (`set_dimension`, `mould`) an agent may not make without a
+//! person opens an approval request instead of a dead end
+//! ([`approvals`]): the person approves it in the app, the agent retries
+//! with its id, and every step is a timeline event.
+//!
+//! ## The files
+//!
+//! - `drawing.cedarschema` -- principals (Human, Agent), resources (Sheet,
+//!   Dimension), one action per mutating route, each action's context;
+//! - `policies/authority.cedar` -- who may do what;
+//! - `policies/standards/*.cedar` -- drafting standards, each rule with an
+//!   `@id` and the `@clause` it encodes.
+//!
+//! They are compiled into the binary (`include_str!`), parsed once, and
+//! validated against the schema in strict mode. A file that does not parse
+//! or validate fails CLOSED: every drawing change is refused with the reason
+//! (never authorized without its policy).
+//!
+//! ## Principals: the identity the server already has
+//!
+//! No second identity system. [`Principal::of_request`] reads the two signals
+//! every other agent rule here reads: the credential's minted
+//! `PrincipalKind` (`AuthInfo.principal`) and the `X-Roshera-Agent` header
+//! (agent author layer, intent posture, rate limiter). A caller is a
+//! **Human** only when its credential was minted for a person AND it sends
+//! no agent header; the header can only ever make a caller an agent, never a
+//! person; an `Unspecified` credential kind is not a person
+//! (`session_manager::PrincipalKind`'s own rule) and gets an agent's rights.
+//! Under `ROSHERA_DEV_INSECURE` every request carries the dev credential,
+//! minted Human, so there the header is the only distinction -- the same
+//! self-declared claim the rest of the agent rules rest on.
+
+pub mod approvals;
+pub mod sheet;
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use axum::http::HeaderMap;
+use cedar_policy::{
+    Authorizer, Context, Decision, Entities, EntityId, EntityTypeName, EntityUid, PolicyId,
+    PolicySet, Request, Schema, ValidationMode, Validator,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use session_manager::PrincipalKind;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use geometry_engine::operations::recorder::RecordedOperation;
+
+use crate::auth_middleware::AuthInfo;
+use crate::error_catalog::{ApiError, ErrorCode};
+
+/// The Cedar schema every policy and request is checked against.
+const SCHEMA_SRC: &str = include_str!("drawing.cedarschema");
+
+/// Every policy file, with the path it is cited by.
+const POLICY_FILES: &[(&str, &str)] = &[
+    (
+        "policies/authority.cedar",
+        include_str!("policies/authority.cedar"),
+    ),
+    (
+        "policies/standards/dimension_once.cedar",
+        include_str!("policies/standards/dimension_once.cedar"),
+    ),
+];
+
+/// The timeline facet a decision is recorded under.
+pub const POLICY_FACET: &str = "roshera.policy";
+
+/// The Cedar namespace of every entity type and action.
+const NAMESPACE: &str = "Roshera";
+
+/// One rule as it is cited: its id, the file it is in, and -- for a
+/// standards rule -- the clause it encodes.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleCitation {
+    pub id: String,
+    pub file: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// The parsed, validated policy: the schema, the policy set (every policy
+/// re-identified by its `@id`), each rule's citation, and the digest of the
+/// texts it was built from.
+pub struct PolicyEngine {
+    schema: Schema,
+    policies: PolicySet,
+    rules: BTreeMap<String, RuleCitation>,
+    digest: String,
+}
+
+/// SHA-256 (lower-case hex) over the schema and every policy file, each
+/// preceded by its path: the identity of the rule bundle a decision was made
+/// under. Every decision carries it (`bundle_digest`), and so does every
+/// timeline event that records one, so an edited rule shows in the audit
+/// trail as a different digest.
+pub fn bundle_digest(schema: &str, files: &[(&str, &str)]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"drawing.cedarschema\n");
+    h.update(schema.as_bytes());
+    for (path, text) in files {
+        h.update(b"\n");
+        h.update(path.as_bytes());
+        h.update(b"\n");
+        h.update(text.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse and validate the shipped files. `Err` names what is wrong; it is
+/// never papered over with a partial policy.
+fn load() -> Result<PolicyEngine, String> {
+    let (schema, warnings) = Schema::from_cedarschema_str(SCHEMA_SRC)
+        .map_err(|e| format!("drawing.cedarschema does not parse: {e}"))?;
+    for w in warnings {
+        tracing::warn!(target: "policy", "drawing.cedarschema: {w}");
+    }
+    let mut policies = PolicySet::new();
+    let mut rules = BTreeMap::new();
+    for (file, src) in POLICY_FILES {
+        let parsed = PolicySet::from_str(src).map_err(|e| format!("{file} does not parse: {e}"))?;
+        for policy in parsed.policies() {
+            let id = policy
+                .annotation("id")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("a policy in {file} has no @id annotation"))?
+                .to_string();
+            if rules.contains_key(&id) {
+                return Err(format!("policy id {id} is declared twice ({file})"));
+            }
+            rules.insert(
+                id.clone(),
+                RuleCitation {
+                    id: id.clone(),
+                    file,
+                    clause: policy.annotation("clause").map(str::to_string),
+                    summary: policy.annotation("summary").map(str::to_string),
+                },
+            );
+            policies
+                .add(policy.new_id(PolicyId::new(&id)))
+                .map_err(|e| format!("policy {id} ({file}) cannot be added: {e}"))?;
+        }
+    }
+    let result = Validator::new(schema.clone()).validate(&policies, ValidationMode::Strict);
+    if !result.validation_passed() {
+        return Err(format!(
+            "the policies do not validate against drawing.cedarschema: {result}"
+        ));
+    }
+    Ok(PolicyEngine {
+        schema,
+        policies,
+        rules,
+        digest: bundle_digest(SCHEMA_SRC, POLICY_FILES),
+    })
+}
+
+static ENGINE: OnceLock<Result<PolicyEngine, String>> = OnceLock::new();
+
+/// The process's policy engine, loaded once. A load failure is a typed
+/// refusal of every drawing change (fail closed), never an open door.
+pub fn engine() -> Result<&'static PolicyEngine, ApiError> {
+    match ENGINE.get_or_init(load) {
+        Ok(engine) => Ok(engine),
+        Err(reason) => Err(ApiError::new(
+            ErrorCode::PolicyDenied,
+            format!("the drawing policy could not be loaded, so no drawing change is authorized: {reason}"),
+        )
+        .with_details(json!({ "gate": "policy_unavailable", "reason": reason }))),
+    }
+}
+
+// ── Principals ─────────────────────────────────────────────────────────
+
+/// Human or agent, as the Cedar schema names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalType {
+    Human,
+    Agent,
+}
+
+/// Who is asking, and on what evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct Principal {
+    pub kind: PrincipalType,
+    /// The verified credential's user id (`dev-insecure` under the dev
+    /// bypass).
+    pub user_id: String,
+    /// The agent's name, from its credential's model or its header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Why this kind: `credential_human`, `credential_agent`,
+    /// `agent_header` or `credential_kind_unknown`.
+    pub basis: &'static str,
+}
+
+impl Principal {
+    /// Derive the principal from the identity the server already has: the
+    /// verified credential's minted kind and the `X-Roshera-Agent` header.
+    /// See the module doc for the rule.
+    pub fn of_request(auth: Option<&AuthInfo>, headers: &HeaderMap) -> Self {
+        let header_agent = headers
+            .get("x-roshera-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let user_id = auth
+            .map(|a| a.user_id.clone())
+            .unwrap_or_else(|| "unauthenticated".to_string());
+        let minted = auth.map(|a| &a.principal);
+        match (minted, header_agent) {
+            (Some(PrincipalKind::Agent { model }), header) => Principal {
+                kind: PrincipalType::Agent,
+                user_id,
+                agent: Some(header.unwrap_or_else(|| model.clone())),
+                basis: "credential_agent",
+            },
+            (_, Some(name)) => Principal {
+                kind: PrincipalType::Agent,
+                user_id,
+                agent: Some(name),
+                basis: "agent_header",
+            },
+            (Some(PrincipalKind::Human), None) => Principal {
+                kind: PrincipalType::Human,
+                user_id,
+                agent: None,
+                basis: "credential_human",
+            },
+            (Some(PrincipalKind::Unspecified) | None, None) => Principal {
+                kind: PrincipalType::Agent,
+                user_id,
+                agent: None,
+                basis: "credential_kind_unknown",
+            },
+        }
+    }
+
+    /// The Cedar entity id: the agent's name for an agent, the user id for
+    /// a person.
+    fn entity_id(&self) -> String {
+        match (&self.kind, &self.agent) {
+            (PrincipalType::Agent, Some(name)) => name.clone(),
+            _ => self.user_id.clone(),
+        }
+    }
+
+    fn uid(&self) -> Result<EntityUid, ApiError> {
+        let ty = match self.kind {
+            PrincipalType::Human => "Human",
+            PrincipalType::Agent => "Agent",
+        };
+        entity_uid(ty, &self.entity_id())
+    }
+}
+
+// ── Actions and resources ──────────────────────────────────────────────
+
+/// One action per mutating drawing route (the schema's actions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingAction {
+    /// `POST /api/drawings/{id}/dimensions/{dim}` -- the part's value.
+    SetDimension,
+    /// `PATCH /api/drawings/{id}/dimensions/{dim}`.
+    AnnotateDimension,
+    /// `PATCH /api/drawings/{id}/projection`.
+    SetProjection,
+    /// `PATCH /api/drawings/{id}/sheet`.
+    SetSheet,
+    /// `POST /api/drawings/{id}/layout`.
+    Layout,
+    /// `PATCH /api/drawings/{id}/rename`.
+    Rename,
+    /// `PATCH /api/drawings/{id}/title-block`.
+    SetTitleBlock,
+    /// `POST /api/approvals`.
+    CreateApproval,
+    /// `POST /api/timeline/mould` -- a recorded parameter of the part.
+    Mould,
+    /// `POST /api/parts/{id}/drawing`, `POST /api/parts/uuid/{uuid}/drawing`
+    /// (the MCP `make_drawing`), `POST /api/drawings` (an empty sheet).
+    MakeDrawing,
+    /// `POST /api/drawings/{id}/views`.
+    AddView,
+    /// `DELETE /api/drawings/{id}/views/{view_id}`.
+    RemoveView,
+    /// `PATCH /api/drawings/{id}/views/{view_id}`.
+    UpdateView,
+    /// `DELETE /api/drawings/{id}`.
+    DeleteDrawing,
+    /// `POST /api/approvals/requests/{id}/decision`.
+    DecideApproval,
+    /// `POST /api/timeline/resketch`.
+    Resketch,
+    /// `POST /api/timeline/suppress`.
+    SuppressFeature,
+}
+
+impl DrawingAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DrawingAction::SetDimension => "set_dimension",
+            DrawingAction::AnnotateDimension => "annotate_dimension",
+            DrawingAction::SetProjection => "set_projection",
+            DrawingAction::SetSheet => "set_sheet",
+            DrawingAction::Layout => "layout",
+            DrawingAction::Rename => "rename",
+            DrawingAction::SetTitleBlock => "set_title_block",
+            DrawingAction::CreateApproval => "create_approval",
+            DrawingAction::Mould => "mould",
+            DrawingAction::MakeDrawing => "make_drawing",
+            DrawingAction::AddView => "add_view",
+            DrawingAction::RemoveView => "remove_view",
+            DrawingAction::UpdateView => "update_view",
+            DrawingAction::DeleteDrawing => "delete_drawing",
+            DrawingAction::DecideApproval => "decide_approval",
+            DrawingAction::Resketch => "resketch",
+            DrawingAction::SuppressFeature => "suppress_feature",
+        }
+    }
+
+    /// The action a wire name names (an approval's recorded action).
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            DrawingAction::SetDimension,
+            DrawingAction::AnnotateDimension,
+            DrawingAction::SetProjection,
+            DrawingAction::SetSheet,
+            DrawingAction::Layout,
+            DrawingAction::Rename,
+            DrawingAction::SetTitleBlock,
+            DrawingAction::CreateApproval,
+            DrawingAction::Mould,
+            DrawingAction::MakeDrawing,
+            DrawingAction::AddView,
+            DrawingAction::RemoveView,
+            DrawingAction::UpdateView,
+            DrawingAction::DeleteDrawing,
+            DrawingAction::DecideApproval,
+            DrawingAction::Resketch,
+            DrawingAction::SuppressFeature,
+        ]
+        .into_iter()
+        .find(|a| a.as_str() == name)
+    }
+
+    fn uid(self) -> Result<EntityUid, ApiError> {
+        entity_uid("Action", self.as_str())
+    }
+}
+
+/// What a change is made to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resource {
+    Sheet(Uuid),
+    /// A sheet's dimension: its id on the sheet, or its durable key.
+    Dimension(Uuid, String),
+    /// A recorded parameter: its branch, the event carrying it, its key.
+    Parameter {
+        branch: String,
+        event: Uuid,
+        parameter: String,
+    },
+    /// A feature of the history: its branch and its steps (sequences).
+    Feature {
+        branch: String,
+        steps: String,
+    },
+}
+
+impl Resource {
+    /// The resource as a decision names it (`Sheet::<id>`, ...).
+    pub fn label(&self) -> String {
+        match self {
+            Resource::Sheet(d) => format!("Sheet::{d}"),
+            Resource::Dimension(d, dim) => format!("Dimension::{d}/{dim}"),
+            Resource::Parameter {
+                branch,
+                event,
+                parameter,
+            } => format!("Parameter::{branch}/{event}/{parameter}"),
+            Resource::Feature { branch, steps } => format!("Feature::{branch}/{steps}"),
+        }
+    }
+
+    fn uid(&self) -> Result<EntityUid, ApiError> {
+        match self {
+            Resource::Sheet(d) => entity_uid("Sheet", &d.to_string()),
+            Resource::Dimension(d, dim) => entity_uid("Dimension", &format!("{d}/{dim}")),
+            Resource::Parameter {
+                branch,
+                event,
+                parameter,
+            } => entity_uid("Parameter", &format!("{branch}/{event}/{parameter}")),
+            Resource::Feature { branch, steps } => {
+                entity_uid("Feature", &format!("{branch}/{steps}"))
+            }
+        }
+    }
+}
+
+fn entity_uid(ty: &str, id: &str) -> Result<EntityUid, ApiError> {
+    let name = EntityTypeName::from_str(&format!("{NAMESPACE}::{ty}")).map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("the policy entity type {ty} is not a Cedar name: {e}"),
+        )
+    })?;
+    Ok(EntityUid::from_type_name_and_id(name, EntityId::new(id)))
+}
+
+// ── Facts (the context, computed by the kernel) ────────────────────────
+
+/// The facts of a change to a sheet (the schema's `SheetChange`), read from
+/// the certificate and the layout check of the sheet before and of the
+/// candidate after (see [`sheet::SheetReading`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SheetFacts {
+    pub sound_before: bool,
+    pub sound_after: bool,
+    pub complete_before: bool,
+    pub complete_after: bool,
+    pub redundant_before: i64,
+    pub redundant_after: i64,
+    pub suppresses: bool,
+    pub reason_given: bool,
+    /// A person's stated reason for proceeding despite a drafting standard
+    /// came with the request. Set by [`authorize_sheet`] only, on its second
+    /// reading, never from a route's own claim.
+    pub waiver_given: bool,
+}
+
+/// The facts of a person's approval act (the schema's `ApprovalAct`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ApprovalActFacts {
+    /// The credential is an interactive person session, not an API key.
+    pub interactive: bool,
+    /// Four-eyes is on for this installation.
+    pub four_eyes: bool,
+    /// The decider is the user under whom the request was made.
+    pub decider_is_requester: bool,
+}
+
+/// Whether a request's credential is an interactive person session: a
+/// verified credential that is not an API key (a login's bearer token, or
+/// the dev bypass's). An API key is a script or a service, even one minted
+/// for a person; no credential is no session.
+pub fn interactive(auth: Option<&AuthInfo>) -> bool {
+    auth.is_some_and(|a| !a.is_api_key)
+}
+
+/// Whether four-eyes is on for this installation: `ROSHERA_FOUR_EYES` set
+/// to `1` or `true` (read once at startup into `AppState::four_eyes`; logged
+/// when on). Off by default.
+pub fn four_eyes_from_env() -> bool {
+    four_eyes_from(|k| std::env::var(k).ok())
+}
+
+/// Environment-getter seam of [`four_eyes_from_env`].
+pub fn four_eyes_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
+    let on = get("ROSHERA_FOUR_EYES")
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if on {
+        tracing::info!(
+            target: "policy",
+            "ROSHERA_FOUR_EYES is on: the person deciding an approval request must not be              the user it was made under"
+        );
+    }
+    on
+}
+
+/// Query of every sheet-changing route: `?waiver_reason=` -- a PERSON's
+/// stated reason for proceeding despite a drafting standard (`std.*`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WaiverQuery {
+    #[serde(default)]
+    pub waiver_reason: Option<String>,
+}
+
+impl WaiverQuery {
+    /// The reason, when one was given (blank is none).
+    pub fn reason(&self) -> Option<&str> {
+        self.waiver_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    }
+}
+
+/// The facts of a value change (the schema's `ValueChange`): the kernel's
+/// plan, or the history, moves the value, and whether a person's approval of
+/// exactly this change came with the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ValueFacts {
+    pub changes_value: bool,
+    pub human_confirmed: bool,
+}
+
+/// The facts of a new sheet (the schema's `NewSheet`), read from its
+/// certificate and its layout check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NewSheetFacts {
+    pub sound_after: bool,
+    pub complete_after: bool,
+    pub redundant_after: i64,
+}
+
+impl NewSheetFacts {
+    /// The facts of a sheet's reading.
+    pub fn of(reading: &sheet::SheetReading) -> Self {
+        NewSheetFacts {
+            sound_after: reading.sound,
+            complete_after: reading.complete,
+            redundant_after: reading.redundant,
+        }
+    }
+}
+
+/// The facts of a title-block change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TitleBlockFacts {
+    pub sets_approval: bool,
+}
+
+/// A rename or an approval: no facts beyond who and what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NoFacts {}
+
+// ── Decisions ──────────────────────────────────────────────────────────
+
+/// One authorization decision: who, what, on which facts, and which
+/// policies decided it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyDecision {
+    pub principal: Principal,
+    pub action: DrawingAction,
+    pub resource: String,
+    pub decision: &'static str,
+    /// The `@id`s of the policies that decided it (for a permit, the
+    /// permits that applied; for a refusal, the forbids that fired).
+    pub policies: Vec<String>,
+    /// The clause of every standards rule among `policies`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<RuleCitation>,
+    pub facts: Value,
+    /// The approval the request presented, when it presented one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Value>,
+    /// The approval request a refusal opened (or found open) for a person to
+    /// decide: `{id, state, ...}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_request: Option<Value>,
+    /// A person's waiver of drafting standards that let this change through:
+    /// `{policies, clauses, reason}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiver: Option<Value>,
+    /// The digest of the rule bundle that decided it ([`bundle_digest`]).
+    pub bundle_digest: String,
+}
+
+impl PolicyDecision {
+    pub fn allowed(&self) -> bool {
+        self.decision == "allow"
+    }
+
+    /// `Ok(self)` for a permit; for a refusal, the typed error naming the
+    /// policies that refused it. Logged either way.
+    pub fn into_result(self) -> Result<Self, ApiError> {
+        tracing::info!(
+            target: "policy",
+            principal = ?self.principal.kind,
+            user = %self.principal.user_id,
+            action = self.action.as_str(),
+            resource = %self.resource,
+            decision = self.decision,
+            policies = ?self.policies,
+            "drawing policy decision"
+        );
+        if self.allowed() {
+            return Ok(self);
+        }
+        let who = match self.principal.kind {
+            PrincipalType::Human => "a person",
+            PrincipalType::Agent => "an agent",
+        };
+        let cited = self
+            .policies
+            .iter()
+            .map(|id| {
+                match self
+                    .clauses
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .and_then(|c| c.clause.as_deref())
+                {
+                    Some(clause) => format!("{id} ({clause})"),
+                    None => id.clone(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = format!(
+            "{} by {who} on {} is refused by policy {cited}; nothing was changed",
+            self.action.as_str(),
+            self.resource
+        );
+        let waiting = self
+            .approval_request
+            .as_ref()
+            .and_then(|r| r["id"].as_str())
+            .filter(|_| {
+                self.policies
+                    .iter()
+                    .any(|p| p == "authority.agent_value_needs_human")
+            });
+        let hint = match waiting {
+            Some(id) => Some(approval_request_hint(id)),
+            None => hint_for(&self.policies),
+        };
+        let mut error = ApiError::new(ErrorCode::PolicyDenied, message).with_details(json!({
+            "gate": "drawing_policy",
+            "decision": self,
+            "approval_request": self.approval_request,
+        }));
+        if let Some(h) = hint {
+            error = error.with_hint(h);
+        }
+        Err(error)
+    }
+
+    /// The decision as recorded on the timeline event of the change.
+    pub fn facet(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({ "decision": self.decision }))
+    }
+
+    /// Attach the decision to the event the route records for the change.
+    /// A facet that cannot be written is logged and the event recorded
+    /// without it (the change itself was authorized).
+    pub fn stamp(&self, mut op: RecordedOperation) -> RecordedOperation {
+        if let Err(e) = op.facets.set_facet(POLICY_FACET, &self.facet()) {
+            tracing::warn!(target: "policy", error = %e, "decision facet not written");
+        }
+        op
+    }
+}
+
+/// What an agent is told when its value change waits on a person: the
+/// request id, where the person approves it, and how to retry.
+pub fn approval_request_hint(id: &str) -> String {
+    format!(
+        "A person must approve this change. Approval request {id} is waiting for them: \
+         ask the person to approve it in the Roshera app, then retry this exact change \
+         with approval_request_id \"{id}\". It confirms this one change, once."
+    )
+}
+
+/// What the caller can do about a refusal, per rule.
+fn hint_for(policies: &[String]) -> Option<String> {
+    let first = policies.first()?;
+    let hint = match first.as_str() {
+        "authority.agent_value_needs_human" => {
+            "A person confirms this change first: the refusal opens an approval request \
+             (GET /api/approvals/requests?state=pending) the person approves in the app; \
+             then retry with its approval_request_id."
+        }
+        "authority.agent_part_edit_needs_human" => {
+            "Resketching or deleting a feature changes the part: ask the person to make \
+             that change in the app."
+        }
+        "authority.agent_suppression_needs_reason" => {
+            "Give the reason the dimension is taken off the sheet."
+        }
+        "authority.agent_cannot_approve" => {
+            "Approval is a person's act: leave approved_by to the app."
+        }
+        "authority.approval_is_human" => {
+            "Only a person approves or declines a change: ask the engineer to decide it in \
+             the app."
+        }
+        "authority.no_unsound_commit" => {
+            "The change would make the sheet state something untrue of the part; \
+             choose another change."
+        }
+        id if id.starts_with("std.") => {
+            "The change breaks the cited drafting standard. A person may proceed anyway with \
+             a stated reason (?waiver_reason=...); an agent may not."
+        }
+        _ => return None,
+    };
+    Some(hint.to_string())
+}
+
+impl PolicyEngine {
+    /// The digest of the rule bundle this engine was built from.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Decide whether `principal` may make this change on these facts.
+    ///
+    /// `facts` must be the kernel's facts of the candidate. A request the
+    /// schema rejects, or an evaluation error in any policy, refuses (an
+    /// erroring `forbid` is skipped by Cedar, so honouring the answer would
+    /// open what the policy closes).
+    pub fn authorize<F: Serialize>(
+        &self,
+        principal: &Principal,
+        action: DrawingAction,
+        resource: &Resource,
+        facts: &F,
+    ) -> Result<PolicyDecision, ApiError> {
+        let facts_json = serde_json::to_value(facts).map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("policy facts do not serialize: {e}"),
+            )
+        })?;
+        let action_uid = action.uid()?;
+        let context =
+            Context::from_json_value(facts_json.clone(), Some((&self.schema, &action_uid)))
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!(
+                            "the facts of {} do not match the policy schema: {e}",
+                            action.as_str()
+                        ),
+                    )
+                })?;
+        let request = Request::new(
+            principal.uid()?,
+            action_uid,
+            resource.uid()?,
+            context,
+            Some(&self.schema),
+        )
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "the request for {} does not match the policy schema: {e}",
+                    action.as_str()
+                ),
+            )
+        })?;
+        let response =
+            Authorizer::new().is_authorized(&request, &self.policies, &Entities::empty());
+        let errors: Vec<String> = response
+            .diagnostics()
+            .errors()
+            .map(|e| e.to_string())
+            .collect();
+        let mut policies: Vec<String> = response
+            .diagnostics()
+            .reason()
+            .map(|id| id.to_string())
+            .collect();
+        policies.sort();
+        let allowed = response.decision() == Decision::Allow && errors.is_empty();
+        if !errors.is_empty() {
+            policies.push("policy_evaluation_error".to_string());
+        } else if !allowed && policies.is_empty() {
+            // No permit applied and no forbid fired: Cedar's default deny.
+            policies.push("default_deny".to_string());
+        }
+        let clauses = policies
+            .iter()
+            .filter_map(|id| self.rules.get(id))
+            .filter(|r| r.clause.is_some())
+            .cloned()
+            .collect();
+        let mut facts_out = facts_json;
+        if !errors.is_empty() {
+            facts_out = json!({ "facts": facts_out, "evaluation_errors": errors });
+        }
+        Ok(PolicyDecision {
+            principal: principal.clone(),
+            action,
+            resource: resource.label(),
+            decision: if allowed { "allow" } else { "deny" },
+            policies,
+            clauses,
+            facts: facts_out,
+            approval: None,
+            approval_request: None,
+            waiver: None,
+            bundle_digest: self.digest.clone(),
+        })
+    }
+}
+
+/// Decide a sheet change, honouring a PERSON's waiver of drafting
+/// standards: when the change is refused by `std.*` rules alone, the
+/// principal is a Human and `waiver_reason` is given, it is decided again
+/// with `waiver_given` and, when that permits it, the waiver is recorded on
+/// the timeline (`policy.waived`, with the reason and the waived policy ids)
+/// and carried on the decision. An agent's waiver, and any refusal by an
+/// authority rule (`authority.no_unsound_commit` included), stand.
+pub fn authorize_sheet(
+    state: &crate::AppState,
+    principal: &Principal,
+    action: DrawingAction,
+    resource: &Resource,
+    mut facts: SheetFacts,
+    waiver_reason: Option<&str>,
+) -> Result<PolicyDecision, ApiError> {
+    let engine = engine()?;
+    facts.waiver_given = false;
+    let first = engine.authorize(principal, action, resource, &facts)?;
+    if first.allowed() {
+        return first.into_result();
+    }
+    let reason = waiver_reason.map(str::trim).filter(|r| !r.is_empty());
+    let only_standards =
+        !first.policies.is_empty() && first.policies.iter().all(|p| p.starts_with("std."));
+    if let (PrincipalType::Human, true, Some(reason)) = (principal.kind, only_standards, reason) {
+        facts.waiver_given = true;
+        let mut waived = engine.authorize(principal, action, resource, &facts)?;
+        if waived.allowed() {
+            waived.waiver = Some(json!({
+                "policies": first.policies,
+                "clauses": first.clauses,
+                "reason": reason,
+            }));
+            approvals::record_waiver(state, &waived);
+            return waived.into_result();
+        }
+    }
+    approvals::record_denial(state, &first);
+    first.into_result()
+}
+
+/// Decide, then refuse typed on a deny: the call every route makes. A
+/// refusal is recorded on the document's timeline as a `policy.denied`
+/// event naming the principal and the policy ids
+/// ([`approvals::record_denial`]) before the typed error is returned.
+pub fn authorize<F: Serialize>(
+    state: &crate::AppState,
+    principal: &Principal,
+    action: DrawingAction,
+    resource: &Resource,
+    facts: &F,
+) -> Result<PolicyDecision, ApiError> {
+    let decision = engine()?.authorize(principal, action, resource, facts)?;
+    if !decision.allowed() {
+        approvals::record_denial(state, &decision);
+    }
+    decision.into_result()
+}
+
+#[cfg(test)]
+mod tests;
