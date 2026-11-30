@@ -357,6 +357,9 @@ def analyse(part_dir, symmetry=False):
     hole_edges, hole_unresolved = hole_table_edges(holes, faces, stations, box, status)
 
     edges = {k: [] for k in range(3)}  # (i, j, dim id, kind)
+    # Per inked linear dimension: (view, axis or None, station pair or None,
+    # how it resolved or why not). Read by score_marks.py.
+    per_dim = {}
     unresolved = collections.Counter()
     resolved_by = collections.Counter()
     placement = [0, 0]  # drawn ends on the resolved stations / elsewhere
@@ -372,15 +375,18 @@ def analyse(part_dir, symmetry=False):
             d = direction(x)
             if d is None:
                 unresolved["aligned (not along a view axis)"] += 1
+                per_dim[x["id"]] = (name, None, None, "aligned (not along a view axis)")
                 continue
             if d not in fit:
                 unresolved["view direction not fitted"] += 1
+                per_dim[x["id"]] = (name, None, None, "view direction not fitted")
                 continue
             k, sigma, t = fit[d]
             ma, mb = sigma * x["a"][d] + t, sigma * x["b"][d] + t
             value = abs(x["b"][d] - x["a"][d])
             st = stations[k]
             pair, how = resolve_ends(x, k, st, faces, box, ma, mb, value)
+            per_dim[x["id"]] = (name, k, pair, how)
             if pair is None:
                 unresolved[how] += 1
                 continue
@@ -465,6 +471,8 @@ def analyse(part_dir, symmetry=False):
         {
             "axes": axes,
             "stations": stations,
+            "edges": edges,
+            "per_dim": per_dim,
             "unresolved": dict(unresolved),
             "resolved_by": dict(resolved_by),
             "placement": placement,

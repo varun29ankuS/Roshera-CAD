@@ -84,10 +84,15 @@ def score(summary, ref, rel, ab):
 
     # ── dimensions ────────────────────────────────────────────────────────
     found, wrong_kind, missing = [], [], []
+    # Per reference dimension, the indices (into the sheet's inked list) of
+    # the inked dimensions that satisfied it, so a value match can be checked
+    # against WHAT it measures (score_marks.py).
+    assigned = []
     for r in ref.get("dims", []):
         need = int(r.get("count", 1))
         got = 0
-        for o in inked:
+        takers = []
+        for n, o in enumerate(inked):
             if got >= need:
                 break
             if o["cls"] == r["kind"] and o["left"] > 0 and close(o["value"], r["value"], rel, ab):
@@ -95,6 +100,8 @@ def score(summary, ref, rel, ab):
                 o["left"] -= take
                 o["used"] = True
                 got += take
+                takers.append(n)
+        assigned.append(takers)
         if got >= need:
             found.append(r)
         elif any(close(o["value"], r["value"], rel, ab) and o["cls"] != r["kind"] for o in inked):
@@ -106,6 +113,7 @@ def score(summary, ref, rel, ab):
     res["dims"] = {
         "reference": n_ref, "found": len(found), "wrong_kind": wrong_kind, "missing": missing,
         "inked": len(inked), "inked_matching_a_reference": used, "unknown_kinds": unknown,
+        "assigned": assigned,
         "recall": round(len(found) / n_ref, 3) if n_ref else None,
         "precision": round(used / len(inked), 3) if inked else None,
     }
