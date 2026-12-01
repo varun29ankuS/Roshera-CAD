@@ -1,16 +1,54 @@
-// roshera.tech -- the moving parts: the chapter player, the pipeline strip,
-// the live sheet certificate, and reveal-on-scroll. No dependencies.
+// roshera.tech -- the moving parts: the STEP-to-drawing recording and its
+// steps, the chapter player, the pipeline strip, the live sheet certificate,
+// and reveal-on-scroll. No dependencies.
 ;(() => {
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
   const onView = (el, enter, leave) => {
     if (!('IntersectionObserver' in window)) return enter()
-    new IntersectionObserver((es) => es.forEach((e) => (e.isIntersecting ? enter() : leave && leave())), { threshold: 0.35 }).observe(el)
+    new IntersectionObserver((es) => es.forEach((e) => (e.isIntersecting ? enter() : leave && leave())), { threshold: el.dataset.threshold ? Number(el.dataset.threshold) : 0.35 }).observe(el)
   }
 
-  // Reveal sections as they scroll in.
+  // Reveal sections as they scroll in. Tall sections never reach a 35 %
+  // ratio on a phone, so each reveals as soon as a strip of it is on screen.
   document.querySelectorAll('.reveal').forEach((el) => {
-    if (reduce) return el.classList.add('in')
-    onView(el, () => el.classList.add('in'))
+    if (reduce || !('IntersectionObserver' in window)) return el.classList.add('in')
+    const io = new IntersectionObserver(
+      (es) => es.forEach((e) => { if (e.isIntersecting) { el.classList.add('in'); io.disconnect() } }),
+      { rootMargin: '0px 0px -12% 0px' },
+    )
+    io.observe(el)
+  })
+
+  // The STEP-to-drawing recording: one real take. The six steps under it
+  // follow the playhead, and a click on a step seeks to where it starts.
+  document.querySelectorAll('[data-rec]').forEach((root) => {
+    const video = root.querySelector('video')
+    const steps = [...root.querySelectorAll('[data-t]')]
+    const times = steps.map((b) => Number(b.dataset.t))
+    const mark = () => {
+      let k = 0
+      times.forEach((t, i) => { if (video.currentTime >= t - 0.05) k = i })
+      steps.forEach((b, i) => (i === k ? b.setAttribute('aria-current', 'step') : b.removeAttribute('aria-current')))
+    }
+    let auto = false      // the pause in progress is ours (scrolled away), not the viewer's
+    let stopped = false   // the viewer paused it: do not restart on scroll
+    video.addEventListener('timeupdate', mark)
+    video.addEventListener('seeked', mark)
+    video.addEventListener('pause', () => { if (auto) auto = false; else stopped = true })
+    video.addEventListener('play', () => { stopped = false })
+    steps.forEach((b, i) =>
+      b.addEventListener('click', () => {
+        video.currentTime = times[i]
+        mark()
+        video.play().catch(() => {})
+      }),
+    )
+    root.dataset.threshold = '0.25'
+    onView(
+      root,
+      () => { if (!reduce && !stopped) video.play().catch(() => {}) },
+      () => { if (!video.paused) { auto = true; video.pause() } },
+    )
   })
 
   // Chapter player: real recordings, one at a time, advancing on end.
@@ -23,7 +61,7 @@
     let visible = false
     const select = (i, play) => {
       current = (i + chapters.length) % chapters.length
-      chapters.forEach((c, j) => c.setAttribute('aria-selected', String(j === current)))
+      chapters.forEach((c, j) => c.setAttribute('aria-pressed', String(j === current)))
       const c = chapters[current]
       video.poster = c.dataset.poster
       video.src = c.dataset.src

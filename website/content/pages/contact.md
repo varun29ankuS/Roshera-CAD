@@ -13,7 +13,7 @@ Include:
 - the manufacturing process,
 - what your drawings must show: standards, tolerancing, title block, projection method.
 
-We return the drawing and its certificate.
+We return the drawing and its certificate. [What that looks like, recorded](/step-to-drawing).
 
 ## AI labs and agent teams
 

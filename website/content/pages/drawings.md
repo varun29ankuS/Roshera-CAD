@@ -28,13 +28,14 @@ A sheet is **sound** when nothing is stale, dangling or omitted, and **complete*
 
 ## Proof
 
+- [STEP to drawing, recorded](/step-to-drawing): one part from STEP file to approved PDF, with the sheet it produced and what it does not do yet.
 - [A drawing that checks its own numbers](/blog/a-drawing-that-checks-its-own-numbers): the certificate, both directions.
 - [An aerofoil is stated by its ordinates](/blog/an-aerofoil-is-stated-by-its-ordinates): a mutated ordinate makes the sheet unsound in the test suite.
 - [When a seam is not an edge](/blog/when-a-seam-is-not-an-edge): 160 stray lines removed by one rule, silhouettes kept.
 
 ## Where it stands
 
-<ul class="status"><li data-s="today"><b>Today</b>Everything above, on imported STEP parts and parts built in Roshera.</li><li data-s="building"><b>Building</b>Arranging the sheet view by view (each view in its own box, sized by you), running dimensions, more view-selection rules.</li></ul>
+<ul class="status"><li data-s="today"><b>Today</b>Everything above, on imported STEP parts and parts built in Roshera.</li><li data-s="building"><b>Building</b>Adding dimensions, notes and GD&T frames by hand on the sheet, arranging the sheet view by view (each view in its own box, sized by you), running dimensions, more view-selection rules.</li></ul>
 
 ## Try it on your part
 

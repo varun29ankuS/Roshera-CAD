@@ -22,7 +22,8 @@ An agent that writes CAD commands into a conventional modeller gets no feedback 
 ## Proof
 
 - An agent entered three hole positions with the wrong sign; the kernel measured all three out of spec by 74 to 144 mm; the agent fixed them before release.
-- [Real recordings](/#watch) of an agent importing a part, drafting it and answering for each choice.
+- [Recordings](/#watch) of an agent building a part, drafting it and answering for each choice.
+- [What comes back from one action](/ai-labs): real certificates and typed refusals.
 
 ## Next step
 

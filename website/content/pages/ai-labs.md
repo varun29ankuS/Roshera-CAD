@@ -19,6 +19,28 @@ Models are starting to design physical parts. Grading that work is the bottlenec
 
 **One interface for people and models.** The same commands drive the CAD app and the agent, over REST and the Model Context Protocol, with a recorded history every episode can replay, undo and branch.
 
+## What comes back from one action
+
+Real kernel output from importing public STEP test parts, copied from the app. A sound solid returns its certificate:
+
+```
+SOUND: closed, manifold, outward, self-intersection-free, mesh-quality-clean
+Euler characteristic -6 · non-manifold edges 0 · genus 4
+```
+
+A part the kernel cannot certify says exactly why, and a file it cannot read is refused:
+
+```
+1 of 1 solid not sound
+cert: watertight=false: 666 boundary mesh edge(s) the weld could not address
+```
+
+```
+Import failed: STEP file produced no solids (roots_resolved=0)
+```
+
+Each of these is a typed result a reward function or an eval can read. On a public set of 81 STEP parts, 50 currently certify fully sound; the rest come back like the second and third examples, never as a silent pass.
+
 ## Proof
 
 | | |
@@ -39,4 +61,6 @@ We work with labs and agent teams on:
 - **Environments**: the kernel as an RL environment with verifiable rewards.
 - **Tool access**: Roshera as the geometry tool behind your agent.
 
-Write to [info@roshera.tech](mailto:info@roshera.tech?subject=Roshera%20for%20AI%20labs) with what your models need to build or be graded on.
+Write to [info@roshera.tech](mailto:info@roshera.tech?subject=Roshera%20for%20AI%20labs) with what your models need to build or be graded on. Useful to include: the task family (parts, drawings, assemblies), whether you need an eval, an environment or tool access, and how your agent connects (MCP or REST).
+
+Related: [how agents work with Roshera](/agents) · [the kernel](/kernel) · [STEP to drawing, recorded](/step-to-drawing).
