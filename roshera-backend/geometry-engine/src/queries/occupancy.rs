@@ -17,7 +17,7 @@
 //! columns by x. The format is fixed (validated in a perception experiment) so
 //! it stays directly comparable across parts and across timeline states.
 
-use super::field::signed_distance;
+use super::field::SignedDistanceField;
 use super::region::face_world_box;
 use crate::math::Point3;
 use crate::primitives::solid::SolidId;
@@ -155,22 +155,27 @@ pub fn occupancy_grid(
         fill_fraction: 0.0,
     };
 
-    let mut inside = 0usize;
-    for z in 0..n {
-        for y in 0..n {
-            for x in 0..n {
-                let p = grid.cell_center(x, y, z);
-                // Inside when the exact signed distance is <= 0. A solid with no
-                // reachable boundary face yields `None` → treated as outside.
-                let is_in = matches!(signed_distance(model, solid, p), Some((sd, _)) if sd <= 0.0);
-                if is_in {
-                    let idx = grid.idx(x, y, z);
-                    grid.cells[idx] = true;
-                    inside += 1;
-                }
-            }
-        }
-    }
+    // The boundary is indexed once for the whole grid (each face's trim
+    // membership built once, not once per cell), and the cells are classified
+    // in parallel: each is an independent exact evaluation, and `collect`
+    // keeps the flat z-major → y → x order of `OccupancyGrid::idx`. A missing
+    // solid, or one with no reachable boundary face, reads all outside.
+    let sdf = SignedDistanceField::new(model, solid);
+    let cells: Vec<bool> = {
+        use rayon::prelude::*;
+        let geometry = &grid;
+        (0..n * n * n)
+            .into_par_iter()
+            .map(|i| {
+                let (x, y, z) = (i % n, (i / n) % n, i / (n * n));
+                let p = geometry.cell_center(x, y, z);
+                // Inside when the exact signed distance is <= 0.
+                matches!(sdf.as_ref().and_then(|f| f.at(p)), Some((sd, _)) if sd <= 0.0)
+            })
+            .collect()
+    };
+    let inside = cells.iter().filter(|&&c| c).count();
+    grid.cells = cells;
     grid.fill_fraction = inside as f64 / (n * n * n) as f64;
     grid
 }
@@ -203,6 +208,7 @@ mod tests {
     use crate::math::Vector3;
     use crate::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
     use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+    use crate::queries::field::signed_distance;
 
     fn sid(g: GeometryId) -> SolidId {
         match g {
@@ -287,6 +293,76 @@ mod tests {
             assert!(
                 !g.is_inside(mid, mid, z),
                 "bore must be an empty core column at z={z}"
+            );
+        }
+    }
+
+    /// The grid prepares the boundary once and classifies cells in parallel. Each
+    /// cell must read exactly what an independent `signed_distance` call at its
+    /// centre reads: same membership, same nearest point, same sign, same cell
+    /// order. Fixtures cover periodic faces (a bore), a sphere, and many curved
+    /// bands with circular rims.
+    #[test]
+    fn occupancy_matches_the_per_cell_signed_distance() {
+        let mut m = BRepModel::new();
+        let plate = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(50.0, 40.0, 16.0)
+            .expect("plate"));
+        let bore = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(6.0, -3.0, -20.0), Vector3::Z, 9.0, 80.0)
+            .expect("bore"));
+        let bored = boolean_operation(
+            &mut m,
+            plate,
+            bore,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .expect("bore difference");
+        let sphere = sid(TopologyBuilder::new(&mut m)
+            .create_sphere_3d(Point3::new(100.0, 0.0, 0.0), 12.0)
+            .expect("sphere"));
+        let profile: Vec<(f64, f64)> = std::iter::once((0.0, 0.0))
+            .chain((0..12).map(|k| {
+                let z = 60.0 * (k as f64 + 1.0) / 12.0;
+                (14.0 + 5.0 * (k as f64 * 0.9).sin(), z)
+            }))
+            .chain(std::iter::once((0.0, 60.0)))
+            .collect();
+        let vase = crate::operations::revolve::revolve_meridian(
+            &mut m,
+            &profile,
+            crate::operations::revolve::RevolveOptions::default(),
+        )
+        .expect("revolve");
+
+        for (name, part, n) in [
+            ("bored plate", bored, 11),
+            ("sphere", sphere, 9),
+            ("vase", vase, 9),
+        ] {
+            let g = occupancy_grid(&m, part, n, 0.1);
+            let mut inside = 0usize;
+            for z in 0..g.n {
+                for y in 0..g.n {
+                    for x in 0..g.n {
+                        let p = g.cell_center(x, y, z);
+                        let expected =
+                            matches!(signed_distance(&m, part, p), Some((sd, _)) if sd <= 0.0);
+                        assert_eq!(
+                            g.is_inside(x, y, z),
+                            expected,
+                            "{name}: cell ({x},{y},{z}) at {p:?} disagrees with signed_distance"
+                        );
+                        inside += usize::from(expected);
+                    }
+                }
+            }
+            assert!(inside > 0, "{name}: the grid must hold some material");
+            assert_eq!(
+                g.fill_fraction,
+                inside as f64 / (g.n * g.n * g.n) as f64,
+                "{name}: fill fraction"
             );
         }
     }

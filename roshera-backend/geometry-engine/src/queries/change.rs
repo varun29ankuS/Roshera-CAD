@@ -17,7 +17,7 @@
 //! between samples, so this query alone never proves "no change" -- callers
 //! pair it with the states' exact volumes (see the api-server route).
 
-use super::field::signed_distance;
+use super::field::{signed_distance, SignedDistanceField};
 use super::occupancy::solid_world_box;
 use crate::math::Point3;
 use crate::primitives::topology_builder::BRepModel;
@@ -82,13 +82,22 @@ fn model_box(model: &BRepModel) -> Option<(Point3, Point3)> {
     acc
 }
 
-/// Whether `p` lies in the material of ANY solid of `model` (exact signed
-/// distance <= 0, the rule the occupancy X-ray uses).
-fn in_material(model: &BRepModel, p: Point3) -> bool {
+/// The prepared signed-distance field of every solid of `model`, built once
+/// for a whole grid (each face's trim membership once, not once per cell).
+fn material_fields(model: &BRepModel) -> Vec<SignedDistanceField<'_>> {
     model
         .solids
         .iter()
-        .any(|(sid, _)| matches!(signed_distance(model, sid, p), Some((sd, _)) if sd <= 0.0))
+        .filter_map(|(sid, _)| SignedDistanceField::new(model, sid))
+        .collect()
+}
+
+/// Whether `p` lies in the material of ANY of the solids (exact signed
+/// distance <= 0, the rule the occupancy X-ray uses).
+fn in_material(fields: &[SignedDistanceField<'_>], p: Point3) -> bool {
+    fields
+        .iter()
+        .any(|field| matches!(field.at(p), Some((sd, _)) if sd <= 0.0))
 }
 
 /// The kind of surface nearest `p` over every solid of `model`, with its
@@ -178,22 +187,31 @@ pub fn material_change(before: &BRepModel, after: &BRepModel, n: usize) -> Mater
     let idx = |x: usize, y: usize, z: usize| (z * dims[1] + y) * dims[0] + x;
     let total = dims[0] * dims[1] * dims[2];
 
-    // 0 = unchanged, 1 = added, 2 = removed.
-    let mut diff = vec![0u8; total];
-    for z in 0..dims[2] {
-        for y in 0..dims[1] {
-            for x in 0..dims[0] {
-                let p = center_of(x, y, z);
-                let a = in_material(before, p);
-                let b = in_material(after, p);
-                diff[idx(x, y, z)] = match (a, b) {
+    // 0 = unchanged, 1 = added, 2 = removed. Each state's solids are
+    // prepared once; the cells are independent exact evaluations, classified
+    // in parallel, and `collect` keeps the flat order of `idx`.
+    let (before_fields, after_fields) = (material_fields(before), material_fields(after));
+    let diff: Vec<u8> = {
+        use rayon::prelude::*;
+        (0..total)
+            .into_par_iter()
+            .map(|i| {
+                let p = center_of(
+                    i % dims[0],
+                    (i / dims[0]) % dims[1],
+                    i / (dims[0] * dims[1]),
+                );
+                match (
+                    in_material(&before_fields, p),
+                    in_material(&after_fields, p),
+                ) {
                     (false, true) => 1,
                     (true, false) => 2,
                     _ => 0,
-                };
-            }
-        }
-    }
+                }
+            })
+            .collect()
+    };
 
     // Connected regions (6-neighbour), labelled in index order: deterministic.
     let mut seen = vec![false; total];

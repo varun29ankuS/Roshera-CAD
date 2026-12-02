@@ -14,8 +14,10 @@ use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
 use crate::primitives::shell::ShellId;
 use crate::primitives::solid::SolidId;
+use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
+use crate::tessellation::surface::FaceMembership;
 
 /// Where a point sits relative to a solid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,109 +86,170 @@ pub fn nearest_boundary_in_shells(
     shells: &[ShellId],
     p: Point3,
 ) -> Option<NearestBoundary> {
-    let shells = shells.to_vec();
-    let mut best: Option<NearestBoundary> = None;
-    // Edges to try after the face pass, each attributed to the first face that
-    // walks it (deterministic: shell/face/loop order is deterministic), so an
-    // edge-nearest answer stays recoverable to a real face.
-    let mut edge_owner: Vec<(u32, FaceId)> = Vec::new();
-    let mut seen_edges = std::collections::HashSet::new();
+    BoundaryIndex::over_shells(model, shells).nearest(p)
+}
 
-    for shell_id in shells {
-        let shell = match model.shells.get(shell_id) {
-            Some(s) => s,
-            None => continue,
-        };
-        for &face_id in &shell.faces {
-            let face = match model.faces.get(face_id) {
-                Some(f) => f,
-                None => continue,
+/// The boundary of a solid (or of some shells) prepared for many
+/// nearest-point queries.
+///
+/// A face's trim membership needs each of its loops as a `(u, v)` polygon,
+/// 20 samples per edge, each a `closest_point` solve. The nearest-point search
+/// asks it of every face, so built per query it was the whole cost of a
+/// batch: the occupancy X-ray asks n³ points of one solid, and on 2026-12-01
+/// the heatsink's n = 20 grid ran past the agent's 120 s timeout while holding
+/// the model. Here each face's [`FaceMembership`] is built once and asked
+/// for every query.
+///
+/// The answer is the one the per-query search gave: the same faces in the
+/// same shell / face order, the same membership test (`point_inside_face_uv`
+/// is `FaceMembership::new(face, model).contains(u, v)`), the same edge pass.
+/// The index is `Sync`, so a batch may ask it from several threads.
+///
+/// Valid for the model state it was built from; build a new one after any
+/// change to the model.
+pub struct BoundaryIndex<'m> {
+    model: &'m BRepModel,
+    faces: Vec<IndexedFace<'m>>,
+    /// Every boundary edge once, attributed to the first face that walks it
+    /// (deterministic: shell / face / loop order is), so an edge-nearest
+    /// answer stays recoverable to a real face.
+    edges: Vec<(EdgeId, FaceId)>,
+}
+
+/// One face of a [`BoundaryIndex`]: its surface and its prepared trim
+/// membership.
+struct IndexedFace<'m> {
+    id: FaceId,
+    surface: &'m dyn Surface,
+    membership: FaceMembership<'m>,
+}
+
+impl<'m> BoundaryIndex<'m> {
+    /// Index the faces and boundary edges of `shells`.
+    pub fn over_shells(model: &'m BRepModel, shells: &[ShellId]) -> Self {
+        let mut faces = Vec::new();
+        let mut edges = Vec::new();
+        let mut seen_edges = std::collections::HashSet::new();
+        for &shell_id in shells {
+            let Some(shell) = model.shells.get(shell_id) else {
+                continue;
             };
-            // Collect this face's boundary edges for the edge pass.
-            let mut loops = vec![face.outer_loop];
-            loops.extend_from_slice(&face.inner_loops);
-            for loop_id in loops {
-                if let Some(lp) = model.loops.get(loop_id) {
-                    for &eid in &lp.edges {
-                        if seen_edges.insert(eid) {
-                            edge_owner.push((eid, face_id));
+            for &face_id in &shell.faces {
+                let Some(face) = model.faces.get(face_id) else {
+                    continue;
+                };
+                // A face's boundary edges join the edge pass even when its
+                // surface is missing, as they always have.
+                for loop_id in
+                    std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied())
+                {
+                    if let Some(lp) = model.loops.get(loop_id) {
+                        for &eid in &lp.edges {
+                            if seen_edges.insert(eid) {
+                                edges.push((eid, face_id));
+                            }
                         }
                     }
                 }
+                let Some(surface) = model.surfaces.get(face.surface_id) else {
+                    continue;
+                };
+                faces.push(IndexedFace {
+                    id: face_id,
+                    surface,
+                    membership: FaceMembership::new(face, model),
+                });
             }
-            let surface = match model.surfaces.get(face.surface_id) {
-                Some(s) => s,
-                None => continue,
-            };
-            let (u, v) = match surface.closest_point(&p, model.tolerance()) {
+        }
+        Self {
+            model,
+            faces,
+            edges,
+        }
+    }
+
+    /// Index every shell of `solid_id`; `None` when the solid does not exist.
+    pub fn of_solid(model: &'m BRepModel, solid_id: SolidId) -> Option<Self> {
+        let shells = model.solids.get(solid_id)?.all_shells();
+        Some(Self::over_shells(model, &shells))
+    }
+
+    /// The closest boundary point to `p`, with the feature it lies on.
+    /// `None` when no face or edge of the index yields a point.
+    pub fn nearest(&self, p: Point3) -> Option<NearestBoundary> {
+        let model = self.model;
+        let mut best: Option<NearestBoundary> = None;
+
+        for face in &self.faces {
+            let (u, v) = match face.surface.closest_point(&p, model.tolerance()) {
                 Ok(uv) => uv,
                 Err(_) => continue,
             };
-            if !crate::tessellation::surface::point_inside_face_uv(u, v, face, model) {
+            if !face.membership.contains(u, v) {
                 continue;
             }
-            let sp = match surface.point_at(u, v) {
+            let sp = match face.surface.point_at(u, v) {
                 Ok(sp) => sp,
                 Err(_) => continue,
             };
             let d = (p - sp).magnitude();
             if best.map(|b| d < b.distance).unwrap_or(true) {
                 best = Some(NearestBoundary {
-                    face: face_id,
+                    face: face.id,
                     point: sp,
                     distance: d,
                     feature: NearestFeature::Face,
                 });
             }
         }
-    }
 
-    // Edge pass: exact nearest on each boundary edge, clamped to the edge's
-    // parameter range; the range endpoints are always candidates, which covers
-    // vertices. For periodic curves the clamp is conservative — the endpoint
-    // candidates keep it correct at seams.
-    for (eid, face_id) in edge_owner {
-        let edge = match model.edges.get(eid) {
-            Some(e) => e,
-            None => continue,
-        };
-        let curve = match model.curves.get(edge.curve_id) {
-            Some(c) => c,
-            None => continue,
-        };
-        let (t0, t1) = {
-            let (a, b) = (edge.param_range.start, edge.param_range.end);
-            (a.min(b), a.max(b))
-        };
-        let mut candidates = [t0, t1, t0];
-        if let Ok((t, _)) = curve.closest_point(&p, model.tolerance()) {
-            candidates[2] = t.clamp(t0, t1);
-        }
-        for t in candidates {
-            let cp = match curve.point_at(t) {
-                Ok(cp) => cp,
-                Err(_) => continue,
+        // Edge pass: exact nearest on each boundary edge, clamped to the
+        // edge's parameter range; the range endpoints are always candidates,
+        // which covers vertices. For periodic curves the clamp is
+        // conservative — the endpoint candidates keep it correct at seams.
+        for &(eid, face_id) in &self.edges {
+            let edge = match model.edges.get(eid) {
+                Some(e) => e,
+                None => continue,
             };
-            let d = (p - cp).magnitude();
-            if best.map(|b| d < b.distance).unwrap_or(true) {
-                // A parameter at the edge's range end is its vertex.
-                let feature = if t == edge.param_range.start {
-                    NearestFeature::Vertex(edge.start_vertex)
-                } else if t == edge.param_range.end {
-                    NearestFeature::Vertex(edge.end_vertex)
-                } else {
-                    NearestFeature::Edge(eid)
+            let curve = match model.curves.get(edge.curve_id) {
+                Some(c) => c,
+                None => continue,
+            };
+            let (t0, t1) = {
+                let (a, b) = (edge.param_range.start, edge.param_range.end);
+                (a.min(b), a.max(b))
+            };
+            let mut candidates = [t0, t1, t0];
+            if let Ok((t, _)) = curve.closest_point(&p, model.tolerance()) {
+                candidates[2] = t.clamp(t0, t1);
+            }
+            for t in candidates {
+                let cp = match curve.point_at(t) {
+                    Ok(cp) => cp,
+                    Err(_) => continue,
                 };
-                best = Some(NearestBoundary {
-                    face: face_id,
-                    point: cp,
-                    distance: d,
-                    feature,
-                });
+                let d = (p - cp).magnitude();
+                if best.map(|b| d < b.distance).unwrap_or(true) {
+                    // A parameter at the edge's range end is its vertex.
+                    let feature = if t == edge.param_range.start {
+                        NearestFeature::Vertex(edge.start_vertex)
+                    } else if t == edge.param_range.end {
+                        NearestFeature::Vertex(edge.end_vertex)
+                    } else {
+                        NearestFeature::Edge(eid)
+                    };
+                    best = Some(NearestBoundary {
+                        face: face_id,
+                        point: cp,
+                        distance: d,
+                        feature,
+                    });
+                }
             }
         }
+        best
     }
-    best
 }
 
 /// The boundary's ANGLE-WEIGHTED PSEUDONORMAL at a nearest point (Bærentzen &

@@ -15,7 +15,7 @@
 //! an isosurface, probe for clearance, or difference between timeline states to
 //! see where material moved.
 
-use super::point::{inside_by_parity, inside_by_pseudonormal, nearest_boundary};
+use super::point::{inside_by_parity, inside_by_pseudonormal, BoundaryIndex};
 use crate::math::{Point3, Vector3};
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
@@ -33,11 +33,43 @@ use crate::primitives::topology_builder::BRepModel;
 /// never counted and the sign was wrong on those solids (a point 3 deep in a
 /// torus read +3). Parity is only the fallback where no pseudonormal exists.
 pub fn signed_distance(model: &BRepModel, solid_id: SolidId, p: Point3) -> Option<(f64, FaceId)> {
-    let nearest = nearest_boundary(model, solid_id, p)?;
-    let inside = inside_by_pseudonormal(model, solid_id, p, &nearest)
-        .unwrap_or_else(|| inside_by_parity(model, solid_id, p));
-    let d = nearest.distance;
-    Some((if inside { -d } else { d }, nearest.face))
+    SignedDistanceField::new(model, solid_id)?.at(p)
+}
+
+/// A solid's signed-distance field prepared for many evaluations: its
+/// boundary is indexed once ([`BoundaryIndex`], each face's trim membership
+/// built once), and each [`SignedDistanceField::at`] gives exactly what
+/// [`signed_distance`] gives at that point. Use it wherever one solid is
+/// asked about many points (the occupancy X-ray, adaptive sampling, change
+/// detection). `Sync`: a batch may evaluate it from several threads.
+///
+/// Valid for the model state it was built from.
+pub struct SignedDistanceField<'m> {
+    model: &'m BRepModel,
+    solid_id: SolidId,
+    boundary: BoundaryIndex<'m>,
+}
+
+impl<'m> SignedDistanceField<'m> {
+    /// Prepare `solid_id`'s field; `None` when the solid does not exist.
+    pub fn new(model: &'m BRepModel, solid_id: SolidId) -> Option<Self> {
+        Some(Self {
+            model,
+            solid_id,
+            boundary: BoundaryIndex::of_solid(model, solid_id)?,
+        })
+    }
+
+    /// Signed distance at `p` and the nearest face: negative inside the
+    /// material, positive outside. `None` only when the solid has no
+    /// reachable boundary face.
+    pub fn at(&self, p: Point3) -> Option<(f64, FaceId)> {
+        let nearest = self.boundary.nearest(p)?;
+        let inside = inside_by_pseudonormal(self.model, self.solid_id, p, &nearest)
+            .unwrap_or_else(|| inside_by_parity(self.model, self.solid_id, p));
+        let d = nearest.distance;
+        Some((if inside { -d } else { d }, nearest.face))
+    }
 }
 
 /// One leaf of an adaptively-refined signed-distance sampling: an axis-aligned
@@ -146,31 +178,25 @@ pub fn sample_field_adaptive(
         0.5 * (max.y - min.y).abs(),
         0.5 * (max.z - min.z).abs(),
     );
-    refine_cell(
-        model,
-        solid_id,
-        center,
-        half,
-        0,
-        max_depth,
-        &mut field.cells,
-    );
+    // The boundary is indexed once for the whole octree, not once per cell.
+    let sdf = SignedDistanceField::new(model, solid_id);
+    refine_cell(sdf.as_ref(), center, half, 0, max_depth, &mut field.cells);
     field
 }
 
 /// Depth-first refinement: evaluate the cell center; subdivide into 8 children
 /// (fixed z-major order, so output is deterministic) while the surface may
-/// cross the cell and depth remains; otherwise emit the leaf.
+/// cross the cell and depth remains; otherwise emit the leaf. `sdf` is `None`
+/// when the solid does not exist, which reads like a degenerate solid.
 fn refine_cell(
-    model: &BRepModel,
-    solid_id: SolidId,
+    sdf: Option<&SignedDistanceField<'_>>,
     center: Point3,
     half: Vector3,
     depth: u32,
     max_depth: u32,
     out: &mut Vec<FieldCell>,
 ) {
-    let (distance, face) = match signed_distance(model, solid_id, center) {
+    let (distance, face) = match sdf.and_then(|f| f.at(center)) {
         Some((sd, fid)) => (sd, fid),
         // Degenerate solid (no reachable boundary face at all): record an
         // honest infinite leaf rather than inventing a value, and never
@@ -204,7 +230,7 @@ fn refine_cell(
                         center.y + dy * h.y,
                         center.z + dz * h.z,
                     );
-                    refine_cell(model, solid_id, child, h, depth + 1, max_depth, out);
+                    refine_cell(sdf, child, h, depth + 1, max_depth, out);
                 }
             }
         }

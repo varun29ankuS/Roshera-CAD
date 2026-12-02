@@ -35,7 +35,18 @@ so the harness is Roshera's own code to change.
 
 ## Modifications by Roshera
 
-**None** as of 1.60.2. Apache-2.0 §4(b): changed files would be listed here.
+Apache-2.0 §4(b): every changed file is listed here and carries a notice at
+its top.
+
+- `crates/goose/src/providers/claude_code.rs` (2026-12-02): every Claude
+  Code CLI the `claude-code` provider spawns runs isolated from the user's
+  own Claude Code setup (`CLI_ISOLATION_ARGS`: `--setting-sources ""`,
+  `--settings {"autoMemoryEnabled":false}`, `--disable-slash-commands`,
+  `--tools ""`). Without it the agent inherited the user's hooks, plugins,
+  skills, auto-memory, built-in tools and `advisor` tool; on a developer
+  machine that cost about 5 s per turn, 35,000 extra tokens of context per
+  request and, in one drawing-check turn, 512 s of advisor calls. Test:
+  `cli_runs_isolated_from_the_users_claude_code_setup`.
 
 - The 1.45 `process-wrap` pin (`=9.1.0` in `crates/goose/Cargo.toml`) is
   gone. Versions are now pinned in Roshera's own `Cargo.lock` (see below).

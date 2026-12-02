@@ -1,3 +1,5 @@
+// Modified by Roshera, 2026-12-02: the spawned CLI runs isolated from the
+// user's own Claude Code setup (`CLI_ISOLATION_ARGS`). See vendor/goose/VENDORED.md.
 use anyhow::Result;
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -36,6 +38,43 @@ use super::private_file::create_private_named_temp_file;
 const CLAUDE_CODE_PROVIDER_NAME: &str = "claude-code";
 pub const CLAUDE_CODE_DEFAULT_MODEL: &str = "default";
 pub const CLAUDE_CODE_DOC_URL: &str = "https://code.claude.com/docs/en/setup";
+
+/// Modified by Roshera, 2026-12-02 (Apache-2.0 §4(b); see `VENDORED.md`):
+/// every CLI this provider spawns runs isolated from the user's own Claude
+/// Code setup, so the agent is exactly what goose configures: its system
+/// prompt, its model and the MCP servers passed with `--mcp-config`.
+///
+/// Without these flags the CLI loaded the user's settings, auto-memory,
+/// skills and built-in tools. Measured on 2026-12-01/02 on a developer
+/// machine:
+/// - 10.9 s before the first token of a session and about 5 s before every
+///   later turn (the user's session and prompt hooks);
+/// - 50,154 tokens of context for a one-word reply with the Roshera tools,
+///   against 15,087 isolated (the user's memory notes, skills and plugins);
+/// - an inherited `advisor` tool (`advisorModel` in the user's settings) that
+///   took 286 s and 226 s per call inside one drawing-check turn, 512 s of
+///   its 1,110 s;
+/// - Bash, PowerShell, Write and Edit offered to the agent beside its own
+///   tools.
+///
+/// - `--setting-sources ""`: no user, project or local settings files, so no
+///   hooks, plugins, advisor, default model or effort from them.
+/// - `--settings {"autoMemoryEnabled":false}`: no auto-memory of the working
+///   directory's project.
+/// - `--disable-slash-commands`: no skills or custom commands.
+/// - `--tools ""`: no built-in tools. MCP tools stay; with no ToolSearch
+///   they are all loaded up front (31 Roshera tools measured).
+///
+/// Sign-in is unaffected: the CLI still uses its own credential store.
+const CLI_ISOLATION_ARGS: [&str; 7] = [
+    "--setting-sources",
+    "",
+    "--settings",
+    r#"{"autoMemoryEnabled":false}"#,
+    "--disable-slash-commands",
+    "--tools",
+    "",
+];
 
 // https://github.com/anthropics/claude-agent-sdk-python/blob/0e9397e/src/claude_agent_sdk/types.py#L857-L859
 #[derive(Serialize)]
@@ -340,6 +379,7 @@ impl ClaudeCodeProvider {
             .arg("--output-format")
             .arg("stream-json")
             .arg("--verbose")
+            .args(CLI_ISOLATION_ARGS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1367,6 +1407,49 @@ mod tests {
         assert_eq!(
             fs::read_to_string(system_prompt_file.path()).unwrap(),
             sensitive_prompt
+        );
+    }
+
+    /// Roshera: the spawned CLI must not load the user's own Claude Code setup
+    /// (settings, hooks, plugins, advisor, auto-memory, skills) nor offer the
+    /// agent Claude Code's built-in tools. Every CLI goose spawns comes from
+    /// `build_stream_json_command`, so the flags are checked there.
+    #[test]
+    fn cli_runs_isolated_from_the_users_claude_code_setup() {
+        let command = make_provider().build_stream_json_command();
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let value_after = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+
+        assert_eq!(
+            value_after("--setting-sources").as_deref(),
+            Some(""),
+            "no user, project or local settings: {args:?}"
+        );
+        assert_eq!(
+            value_after("--tools").as_deref(),
+            Some(""),
+            "no built-in tools: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--disable-slash-commands"),
+            "no skills or custom commands: {args:?}"
+        );
+        let settings: Value =
+            serde_json::from_str(&value_after("--settings").expect("an inline --settings object"))
+                .expect("--settings is JSON");
+        assert_eq!(
+            settings["autoMemoryEnabled"],
+            json!(false),
+            "no auto-memory: {args:?}"
         );
     }
 
