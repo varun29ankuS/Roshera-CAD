@@ -597,6 +597,20 @@ impl DatabasePersistence for GatedStore {
         self.inner.prune_token_revocations(now_ms).await
     }
 
+    async fn append_audit_entry(
+        &self,
+        entry: &session_manager::AuditEntryRecord,
+    ) -> Result<bool, SessionError> {
+        self.inner.append_audit_entry(entry).await
+    }
+
+    async fn load_audit_entries(
+        &self,
+        document_id: &str,
+    ) -> Result<Vec<session_manager::AuditEntryRecord>, SessionError> {
+        self.inner.load_audit_entries(document_id).await
+    }
+
     async fn save_open_document(&self, id: &str) -> Result<(), SessionError> {
         self.inner.save_open_document(id).await
     }

@@ -103,19 +103,26 @@ fn history_key(events: &[timeline_engine::TimelineEvent]) -> String {
     format!("{}:{last}", events.len())
 }
 
-/// The main branch's events, drained and in order.
+/// The main branch's APPLIED events, drained and in order: what the live
+/// part is built from (an undone tail is not the part), the same history the
+/// edit plans against, so a driver found here is the one the edit reuses.
 async fn main_events(state: &AppState) -> Result<Vec<timeline_engine::TimelineEvent>, ApiError> {
     let _ = state.timeline_recorder.settle().await;
     let timeline = state.timeline.read().await;
+    let history_error = |e: timeline_engine::TimelineError| {
+        ApiError::new(
+            ErrorCode::KernelError,
+            format!("the history could not be read: {e}"),
+        )
+    };
     let mut all = timeline
         .get_branch_events(&BranchId::main(), None, None)
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::KernelError,
-                format!("the history could not be read: {e}"),
-            )
-        })?;
+        .map_err(history_error)?;
     all.sort_by_key(|e| e.sequence_number);
+    let applied = timeline
+        .applied_count(&BranchId::main())
+        .map_err(history_error)? as usize;
+    all.truncate(applied);
     Ok(all)
 }
 
@@ -259,17 +266,24 @@ pub async fn edit_dimension(
 
     let branch_id = BranchId::main();
     let _ = state.timeline_recorder.settle().await;
+    // The APPLIED history: what the live part is built from. An undone tail
+    // is not the part -- planned against it, an edit after an undo read the
+    // undone value as the current one ("8 is no change" with the bore back
+    // at 6), and was allowed as a no-op without a person's approval.
     let events = {
         let timeline = state.timeline.read().await;
+        let history_error = |e: timeline_engine::TimelineError| {
+            ApiError::new(
+                ErrorCode::KernelError,
+                format!("the history could not be read: {e}"),
+            )
+        };
         let mut all = timeline
             .get_branch_events(&branch_id, None, None)
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::KernelError,
-                    format!("the history could not be read: {e}"),
-                )
-            })?;
+            .map_err(history_error)?;
         all.sort_by_key(|e| e.sequence_number);
+        let applied = timeline.applied_count(&branch_id).map_err(history_error)? as usize;
+        all.truncate(applied);
         all
     };
 

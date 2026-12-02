@@ -25,6 +25,7 @@ mod ai_provider_config;
 mod assembly_instances;
 mod assembly_mates;
 mod assembly_mgr;
+mod audit_log;
 mod auth_middleware;
 mod auth_revocation_tests;
 mod auth_slice1_tests;
@@ -320,6 +321,10 @@ pub struct AppState {
     /// swap. Two at once (a double-pressed Ctrl+Z) both decided from the same
     /// applied head and both answered success for the same step.
     pub undo_redo_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The live document's audit log: approvals and policy decisions, kept
+    /// apart from the design history so undo, truncate and clear never
+    /// rewrite them. See [`audit_log`].
+    pub audit_log: Arc<audit_log::AuditLog>,
     // `branch_manager` (timeline-engine `BranchManager`) was removed in the
     // one-lane collapse (2026-07-31): it was a parallel, broken branch model
     // (never seeded `main`, so every create through it 500'd). The one
@@ -10586,8 +10591,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Vision pipeline not yet implemented
 
     // Create application state
+    let audit_log = Arc::new(audit_log::AuditLog::new(
+        database.clone(),
+        &active_document.read().await.clone(),
+    ));
     let state = AppState {
         undo_redo_gate: Arc::new(tokio::sync::Mutex::new(())),
+        audit_log,
         model: model.clone(),
         solids: Arc::new(RwLock::new(HashMap::new())),
         uuid_to_local: Arc::new(DashMap::new()),
@@ -11583,11 +11593,13 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/approvals", post(policy::approvals::create_approval))
         // An agent's value change refused for want of a person opens an
         // approval request; the person decides it in the app; every step is
-        // a timeline event (policy::approvals).
+        // an entry in the document's audit log (policy::approvals).
         .route(
             "/api/approvals/requests",
             get(policy::approvals::list_requests),
         )
+        // The document's audit log with its chain check (audit_log.rs).
+        .route("/api/audit", get(audit_log::get_audit_log))
         .route(
             "/api/approvals/requests/{id}",
             get(policy::approvals::get_request),

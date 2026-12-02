@@ -2639,6 +2639,18 @@ impl DatabasePersistence for FailingSaves {
     ) -> Result<u64, session_manager::SessionError> {
         self.inner.prune_token_revocations(now_ms).await
     }
+    async fn append_audit_entry(
+        &self,
+        entry: &session_manager::AuditEntryRecord,
+    ) -> Result<bool, session_manager::SessionError> {
+        self.inner.append_audit_entry(entry).await
+    }
+    async fn load_audit_entries(
+        &self,
+        document_id: &str,
+    ) -> Result<Vec<session_manager::AuditEntryRecord>, session_manager::SessionError> {
+        self.inner.load_audit_entries(document_id).await
+    }
     async fn save_timeline_event(
         &self,
         session_id: &str,

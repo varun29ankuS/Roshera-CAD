@@ -1,13 +1,15 @@
-//! A person's approval of one value change, as events on the document's
-//! timeline.
+//! A person's approval of one value change, as entries in the document's
+//! audit log.
 //!
 //! Changing a part's value is a person's decision
 //! (`authority.agent_value_needs_human`): an agent's `set_dimension` or
 //! `mould` that moves a value is refused unless it presents an approval of
 //! exactly that change. The approval is a record a person makes, and every
-//! step of its life is an event recorded on the document's timeline, like a
-//! drawing event, so the history says who asked, who decided and which change
-//! it let through, and a restart keeps it:
+//! step of its life is an entry in the document's audit log
+//! ([`crate::audit_log`]: append-only, hash-chained, kept apart from the
+//! design history), so the record says who asked, who decided and which
+//! change it let through, a restart keeps it, and undo, truncate and clear
+//! of the design history cannot rewrite it:
 //!
 //! | event               | when                                                        |
 //! |---------------------|-------------------------------------------------------------|
@@ -32,10 +34,14 @@
 //! (`ROSHERA_FOUR_EYES=1`) the person deciding is not the user the request
 //! was made under (`authority.four_eyes`).
 //!
-//! The state of a request is FOLDED from those events every time it is read
-//! (`GET /api/approvals/requests`), across every branch of the timeline and
-//! regardless of where undo has left the applied head: the history is the
-//! store, so what a restart replays is what is served. Lapse is computed from
+//! The state of a request is FOLDED from those entries every time it is read
+//! (`GET /api/approvals/requests`): the audit log is the store, so what a
+//! restart loads is what is served. Until 2026-12-02 the entries were events
+//! on the design timeline, and an undo followed by any new action discarded
+//! the undone `approval.used` with the change, so a spent approval could be
+//! spent again; documents that still carry such events have them carried
+//! into their audit log once, in order, when the document opens
+//! (`durability::boot_replay`). Lapse is computed from
 //! the recorded times: a pending request lapses [`PENDING_TTL`] after it was
 //! made, an approved one [`APPROVED_TTL`] after it was approved.
 //!
@@ -69,8 +75,6 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
-
-use geometry_engine::operations::recorder::{OperationRecorder, RecordedOperation};
 
 use super::{authorize, engine, interactive, ApprovalActFacts, DrawingAction, PolicyDecision};
 use super::{Principal, PrincipalType, Resource, ValueFacts};
@@ -452,21 +456,16 @@ fn opened(p: &Value, requested: bool, at: DateTime<Utc>) -> Option<ApprovalRecor
     })
 }
 
-/// Fold the approval events (in history order) into their records.
-pub fn fold(events: &[timeline_engine::TimelineEvent]) -> BTreeMap<Uuid, ApprovalRecord> {
+/// Fold the approval entries of the audit log (in log order) into their
+/// records.
+pub fn fold(entries: &[crate::audit_log::AuditEntry]) -> BTreeMap<Uuid, ApprovalRecord> {
     let mut out: BTreeMap<Uuid, ApprovalRecord> = BTreeMap::new();
-    for e in events {
-        let timeline_engine::Operation::Generic {
-            command_type,
-            parameters,
-        } = &e.operation
-        else {
-            continue;
-        };
+    for e in entries {
+        let command_type = &e.kind;
         if !command_type.starts_with("approval.") {
             continue;
         }
-        let p = parameters.get("params").unwrap_or(parameters);
+        let p = &e.params;
         let Some(id) = p["request_id"]
             .as_str()
             .and_then(|s| Uuid::parse_str(s).ok())
@@ -480,12 +479,12 @@ pub fn fold(events: &[timeline_engine::TimelineEvent]) -> BTreeMap<Uuid, Approva
                 .as_str()
                 .and_then(|s| Uuid::parse_str(s).ok()),
             by: as_string(&p["decided_by"]["user_id"]).unwrap_or_default(),
-            at: parse_time(&p["decided_at"]).unwrap_or(e.timestamp),
+            at: parse_time(&p["decided_at"]).unwrap_or(e.at),
             note: as_string(&p["note"]),
         };
         match command_type.as_str() {
             REQUESTED_EVENT => {
-                if let Some(r) = opened(p, true, e.timestamp) {
+                if let Some(r) = opened(p, true, e.at) {
                     out.entry(id).or_insert(r);
                 }
             }
@@ -494,7 +493,7 @@ pub fn fold(events: &[timeline_engine::TimelineEvent]) -> BTreeMap<Uuid, Approva
                 Some(r) if r.decided.is_none() => r.decided = Some(decided(true)),
                 Some(_) => {}
                 None if p["origin"] == "direct" => {
-                    if let Some(mut r) = opened(p, false, e.timestamp) {
+                    if let Some(mut r) = opened(p, false, e.at) {
                         r.decided = Some(decided(true));
                         out.insert(id, r);
                     }
@@ -513,7 +512,7 @@ pub fn fold(events: &[timeline_engine::TimelineEvent]) -> BTreeMap<Uuid, Approva
             USED_EVENT => {
                 if let Some(r) = out.get_mut(&id) {
                     if r.used_at.is_none() {
-                        r.used_at = Some(parse_time(&p["used_at"]).unwrap_or(e.timestamp));
+                        r.used_at = Some(parse_time(&p["used_at"]).unwrap_or(e.at));
                     }
                 }
             }
@@ -523,31 +522,16 @@ pub fn fold(events: &[timeline_engine::TimelineEvent]) -> BTreeMap<Uuid, Approva
     out
 }
 
-/// Every approval event of the document, drained from the recorder, from
-/// every branch (each event once), in history order. The applied head is
-/// not consulted: an approval does not come undone with the geometry.
-async fn approval_events(state: &AppState) -> Vec<timeline_engine::TimelineEvent> {
-    let _ = state.timeline_recorder.settle().await;
-    let timeline = state.timeline.read().await;
-    let mut seen = std::collections::HashSet::new();
-    let mut events = Vec::new();
-    for branch in timeline.list_branches() {
-        for e in timeline
-            .get_branch_events(&branch, None, None)
-            .unwrap_or_default()
-        {
-            let kind_is_approval = matches!(
-                &e.operation,
-                timeline_engine::Operation::Generic { command_type, .. }
-                    if command_type.starts_with("approval.")
-            );
-            if kind_is_approval && seen.insert(e.id) {
-                events.push(e);
-            }
-        }
-    }
-    events.sort_by_key(|e| e.sequence_number);
-    events
+/// Every approval entry of the document's audit log, in log order. The
+/// design history is not consulted: an approval does not come undone with
+/// the geometry, and undo, truncate and clear never reach the audit log.
+fn approval_events(state: &AppState) -> Vec<crate::audit_log::AuditEntry> {
+    state
+        .audit_log
+        .entries()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("approval."))
+        .collect()
 }
 
 /// Is this kind a change of the part (its geometry or a parameter of its
@@ -574,8 +558,10 @@ fn binding_branch(b: &Binding) -> Option<timeline_engine::BranchId> {
     }
 }
 
-/// The part's state on the binding's branch now: the id of the last event
-/// that changes the part (`None` for a branch with none).
+/// The part's state on the binding's branch now: the id of the last APPLIED
+/// event that changes the part (`None` for a branch with none). An undone
+/// tail is not the part: after an undo the state is the event the part was
+/// rolled back to.
 pub async fn model_state(state: &AppState, binding: &Binding) -> Option<String> {
     let branch = binding_branch(binding)?;
     let _ = state.timeline_recorder.settle().await;
@@ -584,6 +570,7 @@ pub async fn model_state(state: &AppState, binding: &Binding) -> Option<String> 
         .get_branch_events(&branch, None, None)
         .unwrap_or_default();
     events.sort_by_key(|e| e.sequence_number);
+    events.truncate(timeline.applied_count(&branch).unwrap_or(0) as usize);
     events
         .iter()
         .rev()
@@ -596,9 +583,9 @@ pub async fn model_state(state: &AppState, binding: &Binding) -> Option<String> 
         .map(|e| e.id.0.to_string())
 }
 
-/// The records, folded from the document's history now.
+/// The records, folded from the document's audit log now.
 pub async fn records(state: &AppState) -> BTreeMap<Uuid, ApprovalRecord> {
-    fold(&approval_events(state).await)
+    fold(&approval_events(state))
 }
 
 // ── Recording ──────────────────────────────────────────────────────────
@@ -616,11 +603,12 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Record one approval or policy event on the document's timeline.
+/// Record one approval or policy event in the document's audit log.
 fn record(state: &AppState, kind: &str, params: Value) -> Result<(), ApiError> {
     state
-        .timeline_recorder
-        .record(RecordedOperation::new(kind).with_parameters(params))
+        .audit_log
+        .append(kind, params)
+        .map(|_| ())
         .map_err(|e| {
             ApiError::new(
                 ErrorCode::RecordingFailed,

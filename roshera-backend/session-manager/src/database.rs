@@ -320,6 +320,17 @@ pub trait DatabasePersistence: Send + Sync {
     /// the number of rows deleted.
     async fn prune_token_revocations(&self, now_ms: i64) -> Result<u64, SessionError>;
 
+    /// Append one entry to a document's audit log. Insert only: answers
+    /// `false`, leaving the stored entry exactly as it was, when that
+    /// `(document_id, seq)` is already taken. There is deliberately no update
+    /// or delete: the audit log outlives undo, truncate and clear.
+    async fn append_audit_entry(&self, entry: &AuditEntryRecord) -> Result<bool, SessionError>;
+    /// Every audit entry of a document, by `seq` ascending.
+    async fn load_audit_entries(
+        &self,
+        document_id: &str,
+    ) -> Result<Vec<AuditEntryRecord>, SessionError>;
+
     // Timeline operations
     async fn save_timeline_event(
         &self,
@@ -626,6 +637,83 @@ const CREATE_REVOKED_TOKENS_TABLE: &str = concat!(
 /// Index for the boot-time prune and load, both of which filter on expiry.
 const CREATE_REVOKED_TOKENS_EXPIRES_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at)";
+
+/// One entry of a document's audit log -- a row of `audit_log`.
+///
+/// The audit log holds who asked, who decided and what a person's approval
+/// let through: approval requests, grants, refusals, uses, policy refusals
+/// and waivers. It is kept apart from the design history on purpose: undo,
+/// truncate and clear rewrite the design history, and must never rewrite
+/// this. Rows are only ever inserted; there is no update or delete.
+///
+/// Each entry is chained to the one before it: `hash` is the SHA-256 of
+/// `prev_hash` and the entry's own fields, so a changed or missing entry
+/// breaks every hash after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntryRecord {
+    /// The document the entry belongs to (the `session_id` scoping key the
+    /// design history persists under).
+    pub document_id: String,
+    /// Position in the document's log, from 0, with no gaps.
+    pub seq: i64,
+    /// When it was recorded, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+    /// The entry kind, e.g. `approval.granted` or `policy.denied`.
+    pub kind: String,
+    /// The entry's parameters, as the JSON text that was hashed.
+    pub payload: String,
+    /// The previous entry's `hash`; 64 zeros for the first entry.
+    pub prev_hash: String,
+    /// This entry's hash, lowercase hex.
+    pub hash: String,
+}
+
+/// Decode an `audit_log` row through ONE mapping for both backends; an
+/// unreadable cell is a typed error, never a default.
+fn row_to_audit_entry<R>(row: &R) -> Result<AuditEntryRecord, SessionError>
+where
+    R: Row,
+    for<'r> String: sqlx::Decode<'r, <R as Row>::Database>,
+    String: sqlx::Type<<R as Row>::Database>,
+    for<'r> i64: sqlx::Decode<'r, <R as Row>::Database>,
+    i64: sqlx::Type<<R as Row>::Database>,
+    &'static str: sqlx::ColumnIndex<R>,
+{
+    let unreadable = |field: &str, e: sqlx::Error| SessionError::PersistenceError {
+        reason: format!("Failed to decode audit_log.{field}: {e}"),
+    };
+    Ok(AuditEntryRecord {
+        document_id: row
+            .try_get("document_id")
+            .map_err(|e| unreadable("document_id", e))?,
+        seq: row.try_get("seq").map_err(|e| unreadable("seq", e))?,
+        at_ms: row.try_get("at_ms").map_err(|e| unreadable("at_ms", e))?,
+        kind: row.try_get("kind").map_err(|e| unreadable("kind", e))?,
+        payload: row
+            .try_get("payload")
+            .map_err(|e| unreadable("payload", e))?,
+        prev_hash: row
+            .try_get("prev_hash")
+            .map_err(|e| unreadable("prev_hash", e))?,
+        hash: row.try_get("hash").map_err(|e| unreadable("hash", e))?,
+    })
+}
+
+/// The `audit_log` table, identical in both backends. `(document_id, seq)` is
+/// the primary key, so two writers can never both take one position of a
+/// document's log: the second insert is refused, not merged.
+const CREATE_AUDIT_LOG_TABLE: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS audit_log (",
+    "document_id VARCHAR(255) NOT NULL, ",
+    "seq BIGINT NOT NULL, ",
+    "at_ms BIGINT NOT NULL, ",
+    "kind VARCHAR(255) NOT NULL, ",
+    "payload TEXT NOT NULL, ",
+    "prev_hash VARCHAR(64) NOT NULL, ",
+    "hash VARCHAR(64) NOT NULL, ",
+    "PRIMARY KEY (document_id, seq)",
+    ")"
+);
 
 /// PostgreSQL implementation
 pub struct PostgresDatabase {
@@ -1010,6 +1098,14 @@ impl PostgresDatabase {
             .await
             .map_err(|e| SessionError::PersistenceError {
                 reason: format!("Failed to create revoked_tokens expiry index: {}", e),
+            })?;
+
+        // The audit log -- same DDL as SQLite.
+        sqlx::query(CREATE_AUDIT_LOG_TABLE)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| SessionError::PersistenceError {
+                reason: format!("Failed to create audit_log table: {}", e),
             })?;
 
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_timeline_session_seq ON timeline_events(session_id, sequence_number)")
@@ -1813,6 +1909,43 @@ impl DatabasePersistence for PostgresDatabase {
                 reason: format!("Failed to prune token revocations: {}", e),
             })?;
         Ok(result.rows_affected())
+    }
+
+    async fn append_audit_entry(&self, entry: &AuditEntryRecord) -> Result<bool, SessionError> {
+        let result = sqlx::query(concat!(
+            "INSERT INTO audit_log (document_id, seq, at_ms, kind, payload, prev_hash, hash) ",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (document_id, seq) DO NOTHING"
+        ))
+        .bind(&entry.document_id)
+        .bind(entry.seq)
+        .bind(entry.at_ms)
+        .bind(&entry.kind)
+        .bind(&entry.payload)
+        .bind(&entry.prev_hash)
+        .bind(&entry.hash)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SessionError::PersistenceError {
+            reason: format!("Failed to append to audit_log: {}", e),
+        })?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn load_audit_entries(
+        &self,
+        document_id: &str,
+    ) -> Result<Vec<AuditEntryRecord>, SessionError> {
+        let rows = sqlx::query(concat!(
+            "SELECT document_id, seq, at_ms, kind, payload, prev_hash, hash FROM audit_log ",
+            "WHERE document_id = $1 ORDER BY seq ASC"
+        ))
+        .bind(document_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SessionError::PersistenceError {
+            reason: format!("Failed to load audit_log: {}", e),
+        })?;
+        rows.iter().map(row_to_audit_entry).collect()
     }
 
     async fn save_timeline_event(
@@ -2729,6 +2862,15 @@ impl SqliteDatabase {
                 reason: format!("Failed to create revoked_tokens expiry index: {}", e),
             })?;
 
+        // The audit log -- same DDL as PostgreSQL; propagated, not `.ok()`-ed:
+        // an approval record that cannot be stored is not one to decide on.
+        sqlx::query(CREATE_AUDIT_LOG_TABLE)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| SessionError::PersistenceError {
+                reason: format!("Failed to create audit_log table: {}", e),
+            })?;
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_timeline_events_seq ON timeline_events(session_id, sequence_number)")
             .execute(&self.pool)
             .await
@@ -3469,6 +3611,43 @@ impl DatabasePersistence for SqliteDatabase {
                 reason: format!("Failed to prune token revocations: {}", e),
             })?;
         Ok(result.rows_affected())
+    }
+
+    async fn append_audit_entry(&self, entry: &AuditEntryRecord) -> Result<bool, SessionError> {
+        let result = sqlx::query(concat!(
+            "INSERT INTO audit_log (document_id, seq, at_ms, kind, payload, prev_hash, hash) ",
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (document_id, seq) DO NOTHING"
+        ))
+        .bind(&entry.document_id)
+        .bind(entry.seq)
+        .bind(entry.at_ms)
+        .bind(&entry.kind)
+        .bind(&entry.payload)
+        .bind(&entry.prev_hash)
+        .bind(&entry.hash)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SessionError::PersistenceError {
+            reason: format!("Failed to append to audit_log: {}", e),
+        })?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn load_audit_entries(
+        &self,
+        document_id: &str,
+    ) -> Result<Vec<AuditEntryRecord>, SessionError> {
+        let rows = sqlx::query(concat!(
+            "SELECT document_id, seq, at_ms, kind, payload, prev_hash, hash FROM audit_log ",
+            "WHERE document_id = ?1 ORDER BY seq ASC"
+        ))
+        .bind(document_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SessionError::PersistenceError {
+            reason: format!("Failed to load audit_log: {}", e),
+        })?;
+        rows.iter().map(row_to_audit_entry).collect()
     }
 
     async fn save_timeline_event(

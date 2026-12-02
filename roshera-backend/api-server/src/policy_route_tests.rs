@@ -477,25 +477,20 @@ async fn the_ontology_routes_are_mounted_and_never_answer_without_the_sidecar() 
 
 /// The approval / policy events recorded on main, newest last, as their
 /// recorded `params`, with the event kind under `kind`.
+/// The document's audit log (`GET /api/audit`), oldest first, each entry's
+/// parameters with its `kind`; the chain must check out.
 async fn audit_events(state: &AppState) -> Vec<Value> {
-    let _ = state.timeline_recorder.settle().await;
-    let timeline = state.timeline.read().await;
-    let mut events = timeline
-        .get_branch_events(&timeline_engine::BranchId::main(), None, None)
-        .unwrap_or_default();
-    events.sort_by_key(|e| e.sequence_number);
-    events
-        .iter()
-        .filter_map(|e| match &e.operation {
-            timeline_engine::Operation::Generic {
-                command_type,
-                parameters,
-            } if command_type.starts_with("approval.") || command_type.starts_with("policy.") => {
-                let mut p = parameters["params"].clone();
-                p["kind"] = json!(command_type);
-                Some(p)
-            }
-            _ => None,
+    let (s, log) = call(state, request(Method::GET, "/api/audit", PERSON, None)).await;
+    assert_eq!(s, StatusCode::OK, "{log}");
+    assert_eq!(log["chain"]["intact"], true, "{log}");
+    log["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let mut p = e["params"].clone();
+            p["kind"] = e["kind"].clone();
+            p
         })
         .collect()
 }
@@ -1180,6 +1175,7 @@ async fn the_approval_history_survives_a_restart() {
         let (s, _) = decide(&state, &request_id, PERSON, "approve").await;
         assert_eq!(s, StatusCode::OK);
         state.timeline_recorder.flush().await.expect("persisted");
+        state.audit_log.flush().await.expect("audit log persisted");
         (drawing_id, dim, request_id)
     };
 
@@ -1628,4 +1624,139 @@ async fn an_agent_cannot_resketch_or_delete_a_feature() {
     )
     .await;
     assert_ne!(s, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// Approve and spend an approval on the bore (6 -> 8); returns the request id.
+async fn spend_an_approval(state: &AppState, uri: &str) -> String {
+    let set = |request_id: Option<&str>| {
+        let mut b = json!({ "value": 8.0 });
+        if let Some(r) = request_id {
+            b["approval_request_id"] = json!(r);
+        }
+        request(Method::POST, uri, AGENT, Some(b))
+    };
+    let (_, refused) = call(state, set(None)).await;
+    let request_id = refused["details"]["approval_request"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the refusal opens a request: {refused}"))
+        .to_string();
+    let (s, decided) = decide(state, &request_id, PERSON, "approve").await;
+    assert_eq!(s, StatusCode::OK, "{decided}");
+    let (s, used) = call(state, set(Some(&request_id))).await;
+    assert_eq!(s, StatusCode::OK, "{used}");
+    assert_eq!(get_request(state, &request_id).await["state"], "used");
+    request_id
+}
+
+async fn bore_reads(state: &AppState, drawing_id: &str, dim: &str) -> Option<f64> {
+    dimension_value(&drawing(state, drawing_id).await, dim)
+}
+
+/// A spent approval stays spent when the change it let through is undone.
+///
+/// Two defects, one retry each (2026-12-02):
+/// - retry 1: the edit planner and the approval's state read the WHOLE
+///   history, undone tail included, so after the undo "8" read as the value
+///   the bore already had: the edit was allowed as a no-op, with no person,
+///   while the bore stayed 6 (RED on the old code: 200);
+/// - retry 2: with the approval events on the undoable timeline, the first
+///   retry's `policy.denied` appended to it, an append after an undo
+///   discards the undone tail -- `approval.used` with it -- and the same
+///   approval was good again.
+#[tokio::test]
+async fn a_spent_approval_stays_spent_after_its_change_is_undone() {
+    let state = make_test_state().await;
+    let (drawing_id, dim) = bored_box_sheet(&state).await;
+    let uri = format!("/api/drawings/{drawing_id}/dimensions/{dim}");
+    let request_id = spend_an_approval(&state, &uri).await;
+
+    // Undo until the bore reads 6 again.
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    for _ in 0..8 {
+        if bore_reads(&state, &drawing_id, &dim)
+            .await
+            .is_some_and(|v| (v - 6.0).abs() < 1e-6)
+        {
+            break;
+        }
+        let _ = state.timeline_recorder.settle().await;
+        let (s, undone) = call(
+            &state,
+            request(
+                Method::POST,
+                "/api/timeline/undo",
+                PERSON,
+                Some(json!({ "session_id": session.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{undone}");
+    }
+    let bore = bore_reads(&state, &drawing_id, &dim).await;
+    assert!(
+        bore.is_some_and(|v| (v - 6.0).abs() < 1e-6),
+        "undo takes the bore back to 6 (reads {bore:?})"
+    );
+
+    for attempt in 1..=2 {
+        let (s, body) = call(
+            &state,
+            request(
+                Method::POST,
+                &uri,
+                AGENT,
+                Some(json!({ "value": 8.0, "approval_request_id": request_id })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "retry {attempt} must not spend the approval again: {body}"
+        );
+    }
+    assert_eq!(get_request(&state, &request_id).await["state"], "used");
+    let bore = bore_reads(&state, &drawing_id, &dim).await;
+    assert!(
+        bore.is_some_and(|v| (v - 6.0).abs() < 1e-6),
+        "the bore stays at 6 (reads {bore:?})"
+    );
+}
+
+/// Clearing the design history does not erase who asked, who approved and
+/// what was spent. RED with the approval events on the timeline: the clear
+/// deletes them and the request answers 404.
+#[tokio::test]
+async fn clearing_the_history_keeps_the_approval_record() {
+    let state = make_test_state().await;
+    let (drawing_id, dim) = bored_box_sheet(&state).await;
+    let uri = format!("/api/drawings/{drawing_id}/dimensions/{dim}");
+    let request_id = spend_an_approval(&state, &uri).await;
+
+    let _ = state.timeline_recorder.settle().await;
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    let (s, cleared) = call(
+        &state,
+        request(
+            Method::POST,
+            "/api/timeline/clear",
+            PERSON,
+            Some(json!({ "session_id": session.to_string() })),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{cleared}");
+
+    let (s, kept) = call(
+        &state,
+        request(
+            Method::GET,
+            &format!("/api/approvals/requests/{request_id}"),
+            PERSON,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "the request outlives the clear: {kept}");
+    assert_eq!(kept["state"], "used", "{kept}");
 }

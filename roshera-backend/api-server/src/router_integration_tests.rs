@@ -198,8 +198,13 @@ pub(crate) async fn make_test_state_with_database(
         FullIntegrationConfig::default(),
     ));
 
+    let audit_log = Arc::new(crate::audit_log::AuditLog::new(
+        database.clone(),
+        &active_document.read().await.clone(),
+    ));
     AppState {
         undo_redo_gate: Arc::new(tokio::sync::Mutex::new(())),
+        audit_log,
         model: model.clone(),
         solids: Arc::new(RwLock::new(HashMap::new())),
         uuid_to_local: Arc::new(DashMap::new()),

@@ -948,7 +948,105 @@ pub async fn boot_replay(state: &AppState) -> DurabilityStatus {
         let model = state.model.read().await;
         crate::change_ledger::rebase(&state.model, &model);
     }
+    open_audit_log(state).await;
     status
+}
+
+/// Point the audit log at the active document (boot and document switch
+/// alike): the entries stored for it, and -- once, for a document whose log
+/// is still empty -- the approval and policy events it carried on its design
+/// history before the audit log existed (2026-12-02), in their recorded
+/// order and with their recorded times, so upgrading loses no record.
+///
+/// A stored log that cannot be read leaves the audit log refusing to record
+/// (so every decision that needs a record is refused) rather than starting a
+/// second chain beside the stored one. A chain that does not check out is
+/// served as stored and named in the log: it is evidence, not something to
+/// repair.
+async fn open_audit_log(state: &AppState) {
+    // Every entry of the outgoing document is written before any document's
+    // log is read: reopening a document whose last entries were still queued
+    // would load a short chain, and the next append would take a position a
+    // queued entry is about to fill.
+    if let Err(e) = state.audit_log.flush().await {
+        tracing::error!(
+            target: "audit",
+            "audit entries of the previous document were not all stored: {e}"
+        );
+    }
+    let document_id = state.active_document.read().await.clone();
+    let stored = if durability_enabled() {
+        match state.database.load_audit_entries(&document_id).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                let why = format!("loading it failed: {e}");
+                tracing::error!(target: "audit", document = %document_id, "{why}");
+                state
+                    .audit_log
+                    .open_document_unavailable(&document_id, &why);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    match state.audit_log.open_document(&document_id, stored) {
+        Ok(check) if !check.intact => tracing::error!(
+            target: "audit",
+            document = %document_id,
+            broken_at = ?check.broken_at,
+            "the audit log's chain does not check out"
+        ),
+        Ok(_) => {}
+        Err(why) => {
+            tracing::error!(target: "audit", document = %document_id, "{why}");
+            state
+                .audit_log
+                .open_document_unavailable(&document_id, &why);
+            return;
+        }
+    }
+    if !state.audit_log.entries().is_empty() {
+        return;
+    }
+    let legacy = {
+        let _ = state.timeline_recorder.settle().await;
+        let timeline = state.timeline.read().await;
+        let mut seen = std::collections::HashSet::new();
+        let mut events = Vec::new();
+        for branch in timeline.list_branches() {
+            for e in timeline
+                .get_branch_events(&branch, None, None)
+                .unwrap_or_default()
+            {
+                if let timeline_engine::Operation::Generic {
+                    command_type,
+                    parameters,
+                } = &e.operation
+                {
+                    if timeline_engine::dimension_drive::is_audit_kind(command_type)
+                        && seen.insert(e.id)
+                    {
+                        let params = parameters.get("params").unwrap_or(parameters).clone();
+                        events.push((e.sequence_number, command_type.clone(), params, e.timestamp));
+                    }
+                }
+            }
+        }
+        events.sort_by_key(|(sequence, ..)| *sequence);
+        events
+    };
+    for (_, kind, params, at) in legacy {
+        if let Err(e) = state.audit_log.append_at(&kind, params, at) {
+            tracing::error!(
+                target: "audit",
+                document = %document_id,
+                %kind,
+                "an approval record on the design history could not be carried into \
+                 the audit log: {e}"
+            );
+        }
+    }
 }
 
 async fn boot_replay_inner(state: &AppState) -> DurabilityStatus {
