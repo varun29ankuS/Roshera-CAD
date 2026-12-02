@@ -325,6 +325,15 @@ fn solid_edges(model: &BRepModel, solid_id: SolidId) -> Vec<u32> {
 /// the world axes every extreme fell r·(1 − cos 3.75°) short -- "37.49" for a
 /// 37.50 -- and every sphere face added its centre ± radius on every axis,
 /// on the face or not.)
+/// The solid's exact world box `(min, max)`: the box its overall extents are
+/// measured from. `None` for a solid with no geometry.
+pub(crate) fn solid_exact_box(
+    model: &BRepModel,
+    solid_id: SolidId,
+) -> Option<([f64; 3], [f64; 3])> {
+    world_aabb(model, solid_id).map(|b| (b.min, b.max))
+}
+
 fn world_aabb(model: &BRepModel, solid_id: SolidId) -> Option<Aabb> {
     use crate::primitives::curve::NurbsCurve;
     // The trim tests below project each face's loops once, not per point.

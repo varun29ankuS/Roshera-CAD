@@ -359,6 +359,16 @@ pub struct SheetReadbackCertificate {
     /// document reopened. `None` when the part is present (2026-11-19).
     #[serde(default)]
     pub missing_part: Option<String>,
+    /// The station graph ([`super::station_graph`], spec step 1): per
+    /// principal axis, which of the part's planes and feature axes the sheet
+    /// locates from the origin and which it does not, the dimensions that
+    /// state something twice, and the faces no axis station can locate --
+    /// completeness against the PART, where `complete` is completeness
+    /// against our own dimension table. Read-only: `complete` does not
+    /// consult it yet. `None` when the drawn solid is not in the model.
+    /// `serde(default)` keeps older certificates deserializing.
+    #[serde(default)]
+    pub station_completeness: Option<super::station_graph::StationCompleteness>,
 }
 
 impl SheetReadbackCertificate {
@@ -1737,6 +1747,11 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         && counts.invalid == 0;
     let complete = counts.omitted == 0 && counts.not_dimensioned == 0;
     let omission_summary = super::completeness::omission_summary(&omissions);
+    let station_completeness = match (solid_id, &missing_part) {
+        (Some(s), None) => super::station_graph::station_completeness(model, s, drawing),
+        _ => None,
+    };
+    stage("station graph");
     SheetReadbackCertificate {
         facts,
         counts,
@@ -1747,6 +1762,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         quality,
         section_cuts,
         missing_part,
+        station_completeness,
     }
 }
 

@@ -308,6 +308,7 @@ export function registerDrawingTools(server: ToolHost): void {
           complete: r?.certificate?.complete ?? null,
           sound: r?.certificate?.sound ?? null,
           omission_summary: r?.certificate?.omission_summary ?? [],
+          stations: r?.certificate?.station_completeness?.summary ?? [],
           omissions: (r?.certificate?.omissions ?? []).map((o: any) => ({
             key: o.key,
             view: o.view,
@@ -411,6 +412,7 @@ export function registerDrawingTools(server: ToolHost): void {
           sound: r?.certificate?.sound ?? null,
           complete: r?.certificate?.complete ?? null,
           omission_summary: r?.certificate?.omission_summary ?? [],
+          stations: r?.certificate?.station_completeness?.summary ?? [],
           sheet_effect,
         });
       } catch (e) {

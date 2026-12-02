@@ -111,3 +111,18 @@ test('a report whose summary is missing is refused', () => {
   const r = parseCard('dfm', JSON.stringify(rest))
   assert.equal(r.ok, false)
 })
+
+// The certificate's station graph, as drawing_dimensions answers it (one line
+// per axis, then faces no axis can check), carried onto the sheet card.
+test('a sheet card carries the station-graph lines, each with its own verdict', async () => {
+  const { stationLineStatus } = await import('../src/lib/blackboard-cards.ts')
+  const stations = [
+    'X · 3 of 3 located ✓',
+    'Y · 2 of 3 located ✗ · y = 10 (face 7) located by nothing',
+    'Z · 2 of 2 located ✓',
+    '1 face square to no axis, not checked here',
+  ]
+  const card = parsed('sheet', { name: 'L block', sound: true, complete: true, stations })
+  assert.deepEqual(card.stations, stations)
+  assert.deepEqual(stations.map(stationLineStatus), [true, false, true, null])
+})

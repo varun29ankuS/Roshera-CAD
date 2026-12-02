@@ -457,6 +457,7 @@ fn main() {
                     "faces": o.entities,
                     "reason": o.reason,
                 })).collect::<Vec<_>>(),
+                "station_completeness": cert.station_completeness,
             })
         }
         Err(_) => json!({ "ms": certify_ms, "error": "panic" }),

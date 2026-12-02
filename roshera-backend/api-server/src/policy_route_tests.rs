@@ -1760,3 +1760,35 @@ async fn clearing_the_history_keeps_the_approval_record() {
     assert_eq!(s, StatusCode::OK, "the request outlives the clear: {kept}");
     assert_eq!(kept["state"], "used", "{kept}");
 }
+
+/// The sheet's dimensions route -- what the agent's `drawing_dimensions`
+/// reads -- answers the certificate's station graph, one line per axis, so
+/// the agent and the sheet card say the same thing. Mutation: drop
+/// `station_completeness` from `drawing_annotate::certificate_summary` ->
+/// RED.
+#[tokio::test]
+async fn the_dimensions_route_answers_the_station_graph() {
+    let state = make_test_state().await;
+    let (drawing_id, _) = bored_box_sheet(&state).await;
+    let (s, body) = call(
+        &state,
+        request(
+            Method::GET,
+            &format!("/api/drawings/{drawing_id}/dimensions"),
+            PERSON,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let lines = body["certificate"]["station_completeness"]["summary"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the certificate carries the station graph: {body}"));
+    let axes: Vec<&str> = lines
+        .iter()
+        .take(3)
+        .filter_map(|l| l.as_str())
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    assert_eq!(axes, vec!["X", "Y", "Z"], "one line per axis: {lines:?}");
+}

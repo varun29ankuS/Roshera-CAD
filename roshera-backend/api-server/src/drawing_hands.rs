@@ -174,6 +174,7 @@ fn certificate_summary(c: &SheetReadbackCertificate) -> Value {
         "complete": c.complete,
         "counts": c.counts,
         "omission_summary": c.omission_summary,
+        "station_completeness": c.station_completeness,
     })
 }
 

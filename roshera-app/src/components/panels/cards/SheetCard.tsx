@@ -1,6 +1,6 @@
 import { DraftingCompass } from '@/components/ui/icons'
 import { SheetCompleteIcon, SheetLayoutIcon, SheetSoundIcon } from './cert-icons'
-import type { SheetCard as SheetCardData } from '@/lib/blackboard-cards'
+import { stationLineStatus, type SheetCard as SheetCardData } from '@/lib/blackboard-cards'
 import { CardShell, CertRow, CertRows, Chip, Claim, KV, type CardAccent } from './card-chrome'
 import { CardText } from './CardText'
 
@@ -94,6 +94,15 @@ export function SheetCard({ card }: { card: SheetCardData }) {
           {card.omission_summary.map((o, i) => (
             <Claim key={i} status={false}>
               {o}
+            </Claim>
+          ))}
+        </div>
+      )}
+      {card.stations && card.stations.length > 0 && (
+        <div className="mt-1.5 flex flex-col gap-0.5">
+          {card.stations.map((line, i) => (
+            <Claim key={i} status={stationLineStatus(line)}>
+              {line}
             </Claim>
           ))}
         </div>

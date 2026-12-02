@@ -709,6 +709,12 @@ export const sheetCardSchema = z
       .optional(),
     /** Verbatim omission lines from the certificate. */
     omission_summary: z.array(z.string()).optional(),
+    /**
+     * The certificate's station graph, verbatim (drawing_dimensions
+     * `stations`): one line per axis -- "Y · 2 of 3 located ✗ · y = 10
+     * (face 7) located by nothing" -- then the faces no axis can check.
+     */
+    stations: z.array(z.string()).optional(),
     note: z.string().optional(),
   })
   .refine((c) => c.name !== undefined || c.drawing_id !== undefined, {
@@ -717,6 +723,17 @@ export const sheetCardSchema = z
   })
 
 export type SheetCard = z.infer<typeof sheetCardSchema>
+
+/**
+ * A station-graph line's own verdict, as the kernel wrote it: a tick when
+ * every station on the axis is located, a cross when one is not, undecided
+ * for a line that says neither (the faces no axis can check).
+ */
+export function stationLineStatus(line: string): boolean | null {
+  if (line.includes('✗')) return false
+  if (line.includes('✓')) return true
+  return null
+}
 
 // ── Measured-values table ─────────────────────────────────────────────
 //
