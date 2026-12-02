@@ -1503,7 +1503,7 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
         out.push(d);
     }
 
-    merge_coaxial_walls(dedupe_coincident(out))
+    merge_coaxial_walls(dedupe_coincident(out), unit)
 }
 
 /// Geometric agreement required of a blend's rims with its own surface (and
@@ -2012,8 +2012,12 @@ fn blend_records(model: &BRepModel, solid_id: SolidId) -> Vec<BlendCallout> {
 /// record names every face and keeps its anchor on its own face; the merged
 /// length is the union span, anchored at its middle; position records of the
 /// absorbed faces fold into the survivor's. Different diameters (a
-/// counterbore over its drill) never merge.
-fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
+/// counterbore over its drill) never merge. The merged length is labelled
+/// the way every length is, in `unit` ([`extract_dimensions`]).
+fn merge_coaxial_walls(
+    rows: Vec<DimensionRecord>,
+    unit: crate::units::LengthUnit,
+) -> Vec<DimensionRecord> {
     const TOL: f64 = 1e-3;
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     // (row index, axis point at station 0, unit axis, span lo, span hi)
@@ -2167,21 +2171,12 @@ fn merge_coaxial_walls(rows: Vec<DimensionRecord>) -> Vec<DimensionRecord> {
         rows[dia_i].entities = faces.clone();
         if let Some(j) = len_i {
             rows[j].anchor = moved(rows[j].anchor);
-            // Relabel in the label's own unit and precision: the label's
-            // number is the old length converted to the document unit.
-            let old_value = rows[j].value;
+            // Relabelled from the new value itself, exactly as every length
+            // is labelled. (Scaling the old label's ROUNDED number by
+            // new/old multiplied its rounding: a 2.00104 wall printed "2.00"
+            // made a merged 77 print "76.96".)
             let new_value = hi - lo;
-            if let Some(num) = rows[j].label.strip_prefix("L ") {
-                if let Ok(shown) = num.trim().parse::<f64>() {
-                    let decimals = num.trim().split('.').nth(1).map_or(0, str::len);
-                    let per_mm = if old_value.abs() > 1e-12 {
-                        shown / old_value
-                    } else {
-                        1.0
-                    };
-                    rows[j].label = format!("L {:.*}", decimals, new_value * per_mm);
-                }
-            }
+            rows[j].label = format!("L {}", unit.format_len_bare(new_value));
             rows[j].value = new_value;
             rows[j].entities = faces.clone();
         }
@@ -2567,7 +2562,7 @@ mod tests {
             rec("d1", "diameter", 20.0, vec![11], [10.0, 0.0, 15.5]),
             rec("d2", "length", 30.0, vec![7, 11], [10.0, 0.0, 15.0]),
         ];
-        let out = merge_coaxial_walls(rows);
+        let out = merge_coaxial_walls(rows, crate::units::LengthUnit::Millimetre);
         let dias: Vec<&DimensionRecord> = out.iter().filter(|d| d.kind == "diameter").collect();
         let lens: Vec<&DimensionRecord> = out.iter().filter(|d| d.kind == "length").collect();
         assert_eq!(dias.len(), 1, "one wall: {out:?}");
@@ -2579,5 +2574,50 @@ mod tests {
             ends[0].abs() < 1e-12 && (ends[1] - 30.0).abs() < 1e-12,
             "{ends:?}"
         );
+    }
+
+    /// The merged length PRINTS its value. Two walls of one Ø114 boss: a
+    /// short one, 76 .. 78.00104 ("L 2.00"), and a long one, 1 .. 76; one
+    /// wall 1 .. 78.00104, 77.00104 long. The label used to be the old
+    /// label's number scaled by new/old -- and the old number was rounded:
+    /// 2.00 / 2.00104 x 77.00104 printed "76.96" on CADGenBench 125's sheet,
+    /// 0.04 off the value the dimension carries and the certificate checks.
+    ///
+    /// Mutation: scale the rounded label again -> "L 76.96" -> RED.
+    #[test]
+    fn a_merged_length_prints_its_own_value() {
+        let rec = |id: &str, kind: &str, value: f64, faces: Vec<u32>, z: f64| DimensionRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            value,
+            unit: "mm".to_string(),
+            label: if kind == "length" {
+                format!("L {value:.2}")
+            } else {
+                format!("\u{00D8}{value:.2}")
+            },
+            entities: faces,
+            anchor: [57.0, 0.0, z],
+            direction: if kind == "length" {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            },
+            axis: Some([0.0, 0.0, 1.0]),
+            pid: None,
+            datum: None,
+        };
+        let short = 2.00104;
+        let rows = vec![
+            rec("d0", "diameter", 114.0, vec![108], 77.0),
+            rec("d1", "length", short, vec![108], 76.0 + 0.5 * short),
+            rec("d2", "diameter", 114.0, vec![117], 40.0),
+            rec("d3", "length", 75.0, vec![117], 38.5),
+        ];
+        let out = merge_coaxial_walls(rows, crate::units::LengthUnit::Millimetre);
+        let lens: Vec<&DimensionRecord> = out.iter().filter(|d| d.kind == "length").collect();
+        assert_eq!(lens.len(), 1, "one wall: {out:?}");
+        assert!((lens[0].value - 77.00104).abs() < 1e-9, "{:?}", lens[0]);
+        assert_eq!(lens[0].label, "L 77.00", "the label prints the value");
     }
 }

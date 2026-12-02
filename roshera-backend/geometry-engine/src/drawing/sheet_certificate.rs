@@ -1259,6 +1259,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 None => dimension_live_check(&dim.pid, dim.value, &live_by_pid),
             };
             dimension_ink_check(model, dim, edit, &ink, &mut live);
+            label_number_check(dim, drawing.document_unit, &mut live);
             counted_members_check(dim, &live_members, &mut live);
             facts.push(SheetFact {
                 kind: SheetFactKind::Dimension,
@@ -1766,6 +1767,68 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     }
 }
 
+/// The number a linear or size dimension PRINTS must be the value it
+/// carries, to the precision the document unit prints at: the
+/// re-measurement checks the value, and a reader reads the label. A label
+/// printing another number makes the fact `stale`, naming both. (CADGenBench
+/// 125's sheet printed "76.96" over a length of 77; the fact read
+/// consistent.) Kinds whose label states something else -- a chamfer's
+/// "0.5 × 45°", a hole callout, an angle -- are not read here.
+fn label_number_check(
+    dim: &super::dimensioning::Dimension2d,
+    unit: crate::units::LengthUnit,
+    live: &mut LiveCheck,
+) {
+    if !matches!(
+        dim.kind.as_str(),
+        "length" | "extent" | "position" | "location" | "pitch" | "diameter" | "radius"
+    ) {
+        return;
+    }
+    let Some(shown) = printed_number(&dim.label) else {
+        return;
+    };
+    let carried = dim.value / unit.per_mm();
+    let places = i32::try_from(unit.precision()).unwrap_or(i32::MAX);
+    let slack = 0.5 * 10f64.powi(-places) + 1e-9 * carried.abs().max(1.0);
+    if (shown - carried).abs() <= slack {
+        return;
+    }
+    if live.verdict == SheetVerdict::Consistent {
+        live.verdict = SheetVerdict::Stale;
+    }
+    let note = format!(
+        "the sheet prints {}, the dimension carries {}",
+        dim.label,
+        unit.format_len_bare(dim.value)
+    );
+    live.detail = Some(match live.detail.take() {
+        Some(d) => format!("{d}; {note}"),
+        None => note,
+    });
+}
+
+/// The number a dimension label prints: past a count ("4× ") and any symbol
+/// or axis letter in front ("Ø", "R", "X "), the first number.
+fn printed_number(label: &str) -> Option<f64> {
+    let times = '\u{00D7}';
+    let rest = match label.find(times) {
+        Some(i)
+            if !label[..i].trim().is_empty()
+                && label[..i].trim().chars().all(|c| c.is_ascii_digit()) =>
+        {
+            &label[i + times.len_utf8()..]
+        }
+        _ => label,
+    };
+    let start = rest.find(|c: char| c.is_ascii_digit())?;
+    let number: String = rest[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    number.trim_end_matches('.').parse().ok()
+}
+
 /// The INK check of a dimension's authored content, written into `live`.
 ///
 /// The measured value is checked by [`dimension_live_check`]; this checks
@@ -1915,6 +1978,88 @@ mod tests {
                 name: "part corner".to_string(),
                 origin,
             }),
+        }
+    }
+
+    /// What a dimension PRINTS is what it carries. CADGenBench 125's sheet
+    /// printed "76.96" over a length of 77 (a label scaled from a rounded
+    /// number), and the fact read consistent: the certificate re-measured
+    /// the value and never read the label. A printed number that is not the
+    /// value to the unit's printed precision makes the fact stale, naming
+    /// both; a count, a symbol or an axis letter in front of the number is
+    /// read past, and kinds whose label states something else (a chamfer, a
+    /// hole callout) are not read.
+    ///
+    /// Mutations: never compare -> the 76.96 fact stays consistent -> RED;
+    /// read the count instead of the number -> "4× R5" reads 4 -> RED.
+    #[test]
+    fn a_dimension_prints_the_value_it_carries() {
+        use crate::units::LengthUnit;
+        let consistent = || LiveCheck {
+            measured: Some(77.0),
+            deviation: Some(0.0),
+            verdict: SheetVerdict::Consistent,
+            detail: None,
+        };
+        let dim = |kind: &str, label: &str, value: f64| {
+            let mut d = auto_dimension_stub();
+            d.kind = kind.to_string();
+            d.label = label.to_string();
+            d.value = value;
+            d
+        };
+        let mm = LengthUnit::Millimetre;
+
+        let mut live = consistent();
+        label_number_check(&dim("length", "76.96", 77.0), mm, &mut live);
+        assert_eq!(live.verdict, SheetVerdict::Stale, "{live:?}");
+        let why = live.detail.unwrap_or_default();
+        assert!(why.contains("76.96") && why.contains("77"), "{why}");
+
+        for (kind, label, value) in [
+            ("length", "77", 76.996),
+            ("radius", "4\u{00D7} R5", 5.0),
+            ("diameter", "\u{00D8}114", 114.0),
+            ("position", "X 75", 75.0),
+            ("pitch", "3\u{00D7} 25 (=75)", 25.0),
+            ("chamfer", "0.5 \u{00D7} 45\u{00B0}", 0.5),
+        ] {
+            let mut live = consistent();
+            label_number_check(&dim(kind, label, value), mm, &mut live);
+            assert_eq!(
+                live.verdict,
+                SheetVerdict::Consistent,
+                "{kind} {label}: {live:?}"
+            );
+        }
+        let mut live = consistent();
+        label_number_check(&dim("radius", "4\u{00D7} R5", 4.0), mm, &mut live);
+        assert_eq!(live.verdict, SheetVerdict::Stale, "R5 is not 4: {live:?}");
+        // In inches the number is the value converted, to the inch's places.
+        let mut live = consistent();
+        label_number_check(&dim("length", "1.000", 25.4), LengthUnit::Inch, &mut live);
+        assert_eq!(live.verdict, SheetVerdict::Consistent, "{live:?}");
+    }
+
+    fn auto_dimension_stub() -> crate::drawing::dimensioning::Dimension2d {
+        crate::drawing::dimensioning::Dimension2d {
+            id: "d0".to_string(),
+            kind: "length".to_string(),
+            value: 0.0,
+            unit: "mm".to_string(),
+            label: String::new(),
+            a: [0.0, 0.0],
+            b: [0.0, 0.0],
+            entities: Vec::new(),
+            axis3: None,
+            dir3: None,
+            pid: None,
+            datum: None,
+            tolerance: None,
+            key: None,
+            members: Vec::new(),
+            member_points: Vec::new(),
+            chain_from: None,
         }
     }
 

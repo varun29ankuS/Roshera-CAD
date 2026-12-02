@@ -428,6 +428,9 @@ fn plain_cylinder_rounds_stated_by_their_radius_are_exempt() {
     let v = verdict(&m, part, &sheet);
     assert!(v.all_located(), "no corner is owed a position: {v:?}");
     assert_eq!(v.blends_exempt, 4, "the four corners are exempt: {v:?}");
+    let mut named = corners.clone();
+    named.sort_unstable();
+    assert_eq!(v.blend_faces, named, "the exempt corners are named: {v:?}");
 }
 
 /// A chamfered edge's face is square to no axis: listed `not_covered` --

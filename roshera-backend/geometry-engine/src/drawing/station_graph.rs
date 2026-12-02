@@ -82,6 +82,9 @@ pub struct StationCompleteness {
     pub off_station: Vec<OffStation>,
     /// Blend faces exempt from location (located by the faces they join).
     pub blends_exempt: usize,
+    /// Those faces, by id: what a reader checks an exemption against.
+    #[serde(default)]
+    pub blend_faces: Vec<u32>,
     /// The origin is the box minimum, not a datum of the part.
     pub synthetic_origin: bool,
     /// The verdict in words, one line per axis, then one for faces not
@@ -175,6 +178,25 @@ pub struct AxisCompleteness {
     pub missing: Vec<MissingStations>,
     /// Each stated dimension that closes a cycle.
     pub redundant: Vec<RedundantCycle>,
+    /// Every join the verdict rests on: which two stations each dimension
+    /// (or tangent tie) joins, and how it was resolved -- so a "located" can
+    /// be audited, not taken on trust.
+    #[serde(default)]
+    pub joins: Vec<StationJoin>,
+}
+
+/// One edge of an axis's graph, as the verdict used it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StationJoin {
+    /// The dimension's id, or what else joined the two ("diameter (tangent
+    /// tie)", "hole table A1").
+    pub source: String,
+    /// The two stations' offsets from the origin (mm).
+    pub offsets: [f64; 2],
+    /// How the dimension resolved: "own faces", "from a box end", "from
+    /// another station", "past a blend", "extent", "pitch", "hole table",
+    /// "tangent tie".
+    pub how: String,
 }
 
 /// A group of stations nothing on the sheet ties to the origin.
@@ -238,6 +260,8 @@ struct Edge {
     source: String,
     /// A statement on the sheet; `false` for a tangent's tie to its axis.
     stated: bool,
+    /// How it was resolved (see [`StationJoin::how`]).
+    how: &'static str,
 }
 
 /// What each face of the part is, for the station graph.
@@ -690,6 +714,7 @@ pub fn station_completeness(
                     b: j,
                     source: "diameter (tangent tie)".to_string(),
                     stated: false,
+                    how: "tangent tie",
                 });
             }
         }
@@ -737,6 +762,7 @@ pub fn station_completeness(
                         source: d.id.clone(),
                         // The callout states the pitch once.
                         stated: n == 0,
+                        how: "pitch",
                     });
                 }
                 continue;
@@ -750,6 +776,7 @@ pub fn station_completeness(
                     b: j,
                     source: d.id.clone(),
                     stated: true,
+                    how,
                 });
                 if let Some((ends, (scale, shift))) = drawn {
                     let (pi, pj) = (
@@ -818,6 +845,7 @@ pub fn station_completeness(
                         b: i,
                         source: format!("hole table {}", site.tag),
                         stated: true,
+                        how: "hole table",
                     });
                 }
             }
@@ -881,6 +909,14 @@ pub fn station_completeness(
             .enumerate()
             .filter(|(i, s)| !s.synthetic && all.find(*i) == root)
             .count();
+        let joins = edges[k]
+            .iter()
+            .map(|e| StationJoin {
+                source: e.source.clone(),
+                offsets: [st.st[e.a].offset - origin_at, st.st[e.b].offset - origin_at],
+                how: e.how.to_string(),
+            })
+            .collect();
         per_axis.push(AxisCompleteness {
             axis: AXES[k].to_string(),
             stations: real,
@@ -889,6 +925,7 @@ pub fn station_completeness(
             rank: n - groups.len(),
             missing,
             redundant,
+            joins,
         });
     }
 
@@ -898,12 +935,18 @@ pub fn station_completeness(
         .map(|(f, _)| *f)
         .collect();
     let summary = summarise(&per_axis, &not_covered);
+    let blend_faces: Vec<u32> = role
+        .iter()
+        .filter(|(_, r)| **r == FaceRole::Blend)
+        .map(|(f, _)| *f)
+        .collect();
     Some(StationCompleteness {
         per_axis,
         not_covered,
         unresolved,
         off_station,
-        blends_exempt: role.values().filter(|r| **r == FaceRole::Blend).count(),
+        blends_exempt: blend_faces.len(),
+        blend_faces,
         synthetic_origin: true,
         summary,
     })

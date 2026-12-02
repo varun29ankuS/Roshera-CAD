@@ -16,6 +16,12 @@ when:
 - a reference the sheet states, or locates through a chain, has no end on such
   a face (the graph does not cry wolf): the CONTROL.
 
+A reference the sheet does not locate and the graph does not ask for is
+sorted by its ends: an end on a blend the graph exempts (amendment 1) or on a
+face no axis station covers is the graph being BLIND there, an honest gap of
+its own; both ends on located stations means the graph and score_marks.py
+DISAGREE, and one of the two is wrong.
+
 Faces, not offsets, are compared: the certificate works in the sheet's frame
 (a squared or turned part), the marks in the model's, and face ids are the
 same in both. The comparison is meaningful only where our face numbering is
@@ -69,7 +75,15 @@ def main():
     with open(scored_path, encoding="utf-8") as f:
         scored = json.load(f)[label]
 
-    totals = {"asked": 0, "not_asked": 0, "control_ok": 0, "control_flagged": 0}
+    totals = {
+        "asked": 0,
+        "not_asked": 0,
+        "blind_blend": 0,
+        "blind_not_covered": 0,
+        "disagree": 0,
+        "control_ok": 0,
+        "control_flagged": 0,
+    }
     rows = {}
     for pid in PARTS:
         summary_path = os.path.join(run, pid, "summary.json")
@@ -87,20 +101,30 @@ def main():
                 missing_faces.update(group["faces"])
         with open(os.path.join(HERE, "refs", "marks", f"{pid}.json"), encoding="utf-8") as f:
             marks = {m["ref_index"]: m for m in json.load(f)["marks"]}
-        part = {"asked": [], "not_asked": [], "control_ok": [], "control_flagged": []}
+        blends = set(sc.get("blend_faces", []))
+        uncovered = set(sc.get("not_covered", []))
+        part = {k: [] for k in totals}
         for m in scored[pid]["marks"]:
             if m["confidence"] not in ("sure", "likely"):
                 continue
             mark = marks[m["ref_index"]]
-            flagged = any(
-                any(faces & missing_faces for faces in ends) for ends in mark_ends(mark)
-            )
+            instances = mark_ends(mark)
+            flagged = any(any(faces & missing_faces for faces in ends) for ends in instances)
             located = m.get("face_found") or any(i.get("derivable") for i in m.get("instances", []))
             tag = f"{m['ref_index']}:{m['ref_value']}"
             if located:
                 part["control_flagged" if flagged else "control_ok"].append(tag)
+            elif flagged:
+                part["asked"].append(tag)
             else:
-                part["asked" if flagged else "not_asked"].append(tag)
+                part["not_asked"].append(tag)
+                ends = [faces for inst in instances for faces in inst]
+                if any(faces and faces <= blends for faces in ends):
+                    part["blind_blend"].append(tag)
+                elif any(not faces or faces <= uncovered for faces in ends):
+                    part["blind_not_covered"].append(tag)
+                else:
+                    part["disagree"].append(tag)
         for k in totals:
             totals[k] += len(part[k])
         rows[pid] = {
@@ -132,6 +156,16 @@ def main():
         f"RECALL: the graph asks for {totals['asked']}/{unlocated} references the sheet does not locate"
         + (f" ({100 * totals['asked'] / unlocated:.0f}%)" if unlocated else "")
     )
+    print(
+        f"  not asked: {totals['blind_blend']} end on an exempt blend, "
+        f"{totals['blind_not_covered']} end on a face no station covers, "
+        f"{totals['disagree']} both ends located (the graph and score_marks disagree)"
+    )
+    for pid in PARTS:
+        r = rows.get(pid) or {}
+        for k in ("blind_blend", "blind_not_covered", "disagree"):
+            if r.get(k):
+                print(f"    {pid} {k}: {', '.join(r[k])}")
     print(
         f"CONTROL: {totals['control_ok']}/{located} located references have no end flagged"
         + (f" ({100 * totals['control_ok'] / located:.0f}%)" if located else "")
