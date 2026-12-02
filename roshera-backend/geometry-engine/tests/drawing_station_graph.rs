@@ -48,13 +48,19 @@ fn line(m: &mut BRepModel, a: (f64, f64), b: (f64, f64)) -> u32 {
 /// x in [25, 40], y in [10, 20] cut away. Planes: x = 0, 25, 40; y = 0, 10,
 /// 20; z = 0, 10.
 fn l_block() -> (BRepModel, SolidId) {
+    l_block_at(25.0, 10.0)
+}
+
+/// The L block with its inside corner at (`cx`, `cy`): the same faces, by
+/// the same ids, wherever the corner is.
+fn l_block_at(cx: f64, cy: f64) -> (BRepModel, SolidId) {
     let mut m = BRepModel::new();
     let pts = [
         (0.0, 0.0),
         (40.0, 0.0),
-        (40.0, 10.0),
-        (25.0, 10.0),
-        (25.0, 20.0),
+        (40.0, cy),
+        (cx, cy),
+        (cx, 20.0),
         (0.0, 20.0),
     ];
     let edges: Vec<u32> = (0..pts.len())
@@ -364,7 +370,7 @@ fn rounds_stated_by_their_radius_are_exempt() {
 fn plain_cylinder_rounds_stated_by_their_radius_are_exempt() {
     use geometry_engine::primitives::curve::{Arc, Curve};
     let mut m = BRepModel::new();
-    let mut arc = |m: &mut BRepModel, c: (f64, f64), start_deg: f64| -> u32 {
+    let arc = |m: &mut BRepModel, c: (f64, f64), start_deg: f64| -> u32 {
         let curve = Arc::new(
             Point3::new(c.0, c.1, 0.0),
             Vector3::Z,
@@ -600,4 +606,119 @@ fn a_dimension_drawn_off_its_plane_is_reported() {
         off.all_located(),
         "an off-station dimension still locates: {off:?}"
     );
+}
+
+/// The dimensions of the automatic sheet that the station graph owed
+/// (spec step 3): measured from the part's end, `datum.kind == "station"`.
+fn owed(sheet: &Drawing) -> Vec<Dimension2d> {
+    sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .filter(|d| d.datum.as_ref().is_some_and(|x| x.kind == "station"))
+        .cloned()
+        .collect()
+}
+
+/// Step 3: the automatic sheet states what the station graph owes. The L
+/// block's table locates neither the wall at x = 25 nor the step at y = 10
+/// (it holds the box's extents and nothing between); the sheet now carries
+/// one length from the part's end to each -- 25 along X, 10 along Y, each
+/// naming its face and the face at the end -- and its certificate finds
+/// every station on every axis located, each owed length re-measured on the
+/// live model and consistent, closing no cycle. RED before step 3: the
+/// automatic sheet left both unlocated.
+///
+/// Mutation: owe nothing -> the sheet carries no owed length, X and Y
+/// missing -> RED.
+#[test]
+fn the_automatic_sheet_states_what_the_station_graph_owes() {
+    let (m, part) = l_block();
+    let sheet = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("auto sheet");
+    let mut values: Vec<(String, f64, Vec<u32>)> = owed(&sheet)
+        .iter()
+        .map(|d| {
+            let k = d
+                .dir3
+                .map_or(9, |v| (0..3).find(|&i| v[i].abs() > 0.5).unwrap_or(9));
+            (
+                ["X", "Y", "Z"].get(k).unwrap_or(&"?").to_string(),
+                d.value,
+                d.entities.clone(),
+            )
+        })
+        .collect();
+    values.sort_by(|a, b| a.0.cmp(&b.0));
+    let (wall, x0) = (plane_face(&m, part, 0, 25.0), plane_face(&m, part, 0, 0.0));
+    let (step, y0) = (plane_face(&m, part, 1, 10.0), plane_face(&m, part, 1, 0.0));
+    assert_eq!(
+        values,
+        vec![
+            ("X".to_string(), 25.0, vec![wall, x0]),
+            ("Y".to_string(), 10.0, vec![step, y0]),
+        ],
+        "one length from the end to the wall and one to the step"
+    );
+
+    let cert = geometry_engine::drawing::sheet_certificate::certify_drawing(&m, &sheet);
+    let stations = cert.station_completeness.clone().expect("station graph");
+    assert!(stations.all_located(), "{:?}", stations.summary);
+    for a in &stations.per_axis {
+        assert!(a.redundant.is_empty(), "{} closes no cycle: {a:?}", a.axis);
+    }
+    let owed_facts: Vec<_> = cert
+        .facts
+        .iter()
+        .filter(|f| f.datum.as_ref().is_some_and(|d| d.kind == "station"))
+        .collect();
+    assert_eq!(owed_facts.len(), 2, "{owed_facts:?}");
+    for f in owed_facts {
+        assert_eq!(
+            f.live.verdict,
+            geometry_engine::drawing::sheet_certificate::SheetVerdict::Consistent,
+            "{f:?}"
+        );
+    }
+    assert!(cert.sound, "{:?}", cert.counts);
+}
+
+/// An owed length is re-measured between its faces on the LIVE model, not
+/// looked up in a table: the L block's sheet, certified against the same
+/// block with its corner moved to (22, 12), reads its 25 and 10 stale with
+/// the live 22 and 12 -- and the sheet unsound.
+///
+/// Mutation: certify an owed length as consistent without re-measuring ->
+/// RED.
+#[test]
+fn an_owed_length_is_remeasured_on_the_live_model() {
+    let (m, part) = l_block();
+    let sheet = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("auto sheet");
+    let (moved, moved_part) = l_block_at(22.0, 12.0);
+    assert_eq!(moved_part, part, "fixture: the same solid id");
+    assert_eq!(
+        plane_face(&moved, moved_part, 0, 22.0),
+        plane_face(&m, part, 0, 25.0),
+        "fixture: the wall keeps its face id"
+    );
+    let cert = geometry_engine::drawing::sheet_certificate::certify_drawing(&moved, &sheet);
+    let mut live: Vec<(f64, Option<f64>, String)> = cert
+        .facts
+        .iter()
+        .filter(|f| f.datum.as_ref().is_some_and(|d| d.kind == "station"))
+        .map(|f| {
+            (
+                f.value.unwrap_or(0.0),
+                f.live.measured,
+                format!("{:?}", f.live.verdict),
+            )
+        })
+        .collect();
+    live.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(live[0].0, 10.0);
+    assert!((live[0].1.unwrap_or(0.0) - 12.0).abs() < 1e-9, "{live:?}");
+    assert_eq!(live[1].0, 25.0);
+    assert!((live[1].1.unwrap_or(0.0) - 22.0).abs() < 1e-9, "{live:?}");
+    assert!(live.iter().all(|l| l.2 == "Stale"), "{live:?}");
+    assert!(!cert.sound, "a stale owed length makes the sheet unsound");
 }

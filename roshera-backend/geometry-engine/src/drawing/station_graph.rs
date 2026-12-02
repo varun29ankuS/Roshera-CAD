@@ -36,18 +36,27 @@
 //! station can locate (an angled plane, an off-axis cylinder, a free-form
 //! face) are listed in `not_covered`: this check never claims them complete.
 //!
-//! The diagnostic is read-only (spec step 1): it does not change `complete`.
+//! **Owed dimensions** (spec step 3): `owed_dimensions` states one length
+//! per MISSING group, from the box-minimum datum to the group's plane nearest
+//! that datum (else its feature axis). These are `kind = "length"` records with
+//! datum kind `STATION_DATUM`. The automatic sheet adds them to its
+//! dimension table, so they are drawn and owed like any other dimension. The
+//! certificate re-measures each one on the live model (`remeasure_owed`).
+//!
+//! The verdict still does not change `complete` (that is step 3b).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use super::dimensioning::Dimension2d;
+use super::hole_features::HoleStack;
 use super::types::{Drawing, ProjectionType};
 use crate::math::Point3;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::readable::adjacency::{attributed_adjacency_graph, FaceGeometry};
+use crate::readable::DimensionRecord;
 
 const AXES: [&str; 3] = ["X", "Y", "Z"];
 
@@ -240,9 +249,33 @@ pub struct OffStation {
 struct Station {
     offset: f64,
     faces: BTreeSet<u32>,
+    /// The planes square to the axis at this station.
+    planes: BTreeSet<u32>,
+    /// The faces whose own axis (or centre) is this station.
+    centres: BTreeSet<u32>,
     box_end: Option<BoxEnd>,
     /// No face is at this station: a box end alone.
     synthetic: bool,
+}
+
+impl Station {
+    /// The face a dimension to this station names: a plane before a feature
+    /// axis (a tangent line alone names none -- its axis is the statement).
+    fn named_face(&self) -> Option<u32> {
+        self.planes
+            .iter()
+            .next()
+            .or_else(|| self.centres.iter().next())
+            .copied()
+    }
+}
+
+/// What puts a face at a station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Plane,
+    Centre,
+    Tangent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,20 +351,37 @@ struct AxisStations {
 }
 
 impl AxisStations {
-    fn build(mut raw: Vec<(f64, u32)>, merge: f64, box_lo: f64, box_hi: f64, end_tol: f64) -> Self {
+    fn build(
+        mut raw: Vec<(f64, u32, At)>,
+        merge: f64,
+        box_lo: f64,
+        box_hi: f64,
+        end_tol: f64,
+    ) -> Self {
         raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut st: Vec<Station> = Vec::new();
-        for (offset, face) in raw {
-            match st.last_mut() {
-                Some(last) if offset - last.offset <= merge => {
-                    last.faces.insert(face);
-                }
-                _ => st.push(Station {
+        for (offset, face, at) in raw {
+            if !st.last().is_some_and(|last| offset - last.offset <= merge) {
+                st.push(Station {
                     offset,
-                    faces: BTreeSet::from([face]),
+                    faces: BTreeSet::new(),
+                    planes: BTreeSet::new(),
+                    centres: BTreeSet::new(),
                     box_end: None,
                     synthetic: false,
-                }),
+                });
+            }
+            if let Some(last) = st.last_mut() {
+                last.faces.insert(face);
+                match at {
+                    At::Plane => {
+                        last.planes.insert(face);
+                    }
+                    At::Centre => {
+                        last.centres.insert(face);
+                    }
+                    At::Tangent => {}
+                }
             }
         }
         for (end, which) in [(box_lo, BoxEnd::Min), (box_hi, BoxEnd::Max)] {
@@ -340,6 +390,8 @@ impl AxisStations {
                 None => st.push(Station {
                     offset: end,
                     faces: BTreeSet::new(),
+                    planes: BTreeSet::new(),
+                    centres: BTreeSet::new(),
                     box_end: Some(which),
                     synthetic: true,
                 }),
@@ -387,25 +439,87 @@ fn view_axis(projection: ProjectionType, k: usize, u: [f64; 2]) -> Option<(f64, 
     Some((scale, p0[0] * u[0] + p0[1] * u[1]))
 }
 
-/// The drawn ends of `d` along its own direction, with the map from axis
-/// offsets to that coordinate. `None` when the view does not draw the axis
-/// at true length along the dimension.
+/// The drawn ends `a`, `b` of a dimension in a view, along its own
+/// direction, with the map from axis offsets to that coordinate. `None` when
+/// the view does not draw the axis at true length along the dimension.
 fn drawn_along(
-    d: &Dimension2d,
+    a: [f64; 2],
+    b: [f64; 2],
     projection: ProjectionType,
     k: usize,
 ) -> Option<([f64; 2], (f64, f64))> {
-    let (dx, dy) = (d.b[0] - d.a[0], d.b[1] - d.a[1]);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx.hypot(dy);
     if len < 1e-12 {
         return None;
     }
     let u = [dx / len, dy / len];
     let map = view_axis(projection, k, u)?;
-    Some((
-        [d.a[0] * u[0] + d.a[1] * u[1], d.b[0] * u[0] + d.b[1] * u[1]],
-        map,
-    ))
+    Some(([a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]], map))
+}
+
+/// Where a statement is drawn: what breaks ties between equally good
+/// station pairs, and what a dimension drawn off its stations is reported
+/// against.
+#[derive(Debug, Clone, Copy)]
+enum Drawn {
+    /// On the sheet: its two ends in a view.
+    View(ProjectionType, [f64; 2], [f64; 2]),
+    /// In the dimension table: a row's two ends in the model,
+    /// `anchor -/+ direction * value / 2` ([`super::dimensioning`]).
+    Model([f64; 3], [f64; 3]),
+}
+
+/// One linear statement: a dimension on the sheet, or a row of the
+/// dimension table the sheet is made from.
+struct Statement<'a> {
+    id: &'a str,
+    kind: &'a str,
+    label: &'a str,
+    value: f64,
+    entities: &'a [u32],
+    dir3: Option<[f64; 3]>,
+    drawn: Drawn,
+}
+
+impl<'a> Statement<'a> {
+    fn of_dimension(d: &'a Dimension2d, projection: ProjectionType) -> Self {
+        Self {
+            id: &d.id,
+            kind: &d.kind,
+            label: &d.label,
+            value: d.value,
+            entities: &d.entities,
+            dir3: d.dir3,
+            drawn: Drawn::View(projection, d.a, d.b),
+        }
+    }
+
+    fn of_record(r: &'a DimensionRecord) -> Self {
+        let h = 0.5 * r.value;
+        let (c, u) = (r.anchor, r.direction);
+        Self {
+            id: &r.id,
+            kind: &r.kind,
+            label: &r.label,
+            value: r.value,
+            entities: &r.entities,
+            dir3: Some(r.direction),
+            drawn: Drawn::Model(
+                [c[0] - u[0] * h, c[1] - u[1] * h, c[2] - u[2] * h],
+                [c[0] + u[0] * h, c[1] + u[1] * h, c[2] + u[2] * h],
+            ),
+        }
+    }
+
+    /// The drawn ends along axis `k`, with the map from axis offsets to
+    /// that coordinate.
+    fn drawn_along(&self, k: usize) -> Option<([f64; 2], (f64, f64))> {
+        match self.drawn {
+            Drawn::View(projection, a, b) => drawn_along(a, b, projection, k),
+            Drawn::Model(p, q) => Some(([p[k], q[k]], (1.0, 0.0))),
+        }
+    }
 }
 
 /// Inputs every axis shares.
@@ -420,7 +534,7 @@ struct Part {
 /// it does not resolve.
 fn resolve(
     part: &Part,
-    d: &Dimension2d,
+    d: &Statement,
     k: usize,
     st: &AxisStations,
     drawn: Option<([f64; 2], (f64, f64))>,
@@ -461,7 +575,7 @@ fn resolve(
         .map(|(i, _)| i)
         .collect();
     let mut ends = own.clone();
-    for f in &d.entities {
+    for f in d.entities {
         if let Some((lo, hi)) = part.face_box.get(f) {
             for e in [lo[k], hi[k]] {
                 if let Some(j) = st.nearest(e, part.tol) {
@@ -498,7 +612,7 @@ fn resolve(
         // high, not its trimmed face's 16.5).
         let reach = (0.25 * value).clamp(1.0, 6.0);
         let mut near: BTreeSet<usize> = BTreeSet::new();
-        for f in &d.entities {
+        for f in d.entities {
             if let Some((lo, hi)) = part.face_box.get(f) {
                 for (i, &o) in offs.iter().enumerate() {
                     if (lo[k] - reach - tol..=lo[k] + tol).contains(&o)
@@ -530,7 +644,7 @@ fn resolve(
         };
         return Ok((i, j, how));
     }
-    if matches!(d.kind.as_str(), "position" | "location") && own.is_empty() {
+    if matches!(d.kind, "position" | "location") && own.is_empty() {
         return Err(format!(
             "positions a face with no station on {} (a blend, or off-axis)",
             AXES[k]
@@ -542,48 +656,49 @@ fn resolve(
     ))
 }
 
-/// The station graph of `drawing`, a sheet of `solid`. `None` when the solid
-/// has no exact box (no geometry).
-pub fn station_completeness(
-    model: &BRepModel,
-    solid: SolidId,
-    drawing: &Drawing,
-) -> Option<StationCompleteness> {
+/// Which faces the statements locate, name as a chamfer, or size as a blend:
+/// what decides a face's role before any station is joined.
+#[derive(Default)]
+struct Named {
+    locating: HashSet<u32>,
+    chamfered: HashSet<u32>,
+    sized_as_blend: HashSet<u32>,
+}
+
+impl Named {
+    fn note(&mut self, kind: &str, entities: &[u32]) {
+        if LINEAR.contains(&kind) || kind == "pcd" {
+            self.locating.extend(entities.iter().copied());
+        }
+        if kind == "chamfer" {
+            self.chamfered.extend(entities.iter().copied());
+        }
+        if kind == "radius" || super::dimensioning::is_blend_callout(kind) {
+            self.sized_as_blend.extend(entities.iter().copied());
+        }
+    }
+}
+
+/// What the face graph gives before any statement: each face's role and,
+/// per axis, its stations and the ties of cylinder tangents to their axes.
+struct Stations {
+    axes: Vec<AxisStations>,
+    part: Part,
+    role: BTreeMap<u32, FaceRole>,
+    /// (axis, axis offset, tangent offset).
+    ties: Vec<(usize, f64, f64)>,
+    /// The principal axis each cylinder face's own axis lies along.
+    cylinder_axis: HashMap<u32, usize>,
+}
+
+/// The stations of `solid`, its faces' roles decided by `named`. `None` when
+/// the solid has no exact box (no geometry).
+fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stations> {
     let (box_lo, box_hi) = crate::readable::dimensions::solid_exact_box(model, solid)?;
     let tol = model.tolerance().distance().max(1e-9);
     let aag = attributed_adjacency_graph(model, solid);
-
-    // The dimensions, each once (a dimension may be drawn in several views),
-    // with the projection of the first view that draws it.
-    let mut dims: Vec<(&Dimension2d, ProjectionType)> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for view in &drawing.views {
-        for d in &view.dimensions {
-            if seen.insert(d.id.as_str()) {
-                dims.push((d, view.projection));
-            }
-        }
-    }
-
-    // Which faces some dimension locates, which a chamfer callout names, and
-    // which a radius or blend callout sizes.
-    let mut locating: HashSet<u32> = HashSet::new();
-    let mut chamfered: HashSet<u32> = HashSet::new();
-    let mut sized_as_blend: HashSet<u32> = HashSet::new();
-    for (d, _) in &dims {
-        if LINEAR.contains(&d.kind.as_str()) || matches!(d.kind.as_str(), "pcd") {
-            locating.extend(d.entities.iter().copied());
-        }
-        if d.kind == "chamfer" {
-            chamfered.extend(d.entities.iter().copied());
-        }
-        if d.kind == "radius" || super::dimensioning::is_blend_callout(&d.kind) {
-            sized_as_blend.extend(d.entities.iter().copied());
-        }
-    }
-    for site in &drawing.hole_sites {
-        locating.extend(site.face_entities.iter().copied());
-    }
+    let (locating, chamfered, sized_as_blend) =
+        (&named.locating, &named.chamfered, &named.sized_as_blend);
 
     // How far round each cylinder goes (a blend covers less than half a turn).
     let mut coverage: HashMap<u32, f64> = HashMap::new();
@@ -594,13 +709,17 @@ pub fn station_completeness(
     }
 
     let mut face_box: HashMap<u32, ([f64; 3], [f64; 3])> = HashMap::new();
-    let mut raw: [Vec<(f64, u32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    // (axis, axis offset, tangent offset): a cylinder's tangent tied to its
-    // axis by the diameter.
+    let mut raw: [Vec<(f64, u32, At)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut ties: Vec<(usize, f64, f64)> = Vec::new();
     let mut role: BTreeMap<u32, FaceRole> = BTreeMap::new();
+    let mut cylinder_axis: HashMap<u32, usize> = HashMap::new();
     for node in &aag.nodes {
         let f = node.face;
+        if let FaceGeometry::Cylinder { axis, .. } = &node.geometry {
+            if let Some(a) = along(*axis, ALONG) {
+                cylinder_axis.insert(f, a);
+            }
+        }
         let Some(b) = crate::queries::region::face_world_box(model, f) else {
             role.insert(f, FaceRole::NotCovered);
             continue;
@@ -610,7 +729,7 @@ pub fn station_completeness(
         let r = match &node.geometry {
             FaceGeometry::Plane { origin, normal } => match along(*normal, SQUARE) {
                 Some(k) => {
-                    raw[k].push((origin[k], f));
+                    raw[k].push((origin[k], f, At::Plane));
                     FaceRole::Station
                 }
                 None if chamfered.contains(&f) => FaceRole::Chamfer,
@@ -628,13 +747,13 @@ pub fn station_completeness(
                         FaceRole::Blend
                     } else {
                         for k in (0..3).filter(|&k| k != a) {
-                            raw[k].push((origin[k], f));
+                            raw[k].push((origin[k], f, At::Centre));
                             // A drawing dimensions to a tangent line too (104:
                             // "50.6" to the top of a pipe), where the face
                             // reaches it.
                             for t in [origin[k] - radius, origin[k] + radius] {
                                 if (lo[k] - t).abs() <= 1e-6 || (hi[k] - t).abs() <= 1e-6 {
-                                    raw[k].push((t, f));
+                                    raw[k].push((t, f, At::Tangent));
                                     ties.push((k, origin[k], t));
                                 }
                             }
@@ -647,7 +766,7 @@ pub fn station_completeness(
                 None => FaceRole::NotCovered,
                 Some(a) => {
                     for k in (0..3).filter(|&k| k != a) {
-                        raw[k].push((apex[k], f));
+                        raw[k].push((apex[k], f, At::Centre));
                     }
                     FaceRole::Station
                 }
@@ -660,7 +779,7 @@ pub fn station_completeness(
                         None => FaceRole::NotCovered,
                         Some(a) => {
                             for k in (0..3).filter(|&k| k != a) {
-                                raw[k].push((center[k], f));
+                                raw[k].push((center[k], f, At::Centre));
                             }
                             FaceRole::Station
                         }
@@ -672,7 +791,7 @@ pub fn station_completeness(
                     FaceRole::Blend
                 } else {
                     for k in 0..3 {
-                        raw[k].push((center[k], f));
+                        raw[k].push((center[k], f, At::Centre));
                     }
                     FaceRole::Station
                 }
@@ -696,260 +815,628 @@ pub fn station_completeness(
     let axes: Vec<AxisStations> = (0..3)
         .map(|k| AxisStations::build(std::mem::take(&mut raw[k]), tol, box_lo[k], box_hi[k], 1e-6))
         .collect();
-    let part = Part {
-        face_box,
-        tol: tol.max(1e-6),
-    };
+    Some(Stations {
+        axes,
+        part: Part {
+            face_box,
+            tol: tol.max(1e-6),
+        },
+        role,
+        ties,
+        cylinder_axis,
+    })
+}
 
-    let mut edges: [Vec<Edge>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for &(k, axis_at, tangent_at) in &ties {
-        let st = &axes[k];
-        if let (Some(i), Some(j)) = (
-            st.nearest(axis_at, part.tol),
-            st.nearest(tangent_at, part.tol),
-        ) {
-            if i != j {
-                edges[k].push(Edge {
-                    a: i,
-                    b: j,
-                    source: "diameter (tangent tie)".to_string(),
-                    stated: false,
-                    how: "tangent tie",
+impl Stations {
+    /// The tangent ties: for connectivity, never statements.
+    fn tie_edges(&self) -> [Vec<Edge>; 3] {
+        let mut edges: [Vec<Edge>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for &(k, axis_at, tangent_at) in &self.ties {
+            let st = &self.axes[k];
+            if let (Some(i), Some(j)) = (
+                st.nearest(axis_at, self.part.tol),
+                st.nearest(tangent_at, self.part.tol),
+            ) {
+                if i != j {
+                    edges[k].push(Edge {
+                        a: i,
+                        b: j,
+                        source: "diameter (tangent tie)".to_string(),
+                        stated: false,
+                        how: "tangent tie",
+                    });
+                }
+            }
+        }
+        edges
+    }
+
+    /// Join the two stations of every linear statement; one that does not
+    /// resolve is listed with the reason. A dimension on the sheet drawn off
+    /// its stations is reported in `off_station`.
+    fn join(
+        &self,
+        statements: &[Statement],
+        edges: &mut [Vec<Edge>; 3],
+        unresolved: &mut Vec<UnresolvedDimension>,
+        off_station: &mut Vec<OffStation>,
+    ) {
+        let part = &self.part;
+        for d in statements {
+            if !LINEAR.contains(&d.kind) {
+                continue;
+            }
+            let Some(k) = d.dir3.and_then(|v| along(v, ALONG)) else {
+                unresolved.push(UnresolvedDimension {
+                    dimension: d.id.to_string(),
+                    label: d.label.to_string(),
+                    why: "measured along no principal axis".to_string(),
                 });
+                continue;
+            };
+            let st = &self.axes[k];
+            if d.kind == "pitch" {
+                // A pitch locates every member of its pattern (amendment 8):
+                // the members' axis stations, equally spaced, are one orbit.
+                let mut members: Vec<usize> = d
+                    .entities
+                    .iter()
+                    .filter_map(|f| {
+                        let (lo, hi) = part.face_box.get(f)?;
+                        st.nearest(0.5 * (lo[k] + hi[k]), part.tol.max(1e-6))
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                members.sort_by(|a, b| {
+                    st.st[*a]
+                        .offset
+                        .partial_cmp(&st.st[*b].offset)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if members.len() >= 2 {
+                    for (n, pair) in members.windows(2).enumerate() {
+                        edges[k].push(Edge {
+                            a: pair[0],
+                            b: pair[1],
+                            source: d.id.to_string(),
+                            // The callout states the pitch once.
+                            stated: n == 0,
+                            how: "pitch",
+                        });
+                    }
+                    continue;
+                }
+            }
+            let drawn = d.drawn_along(k);
+            match resolve(part, d, k, st, drawn) {
+                Ok((i, j, how)) => {
+                    edges[k].push(Edge {
+                        a: i,
+                        b: j,
+                        source: d.id.to_string(),
+                        stated: true,
+                        how,
+                    });
+                    // Only a sheet's drawn ends can be drawn off: a table
+                    // row's ends are where the row measures.
+                    let on_sheet = matches!(d.drawn, Drawn::View(..));
+                    if let (true, Some((ends, (scale, shift)))) = (on_sheet, drawn) {
+                        let (pi, pj) = (
+                            scale * st.st[i].offset + shift,
+                            scale * st.st[j].offset + shift,
+                        );
+                        let off = ((pi - ends[0]).abs().max((pj - ends[1]).abs()))
+                            .min((pi - ends[1]).abs().max((pj - ends[0]).abs()));
+                        if off > OFF_STATION && how != "from another station" {
+                            off_station.push(OffStation {
+                                dimension: d.id.to_string(),
+                                label: d.label.to_string(),
+                                drawn: ends,
+                                stations: [pi, pj],
+                            });
+                        }
+                    }
+                }
+                Err(why) => unresolved.push(UnresolvedDimension {
+                    dimension: d.id.to_string(),
+                    label: d.label.to_string(),
+                    why,
+                }),
             }
         }
     }
 
-    let mut unresolved = Vec::new();
-    let mut off_station = Vec::new();
-    for (d, projection) in &dims {
-        if !LINEAR.contains(&d.kind.as_str()) {
-            continue;
-        }
-        let Some(k) = d.dir3.and_then(|v| along(v, ALONG)) else {
-            unresolved.push(UnresolvedDimension {
-                dimension: d.id.clone(),
-                label: d.label.clone(),
-                why: "measured along no principal axis".to_string(),
-            });
-            continue;
-        };
-        let st = &axes[k];
-        if d.kind == "pitch" {
-            // A pitch locates every member of its pattern (amendment 8): the
-            // members' axis stations, equally spaced, are one orbit.
-            let mut members: Vec<usize> = d
-                .entities
-                .iter()
-                .filter_map(|f| {
-                    let (lo, hi) = part.face_box.get(f)?;
-                    st.nearest(0.5 * (lo[k] + hi[k]), part.tol.max(1e-6))
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            members.sort_by(|a, b| {
-                st.st[*a]
-                    .offset
-                    .partial_cmp(&st.st[*b].offset)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            if members.len() >= 2 {
-                for (n, pair) in members.windows(2).enumerate() {
-                    edges[k].push(Edge {
-                        a: pair[0],
-                        b: pair[1],
-                        source: d.id.clone(),
-                        // The callout states the pitch once.
-                        stated: n == 0,
-                        how: "pitch",
-                    });
-                }
+    /// Hole-table rows: the hole's axis joined to the table's datum along
+    /// both table axes, each row under its own convention (amendment 6). The
+    /// row's two offsets are tried on each axis square to the hole, either
+    /// sign, preferring a box end as the datum.
+    fn join_hole_sites(&self, drawing: &Drawing, edges: &mut [Vec<Edge>; 3]) {
+        let tol = self.part.tol.max(1e-6);
+        for site in &drawing.hole_sites {
+            let Some(c) = site.world_centre else {
                 continue;
-            }
-        }
-        let drawn = drawn_along(d, *projection, k);
-        match resolve(&part, d, k, st, drawn) {
-            Ok((i, j, how)) => {
-                edges[k].push(Edge {
-                    a: i,
-                    b: j,
-                    source: d.id.clone(),
-                    stated: true,
-                    how,
-                });
-                if let Some((ends, (scale, shift))) = drawn {
-                    let (pi, pj) = (
-                        scale * st.st[i].offset + shift,
-                        scale * st.st[j].offset + shift,
-                    );
-                    let off = ((pi - ends[0]).abs().max((pj - ends[1]).abs()))
-                        .min((pi - ends[1]).abs().max((pj - ends[0]).abs()));
-                    if off > OFF_STATION && how != "from another station" {
-                        off_station.push(OffStation {
-                            dimension: d.id.clone(),
-                            label: d.label.clone(),
-                            drawn: ends,
-                            stations: [pi, pj],
+            };
+            let Some(hole_axis) = site
+                .face_entities
+                .iter()
+                .find_map(|f| self.cylinder_axis.get(f).copied())
+            else {
+                continue;
+            };
+            for k in (0..3).filter(|&k| k != hole_axis) {
+                let st = &self.axes[k];
+                let Some(i) = st.nearest(c[k], tol) else {
+                    continue;
+                };
+                let mut best: Option<(bool, usize)> = None;
+                for v in [site.x_mm, site.y_mm] {
+                    for target in [c[k] - v, c[k] + v] {
+                        if let Some(j) = st.nearest(target, tol) {
+                            let on_box = st.st[j].box_end.is_some();
+                            if best.is_none_or(|(b_on_box, _)| on_box && !b_on_box) {
+                                best = Some((on_box, j));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, j)) = best {
+                    if j != i {
+                        edges[k].push(Edge {
+                            a: j,
+                            b: i,
+                            source: format!("hole table {}", site.tag),
+                            stated: true,
+                            how: "hole table",
                         });
                     }
                 }
             }
-            Err(why) => unresolved.push(UnresolvedDimension {
-                dimension: d.id.clone(),
-                label: d.label.clone(),
-                why,
-            }),
         }
     }
 
-    // Hole-table rows: the hole's axis joined to the table's datum along both
-    // table axes, each row under its own convention (amendment 6). The row's
-    // two offsets are tried on each axis square to the hole, either sign,
-    // preferring a box end as the datum.
-    for site in &drawing.hole_sites {
-        let Some(c) = site.world_centre else {
-            continue;
-        };
-        let Some(hole_axis) = site.face_entities.iter().find_map(|f| {
-            aag.nodes
-                .iter()
-                .find(|n| n.face == *f)
-                .and_then(|n| match &n.geometry {
-                    FaceGeometry::Cylinder { axis, .. } => along(*axis, ALONG),
-                    _ => None,
-                })
-        }) else {
-            continue;
-        };
-        for k in (0..3).filter(|&k| k != hole_axis) {
-            let st = &axes[k];
-            let Some(i) = st.nearest(c[k], part.tol.max(1e-6)) else {
+    /// A hole's callout (or its hole-table row) states the hole's depths along
+    /// its axis from the entry face, so the counterbore's floor and a flat
+    /// floor are located by it. A drill point's floor is a cone, not a station,
+    /// and a countersink states no axial length. Each pair of stations is
+    /// joined once: holes of one size share their floors' stations, and each
+    /// hole states its own depth, which closes no chain.
+    fn join_hole_depths(&self, stacks: &[&HoleStack], edges: &mut [Vec<Edge>; 3]) {
+        let tol = self.part.tol.max(1e-6);
+        let mut joined: HashSet<(usize, usize, usize)> = HashSet::new();
+        for s in stacks {
+            let Some(k) = along(s.axis, ALONG) else {
                 continue;
             };
-            let mut best: Option<(bool, usize)> = None;
-            for v in [site.x_mm, site.y_mm] {
-                for target in [c[k] - v, c[k] + v] {
-                    if let Some(j) = st.nearest(target, part.tol.max(1e-6)) {
-                        let on_box = st.st[j].box_end.is_some();
-                        if best.is_none_or(|(b_on_box, _)| on_box && !b_on_box) {
-                            best = Some((on_box, j));
-                        }
-                    }
-                }
+            let st = &self.axes[k];
+            let entry = s.entry_point[k];
+            let Some(i) = st.nearest(entry, tol) else {
+                continue;
+            };
+            let sign = s.axis[k].signum();
+            let mut depths: Vec<(f64, &str)> = Vec::new();
+            if let Some(cb) = &s.counterbore {
+                depths.push((cb.depth, "counterbore depth"));
             }
-            if let Some((_, j)) = best {
-                if j != i {
+            if let (false, Some(d), None) = (s.through, s.depth, s.drill_point_deg) {
+                depths.push((d, "depth"));
+            }
+            for (depth, what) in depths {
+                let Some(j) = st.nearest(entry + sign * depth, tol) else {
+                    continue;
+                };
+                if i != j && joined.insert((k, i.min(j), i.max(j))) {
                     edges[k].push(Edge {
-                        a: j,
-                        b: i,
-                        source: format!("hole table {}", site.tag),
+                        a: i,
+                        b: j,
+                        source: format!("hole {} {what}", s.drill_label),
                         stated: true,
-                        how: "hole table",
+                        how: "hole depth",
                     });
                 }
             }
         }
     }
 
-    let mut per_axis = Vec::with_capacity(3);
-    for k in 0..3 {
-        let st = &axes[k];
-        let n = st.st.len();
-        let mut all = Union::new(n);
-        for e in &edges[k] {
+    /// Per axis, every station's group, and the group of the origin (the box
+    /// minimum).
+    fn groups(&self, k: usize, edges: &[Edge]) -> (Union, usize, usize) {
+        let st = &self.axes[k];
+        let mut all = Union::new(st.st.len());
+        for e in edges {
             all.join(e.a, e.b);
-        }
-        // Redundancy counts only the sheet's own statements.
-        let mut stated = Union::new(n);
-        let mut tree: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
-        let mut redundant = Vec::new();
-        for e in edges[k].iter().filter(|e| e.stated) {
-            if stated.join(e.a, e.b) {
-                tree[e.a].push((e.b, e.source.clone()));
-                tree[e.b].push((e.a, e.source.clone()));
-            } else {
-                let mut dimensions = vec![e.source.clone()];
-                dimensions.extend(path(&tree, e.a, e.b));
-                redundant.push(RedundantCycle { dimensions });
-            }
         }
         let origin = st.box_end(BoxEnd::Min).unwrap_or(0);
         let root = all.find(origin);
-        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for i in 0..n {
-            let r = all.find(i);
-            groups.entry(r).or_default().push(i);
-        }
-        let origin_at = st.st.get(origin).map_or(0.0, |s| s.offset);
-        let mut missing = Vec::new();
-        for (r, members) in &groups {
-            if *r == root {
-                continue;
-            }
-            let faces: BTreeSet<u32> = members
-                .iter()
-                .flat_map(|&i| st.st[i].faces.iter().copied())
-                .collect();
-            if faces.is_empty() {
-                continue;
-            }
-            missing.push(MissingStations {
-                offsets: members
-                    .iter()
-                    .map(|&i| st.st[i].offset - origin_at)
-                    .collect(),
-                faces: faces.into_iter().collect(),
-            });
-        }
-        let real = st.st.iter().filter(|s| !s.synthetic).count();
-        let located = st
-            .st
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| !s.synthetic && all.find(*i) == root)
-            .count();
-        let joins = edges[k]
-            .iter()
-            .map(|e| StationJoin {
-                source: e.source.clone(),
-                offsets: [st.st[e.a].offset - origin_at, st.st[e.b].offset - origin_at],
-                how: e.how.to_string(),
-            })
-            .collect();
-        per_axis.push(AxisCompleteness {
-            axis: AXES[k].to_string(),
-            stations: real,
-            located,
-            components: groups.len(),
-            rank: n - groups.len(),
-            missing,
-            redundant,
-            joins,
-        });
+        (all, origin, root)
     }
 
-    let not_covered: Vec<u32> = role
+    /// The verdict, axis by axis, on the stations `edges` join.
+    fn verdict(
+        &self,
+        edges: &[Vec<Edge>; 3],
+        unresolved: Vec<UnresolvedDimension>,
+        off_station: Vec<OffStation>,
+    ) -> StationCompleteness {
+        let mut per_axis = Vec::with_capacity(3);
+        for k in 0..3 {
+            let st = &self.axes[k];
+            let n = st.st.len();
+            let (mut all, origin, root) = self.groups(k, &edges[k]);
+            // Redundancy counts only the sheet's own statements.
+            let mut stated = Union::new(n);
+            let mut tree: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
+            let mut redundant = Vec::new();
+            for e in edges[k].iter().filter(|e| e.stated) {
+                if stated.join(e.a, e.b) {
+                    tree[e.a].push((e.b, e.source.clone()));
+                    tree[e.b].push((e.a, e.source.clone()));
+                } else {
+                    let mut dimensions = vec![e.source.clone()];
+                    dimensions.extend(path(&tree, e.a, e.b));
+                    redundant.push(RedundantCycle { dimensions });
+                }
+            }
+            let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for i in 0..n {
+                let r = all.find(i);
+                groups.entry(r).or_default().push(i);
+            }
+            let origin_at = st.st.get(origin).map_or(0.0, |s| s.offset);
+            let mut missing = Vec::new();
+            for (r, members) in &groups {
+                if *r == root {
+                    continue;
+                }
+                let faces: BTreeSet<u32> = members
+                    .iter()
+                    .flat_map(|&i| st.st[i].faces.iter().copied())
+                    .collect();
+                if faces.is_empty() {
+                    continue;
+                }
+                missing.push(MissingStations {
+                    offsets: members
+                        .iter()
+                        .map(|&i| st.st[i].offset - origin_at)
+                        .collect(),
+                    faces: faces.into_iter().collect(),
+                });
+            }
+            let real = st.st.iter().filter(|s| !s.synthetic).count();
+            let located = st
+                .st
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| !s.synthetic && all.find(*i) == root)
+                .count();
+            let joins = edges[k]
+                .iter()
+                .map(|e| StationJoin {
+                    source: e.source.clone(),
+                    offsets: [st.st[e.a].offset - origin_at, st.st[e.b].offset - origin_at],
+                    how: e.how.to_string(),
+                })
+                .collect();
+            per_axis.push(AxisCompleteness {
+                axis: AXES[k].to_string(),
+                stations: real,
+                located,
+                components: groups.len(),
+                rank: n - groups.len(),
+                missing,
+                redundant,
+                joins,
+            });
+        }
+
+        let not_covered: Vec<u32> = self
+            .role
+            .iter()
+            .filter(|(_, r)| **r == FaceRole::NotCovered)
+            .map(|(f, _)| *f)
+            .collect();
+        let summary = summarise(&per_axis, &not_covered);
+        let blend_faces: Vec<u32> = self
+            .role
+            .iter()
+            .filter(|(_, r)| **r == FaceRole::Blend)
+            .map(|(f, _)| *f)
+            .collect();
+        StationCompleteness {
+            per_axis,
+            not_covered,
+            unresolved,
+            off_station,
+            blends_exempt: blend_faces.len(),
+            blend_faces,
+            synthetic_origin: true,
+            summary,
+        }
+    }
+}
+
+/// The station graph of `drawing`, a sheet of `solid`. `None` when the solid
+/// has no exact box (no geometry).
+pub fn station_completeness(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &Drawing,
+) -> Option<StationCompleteness> {
+    station_completeness_with(model, solid, drawing, None)
+}
+
+/// [`station_completeness`], with the dimension table the sheet was made
+/// from: a counted callout ("12× 6", [`super::dimensioning::count_pattern_lengths`])
+/// states every member it names, so each member's stations are joined
+/// too, not only the head's. Without the table, only the head's.
+pub(crate) fn station_completeness_with(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &Drawing,
+    table: Option<&[DimensionRecord]>,
+) -> Option<StationCompleteness> {
+    // The dimensions, each once (a dimension may be drawn in several views),
+    // with the projection of the first view that draws it.
+    let mut dims: Vec<(&Dimension2d, ProjectionType)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for view in &drawing.views {
+        for d in &view.dimensions {
+            if seen.insert(d.id.as_str()) {
+                dims.push((d, view.projection));
+            }
+        }
+    }
+
+    // The members a counted linear callout states besides its head.
+    let by_identity: HashMap<String, &DimensionRecord> = table
+        .unwrap_or_default()
         .iter()
-        .filter(|(_, r)| **r == FaceRole::NotCovered)
-        .map(|(f, _)| *f)
+        .map(|r| (super::dimensioning::record_identity(r), r))
         .collect();
-    let summary = summarise(&per_axis, &not_covered);
-    let blend_faces: Vec<u32> = role
+    let mut members: Vec<&DimensionRecord> = Vec::new();
+    for (d, _) in &dims {
+        if d.members.len() < 2 || !LINEAR.contains(&d.kind.as_str()) {
+            continue;
+        }
+        let own = super::dimensioning::dimension_identity(d);
+        members.extend(
+            d.members
+                .iter()
+                .filter(|m| **m != own)
+                .filter_map(|m| by_identity.get(m).copied()),
+        );
+    }
+
+    let mut named = Named::default();
+    for (d, _) in &dims {
+        named.note(&d.kind, &d.entities);
+    }
+    for r in &members {
+        named.note(&r.kind, &r.entities);
+    }
+    for site in &drawing.hole_sites {
+        named.locating.extend(site.face_entities.iter().copied());
+    }
+    let stations = stations_of(model, solid, &named)?;
+
+    let statements: Vec<Statement> = dims
         .iter()
-        .filter(|(_, r)| **r == FaceRole::Blend)
-        .map(|(f, _)| *f)
+        .map(|(d, projection)| Statement::of_dimension(d, *projection))
+        .chain(members.iter().map(|r| Statement::of_record(r)))
         .collect();
-    Some(StationCompleteness {
-        per_axis,
-        not_covered,
-        unresolved,
-        off_station,
-        blends_exempt: blend_faces.len(),
-        blend_faces,
-        synthetic_origin: true,
-        summary,
-    })
+    let mut edges = stations.tie_edges();
+    let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
+    stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
+    stations.join_hole_sites(drawing, &mut edges);
+    // The holes whose callout or table row is on the sheet state their depths.
+    let stated: HashSet<u32> = drawing
+        .hole_sites
+        .iter()
+        .flat_map(|site| site.face_entities.iter().copied())
+        .chain(
+            dims.iter()
+                .filter(|(d, _)| d.kind == "hole_callout")
+                .flat_map(|(d, _)| d.entities.iter().copied()),
+        )
+        .collect();
+    let stacks: Vec<&HoleStack> = drawing
+        .hole_features
+        .iter()
+        .flat_map(|h| h.stacks.iter())
+        .filter(|s| s.faces().iter().any(|f| stated.contains(f)))
+        .collect();
+    stations.join_hole_depths(&stacks, &mut edges);
+    Some(stations.verdict(&edges, unresolved, off_station))
+}
+
+/// The datum kind ([`crate::readable::DatumDescriptor::kind`]) of a
+/// dimension the station graph owes ([`owed_dimensions`]): measured from the
+/// part's end along its axis -- the box minimum, at the face there when the
+/// end is a face.
+pub(crate) const STATION_DATUM: &str = "station";
+
+/// A dimension the station graph owes ([`owed_dimensions`]).
+pub(crate) fn is_owed_dimension(datum: Option<&crate::readable::DatumDescriptor>) -> bool {
+    datum.is_some_and(|d| d.kind == STATION_DATUM)
+}
+
+/// The dimensions `table` owes the part (spec step 3): the station graph of
+/// the table itself, and, for every group of stations on an axis that
+/// nothing in the table ties to the origin, ONE length from the origin to
+/// it -- a baseline from the part's end, the convention the table's own
+/// locations already follow (every bore is located from the part corner).
+/// Each group is joined once, to the origin, so no cycle is closed: run on
+/// the table with these added, it owes nothing.
+///
+/// The length runs to a plane of the group nearest the origin, or failing a
+/// plane to a feature axis; it names that face and the face at the origin
+/// (none when the origin is the box end alone: a rounded or slanted end),
+/// and is measured from the origin. A group with no plane and no feature
+/// axis (a tangent line alone) is left to the certificate, which names it.
+/// `holes` are the part's hole stacks: the sheet states each one, callout or
+/// table row, depths included, so their floors are not owed again.
+pub(crate) fn owed_dimensions(
+    model: &BRepModel,
+    solid: SolidId,
+    table: &[DimensionRecord],
+    holes: &[&HoleStack],
+) -> Vec<DimensionRecord> {
+    let mut named = Named::default();
+    for r in table {
+        named.note(&r.kind, &r.entities);
+    }
+    let Some(stations) = stations_of(model, solid, &named) else {
+        return Vec::new();
+    };
+    let statements: Vec<Statement> = table.iter().map(Statement::of_record).collect();
+    let mut edges = stations.tie_edges();
+    let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
+    stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
+    stations.join_hole_depths(holes, &mut edges);
+
+    let unit = model.document_unit();
+    let unit_suffix = unit.suffix();
+    let mut out = Vec::new();
+    for k in 0..3 {
+        let st = &stations.axes[k];
+        let (mut all, origin, root) = stations.groups(k, &edges[k]);
+        let Some(origin_station) = st.st.get(origin) else {
+            continue;
+        };
+        let datum_at = origin_station.offset;
+        let datum_face = origin_station.named_face();
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..st.st.len() {
+            let r = all.find(i);
+            if r != root {
+                groups.entry(r).or_default().push(i);
+            }
+        }
+        for members in groups.values() {
+            let nearest = |of: &dyn Fn(&Station) -> bool| {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|&i| of(&st.st[i]))
+                    .min_by(|&a, &b| {
+                        (st.st[a].offset - datum_at)
+                            .abs()
+                            .partial_cmp(&(st.st[b].offset - datum_at).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            };
+            let Some(target) =
+                nearest(&|s| !s.planes.is_empty()).or_else(|| nearest(&|s| !s.centres.is_empty()))
+            else {
+                continue;
+            };
+            let Some(face) = st.st[target].named_face() else {
+                continue;
+            };
+            let target_at = st.st[target].offset;
+            let value = (target_at - datum_at).abs();
+            if value <= stations.part.tol {
+                continue;
+            }
+            // Drawn at the target face: its middle across the axis, the two
+            // stations along it -- from the origin to the target.
+            let Some((lo, hi)) = stations.part.face_box.get(&face) else {
+                continue;
+            };
+            let mut anchor = [
+                0.5 * (lo[0] + hi[0]),
+                0.5 * (lo[1] + hi[1]),
+                0.5 * (lo[2] + hi[2]),
+            ];
+            anchor[k] = 0.5 * (target_at + datum_at);
+            let mut direction = [0.0; 3];
+            direction[k] = if target_at >= datum_at { 1.0 } else { -1.0 };
+            let mut origin_point = anchor;
+            origin_point[k] = datum_at;
+            let entities: Vec<u32> = std::iter::once(face).chain(datum_face).collect();
+            out.push(DimensionRecord {
+                id: format!("st{}{}", AXES[k].to_lowercase(), out.len()),
+                kind: "length".to_string(),
+                value,
+                unit: unit_suffix.to_string(),
+                label: format!("L {}", unit.format_len_bare(value)),
+                pid: crate::readable::dimensions::feature_dim_pid(model, &entities, STATION_DATUM),
+                entities,
+                anchor,
+                direction,
+                axis: None,
+                datum: Some(crate::readable::DatumDescriptor {
+                    kind: STATION_DATUM.to_string(),
+                    name: match datum_face {
+                        Some(f) => format!("face {f}"),
+                        None => format!("part end ({} min)", AXES[k]),
+                    },
+                    origin: origin_point,
+                }),
+            });
+        }
+    }
+    out
+}
+
+/// Why a dimension the station graph owes no longer re-measures.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StationRemeasure {
+    /// A face it names is gone.
+    Dangling(String),
+    /// A face it names no longer stands square to its axis.
+    Moved(String),
+}
+
+/// Re-measure, on the live model, a dimension [`owed_dimensions`] made: the
+/// distance along its axis between its first face's station and its datum --
+/// its second face's station, or the part's box minimum when it names one
+/// face.
+pub(crate) fn remeasure_owed(
+    model: &BRepModel,
+    solid: SolidId,
+    entities: &[u32],
+    dir3: Option<[f64; 3]>,
+) -> Result<f64, StationRemeasure> {
+    let k = dir3
+        .and_then(|v| along(v, ALONG))
+        .ok_or_else(|| StationRemeasure::Moved("measured along no principal axis".to_string()))?;
+    let aag = attributed_adjacency_graph(model, solid);
+    let station = |f: u32| -> Result<f64, StationRemeasure> {
+        let node = aag
+            .nodes
+            .iter()
+            .find(|n| n.face == f)
+            .ok_or_else(|| StationRemeasure::Dangling(format!("face {f} is gone")))?;
+        let on_k = |a: &[f64; 3]| along(*a, ALONG).is_some_and(|i| i != k);
+        match &node.geometry {
+            FaceGeometry::Plane { origin, normal } if along(*normal, SQUARE) == Some(k) => {
+                Ok(origin[k])
+            }
+            FaceGeometry::Cylinder { origin, axis, .. } if on_k(axis) => Ok(origin[k]),
+            FaceGeometry::Cone { apex, axis, .. } if on_k(axis) => Ok(apex[k]),
+            FaceGeometry::Torus { center, axis, .. } if on_k(axis) => Ok(center[k]),
+            FaceGeometry::Sphere { center, .. } => Ok(center[k]),
+            _ => Err(StationRemeasure::Moved(format!(
+                "face {f} no longer stands at a station on {}",
+                AXES[k]
+            ))),
+        }
+    };
+    let (Some(&first), rest) = (entities.first(), entities.get(1)) else {
+        return Err(StationRemeasure::Dangling("it names no face".to_string()));
+    };
+    let at = station(first)?;
+    let from = match rest {
+        Some(&f) => station(f)?,
+        None => {
+            crate::readable::dimensions::solid_exact_box(model, solid)
+                .ok_or_else(|| StationRemeasure::Dangling("the part has no box".to_string()))?
+                .0[k]
+        }
+    };
+    Ok((at - from).abs())
 }
 
 /// The dimensions on the spanning-tree path from `a` to `b`.

@@ -433,6 +433,47 @@ fn dimension_live_check(
     }
 }
 
+/// Live-check a dimension the station graph owed the table
+/// ([`super::station_graph::owed_dimensions`]): the distance between its
+/// faces' stations along its axis, re-measured on the live model. Not by pid
+/// against the drafting table -- that table does not state it.
+fn owed_live_check(
+    model: &BRepModel,
+    solid_id: Option<SolidId>,
+    dim: &super::dimensioning::Dimension2d,
+) -> LiveCheck {
+    use super::station_graph::{remeasure_owed, StationRemeasure};
+    let refuse = |verdict: SheetVerdict, detail: String| LiveCheck {
+        measured: None,
+        deviation: None,
+        verdict,
+        detail: Some(detail),
+    };
+    let Some(solid) = solid_id else {
+        return refuse(
+            SheetVerdict::Dangling,
+            "the sheet draws no part".to_string(),
+        );
+    };
+    match remeasure_owed(model, solid, &dim.entities, dim.dir3) {
+        Ok(measured) => {
+            let dev = (measured - dim.value).abs();
+            LiveCheck {
+                measured: Some(measured),
+                deviation: Some(dev),
+                verdict: if dev <= CERT_DIM_ORACLE_MM {
+                    SheetVerdict::Consistent
+                } else {
+                    SheetVerdict::Stale
+                },
+                detail: None,
+            }
+        }
+        Err(StationRemeasure::Dangling(why)) => refuse(SheetVerdict::Dangling, why),
+        Err(StationRemeasure::Moved(why)) => refuse(SheetVerdict::Stale, why),
+    }
+}
+
 /// Live-check a CHAIN location ([`super::dimensioning::Dimension2d::chain_from`]):
 /// the distance from the `anchor` feature's location to this one's (`pid`),
 /// both re-measured on the live model. The two records must locate their
@@ -1222,18 +1263,20 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         .iter()
         .flat_map(|v| v.dimensions.iter())
         .any(|d| d.members.len() > 1);
-    let live_members: HashMap<String, (String, f64)> = match solid_id {
-        Some(s) if counts_something => super::dimensioning::convention_records(model, s)
-            .iter()
-            .map(|r| {
-                (
-                    super::dimensioning::record_identity(r),
-                    (r.kind.clone(), r.value),
-                )
-            })
-            .collect(),
-        _ => HashMap::new(),
+    let counted_table: Option<Vec<DimensionRecord>> = match solid_id {
+        Some(s) if counts_something => Some(super::dimensioning::convention_records(model, s)),
+        _ => None,
     };
+    let live_members: HashMap<String, (String, f64)> = counted_table
+        .iter()
+        .flatten()
+        .map(|r| {
+            (
+                super::dimensioning::record_identity(r),
+                (r.kind.clone(), r.value),
+            )
+        })
+        .collect();
 
     stage("drafting_dimensions + members");
     let mut facts: Vec<SheetFact> = Vec::new();
@@ -1256,6 +1299,9 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             let ink = super::dimension_edit::dimension_ink(dim, edit, drawing.document_unit);
             let mut live = match &dim.chain_from {
                 Some(anchor) => chain_live_check(&dim.pid, anchor, dim.value, &live_record_by_pid),
+                None if super::station_graph::is_owed_dimension(dim.datum.as_ref()) => {
+                    owed_live_check(model, solid_id, dim)
+                }
                 None => dimension_live_check(&dim.pid, dim.value, &live_by_pid),
             };
             dimension_ink_check(model, dim, edit, &ink, &mut live);
@@ -1749,7 +1795,12 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     let complete = counts.omitted == 0 && counts.not_dimensioned == 0;
     let omission_summary = super::completeness::omission_summary(&omissions);
     let station_completeness = match (solid_id, &missing_part) {
-        (Some(s), None) => super::station_graph::station_completeness(model, s, drawing),
+        (Some(s), None) => super::station_graph::station_completeness_with(
+            model,
+            s,
+            drawing,
+            counted_table.as_deref(),
+        ),
         _ => None,
     };
     stage("station graph");

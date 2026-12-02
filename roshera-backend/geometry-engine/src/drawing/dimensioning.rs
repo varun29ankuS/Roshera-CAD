@@ -166,7 +166,25 @@ pub(crate) fn convention_records(
     let drafting = super::arcs::drafting_dimensions(model, solid_id);
     let round = super::round_part::detect_round_part(model, solid_id, &drafting);
     let holes = super::hole_features::detect_hole_features(model, solid_id, round.as_ref());
-    convention_from(model, drafting, round.as_ref(), holes.as_ref())
+    let table = convention_from(model, drafting, round.as_ref(), holes.as_ref());
+    with_owed_stations(model, solid_id, table, holes.as_ref())
+}
+
+/// The table with the dimensions its station graph owes added
+/// ([`super::station_graph::owed_dimensions`]): a step, wall or bore the
+/// table locates by nothing is dimensioned from the part's end. A hole's
+/// callout states its own depths, so its floors are not owed again.
+fn with_owed_stations(
+    model: &BRepModel,
+    solid_id: SolidId,
+    mut table: Vec<crate::readable::DimensionRecord>,
+    holes: Option<&super::hole_features::HoleFeatures>,
+) -> Vec<crate::readable::DimensionRecord> {
+    let stacks: Vec<&super::hole_features::HoleStack> =
+        holes.iter().flat_map(|h| h.stacks.iter()).collect();
+    let owed = super::station_graph::owed_dimensions(model, solid_id, &table, &stacks);
+    table.extend(owed);
+    table
 }
 
 /// What one sheet search reads about the part, found ONCE: the drafting
@@ -189,7 +207,12 @@ impl PartFeatures {
         let round = super::round_part::detect_round_part(model, solid_id, &drafting);
         let holes = super::hole_features::detect_hole_features(model, solid_id, round.as_ref());
         let bore_faces = super::arcs::closed_bore_faces(model, solid_id);
-        let convention = convention_from(model, drafting.clone(), round.as_ref(), holes.as_ref());
+        let convention = with_owed_stations(
+            model,
+            solid_id,
+            convention_from(model, drafting.clone(), round.as_ref(), holes.as_ref()),
+            holes.as_ref(),
+        );
         Self {
             drafting,
             round,
@@ -711,7 +734,12 @@ pub(crate) fn count_pattern_lengths(
     let mut patterns: Vec<Vec<&crate::readable::DimensionRecord>> = Vec::new();
     let mut taken = vec![false; records.len()];
     for i in 0..records.len() {
-        if taken[i] || records[i].kind != "length" {
+        // A length the station graph owes locates a station; it is no
+        // instance of a pattern.
+        if taken[i]
+            || records[i].kind != "length"
+            || super::station_graph::is_owed_dimension(records[i].datum.as_ref())
+        {
             continue;
         }
         let Some(si) = signature(&records[i]) else {
@@ -721,7 +749,11 @@ pub(crate) fn count_pattern_lengths(
         taken[i] = true;
         for j in (i + 1)..records.len() {
             let r = &records[j];
-            if taken[j] || r.kind != "length" || (r.value - records[i].value).abs() > 0.005 {
+            if taken[j]
+                || r.kind != "length"
+                || super::station_graph::is_owed_dimension(r.datum.as_ref())
+                || (r.value - records[i].value).abs() > 0.005
+            {
                 continue;
             }
             if signature(r).is_some_and(|sj| same_instance(&si, &sj)) {
