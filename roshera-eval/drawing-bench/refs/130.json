@@ -54,7 +54,7 @@
     {"kind": "radius", "value": 20.1, "count": 2, "feature": "R20.1"},
     {"kind": "radius", "value": 6.9, "count": 2, "feature": "R6.9 pocket"},
     {"kind": "radius", "value": 6.0, "count": 2, "feature": "R6 pocket"},
-    {"kind": "radius", "value": 2.2, "count": 2, "feature": "R2.2 2X"},
+    {"kind": "radius", "value": 2.2, "count": 2, "feature": "R2.2 2X", "not_on_step": "2026-12-02: printed R2.2 2X; on the STEP: no 2.2 radius; nearest 2.0, 2.5"},
     {"kind": "radius", "value": 2.0, "count": 2, "feature": "R2 2X"}
   ],
   "holes": [

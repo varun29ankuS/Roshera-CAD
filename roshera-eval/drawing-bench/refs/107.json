@@ -23,7 +23,7 @@
     {"kind": "radius", "value": 3.0, "count": 4, "feature": "R3 corners"},
     {"kind": "radius", "value": 2.5, "count": 3, "feature": "R2.5"},
     {"kind": "radius", "value": 3.6, "count": 2, "feature": "R3.6"},
-    {"kind": "radius", "value": 0.5, "feature": "R0.5"}
+    {"kind": "radius", "value": 0.5, "feature": "R0.5", "not_on_step": "2026-12-02: printed R0.5; on the STEP: no 0.5 radius; nearest radii 1.0, 1.2"}
   ],
   "holes": [
     {"dia": 2.4, "count": 8, "thru": true},

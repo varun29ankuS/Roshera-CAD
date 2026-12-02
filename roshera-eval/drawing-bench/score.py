@@ -31,7 +31,9 @@ matched on value alone, searched hole diameters as substrings -- 12 matched
   reported as `wrong_kind` and does not count as found.
 * Recall = found / reference dimensions. Precision = inked dimensions that
   satisfied a reference dimension / inked dimensions. Both are reported:
-  recall alone rewards over-dimensioning.
+  recall alone rewards over-dimensioning. Recall is also reported over the
+  ACHIEVABLE references: those not flagged "not_on_step" (printed on the
+  reference, absent from this STEP; see refs/corrections-proposed.json).
 * A hole is found by a hole-table row or hole callout whose DIAMETER agrees
   numerically; its counterbore / countersink / thread claims are each checked
   against that same row or callout, and a missing one is named.
@@ -110,12 +112,20 @@ def score(summary, ref, rel, ab):
             missing.append({**r, "found_count": got} if got else r)
     n_ref = len(ref.get("dims", []))
     used = sum(1 for o in inked if o["used"])
+    # Reference dimensions the drawing prints but this STEP does not have
+    # ("not_on_step", refs/corrections-proposed.json): no sheet of this STEP
+    # can state them. They stay in the full-list figures (unchanged since the
+    # first bench) and leave the achievable ones.
+    n_ach = sum(1 for r in ref.get("dims", []) if "not_on_step" not in r)
+    found_ach = sum(1 for r in found if "not_on_step" not in r)
     res["dims"] = {
         "reference": n_ref, "found": len(found), "wrong_kind": wrong_kind, "missing": missing,
         "inked": len(inked), "inked_matching_a_reference": used, "unknown_kinds": unknown,
         "assigned": assigned,
         "recall": round(len(found) / n_ref, 3) if n_ref else None,
         "precision": round(used / len(inked), 3) if inked else None,
+        "achievable": n_ach, "found_achievable": found_ach,
+        "recall_achievable": round(found_ach / n_ach, 3) if n_ach else None,
     }
 
     # ── holes ─────────────────────────────────────────────────────────────

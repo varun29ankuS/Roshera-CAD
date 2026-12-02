@@ -51,12 +51,14 @@
    "ends": [{"axis_of": [33, 40, 76, 87]}, {"axis_of": [0, 4]}],
    "confidence": "likely",
    "why": "bottom view: from the vertical symmetry centre line to the 50 hub centre (X=40); inferred that the centre line is the axis of the 188/200 outline arcs, the only feature at X=0"},
-  {"ref_index": 13, "value": 110.4, "axis": "X", "ends": null,
-   "confidence": "unmarkable",
-   "why": "drawn from the left R12/R18 arc centres to the 50 hub centre, but on this solid those centres sit at X=-70.427, so the pair is 110.427, 0.027 off the printed value",
-   "near": {"axis": "X", "ends": [{"axis_of": [31, 35, 85, 89]}, {"axis_of": [0, 4]}], "delta": 110.4273}},
-  {"ref_index": 14, "value": 30.4, "axis": "X", "ends": null,
-   "confidence": "unmarkable",
-   "why": "drawn from the 50 hub centre to the right R12/R18 arc centres, which sit at X=70.427 on this solid: the pair is 30.427, 0.027 off the printed value",
-   "near": {"axis": "X", "ends": [{"axis_of": [0, 4]}, {"axis_of": [38, 42, 74, 78]}], "delta": 30.4273}}
+  {"ref_index": 13, "value": 110.4, "axis": "X",
+   "ends": [{"axis_of": [31, 35, 85, 89]}, {"axis_of": [0, 4]}],
+   "confidence": "likely",
+   "why": "the reference prints 110.4 at one decimal; the pair it names measures 110.4273 on this solid (within the printed precision)",
+   "unmarkable_until": {"date": "2026-12-02", "why": "drawn from the left R12/R18 arc centres to the 50 hub centre, but on this solid those centres sit at X=-70.427, so the pair is 110.427, 0.027 off the printed value"}},
+  {"ref_index": 14, "value": 30.4, "axis": "X",
+   "ends": [{"axis_of": [0, 4]}, {"axis_of": [38, 42, 74, 78]}],
+   "confidence": "likely",
+   "why": "the reference prints 30.4 at one decimal; the pair it names measures 30.4273 on this solid (within the printed precision)",
+   "unmarkable_until": {"date": "2026-12-02", "why": "drawn from the 50 hub centre to the right R12/R18 arc centres, which sit at X=70.427 on this solid: the pair is 30.427, 0.027 off the printed value"}}
 ]}

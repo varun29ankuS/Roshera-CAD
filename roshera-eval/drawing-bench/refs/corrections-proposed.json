@@ -1,5 +1,5 @@
 {
- "status": "PROPOSED, not applied. refs/<id>.json and refs/marks/<id>.json are unchanged; score.py and score_marks.py still read the originals.",
+ "status": "APPLIED 2026-12-02 by apply_ref_corrections.py: refs/<id>.json and refs/marks/<id>.json carry each change with its evidence (transcribed_as / corrected, not_on_step / not_on_step_uncertain, unmarkable_until).",
  "date": "2026-11-30",
  "method": "Every reference dimension of the 7 parts was checked against the part as OCCT reads it (runs/drawfix-all/<id>/occt_faces.json): diameters and radii against every cylinder, sphere, torus and cone-rim radius and every pitch circle of hole axes; angles against plane-to-plane angles, cone angles and angles between feature directions about the part axis; linear values against every station pair on X/Y/Z (all faces, blends and tangents included) and every gap between parallel slanted planes. Each value that matched nothing was then looked up on the reference PNG (reference/<id>/input.png, viewed, not copied). Three classes are kept apart: MISREADS (the reference file says something the drawing does not), NOT ON THIS RECONSTRUCTION (the drawing prints it, the STEP -- another team's rebuild -- does not have it), and WITHIN ROUNDING (the drawing prints a rounded value of a pair the STEP has).",
  "misreads": {
