@@ -21,10 +21,11 @@
 //!   (`R15`), anchored on the arc. Its centre offsets and its length are kept
 //!   unless the arc is a ROUND: tangent to its neighbours along both of its
 //!   sides (the edges that run along its axis; its ends may run into
-//!   anything) and covering less than half a turn. A round is located by the
+//!   anything) and covering at most 150 degrees. A round is located by the
 //!   faces it blends and is as long as they are; a notch cut into an edge is
 //!   located by its centre, and so is a slot's end, tangent to walls that
-//!   face each other.
+//!   face each other, and the rounded end of a tapered tab, tangent to walls
+//!   that meet at less than 30 degrees.
 //!
 //! The same table feeds the sheet ([`super::dimensioning::convention_records`])
 //! and the certificate's re-measurement
@@ -69,8 +70,9 @@ pub(crate) struct CylinderWall {
     /// `[min, max]` station of the wall along its axis from `origin`.
     pub stations: [f64; 2],
     /// Every side edge of the arc -- an edge along its axis -- meets its
-    /// neighbour tangentially, there are at least two, and the arc covers
-    /// less than half a turn: a corner round, not a notch or a slot's end.
+    /// neighbour tangentially, there are at least two, and the arc covers at
+    /// most [`ROUND_MAX`] (150 degrees): a corner round, not a notch, a
+    /// slot's end or the rounded end of a tab.
     pub tangent_ends: bool,
 }
 
@@ -257,11 +259,16 @@ fn walls_of(model: &BRepModel, g: &AttributedAdjacencyGraph) -> Vec<CylinderWall
     walls
 }
 
-/// The widest turn a round covers. A round blends two faces that meet at a
-/// corner, so it covers less than half a turn; an arc tangent along both
-/// sides to walls that FACE each other -- a slot's end -- covers exactly
-/// half a turn, rounds no corner, and is located by its centre.
-const ROUND_MAX: f64 = std::f64::consts::PI - 1e-6;
+/// The widest turn a round covers: 150 degrees. A round blends two faces
+/// that meet at a corner, and covers the turn between them: 90 degrees at a
+/// square corner. An arc covering more than 150 degrees joins faces that
+/// meet at less than 30 degrees -- nearly parallel walls, which round no
+/// corner a drafter would draw -- and is the rounded END of a feature,
+/// located by its centre: a slot's end (half a turn, its walls facing each
+/// other) or the end of a tapered tab (CADGenBench part 117's face 353
+/// covers 174 degrees, and was taken for a round until 2026-12-02, losing
+/// the tab's length).
+const ROUND_MAX: f64 = 150.0 * std::f64::consts::PI / 180.0;
 
 /// `edge` runs along the cylinder `(origin, axis, radius)`: every point of
 /// it at one azimuth (one generator line), and it has length along the axis.

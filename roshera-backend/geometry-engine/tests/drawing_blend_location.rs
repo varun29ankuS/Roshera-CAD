@@ -182,6 +182,84 @@ fn a_bore_a_notch_and_a_slot_end_are_located_by_their_centres() {
     }
 }
 
+/// A 40 x 60 x 10 plate (x in [-40, 0], y in [-30, 30]) with a tab out of
+/// its right edge whose end is an R5 arc centred at (30, 0). The tab's walls
+/// are tangent to the arc and close in 3 degrees each toward its end, so the
+/// arc covers 174 degrees: the rounded end of a tapered tab, as on
+/// CADGenBench part 117 (its face 353, 174 degrees).
+fn plate_with_tapered_tab() -> (BRepModel, SolidId) {
+    let mut m = BRepModel::new();
+    let half = 87.0_f64.to_radians();
+    let r = 5.0;
+    let c = (30.0, 0.0);
+    let top = (c.0 + r * half.cos(), c.1 + r * half.sin());
+    let bottom = (top.0, -top.1);
+    // Each wall leaves its tangent point square to the radius there, back
+    // toward the plate, and meets the plate's edge x = 0.
+    let wall_y = top.1 + top.0 / half.sin() * half.cos();
+    let end = arc(&mut m, c, r, Vector3::Z, -half, 2.0 * half);
+    let ends = {
+        let e = m.edges.get(end).expect("tab end edge");
+        let at = |v: u32| m.vertices.get(v).expect("vertex").position;
+        (at(e.start_vertex), at(e.end_vertex))
+    };
+    for (got, want) in [(ends.0, bottom), (ends.1, top)] {
+        assert!(
+            (got[0] - want.0).abs() < 1e-9 && (got[1] - want.1).abs() < 1e-9,
+            "fixture: the tab's end runs from its lower to its upper tangent point ({got:?} vs {want:?})"
+        );
+    }
+    let edges = vec![
+        line(&mut m, (-40.0, -30.0), (0.0, -30.0)),
+        line(&mut m, (0.0, -30.0), (0.0, -wall_y)),
+        line(&mut m, (0.0, -wall_y), bottom),
+        end,
+        line(&mut m, top, (0.0, wall_y)),
+        line(&mut m, (0.0, wall_y), (0.0, 30.0)),
+        line(&mut m, (0.0, 30.0), (-40.0, 30.0)),
+        line(&mut m, (-40.0, 30.0), (-40.0, -30.0)),
+    ];
+    let face = create_face_from_profile_with_plane(&mut m, edges, Point3::ZERO, Vector3::Z)
+        .expect("profile face");
+    let part = extrude_face(
+        &mut m,
+        face,
+        ExtrudeOptions {
+            direction: Vector3::Z,
+            distance: 10.0,
+            ..ExtrudeOptions::default()
+        },
+    )
+    .expect("extrude the plate");
+    assert!(m.certify_solid(part).is_sound(), "fixture: a sound part");
+    (m, part)
+}
+
+/// The rounded end of a tapered tab is no round: its walls close in 3
+/// degrees each, they meet no corner the arc could round off, and a drafter
+/// locates the end by its centre, as for a slot's end. Covering 174 degrees,
+/// just under half a turn, it was taken for a round and lost both positions,
+/// and with them the tab's length (part 117's "93").
+///
+/// Mutation: let a round cover up to half a turn again -> the tab's end has
+/// no position -> RED.
+#[test]
+fn the_rounded_end_of_a_tapered_tab_is_located_by_its_centre() {
+    let (m, part) = plate_with_tapered_tab();
+    let faces = cylinder_faces(&m, 5.0, (30.0, 0.0));
+    assert!(!faces.is_empty(), "fixture: the tab's end is a cylinder");
+    let kinds = top_kinds(&m, part, &faces);
+    assert!(
+        kinds.iter().any(|k| k == "radius"),
+        "the tab's end is stated by its radius: TOP states {kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "position").count(),
+        2,
+        "the tab's end is located by its centre in x and y: TOP states {kinds:?}"
+    );
+}
+
 fn edge_between(model: &BRepModel, a: [f64; 3], b: [f64; 3]) -> EdgeId {
     let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-9);
     model
