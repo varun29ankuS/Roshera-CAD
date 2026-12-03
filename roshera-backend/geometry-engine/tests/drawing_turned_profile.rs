@@ -507,3 +507,64 @@ fn a_section_through_a_weld_neck_draws_nothing_across_its_open_bore() {
         "the bore's two walls are drawn"
     );
 }
+
+/// The automatic sheet of the weld neck states each fact once. Its table
+/// held a closed chain -- the raised face's 2, the plate's 20 and the weld
+/// end's 32 under the overall 54 -- all four inked as requirements, the
+/// certificate naming the cycle. And its bolt holes, stated by their
+/// bolt-circle callout, were also "located" by hole-table rows the sheet
+/// does not print and, since step 3, by owed X and Y lengths. Now the chain
+/// keeps every link and prints the overall as a reference, "(54)"; the
+/// bolt circle locates its holes; and the graph finds no cycle on any axis
+/// -- every station still located. RED before: X and Y each named eight
+/// cycles of an unprinted row with an owed length.
+///
+/// Mutations: mark no reference -> Z names the chain -> RED; the bolt
+/// circle locates nothing -> the sheet owes X and Y lengths to the bolt
+/// holes -> RED.
+#[test]
+fn the_automatic_sheet_of_a_weld_neck_states_no_length_twice() {
+    let (mut m, s) = dn100_weld_neck();
+    as_imported_from_step(&mut m, s);
+    let sheet = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("auto sheet");
+    let stations = certify_drawing(&m, &sheet)
+        .station_completeness
+        .expect("station graph");
+    assert!(stations.all_located(), "{:?}", stations.summary);
+    for a in &stations.per_axis {
+        assert!(a.redundant.is_empty(), "{}: {:?}", a.axis, a.redundant);
+    }
+    let along_z: Vec<f64> = sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .filter(|d| matches!(d.kind.as_str(), "length" | "extent" | "position"))
+        .filter(|d| d.dir3.is_some_and(|v| v[2].abs() > 0.5))
+        .map(|d| (d.value * 1000.0).round() / 1000.0)
+        .collect();
+    assert!(
+        along_z.contains(&54.0),
+        "the overall length is kept: {along_z:?}"
+    );
+    let labels: Vec<&str> = sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .map(|d| d.label.as_str())
+        .collect();
+    assert!(
+        labels.contains(&"(54)"),
+        "the overall length is a reference: {labels:?}"
+    );
+    let owed: Vec<(String, f64)> = sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .filter(|d| d.datum.as_ref().is_some_and(|x| x.kind == "station"))
+        .map(|d| (d.label.clone(), d.value))
+        .collect();
+    assert!(
+        owed.is_empty(),
+        "the bolt circle and the hub's cone leave nothing owed: {owed:?}"
+    );
+}

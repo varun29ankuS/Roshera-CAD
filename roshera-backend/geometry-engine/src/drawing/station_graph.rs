@@ -1243,6 +1243,15 @@ impl Stations {
     ) {
         let part = &self.part;
         for d in statements {
+            // A reference dimension is information, not a requirement: it
+            // locates nothing (ISO 129-1).
+            if is_reference_label(d.label) {
+                continue;
+            }
+            if d.kind == "pcd" {
+                self.join_bolt_circle(d, edges);
+                continue;
+            }
             if !LINEAR.contains(&d.kind) {
                 continue;
             }
@@ -1327,13 +1336,79 @@ impl Stations {
         }
     }
 
+    /// A bolt circle's callout ("Ø180 PCD" under "8× Ø18 EQ SP, 1ST AT
+    /// 22.5°") locates every hole of its pattern from the pattern's centre,
+    /// on both axes square to the holes: the circle's diameter and the equal
+    /// spacing from the first hole's angle give each centre. Each member's
+    /// station is joined to the centre's once; the callout states the
+    /// circle once, so only its first join is a statement.
+    fn join_bolt_circle(&self, d: &Statement, edges: &mut [Vec<Edge>; 3]) {
+        let tol = self.part.tol.max(1e-6);
+        let members: Vec<([f64; 3], usize)> = d
+            .entities
+            .iter()
+            .filter_map(|f| {
+                let axis = *self.cylinder_axis.get(f)?;
+                let (lo, hi) = self.part.face_box.get(f)?;
+                Some((
+                    [
+                        0.5 * (lo[0] + hi[0]),
+                        0.5 * (lo[1] + hi[1]),
+                        0.5 * (lo[2] + hi[2]),
+                    ],
+                    axis,
+                ))
+            })
+            .collect();
+        let Some(&(_, hole_axis)) = members.first() else {
+            return;
+        };
+        if members.len() < 2 || members.iter().any(|m| m.1 != hole_axis) {
+            return;
+        }
+        let n = members.len() as f64;
+        let mut stated = true;
+        for k in (0..3).filter(|&k| k != hole_axis) {
+            let st = &self.axes[k];
+            let centre = members.iter().map(|m| m.0[k]).sum::<f64>() / n;
+            let Some(ci) = st.nearest(centre, tol) else {
+                continue;
+            };
+            let mut joined: HashSet<usize> = HashSet::new();
+            for (c, _) in &members {
+                let Some(i) = st.nearest(c[k], tol) else {
+                    continue;
+                };
+                if i != ci && joined.insert(i) {
+                    edges[k].push(Edge {
+                        a: ci,
+                        b: i,
+                        source: d.id.to_string(),
+                        stated,
+                        how: "bolt circle",
+                    });
+                    stated = false;
+                }
+            }
+        }
+    }
+
     /// Hole-table rows: the hole's axis joined to the table's datum along
     /// both table axes, each row under its own convention (amendment 6). The
     /// row's two offsets are tried on each axis square to the hole, either
-    /// sign, preferring a box end as the datum.
+    /// sign, preferring a box end as the datum. Only the rows the table
+    /// prints: a hole a callout states instead (a bolt circle, a pattern)
+    /// keeps its site as data under the sheet, and that is no statement. Each
+    /// pair of stations is joined once: two holes at one coordinate state one
+    /// station there.
     fn join_hole_sites(&self, drawing: &Drawing, edges: &mut [Vec<Edge>; 3]) {
         let tol = self.part.tol.max(1e-6);
+        let printed = super::layout::tabled_face_ids(drawing);
+        let mut joined: HashSet<(usize, usize, usize)> = HashSet::new();
         for site in &drawing.hole_sites {
+            if !site.face_entities.iter().any(|f| printed.contains(f)) {
+                continue;
+            }
             let Some(c) = site.world_centre else {
                 continue;
             };
@@ -1361,7 +1436,7 @@ impl Stations {
                     }
                 }
                 if let Some((_, j)) = best {
-                    if j != i {
+                    if j != i && joined.insert((k, i.min(j), i.max(j))) {
                         edges[k].push(Edge {
                             a: j,
                             b: i,
@@ -1563,6 +1638,30 @@ pub(crate) fn station_completeness_with(
     drawing: &Drawing,
     table: Option<&[DimensionRecord]>,
 ) -> Option<StationCompleteness> {
+    let g = sheet_graph(model, solid, drawing, table)?;
+    Some(
+        g.stations
+            .verdict(&g.edges, g.unresolved, g.off_station, g.cone_redundant),
+    )
+}
+
+/// A sheet's station graph before its verdict: the part's stations and
+/// every join the sheet's statements make.
+struct SheetGraph {
+    stations: Stations,
+    edges: [Vec<Edge>; 3],
+    unresolved: Vec<UnresolvedDimension>,
+    off_station: Vec<OffStation>,
+    cone_redundant: Vec<(usize, RedundantCycle)>,
+}
+
+/// The station graph of `drawing` ([`station_completeness_with`]).
+fn sheet_graph(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &Drawing,
+    table: Option<&[DimensionRecord]>,
+) -> Option<SheetGraph> {
     // The dimensions, each once (a dimension may be drawn in several views),
     // with the projection of the first view that draws it.
     let mut dims: Vec<(&Dimension2d, ProjectionType)> = Vec::new();
@@ -1617,11 +1716,10 @@ pub(crate) fn station_completeness_with(
     let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
     stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
     stations.join_hole_sites(drawing, &mut edges);
-    // The holes whose callout or table row is on the sheet state their depths.
-    let stated: HashSet<u32> = drawing
-        .hole_sites
-        .iter()
-        .flat_map(|site| site.face_entities.iter().copied())
+    // The holes whose callout or PRINTED table row is on the sheet state
+    // their depths.
+    let stated: HashSet<u32> = super::layout::tabled_face_ids(drawing)
+        .into_iter()
         .chain(
             dims.iter()
                 .filter(|(d, _)| d.kind == "hole_callout")
@@ -1636,7 +1734,13 @@ pub(crate) fn station_completeness_with(
         .collect();
     stations.join_hole_depths(&stacks, &mut edges);
     let cone_redundant = stations.close_cones(&mut edges);
-    Some(stations.verdict(&edges, unresolved, off_station, cone_redundant))
+    Some(SheetGraph {
+        stations,
+        edges,
+        unresolved,
+        off_station,
+        cone_redundant,
+    })
 }
 
 /// The datum kind ([`crate::readable::DatumDescriptor::kind`]) of a
@@ -1782,6 +1886,118 @@ pub(crate) fn owed_dimensions(
         }
     }
     out
+}
+
+/// A reference (auxiliary) dimension's label: its value in parentheses, the
+/// way ISO 129-1 prints one -- "(54)".
+pub(crate) fn is_reference_label(label: &str) -> bool {
+    let l = label.trim();
+    l.len() > 2 && l.starts_with('(') && l.ends_with(')')
+}
+
+/// The label a dimension prints as a reference dimension: its value in
+/// parentheses, no axis tag, written as the sheet writes every number
+/// ([`super::dimensioning::drafting_number_text`]: "(45)", not "(45.00)").
+pub(crate) fn reference_label(value: f64, unit: crate::units::LengthUnit) -> String {
+    super::dimensioning::drafting_number_text(&format!("({})", unit.format_len_bare(value)), unit)
+}
+
+/// Mark the dimensions a sheet prints twice over as REFERENCE dimensions:
+/// wherever the dimensions the sheet PRINTS close a cycle on an axis -- a
+/// chain 2 + 20 + 32 under its overall 54 -- one of them is printed in
+/// parentheses, "(54)": information, not a requirement (ISO 129-1), and no
+/// longer a statement the station graph joins. Repeated until no cycle is
+/// left. The part's overall length when it is in the cycle, so every link
+/// of the chain stays; else the length reaching farthest from the origin.
+/// Only plain lengths, positions and extents, uncounted, are made
+/// references: a pitch, a bolt circle or a counted callout states more than
+/// one fact. It reads the sheet, never the dimension table: the sheet does
+/// not print the whole table, and a cycle the table closes through a
+/// dimension the sheet leaves out is no repetition on the sheet. `table` is
+/// the table the sheet was made from, for its counted callouts' members.
+pub(crate) fn mark_references(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &mut Drawing,
+    table: Option<&[DimensionRecord]>,
+) {
+    let unit = model.document_unit();
+    // The graph is built ONCE: each cycle is opened on its edges by leaving
+    // the marked dimension's joins out (rebuilding it for every mark cost a
+    // 1,095-face part 15 s a sheet).
+    let Some(g) = sheet_graph(model, solid, drawing, table) else {
+        return;
+    };
+    // What each printed dimension may become: a reference or not, and
+    // whether it is the overall length.
+    let mut markable: HashMap<String, bool> = HashMap::new();
+    for d in drawing.views.iter().flat_map(|v| v.dimensions.iter()) {
+        if matches!(
+            d.kind.as_str(),
+            "extent" | "length" | "position" | "location"
+        ) && d.members.len() < 2
+            && !is_reference_label(&d.label)
+        {
+            markable.insert(d.id.clone(), d.kind == "extent");
+        }
+    }
+    let mut marked: HashSet<String> = HashSet::new();
+    loop {
+        let mut opened = false;
+        'axes: for k in 0..3 {
+            let st = &g.stations.axes[k];
+            let origin_at = st.box_end(BoxEnd::Min).map_or(0.0, |i| st.st[i].offset);
+            // How far from the origin each statement reaches on this axis.
+            let mut reach: HashMap<&str, f64> = HashMap::new();
+            for e in g.edges[k].iter().filter(|e| e.stated) {
+                let r = (st.st[e.a].offset - origin_at)
+                    .abs()
+                    .max((st.st[e.b].offset - origin_at).abs());
+                let slot = reach.entry(e.source.as_str()).or_insert(r);
+                *slot = slot.max(r);
+            }
+            let mut joined = Union::new(st.st.len());
+            let mut tree: Vec<Vec<(usize, String)>> = vec![Vec::new(); st.st.len()];
+            for e in g.edges[k]
+                .iter()
+                .filter(|e| e.stated && !marked.contains(&e.source))
+            {
+                if joined.join(e.a, e.b) {
+                    tree[e.a].push((e.b, e.source.clone()));
+                    tree[e.b].push((e.a, e.source.clone()));
+                    continue;
+                }
+                let mut cycle = vec![e.source.clone()];
+                cycle.extend(path(&tree, e.a, e.b));
+                let mut pick: Option<(bool, f64, &String)> = None;
+                for id in &cycle {
+                    let Some(&extent) = markable.get(id) else {
+                        continue;
+                    };
+                    let r = reach.get(id.as_str()).copied().unwrap_or(0.0);
+                    if pick.is_none_or(|(pe, pr, _)| (extent, r) > (pe, pr)) {
+                        pick = Some((extent, r, id));
+                    }
+                }
+                if let Some((_, _, id)) = pick {
+                    marked.insert(id.clone());
+                    opened = true;
+                    break 'axes;
+                }
+            }
+        }
+        if !opened {
+            break;
+        }
+    }
+    for d in drawing
+        .views
+        .iter_mut()
+        .flat_map(|v| v.dimensions.iter_mut())
+        .filter(|d| marked.contains(&d.id))
+    {
+        d.label = reference_label(d.value, unit);
+    }
 }
 
 /// Why a dimension the station graph owes no longer re-measures.

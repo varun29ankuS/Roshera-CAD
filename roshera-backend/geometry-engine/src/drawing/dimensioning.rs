@@ -4103,6 +4103,15 @@ fn build_sheet(
         &mut drawing,
     );
     step("count_equal_features");
+    // What the sheet now prints twice over -- a chain under its overall
+    // length -- prints one dimension as a reference, "(54)".
+    super::station_graph::mark_references(
+        model,
+        solid_id,
+        &mut drawing,
+        Some(&plan.features.convention),
+    );
+    step("mark_references");
 
     // ── Pictorial isometric coexistence (A4 ReplaceIso) ───────────────────────
     // On A4, SECTION A-A replaced the ISO cell entirely — but the sheet must
