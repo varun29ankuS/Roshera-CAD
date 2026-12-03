@@ -324,21 +324,27 @@ function buildIdf(
   const nameDf = new Map<string, number>();
   const purposeDf = new Map<string, number>();
   const all = table.all();
+  let namesCounted = 0;
   for (const entry of all) {
     // `counts` decides whose NAME tokens are counted (see rankTools); every
     // purpose is counted.
     if (counts(entry.name)) {
+      namesCounted += 1;
       for (const tok of new Set(nameTokensOf(entry.name))) nameDf.set(tok, (nameDf.get(tok) ?? 0) + 1);
     }
     for (const w of new Set(tokenize(entry.description))) purposeDf.set(w, (purposeDf.get(w) ?? 0) + 1);
   }
-  const n = all.length;
-  const toIdf = (df: Map<string, number>) => {
+  // Each IDF over the documents its frequencies were counted over: a name not
+  // counted (a sheet verb out of a sheet's context) is in neither the name
+  // df nor the name N, so adding sheet verbs cannot raise every name token's
+  // weight (2026-12-03: nine new drawing tools lifted the view tools' name
+  // weight past part_coverage's purpose words while counting toward N alone).
+  const toIdf = (df: Map<string, number>, n: number) => {
     const idf = new Map<string, number>();
     for (const [tok, d] of df) idf.set(tok, Math.log((n + 1) / d));
     return idf;
   };
-  return { nameIdf: toIdf(nameDf), purposeIdf: toIdf(purposeDf) };
+  return { nameIdf: toIdf(nameDf, namesCounted), purposeIdf: toIdf(purposeDf, all.length) };
 }
 
 function scoreTool(
