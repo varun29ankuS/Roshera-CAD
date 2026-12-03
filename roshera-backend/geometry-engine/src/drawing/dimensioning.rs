@@ -3611,13 +3611,41 @@ fn sheet_shortfall_and_utilization(
     let errors = errors
         + super::verify::find_ink_outside_frame(&layout, super::svg::frame_rect(&drawing.sheet()))
             .len();
-    let tabled = super::layout::tabled_face_ids(drawing);
-    let placed: std::collections::HashSet<(usize, &str)> = layout
+    let unplaced = unplaced_dimensions(drawing, &layout).len();
+    ((unplaced, table, errors), report.sheet_utilization)
+}
+
+/// Every (view index, dimension id) the layout of `drawing` inks: a leader's
+/// second line and an ordinate band's datum `0` count as the dimension they
+/// belong to ([`super::layout::base_dim_id`]).
+pub(crate) fn placed_dimensions(
+    layout: &super::layout::SheetLayout,
+) -> std::collections::BTreeSet<(usize, String)> {
+    layout
         .dimensions
         .iter()
-        .map(|pd| (pd.owner_view, super::layout::base_dim_id(&pd.dim_id)))
-        .collect();
-    let unplaced = drawing
+        .map(|pd| {
+            (
+                pd.owner_view,
+                super::layout::base_dim_id(&pd.dim_id).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The dimensions `drawing`'s views carry that `layout` (its
+/// [`compute_layout`](super::layout::compute_layout)) does not place -- no
+/// room clear of the other ink -- as (view index, dimension id), in view
+/// order. A dimension the hole table states instead, or one a person
+/// suppressed, is not owed a place. The one reading behind the automatic
+/// sheet's shortfall and the agent's layout summary.
+pub(crate) fn unplaced_dimensions(
+    drawing: &super::types::Drawing,
+    layout: &super::layout::SheetLayout,
+) -> Vec<(usize, String)> {
+    let tabled = super::layout::tabled_face_ids(drawing);
+    let placed = placed_dimensions(layout);
+    drawing
         .views
         .iter()
         .enumerate()
@@ -3631,10 +3659,10 @@ fn sheet_shortfall_and_utilization(
                 .as_ref()
                 .and_then(|k| drawing.dimension_edits.get(k))
                 .is_some_and(|e| e.suppressed.is_some());
-            !by_table && !suppressed && !placed.contains(&(*vi, d.id.as_str()))
+            !by_table && !suppressed && !placed.contains(&(*vi, d.id.clone()))
         })
-        .count();
-    ((unplaced, table, errors), report.sheet_utilization)
+        .map(|(vi, d)| (vi, d.id.clone()))
+        .collect()
 }
 
 /// How an automatic sheet gets its paper and scale.
@@ -8484,7 +8512,9 @@ mod raster_tessellation_tests {
     /// production render reads its tessellation from `raster_tessellation`.
     #[test]
     fn the_sheet_pictorial_render_uses_the_pixel_tessellation() {
-        let src = include_str!("dimensioning.rs");
+        // A Windows checkout (core.autocrlf) has CRLF line ends: read the
+        // source with LF ends, or the splits below find nothing.
+        let src = include_str!("dimensioning.rs").replace("\r\n", "\n");
         let production = src
             .split("\n#[cfg(test)]\nmod ")
             .next()

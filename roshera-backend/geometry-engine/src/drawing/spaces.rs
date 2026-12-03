@@ -407,6 +407,21 @@ pub struct SpaceMap {
     /// ([`SpaceMap::focus`]); grade and below_bar stay the whole sheet's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    /// The share of the frame the view cells, the title block, the notes and
+    /// the tables cover, on the occupancy grid (`FREE_GRID_MM` cells): the
+    /// number the `EMPTY` rule judges against [`EMPTY_COVER_MIN`]. `0` for a
+    /// stored map from before it was carried.
+    #[serde(default)]
+    pub cover: f64,
+    /// The smallest capital height of any text on the sheet (mm), as the
+    /// `TEXT-HEIGHT` rule measures each text; `None` when the sheet carries
+    /// no text.
+    #[serde(default)]
+    pub min_text_height_mm: Option<f64>,
+    /// The capital height `TEXT-HEIGHT` asks of every text on this sheet:
+    /// 3.5 mm on A2 and larger, else 2.5 mm.
+    #[serde(default)]
+    pub text_height_required_mm: f64,
 }
 
 impl SpaceMap {
@@ -453,8 +468,20 @@ impl SpaceMap {
             by_rule: self.by_rule.clone(),
             rules: self.rules.clone(),
             focus: Some(id.to_string()),
+            cover: self.cover,
+            min_text_height_mm: self.min_text_height_mm,
+            text_height_required_mm: self.text_height_required_mm,
         })
     }
+}
+
+/// A finding's identity across two maps of one sheet: its rule, its space and
+/// its subjects -- never its message, which carries the measured value, so a
+/// finding whose measurement moves is still the same finding. The one identity
+/// a verb's `issues_created` / `issues_resolved` and the agent's issue ids are
+/// both built from.
+pub fn finding_identity(f: &Finding) -> String {
+    format!("{}|{}|{}", f.rule.id(), f.space, f.subjects.join(","))
 }
 
 /// A space's score from its findings: `ERROR_FACTOR` per error times
@@ -746,6 +773,23 @@ pub(crate) fn view_key(name: &str) -> String {
         .map(|c| if c.is_whitespace() { '-' } else { c })
         .collect::<String>()
         .to_uppercase()
+}
+
+/// Each view's space key, in view order: [`view_key`] of its name, a repeated
+/// name taking `#2`, `#3` in view order. A view's cell is `view:<key>`.
+pub(crate) fn view_keys(drawing: &Drawing) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for v in &drawing.views {
+        let base = view_key(&v.name);
+        let mut key = base.clone();
+        let mut n = 1;
+        while keys.contains(&key) {
+            n += 1;
+            key = format!("{base}#{n}");
+        }
+        keys.push(key);
+    }
+    keys
 }
 
 fn large_sheet(size: &SheetSize) -> bool {
@@ -1053,17 +1097,7 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
     }
 
     // ── View cells ──────────────────────────────────────────────────────
-    let mut keys: Vec<String> = Vec::new();
-    for v in &drawing.views {
-        let base = view_key(&v.name);
-        let mut key = base.clone();
-        let mut n = 1;
-        while keys.contains(&key) {
-            n += 1;
-            key = format!("{base}#{n}");
-        }
-        keys.push(key);
-    }
+    let keys = view_keys(drawing);
     let geometry_of = |vi: usize| -> Option<Rect2> {
         layout
             .items
@@ -1292,15 +1326,16 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
     rule_align_and_pitch(&mut b, layout, &bands_built);
     rule_text_clear(&mut b, layout, &item_space, &holder);
     rule_crowding(&mut b, layout, &item_space);
-    rule_empty(
-        &mut b,
-        layout,
+    let cover = frame_cover(
         &frame,
-        title.as_ref(),
-        notes.as_ref(),
-        &tables,
-        &cells,
+        cells
+            .iter()
+            .map(|c| c.2)
+            .chain(title)
+            .chain(notes)
+            .chain(tables.iter().map(|t| t.1)),
     );
+    rule_empty(&mut b, layout, &frame, title.as_ref(), &cells, cover);
     rule_table_anchor(&mut b, &frame, title.as_ref(), notes.as_ref(), &tables);
     rule_view_align(&mut b, drawing, &cells);
     // A frame's leader is in its view's cell (the frame's own space).
@@ -1318,10 +1353,34 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
     let ink = super::layout::view_ink(drawing, layout);
     rule_leader_angle(&mut b, layout, &holder, &fcf_spaces, &ink.outlines);
     rule_datum_attach(&mut b, drawing, layout, &cells, &ink);
-    rule_text_height(&mut b, drawing, layout, &item_space, title.is_some());
+    let min_text_height_mm =
+        rule_text_height(&mut b, drawing, layout, &item_space, title.is_some());
     rule_trailing_zero(&mut b, layout, &holder, &item_space);
 
-    finish(b.spaces)
+    let mut map = finish(b.spaces);
+    map.cover = cover;
+    map.min_text_height_mm = min_text_height_mm;
+    map.text_height_required_mm = text_height_required(&drawing.sheet_size);
+    map
+}
+
+/// The capital height `TEXT-HEIGHT` asks of every text on a sheet of `size`.
+fn text_height_required(size: &SheetSize) -> f64 {
+    if large_sheet(size) {
+        TEXT_HEIGHT_LARGE_SHEET_MM
+    } else {
+        TEXT_HEIGHT_MIN_MM
+    }
+}
+
+/// The share of `frame` the boxes `rects` cover, on the occupancy grid: what
+/// `EMPTY` judges and the map carries as [`SpaceMap::cover`].
+fn frame_cover(frame: &Rect2, rects: impl IntoIterator<Item = Rect2>) -> f64 {
+    let mut grid = Grid::new(frame, FREE_GRID_MM);
+    for r in rects {
+        grid.mark(&r);
+    }
+    grid.filled_fraction()
 }
 
 /// The space each layout item is in (`None` for items no rule reads).
@@ -1709,16 +1768,15 @@ fn rule_crowding(b: &mut Builder, layout: &SheetLayout, item_space: &[Option<Str
     }
 }
 
-/// `EMPTY`: the frame's cover by cells and zones, and verify's view
-/// utilization.
+/// `EMPTY`: the frame's `cover` by cells and zones ([`frame_cover`]), and
+/// verify's view utilization.
 fn rule_empty(
     b: &mut Builder,
     layout: &SheetLayout,
     frame: &Rect2,
     title: Option<&Rect2>,
-    notes: Option<&Rect2>,
-    tables: &[(String, Rect2)],
     cells: &[(usize, String, Rect2, Rect2)],
+    cover: f64,
 ) {
     if cells.is_empty() {
         return;
@@ -1752,18 +1810,6 @@ fn rule_empty(
             Vec::new(),
         );
     }
-    let mut grid = Grid::new(frame, FREE_GRID_MM);
-    for c in cells {
-        grid.mark(&c.2);
-    }
-    for r in title
-        .into_iter()
-        .chain(notes)
-        .chain(tables.iter().map(|t| &t.1))
-    {
-        grid.mark(r);
-    }
-    let cover = grid.filled_fraction();
     if cover < EMPTY_COVER_MIN {
         let largest = b
             .spaces
@@ -2165,14 +2211,15 @@ fn rule_frame_leaders(
 }
 
 /// `TEXT-HEIGHT`: every text's capital height, one finding per space and
-/// height.
+/// height. Returns the smallest capital height it measured (mm), `None` when
+/// the sheet has no text: [`SpaceMap::min_text_height_mm`].
 fn rule_text_height(
     b: &mut Builder,
     drawing: &Drawing,
     layout: &SheetLayout,
     item_space: &[Option<String>],
     has_title_block: bool,
-) {
+) -> Option<f64> {
     let large = large_sheet(&drawing.sheet_size);
     // (space, capital height in 0.01 mm) -> texts
     let mut runs: BTreeMap<(String, i64), Vec<String>> = BTreeMap::new();
@@ -2204,6 +2251,10 @@ fn rule_text_height(
             }
         }
     }
+    let smallest = runs
+        .keys()
+        .map(|(_, h100)| *h100 as f64 / 100.0)
+        .reduce(f64::min);
     for ((space, h100), texts) in runs {
         let h = h100 as f64 / 100.0;
         let (sev, need) = if h < TEXT_HEIGHT_MIN_MM - 1e-9 {
@@ -2232,6 +2283,7 @@ fn rule_text_height(
             texts,
         );
     }
+    smallest
 }
 
 /// `TRAILING-ZERO`: dimension values and table cells, one finding per space.
@@ -2470,6 +2522,10 @@ fn finish(mut spaces: Vec<Space>) -> SpaceMap {
             })
             .collect(),
         focus: None,
+        // Set by `space_map`, which measures them.
+        cover: 0.0,
+        min_text_height_mm: None,
+        text_height_required_mm: TEXT_HEIGHT_MIN_MM,
     }
 }
 

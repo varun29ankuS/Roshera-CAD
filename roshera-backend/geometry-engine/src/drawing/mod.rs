@@ -26,6 +26,7 @@
 pub mod arcs;
 pub mod centerlines;
 pub mod completeness;
+pub mod composition;
 pub mod cone_angles;
 pub mod detail_view;
 pub mod dimension_edit;
@@ -57,6 +58,10 @@ pub mod visibility;
 
 pub use centerlines::{centerlines, Centerline};
 pub use completeness::{dimension_omissions, DimensionOmission, OmissionReason};
+pub use composition::{
+    composition, composition_delta, issue_kinds, Composition, CompositionDelta, CompositionScore,
+    Issue, IssueSource, LayoutSummary, SCORE_DEFINITIONS,
+};
 pub use dimension_edit::{
     dimension_ink, DimInk, DimStack, DimTolerance, DimensionEdit, DimensionEditError,
     DimensionEdits, Waiver,

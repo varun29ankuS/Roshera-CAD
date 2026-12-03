@@ -1653,7 +1653,7 @@ pub struct SheetDelta {
 }
 
 fn finding_id(f: &Finding) -> String {
-    format!("{}|{}|{}", f.rule.id(), f.space, f.subjects.join(","))
+    super::spaces::finding_identity(f)
 }
 
 /// The change from map `before` to map `after`: every space whose score
