@@ -166,3 +166,292 @@ fn a_cone_from_a_step_file_states_both_end_diameters() {
         "the same hub as a STEP file states it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The station graph of a turned profile: rims, cone ends, the angle.
+// ---------------------------------------------------------------------------
+
+use geometry_engine::drawing::dimensioning::{standard_drawing_auto, Dimension2d};
+use geometry_engine::drawing::sheet_certificate::{certify_drawing, SheetReadbackCertificate};
+use geometry_engine::drawing::station_graph::{
+    station_completeness, AxisCompleteness, StationCompleteness,
+};
+use geometry_engine::drawing::types::Drawing;
+
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The face on the plane square to `axis` at `offset`.
+fn plane_face(m: &BRepModel, s: SolidId, axis: usize, offset: f64) -> u32 {
+    attributed_adjacency_graph(m, s)
+        .nodes
+        .iter()
+        .find(|n| match &n.geometry {
+            FaceGeometry::Plane { origin, normal } => {
+                normal[axis].abs() > 1.0 - 1e-9 && (origin[axis] - offset).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .map(|n| n.face)
+        .unwrap_or_else(|| panic!("no plane square to axis {axis} at {offset}"))
+}
+
+/// The cylinder face of radius `r`.
+fn cylinder_face(m: &BRepModel, s: SolidId, r: f64) -> u32 {
+    attributed_adjacency_graph(m, s)
+        .nodes
+        .iter()
+        .find(|n| matches!(n.geometry, FaceGeometry::Cylinder { radius, .. } if (radius - r).abs() < 1e-9))
+        .map(|n| n.face)
+        .unwrap_or_else(|| panic!("no cylinder of radius {r}"))
+}
+
+/// A dimension made from a template of the sheet's own kind, with no drawn
+/// ends (so nothing but its faces and value resolves it).
+fn dim(
+    t: &Dimension2d,
+    id: &str,
+    kind: &str,
+    value: f64,
+    entities: Vec<u32>,
+    dir: [f64; 3],
+) -> Dimension2d {
+    let mut d = t.clone();
+    d.id = id.to_string();
+    d.kind = kind.to_string();
+    d.value = value;
+    d.label = format!("{value}");
+    d.entities = entities;
+    d.dir3 = Some(dir);
+    d.axis3 = None;
+    d.pid = None;
+    d.datum = None;
+    d.members = Vec::new();
+    d.member_points = Vec::new();
+    d.chain_from = None;
+    d.a = [0.0, 0.0];
+    d.b = [0.0, 0.0];
+    d
+}
+
+/// The automatic sheet of `s` with every dimension replaced by `dims`, all
+/// in its first view, and no hole table.
+fn sheet_stating(
+    m: &BRepModel,
+    s: SolidId,
+    dims: impl FnOnce(&Dimension2d) -> Vec<Dimension2d>,
+) -> Drawing {
+    let mut sheet = standard_drawing_auto(m, s, uuid::Uuid::nil()).expect("auto sheet");
+    let template = sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .next()
+        .expect("the automatic sheet has a dimension to copy")
+        .clone();
+    for v in &mut sheet.views {
+        v.dimensions.clear();
+    }
+    sheet.views[0].dimensions = dims(&template);
+    sheet.hole_sites.clear();
+    sheet
+}
+
+fn axis<'a>(v: &'a StationCompleteness, name: &str) -> &'a AxisCompleteness {
+    v.per_axis.iter().find(|a| a.axis == name).expect("axis")
+}
+
+/// The flange without its bolt holes, stated the way a turner reads it: the
+/// extents, the raised face's 2 and the plate's 22 from the raised face, and
+/// the hub's angle -- with `extra` besides (the hub's Ø131, the 48 to the end
+/// of its taper, both, or neither).
+fn hub_stated(extra: &[&str]) -> StationCompleteness {
+    let (m, s) = dn100(false, 48.0);
+    let hub = hub_cone(&m, s);
+    let weld = cylinder_face(&m, s, 114.3 / 2.0);
+    let (z0, z2, z22) = (
+        plane_face(&m, s, 2, 0.0),
+        plane_face(&m, s, 2, 2.0),
+        plane_face(&m, s, 2, 22.0),
+    );
+    let sheet = sheet_stating(&m, s, |t| {
+        let mut v = vec![
+            dim(t, "ex", "extent", 220.0, vec![], X),
+            dim(t, "ey", "extent", 220.0, vec![], Y),
+            dim(t, "ez", "extent", 54.0, vec![], Z),
+            dim(t, "rf", "length", 2.0, vec![z2, z0], Z),
+            dim(t, "plate", "length", 22.0, vec![z22, z0], Z),
+            dim(t, "taper", "angle", 17.8, vec![hub], Z),
+        ];
+        if extra.contains(&"131") {
+            v.push(dim(t, "d131", "diameter", 131.0, vec![hub], X));
+        }
+        if extra.contains(&"48") {
+            v.push(dim(t, "z48", "length", 48.0, vec![hub, weld, z0], Z));
+        }
+        v
+    });
+    station_completeness(&m, s, &sheet).expect("the part has a box")
+}
+
+/// A turned cone is located by its two diameters and its length, or by any
+/// two of them and its angle (ISO 3040). The weld neck's hub stated by its
+/// angle and the weld end's Ø114.3 alone leaves the end of its taper (z = 48,
+/// the circle where the taper meets the weld end) and its Ø131 (where it
+/// leaves the plate, x = 110 -/+ 65.5) located by nothing; adding either one
+/// locates both through the angle; adding both states the angle twice.
+///
+/// RED before the stations were widened: a circle where two turned faces
+/// meet was no station and a cone's end no size, so the graph read "Z 4 of 4
+/// located" with neither the 48 nor the Ø131 on the sheet.
+///
+/// Mutations: no rim stations -> the 48 is not missing -> RED; cone ends
+/// tied to the axis unconditionally -> the Ø131 is not missing -> RED; no
+/// angle closure -> Ø131 alone leaves the 48 missing -> RED.
+#[test]
+fn a_hub_taper_is_located_by_two_of_its_length_and_diameters_and_its_angle() {
+    let (m, s) = dn100(false, 48.0);
+    let (hub, weld) = (hub_cone(&m, s), cylinder_face(&m, s, 114.3 / 2.0));
+
+    let bare = hub_stated(&[]);
+    let z = axis(&bare, "Z");
+    assert_eq!(z.missing.len(), 1, "{:?}", bare.summary);
+    assert!(
+        (z.missing[0].offsets[0] - 48.0).abs() < 1e-6,
+        "{:?}",
+        z.missing
+    );
+    assert_eq!(z.missing[0].faces, {
+        let mut f = vec![hub, weld];
+        f.sort();
+        f
+    });
+    for name in ["X", "Y"] {
+        let mut at: Vec<f64> = axis(&bare, name)
+            .missing
+            .iter()
+            .flat_map(|g| g.offsets.iter().copied())
+            .collect();
+        at.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(at.len(), 2, "{name}: {:?}", bare.summary);
+        assert!(
+            (at[0] - (110.0 - 65.5)).abs() < 1e-6 && (at[1] - (110.0 + 65.5)).abs() < 1e-6,
+            "{name}: {at:?}"
+        );
+    }
+
+    for extra in [&["131"][..], &["48"][..]] {
+        let v = hub_stated(extra);
+        assert!(v.all_located(), "{extra:?}: {:?}", v.summary);
+        for a in &v.per_axis {
+            assert!(
+                a.redundant.is_empty(),
+                "{extra:?} {}: {:?}",
+                a.axis,
+                a.redundant
+            );
+        }
+    }
+
+    let both = hub_stated(&["131", "48"]);
+    assert!(both.all_located(), "{:?}", both.summary);
+    let z = axis(&both, "Z");
+    assert!(
+        z.redundant
+            .iter()
+            .any(|c| c.dimensions.first().map(String::as_str) == Some("taper")),
+        "the angle is stated twice: {:?}",
+        z.redundant
+    );
+}
+
+/// A length owed to the end of a taper is re-measured on the LIVE model,
+/// between the circle where the taper meets the weld end and the raised face:
+/// the sheet that states it 48, certified against the same flange with its
+/// taper ending at z = 46, reads 46 and stale -- and the sheet unsound.
+///
+/// Mutation: re-measure a rim as its first face's own station -> "no longer
+/// stands at a station" (moved), not 46 -> RED.
+#[test]
+fn a_length_owed_to_the_end_of_a_taper_is_remeasured_on_the_live_model() {
+    let (m, s) = dn100(false, 48.0);
+    let (hub, weld, z0) = (
+        hub_cone(&m, s),
+        cylinder_face(&m, s, 114.3 / 2.0),
+        plane_face(&m, s, 2, 0.0),
+    );
+    let mut sheet = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("auto sheet");
+    let template = sheet.views[0]
+        .dimensions
+        .first()
+        .expect("a dimension to copy")
+        .clone();
+    let mut owed = dim(&template, "z48", "length", 48.0, vec![hub, weld, z0], Z);
+    owed.datum = Some(geometry_engine::readable::DatumDescriptor {
+        kind: "station".to_string(),
+        name: format!("face {z0}"),
+        origin: [0.0, 0.0, 0.0],
+    });
+    sheet.views[0].dimensions.push(owed);
+
+    let fact = |cert: &SheetReadbackCertificate| {
+        cert.facts
+            .iter()
+            .find(|f| {
+                f.datum.as_ref().is_some_and(|d| d.kind == "station") && f.face_ids.contains(&hub)
+            })
+            .map(|f| (f.live.measured, format!("{:?}", f.live.verdict)))
+            .expect("the owed length is a fact of the certificate")
+    };
+    let same = certify_drawing(&m, &sheet);
+    let (measured, verdict) = fact(&same);
+    assert!(
+        (measured.unwrap_or(0.0) - 48.0).abs() < 1e-6,
+        "{measured:?}"
+    );
+    assert_eq!(verdict, "Consistent");
+
+    let (moved, s2) = dn100(false, 46.0);
+    assert_eq!(s2, s, "fixture: the same solid id");
+    assert_eq!(
+        (
+            hub_cone(&moved, s2),
+            cylinder_face(&moved, s2, 114.3 / 2.0),
+            plane_face(&moved, s2, 2, 0.0)
+        ),
+        (hub, weld, z0),
+        "fixture: the same faces"
+    );
+    let cert = certify_drawing(&moved, &sheet);
+    let (measured, verdict) = fact(&cert);
+    assert!(
+        (measured.unwrap_or(0.0) - 46.0).abs() < 1e-6,
+        "{measured:?} {verdict}"
+    );
+    assert_eq!(verdict, "Stale");
+    assert!(!cert.sound, "a stale owed length makes the sheet unsound");
+}
+
+/// The automatic sheet of the weld neck as a STEP file gives it states the
+/// hub's Ø131, and the station graph finds every station of the profile
+/// located -- the end of the taper through its angle and its two diameters.
+/// RED before: the sheet carried neither the Ø131 nor the 48 and the graph
+/// said complete.
+#[test]
+fn the_automatic_sheet_of_a_step_weld_neck_locates_its_whole_profile() {
+    let (mut m, s) = dn100_weld_neck();
+    as_imported_from_step(&mut m, s);
+    let sheet = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("auto sheet");
+    let diameters: Vec<f64> = sheet
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .filter(|d| d.kind == "diameter")
+        .map(|d| (d.value * 1000.0).round() / 1000.0)
+        .collect();
+    assert!(diameters.contains(&131.0), "the hub's Ø131: {diameters:?}");
+    let cert = certify_drawing(&m, &sheet);
+    let stations = cert.station_completeness.clone().expect("station graph");
+    assert!(stations.all_located(), "{:?}", stations.summary);
+}

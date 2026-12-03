@@ -19,6 +19,21 @@
 //! - the part's exact box ends are stations (amendment 5); the box minimum is
 //!   the origin (`synthetic_origin`: no datum reference frame is read yet).
 //!
+//! A turned profile has stations no plane marks:
+//! - where two coaxial turned faces meet (a hub's taper and its weld end) the
+//!   circle between them is a station along their axis: a **rim**;
+//! - each end of a turned cone is a circle whose radius is a station on the
+//!   other two axes, tied to the cone's axis only by a stated diameter of
+//!   that end (a cylinder's tangents are tied unconditionally: its one
+//!   diameter is owed by the dimension table, [`super::completeness`]);
+//! - a cone's angle relates its length and its two end radii, so with the
+//!   angle stated any two of the three give the third (ISO 3040); all three
+//!   known besides makes the angle redundant.
+//!
+//! Chamfer cones, blends and the faces of a drilled hole (counterbore,
+//! countersink, drill point: its callout states its form) have no rims and
+//! no cone ends.
+//!
 //! **Edges**: every linear dimension on the sheet along `k` joins the two
 //! stations it measures. Its axis comes from its own 3D direction, its ends
 //! from its own faces and its value -- never from its drawn ends alone,
@@ -41,7 +56,8 @@
 //! that datum (else its feature axis). These are `kind = "length"` records with
 //! datum kind `STATION_DATUM`. The automatic sheet adds them to its
 //! dimension table, so they are drawn and owed like any other dimension. The
-//! certificate re-measures each one on the live model (`remeasure_owed`).
+//! certificate re-measures each one on the live model (`remeasure_owed`). A
+//! length owed to a rim names the rim's two faces, then the datum's face.
 //!
 //! The verdict still does not change `complete` (that is step 3b).
 
@@ -55,7 +71,9 @@ use super::types::{Drawing, ProjectionType};
 use crate::math::Point3;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
-use crate::readable::adjacency::{attributed_adjacency_graph, FaceGeometry};
+use crate::readable::adjacency::{
+    attributed_adjacency_graph, rim_circle, AttributedAdjacencyGraph, FaceGeometry,
+};
 use crate::readable::DimensionRecord;
 
 const AXES: [&str; 3] = ["X", "Y", "Z"];
@@ -204,7 +222,9 @@ pub struct StationJoin {
     pub offsets: [f64; 2],
     /// How the dimension resolved: "own faces", "from a box end", "from
     /// another station", "past a blend", "extent", "pitch", "hole table",
-    /// "tangent tie".
+    /// "hole depth", "tangent tie"; a cone's end tied to its axis by a stated
+    /// diameter, "cone diameter"; what a cone's stated angle gives, "cone
+    /// angle".
     pub how: String,
 }
 
@@ -253,6 +273,9 @@ struct Station {
     planes: BTreeSet<u32>,
     /// The faces whose own axis (or centre) is this station.
     centres: BTreeSet<u32>,
+    /// The circles at this station where two coaxial turned faces meet (a
+    /// hub's taper and its weld end), each by its two faces, ascending.
+    rims: BTreeSet<(u32, u32)>,
     box_end: Option<BoxEnd>,
     /// No face is at this station: a box end alone.
     synthetic: bool,
@@ -275,7 +298,12 @@ impl Station {
 enum At {
     Plane,
     Centre,
+    /// A tangent line of a cylinder, or the edge of a cone's end circle seen
+    /// side on: a size from the axis, never a statement by itself.
     Tangent,
+    /// The plane of a circle where this face meets the coaxial turned face
+    /// named.
+    Rim(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +395,7 @@ impl AxisStations {
                     faces: BTreeSet::new(),
                     planes: BTreeSet::new(),
                     centres: BTreeSet::new(),
+                    rims: BTreeSet::new(),
                     box_end: None,
                     synthetic: false,
                 });
@@ -380,6 +409,10 @@ impl AxisStations {
                     At::Centre => {
                         last.centres.insert(face);
                     }
+                    At::Rim(other) => {
+                        last.faces.insert(other);
+                        last.rims.insert((face.min(other), face.max(other)));
+                    }
                     At::Tangent => {}
                 }
             }
@@ -392,6 +425,7 @@ impl AxisStations {
                     faces: BTreeSet::new(),
                     planes: BTreeSet::new(),
                     centres: BTreeSet::new(),
+                    rims: BTreeSet::new(),
                     box_end: Some(which),
                     synthetic: true,
                 }),
@@ -663,10 +697,18 @@ struct Named {
     locating: HashSet<u32>,
     chamfered: HashSet<u32>,
     sized_as_blend: HashSet<u32>,
+    /// Per face, the diameters stated on it, each with the dimension's id: a
+    /// cone's end is tied to its axis by the diameter of that end.
+    diameters: HashMap<u32, Vec<(f64, String)>>,
+    /// Per cone face, the dimension stating its angle.
+    angles: HashMap<u32, String>,
+    /// The faces of every drilled hole of the part: the callout states the
+    /// hole's form, so its faces have no rims and no cone ends.
+    hole_faces: HashSet<u32>,
 }
 
 impl Named {
-    fn note(&mut self, kind: &str, entities: &[u32]) {
+    fn note(&mut self, kind: &str, entities: &[u32], value: f64, id: &str) {
         if LINEAR.contains(&kind) || kind == "pcd" {
             self.locating.extend(entities.iter().copied());
         }
@@ -676,7 +718,75 @@ impl Named {
         if kind == "radius" || super::dimensioning::is_blend_callout(kind) {
             self.sized_as_blend.extend(entities.iter().copied());
         }
+        if kind == "diameter" {
+            for f in entities {
+                self.diameters
+                    .entry(*f)
+                    .or_default()
+                    .push((value.abs(), id.to_string()));
+            }
+        }
+        if kind == "angle" {
+            for f in entities {
+                self.angles.entry(*f).or_insert_with(|| id.to_string());
+            }
+        }
     }
+
+    fn note_holes<'a>(&mut self, stacks: impl IntoIterator<Item = &'a HoleStack>) {
+        for s in stacks {
+            self.hole_faces.extend(s.faces());
+        }
+    }
+
+    /// The dimension stating a diameter of `radius` on `face`, if any.
+    fn diameter_of(&self, face: u32, radius: f64, tol: f64) -> Option<&str> {
+        self.diameters.get(&face)?.iter().find_map(|(v, id)| {
+            ((v - 2.0 * radius).abs() <= tol.max(1e-9 * v)).then_some(id.as_str())
+        })
+    }
+}
+
+/// A tangent tie: a size that joins a feature's axis station to a station on
+/// its circle, for connectivity, never as a statement.
+struct Tie {
+    axis: usize,
+    /// The feature axis's offset.
+    centre: f64,
+    /// The circle's tangent line's offset.
+    tangent: f64,
+    /// What sizes it: "diameter (tangent tie)" for a cylinder, the diameter
+    /// dimension's id for a cone's end.
+    source: String,
+    how: &'static str,
+}
+
+/// A turned cone of the part (no chamfer, no hole's countersink or drill
+/// point), as the angle closure reads it.
+struct ConeFrustum {
+    /// The principal axis its own axis lies along.
+    axis: usize,
+    /// Its axis's offset on each principal axis (the one along `axis` unused).
+    centre: [f64; 3],
+    /// Each end: its offset along `axis` and its radius.
+    ends: [(f64, f64); 2],
+    /// The dimension stating its angle.
+    angle: Option<String>,
+    /// The dimensions stating its end diameters.
+    diameters: Vec<String>,
+}
+
+/// What the angle closure knows of one of a cone's three quantities (its
+/// length, an end radius).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    /// Its stations are joined.
+    Known,
+    /// Its stations exist and are not joined: the angle may join them.
+    Open,
+    /// A station it needs is not there (the end meets a blend): nothing here
+    /// can say whether it is known, so it is never counted as known.
+    Unchecked,
 }
 
 /// What the face graph gives before any statement: each face's role and,
@@ -685,10 +795,77 @@ struct Stations {
     axes: Vec<AxisStations>,
     part: Part,
     role: BTreeMap<u32, FaceRole>,
-    /// (axis, axis offset, tangent offset).
-    ties: Vec<(usize, f64, f64)>,
+    ties: Vec<Tie>,
     /// The principal axis each cylinder face's own axis lies along.
     cylinder_axis: HashMap<u32, usize>,
+    cones: Vec<ConeFrustum>,
+}
+
+/// The axis line `(point, unit direction)` of a cylinder or cone.
+fn turned_axis(g: &FaceGeometry) -> Option<([f64; 3], [f64; 3])> {
+    match g {
+        FaceGeometry::Cylinder { .. } | FaceGeometry::Cone { .. } => {
+            let (o, d) = g.axis_line()?;
+            Some((o, unit(d)?))
+        }
+        _ => None,
+    }
+}
+
+/// Do two axis lines coincide (within `tol`)?
+fn coaxial((o1, d1): ([f64; 3], [f64; 3]), (o2, d2): ([f64; 3], [f64; 3]), tol: f64) -> bool {
+    let dot = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2];
+    if dot.abs() < 1.0 - 1e-9 {
+        return false;
+    }
+    let w = [o2[0] - o1[0], o2[1] - o1[1], o2[2] - o1[2]];
+    let s = w[0] * d1[0] + w[1] * d1[1] + w[2] * d1[2];
+    let r = [w[0] - s * d1[0], w[1] - s * d1[1], w[2] - s * d1[2]];
+    (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() <= tol
+}
+
+/// The rims of `aag`'s turned faces: for each station-role cylinder or cone
+/// along a principal axis, every circle where it meets a coaxial one, as
+/// `(axis, offset, face, the other face)`. Faces in `skip` (chamfers, a
+/// drilled hole's faces) have none.
+fn rims_of(
+    model: &BRepModel,
+    aag: &AttributedAdjacencyGraph,
+    role: &BTreeMap<u32, FaceRole>,
+    skip: &dyn Fn(u32) -> bool,
+    tol: f64,
+) -> Vec<(usize, f64, u32, u32)> {
+    let turned = |f: u32| -> Option<([f64; 3], [f64; 3])> {
+        if role.get(&f) != Some(&FaceRole::Station) || skip(f) {
+            return None;
+        }
+        turned_axis(&aag.node(f)?.geometry)
+    };
+    let mut out = Vec::new();
+    for node in &aag.nodes {
+        let f = node.face;
+        let Some(line) = turned(f) else {
+            continue;
+        };
+        let Some(a) = along(line.1, ALONG) else {
+            continue;
+        };
+        for (arc, other) in aag.neighbours(f) {
+            if other == f || arc.same_surface {
+                continue;
+            }
+            let Some(other_line) = turned(other) else {
+                continue;
+            };
+            if !coaxial(line, other_line, tol.max(1e-6)) {
+                continue;
+            }
+            if let Some(rim) = rim_circle(model, arc.edge, line.0, line.1) {
+                out.push((a, line.0[a] + rim.station * line.1[a], f, other));
+            }
+        }
+    }
+    out
 }
 
 /// The stations of `solid`, its faces' roles decided by `named`. `None` when
@@ -710,7 +887,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
 
     let mut face_box: HashMap<u32, ([f64; 3], [f64; 3])> = HashMap::new();
     let mut raw: [Vec<(f64, u32, At)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut ties: Vec<(usize, f64, f64)> = Vec::new();
+    let mut ties: Vec<Tie> = Vec::new();
     let mut role: BTreeMap<u32, FaceRole> = BTreeMap::new();
     let mut cylinder_axis: HashMap<u32, usize> = HashMap::new();
     for node in &aag.nodes {
@@ -754,7 +931,13 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                             for t in [origin[k] - radius, origin[k] + radius] {
                                 if (lo[k] - t).abs() <= 1e-6 || (hi[k] - t).abs() <= 1e-6 {
                                     raw[k].push((t, f, At::Tangent));
-                                    ties.push((k, origin[k], t));
+                                    ties.push(Tie {
+                                        axis: k,
+                                        centre: origin[k],
+                                        tangent: t,
+                                        source: "diameter (tangent tie)".to_string(),
+                                        how: "tangent tie",
+                                    });
                                 }
                             }
                         }
@@ -812,6 +995,76 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
         role.insert(f, r);
     }
 
+    // A turned profile's own stations: the rims where coaxial turned faces
+    // meet, and the two end circles of every turned cone.
+    let skip = |f: u32| chamfered.contains(&f) || named.hole_faces.contains(&f);
+    for (a, offset, f, other) in rims_of(model, &aag, &role, &skip, tol) {
+        raw[a].push((offset, f, At::Rim(other)));
+    }
+    let mut cones: Vec<ConeFrustum> = Vec::new();
+    for node in &aag.nodes {
+        let f = node.face;
+        let FaceGeometry::Cone {
+            apex, half_angle, ..
+        } = &node.geometry
+        else {
+            continue;
+        };
+        if role.get(&f) != Some(&FaceRole::Station) || skip(f) {
+            continue;
+        }
+        let (Some((_, d)), Some([s0, s1]), Some((lo, hi))) = (
+            turned_axis(&node.geometry),
+            node.station_range,
+            face_box.get(&f),
+        ) else {
+            continue;
+        };
+        let Some(a) = along(d, ALONG) else {
+            continue;
+        };
+        let tan = half_angle.tan();
+        let ends = [s0, s1].map(|s| (apex[a] + s * d[a], s.abs() * tan));
+        let r_max = ends[0].1.max(ends[1].1);
+        // A cone that goes all the way round reaches its large end's tangent
+        // line on both sides of its axis; a part-turn cone is left out.
+        let whole = (0..3).filter(|&k| k != a).all(|k| {
+            (lo[k] - (apex[k] - r_max)).abs() <= 1e-6 && (hi[k] - (apex[k] + r_max)).abs() <= 1e-6
+        });
+        if !whole {
+            continue;
+        }
+        let mut diameters: Vec<String> = Vec::new();
+        for (_, r) in ends {
+            if r <= tol.max(1e-6) {
+                continue; // the apex: a point, sized by nothing
+            }
+            let stated = named.diameter_of(f, r, tol.max(1e-6));
+            diameters.extend(stated.map(str::to_string));
+            for k in (0..3).filter(|&k| k != a) {
+                for t in [apex[k] - r, apex[k] + r] {
+                    raw[k].push((t, f, At::Tangent));
+                    if let Some(id) = stated {
+                        ties.push(Tie {
+                            axis: k,
+                            centre: apex[k],
+                            tangent: t,
+                            source: id.to_string(),
+                            how: "cone diameter",
+                        });
+                    }
+                }
+            }
+        }
+        cones.push(ConeFrustum {
+            axis: a,
+            centre: *apex,
+            ends,
+            angle: named.angles.get(&f).cloned(),
+            diameters,
+        });
+    }
+
     let axes: Vec<AxisStations> = (0..3)
         .map(|k| AxisStations::build(std::mem::take(&mut raw[k]), tol, box_lo[k], box_hi[k], 1e-6))
         .collect();
@@ -824,6 +1077,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
         role,
         ties,
         cylinder_axis,
+        cones,
     })
 }
 
@@ -831,24 +1085,150 @@ impl Stations {
     /// The tangent ties: for connectivity, never statements.
     fn tie_edges(&self) -> [Vec<Edge>; 3] {
         let mut edges: [Vec<Edge>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for &(k, axis_at, tangent_at) in &self.ties {
-            let st = &self.axes[k];
+        for tie in &self.ties {
+            let st = &self.axes[tie.axis];
             if let (Some(i), Some(j)) = (
-                st.nearest(axis_at, self.part.tol),
-                st.nearest(tangent_at, self.part.tol),
+                st.nearest(tie.centre, self.part.tol),
+                st.nearest(tie.tangent, self.part.tol),
             ) {
                 if i != j {
-                    edges[k].push(Edge {
+                    edges[tie.axis].push(Edge {
                         a: i,
                         b: j,
-                        source: "diameter (tangent tie)".to_string(),
+                        source: tie.source.clone(),
                         stated: false,
-                        how: "tangent tie",
+                        how: tie.how,
                     });
                 }
             }
         }
         edges
+    }
+
+    /// What each cone's stated angle gives (ISO 3040): a cone's length and
+    /// its two end radii are related by its angle, so with the angle stated
+    /// any two of them known give the third -- joined here, not stated. When
+    /// all three are known without using the angle, the angle states one of
+    /// them a second time: returned as a redundant cycle on the cone's axis,
+    /// naming the angle and then the cone's stated diameters. A quantity
+    /// whose station is not there (an end that meets a blend) is never
+    /// counted as known, so it neither feeds a join nor makes the angle
+    /// redundant. Joins found here can let another cone close, so it runs to
+    /// a fixed point.
+    fn close_cones(&self, edges: &mut [Vec<Edge>; 3]) -> Vec<(usize, RedundantCycle)> {
+        let tol = self.part.tol.max(1e-6);
+        let mut used: HashSet<usize> = HashSet::new();
+        let mut redundant = Vec::new();
+        for _ in 0..=self.cones.len() {
+            let mut groups: Vec<Union> = (0..3)
+                .map(|k| {
+                    let mut u = Union::new(self.axes[k].st.len());
+                    for e in &edges[k] {
+                        u.join(e.a, e.b);
+                    }
+                    u
+                })
+                .collect();
+            redundant.clear();
+            let mut changed = false;
+            for (n, c) in self.cones.iter().enumerate() {
+                let Some(angle) = &c.angle else {
+                    continue;
+                };
+                let a = c.axis;
+                // The length: both end stations, in one group or not.
+                let z = c.ends.map(|e| self.axes[a].nearest(e.0, tol));
+                let length = match z {
+                    [Some(i), Some(j)] if groups[a].find(i) == groups[a].find(j) => Fact::Known,
+                    [Some(_), Some(_)] => Fact::Open,
+                    _ => Fact::Unchecked,
+                };
+                // A radius: its tangent stations joined to the axis on every
+                // other axis. The apex (radius 0) is a point, known.
+                let cross: Vec<usize> = (0..3).filter(|&k| k != a).collect();
+                let radius = |end: (f64, f64), groups: &mut Vec<Union>| -> Fact {
+                    if end.1 <= tol {
+                        return Fact::Known;
+                    }
+                    let mut fact = Fact::Known;
+                    for &k in &cross {
+                        let st = &self.axes[k];
+                        let Some(ci) = st.nearest(c.centre[k], tol) else {
+                            return Fact::Unchecked;
+                        };
+                        for t in [c.centre[k] - end.1, c.centre[k] + end.1] {
+                            let Some(ti) = st.nearest(t, tol) else {
+                                return Fact::Unchecked;
+                            };
+                            if groups[k].find(ti) != groups[k].find(ci) {
+                                fact = Fact::Open;
+                            }
+                        }
+                    }
+                    fact
+                };
+                let r0 = radius(c.ends[0], &mut groups);
+                let r1 = radius(c.ends[1], &mut groups);
+                let facts = [length, r0, r1];
+                let unknown = facts.iter().filter(|f| **f != Fact::Known).count();
+                if unknown == 0 {
+                    if !used.contains(&n) {
+                        let mut dimensions = vec![angle.clone()];
+                        dimensions.extend(c.diameters.iter().cloned());
+                        redundant.push((a, RedundantCycle { dimensions }));
+                    }
+                    continue;
+                }
+                // Only one quantity unknown, and its stations there to join.
+                if unknown > 1 || facts.contains(&Fact::Unchecked) {
+                    continue;
+                }
+                if length == Fact::Open {
+                    if let [Some(i), Some(j)] = z {
+                        edges[a].push(Edge {
+                            a: i,
+                            b: j,
+                            source: angle.clone(),
+                            stated: false,
+                            how: "cone angle",
+                        });
+                        used.insert(n);
+                        changed = true;
+                    }
+                    continue;
+                }
+                let end = if r0 == Fact::Known {
+                    c.ends[1]
+                } else {
+                    c.ends[0]
+                };
+                for &k in &cross {
+                    let st = &self.axes[k];
+                    let Some(ci) = st.nearest(c.centre[k], tol) else {
+                        continue;
+                    };
+                    for t in [c.centre[k] - end.1, c.centre[k] + end.1] {
+                        if let Some(ti) = st.nearest(t, tol) {
+                            if ti != ci {
+                                edges[k].push(Edge {
+                                    a: ci,
+                                    b: ti,
+                                    source: angle.clone(),
+                                    stated: false,
+                                    how: "cone angle",
+                                });
+                                used.insert(n);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        redundant
     }
 
     /// Join the two stations of every linear statement; one that does not
@@ -1057,6 +1437,7 @@ impl Stations {
         edges: &[Vec<Edge>; 3],
         unresolved: Vec<UnresolvedDimension>,
         off_station: Vec<OffStation>,
+        cone_redundant: Vec<(usize, RedundantCycle)>,
     ) -> StationCompleteness {
         let mut per_axis = Vec::with_capacity(3);
         for k in 0..3 {
@@ -1077,6 +1458,12 @@ impl Stations {
                     redundant.push(RedundantCycle { dimensions });
                 }
             }
+            redundant.extend(
+                cone_redundant
+                    .iter()
+                    .filter(|(axis, _)| *axis == k)
+                    .map(|(_, cycle)| cycle.clone()),
+            );
             let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for i in 0..n {
                 let r = all.find(i);
@@ -1210,14 +1597,15 @@ pub(crate) fn station_completeness_with(
 
     let mut named = Named::default();
     for (d, _) in &dims {
-        named.note(&d.kind, &d.entities);
+        named.note(&d.kind, &d.entities, d.value, &d.id);
     }
     for r in &members {
-        named.note(&r.kind, &r.entities);
+        named.note(&r.kind, &r.entities, r.value, &r.id);
     }
     for site in &drawing.hole_sites {
         named.locating.extend(site.face_entities.iter().copied());
     }
+    named.note_holes(drawing.hole_features.iter().flat_map(|h| h.stacks.iter()));
     let stations = stations_of(model, solid, &named)?;
 
     let statements: Vec<Statement> = dims
@@ -1247,7 +1635,8 @@ pub(crate) fn station_completeness_with(
         .filter(|s| s.faces().iter().any(|f| stated.contains(f)))
         .collect();
     stations.join_hole_depths(&stacks, &mut edges);
-    Some(stations.verdict(&edges, unresolved, off_station))
+    let cone_redundant = stations.close_cones(&mut edges);
+    Some(stations.verdict(&edges, unresolved, off_station, cone_redundant))
 }
 
 /// The datum kind ([`crate::readable::DatumDescriptor::kind`]) of a
@@ -1272,8 +1661,13 @@ pub(crate) fn is_owed_dimension(datum: Option<&crate::readable::DatumDescriptor>
 /// The length runs to a plane of the group nearest the origin, or failing a
 /// plane to a feature axis; it names that face and the face at the origin
 /// (none when the origin is the box end alone: a rounded or slanted end),
-/// and is measured from the origin. A group with no plane and no feature
-/// axis (a tangent line alone) is left to the certificate, which names it.
+/// and is measured from the origin. A group with only a rim (where two
+/// turned faces meet: a hub's taper and its weld end) gets a length to the
+/// rim, naming its two faces, then the face at the origin. A group with no
+/// plane, feature axis or rim (a tangent line alone, a cone end's radius) is
+/// left to the certificate, which names it. A cone's stated angle locates
+/// what it gives (`close_cones`), so a cone stated by its two diameters and
+/// its angle owes no length.
 /// `holes` are the part's hole stacks: the sheet states each one, callout or
 /// table row, depths included, so their floors are not owed again.
 pub(crate) fn owed_dimensions(
@@ -1284,8 +1678,9 @@ pub(crate) fn owed_dimensions(
 ) -> Vec<DimensionRecord> {
     let mut named = Named::default();
     for r in table {
-        named.note(&r.kind, &r.entities);
+        named.note(&r.kind, &r.entities, r.value, &r.id);
     }
+    named.note_holes(holes.iter().copied());
     let Some(stations) = stations_of(model, solid, &named) else {
         return Vec::new();
     };
@@ -1294,6 +1689,7 @@ pub(crate) fn owed_dimensions(
     let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
     stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
     stations.join_hole_depths(holes, &mut edges);
+    stations.close_cones(&mut edges);
 
     let unit = model.document_unit();
     let unit_suffix = unit.suffix();
@@ -1326,14 +1722,22 @@ pub(crate) fn owed_dimensions(
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
             };
-            let Some(target) =
-                nearest(&|s| !s.planes.is_empty()).or_else(|| nearest(&|s| !s.centres.is_empty()))
+            let Some(target) = nearest(&|s| !s.planes.is_empty())
+                .or_else(|| nearest(&|s| !s.centres.is_empty()))
+                .or_else(|| nearest(&|s| !s.rims.is_empty()))
             else {
                 continue;
             };
-            let Some(face) = st.st[target].named_face() else {
-                continue;
+            // The face the length runs to: a plane or a feature axis; else the
+            // rim's two faces, the second standing for the circle they share.
+            let named_faces: Vec<u32> = match st.st[target].named_face() {
+                Some(f) => vec![f],
+                None => match st.st[target].rims.iter().next() {
+                    Some(&(a, b)) => vec![a, b],
+                    None => continue,
+                },
             };
+            let face = named_faces[0];
             let target_at = st.st[target].offset;
             let value = (target_at - datum_at).abs();
             if value <= stations.part.tol {
@@ -1354,7 +1758,7 @@ pub(crate) fn owed_dimensions(
             direction[k] = if target_at >= datum_at { 1.0 } else { -1.0 };
             let mut origin_point = anchor;
             origin_point[k] = datum_at;
-            let entities: Vec<u32> = std::iter::once(face).chain(datum_face).collect();
+            let entities: Vec<u32> = named_faces.into_iter().chain(datum_face).collect();
             out.push(DimensionRecord {
                 id: format!("st{}{}", AXES[k].to_lowercase(), out.len()),
                 kind: "length".to_string(),
@@ -1392,7 +1796,9 @@ pub(crate) enum StationRemeasure {
 /// Re-measure, on the live model, a dimension [`owed_dimensions`] made: the
 /// distance along its axis between its first face's station and its datum --
 /// its second face's station, or the part's box minimum when it names one
-/// face.
+/// face. When its first face is a cylinder or cone along that axis, the
+/// length runs to a rim: the circle where that face meets its second face,
+/// and the datum is its third face (or the box minimum).
 pub(crate) fn remeasure_owed(
     model: &BRepModel,
     solid: SolidId,
@@ -1424,10 +1830,38 @@ pub(crate) fn remeasure_owed(
             ))),
         }
     };
-    let (Some(&first), rest) = (entities.first(), entities.get(1)) else {
+    let Some(&first) = entities.first() else {
         return Err(StationRemeasure::Dangling("it names no face".to_string()));
     };
-    let at = station(first)?;
+    let first_axis = aag
+        .node(first)
+        .ok_or_else(|| StationRemeasure::Dangling(format!("face {first} is gone")))
+        .map(|n| turned_axis(&n.geometry))?;
+    let (at, rest) = match first_axis {
+        Some(line) if along(line.1, ALONG) == Some(k) => {
+            let Some(&partner) = entities.get(1) else {
+                return Err(StationRemeasure::Dangling(format!(
+                    "the rim of face {first} names no second face"
+                )));
+            };
+            if aag.node(partner).is_none() {
+                return Err(StationRemeasure::Dangling(format!(
+                    "face {partner} is gone"
+                )));
+            }
+            let rim = aag
+                .arcs_between(first, partner)
+                .iter()
+                .find_map(|arc| rim_circle(model, arc.edge, line.0, line.1))
+                .ok_or_else(|| {
+                    StationRemeasure::Moved(format!(
+                        "faces {first} and {partner} no longer meet in a circle"
+                    ))
+                })?;
+            (line.0[k] + rim.station * line.1[k], entities.get(2))
+        }
+        _ => (station(first)?, entities.get(1)),
+    };
     let from = match rest {
         Some(&f) => station(f)?,
         None => {
@@ -1461,4 +1895,201 @@ fn path(tree: &[Vec<(usize, String)>], a: usize, b: usize) -> Vec<String> {
         x = *p;
     }
     out
+}
+
+// Reason: test module -- panicking (expect/assert) is the test framework's
+// failure mechanism; the workspace production deny stands.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::math::Vector3;
+    use crate::operations::revolve::{revolve_meridian, RevolveOptions};
+
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn record(id: &str, kind: &str, value: f64, entities: Vec<u32>) -> DimensionRecord {
+        DimensionRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            value,
+            unit: "mm".to_string(),
+            label: format!("{value}"),
+            pid: None,
+            entities,
+            anchor: [0.0; 3],
+            direction: Z,
+            axis: None,
+            datum: None,
+        }
+    }
+
+    /// The face of `aag` that `pick` accepts; there must be exactly one.
+    fn one_face(aag: &AttributedAdjacencyGraph, pick: impl Fn(&FaceGeometry) -> bool) -> u32 {
+        let faces: Vec<u32> = aag
+            .nodes
+            .iter()
+            .filter(|n| pick(&n.geometry))
+            .map(|n| n.face)
+            .collect();
+        assert_eq!(faces.len(), 1, "fixture: one face");
+        faces[0]
+    }
+
+    /// A table that states a weld neck's hub by its angle alone (no Ø131, no
+    /// 48) owes ONE length along the axis: from the raised face to the rim
+    /// where the taper meets the weld end, naming the rim's two faces then the
+    /// raised face -- and that length re-measures 48 on the live model. The
+    /// hub's Ø131, a cone end's size, is not owed as a length: it is left to
+    /// the certificate. RED before the stations were widened: the table owed
+    /// nothing, the circle at z = 48 being no station.
+    ///
+    /// Mutation: skip a missing group with no plane and no feature axis (the
+    /// step-3 rule) -> nothing owed -> RED.
+    #[test]
+    fn a_table_that_leaves_the_end_of_a_taper_unlocated_owes_a_length_to_its_rim() {
+        let mut m = BRepModel::new();
+        let (r_bore, r_rf, r_od, r_hub, r_weld) =
+            (107.1 / 2.0, 158.0 / 2.0, 110.0, 131.0 / 2.0, 114.3 / 2.0);
+        let meridian = [
+            (r_bore, 0.0),
+            (r_rf, 0.0),
+            (r_rf, 2.0),
+            (r_od, 2.0),
+            (r_od, 22.0),
+            (r_hub, 22.0),
+            (r_weld, 48.0),
+            (r_weld, 54.0),
+            (r_bore, 54.0),
+        ];
+        let opts = RevolveOptions {
+            axis_origin: Point3::new(0.0, 0.0, 0.0),
+            axis_direction: Vector3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::TAU,
+            segments: 96,
+            ..Default::default()
+        };
+        let s = revolve_meridian(&mut m, &meridian, opts).expect("revolve the weld neck");
+        let aag = attributed_adjacency_graph(&m, s);
+        let hub = one_face(&aag, |g| matches!(g, FaceGeometry::Cone { .. }));
+        let weld = one_face(
+            &aag,
+            |g| matches!(g, FaceGeometry::Cylinder { radius, .. } if (radius - r_weld).abs() < 1e-9),
+        );
+        let plane_at = |z: f64| {
+            one_face(&aag, |g| {
+                matches!(g, FaceGeometry::Plane { origin, normal }
+                    if normal[2].abs() > 1.0 - 1e-9 && (origin[2] - z).abs() < 1e-9)
+            })
+        };
+        let (z0, z2, z22) = (plane_at(0.0), plane_at(2.0), plane_at(22.0));
+        let table = vec![
+            record("ez", "extent", 54.0, vec![]),
+            record("rf", "length", 2.0, vec![z2, z0]),
+            record("plate", "length", 22.0, vec![z22, z0]),
+            record("taper", "angle", 17.8, vec![hub]),
+        ];
+        let owed = owed_dimensions(&m, s, &table, &[]);
+        assert_eq!(owed.len(), 1, "{owed:?}");
+        let o = &owed[0];
+        assert!(o.direction[2].abs() > 0.5, "along the axis: {o:?}");
+        assert!((o.value - 48.0).abs() < 1e-6, "{o:?}");
+        assert_eq!(o.entities, vec![hub.min(weld), hub.max(weld), z0]);
+        assert!(is_owed_dimension(o.datum.as_ref()));
+        let live = remeasure_owed(&m, s, &o.entities, Some(o.direction)).expect("re-measures");
+        assert!((live - 48.0).abs() < 1e-6, "{live}");
+    }
+
+    /// A hub's taper on Z from z = 22 to the rim at z = 48, its Ø131 and
+    /// Ø114.3 and its angle stated; `z22` puts a station at its large end
+    /// (a plane there) or leaves none (the end meets a blend).
+    fn taper(z22: bool) -> Stations {
+        let face = 7;
+        let radial = || {
+            AxisStations::build(
+                vec![
+                    (0.0, face, At::Centre),
+                    (-65.5, face, At::Tangent),
+                    (65.5, face, At::Tangent),
+                    (-57.15, face, At::Tangent),
+                    (57.15, face, At::Tangent),
+                ],
+                1e-9,
+                -110.0,
+                110.0,
+                1e-6,
+            )
+        };
+        let mut along = vec![(48.0, face, At::Rim(8))];
+        if z22 {
+            along.push((22.0, 9, At::Plane));
+        }
+        let mut ties = Vec::new();
+        for (r, id) in [(65.5, "d131"), (57.15, "d114")] {
+            for k in 0..2 {
+                for t in [-r, r] {
+                    ties.push(Tie {
+                        axis: k,
+                        centre: 0.0,
+                        tangent: t,
+                        source: id.to_string(),
+                        how: "cone diameter",
+                    });
+                }
+            }
+        }
+        Stations {
+            axes: vec![
+                radial(),
+                radial(),
+                AxisStations::build(along, 1e-9, 0.0, 54.0, 1e-6),
+            ],
+            part: Part {
+                face_box: HashMap::new(),
+                tol: 1e-6,
+            },
+            role: BTreeMap::new(),
+            ties,
+            cylinder_axis: HashMap::new(),
+            cones: vec![ConeFrustum {
+                axis: 2,
+                centre: [0.0; 3],
+                ends: [(22.0, 65.5), (48.0, 57.15)],
+                angle: Some("taper".to_string()),
+                diameters: vec!["d131".to_string(), "d114".to_string()],
+            }],
+        }
+    }
+
+    /// A cone end that meets a blend has no station, so the cone's length is
+    /// not KNOWN there -- it is unchecked: with both end diameters and the
+    /// angle stated, the angle is not stated twice, and nothing is joined on
+    /// the axis. With a station at that end the length is open and the angle
+    /// joins it. RED before (found by a SubQ review of this change,
+    /// 2026-12-03): an end with no station counted as known, so the angle of
+    /// every fillet-ended hub read redundant.
+    ///
+    /// Mutation: count a missing end station as known -> RED.
+    #[test]
+    fn a_cone_end_at_a_blend_leaves_its_length_unchecked_not_known() {
+        let at_blend = taper(false);
+        let mut edges = at_blend.tie_edges();
+        let redundant = at_blend.close_cones(&mut edges);
+        assert!(redundant.is_empty(), "{redundant:?}");
+        assert!(edges[2].is_empty(), "nothing to join on the axis");
+
+        let at_plane = taper(true);
+        let mut edges = at_plane.tie_edges();
+        let redundant = at_plane.close_cones(&mut edges);
+        assert!(redundant.is_empty(), "{redundant:?}");
+        let joins: Vec<(&str, &str)> = edges[2]
+            .iter()
+            .map(|e| (e.source.as_str(), e.how))
+            .collect();
+        assert_eq!(
+            joins,
+            vec![("taper", "cone angle")],
+            "the angle gives the length"
+        );
+    }
 }
