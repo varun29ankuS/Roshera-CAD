@@ -946,6 +946,46 @@ fn edge_faces_of(model: &BRepModel, solid_id: SolidId) -> std::collections::Hash
     map
 }
 
+/// Does a coaxial cylinder of radius `r` border cone face `fid`? Then the
+/// circle where they meet is that cylinder's own, and the cylinder's diameter
+/// row states it: a drill point's large end is its hole's Ø, a hub taper's
+/// small end the weld end's Ø. The cone owes no second row for that end
+/// (rows for both read as two facts of one circle, and a drill point's "Ø12"
+/// went unplaced on every blind hole of a STEP part once its cone's ends
+/// were read).
+fn cone_end_is_a_cylinders(
+    model: &BRepModel,
+    edge_faces: &std::collections::HashMap<u32, Vec<u32>>,
+    fid: u32,
+    face: &Face,
+    apex: Point3,
+    axis: Vector3,
+    r: f64,
+) -> bool {
+    let tol = BLEND_GEOM_TOL * r.max(1.0);
+    face_edges(model, face).iter().any(|e| {
+        edge_faces.get(e).into_iter().flatten().any(|&g| {
+            if g == fid {
+                return false;
+            }
+            let Some(cyl) = model
+                .faces
+                .get(g)
+                .and_then(|gf| model.surfaces.get(gf.surface_id))
+                .and_then(|s| s.as_any().downcast_ref::<Cylinder>())
+            else {
+                return false;
+            };
+            let Ok(ca) = cyl.axis.normalize() else {
+                return false;
+            };
+            let d = cyl.origin - apex;
+            let off = (d - axis * d.dot(&axis)).magnitude();
+            ca.dot(&axis).abs() >= 1.0 - 1e-9 && off <= tol && (cyl.radius - r).abs() <= tol
+        })
+    })
+}
+
 /// The edges of `face`'s loops (each once).
 fn face_edges(model: &BRepModel, face: &Face) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
@@ -1170,6 +1210,9 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
     // ── Per analytic surface: bores/bosses, spheres, cones ────────────────────
     // A frustum's small-end diameter, numbered after every other row.
     let mut small_ends: Vec<DimensionRecord> = Vec::new();
+    // Which faces share each edge: a cone end a coaxial cylinder borders is
+    // stated by the cylinder's row.
+    let edge_faces = edge_faces_of(model, solid_id);
     let solid = match model.solids.get(solid_id) {
         Some(s) => s,
         None => return dedupe_coincident(out),
@@ -1436,7 +1479,19 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                         r,
                     ))
                 };
-                if let Some((rim_anchor, radial, r)) = rim(h) {
+                // An end a coaxial cylinder of its size borders is stated by
+                // that cylinder's row. Its id is taken all the same, so the
+                // rows after it keep their ids.
+                let shared = |r: f64| {
+                    cone_end_is_a_cylinders(model, &edge_faces, fid, face, cone.apex, axis, r)
+                };
+                if let Some((rim_anchor, radial, r)) = rim(h).filter(|(_, _, r)| {
+                    let own = !shared(*r);
+                    if !own {
+                        let _ = id();
+                    }
+                    own
+                }) {
                     out.push(DimensionRecord {
                         id: id(),
                         kind: "diameter".into(),
@@ -1457,7 +1512,7 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                 // cone -- never off the surface's height limits alone, which
                 // can be the uncut surface's; recorded after every other row
                 // (see below) so the rows before it keep their ids.
-                if let Some((station, r)) = small {
+                if let Some((station, r)) = small.filter(|(_, r)| !shared(*r)) {
                     if let Some((u, _)) = radial_frame(axis) {
                         let c = cone.apex + axis * station;
                         let rim_anchor = [c.x + u.x * r, c.y + u.y * r, c.z + u.z * r];

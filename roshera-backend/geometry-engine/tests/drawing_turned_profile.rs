@@ -138,23 +138,42 @@ fn diameters_on(m: &BRepModel, s: SolidId, face: u32) -> Vec<f64> {
     v
 }
 
-/// The dimension table states a frustum's two end diameters from the
-/// face's own trim edges, whether or not the surface carries a height: the
-/// kernel's revolved hub and the same hub as a STEP file gives it read Ø114.3
-/// and Ø131 alike. RED before: the imported cone had no height, so the large
-/// end was read at the apex (radius 0, no row) and the small end, checked
-/// against that large end, was dropped too -- the hub kept only its angle.
+/// The dimension table states a frustum's end diameters from the face's own
+/// trim edges, whether or not the surface carries a height -- each end once:
+/// the hub's Ø131 is the cone's own, and its Ø114.3 is the circle where the
+/// cone meets the weld end, a cylinder of that size whose own row states it.
+/// The kernel's revolved hub and the same hub as a STEP file read alike.
 ///
-/// Mutation: read the large end off `height_limits` only -> the imported
-/// hub states no diameter -> RED.
+/// RED before the cone's ends were read off its trim edges: the imported cone
+/// had no height, so neither end had a row (the hub kept only its angle).
+/// RED before an end a cylinder borders was left to the cylinder: the hub
+/// stated Ø114.3 a second time, and every blind hole's drill point stated its
+/// hole's Ø again (49 unplaced "Ø12" on CADGenBench part 120, 12-03).
+///
+/// Mutations: read the large end off `height_limits` only -> the imported
+/// hub states no diameter -> RED; state both ends whatever borders them ->
+/// [114.3, 131] on the hub -> RED.
 #[test]
-fn a_cone_from_a_step_file_states_both_end_diameters() {
+fn a_cone_from_a_step_file_states_each_end_diameter_once() {
     let (m, s) = dn100_weld_neck();
     let hub = hub_cone(&m, s);
+    let weld = attributed_adjacency_graph(&m, s)
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(n.geometry, FaceGeometry::Cylinder { radius, .. } if (radius - 114.3 / 2.0).abs() < 1e-9)
+        })
+        .map(|n| n.face)
+        .expect("the weld end's cylinder");
     assert_eq!(
         diameters_on(&m, s, hub),
-        vec![114.3, 131.0],
+        vec![131.0],
         "the kernel's own hub"
+    );
+    assert_eq!(
+        diameters_on(&m, s, weld),
+        vec![114.3],
+        "the weld end states its own Ø"
     );
 
     let (mut imported, s2) = dn100_weld_neck();
@@ -162,7 +181,7 @@ fn a_cone_from_a_step_file_states_both_end_diameters() {
     let hub2 = hub_cone(&imported, s2);
     assert_eq!(
         diameters_on(&imported, s2, hub2),
-        vec![114.3, 131.0],
+        vec![131.0],
         "the same hub as a STEP file states it"
     );
 }
