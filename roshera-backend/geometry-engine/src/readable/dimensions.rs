@@ -1373,13 +1373,24 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                 let deg = cone.half_angle.to_degrees();
                 let axis = cone.axis.normalize().unwrap_or(cone.axis);
                 let cone_axis_arr = [axis.x, axis.y, axis.z];
-                let h = match cone.height_limits {
-                    Some([a, b]) => a.abs().max(b.abs()),
-                    None => 0.0,
+                // The frustum's ends, read off the face's own trim edges when
+                // both rims lie on this cone. A cone from a STEP file is an
+                // unbounded surface (`CONICAL_SURFACE` gives a radius and a
+                // semi-angle, never a height), so reading the large end off
+                // `height_limits` put it at the apex: no row for either end
+                // (a weld-neck hub kept only its angle -- neither Ø131 nor
+                // Ø114.3). The surface's height is the fallback only.
+                let (h, small) = match cone_rims(model, face, cone, axis) {
+                    Some((large, small)) => (large.0, small),
+                    None => {
+                        let h = match cone.height_limits {
+                            Some([a, b]) => a.abs().max(b.abs()),
+                            None => 0.0,
+                        };
+                        let base_r = h * cone.half_angle.tan();
+                        (h, cone_small_end(model, face, cone, axis, base_r))
+                    }
                 };
-                let base_r = h * cone.half_angle.tan();
-                // The frustum's small end, when the face's trim edges show one.
-                let small = cone_small_end(model, face, cone, axis, base_r);
                 // The angle is a point callout ON THE AXIS, half way along the
                 // frustum when both its ends are known (else at the large
                 // end); a view puts it on the generator it sees
@@ -1413,7 +1424,7 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
                 // a point 75 mm off it, and an X-axis cone's diameter ran
                 // along its own axis.)
                 let rim = |h: f64| -> Option<([f64; 3], [f64; 3], f64)> {
-                    let r = h * cone.half_angle.tan();
+                    let r = h.abs() * cone.half_angle.tan();
                     if !(r > 1e-9) {
                         return None;
                     }
@@ -1658,6 +1669,36 @@ fn blend_profile(
 /// id: the large end keeps `"diameter"`, so the two rows of one face never
 /// share an identity (the certificate re-measures a dimension by its pid).
 const CONE_SMALL_END_PID_KIND: &str = "diameter_small_end";
+
+/// A cone face's two rims `(small, large)`, each `(station along the axis
+/// from the apex, radius)`, read off the face's trim edges. `None` when the
+/// face shows no such pair: a rim that is not one circle, a rim off this cone,
+/// or no large end. The small end is `None` when it is a point (a drill tip's
+/// cone runs to its apex) or no smaller than the large end.
+fn cone_rims(
+    model: &BRepModel,
+    face: &Face,
+    cone: &Cone,
+    axis: Vector3,
+) -> Option<((f64, f64), Option<(f64, f64)>)> {
+    let profile = blend_profile(model, face, cone.apex, axis, radial_frame(axis)?)?;
+    let tan = cone.half_angle.tan();
+    let [p0, p1] = profile.rims;
+    let (small, large) = if p0.1 <= p1.1 { (p0, p1) } else { (p1, p0) };
+    let tol = BLEND_GEOM_TOL * large.1.max(1.0);
+    // Both rims lie on this cone: radius = |station| * tan(half-angle).
+    if [small, large]
+        .iter()
+        .any(|p| (p.1 - p.0.abs() * tan).abs() > tol)
+    {
+        return None;
+    }
+    if large.1 <= tol {
+        return None;
+    }
+    let small = (small.1 > tol && large.1 - small.1 > tol).then_some(small);
+    Some((large, small))
+}
 
 /// A cone face's small-end rim `(station along the axis from the apex,
 /// radius)`, read off the face's trim edges, or `None` when the face is no
