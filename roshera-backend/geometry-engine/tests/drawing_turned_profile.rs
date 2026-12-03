@@ -455,3 +455,55 @@ fn the_automatic_sheet_of_a_step_weld_neck_locates_its_whole_profile() {
     let stations = cert.station_completeness.clone().expect("station graph");
     assert!(stations.all_located(), "{:?}", stations.summary);
 }
+
+/// A section through a turned part's axis draws the cut and what is SEEN
+/// beyond it, never what the part hides. The weld neck cut through its axis:
+/// through the open bore one sees only the bore's far wall, so no line may
+/// cross the bore between its two ends -- while the cut's own outline, the
+/// bore's two walls, is drawn. RED before: the far halves of the raised
+/// face's, the plate's and the taper's circles (z = 2, 22, 48) were inked
+/// straight across the bore (found 2026-12-02 on the DN100 sheet).
+///
+/// Mutation: treat every edge behind the plane as seen -> lines across the
+/// bore -> RED.
+#[test]
+fn a_section_through_a_weld_neck_draws_nothing_across_its_open_bore() {
+    let (m, s) = dn100(false, 48.0);
+    let view = geometry_engine::drawing::section_view(
+        &m,
+        s,
+        uuid::Uuid::nil(),
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        "SECTION A-A",
+        [0.0, 0.0],
+        1.0,
+    )
+    .expect("the plane cuts the flange");
+    let r_bore = 107.1 / 2.0;
+    // Strictly inside the open bore, half a millimetre clear of its walls and
+    // of its two ends (the bore's end circles, seen through it, lie there).
+    let inside = |p: [f64; 2]| p[0].abs() < r_bore - 0.5 && p[1] > 0.5 && p[1] < 53.5;
+    let across: Vec<([f64; 2], [f64; 2])> = view
+        .polylines
+        .iter()
+        .flat_map(|pl| pl.points.windows(2).map(|w| (w[0], w[1])))
+        .filter(|(a, b)| {
+            inside(*a) || inside(*b) || inside([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])])
+        })
+        .collect();
+    assert!(across.is_empty(), "lines across the open bore: {across:?}");
+    let wall = |x: f64| {
+        view.polylines.iter().any(|pl| {
+            pl.points.windows(2).any(|w| {
+                (w[0][0] - x).abs() < 1e-6
+                    && (w[1][0] - x).abs() < 1e-6
+                    && (w[0][1] - w[1][1]).abs() > 1.0
+            })
+        })
+    };
+    assert!(
+        wall(r_bore) && wall(-r_bore),
+        "the bore's two walls are drawn"
+    );
+}

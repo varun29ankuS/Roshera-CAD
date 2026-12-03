@@ -21,6 +21,8 @@ use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::surface::Cylinder;
 use crate::primitives::topology_builder::BRepModel;
+use crate::queries::raycast::ray_hit_face_t;
+use crate::tessellation::surface::LoopUvCache;
 
 use super::centerlines::{dedup_centerlines, extend_segment, face_axial_extent, Centerline};
 use super::projection::DEFAULT_CURVE_SAMPLES;
@@ -52,6 +54,10 @@ struct SectionCache {
     /// Address of the model the scope was opened on.
     model: usize,
     entries: HashMap<SectionKey, Option<Vec<SectionCap>>>,
+    /// What each cut shows beyond the plane ([`back_of_plane_outline`]), in
+    /// the plane's own frame: like the cut, it depends on the part and the
+    /// plane only, and seeing it is a ray test per edge sample.
+    beyond: HashMap<SectionKey, Vec<Polyline2d>>,
 }
 
 /// Holds the section cache open for one drawing build over `model`.
@@ -83,6 +89,7 @@ impl<'m> SectionCacheScope<'m> {
         let fresh = SectionCache {
             model: here,
             entries: HashMap::new(),
+            beyond: HashMap::new(),
         };
         let previous = SECTION_CACHE.with(|c| c.borrow_mut().replace(fresh));
         Self {
@@ -105,13 +112,8 @@ impl Drop for SectionCacheScope<'_> {
 
 /// The caps of `solid_id` cut by the plane, from the open scope's cache
 /// when it holds them (`None`: the cut failed).
-fn cut_caps(
-    model: &BRepModel,
-    solid_id: SolidId,
-    plane_origin: Point3,
-    plane_normal: Vector3,
-) -> Option<Vec<SectionCap>> {
-    let key: SectionKey = (
+fn section_key(solid_id: SolidId, plane_origin: Point3, plane_normal: Vector3) -> SectionKey {
+    (
         solid_id,
         [
             plane_origin.x.to_bits(),
@@ -123,7 +125,16 @@ fn cut_caps(
             plane_normal.y.to_bits(),
             plane_normal.z.to_bits(),
         ],
-    );
+    )
+}
+
+fn cut_caps(
+    model: &BRepModel,
+    solid_id: SolidId,
+    plane_origin: Point3,
+    plane_normal: Vector3,
+) -> Option<Vec<SectionCap>> {
+    let key = section_key(solid_id, plane_origin, plane_normal);
     let here = model as *const BRepModel as usize;
     let hit = SECTION_CACHE.with(|c| {
         c.borrow()
@@ -268,9 +279,11 @@ pub fn section_view(
     let mut polylines: Vec<Polyline2d> = Vec::new();
     let mut hatch: Vec<Polyline2d> = Vec::new();
     // Outline = edges used by exactly one triangle (the section boundary).
+    let mut outline: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for (a, b, c) in edge_count.values() {
         if *c == 1 {
             polylines.push(Polyline2d::from_points(vec![*a, *b]));
+            outline.push((*a, *b));
         }
     }
 
@@ -293,17 +306,31 @@ pub fn section_view(
     // disconnected hatched confetti — nothing ties the bands together into a
     // part. Add the REAL geometry a section reveals beyond the cut: every
     // solid edge behind the plane (the far bore wall, the far side of a
-    // bolt hole, the outer profile), clipped at the plane. See
-    // `back_of_plane_outline`'s doc for what this deliberately does not
-    // attempt (occlusion among the kept material itself).
-    polylines.extend(back_of_plane_outline(
-        model,
-        solid_id,
-        plane_origin,
-        n,
-        u,
-        v,
-    ));
+    // bolt hole, the outer profile), clipped at the plane, and only where
+    // nothing stands in front of it: the cut face itself, or the kept
+    // material between the plane and the edge (see `back_of_plane_outline`).
+    let key = section_key(solid_id, plane_origin, plane_normal);
+    let here = model as *const BRepModel as usize;
+    let cached = SECTION_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|cache| cache.model == here)
+            .and_then(|cache| cache.beyond.get(&key).cloned())
+    });
+    let beyond = match cached {
+        Some(lines) => lines,
+        None => {
+            let cut = CutIndex::new(&tris2d, &outline);
+            let lines = back_of_plane_outline(model, solid_id, plane_origin, n, u, v, &cut);
+            SECTION_CACHE.with(|c| {
+                if let Some(cache) = c.borrow_mut().as_mut().filter(|cache| cache.model == here) {
+                    cache.beyond.insert(key, lines.clone());
+                }
+            });
+            lines
+        }
+    };
+    polylines.extend(beyond);
     stage("back_of_plane_outline");
     let centerlines = section_centerlines(model, solid_id, plane_origin, n, u, v);
     stage("section_centerlines");
@@ -457,6 +484,216 @@ fn tri_hatch_span(t: &[[f64; 2]; 3], c: f64) -> Option<(f64, f64)> {
     }
 }
 
+/// Samples along a straight edge behind the plane: enough that a stretch of
+/// it seen through a bore between two hidden ends is found.
+const LINE_SAMPLES: usize = 9;
+
+/// Halvings of a chord to find where an edge passes behind something: 2^-10
+/// of the chord.
+const VISIBILITY_BISECTIONS: usize = 10;
+
+/// The cut faces of a section in the plane's 2D frame, indexed for point
+/// queries: does the cut cover a point (so whatever lies behind the plane
+/// there is hidden by the cut face), away from the cut's own outline?
+struct CutIndex<'a> {
+    tris: &'a [[[f64; 2]; 3]],
+    outline: &'a [([f64; 2], [f64; 2])],
+    lo: [f64; 2],
+    cell: f64,
+    n: usize,
+    tri_cells: Vec<Vec<usize>>,
+    seg_cells: Vec<Vec<usize>>,
+    /// A length small against the cut: how near its outline a point is ON
+    /// it, and how near the plane a point is AT it.
+    eps: f64,
+}
+
+impl<'a> CutIndex<'a> {
+    fn new(tris: &'a [[[f64; 2]; 3]], outline: &'a [([f64; 2], [f64; 2])]) -> Self {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in tris.iter().flatten() {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if tris.is_empty() {
+            lo = [0.0; 2];
+            hi = [0.0; 2];
+        }
+        let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+        let eps = 1e-5 * w.hypot(h) + 1e-3;
+        let n = ((tris.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
+        let cell = (w.max(h) / n as f64).max(1e-9);
+        let mut index = Self {
+            tris,
+            outline,
+            lo,
+            cell,
+            n,
+            tri_cells: vec![Vec::new(); n * n],
+            seg_cells: vec![Vec::new(); n * n],
+            eps,
+        };
+        for (i, t) in tris.iter().enumerate() {
+            let a = [
+                t[0][0].min(t[1][0]).min(t[2][0]),
+                t[0][1].min(t[1][1]).min(t[2][1]),
+            ];
+            let b = [
+                t[0][0].max(t[1][0]).max(t[2][0]),
+                t[0][1].max(t[1][1]).max(t[2][1]),
+            ];
+            for c in index.cells(a, b) {
+                index.tri_cells[c].push(i);
+            }
+        }
+        for (i, (p, q)) in outline.iter().enumerate() {
+            let a = [p[0].min(q[0]) - eps, p[1].min(q[1]) - eps];
+            let b = [p[0].max(q[0]) + eps, p[1].max(q[1]) + eps];
+            for c in index.cells(a, b) {
+                index.seg_cells[c].push(i);
+            }
+        }
+        index
+    }
+
+    /// The grid column (k = 0) or row (k = 1) of `x`, clamped to the grid.
+    fn at(&self, x: f64, k: usize) -> usize {
+        let i = ((x - self.lo[k]) / self.cell).floor();
+        if i <= 0.0 {
+            0
+        } else {
+            (i as usize).min(self.n - 1)
+        }
+    }
+
+    /// The cells a box `[a, b]` touches.
+    fn cells(&self, a: [f64; 2], b: [f64; 2]) -> Vec<usize> {
+        let (c0, c1, r0, r1) = (
+            self.at(a[0], 0),
+            self.at(b[0], 0),
+            self.at(a[1], 1),
+            self.at(b[1], 1),
+        );
+        let mut out = Vec::with_capacity((c1 - c0 + 1) * (r1 - r0 + 1));
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                out.push(r * self.n + c);
+            }
+        }
+        out
+    }
+
+    /// The cut covers `p`: it lies in a cut triangle, and not on the cut's
+    /// outline (an edge behind the plane that projects onto the outline
+    /// draws over it, never hidden by it).
+    fn covers(&self, p: [f64; 2]) -> bool {
+        if self.tris.is_empty() {
+            return false;
+        }
+        let c = self.at(p[1], 1) * self.n + self.at(p[0], 0);
+        self.tri_cells[c]
+            .iter()
+            .any(|&i| in_triangle(&self.tris[i], p))
+            && !self.seg_cells[c]
+                .iter()
+                .any(|&i| segment_distance(self.outline[i], p) <= self.eps)
+    }
+}
+
+/// The faces of a solid as occluders of the points behind a cutting plane:
+/// each with its world box, padded, so a ray segment from the plane to a
+/// point tests only the faces whose box it passes through (most faces of a
+/// part are nowhere near any one segment), and those with the exact
+/// trimmed-face ray test HLR uses ([`ray_hit_face_t`]), sharing one trim
+/// cache. Testing every face of the solid per sample made a section of a
+/// 125-face part take 12 s.
+struct Occluders {
+    faces: Vec<(FaceId, [f64; 3], [f64; 3])>,
+    cache: LoopUvCache,
+}
+
+impl Occluders {
+    fn new(model: &BRepModel, solid_id: SolidId) -> Self {
+        let mut faces = Vec::new();
+        if let Some(solid) = model.solids.get(solid_id) {
+            let mut shells = vec![solid.outer_shell];
+            shells.extend_from_slice(&solid.inner_shells);
+            shells.extend_from_slice(&solid.peer_shells);
+            for sh in shells {
+                let Some(shell) = model.shells.get(sh) else {
+                    continue;
+                };
+                for &f in &shell.faces {
+                    // A face with no box is always tested.
+                    let (lo, hi) = match crate::queries::region::face_world_box(model, f) {
+                        Some(b) => {
+                            let pad = |a: f64, b: f64| 0.01 * (b - a).abs() + 1e-3;
+                            let p = [
+                                pad(b.min.x, b.max.x),
+                                pad(b.min.y, b.max.y),
+                                pad(b.min.z, b.max.z),
+                            ];
+                            (
+                                [b.min.x - p[0], b.min.y - p[1], b.min.z - p[2]],
+                                [b.max.x + p[0], b.max.y + p[1], b.max.z + p[2]],
+                            )
+                        }
+                        None => ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]),
+                    };
+                    faces.push((f, lo, hi));
+                }
+            }
+        }
+        Self {
+            faces,
+            cache: LoopUvCache::new(),
+        }
+    }
+
+    /// Does a face of the solid cross the segment from `from`, along the unit
+    /// `dir`, before `len - eps`?
+    fn hide(&self, model: &BRepModel, from: Point3, dir: Vector3, len: f64, eps: f64) -> bool {
+        let to = from + dir * len;
+        let lo = [from.x.min(to.x), from.y.min(to.y), from.z.min(to.z)];
+        let hi = [from.x.max(to.x), from.y.max(to.y), from.z.max(to.z)];
+        self.faces.iter().any(|(f, flo, fhi)| {
+            (0..3).all(|k| flo[k] <= hi[k] && fhi[k] >= lo[k])
+                && ray_hit_face_t(model, *f, from, dir, &self.cache).is_some_and(|t| t < len - eps)
+        })
+    }
+}
+
+/// `p` lies in triangle `t` or on its border. A triangle of no area covers
+/// nothing.
+fn in_triangle(t: &[[f64; 2]; 3], p: [f64; 2]) -> bool {
+    let area =
+        (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+    if area.abs() <= 1e-18 {
+        return false;
+    }
+    let side =
+        |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let d = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+    let neg = d.iter().any(|x| *x < 0.0);
+    let pos = d.iter().any(|x| *x > 0.0);
+    !(neg && pos)
+}
+
+/// Distance from `p` to the segment `(a, b)`.
+fn segment_distance((a, b): ([f64; 2], [f64; 2]), p: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 0.0 {
+        0.0
+    } else {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+}
+
 /// The wireframe of `solid_id`'s edges that lie BEHIND the cutting plane —
 /// the geometry a real section shows beyond the hatch (D1, 2026-08-16
 /// finding): the far bore wall, the far side of a bolt hole, the outer
@@ -465,21 +702,25 @@ fn tri_hatch_span(t: &[[f64; 2]; 3], c: f64) -> Option<(f64, f64)> {
 /// Custom`, which carries no translation and would misplace everything
 /// whenever `plane_origin` is off the world origin).
 ///
-/// **What this deliberately does NOT do**: occlusion among the kept
-/// material. Drafting convention omits hidden lines from a section (the
-/// cut face is drawn solid, and what is visible through it is drawn solid
-/// too), so every kept edge is inked as a plain visible line — a genuinely
-/// occluded feature behind the KEPT material (e.g. a blind counterbore
-/// tucked behind a boss) would draw solid where a strict hidden-line pass
-/// would dash it. Out of scope for this repair; stated here rather than
-/// silently assumed away.
+/// **Only what is seen.** Drafting convention omits hidden lines from a
+/// section, so an edge behind the plane is inked only where nothing stands
+/// in front of it: not behind the cut face (`cut` covers its point in the
+/// plane), and not behind the kept material between the plane and it (a ray
+/// from the plane toward it meets the solid first). Every edge used to be
+/// inked: the section of a weld-neck flange through its axis drew the far
+/// halves of its outer circles -- the raised face, the plate, the hub's
+/// taper -- as lines straight across the open bore, where the bore's far
+/// wall hides them (found 2026-12-02 beside Bas Automation's sheet of the
+/// same flange). Where visibility changes along an edge, the change is
+/// found by bisecting the chord between the two samples.
 ///
-/// **Approximation**: each edge is sampled at the same cadence
-/// `project_solid_edges` uses everywhere else (2 points for a line,
-/// [`DEFAULT_CURVE_SAMPLES`] for a curve); a plane crossing between two
+/// **Approximation**: a curve is sampled at [`DEFAULT_CURVE_SAMPLES`] points
+/// and a line at [`LINE_SAMPLES`] (a line needs more than its two ends here:
+/// what hides it can hide its middle only); a plane crossing between two
 /// samples is a single linear interpolation, not a re-intersection of the
-/// underlying curve with the plane. Negligible against the sample cadence
-/// on every fixture this module targets; never claimed exact.
+/// underlying curve with the plane, and a change of visibility between two
+/// samples is bisected on their chord. A stretch shown or hidden between two
+/// samples is missed. Never claimed exact.
 ///
 /// **Seam edges are excluded.** A cylinder's lateral face closes its (u, v)
 /// parameter rectangle with one seam edge referenced by that face alone
@@ -494,6 +735,7 @@ fn back_of_plane_outline(
     n: Vector3,
     u: Vector3,
     v: Vector3,
+    cut: &CutIndex,
 ) -> Vec<Polyline2d> {
     let Some(solid) = model.solids.get(solid_id) else {
         return Vec::new();
@@ -532,6 +774,22 @@ fn back_of_plane_outline(
         [d.dot(&u), d.dot(&v)]
     };
     let keep = |d: f64| d <= tol;
+    // Is a point behind the plane seen? Not where the cut face covers it,
+    // and not where the kept material stands between the plane and it. A
+    // point at the plane is the cut's own outline, and seen.
+    let eps = cut.eps;
+    let occluders = Occluders::new(model, solid_id);
+    let seen = |p: Point3| -> bool {
+        let d = depth(p);
+        if d > -eps {
+            return true;
+        }
+        if cut.covers(coord2d(p)) {
+            return false;
+        }
+        // From the plane in front of `p`, toward it: kept material between.
+        !occluders.hide(model, p - n * d, -n, -d, eps)
+    };
 
     let mut visited: HashSet<EdgeId> = HashSet::new();
     let mut out: Vec<Polyline2d> = Vec::new();
@@ -562,9 +820,11 @@ fn back_of_plane_outline(
                     let Some(curve) = model.curves.get(edge.curve_id) else {
                         continue;
                     };
+                    // A line is sampled too: what hides it can hide its
+                    // middle and not its ends (a far edge seen through a bore).
                     let is_linear = curve.is_linear(Tolerance::default());
                     let n_samples = if is_linear {
-                        2
+                        LINE_SAMPLES
                     } else {
                         DEFAULT_CURVE_SAMPLES.max(2)
                     };
@@ -587,36 +847,55 @@ fn back_of_plane_outline(
                         continue;
                     }
 
-                    // Walk consecutive samples, splitting the run at every
-                    // depth-zero crossing and keeping only sub-runs behind
-                    // the plane — the material a section leaves standing
-                    // once the front half is cut away.
+                    // Walk consecutive samples, splitting the run wherever a
+                    // sample stops or starts being shown: behind the plane
+                    // (the material a section leaves standing once the front
+                    // half is cut away) and seen.
                     let depths: Vec<f64> = pts3.iter().map(|&p| depth(p)).collect();
                     let coords: Vec<[f64; 2]> = pts3.iter().map(|&p| coord2d(p)).collect();
+                    let shown: Vec<bool> = pts3
+                        .iter()
+                        .zip(&depths)
+                        .map(|(&p, &d)| keep(d) && seen(p))
+                        .collect();
                     let mut cur: Vec<[f64; 2]> = Vec::new();
                     for i in 0..pts3.len() {
-                        if keep(depths[i]) {
+                        if shown[i] {
                             cur.push(coords[i]);
                         } else if cur.len() >= 2 {
                             out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
                         } else {
                             cur.clear();
                         }
-                        if i + 1 < pts3.len() {
+                        if i + 1 < pts3.len() && shown[i] != shown[i + 1] {
                             let (d0, d1) = (depths[i], depths[i + 1]);
-                            if keep(d0) != keep(d1) {
+                            let cross = if keep(d0) != keep(d1) {
+                                // It crosses the plane: the run ends (or
+                                // starts) exactly there.
                                 let t = d0 / (d0 - d1);
-                                let cross = [
+                                [
                                     coords[i][0] + t * (coords[i + 1][0] - coords[i][0]),
                                     coords[i][1] + t * (coords[i + 1][1] - coords[i][1]),
-                                ];
-                                cur.push(cross);
-                                if keep(d0) {
-                                    // The kept run ends exactly at the plane.
-                                    out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
+                                ]
+                            } else {
+                                // Something comes in front of it: bisect the
+                                // chord for where.
+                                let (mut a, mut b) = (pts3[i], pts3[i + 1]);
+                                for _ in 0..VISIBILITY_BISECTIONS {
+                                    let mid = a + (b - a) * 0.5;
+                                    if seen(mid) == shown[i] {
+                                        a = mid;
+                                    } else {
+                                        b = mid;
+                                    }
                                 }
-                                // else: the cross point starts a new kept run.
+                                coord2d(a + (b - a) * 0.5)
+                            };
+                            cur.push(cross);
+                            if shown[i] {
+                                out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
                             }
+                            // else: the cross point starts a new run.
                         }
                     }
                     if cur.len() >= 2 {
@@ -811,7 +1090,9 @@ mod back_of_plane_outline_tests {
         let n = Vector3::new(1.0, 0.0, 0.0);
         let v = Vector3::new(0.0, 0.0, 1.0);
         let u = v.cross(&n);
-        let out = back_of_plane_outline(&m, sid, Point3::new(6.0, 0.0, 0.0), n, u, v);
+        // The plane misses the box: nothing is cut.
+        let no_cut = CutIndex::new(&[], &[]);
+        let out = back_of_plane_outline(&m, sid, Point3::new(6.0, 0.0, 0.0), n, u, v, &no_cut);
         assert!(
             !out.is_empty(),
             "a box entirely BEHIND the cutting plane must produce outline edges"
@@ -831,7 +1112,8 @@ mod back_of_plane_outline_tests {
         let n = Vector3::new(1.0, 0.0, 0.0);
         let v = Vector3::new(0.0, 0.0, 1.0);
         let u = v.cross(&n);
-        let out = back_of_plane_outline(&m, sid, Point3::new(-6.0, 0.0, 0.0), n, u, v);
+        let no_cut = CutIndex::new(&[], &[]);
+        let out = back_of_plane_outline(&m, sid, Point3::new(-6.0, 0.0, 0.0), n, u, v, &no_cut);
         assert!(
             out.is_empty(),
             "a box entirely IN FRONT of the cutting plane must produce no \
