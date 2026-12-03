@@ -22,6 +22,7 @@ import {
   lastGlobalMutationTurnValue,
   recordImageSent,
 } from "../core.js";
+import { deltaReport } from "../drawing_delta.js";
 
 /** One space-map finding as a line: severity, rule, message, measured vs tolerance. */
 function findingLine(f: any): string {
@@ -75,10 +76,13 @@ async function layoutLines(drawingId: string): Promise<{ lines: string[]; passed
 async function withSheetEffect<T>(
   drawingId: string,
   edit: () => Promise<T>,
-): Promise<{ result: T; sheet_effect: any }> {
+): Promise<{ result: T; sheet_effect: any; warning: string | null; delta: any }> {
   const before = await layoutLines(drawingId);
   const result = await edit();
   const after = await layoutLines(drawingId);
+  // The route's own delta and warning (2026-12-03): certificate, issues by id
+  // and score before -> after, rendered by the one helper every sheet edit uses.
+  const { warning, delta } = deltaReport(result);
   // The backend's certificate before -> after (2026-11-30): a change that
   // leaves a dimension off the sheet, or makes it untrue, is the louder fact.
   // set_sheet once answered "no new layout issues" while it quietly made the
@@ -100,6 +104,8 @@ async function withSheetEffect<T>(
     return {
       result,
       sheet_effect: fb ? { layout_passes: null, ...certificatePart, note: fb.note ?? null } : null,
+      warning,
+      delta,
     };
   }
   const was = new Set(before.lines);
@@ -123,6 +129,8 @@ async function withSheetEffect<T>(
       ...certificatePart,
       note,
     },
+    warning,
+    delta,
   };
 }
 
@@ -255,7 +263,7 @@ export function registerDrawingTools(server: ToolHost): void {
         const body: Record<string, unknown> = { value };
         if (approval_id !== undefined) body.approval_id = approval_id;
         if (approval_request_id !== undefined) body.approval_request_id = approval_request_id;
-        const { result: r, sheet_effect } = await withSheetEffect(drawing_id, () =>
+        const { result: r, sheet_effect, warning, delta } = await withSheetEffect(drawing_id, () =>
           api(
             "POST",
             `/api/drawings/${drawing_id}/dimensions/${encodeURIComponent(dimension_id)}`,
@@ -264,12 +272,14 @@ export function registerDrawingTools(server: ToolHost): void {
           ),
         );
         return ok({
+          warning,
           drawing_id,
           dimension: r?.dimension ?? null,
           driver: r?.driver ?? null,
           sound: r?.mould?.is_sound ?? null,
           policy: r?.policy ?? null,
           sheet_effect,
+          delta,
         });
       } catch (e) {
         return approvalRequestRefusal(e) ?? fail(e);
@@ -399,7 +409,7 @@ export function registerDrawingTools(server: ToolHost): void {
         if (a.suppress !== undefined) {
           body.suppressed = a.suppress ? { by: a.by ?? "", reason: a.reason ?? "" } : null;
         }
-        const { result: r, sheet_effect } = await withSheetEffect(a.drawing_id, () =>
+        const { result: r, sheet_effect, warning, delta } = await withSheetEffect(a.drawing_id, () =>
           api(
             "PATCH",
             `/api/drawings/${a.drawing_id}/dimensions/${encodeURIComponent(a.dimension_id)}`,
@@ -407,6 +417,7 @@ export function registerDrawingTools(server: ToolHost): void {
           ),
         );
         return ok({
+          warning,
           drawing_id: a.drawing_id,
           dimension: r?.dimension ?? null,
           sound: r?.certificate?.sound ?? null,
@@ -414,6 +425,7 @@ export function registerDrawingTools(server: ToolHost): void {
           omission_summary: r?.certificate?.omission_summary ?? [],
           stations: r?.certificate?.station_completeness?.summary ?? [],
           sheet_effect,
+          delta,
         });
       } catch (e) {
         return fail(e);
@@ -644,14 +656,16 @@ export function registerDrawingTools(server: ToolHost): void {
     },
     async ({ drawing_id, projection }) => {
       try {
-        const { result: r, sheet_effect } = await withSheetEffect(drawing_id, () =>
+        const { result: r, sheet_effect, warning, delta } = await withSheetEffect(drawing_id, () =>
           api("PATCH", `/api/drawings/${drawing_id}/projection`, { projection }),
         );
         return ok({
+          warning,
           drawing_id,
           projection: r?.projection ?? projection,
           quality: r?.quality ?? null,
           sheet_effect,
+          delta,
         });
       } catch (e) {
         return fail(e);
@@ -686,10 +700,11 @@ export function registerDrawingTools(server: ToolHost): void {
         const body: Record<string, unknown> = { sheet_size };
         if (orientation !== undefined) body.orientation = orientation;
         if (scale !== undefined) body.scale = scale;
-        const { result: r, sheet_effect } = await withSheetEffect(drawing_id, () =>
+        const { result: r, sheet_effect, warning, delta } = await withSheetEffect(drawing_id, () =>
           api("PATCH", `/api/drawings/${drawing_id}/sheet`, body),
         );
         return ok({
+          warning,
           drawing_id,
           sheet: r?.sheet ?? null,
           previous: r?.previous ?? null,
@@ -697,6 +712,7 @@ export function registerDrawingTools(server: ToolHost): void {
           certificate: r?.certificate ?? null,
           quality: r?.quality ?? null,
           sheet_effect,
+          delta,
         });
       } catch (e) {
         return fail(e);
@@ -723,11 +739,22 @@ export function registerDrawingTools(server: ToolHost): void {
     },
     async ({ drawing_id, title, ...fields }) => {
       try {
-        if (title !== undefined) {
-          await api("PATCH", `/api/drawings/${drawing_id}/rename`, { name: title });
-        }
+        // Two routes, two deltas: the rename's (when a title is given) and
+        // the title block's; a warning from either is the answer's warning.
+        const renamed =
+          title !== undefined
+            ? deltaReport(await api("PATCH", `/api/drawings/${drawing_id}/rename`, { name: title }))
+            : null;
         const tb = await api("PATCH", `/api/drawings/${drawing_id}/title-block`, fields);
-        return ok({ drawing_id, title_block: tb ?? null });
+        const { warning, delta } = deltaReport(tb);
+        const { delta: _d, warning: _w, ...title_block } = tb ?? {};
+        return ok({
+          warning: warning ?? renamed?.warning ?? null,
+          drawing_id,
+          title_block: tb ? title_block : null,
+          ...(renamed ? { rename_delta: renamed.delta } : {}),
+          delta,
+        });
       } catch (e) {
         return fail(e);
       }

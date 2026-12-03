@@ -33,10 +33,17 @@
 {"type":"Tool","data":{"name":"dimension_part","bench":"drawing","effects":"additive"}}
 {"type":"Tool","data":{"name":"document_rename","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"document_units","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_add_view","bench":"drawing","effects":"additive"}}
 {"type":"Tool","data":{"name":"drawing_align","bench":"drawing","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_certificate","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"drawing_delete","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_dimension_properties","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_dimensions","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_export_sheet","bench":"drawing","effects":"additive"}}
+{"type":"Tool","data":{"name":"drawing_get","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"drawing_issues","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"drawing_layout_summary","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"drawing_list","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_look","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_move_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_move_view","bench":"drawing","effects":"changes"}}
@@ -45,6 +52,8 @@
 {"type":"Tool","data":{"name":"drawing_reattach_leader","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_remove_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_remove_view","bench":"drawing","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_rename","bench":"drawing","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_score","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_set_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_set_projection","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_set_sheet","bench":"drawing","effects":"changes"}}
@@ -184,7 +193,7 @@
 {"type":"Concept","data":{"name":"Datum","summary":"A datum feature the part's GD&T references, shown on the sheet as a datum symbol (gdt datum reference frame)."}}
 {"type":"Concept","data":{"name":"Dimension","summary":"One size or location stated on a view, measured from the model and certified against it (drawing::Dimension)."}}
 {"type":"Concept","data":{"name":"Feature","summary":"A recognised feature of the part, such as a bore or a hole pattern, that the sheet sizes and locates (drawing::hole_features)."}}
-{"type":"Concept","data":{"name":"Issue","summary":"A layout finding the sheet's quality check reports, with its kind, severity and view (drawing::verify DrawingIssue)."}}
+{"type":"Concept","data":{"name":"Issue","summary":"A layout finding on a sheet, with its kind, severity and place: a space-map rule's finding (drawing::spaces) or a quality-check issue (drawing::verify DrawingIssue)."}}
 {"type":"Concept","data":{"name":"Sheet","summary":"One engineering drawing on one paper size and scale: views, dimensions, tables, title block (geometry-engine drawing::Drawing)."}}
 {"type":"Concept","data":{"name":"Station","summary":"A plane position along an axis that lengths are measured between; a length dimension ties two (drawing-bench station graph; axial wall stations in drawing/arcs.rs)."}}
 {"type":"Concept","data":{"name":"Table","summary":"A table on the sheet, such as the hole table listing every bore with its size and position (drawing::hole_table)."}}
@@ -251,17 +260,28 @@
 {"type":"Meaning","data":{"key":"sketch/solve","word":"solve","domain":"sketch","source":"mcp"}}
 {"type":"Meaning","data":{"key":"sketch/validate","word":"validate","domain":"sketch","source":"mcp"}}
 {"type":"Meaning","data":{"key":"sketch/verify","word":"verify","domain":"sketch","source":"mcp"}}
+{"type":"IssueKind","data":{"kind":"align_row","summary":"The dimension lines of one row (one lane of a band) are not collinear."}}
+{"type":"IssueKind","data":{"kind":"crowding","summary":"Text covers more than 35 % of a view cell or band."}}
+{"type":"IssueKind","data":{"kind":"datum_attach","summary":"A datum symbol stands off its feature: not on its feature's frame, on a dimension line, or floating; one carried by a frame moves with the frame's leader."}}
 {"type":"IssueKind","data":{"kind":"dimension_label_collision","summary":"Two dimension labels in one view overlap."}}
 {"type":"IssueKind","data":{"kind":"dimension_on_geometry","summary":"A dimension sits on the part silhouette instead of clear of it."}}
+{"type":"IssueKind","data":{"kind":"empty","summary":"The view cells, tables and zones cover under half the frame, or the views fill under 10 % of the printable area: the paper is too big for the scale."}}
 {"type":"IssueKind","data":{"kind":"empty_view","summary":"A view projected to zero edges: nothing to see."}}
 {"type":"IssueKind","data":{"kind":"gdt_symbol_collision","summary":"Two GD&T items (datum symbols, feature control frames) overlap."}}
 {"type":"IssueKind","data":{"kind":"hole_table_collision","summary":"The hole table sits on other ink: a view, a view title, the notes or the title block."}}
 {"type":"IssueKind","data":{"kind":"iso_orientation_mismatch","summary":"The isometric's shaded raster and its wireframe are drawn through different cameras: a renderer defect, not a layout choice."}}
+{"type":"IssueKind","data":{"kind":"lane_pitch","summary":"A band's first dimension line is not about 10 mm from the outline, or its lanes are not 7-8 mm apart."}}
+{"type":"IssueKind","data":{"kind":"leader_angle","summary":"A leader meets its shoulder outside 30-60 degrees, leaves its frame too flat, crosses another line, or runs across a drawn circle."}}
 {"type":"IssueKind","data":{"kind":"no_views","summary":"The drawing carries no views at all."}}
 {"type":"IssueKind","data":{"kind":"projection_misaligned","summary":"The projected views are off their projection lines (TOP not above FRONT, RIGHT not beside it)."}}
 {"type":"IssueKind","data":{"kind":"redundant_dimension","summary":"The same dimension is stated more than once on the sheet."}}
 {"type":"IssueKind","data":{"kind":"sheet_underutilized","summary":"The views cover too little of the printable area: the part reads tiny on oversized paper."}}
+{"type":"IssueKind","data":{"kind":"table_anchor","summary":"A table floats off the frame and title-block grid; no tool moves a table yet."}}
+{"type":"IssueKind","data":{"kind":"text_clear","summary":"A text overlaps another, a line runs through or too near a number, or two texts sit closer than a word space."}}
+{"type":"IssueKind","data":{"kind":"text_height","summary":"A text's capitals are under 2.5 mm (3.5 mm on A2 and larger); no tool sets lettering height yet."}}
+{"type":"IssueKind","data":{"kind":"trailing_zero","summary":"A value is printed with trailing zeros; the kernel formats values and no tool changes that."}}
 {"type":"IssueKind","data":{"kind":"undimensioned_view","summary":"A view shows geometry but carries no dimensions."}}
+{"type":"IssueKind","data":{"kind":"view_align","summary":"A projected view sits off its projection line with FRONT, or the gutters round FRONT are unequal."}}
 {"type":"IssueKind","data":{"kind":"view_label_collision","summary":"A view label overlaps other text or another view's geometry."}}
 {"type":"IssueKind","data":{"kind":"view_outside_frame","summary":"A view's geometry runs past the inner drawing frame."}}
 {"type":"IssueKind","data":{"kind":"view_overlap","summary":"Two views' geometry overlap."}}
@@ -381,17 +401,29 @@
 {"edge":"Resolves","from":"sketch/validate","to":"psketch_certify","data":{}}
 {"edge":"Of","from":"sketch/verify","to":"verify","data":{}}
 {"edge":"Resolves","from":"sketch/verify","to":"psketch_certify","data":{}}
+{"edge":"FixedBy","from":"align_row","to":"drawing_align","data":{}}
+{"edge":"FixedBy","from":"align_row","to":"drawing_move_dimension","data":{}}
+{"edge":"FixedBy","from":"crowding","to":"drawing_move_dimension","data":{}}
+{"edge":"FixedBy","from":"crowding","to":"drawing_set_sheet","data":{}}
+{"edge":"FixedBy","from":"datum_attach","to":"drawing_reattach_leader","data":{}}
 {"edge":"FixedBy","from":"dimension_label_collision","to":"drawing_move_dimension","data":{}}
 {"edge":"FixedBy","from":"dimension_on_geometry","to":"drawing_move_dimension","data":{}}
+{"edge":"FixedBy","from":"empty","to":"drawing_set_sheet","data":{}}
 {"edge":"FixedBy","from":"empty_view","to":"drawing_remove_view","data":{}}
 {"edge":"FixedBy","from":"gdt_symbol_collision","to":"drawing_reattach_leader","data":{}}
 {"edge":"FixedBy","from":"hole_table_collision","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"hole_table_collision","to":"drawing_set_sheet","data":{}}
+{"edge":"FixedBy","from":"lane_pitch","to":"drawing_move_dimension","data":{}}
+{"edge":"FixedBy","from":"leader_angle","to":"drawing_reattach_leader","data":{}}
 {"edge":"FixedBy","from":"no_views","to":"make_drawing","data":{}}
 {"edge":"FixedBy","from":"projection_misaligned","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"redundant_dimension","to":"drawing_remove_dimension","data":{}}
 {"edge":"FixedBy","from":"sheet_underutilized","to":"drawing_set_sheet","data":{}}
+{"edge":"FixedBy","from":"text_clear","to":"drawing_dimension_properties","data":{}}
+{"edge":"FixedBy","from":"text_clear","to":"drawing_move_dimension","data":{}}
+{"edge":"FixedBy","from":"text_clear","to":"drawing_reattach_leader","data":{}}
 {"edge":"FixedBy","from":"undimensioned_view","to":"drawing_remove_view","data":{}}
+{"edge":"FixedBy","from":"view_align","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"view_label_collision","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"view_outside_frame","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"view_outside_frame","to":"drawing_set_sheet","data":{}}
@@ -401,10 +433,22 @@
 {"edge":"Constrains","from":"std.iso129_1.dimension_once","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"assembly_mate","to":"mate","data":{}}
 {"edge":"ActsOn","from":"assembly_mate","to":"revolute","data":{}}
+{"edge":"ActsOn","from":"drawing_add_view","to":"View","data":{}}
 {"edge":"ActsOn","from":"drawing_align","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_certificate","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_certificate","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_certificate","to":"Station","data":{}}
+{"edge":"ActsOn","from":"drawing_delete","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_dimension_properties","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_dimensions","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_export_sheet","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_get","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_get","to":"View","data":{}}
+{"edge":"ActsOn","from":"drawing_issues","to":"Issue","data":{}}
+{"edge":"ActsOn","from":"drawing_issues","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_layout_summary","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_layout_summary","to":"View","data":{}}
+{"edge":"ActsOn","from":"drawing_list","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_look","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_look","to":"View","data":{}}
 {"edge":"ActsOn","from":"drawing_move_dimension","to":"Dimension","data":{}}
@@ -416,6 +460,8 @@
 {"edge":"ActsOn","from":"drawing_reattach_leader","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_remove_dimension","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_remove_view","to":"View","data":{}}
+{"edge":"ActsOn","from":"drawing_rename","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_score","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_set_dimension","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_set_dimension","to":"Feature","data":{}}
 {"edge":"ActsOn","from":"drawing_set_projection","to":"Sheet","data":{}}

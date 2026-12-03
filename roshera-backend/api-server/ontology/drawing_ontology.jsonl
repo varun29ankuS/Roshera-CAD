@@ -5,7 +5,7 @@
 {"concept":"Datum","summary":"A datum feature the part's GD&T references, shown on the sheet as a datum symbol (gdt datum reference frame)."}
 {"concept":"Feature","summary":"A recognised feature of the part, such as a bore or a hole pattern, that the sheet sizes and locates (drawing::hole_features)."}
 {"concept":"Table","summary":"A table on the sheet, such as the hole table listing every bore with its size and position (drawing::hole_table)."}
-{"concept":"Issue","summary":"A layout finding the sheet's quality check reports, with its kind, severity and view (drawing::verify DrawingIssue)."}
+{"concept":"Issue","summary":"A layout finding on a sheet, with its kind, severity and place: a space-map rule's finding (drawing::spaces) or a quality-check issue (drawing::verify DrawingIssue)."}
 {"relation":"Has","from":"Sheet","to":"View"}
 {"relation":"Has","from":"Sheet","to":"Table"}
 {"relation":"Has","from":"View","to":"Dimension"}
@@ -39,6 +39,15 @@
 {"acts_on":"gdt_fcf_update","concepts":["Feature"]}
 {"acts_on":"gdt_fcf_delete","concepts":["Feature"]}
 {"acts_on":"ontology_issue_fix","concepts":["Issue"]}
+{"acts_on":"drawing_layout_summary","concepts":["Sheet","View"]}
+{"acts_on":"drawing_issues","concepts":["Sheet","Issue"]}
+{"acts_on":"drawing_score","concepts":["Sheet"]}
+{"acts_on":"drawing_certificate","concepts":["Sheet","Dimension","Station"]}
+{"acts_on":"drawing_add_view","concepts":["View"]}
+{"acts_on":"drawing_list","concepts":["Sheet"]}
+{"acts_on":"drawing_get","concepts":["Sheet","View"]}
+{"acts_on":"drawing_delete","concepts":["Sheet"]}
+{"acts_on":"drawing_rename","concepts":["Sheet"]}
 {"issue":"no_views","summary":"The drawing carries no views at all.","fixed_by":["make_drawing"]}
 {"issue":"empty_view","summary":"A view projected to zero edges: nothing to see.","fixed_by":["drawing_remove_view"]}
 {"issue":"view_outside_frame","summary":"A view's geometry runs past the inner drawing frame.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
@@ -54,6 +63,17 @@
 {"issue":"redundant_dimension","summary":"The same dimension is stated more than once on the sheet.","fixed_by":["drawing_remove_dimension"]}
 {"issue":"iso_orientation_mismatch","summary":"The isometric's shaded raster and its wireframe are drawn through different cameras: a renderer defect, not a layout choice.","fixed_by":[]}
 {"issue":"hole_table_collision","summary":"The hole table sits on other ink: a view, a view title, the notes or the title block.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
+{"issue":"align_row","summary":"The dimension lines of one row (one lane of a band) are not collinear.","fixed_by":["drawing_align","drawing_move_dimension"]}
+{"issue":"lane_pitch","summary":"A band's first dimension line is not about 10 mm from the outline, or its lanes are not 7-8 mm apart.","fixed_by":["drawing_move_dimension"]}
+{"issue":"text_clear","summary":"A text overlaps another, a line runs through or too near a number, or two texts sit closer than a word space.","fixed_by":["drawing_move_dimension","drawing_dimension_properties","drawing_reattach_leader"]}
+{"issue":"crowding","summary":"Text covers more than 35 % of a view cell or band.","fixed_by":["drawing_move_dimension","drawing_set_sheet"]}
+{"issue":"empty","summary":"The view cells, tables and zones cover under half the frame, or the views fill under 10 % of the printable area: the paper is too big for the scale.","fixed_by":["drawing_set_sheet"]}
+{"issue":"table_anchor","summary":"A table floats off the frame and title-block grid; no tool moves a table yet.","fixed_by":[]}
+{"issue":"view_align","summary":"A projected view sits off its projection line with FRONT, or the gutters round FRONT are unequal.","fixed_by":["drawing_move_view"]}
+{"issue":"leader_angle","summary":"A leader meets its shoulder outside 30-60 degrees, leaves its frame too flat, crosses another line, or runs across a drawn circle.","fixed_by":["drawing_reattach_leader"]}
+{"issue":"text_height","summary":"A text's capitals are under 2.5 mm (3.5 mm on A2 and larger); no tool sets lettering height yet.","fixed_by":[]}
+{"issue":"trailing_zero","summary":"A value is printed with trailing zeros; the kernel formats values and no tool changes that.","fixed_by":[]}
+{"issue":"datum_attach","summary":"A datum symbol stands off its feature: not on its feature's frame, on a dimension line, or floating; one carried by a frame moves with the frame's leader.","fixed_by":["drawing_reattach_leader"]}
 {"word":"sheet","domain":"drawing","denotes":["Sheet"]}
 {"word":"paper","domain":"drawing","denotes":["Sheet"]}
 {"word":"view","domain":"drawing","denotes":["View"]}

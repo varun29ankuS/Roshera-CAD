@@ -296,6 +296,7 @@ pub async fn annotate_dimension(
             .any(|o| o.key.as_deref() == Some(dim.as_str()));
 
     // The candidate: the edit made on a copy.
+    let before_drawing = snapshot.clone();
     let mut candidate = snapshot;
     let edit = req.applied_to(candidate.dimension_edit(&dim));
     let key = candidate
@@ -334,6 +335,7 @@ pub async fn annotate_dimension(
     } else {
         serde_json::json!({ "key": key, "placed": false, "edit": edit })
     };
+    let after_drawing = candidate.clone();
     *sheet = candidate;
 
     // Recorded before the lock is released: the history holds the edits in
@@ -351,14 +353,22 @@ pub async fn annotate_dimension(
     );
     drop(sheet);
 
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "success": true,
         "drawing_id": id,
         "dimension": shown,
         "certificate": certificate_summary(&after_cert),
         "feedback": feedback(&before, &after),
         "policy": decision.facet(),
-    })))
+    });
+    crate::drawing_composition::change_report(
+        before_drawing,
+        after_drawing,
+        crate::drawing_composition::Certificates::read(before_cert, after_cert),
+    )
+    .await
+    .attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// Test seam: hold an annotation of one drawing after it has read the sheet

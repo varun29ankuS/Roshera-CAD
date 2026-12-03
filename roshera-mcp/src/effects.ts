@@ -30,6 +30,8 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
   "region_query", "verify_claim",
   // reading a sheet
   "drawing_dimensions", "drawing_look", "drawing_query", "drawing_read_semantics", "drawing_spaces",
+  "drawing_layout_summary", "drawing_issues", "drawing_score", "drawing_certificate",
+  "drawing_list", "drawing_get",
   "gdt_report", "iso286_limits",
   // reading a study
   "sim_materials", "sim_session",
@@ -51,6 +53,7 @@ export const ADDITIVE_TOOLS: ReadonlySet<string> = new Set([
   "import_step", "export_part", "guide_attention", "workbench",
   // new sheets and callouts
   "make_drawing", "dimension_part", "drawing_export_sheet", "gdt_datum", "gdt_fcf",
+  "drawing_add_view",
   // sketches being built
   "create_sketch", "sketch_add_shape", "sketch_points", "sketch_extrude", "psketch_begin",
   "psketch_add_entity", "psketch_constrain", "psketch_plane_from_face", "psketch_extrude",

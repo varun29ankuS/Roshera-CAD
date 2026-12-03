@@ -292,6 +292,13 @@ const READ_ONLY = new Set<string>([
   "drawing_read_semantics",
   "drawing_spaces",
   "drawing_look",
+  // The sheet read compactly and listed: GETs that change no sheet.
+  "drawing_layout_summary",
+  "drawing_issues",
+  "drawing_score",
+  "drawing_certificate",
+  "drawing_list",
+  "drawing_get",
   // Found by test/tool_annotations.test.mjs (2026-11-24), which checks this
   // list against the tools' MCP read-only annotations: all four only read --
   // drawing_dimensions and iso286_limits are GETs; psketch_certify and

@@ -100,7 +100,10 @@ console.log("(w1) WORKBENCH status shape");
     // ceiling raised to 58 but this pin left at 21 -- this file was in no npm
     // script; it now runs in test:gates.
     // 27 -> 28 (2026-11-26): drawing_set_sheet (ceiling 58 -> 59).
-    drawing: 28,
+    // 28 -> 37 (2026-12-03, drawing tools slice 1): drawing_layout_summary,
+    // drawing_issues, drawing_score, drawing_certificate, drawing_add_view,
+    // drawing_list, drawing_get, drawing_delete, drawing_rename (ceiling 59 -> 68).
+    drawing: 37,
     // 14 -> 19 (sim_* landed 2026-11-23) -> 14 (2026-11-24): the five sim_*
     // tools moved to their own 'simulate' bench.
     analysis: 14,

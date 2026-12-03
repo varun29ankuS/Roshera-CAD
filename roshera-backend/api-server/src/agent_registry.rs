@@ -1406,6 +1406,133 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "required": ["drawing_id"]
             }),
         ),
+        // The sheet's composition, compactly (drawing_composition.rs): three
+        // readings of one kernel computation -- GET /api/drawings/{id}/
+        // layout-summary, /issues, /score -- and the certificate the agent
+        // reads (GET /api/drawings/{id}/certificate).
+        t(
+            "drawing_layout_summary",
+            Drawing,
+            Experimental,
+            Curated,
+            "Where everything is on a sheet, in under 2,000 tokens: paper, scales, fill, each view's box, geometry centre (what drawing_move_view's `to` moves) and dimension bands, the largest free regions, placed and unplaced dimensions.",
+            json!({
+                "type": "object",
+                "properties": {"drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"}},
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_issues",
+            Drawing,
+            Experimental,
+            Curated,
+            "Every layout issue on a sheet -- the space map's findings and the quality check's issues -- each with a stable id, kind, where it is, the elements it names and the tools that fix its kind.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "view": {"type": "string", "description": "only the issues in this view (name, e.g. FRONT)"},
+                    "severity": {"type": "string", "enum": ["error", "warning"], "description": "only issues of this severity"}
+                },
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_score",
+            Drawing,
+            Experimental,
+            Curated,
+            "The composition numbers the kernel measures on a sheet (fill, cover, grade, below-bar spaces, findings and layout errors, ink off the frame, placed and unplaced dimensions, smallest text height), each with its definition; no overall score.",
+            json!({
+                "type": "object",
+                "properties": {"drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"}},
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_certificate",
+            Drawing,
+            Experimental,
+            Curated,
+            "The sheet's certificate against the live part, compact: sound, complete, the verdict counts, the first omissions, and the station graph's per-axis lines and the surface groups nothing locates.",
+            json!({
+                "type": "object",
+                "properties": {"drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"}},
+                "required": ["drawing_id"]
+            }),
+        ),
+        // The sheet as a document (drawing_mgr.rs): add a view, list, read,
+        // delete, rename.
+        t(
+            "drawing_add_view",
+            Drawing,
+            Experimental,
+            Curated,
+            "Add a view of the sheet's part (front, top, right, left, bottom, isometric) like one already on it: on its projection line from that view where there is room, else the nearest free paper; refused when the sheet has none. Answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "name": {"type": "string", "description": "the new view's name, e.g. LEFT"},
+                    "projection": {"type": "string", "enum": ["front", "top", "right", "left", "bottom", "isometric"], "description": "the view's direction"},
+                    "like_view": {"type": "string", "description": "a view on the sheet (name or id) whose part and scale the new view takes"},
+                    "position_mm": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "the view's ORIGIN on the paper [x, y] mm, y UP from the bottom edge (not drawing_move_view's geometry centre); omit to let the kernel place it"},
+                    "scale": {"type": "number", "exclusiveMinimum": 0, "description": "ISO 5455 ratio (0.5 = 1:2); omitted = like_view's"}
+                },
+                "required": ["drawing_id", "name", "projection", "like_view"]
+            }),
+        ),
+        t(
+            "drawing_list",
+            Drawing,
+            Experimental,
+            Curated,
+            "List every sheet: its drawing_id, name, paper, view count and the document or part that owns it.",
+            json!({"type": "object", "properties": {}, "required": []}),
+        ),
+        t(
+            "drawing_get",
+            Drawing,
+            Experimental,
+            Curated,
+            "Read one sheet's record compactly: name, owner, paper, projection, title block, each view (id, name, kind, scale, position) with its dimension count.",
+            json!({
+                "type": "object",
+                "properties": {"drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"}},
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_delete",
+            Drawing,
+            Experimental,
+            Curated,
+            "Delete a whole sheet (recorded on the timeline). Needs confirm: true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "confirm": {"type": "boolean", "description": "must be true"}
+                },
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_rename",
+            Drawing,
+            Experimental,
+            Curated,
+            "Rename a sheet (the title its title block prints); recorded, answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "name": {"type": "string", "description": "the new name"}
+                },
+                "required": ["drawing_id", "name"]
+            }),
+        ),
         // Agent hands (POST /api/drawings/{id}/layout, drawing_hands.rs): one
         // layout verb per tool, each recorded and undoable, refused when the
         // sheet would go unsound or stop stating a value, answered with the
@@ -2646,7 +2773,12 @@ mod tests {
         // on other paper or another scale (PATCH /api/drawings/{id}/sheet).
         // 128 -> 130 (2026-11-30): ontology_resolve + ontology_issue_fix (meta)
         // -- exact lookups in the ontology graph (GET /api/ontology/*).
-        assert_eq!(tools.len(), 130, "expected 130 tools, got {}", tools.len());
+        // 130 -> 139 (2026-12-03, drawing tools slice 1): drawing_layout_summary,
+        // drawing_issues, drawing_score (GET /api/drawings/{id}/layout-summary,
+        // /issues, /score), drawing_certificate (GET .../certificate), and the
+        // sheet as a document -- drawing_add_view, drawing_list, drawing_get,
+        // drawing_delete, drawing_rename (the existing drawing_mgr routes).
+        assert_eq!(tools.len(), 139, "expected 139 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -2663,7 +2795,7 @@ mod tests {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 142, "130 table rows + 12 assembly definitions");
+        assert_eq!(tools.len(), 151, "139 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

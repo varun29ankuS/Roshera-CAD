@@ -44,6 +44,9 @@ mod csketch;
 mod documents;
 mod documents_tests;
 mod drawing_annotate;
+mod drawing_composition;
+#[cfg(test)]
+mod drawing_composition_tests;
 mod drawing_edit;
 mod drawing_hands;
 mod drawing_mgr;
@@ -11558,6 +11561,18 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/drawings/{id}/spaces",
             get(drawing_mgr::drawing_spaces),
         )
+        // The sheet's composition for the agent (drawing tools slice 1): the
+        // layout summary, the issues with ids and fixing tools, the score --
+        // three readings of one kernel composition (drawing_composition.rs).
+        .route(
+            "/api/drawings/{id}/layout-summary",
+            get(drawing_composition::layout_summary),
+        )
+        .route(
+            "/api/drawings/{id}/issues",
+            get(drawing_composition::issues),
+        )
+        .route("/api/drawings/{id}/score", get(drawing_composition::score))
         // Agent eyes (slice 2): the sheet, or one space of it, as a PNG; an
         // agent's look is also shown in every open app (AgentShow frame).
         .route(

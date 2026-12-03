@@ -161,8 +161,11 @@ const table = buildTable();
   // 142 -> 143 (2026-11-26): drawing_set_sheet.
   // 143 -> 145 (2026-11-30): ontology_resolve + ontology_issue_fix (kernel-served,
   // "meta" bench -- lookups in the ontology graph, not funnel tools).
-  if (table.size === 145) pass("table holds 145 tools (140 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 145`);
+  // 145 -> 154 (2026-12-03, drawing tools slice 1): drawing_layout_summary,
+  // drawing_issues, drawing_score, drawing_certificate, drawing_add_view,
+  // drawing_list, drawing_get, drawing_delete, drawing_rename.
+  if (table.size === 154) pass("table holds 154 tools (149 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 154`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count
@@ -205,8 +208,9 @@ const table = buildTable();
   // 138 -> 139 (2026-11-24): timeline_material_change.
   // 139 -> 140 (2026-11-26): drawing_set_sheet.
   // 140 -> 142 (2026-11-30): ontology_resolve + ontology_issue_fix.
-  if (full.length === 142) pass("full surface exposes exactly 142 tools (meta excluded)");
-  else fail(`full surface exposes ${full.length}, expected 142`);
+  // 142 -> 151 (2026-12-03): the nine drawing tools of slice 1.
+  if (full.length === 151) pass("full surface exposes exactly 151 tools (meta excluded)");
+  else fail(`full surface exposes ${full.length}, expected 151`);
   if (!full.some((n) => META_SURFACE.includes(n)))
     pass("full surface omits the meta-tools (they are the minimal-surface mechanism)");
   else fail("full surface unexpectedly includes meta-tools");

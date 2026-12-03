@@ -67,7 +67,7 @@ use geometry_engine::drawing::{
     render_drawing_svg, space_map, standard_drawing_auto_with_options,
     standard_drawing_hlr_with_projection, verify_drawing, Drawing, DrawingAnswer,
     DrawingQualityReport, DrawingQuery, ProjectedViewId, ProjectionAngle, ProjectionType,
-    SheetOrientation, SheetReadbackCertificate, SheetSize, SpaceMap, TitleBlock, ViewSource,
+    SheetOrientation, SheetReadbackCertificate, SheetSize, SpaceMap, ViewSource,
 };
 use geometry_engine::operations::recorder::{OperationRecorder, RecordedOperation};
 use geometry_engine::primitives::provenance::SoundnessReading;
@@ -166,6 +166,12 @@ struct OwnedDrawing {
 pub struct DrawingListEntry {
     pub id: Uuid,
     pub owner: ModelKey,
+    /// The sheet's name, its paper (`"A3 landscape"`) and how many views it
+    /// carries: what a caller (an agent's `drawing_list`) reads to tell the
+    /// sheets apart without fetching each one whole.
+    pub name: String,
+    pub sheet: String,
+    pub views: usize,
 }
 
 /// Registry of drawings keyed by [`DrawingId`].
@@ -308,17 +314,35 @@ impl DrawingManager {
         self.drawings.remove(id).map(|(_, v)| v.drawing)
     }
 
-    /// Every registered drawing's id AND owner — never filtered by which
-    /// document/part is currently active. See `GET /api/drawings`'s own
-    /// doc for why disclosure, not filtering, is the ruling here.
-    pub fn list(&self) -> Vec<DrawingListEntry> {
-        self.drawings
+    /// Every registered drawing's id AND owner, with its name, paper and
+    /// view count — never filtered by which document/part is currently
+    /// active. See `GET /api/drawings`'s own doc for why disclosure, not
+    /// filtering, is the ruling here. The handles are collected first, so no
+    /// map shard is held across a sheet's read lock.
+    pub async fn list(&self) -> Vec<DrawingListEntry> {
+        let handles: Vec<(Uuid, ModelKey, Arc<RwLock<Drawing>>)> = self
+            .drawings
             .iter()
-            .map(|e| DrawingListEntry {
-                id: *e.key(),
-                owner: e.value().owner.clone(),
+            .map(|e| {
+                (
+                    *e.key(),
+                    e.value().owner.clone(),
+                    Arc::clone(&e.value().drawing),
+                )
             })
-            .collect()
+            .collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for (id, owner, handle) in handles {
+            let d = handle.read().await;
+            out.push(DrawingListEntry {
+                id,
+                owner,
+                name: d.name.clone(),
+                sheet: d.sheet().describe(),
+                views: d.views.len(),
+            });
+        }
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -543,6 +567,11 @@ pub struct AddViewResponse {
     pub feedback: serde_json::Value,
     /// The drawing policy's decision.
     pub policy: serde_json::Value,
+    /// What adding the view did to the sheet: certificate, issues and score
+    /// before -> after (`drawing_composition::change_report`).
+    pub delta: serde_json::Value,
+    /// Set when the sheet stopped being complete or sound.
+    pub warning: Option<String>,
 }
 
 /// Query parameters accepted by every sheet-export route
@@ -680,7 +709,7 @@ pub async fn create_drawing(
 /// about — this is a WIRE-SHAPE CHANGE from the previous bare `Vec<Uuid>`
 /// (report this to the frontend: `DocumentTabs` reads this route today).
 pub async fn list_drawings(State(state): State<AppState>) -> Json<Vec<DrawingListEntry>> {
-    Json(state.drawings.list())
+    Json(state.drawings.list().await)
 }
 
 /// Response for `GET /api/drawings/{id}` (gap (a), 2026-08-16 ownership
@@ -741,11 +770,12 @@ pub async fn rename_drawing(
         &crate::policy::Resource::Sheet(id),
         &crate::policy::NoFacts {},
     )?;
-    let old_name = {
+    let (old_name, before, after) = {
         let mut guard = handle.write().await;
+        let before = guard.clone();
         let prev = guard.name.clone();
         guard.name = new_name.clone();
-        prev
+        (prev, before, guard.clone())
     };
     state.drawings.record_event(
         decision.stamp(
@@ -758,21 +788,29 @@ pub async fn rename_drawing(
                 .with_output_drawing(id),
         ),
     );
-    Ok(Json(
-        serde_json::json!({ "success": true, "id": id, "name": new_name }),
-    ))
+    // The name is printed in the title block: what that did to the sheet.
+    let certificates =
+        crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
+    let mut answer = serde_json::json!({ "success": true, "id": id, "name": new_name });
+    crate::drawing_composition::change_report(before, after, certificates)
+        .await
+        .attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// `PATCH /api/drawings/{id}/title-block`. The drawing policy decides on the
 /// candidate title block: approving a sheet (writing `approved_by`) is a
 /// person's act (`authority.agent_cannot_approve`).
+///
+/// Answers the title block as set, with the change's `delta` and `warning`
+/// beside its fields (`drawing_composition::change_report`).
 pub async fn update_title_block(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
     headers: axum::http::HeaderMap,
     Json(req): Json<UpdateTitleBlockRequest>,
-) -> Result<Json<TitleBlock>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     // Reject obvious nonsense up-front; the renderer can survive bad
     // values but the user would never see why their sheet label looked
@@ -795,8 +833,9 @@ pub async fn update_title_block(
     }
 
     let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
-    let (updated, decision) = {
+    let (updated, decision, before, after) = {
         let mut guard = handle.write().await;
+        let before = guard.clone();
         let approved_before = guard.title_block.approved_by.clone();
         let mut candidate = guard.title_block.clone();
         let tb = &mut candidate;
@@ -847,7 +886,7 @@ pub async fn update_title_block(
             },
         )?;
         guard.title_block = candidate.clone();
-        (candidate, decision)
+        (candidate, decision, before, guard.clone())
     };
 
     state.drawings.record_event(
@@ -861,7 +900,14 @@ pub async fn update_title_block(
         ),
     );
 
-    Ok(Json(updated))
+    let certificates =
+        crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
+    let mut answer = serde_json::to_value(&updated)
+        .map_err(|e| ApiError::new(ErrorCode::KernelError, e.to_string()))?;
+    crate::drawing_composition::change_report(before, after, certificates)
+        .await
+        .attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// `DELETE /api/drawings/{id}`. The drawing policy decides
@@ -1139,9 +1185,9 @@ pub async fn add_view(
 
     let mut candidate = snapshot.clone();
     candidate.add_view(view);
-    let (before, _) =
+    let (before, cert_before) =
         crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &snapshot).await?;
-    let (after, _) =
+    let (after, cert_after) =
         crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &candidate).await?;
     let decision = crate::policy::authorize_sheet(
         &state,
@@ -1151,6 +1197,7 @@ pub async fn add_view(
         crate::policy::sheet::change_facts(&before, &after, false, false),
         waiver.reason(),
     )?;
+    let added = candidate.clone();
     *sheet = candidate;
     state.drawings.record_event(
         decision.stamp(
@@ -1169,11 +1216,19 @@ pub async fn add_view(
     );
     drop(sheet);
 
+    let report = crate::drawing_composition::change_report(
+        snapshot,
+        added,
+        crate::drawing_composition::Certificates::read(cert_before, cert_after),
+    )
+    .await;
     Ok(Json(AddViewResponse {
         view_id: view_id.0,
         aligned,
         feedback: crate::policy::sheet::feedback(&before, &after),
         policy: decision.facet(),
+        delta: report.delta,
+        warning: report.warning,
     }))
 }
 
@@ -1207,9 +1262,10 @@ pub async fn remove_view(
             format!("view {view_id} not found in drawing {id}"),
         ));
     }
-    let (before, _) =
+    let (before, cert_before) =
         crate::policy::sheet::SheetReading::certify(Arc::clone(&model), &sheet).await?;
-    let (after, _) = crate::policy::sheet::SheetReading::certify(model, &candidate).await?;
+    let (after, cert_after) =
+        crate::policy::sheet::SheetReading::certify(model, &candidate).await?;
     let decision = crate::policy::authorize_sheet(
         &state,
         &principal,
@@ -1218,6 +1274,7 @@ pub async fn remove_view(
         crate::policy::sheet::change_facts(&before, &after, false, false),
         waiver.reason(),
     )?;
+    let (was, now) = (sheet.clone(), candidate.clone());
     *sheet = candidate;
     state.drawings.record_event(
         decision.stamp(
@@ -1227,11 +1284,19 @@ pub async fn remove_view(
         ),
     );
     drop(sheet);
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "success": true,
         "feedback": crate::policy::sheet::feedback(&before, &after),
         "policy": decision.facet(),
-    })))
+    });
+    crate::drawing_composition::change_report(
+        was,
+        now,
+        crate::drawing_composition::Certificates::read(cert_before, cert_after),
+    )
+    .await
+    .attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// `PATCH /api/drawings/{id}/views/{view_id}` -- an engineer's edit to one
@@ -1363,9 +1428,10 @@ pub async fn update_view(
     // cannot be read) puts the sheet back before the lock is released.
     let edited = guard.clone();
     let judged = async {
-        let (before, _) =
+        let (before, cert_before) =
             crate::policy::sheet::SheetReading::certify(Arc::clone(&model), &unedited).await?;
-        let (after, _) = crate::policy::sheet::SheetReading::certify(model, &edited).await?;
+        let (after, cert_after) =
+            crate::policy::sheet::SheetReading::certify(model, &edited).await?;
         let decision = crate::policy::authorize_sheet(
             &state,
             &principal,
@@ -1374,10 +1440,10 @@ pub async fn update_view(
             crate::policy::sheet::change_facts(&before, &after, false, false),
             waiver.reason(),
         )?;
-        Ok::<_, ApiError>((decision, before, after))
+        Ok::<_, ApiError>((decision, before, after, cert_before, cert_after))
     }
     .await;
-    let (decision, before, after) = match judged {
+    let (decision, before, after, cert_before, cert_after) = match judged {
         Ok(j) => j,
         Err(e) => {
             *guard = unedited;
@@ -1401,7 +1467,7 @@ pub async fn update_view(
         (edit.position_mm, recorded.position_mm),
         (Some(asked), Some(went)) if asked != went
     );
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "success": true,
         "view": view,
         "moved": placement.is_some_and(|p| p.moved),
@@ -1411,7 +1477,15 @@ pub async fn update_view(
         "moved_views": moved_views,
         "feedback": crate::policy::sheet::feedback(&before, &after),
         "policy": decision.facet(),
-    })))
+    });
+    crate::drawing_composition::change_report(
+        unedited,
+        edited,
+        crate::drawing_composition::Certificates::read(cert_before, cert_after),
+    )
+    .await
+    .attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// A refused view edit on the wire. A drop the sheet has no room for (an
@@ -2471,7 +2545,7 @@ pub async fn set_sheet(
     // The facts: the certificate of the sheet as it stands and of the
     // candidate, against the drawing's own model. Decided before anything
     // is recorded; a refusal leaves the history and the sheet as they were.
-    let (reading_before, _) =
+    let (reading_before, cert_before) =
         crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &before).await?;
     let (reading_after, cert_after) =
         crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &after).await?;
@@ -2498,9 +2572,15 @@ pub async fn set_sheet(
             })
         })
         .collect();
+    let report = crate::drawing_composition::change_report(
+        before.clone(),
+        after.clone(),
+        crate::drawing_composition::Certificates::read(cert_before, cert_after.clone()),
+    )
+    .await;
     *handle.write().await = after;
     let certificate = Some(cert_after);
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "feedback": crate::policy::sheet::feedback(&reading_before, &reading_after),
         "policy": decision.facet(),
         "success": true,
@@ -2525,7 +2605,9 @@ pub async fn set_sheet(
             "complete": c.complete,
             "counts": c.counts,
         })),
-    })))
+    });
+    report.attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// An ISO 5455 scale as a drawing states it: `2:1`, `1:1`, `1:2`.
@@ -3795,19 +3877,24 @@ mod tests {
         assert!(m.get(&id).is_none());
     }
 
-    #[test]
-    fn list_returns_every_id() {
+    #[tokio::test]
+    async fn list_returns_every_id() {
         let m = DrawingManager::new();
         let a = m.create("a", SheetSize::A4, test_owner());
         let b = m.create("b", SheetSize::A3, test_owner());
-        let entries = m.list();
+        let entries = m.list().await;
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|e| e.id == a));
         assert!(entries.iter().any(|e| e.id == b));
+        // Each entry says which sheet it is: name, paper, view count.
+        let ea = entries.iter().find(|e| e.id == a).expect("a present");
+        assert_eq!(ea.name, "a");
+        assert_eq!(ea.sheet, "A4 landscape");
+        assert_eq!(ea.views, 0);
     }
 
-    #[test]
-    fn list_discloses_the_owner_of_each_entry() {
+    #[tokio::test]
+    async fn list_discloses_the_owner_of_each_entry() {
         // Drawing-ownership fix, 2026-08-16: `GET /api/drawings` must let a
         // caller see WHICH document/part each entry actually belongs to,
         // never merely a bare id.
@@ -3821,7 +3908,7 @@ mod tests {
                 document_id: "doc-x".to_string(),
             },
         );
-        let entries = m.list();
+        let entries = m.list().await;
         let owner_a = &entries.iter().find(|e| e.id == a).expect("a present").owner;
         let owner_b = &entries.iter().find(|e| e.id == b).expect("b present").owner;
         assert_eq!(*owner_a, ModelKey::Part { id: part_id });
@@ -3869,12 +3956,12 @@ mod tests {
         assert!(m.is_empty());
     }
 
-    #[test]
-    fn empty_manager_is_empty_and_len_zero() {
+    #[tokio::test]
+    async fn empty_manager_is_empty_and_len_zero() {
         let m = DrawingManager::new();
         assert!(m.is_empty());
         assert_eq!(m.len(), 0);
-        assert!(m.list().is_empty());
+        assert!(m.list().await.is_empty());
     }
 
     #[test]
@@ -4418,12 +4505,16 @@ mod tests {
             aligned: false,
             feedback: serde_json::Value::Null,
             policy: serde_json::Value::Null,
+            delta: serde_json::Value::Null,
+            warning: None,
         };
         let v = serde_json::to_value(resp).unwrap();
         assert_eq!(
             v["view_id"],
             serde_json::Value::String(Uuid::nil().to_string())
         );
+        // No warning is said as null, never left out.
+        assert!(v.get("warning").is_some_and(serde_json::Value::is_null));
     }
 
     // ── Wire types — ExportQuery ───────────────────────────────────────

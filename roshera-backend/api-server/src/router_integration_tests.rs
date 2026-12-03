@@ -11112,7 +11112,7 @@ async fn a_dimension_edit_that_cannot_converge_is_reverted_whatever_the_count() 
 
 /// The first dimension of `kind` reading `value` on the drawing, as
 /// `(dimension id, pid)`.
-fn drawing_dimension(
+pub(crate) fn drawing_dimension(
     drawing: &serde_json::Value,
     kind: &str,
     value: f64,
@@ -12132,7 +12132,7 @@ fn view_centre(drawing: &serde_json::Value, name: &str) -> [f64; 2] {
     ]
 }
 
-async fn bored_part_with_drawing(state: &AppState, query: &str) -> String {
+pub(crate) async fn bored_part_with_drawing(state: &AppState, query: &str) -> String {
     let _drill = seed_bored_box_live(state).await;
     let part_uuid = state
         .uuid_to_local

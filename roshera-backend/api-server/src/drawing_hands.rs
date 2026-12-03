@@ -359,7 +359,17 @@ pub async fn layout_verb(
         None
     };
 
-    Ok(Json(json!({
+    // What the verb did to the sheet, for the agent: the certificate before
+    // -> after, the issues added and removed by id, the score before ->
+    // after (drawing_composition.rs).
+    let report = crate::drawing_composition::change_report(
+        before,
+        assessed.plan.drawing.clone(),
+        crate::drawing_composition::Certificates::read(cert_before, cert_after.clone()),
+    )
+    .await;
+
+    let mut answer = json!({
         "success": true,
         "drawing_id": id,
         "verb": name,
@@ -379,5 +389,7 @@ pub async fn layout_verb(
         "caption": assessed.act.caption,
         "judge_caption": judge_caption,
         "shown_to": shown_to,
-    })))
+    });
+    report.attach(&mut answer);
+    Ok(Json(answer))
 }

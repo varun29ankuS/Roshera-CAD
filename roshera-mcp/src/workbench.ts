@@ -111,8 +111,18 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * the paper and scale of a sheet is the one layout edit the hands above
  * cannot make, and a sheet stuck on the wrong paper cannot be fixed by moving
  * what is on it.
+ *
+ * 59 -> 68 (2026-12-03, drawing tools slice 1): nine tools joined the drawing
+ * bench (31 + 37 = 68, the sole max) -- drawing_layout_summary,
+ * drawing_issues, drawing_score and drawing_certificate (the sheet read in
+ * under 2,000 tokens instead of the 58k-character space map, and its truth),
+ * and drawing_add_view, drawing_list, drawing_get, drawing_delete,
+ * drawing_rename (the sheet as a document, over routes the backend already
+ * served). Raised by exactly the overshoot, same policy: the 11-30
+ * composition test found an agent that could see a sheet but whose tools
+ * boxed it in, and these are the cheapest of the hands and eyes it lacked.
  */
-export const LIVE_SURFACE_CEILING = 59;
+export const LIVE_SURFACE_CEILING = 68;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

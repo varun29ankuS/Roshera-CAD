@@ -18,6 +18,7 @@
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
 import { api, ApiError, fail } from "../core.js";
+import { deltaReport } from "../drawing_delta.js";
 
 /** How many changed spaces the text answer lists (all ride structuredContent). */
 const SHOWN_SPACES = 10;
@@ -48,7 +49,11 @@ async function hand(drawingId: string, body: Record<string, unknown>) {
     const changed: any[] = Array.isArray(r?.spaces_changed) ? r.spaces_changed : [];
     const created: any[] = Array.isArray(r?.issues_created) ? r.issues_created : [];
     const resolved: any[] = Array.isArray(r?.issues_resolved) ? r.issues_resolved : [];
+    // The route's delta and warning (certificate, issues by id, score before
+    // -> after): the warning leads the answer when the verb lost anything.
+    const { warning, delta } = deltaReport(r);
     const compact = {
+      warning,
       drawing_id: drawingId,
       verb: r?.verb ?? body.verb,
       done: r?.caption ?? r?.done ?? null,
@@ -68,10 +73,13 @@ async function hand(drawingId: string, body: Record<string, unknown>) {
         complete: r?.certificate?.complete ?? null,
       },
       shown_in_app: r?.shown_to ?? null,
+      delta,
       note:
-        created.length > 0
-          ? "this verb created issues: look at the spaces it touched (drawing_look) before going on"
-          : "undo with timeline_undo; the whole answer is in structuredContent",
+        warning !== null
+          ? "this verb lost something the sheet stated: fix it or undo (timeline_undo) before going on"
+          : created.length > 0
+            ? "this verb created issues: look at the spaces it touched (drawing_look) before going on"
+            : "undo with timeline_undo; the whole answer is in structuredContent",
     };
     return {
       content: [{ type: "text" as const, text: JSON.stringify(compact, null, 2) }],

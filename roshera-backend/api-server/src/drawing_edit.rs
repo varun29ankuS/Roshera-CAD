@@ -45,6 +45,7 @@ use crate::policy::approvals::{self, Binding, ValueChange};
 use crate::policy::sheet::{change_facts, feedback, SheetReading};
 use crate::policy::{DrawingAction, Principal, Resource};
 use crate::AppState;
+use geometry_engine::drawing::SheetReadbackCertificate;
 
 /// Body of `POST /api/drawings/{id}/dimensions/{dim_id}`.
 #[derive(Debug, Deserialize)]
@@ -62,10 +63,13 @@ pub struct EditDimensionRequest {
     pub approval_request_id: Option<Uuid>,
 }
 
-/// The sheet's reading against its owner model, or why there is none. The
-/// feedback of a value edit is best effort: the edit itself is gated by the
-/// mould's own soundness check, not by this reading.
-async fn reading_of(state: &AppState, id: Uuid) -> Result<SheetReading, String> {
+/// The registered sheet and its certificate against its owner model, or why
+/// there are none. The feedback of a value edit is best effort: the edit
+/// itself is gated by the mould's own soundness check, not by this reading.
+async fn sheet_and_certificate(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(geometry_engine::drawing::Drawing, SheetReadbackCertificate), String> {
     let (owner, handle) = state
         .drawings
         .get_with_owner(&id)
@@ -74,9 +78,9 @@ async fn reading_of(state: &AppState, id: Uuid) -> Result<SheetReading, String> 
         .await
         .ok_or_else(|| format!("drawing {id}'s owner does not resolve"))?;
     let drawing = handle.read().await.clone();
-    SheetReading::certify(model, &drawing)
+    crate::drawing_mgr::certify_off_lock(model, drawing.clone())
         .await
-        .map(|(r, _)| r)
+        .map(|cert| (drawing, cert))
         .map_err(|e| e.error)
 }
 
@@ -385,7 +389,7 @@ pub async fn edit_dimension(
     )
     .await?;
     let decision = grant.decision.clone();
-    let before = reading_of(&state, id).await;
+    let before = sheet_and_certificate(&state, id).await;
 
     let (status, Json(mould)) = mould_parameter(
         State(state.clone()),
@@ -457,15 +461,26 @@ pub async fn edit_dimension(
             .find(|d| d.pid.as_deref() == Some(pid.as_str()))
             .map(|d| d.value)
     };
-    // What the edit did to the sheet's certificate, when both readings exist.
-    let sheet_feedback = match (before, reading_of(&state, id).await) {
-        (Ok(b), Ok(a)) => feedback(&b, &a),
-        (Err(why), _) | (_, Err(why)) => {
-            serde_json::json!({ "unavailable": true, "reason": why })
-        }
+    // What the edit did to the sheet, when both readings exist: its
+    // certificate (`feedback`), and its certificate, issues and score
+    // (`delta`).
+    let (sheet_feedback, report) = match (before, sheet_and_certificate(&state, id).await) {
+        (Ok((db, cb)), Ok((da, ca))) => (
+            feedback(&SheetReading::of(&cb), &SheetReading::of(&ca)),
+            crate::drawing_composition::change_report(
+                db,
+                da,
+                crate::drawing_composition::Certificates::read(cb, ca),
+            )
+            .await,
+        ),
+        (Err(why), _) | (_, Err(why)) => (
+            serde_json::json!({ "unavailable": true, "reason": why }),
+            crate::drawing_composition::ChangeReport::unavailable(why),
+        ),
     };
 
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "policy": decision.facet(),
         "feedback": sheet_feedback,
         "success": true,
@@ -482,7 +497,9 @@ pub async fn edit_dimension(
         },
         "mould": mould,
         "driver_cached": driver_cached,
-    })))
+    });
+    report.attach(&mut answer);
+    Ok(Json(answer))
 }
 
 /// Body of `PATCH /api/drawings/{id}/projection`.
@@ -524,8 +541,8 @@ pub async fn set_projection(
             serde_json::json!({ "drawing": id }),
         )
     })?;
-    let (before, _) = SheetReading::certify(model.clone(), &current).await?;
-    let (after, _) = SheetReading::certify(model, &candidate).await?;
+    let (before, cert_before) = SheetReading::certify(model.clone(), &current).await?;
+    let (after, cert_after) = SheetReading::certify(model, &candidate).await?;
     let decision = crate::policy::authorize_sheet(
         &state,
         &principal,
@@ -535,6 +552,7 @@ pub async fn set_projection(
         waiver.reason(),
     )?;
     let quality = geometry_engine::drawing::verify_drawing(&candidate);
+    let switched = candidate.clone();
     *handle.write().await = candidate;
     state.drawings.record_event(
         decision.stamp(
@@ -544,12 +562,20 @@ pub async fn set_projection(
                 .with_output_drawing(id),
         ),
     );
-    Ok(Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "success": true,
         "id": id,
         "projection": req.projection,
         "quality": quality,
         "feedback": feedback(&before, &after),
         "policy": decision.facet(),
-    })))
+    });
+    crate::drawing_composition::change_report(
+        current,
+        switched,
+        crate::drawing_composition::Certificates::read(cert_before, cert_after),
+    )
+    .await
+    .attach(&mut answer);
+    Ok(Json(answer))
 }
