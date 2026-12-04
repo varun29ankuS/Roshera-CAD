@@ -73,6 +73,75 @@ export function deltaReport(r: any): DeltaReport {
       issues_removed: Array.isArray(d.issues_removed) ? d.issues_removed : [],
       score,
       ...(d.composition_unavailable ? { composition_unavailable: d.composition_unavailable } : {}),
+      // The rulebook (agent guidance): what the edit did to the rules, then
+      // the next calls, last -- what to do about it.
+      ...(d.rules !== undefined ? { rules: rulesLines(d.rules) } : {}),
+      ...(r?.next !== undefined ? { next: nextLines(r.next) } : {}),
     },
   };
+}
+
+/** How many opened rules the text details (all are counted). */
+const SHOWN_RULES = 10;
+
+/** Grade glyphs: stop, ask, reason, nudge, inform. */
+const GLYPH: Record<string, string> = { stop: "■", ask: "?", reason: "✎", nudge: "▲", inform: "·" };
+
+/** A rule's sources, short: `IS 10721:1983 §3.5 ≡ ISO 5459:1981`, or `practice`. */
+function sourceText(sources: unknown): string {
+  if (!Array.isArray(sources) || sources.length === 0) return "";
+  const one = (s: any): string => {
+    const p = s?.provenance ?? {};
+    if (p.kind === "standard") {
+      const clause = p.clause ? ` §${p.clause}` : "";
+      const eq = s?.equivalent ? ` ≡ ${s.equivalent}` : "";
+      return `${p.designation}:${p.edition}${clause}${eq}`;
+    }
+    if (p.kind === "learned_from_references") return "learned from references";
+    return "practice";
+  };
+  const shown = sources.slice(0, 2).map(one);
+  const more = sources.length > 2 ? ` +${sources.length - 2}` : "";
+  return `  [${shown.join("; ")}${more}]`;
+}
+
+/**
+ * What a step did to the rules, as lines: a header counting what opened,
+ * closed and regraded (with the rulebook version), then one line per rule
+ * opened -- its grade glyph and grade, its rule id (draft rules marked *),
+ * its sentence, why, and its sources. Unavailable rules say why.
+ */
+export function rulesLines(rules: any): string[] {
+  if (!rules || typeof rules !== "object") return [];
+  if (rules.unavailable) return [`rules: unavailable — ${rules.reason ?? "no reason given"}`];
+  const opened: any[] = Array.isArray(rules.opened) ? rules.opened : [];
+  const openedCount = typeof rules.opened_count === "number" ? rules.opened_count : opened.length;
+  const closed: any[] = Array.isArray(rules.closed) ? rules.closed : [];
+  const regraded: any[] = Array.isArray(rules.regraded) ? rules.regraded : [];
+  const version = typeof rules.version === "string" ? `rulebook ${rules.version.slice(0, 4)}…; ` : "";
+  const lines = [
+    `rules: +${openedCount} opened, -${closed.length} closed, ${regraded.length} regraded  (${version}draft rules marked *)`,
+  ];
+  for (const v of opened.slice(0, SHOWN_RULES)) {
+    const grade = String(v?.grade ?? "");
+    const mark = v?.draft_rule ? "*" : "";
+    const why = v?.why ? ` — why: ${v.why}` : "";
+    lines.push(`  ${GLYPH[grade] ?? "-"} ${grade}  ${v?.rule ?? v?.id}${mark}  ${v?.text ?? ""}${why}${sourceText(v?.sources)}`);
+  }
+  if (openedCount > Math.min(opened.length, SHOWN_RULES)) {
+    lines.push(`  … ${openedCount - Math.min(opened.length, SHOWN_RULES)} more opened`);
+  }
+  for (const g of regraded) lines.push(`  regraded ${g?.id}: ${g?.from} -> ${g?.to}`);
+  if (rules.recorded === false && rules.reason) lines.push(`  not recorded: ${rules.reason}`);
+  if (rules.note) lines.push(`  note: ${rules.note}`);
+  return lines;
+}
+
+/** The next calls, numbered: `1. tool {args} — the rule or issue that asks`. */
+export function nextLines(next: unknown): string[] {
+  if (!Array.isArray(next) || next.length === 0) return [];
+  return [
+    "next:",
+    ...next.map((a: any, i: number) => `  ${i + 1}. ${a?.tool} ${JSON.stringify(a?.args ?? {})} — ${a?.from ?? a?.why ?? ""}`),
+  ];
 }

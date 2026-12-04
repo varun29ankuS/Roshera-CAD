@@ -28,6 +28,7 @@ import { registerDrawingTools } from "./tools/drawing.js";
 import { registerDrawingHandsTools } from "./tools/drawing_hands.js";
 import { registerDrawingSheetTools } from "./tools/drawing_sheet.js";
 import { registerDrawingDimensionTools } from "./tools/drawing_dimensions.js";
+import { registerGuidanceTools } from "./tools/guidance.js";
 import { registerKbTools } from "./tools/kb.js";
 import { registerOntologyTools } from "./tools/ontology.js";
 
@@ -168,6 +169,9 @@ export function buildTableWithControls(served: ServedRegistry | null = loadCheck
   // group, callout), reattach, delete, restore, restyle, count -- each
   // policy-gated (drawing tools slice 2).
   registerDrawingDimensionTools(table);
+  // Agent guidance (phase 1): the rulebook's reading of a part or sheet, and
+  // a stated decision recorded as the reading of the part.
+  registerGuidanceTools(table);
   // kb_lookup — FULL table only, by design (policy KB §1.1): never added to
   // CORE_SURFACE / MINIMAL_SURFACE, so the knowledge base costs the resident
   // minimal surface zero tokens; discovery rides find_tool, dispatch invoke.

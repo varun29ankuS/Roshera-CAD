@@ -620,7 +620,7 @@ pub fn render_solids_with_labels(
 /// blue). Keeps the original `render_mesh_dir` contract for callers that do not
 /// carry per-label colour.
 #[allow(clippy::too_many_arguments)]
-fn render_mesh_dir(
+pub(crate) fn render_mesh_dir(
     mesh: &TriangleMesh,
     dir: Vector3,
     up_hint: Vector3,

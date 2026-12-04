@@ -142,11 +142,15 @@ console.log("(s) SURFACE: kb_lookup in the FULL table only; minimal bill unmoved
   // argument: destructive tools refuse typed without confirm: true) and +11
   // psketch_revolve (`angle_deg`, degrees like revolve, beside the deprecated
   // radians `angle`). Neither touches kb_lookup.
+  // Pin moved 7998 -> 7992 (2026-12-04, agent guidance phase 1): render_part
+  // gained `az` / `el` (look from any side; the look is evidence of the
+  // part's reading) and its description was cut to pay for them, net -7.
+  // Neither touches kb_lookup.
   const minimalBill = billFor(table, MINIMAL_SURFACE);
-  if (minimalBill === 7998)
-    pass(`minimal bill ${minimalBill} == pin 7998 (kb_lookup's zero marginal cost holds)`);
+  if (minimalBill === 7992)
+    pass(`minimal bill ${minimalBill} == pin 7992 (kb_lookup's zero marginal cost holds)`);
   else
-    fail(`minimal bill ${minimalBill} != 7998 — something moved the resident surface`);
+    fail(`minimal bill ${minimalBill} != 7992 — something moved the resident surface`);
 }
 
 // ── (p) PROVENANCE ──────────────────────────────────────────────────────────

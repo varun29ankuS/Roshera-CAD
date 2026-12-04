@@ -1,0 +1,79 @@
+[
+  {
+    "id": "read.look_every_side",
+    "discipline": "reading",
+    "pack": "reading",
+    "title": "Look at the part from every side",
+    "check": "unseen_faces",
+    "params": { "ignore_area_fraction": 0.002, "ignore_blends": true },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": {
+      "default": "{n} faces of this part have not been looked at yet: {kinds}. Looking from az {az}°, el {el}° shows {k} of them."
+    },
+    "why": "What is not seen is guessed, and a drawing built on a guess states it as fact.",
+    "resolve_with": ["render_part"],
+    "evidence_required": ["looks"],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": { "kind": "shop_practice", "note": "Look at a part from every side and inside before deciding what it is (Varun, 2026-12-03)" },
+        "equivalent": null,
+        "edition_check_pending": false
+      }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "read.section_the_inside",
+    "discipline": "reading",
+    "pack": "reading",
+    "title": "Section the inside of the part",
+    "check": "internal_unseen",
+    "params": { "ignore_area_fraction": 0.002, "ignore_blends": true },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": {
+      "default": "{n} faces are inside the part where no outside view reaches: {kinds}. A section through {origin} normal {normal} cuts {k} of them."
+    },
+    "why": "Internal features — cross holes, undercuts, grooves — are where drawings most often go wrong; a section shows their true shape.",
+    "resolve_with": ["section_view"],
+    "evidence_required": ["sections"],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": { "kind": "shop_practice", "note": "Look at a part from every side and inside before deciding what it is (Varun, 2026-12-03)" },
+        "equivalent": null,
+        "edition_check_pending": false
+      }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "read.state_the_reading",
+    "discipline": "reading",
+    "pack": "reading",
+    "title": "Say what the part does, how it is made and what it mates with",
+    "check": "reading_missing",
+    "params": {},
+    "grades": [ { "has_sheet": true, "grade": "nudge" }, { "grade": "inform" } ],
+    "guidance": {
+      "default": "Before dimensioning, say what this part does, how it is made and what it mates with. Missing: {missing}."
+    },
+    "why": "Which dimensions matter, and where they are measured from, follows from function and process, not from the geometry alone.",
+    "resolve_with": ["guidance_decide"],
+    "evidence_required": ["decisions"],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": { "kind": "shop_practice", "note": "Look at a part from every side and inside before deciding what it is (Varun, 2026-12-03)" },
+        "equivalent": null,
+        "edition_check_pending": false
+      },
+      {
+        "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "3.2.7" },
+        "equivalent": "ISO 129:1985",
+        "edition_check_pending": true
+      }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  }
+]

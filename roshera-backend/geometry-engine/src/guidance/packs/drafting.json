@@ -1,0 +1,261 @@
+[
+  {
+    "id": "draft.primary_datum_is_the_seat",
+    "discipline": "drafting",
+    "pack": "drafting",
+    "title": "The primary datum is the face the part seats on",
+    "check": "datum_a",
+    "params": {
+      "margin": 0.8,
+      "shaft_ld": 2.0,
+      "flange_ld": 1.0,
+      "flange_sources": [
+        {
+          "provenance": {
+            "kind": "standard",
+            "body": "bis",
+            "designation": "IS 10721",
+            "edition": "1983",
+            "clause": "3.5"
+          },
+          "equivalent": "ISO 5459:1981",
+          "edition_check_pending": true
+        },
+        {
+          "provenance": {
+            "kind": "standard",
+            "body": "bis",
+            "designation": "IS 10721",
+            "edition": "1983",
+            "clause": "5"
+          },
+          "equivalent": "ISO 5459:1981",
+          "edition_check_pending": true
+        },
+        {
+          "provenance": {
+            "kind": "standard",
+            "body": "bis",
+            "designation": "IS 10721",
+            "edition": "1983",
+            "clause": "6.2.3"
+          },
+          "equivalent": "ISO 5459:1981",
+          "edition_check_pending": true
+        },
+        {
+          "provenance": {
+            "kind": "shop_practice",
+            "note": "the face it seats on in its first setup (Varun)"
+          },
+          "equivalent": null,
+          "edition_check_pending": false
+        },
+        {
+          "provenance": {
+            "kind": "shop_practice",
+            "note": "shaft at length >= 2x diameter, flange at <= 1x (Varun, 2026-12-03)"
+          },
+          "equivalent": null,
+          "edition_check_pending": false
+        },
+        {
+          "provenance": {
+            "kind": "standard",
+            "body": "bis",
+            "designation": "IS 13099",
+            "edition": "2001",
+            "clause": "4.4"
+          },
+          "equivalent": "ISO 5458:1998",
+          "edition_check_pending": true
+        }
+      ]
+    },
+    "grades": [
+      {
+        "finding": "turned_which_seat",
+        "grade": "inform"
+      },
+      {
+        "plan_confirmed": true,
+        "grade": "reason"
+      },
+      {
+        "grade": "nudge"
+      }
+    ],
+    "guidance": {
+      "not_the_seat": "The primary datum {p} is on face {f} ({area_f} mm²), but face {c} is the largest flat ({area_c} mm²). Unless the part is held by something else — a hole group such as dowels (ISO 5459 §9), a mating flange — make {c} the primary datum, or say why.",
+      "turned_on_a_plane": "This part is a shaft (length {ld} × its diameter). Its primary datum is usually the axis of the journals it runs on (Ø{d}) (§4.2), or their common axis A-B (§4.3), with the shoulder face next — or say why.",
+      "turned_which_seat": "Is this part held on its axis or seated on a face? Say which it is located by when it is made and inspected, and why.",
+      "two_candidates": "Two faces could be the primary datum: {c1} and {c2}. Say which the part seats on when it is made and inspected, and why.",
+      "no_datum": "A frame on the sheet references datum {p}, but the part has no datum {p}.",
+      "reasoned": "The primary datum {p} is face {f}"
+    },
+    "why": "A part is measured the way it is held: datum A is the surface it sits on when it is made and inspected.",
+    "resolve_with": [
+      "guidance_decide",
+      "gdt_datum",
+      "gdt_datum_update"
+    ],
+    "evidence_required": [
+      "decisions"
+    ],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 10721",
+          "edition": "1983",
+          "clause": "3.5"
+        },
+        "equivalent": "ISO 5459:1981",
+        "edition_check_pending": true
+      },
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 10721",
+          "edition": "1983",
+          "clause": "5"
+        },
+        "equivalent": "ISO 5459:1981",
+        "edition_check_pending": true
+      },
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 10721",
+          "edition": "1983",
+          "clause": "6.2.3"
+        },
+        "equivalent": "ISO 5459:1981",
+        "edition_check_pending": true
+      },
+      {
+        "provenance": {
+          "kind": "shop_practice",
+          "note": "the face it seats on in its first setup (Varun)"
+        },
+        "equivalent": null,
+        "edition_check_pending": false
+      },
+      {
+        "provenance": {
+          "kind": "shop_practice",
+          "note": "shaft at length >= 2x diameter, flange at <= 1x (Varun, 2026-12-03)"
+        },
+        "equivalent": null,
+        "edition_check_pending": false
+      }
+    ],
+    "status": {
+      "approved": {
+        "by": "varun",
+        "on": "2026-12-03"
+      }
+    }
+  },
+  {
+    "id": "draft.secondary_datum_constrains_rotation",
+    "discipline": "drafting",
+    "pack": "drafting",
+    "title": "The secondary datum takes away the freedom the primary leaves",
+    "check": "datum_order",
+    "params": {},
+    "grades": [
+      {
+        "grade": "nudge"
+      }
+    ],
+    "guidance": {
+      "parallel": "Datum {label} is parallel to datum {other}: it takes away no freedom {other} left. Make it perpendicular to {other}, or the axis of a hole or pin.",
+      "missing": "Datum {label} is set but {missing} is not.",
+      "no_tertiary": "Datum {label} is set but {missing} is not."
+    },
+    "why": "A datum system removes the part's freedom in order. A parallel B removes nothing new.",
+    "resolve_with": [
+      "gdt_datum",
+      "guidance_decide",
+      "gdt_datum_update"
+    ],
+    "evidence_required": [],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 10721",
+          "edition": "1983",
+          "clause": "4.4"
+        },
+        "equivalent": "ISO 5459:1981",
+        "edition_check_pending": true
+      },
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 10721",
+          "edition": "1983",
+          "clause": "8"
+        },
+        "equivalent": "ISO 5459:1981",
+        "edition_check_pending": true
+      }
+    ],
+    "status": {
+      "approved": {
+        "by": "varun",
+        "on": "2026-12-03"
+      }
+    }
+  },
+  {
+    "id": "draft.locate_every_station",
+    "discipline": "drafting",
+    "pack": "drafting",
+    "title": "Every position on the part is located on the sheet",
+    "check": "unlocated_stations",
+    "params": {},
+    "grades": [
+      {
+        "grade": "nudge"
+      }
+    ],
+    "guidance": {
+      "default": "{n} positions along {axes} are not located from anything on the sheet, first {first}. Add a dimension to each from a datum or a located face; place a non-functional location where production and inspection read it most easily."
+    },
+    "why": "A machinist cannot make a feature whose position the drawing does not give.",
+    "resolve_with": [
+      "drawing_add_dimension"
+    ],
+    "evidence_required": [],
+    "waivable": "by_engineer",
+    "sources": [
+      {
+        "provenance": {
+          "kind": "standard",
+          "body": "bis",
+          "designation": "IS 11669",
+          "edition": "1986",
+          "clause": "3.2.1"
+        },
+        "equivalent": "ISO 129:1985",
+        "edition_check_pending": true
+      }
+    ],
+    "status": {
+      "approved": {
+        "by": "varun",
+        "on": "2026-12-03"
+      }
+    }
+  }
+]

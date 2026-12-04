@@ -534,7 +534,32 @@ pub struct RenderQuery {
     /// shows through it (the app's Agent Eye). Default: opaque white.
     #[serde(default)]
     pub bg: Option<String>,
+    /// Look from azimuth `az` (degrees about world Z) -- with `el`, and
+    /// instead of `view`: the camera stands at that azimuth and elevation and
+    /// looks at the part, as `scene_orbit` takes them.
+    #[serde(default)]
+    pub az: Option<f64>,
+    /// Elevation above the horizon, degrees: with `az`.
+    #[serde(default)]
+    pub el: Option<f64>,
 }
+
+/// The camera-to-scene direction of a camera standing at azimuth `az_deg`
+/// and elevation `el_deg` (world Z up), and the up hint that is never
+/// parallel to it: `scene_orbit`'s convention.
+pub(crate) fn orbit_dir(az_deg: f64, el_deg: f64) -> (Vector3Wire3, Vector3Wire3) {
+    let (az, el) = (az_deg.to_radians(), el_deg.to_radians());
+    let pos = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
+    let up = if pos[2].abs() > 0.999 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    ([-pos[0], -pos[1], -pos[2]], up)
+}
+
+/// A world direction as three numbers.
+pub(crate) type Vector3Wire3 = [f64; 3];
 
 /// One legend row: which RGB in an `ids`-mode image is which face.
 #[derive(Debug, Clone, Serialize)]
@@ -560,6 +585,10 @@ pub struct RenderResponse {
     /// `diagnostic` mode: count of NON-MANIFOLD mesh edges (3+ triangles —
     /// overlapping/duplicate faces), drawn magenta. 0 in other modes.
     pub nonmanifold_edges: usize,
+    /// The look as evidence of the part's reading: `{recorded, newly_seen,
+    /// still_unseen}` (`guidance`), or why it was not recorded. Never fails
+    /// the look.
+    pub guidance: serde_json::Value,
 }
 
 /// `GET /api/agent/parts/{id}/render` — the agent's eye.
@@ -575,15 +604,31 @@ pub struct RenderResponse {
 /// mutates the model. `404` unknown id / empty tessellation, `400`
 /// unknown view or mode.
 pub async fn render_part(
-    State(_state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
+    State(state): State<AppState>,
+    crate::part_mgr::ActiveModelKeyed(model_handle, model_key): crate::part_mgr::ActiveModelKeyed,
     Path(id): Path<u32>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<RenderQuery>,
 ) -> Result<Json<RenderResponse>, ApiError> {
     use base64::Engine as _;
     use geometry_engine::render::{
-        render_solid, render_solid_with_label_marks, CanonicalView, LabelMark, RenderMode,
-        RenderOptions,
+        render_solid, render_solid_dir, render_solid_with_label_marks, CanonicalView, LabelMark,
+        RenderMode, RenderOptions,
+    };
+
+    // An orbit look takes both angles or neither.
+    let orbit = match (q.az, q.el) {
+        (Some(az), Some(el)) => Some((az, el)),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            let missing = if q.az.is_none() { "az" } else { "el" };
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                format!("az and el are given together: {missing} is missing"),
+            )
+            .with_details(serde_json::json!({ "parameter": missing })));
+        }
     };
 
     let view_name = q.view.as_deref().unwrap_or("iso");
@@ -624,7 +669,27 @@ pub async fn render_part(
         ..Default::default()
     };
 
-    let frame = if q.labels.unwrap_or(false) {
+    // The camera-to-scene direction of this look: the orbit's, else the
+    // canonical view's.
+    let look_dir: [f64; 3] = match orbit {
+        Some((az, el)) => orbit_dir(az, el).0,
+        None => {
+            let d = view.direction();
+            [d.x, d.y, d.z]
+        }
+    };
+    let frame = if let Some((az, el)) = orbit {
+        let (dir, up) = orbit_dir(az, el);
+        let model = model_handle.read().await;
+        render_solid_dir(
+            &model,
+            id as SolidId,
+            geometry_engine::math::Vector3::new(dir[0], dir[1], dir[2]),
+            geometry_engine::math::Vector3::new(up[0], up[1], up[2]),
+            &opts,
+        )
+        .ok_or_else(|| ApiError::solid_not_found(id))?
+    } else if q.labels.unwrap_or(false) {
         // Overlay path: needs a write lock (centroid anchors warm a cache) and
         // the label-aware renderer. Build a callout per label that has a world
         // anchor (name uppercased so the engineering 5×7 font renders it).
@@ -663,11 +728,31 @@ pub async fn render_part(
     let png = encode_render(&frame, q.bg.as_deref())
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("PNG encoding failed: {e}")))?;
 
+    // The look is evidence of the part's reading: what it showed, recorded
+    // after the image is made (its face-id render on a blocking thread), and
+    // never a reason to fail the look.
+    let recorded = crate::guidance::record_looks(
+        &state,
+        &model_handle,
+        &model_key,
+        vec![id],
+        look_dir,
+        crate::guidance::actor_of(auth.as_deref(), &headers),
+        crate::guidance::session_of(&headers),
+    )
+    .await
+    .pop()
+    .map(|(_, r)| r)
+    .unwrap_or_else(|| crate::guidance::Recorded::failed("the look was not read"));
+
     Ok(Json(RenderResponse {
         png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
         width: frame.width,
         height: frame.height,
-        view: view_name.to_string(),
+        view: match orbit {
+            Some((az, el)) => format!("az {az} el {el}"),
+            None => view_name.to_string(),
+        },
         mode: mode_name.to_string(),
         face_legend: frame
             .face_legend
@@ -676,6 +761,7 @@ pub async fn render_part(
             .collect(),
         open_edges: frame.open_edges,
         nonmanifold_edges: frame.nonmanifold_edges,
+        guidance: recorded.look_json(),
     }))
 }
 
@@ -716,6 +802,9 @@ pub struct SectionResponse {
     pub extent_u: f64,
     pub extent_v: f64,
     pub camera: SectionCameraWire,
+    /// The section as evidence of the part's reading: `{recorded,
+    /// newly_cut}`, or why it was not recorded. Never fails the section.
+    pub guidance: serde_json::Value,
 }
 
 /// `GET /api/agent/parts/{id}/section?px&py&pz&nx&ny&nz` — EYE-2.
@@ -725,9 +814,11 @@ pub struct SectionResponse {
 /// (so section points are recoverable from frame + query). Read lock only;
 /// `404` if the plane misses the solid or the id is unknown.
 pub async fn part_section(
-    State(_state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
+    State(state): State<AppState>,
+    crate::part_mgr::ActiveModelKeyed(model_handle, model_key): crate::part_mgr::ActiveModelKeyed,
     Path(id): Path<u32>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SectionQuery>,
 ) -> Result<Json<SectionResponse>, ApiError> {
     use base64::Engine as _;
@@ -745,14 +836,30 @@ pub async fn part_section(
         q.nz.unwrap_or(1.0),
     );
 
-    let model = model_handle.read().await;
-    let f = render_section(&model, id as SolidId, origin, normal, Tolerance::default())
-        .ok_or_else(|| ApiError::solid_not_found(id))?;
+    let f = {
+        let model = model_handle.read().await;
+        render_section(&model, id as SolidId, origin, normal, Tolerance::default())
+            .ok_or_else(|| ApiError::solid_not_found(id))?
+    };
     let png = f
         .to_png()
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("PNG encoding failed: {e}")))?;
+    // The section is evidence of the part's reading: the faces it cut, read
+    // on a blocking thread once the render's lock is released.
+    let recorded = crate::guidance::record_section_of(
+        &state,
+        &model_handle,
+        &model_key,
+        id,
+        [origin.x, origin.y, origin.z],
+        [normal.x, normal.y, normal.z],
+        crate::guidance::actor_of(auth.as_deref(), &headers),
+        crate::guidance::session_of(&headers),
+    )
+    .await;
 
     Ok(Json(SectionResponse {
+        guidance: recorded.section_json(),
         png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
         width: f.width,
         height: f.height,
@@ -934,6 +1041,10 @@ pub struct OrbitResponse {
     pub mode: String,
     pub open_edges: usize,
     pub nonmanifold_edges: usize,
+    /// `scene_orbit`: the look recorded as evidence of each part's reading,
+    /// by part id (`{recorded, newly_seen, still_unseen}`, or why not).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<serde_json::Value>,
 }
 
 pub async fn part_orbit(
@@ -1011,6 +1122,7 @@ pub async fn part_orbit(
         mode: mode_name.to_string(),
         open_edges: frame.open_edges,
         nonmanifold_edges: frame.nonmanifold_edges,
+        guidance: None,
     }))
 }
 
@@ -1022,7 +1134,9 @@ pub async fn part_orbit(
 /// is empty / tessellates to nothing, `400` on an unknown mode.
 pub async fn scene_orbit(
     State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
+    crate::part_mgr::ActiveModelKeyed(model_handle, model_key): crate::part_mgr::ActiveModelKeyed,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<OrbitQuery>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -1114,6 +1228,26 @@ pub async fn scene_orbit(
         }
     };
 
+    // The look is evidence of each part's reading. Each part's faces are
+    // read on their own (one 256 px face-id render per part, on a blocking
+    // thread once the render's lock is released): a face hidden only by
+    // ANOTHER part still counts as seen of its own part.
+    drop(model);
+    let mut recorded = serde_json::Map::new();
+    for (id, r) in crate::guidance::record_looks(
+        &state,
+        &model_handle,
+        &model_key,
+        ids.clone(),
+        [dir.x, dir.y, dir.z],
+        crate::guidance::actor_of(auth.as_deref(), &headers),
+        crate::guidance::session_of(&headers),
+    )
+    .await
+    {
+        recorded.insert(id.to_string(), r.look_json());
+    }
+
     Json(OrbitResponse {
         png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
         width: frame.width,
@@ -1124,6 +1258,7 @@ pub async fn scene_orbit(
         mode: mode_name.to_string(),
         open_edges: frame.open_edges,
         nonmanifold_edges: frame.nonmanifold_edges,
+        guidance: Some(serde_json::Value::Object(recorded)),
     })
     .into_response()
 }

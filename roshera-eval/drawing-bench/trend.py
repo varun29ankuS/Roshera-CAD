@@ -21,8 +21,13 @@ alone (ids 101-150), so runs that also drew the NIST parts compare fairly:
   refs_face    sure+likely reference dimensions our sheet states, found by
                face (score_marks.py; the 7 marked parts), when the run has
                the OCCT face maps it needs
+  nudges/part  median count of rules graded nudge per part (the guidance
+               rulebook's drafting, existing and reading packs; summary.json
+               "rules"), when the run recorded them
+  rules_ms     median time the rulebook took per part, ms
 
-Lower is better for not_dim, big_paper, below_bar, ms_med; higher for the rest.
+Lower is better for not_dim, big_paper, below_bar, ms_med, nudges/part,
+rules_ms; higher for the rest.
 """
 import argparse
 import csv
@@ -98,6 +103,10 @@ def row(run):
             else None
         ),
         "refs_face": refs_face(run),
+        "nudges/part": median(
+            [((v.get("rules") or {}).get("by_grade") or {}).get("nudge", 0) for v in done if v.get("rules")]
+        ),
+        "rules_ms": median([(v.get("rules") or {}).get("ms") for v in done if v.get("rules")]),
     }
 
 

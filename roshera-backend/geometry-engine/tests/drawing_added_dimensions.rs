@@ -3162,3 +3162,50 @@ fn a_frame_failure_names_the_reshapes_it_could_not_apply() {
         "{out:?}"
     );
 }
+
+/// Every stale verdict of an added dimension names its reason where it is
+/// decided (review fix 4): a part that changed under the ink is
+/// `stale_value`; a callout whose ink no longer reads what the part does is
+/// `label_mismatch`.
+///
+/// Mutation: drop the `reads_otherwise` arm of the code in
+/// `added_live_check` -> the callout carries no code -> RED.
+#[test]
+fn an_added_dimension_names_why_it_is_stale() {
+    use geometry_engine::drawing::sheet_certificate::ReasonCode;
+    let (m1, s1) = block("block", 40.0, 30.0, 20.0);
+    let (d1, id) = add_height(&m1, s1, &sheet(&m1, s1), 20.0);
+    let (m2, _) = block("block", 40.0, 30.0, 25.0);
+    let stale = certify_drawing(&m2, &d1);
+    let f = fact(&stale.facts, find(&d1, &id));
+    assert_eq!(f.live.verdict, SheetVerdict::Stale, "{f:?}");
+    assert_eq!(f.live.code, Some(ReasonCode::StaleValue), "{f:?}");
+
+    let (m, s) = twice_bored_block();
+    let holes = cylinder_faces(&m, s, 3.0);
+    let d = without(sheet(&m, s), "hole_callout", &holes);
+    let plan = plan_add(
+        &m,
+        &d,
+        "TOP",
+        &DimensionRequest::Callout {
+            callout: CalloutKind::Pattern,
+            face: holes[0],
+        },
+        "agent",
+    )
+    .expect("a pattern callout");
+    let mut drawing = plan.drawing.clone();
+    let dim_id = plan.dimensions[0].clone();
+    for v in &mut drawing.views {
+        for x in &mut v.dimensions {
+            if x.id == dim_id {
+                x.label = x.label.replacen('2', "3", 1);
+            }
+        }
+    }
+    let cert = certify_drawing(&m, &drawing);
+    let f = fact(&cert.facts, find(&drawing, &dim_id));
+    assert_eq!(f.live.verdict, SheetVerdict::Stale, "{f:?}");
+    assert_eq!(f.live.code, Some(ReasonCode::LabelMismatch), "{f:?}");
+}

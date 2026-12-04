@@ -949,6 +949,11 @@ pub async fn boot_replay(state: &AppState) -> DurabilityStatus {
         crate::change_ledger::rebase(&state.model, &model);
     }
     open_audit_log(state).await;
+    // The reading of each part (looks, sections, decisions) is evidence on
+    // the audit log: rebuilt from the document's entries, once they are
+    // loaded, so the same verdicts are given after a restart or a document
+    // switch.
+    state.guidance.rebuild(&state.audit_log.entries());
     status
 }
 

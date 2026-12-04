@@ -93,3 +93,6 @@
 {"word":"table","domain":"drawing","denotes":["Table"]}
 {"word":"issue","domain":"drawing","denotes":["Issue"]}
 {"word":"finding","domain":"drawing","denotes":["Issue"]}
+{"acts_on":"guidance_status","concepts":["Sheet","Issue"]}
+{"acts_on":"guidance_review","concepts":["Sheet","Issue"]}
+{"acts_on":"guidance_decide","concepts":["Datum","Feature"]}

@@ -416,7 +416,7 @@ impl axum::extract::FromRequestParts<AppState> for ActiveModel {
 }
 
 /// Like [`ActiveModel`] but also carries the [`ModelKey`] the header
-/// resolved to. Used ONLY by drawing-creation handlers, which must stamp
+/// resolved to. Used by the drawing-creation handlers, which must stamp
 /// the new drawing's owner from the SAME resolution `ActiveModel` itself
 /// would have produced for the identical request — recomputing the header
 /// lookup independently (a second `header_str` + `resolve_active_model`
@@ -426,6 +426,12 @@ impl axum::extract::FromRequestParts<AppState> for ActiveModel {
 /// disagree, the exact "wiring-shape" defect class `roshera-backend/
 /// CLAUDE.md`'s disconnection-gate doc names. This extractor makes ONE
 /// resolution and hands out both halves of it.
+///
+/// The guidance routes and the looks (`render_part`, `part_section`,
+/// `scene_orbit`) use it for the same reason: a part's evidence is keyed by
+/// the model's scope with the solid's persistent id
+/// (`guidance::part_key`), so the scope must come from the resolution that
+/// gave the model.
 #[derive(Clone)]
 pub struct ActiveModelKeyed(pub Arc<RwLock<BRepModel>>, pub ModelKey);
 

@@ -8,9 +8,8 @@ import { api, ok, fail, ApiError, imageFreshness, recordImageSent, lastPartMutat
 export function registerPerceptionTools(server: ToolHost) {
   server.tool(
     "render_part",
-    "SEE a part: deterministic offscreen render as an image. mode 'ids' returns " +
-      "a color→face_id legend (to address topology); 'diagnostic' highlights " +
-      "defects; 'depth'/'normals' are exact G-buffer channels.",
+    "SEE a part as an image, from any side (az/el degrees). mode ids: color→face_id legend; " +
+      "diagnostic: defects; depth/normals: G-buffer.",
     {
       part_id: z.number().int().describe("part id (list_parts)"),
       mode: z
@@ -19,18 +18,24 @@ export function registerPerceptionTools(server: ToolHost) {
         .describe("render channel"),
       view: z.enum(["iso", "front", "top", "right"]).default("iso").describe("camera view"),
       size: z.number().int().min(64).max(2048).default(512).describe("image size in px"),
+      az: z.number().optional(),
+      el: z.number().optional(),
     },
-    async ({ part_id, mode, view, size }) => {
+    async ({ part_id, mode, view, size, az, el }) => {
       try {
+        // Only the angles given are sent: one without the other is the
+        // route's to refuse, naming the missing one -- never `el=undefined`.
+        const orbit =
+          (az !== undefined ? `&az=${az}` : "") + (el !== undefined ? `&el=${el}` : "");
         const r = await api(
           "GET",
-          `/api/agent/parts/${part_id}/render?mode=${mode}&view=${view}&size=${size}`,
+          `/api/agent/parts/${part_id}/render?mode=${mode}&view=${view}&size=${size}${orbit}`,
         );
         // IMAGE EXPIRY (turn-count + mutation, see core.ts): resend real pixels
         // only when this exact view is new, the part changed since the last
         // look, or the TTL window elapsed — otherwise withhold pixels and say
         // so explicitly (never silently drop them).
-        const imgKey = `render_part:${part_id}:${mode}:${view}`;
+        const imgKey = `render_part:${part_id}:${mode}:${view}${orbit}`;
         const watermark = lastPartMutationTurn(part_id);
         const fresh = imageFreshness(imgKey, watermark);
         const content: any[] = [];
@@ -45,6 +50,10 @@ export function registerPerceptionTools(server: ToolHost) {
             type: "text",
             text: `face legend (rgb → face_id): ${JSON.stringify(r.face_legend)}`,
           });
+        }
+        if (r?.guidance && typeof r.guidance === "object") {
+          // The look as evidence of the part's reading (agent guidance).
+          content.push({ type: "text", text: `reading: ${JSON.stringify(r.guidance)}` });
         }
         if (mode === "diagnostic") {
           content.push({

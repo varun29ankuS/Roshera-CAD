@@ -463,6 +463,43 @@ fn main() {
         Err(_) => json!({ "ms": certify_ms, "error": "panic" }),
     };
 
+    // ── The guidance rulebook (agent guidance phase 1) ────────────────────
+    // Does the rulebook nag, and what does it cost? Every pack on the sheet's
+    // facts -- the reading pack with no evidence, since the bench never
+    // looks -- and the part's facts read once (its faces, the 14 outside
+    // looks). By rule id and by grade, and the time, part facts included.
+    let t = Instant::now();
+    let read_rules = catch_unwind(AssertUnwindSafe(|| {
+        let book = geometry_engine::guidance::builtin().map_err(|e| e.to_string())?;
+        let facts = geometry_engine::guidance::Facts {
+            part: geometry_engine::guidance::part_facts(&live, solid),
+            sheet: geometry_engine::guidance::sheet_inputs(&drawing, certified.as_ref().ok()),
+            evidence: geometry_engine::guidance::Evidence::default(),
+            plan_confirmed: false,
+            lifecycle: None,
+            profile: None,
+        };
+        Ok::<_, String>(geometry_engine::guidance::evaluate(book, &facts, None))
+    }));
+    let rules_ms = ms(t);
+    summary["rules"] = match read_rules {
+        Ok(Ok(verdicts)) => {
+            let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+            let mut by_grade: BTreeMap<String, usize> = BTreeMap::new();
+            for v in &verdicts {
+                *by_id.entry(v.rule.clone()).or_default() += 1;
+                let grade = serde_json::to_value(v.grade)
+                    .ok()
+                    .and_then(|g| g.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                *by_grade.entry(grade).or_default() += 1;
+            }
+            json!({ "by_id": by_id, "by_grade": by_grade, "ms": rules_ms })
+        }
+        Ok(Err(e)) => json!({ "unavailable": e, "ms": rules_ms }),
+        Err(_) => json!({ "error": "panic", "ms": rules_ms }),
+    };
+
     // ── Renders ───────────────────────────────────────────────────────────
     enter_stage(&dir, &mut summary, "render");
     // Stamp the title block as the export routes do.

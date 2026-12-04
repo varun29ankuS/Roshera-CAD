@@ -135,6 +135,14 @@ pub(crate) fn cylinder_walls(model: &BRepModel, solid_id: SolidId) -> Vec<Cylind
     walls_of(model, &g)
 }
 
+/// [`cylinder_walls`] over a graph the caller already built.
+pub(crate) fn cylinder_walls_of(
+    model: &BRepModel,
+    g: &AttributedAdjacencyGraph,
+) -> Vec<CylinderWall> {
+    walls_of(model, g)
+}
+
 fn walls_of(model: &BRepModel, g: &AttributedAdjacencyGraph) -> Vec<CylinderWall> {
     // Group the cylinder faces: one surface, one material side (a cavity
     // wall -- material round the axis -- never merges with a boss on the

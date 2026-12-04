@@ -801,6 +801,127 @@ struct Stations {
     cones: Vec<ConeFrustum>,
 }
 
+/// Is a face of this shape a blend (amendment 1)? A cylinder covering less
+/// than half a turn (`coverage`, radians), any torus or sphere, and a
+/// kernel-made fillet surface. The station graph exempts such a face unless
+/// a dimension locates it; the guidance rulebook never reports one unseen
+/// (`guidance::part`). One rule for both.
+pub(crate) fn blend_by_shape(g: &FaceGeometry, coverage: f64) -> bool {
+    match g {
+        FaceGeometry::Cylinder { .. } => coverage < HALF_TURN,
+        FaceGeometry::Torus { .. } | FaceGeometry::Sphere { .. } => true,
+        FaceGeometry::Other { type_name } => type_name.contains("Fillet"),
+        FaceGeometry::Plane { .. } | FaceGeometry::Cone { .. } => false,
+    }
+}
+
+/// The turned axis of `solid`: the axis of the largest (by area) set of
+/// coaxial cylinder and cone faces whose largest OUTSIDE cylinder (material
+/// filling the axis, not a bore) bounds every vertex of the part across that
+/// axis -- the part's outer boundary is a surface of revolution about it.
+/// `None` for a part no such set bounds: a drilled block's bore is no outer
+/// boundary, nor is a boss on a plate. `areas` is each face's area and
+/// `points` the part's surface points (its mesh vertices).
+pub(crate) fn part_turned_axis_with(
+    model: &BRepModel,
+    aag: &AttributedAdjacencyGraph,
+    areas: &HashMap<u32, f64>,
+    points: &[[f64; 3]],
+) -> Option<([f64; 3], [f64; 3])> {
+    let tol = model.tolerance().distance().max(1e-6);
+    // Coaxial groups of turned faces: (axis line, faces).
+    let mut groups: Vec<(
+        ([f64; 3], [f64; 3]),
+        Vec<&crate::readable::adjacency::AagNode>,
+    )> = Vec::new();
+    for node in &aag.nodes {
+        let Some(line) = turned_axis(&node.geometry) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(l, _)| coaxial(*l, line, tol)) {
+            Some((_, members)) => members.push(node),
+            None => groups.push((line, vec![node])),
+        }
+    }
+    let mut best: Option<(f64, ([f64; 3], [f64; 3]))> = None;
+    for (line, members) in &groups {
+        let outside = members
+            .iter()
+            .filter(|n| n.cavity == Some(false))
+            .filter_map(|n| match n.geometry {
+                FaceGeometry::Cylinder { radius, .. } => Some(radius),
+                _ => None,
+            })
+            .fold(None, |m: Option<f64>, r| Some(m.map_or(r, |m| m.max(r))));
+        let Some(r_out) = outside else {
+            continue;
+        };
+        let (o, d) = *line;
+        let bounds = points.iter().all(|p| {
+            let w = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+            let s = w[0] * d[0] + w[1] * d[1] + w[2] * d[2];
+            let r = [w[0] - s * d[0], w[1] - s * d[1], w[2] - s * d[2]];
+            (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() <= r_out + 1e3 * tol
+        });
+        if !bounds {
+            continue;
+        }
+        let area: f64 = members
+            .iter()
+            .map(|n| areas.get(&n.face).copied().unwrap_or(0.0))
+            .sum();
+        if best.is_none_or(|(a, _)| area > a) {
+            best = Some((area, *line));
+        }
+    }
+    best.map(|(_, line)| line)
+}
+
+/// The turned axis of `solid` ([`part_turned_axis_with`]), its faces' areas
+/// and its surface points read from one tessellation.
+// gate: allow-ungated because production reads the turned axis through
+// `guidance::part::part_facts`, which calls `part_turned_axis_with` on the
+// tessellation and graph it already holds; this standalone form is the
+// plan's named interface for a caller holding only the model.
+pub fn part_turned_axis(model: &BRepModel, solid: SolidId) -> Option<([f64; 3], [f64; 3])> {
+    let aag = attributed_adjacency_graph(model, solid);
+    let mesh = crate::tessellation::tessellate_solid(
+        model.solids.get(solid)?,
+        model,
+        &crate::tessellation::TessellationParams::default(),
+    );
+    let points: Vec<[f64; 3]> = mesh
+        .vertices
+        .iter()
+        .map(|v| [v.position.x, v.position.y, v.position.z])
+        .collect();
+    let mut areas: HashMap<u32, f64> = HashMap::new();
+    for (ti, t) in mesh.triangles.iter().enumerate() {
+        let (Some(f), Some(a), Some(b), Some(c)) = (
+            mesh.face_map.get(ti),
+            points.get(t[0] as usize),
+            points.get(t[1] as usize),
+            points.get(t[2] as usize),
+        ) else {
+            continue;
+        };
+        *areas.entry(*f).or_insert(0.0) += triangle_area(*a, *b, *c);
+    }
+    part_turned_axis_with(model, &aag, &areas, &points)
+}
+
+/// The area of the triangle `a b c`.
+pub(crate) fn triangle_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let x = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()
+}
+
 /// The axis line `(point, unit direction)` of a cylinder or cone.
 fn turned_axis(g: &FaceGeometry) -> Option<([f64; 3], [f64; 3])> {
     match g {
@@ -920,7 +1041,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                 None => FaceRole::NotCovered,
                 Some(a) => {
                     let covers = coverage.get(&f).copied().unwrap_or(std::f64::consts::TAU);
-                    if covers < HALF_TURN && !locating.contains(&f) {
+                    if blend_by_shape(&node.geometry, covers) && !locating.contains(&f) {
                         FaceRole::Blend
                     } else {
                         for k in (0..3).filter(|&k| k != a) {
@@ -955,7 +1076,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                 }
             },
             FaceGeometry::Torus { center, axis, .. } => {
-                if !locating.contains(&f) {
+                if blend_by_shape(&node.geometry, 0.0) && !locating.contains(&f) {
                     FaceRole::Blend
                 } else {
                     match along(*axis, ALONG) {
@@ -970,7 +1091,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                 }
             }
             FaceGeometry::Sphere { center, .. } => {
-                if !locating.contains(&f) {
+                if blend_by_shape(&node.geometry, 0.0) && !locating.contains(&f) {
                     FaceRole::Blend
                 } else {
                     for k in 0..3 {
@@ -982,8 +1103,8 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
             // A kernel-made round sits on a fillet surface, not a plain
             // cylinder; it is a blend like any other, and so is any face a
             // radius or fillet callout states while no dimension locates it.
-            FaceGeometry::Other { type_name } => {
-                if (type_name.contains("Fillet") || sized_as_blend.contains(&f))
+            FaceGeometry::Other { .. } => {
+                if (blend_by_shape(&node.geometry, 0.0) || sized_as_blend.contains(&f))
                     && !locating.contains(&f)
                 {
                     FaceRole::Blend

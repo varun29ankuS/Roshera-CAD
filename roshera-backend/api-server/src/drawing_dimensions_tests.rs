@@ -1325,10 +1325,18 @@ fn every_mutating_drawing_route_asks_the_policy() {
         ),
     ];
     // Not a change of a sheet, each with why.
-    let reads: &[(&str, &str)] = &[(
-        "drawing_mgr::drawing_query_handler",
-        "POST /query is a typed question about the sheet; it changes nothing",
-    )];
+    let reads: &[(&str, &str)] = &[
+        (
+            "drawing_mgr::drawing_query_handler",
+            "POST /query is a typed question about the sheet; it changes nothing",
+        ),
+        (
+            "guidance::routes::decide",
+            "POST /api/guidance/decisions records what the caller decided and why as \
+             evidence of the part's reading; it changes no sheet and no design, so it \
+             is not a policy action in phase 1 (agent guidance plan, Task 6)",
+        ),
+    ];
     // Every `.route("<path>", <methods>)` whose path is a drawing route.
     let mut checked = 0usize;
     let mut ungated: Vec<String> = Vec::new();

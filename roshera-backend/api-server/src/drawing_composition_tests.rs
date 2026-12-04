@@ -385,7 +385,9 @@ async fn a_change_that_makes_the_sheet_incomplete_says_so_in_its_warning() {
             )
         };
         let mut b = json!({});
-        crate::drawing_composition::change_report(
+        crate::drawing_composition::report_change(
+            &state,
+            uuid,
             before,
             after,
             crate::drawing_composition::Certificates::read(cb, ca),

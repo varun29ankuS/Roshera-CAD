@@ -84,6 +84,9 @@
 {"type":"Tool","data":{"name":"get_pointer","bench":"core","effects":"read"}}
 {"type":"Tool","data":{"name":"get_revolve_profile","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"ground_truth","bench":"analysis","effects":"read"}}
+{"type":"Tool","data":{"name":"guidance_decide","bench":"drawing","effects":"additive"}}
+{"type":"Tool","data":{"name":"guidance_review","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"guidance_status","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"guide_attention","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"import_step","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"invoke","bench":"meta","effects":"changes"}}
@@ -503,6 +506,12 @@
 {"edge":"ActsOn","from":"gdt_fcf_delete","to":"Feature","data":{}}
 {"edge":"ActsOn","from":"gdt_fcf_update","to":"Feature","data":{}}
 {"edge":"ActsOn","from":"gdt_fcf","to":"Feature","data":{}}
+{"edge":"ActsOn","from":"guidance_decide","to":"Datum","data":{}}
+{"edge":"ActsOn","from":"guidance_decide","to":"Feature","data":{}}
+{"edge":"ActsOn","from":"guidance_review","to":"Issue","data":{}}
+{"edge":"ActsOn","from":"guidance_review","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"guidance_status","to":"Issue","data":{}}
+{"edge":"ActsOn","from":"guidance_status","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"iso286_limits","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"make_drawing","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"ontology_issue_fix","to":"Issue","data":{}}

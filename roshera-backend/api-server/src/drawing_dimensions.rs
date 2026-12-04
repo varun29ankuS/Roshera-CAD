@@ -219,7 +219,9 @@ where
         "feedback": feedback(&reading_before, &reading_after),
         "policy": decision.facet(),
     });
-    crate::drawing_composition::change_report(
+    crate::drawing_composition::report_change(
+        &state,
+        id,
         before,
         after,
         crate::drawing_composition::Certificates::read(cert_before, cert_after),

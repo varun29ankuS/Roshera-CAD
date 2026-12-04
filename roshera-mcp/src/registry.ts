@@ -337,6 +337,9 @@ const EXPERIMENTAL = new Set<string>([
   "drawing_suppressed_dimensions",
   "drawing_restyle_dimensions",
   "drawing_count_dimensions",
+  "guidance_status",
+  "guidance_review",
+  "guidance_decide",
   "iso286_limits",
   "dfm_check",
   "sim_mesh",
@@ -483,6 +486,11 @@ const BENCH_OF: Record<string, Bench> = {
   drawing_suppressed_dimensions: "drawing",
   drawing_restyle_dimensions: "drawing",
   drawing_count_dimensions: "drawing",
+  // Agent guidance (phase 1): the rulebook's reading and a stated decision
+  // (GET /api/guidance/status, /review; POST /api/guidance/decisions).
+  guidance_status: "drawing",
+  guidance_review: "drawing",
+  guidance_decide: "drawing",
   drawing_dimension_properties: "drawing",
   iso286_limits: "drawing",
   dimension_part: "drawing",

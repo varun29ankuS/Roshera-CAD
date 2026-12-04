@@ -107,8 +107,8 @@ pub use section_comprehension::{
 };
 pub use section_view::section_view;
 pub use sheet_certificate::{
-    certify_drawing, LiveCheck, SheetFact, SheetFactKind, SheetReadbackCertificate, SheetVerdict,
-    VerdictCounts,
+    certify_drawing, LiveCheck, ReasonCode, SheetFact, SheetFactKind, SheetReadbackCertificate,
+    SheetVerdict, VerdictCounts,
 };
 pub use spaces::{space_map, Finding, Rule, Space, SpaceKind, SpaceMap, SPACE_BAR};
 pub use svg::render_drawing_svg;

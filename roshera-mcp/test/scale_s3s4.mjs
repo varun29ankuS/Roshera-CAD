@@ -105,7 +105,9 @@ console.log("(w1) WORKBENCH status shape");
     // drawing_list, drawing_get, drawing_delete, drawing_rename (ceiling 59 -> 68).
     // 37 -> 45 (2026-12-03, drawing tools slice 2): the eight dimensioning
     // tools (ceiling 68 -> 76).
-    drawing: 45,
+    // 45 -> 48 (2026-12-04, agent guidance phase 1): guidance_status,
+    // guidance_review, guidance_decide (ceiling 76 -> 79).
+    drawing: 48,
     // 14 -> 19 (sim_* landed 2026-11-23) -> 14 (2026-11-24): the five sim_*
     // tools moved to their own 'simulate' bench.
     analysis: 14,

@@ -1,0 +1,695 @@
+[
+  {
+    "id": "draft.layout.align_row", "discipline": "drafting", "pack": "existing",
+    "title": "Dimensions in one row stand on one line",
+    "check": "issue_kind", "params": { "kinds": ["align_row"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "A row of dimensions is not on one line: {message}. Line them up on one lane ({elements})." },
+    "why": "A reader scans a row as one statement; a row broken by a millimetre reads as two rows and invites the question which belongs to which.",
+    "resolve_with": ["drawing_align", "drawing_move_dimension"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "dimension lines of one row collinear (house tolerance 0.1 mm, error from 1.0 mm); IS 11669:1986 (= ISO 129:1985) gives no alignment rule in its text, its figure 32 shows a collinear chain" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.layout.lane_pitch", "discipline": "drafting", "pack": "existing",
+    "title": "Rows of dimensions evenly and clearly spaced",
+    "check": "issue_kind", "params": { "kinds": ["lane_pitch"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Dimension rows are not evenly spaced: {message} ({elements}). Move them to about 10 mm from the outline, then 7 to 8 mm apart." },
+    "why": "Even spacing lets each value be read against its own line; a cramped stack makes the reader trace lines with a finger.",
+    "resolve_with": ["drawing_move_dimension"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "5.2.1" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "the 10 mm and 7-8 mm figures are drafting practice; the standard prints no number" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.text.clear", "discipline": "drafting", "pack": "existing",
+    "title": "Every value readable: not overlapped, not struck by a line",
+    "check": "issue_kind", "params": { "kinds": ["text_clear", "dimension_label_collision", "view_label_collision", "gdt_symbol_collision"] },
+    "grades": [ { "lifecycle": "in_review", "finding": "error", "grade": "reason" }, { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{kind}: {message}. Move one of {elements} clear; a value must not be crossed or touched by another line or text." },
+    "why": "A value crossed by a line or touching another is a misread dimension, and a misread dimension is a scrapped part.",
+    "resolve_with": ["drawing_move_dimension", "drawing_reattach_leader", "drawing_move_view", "drawing_dimension_properties"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "4.4" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10714-22", "edition": "2006", "clause": "4" }, "equivalent": "ISO 128-22:1999", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 9609-0", "edition": "2001", "clause": "Table 2" }, "equivalent": "ISO 3098-0:1997", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.layout.crowding", "discipline": "drafting", "pack": "existing",
+    "title": "A view or band not buried in text",
+    "check": "issue_kind", "params": { "kinds": ["crowding"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{space} is crowded: {message}. Move dimensions to a view that shows the feature as clearly, add a detail view, or use a larger scale." },
+    "why": "Crowding is where values start to be read against the wrong line; spreading over views or scales is cheaper than a query from the shop.",
+    "resolve_with": ["drawing_move_dimension", "drawing_set_sheet", "drawing_add_view"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "house tolerances 35 %/60 %, to be calibrated against reference sheets; IS 11669:1986 4.4 (= ISO 129:1985) requires legibility but gives no figure" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.sheet.fill", "discipline": "drafting", "pack": "existing",
+    "title": "The paper fits the drawing",
+    "check": "issue_kind", "params": { "kinds": ["empty", "sheet_underutilized"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "The drawing fills too little of the paper: {message}. Use the smallest sheet that keeps it clear, or a larger standard scale." },
+    "why": "A part drawn tiny on large paper loses its sense of size and its small features; the standard asks for the smallest sheet that keeps the drawing clear.",
+    "resolve_with": ["drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10711", "edition": "2001", "clause": "3.1" }, "equivalent": "ISO 5457:1999", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "the 50 % and 10 % figures are house tolerances" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.table.anchor", "discipline": "drafting", "pack": "existing",
+    "title": "Tables stand on the frame and title-block grid",
+    "check": "issue_kind", "params": { "kinds": ["table_anchor"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{elements} floats off the frame grid: {message}. Stand it on the title block or the frame." },
+    "why": "Tables anchored to the frame are found where readers look for them and never drift onto views when the sheet is edited.",
+    "resolve_with": [], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "tables against the title block or frame; IS 10711:2001 (= ISO 5457:1999) 4.1 places only the title block, ISO 7200 is unread" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.projection_alignment", "discipline": "drafting", "pack": "existing",
+    "title": "Projected views on their projection lines",
+    "check": "issue_kind", "params": { "kinds": ["view_align", "projection_misaligned"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message} ({elements}). Put the view back on FRONT's projection line, or place it by reference arrow with a view letter." },
+    "why": "Views in projection let a reader carry a feature across views by eye; a view off its line breaks that and can be taken for another view.",
+    "resolve_with": ["drawing_move_view"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 15021-2", "edition": "2001", "clause": "5.1" }, "equivalent": "ISO 5456-2:1996", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 15021-2", "edition": "2001", "clause": "5.2" }, "equivalent": "ISO 5456-2:1996", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10714-30", "edition": "2006", "clause": "Annexes A and B" }, "equivalent": "ISO 128-30:2001", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "the gutter equality figure is a house tolerance" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.leader.angle", "discipline": "drafting", "pack": "existing",
+    "title": "Leaders meet their features at a clear angle and cross nothing",
+    "check": "issue_kind", "params": { "kinds": ["leader_angle"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "A leader is badly angled or crosses a line: {message} ({elements}). Re-attach it at a clear angle that crosses nothing." },
+    "why": "A leader near-parallel to an edge or hatching, or crossing another leader, makes it unclear which feature a note or size belongs to.",
+    "resolve_with": ["drawing_reattach_leader"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10714-22", "edition": "2006", "clause": "4" }, "equivalent": "ISO 128-22:1999", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "the 30-60 degree band is house practice, stricter than the standard" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.text.height", "discipline": "drafting", "pack": "existing",
+    "title": "Lettering large enough to read and to reproduce",
+    "check": "issue_kind", "params": { "kinds": ["text_height"] },
+    "grades": [ { "finding": "error", "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Text this small will not survive printing or copying." },
+    "why": "A sheet is printed, copied and read at the machine; text under 2.5 mm loses its decimals first.",
+    "resolve_with": [], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "4.4" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 9609-0", "edition": "2001", "clause": "5.3" }, "equivalent": "ISO 3098-0:1997", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "2.5 mm minimum and 3.5 mm on A2 and larger: a founder's rule (Varun, 2026-11-26) after the BS 8888 practice table, stricter than ISO 3098-0, which permits 1.8 mm" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.value.trailing_zero", "discipline": "drafting", "pack": "existing",
+    "title": "Values without trailing zeros (metric profile)",
+    "check": "issue_kind", "params": { "kinds": ["trailing_zero"] },
+    "grades": [ { "profile": "asme", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Print metric values without trailing zeros." },
+    "why": "On a metric sheet a trailing zero suggests a precision the general tolerance does not carry.",
+    "resolve_with": [], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "metric values without trailing zeros; inch values keep them to state precision. ISO 129-1:2018 and ASME Y14.5 are unread; IS 11669:1986 (= ISO 129:1985) says nothing on trailing zeros" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.datum.symbol_attach", "discipline": "drafting", "pack": "existing",
+    "title": "A datum symbol stands on what it designates",
+    "check": "issue_kind", "params": { "kinds": ["datum_attach"] },
+    "grades": [ { "lifecycle": "in_review", "finding": "error", "grade": "reason" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. A surface datum stands on the outline or an extension line, clear of the dimension line; an axis datum stands in line with the size's dimension line." },
+    "why": "Where the triangle stands is what the datum is: on the outline it is the surface, in line with the dimension line it is the axis. A symbol in the wrong place states a different datum.",
+    "resolve_with": ["drawing_reattach_leader", "gdt_datum_update"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 8000-1", "edition": "1985", "clause": "8.2" }, "equivalent": "ISO 1101:1983", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10721", "edition": "1983", "clause": "6.1" }, "equivalent": "ISO 5459:1981", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.overlap", "discipline": "drafting", "pack": "existing",
+    "title": "Views never overlap",
+    "check": "issue_kind", "params": { "kinds": ["view_overlap"] },
+    "grades": [ { "lifecycle": "in_review", "grade": "reason" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move one of {elements} clear, or put the sheet on larger paper." },
+    "why": "Lines of two views on top of each other cannot be told apart.",
+    "resolve_with": ["drawing_move_view", "drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "each view stands on its own paper; it follows from IS 11669:1986 4.4 (= ISO 129:1985): nothing crosses a value" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.inside_frame", "discipline": "drafting", "pack": "existing",
+    "title": "Every view inside the drawing frame",
+    "check": "issue_kind", "params": { "kinds": ["view_outside_frame"] },
+    "grades": [ { "lifecycle": "released", "grade": "reason" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move {elements} inside the frame or use larger paper." },
+    "why": "The border is a filing and trimming margin; ink there is cut off or punched through.",
+    "resolve_with": ["drawing_move_view", "drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10711", "edition": "2001", "clause": "4.2" }, "equivalent": "ISO 5457:1999", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.clear_of_title_block", "discipline": "drafting", "pack": "existing",
+    "title": "No view on the title block",
+    "check": "issue_kind", "params": { "kinds": ["view_overlaps_title_block"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move {elements} off the title block." },
+    "why": "The title block identifies the part and its revision; anything over it makes the sheet unidentifiable.",
+    "resolve_with": ["drawing_move_view", "drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10711", "edition": "2001", "clause": "4.1" }, "equivalent": "ISO 5457:1999", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.has_views", "discipline": "drafting", "pack": "existing",
+    "title": "A sheet shows the part",
+    "check": "issue_kind", "params": { "kinds": ["no_views"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "This sheet has no views. Make the drawing from the part, or add views." },
+    "why": "A drawing without a view states nothing about shape.",
+    "resolve_with": ["make_drawing", "drawing_add_view"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "a part drawing shows the part; IS 15021-2:2001 4.2 (= ISO 5456-2:1996) assumes at least the principal view" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.not_empty", "discipline": "drafting", "pack": "existing",
+    "title": "Every view shows something",
+    "check": "issue_kind", "params": { "kinds": ["empty_view"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Remove {elements} or re-add it from a direction that shows the part." },
+    "why": "Views are kept to the minimum necessary; an empty one wastes space and suggests something is missing.",
+    "resolve_with": ["drawing_remove_view", "drawing_add_view"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10714-30", "edition": "2006", "clause": "5" }, "equivalent": "ISO 128-30:2001", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.dim.off_the_outline", "discipline": "drafting", "pack": "existing",
+    "title": "Dimensions stand clear of the part",
+    "check": "issue_kind", "params": { "kinds": ["dimension_on_geometry"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move {elements} outside the outline with extension lines." },
+    "why": "A value standing on the outline is crossed by part lines and can be read against the wrong edge.",
+    "resolve_with": ["drawing_move_dimension"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "4.4" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "4.2.7" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "outside the outline as the default" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.views.carries_information", "discipline": "drafting", "pack": "existing",
+    "title": "A view earns its place",
+    "check": "issue_kind", "params": { "kinds": ["undimensioned_view"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{view} shows the part but states no dimension. If a feature reads true-shape only here, dimension it here; if the view adds nothing, remove it." },
+    "why": "A view is either needed for shape or for sizes; one that gives neither is repetition the standard asks us to avoid.",
+    "resolve_with": ["drawing_remove_view"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10714-30", "edition": "2006", "clause": "5" }, "equivalent": "ISO 128-30:2001", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "3.2.3" }, "equivalent": "ISO 129:1985", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "draft.table.clear_of_ink", "discipline": "drafting", "pack": "existing",
+    "title": "The hole table on its own paper",
+    "check": "issue_kind", "params": { "kinds": ["hole_table_collision"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move the views or put the sheet on larger paper; the table must stand on clear paper." },
+    "why": "A table printed across a view hides both the table rows and the view lines.",
+    "resolve_with": ["drawing_move_view", "drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "tables on clear paper; it follows from IS 11669:1986 4.4 (= ISO 129:1985)" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "cert.sound", "discipline": "drafting", "pack": "existing",
+    "title": "What the sheet states is true of the part",
+    "check": "certificate_flag", "params": { "flag": "sound" },
+    "grades": [
+      { "lifecycle": "in_review", "finding": "label_mismatch", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "stale_value", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "stale_tolerance", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "count_mismatch", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "dangling", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "omitted", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "invalid", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "part_missing", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "stale_unconfirmed", "grade": "ask" },
+      { "lifecycle": "in_review", "finding": "fit_unresolved", "grade": "ask" },
+      { "lifecycle": "released", "finding": "label_mismatch", "grade": "stop" },
+      { "lifecycle": "released", "finding": "stale_value", "grade": "stop" },
+      { "lifecycle": "released", "finding": "stale_tolerance", "grade": "stop" },
+      { "lifecycle": "released", "finding": "count_mismatch", "grade": "stop" },
+      { "lifecycle": "released", "finding": "dangling", "grade": "stop" },
+      { "lifecycle": "released", "finding": "omitted", "grade": "stop" },
+      { "lifecycle": "released", "finding": "invalid", "grade": "stop" },
+      { "lifecycle": "released", "finding": "part_missing", "grade": "stop" },
+      { "lifecycle": "released", "finding": "stale_unconfirmed", "grade": "ask" },
+      { "lifecycle": "released", "finding": "fit_unresolved", "grade": "ask" },
+      { "grade": "nudge" }
+    ],
+    "guidance": {
+      "default": "{label} on {view} is not true of the part: {verdict} ({code}). {detail}.",
+      "label_mismatch": "The sheet prints {label} but the dimension measures {measured} {unit}. Rebuild the label from the measured value.",
+      "stale_unconfirmed": "{label} cannot be confirmed against the part: {detail}. Confirm it, or ask the engineer to accept it as stated."
+    },
+    "why": "A number that disagrees with the part makes a wrong part, and a sheet must say so before anyone signs it.",
+    "resolve_with": ["drawing_certificate", "make_drawing", "drawing_dimension_properties", "gdt_fcf_update", "ask_choice"], "evidence_required": [], "waivable": "no",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "3.2.1" }, "equivalent": "ISO 129:1985", "edition_check_pending": true },
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 10721", "edition": "1983", "clause": "6.2.3" }, "equivalent": "ISO 5459:1981", "edition_check_pending": true },
+      { "provenance": { "kind": "shop_practice", "note": "the certificate doctrine: every fact the sheet inks re-measures to what it says (Roshera practice)" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": "draft"
+  },
+  {
+    "id": "cert.complete", "discipline": "drafting", "pack": "existing",
+    "title": "The sheet states every dimension the part needs",
+    "check": "certificate_flag", "params": { "flag": "complete" },
+    "grades": [ { "lifecycle": "released", "grade": "ask" }, { "grade": "nudge" } ],
+    "guidance": { "default": "{n} dimensions the part has are not on the sheet: {detail}. Add them, or have the engineer waive each with a reason." },
+    "why": "A dimension the drawing leaves out is a dimension the machinist guesses.",
+    "resolve_with": ["drawing_certificate", "drawing_layout_summary", "drawing_set_sheet"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "standard", "body": "bis", "designation": "IS 11669", "edition": "1986", "clause": "3.2.1" }, "equivalent": "ISO 129:1985", "edition_check_pending": true }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "cert.waived_omissions", "discipline": "drafting", "pack": "existing",
+    "title": "The engineer sees what was signed off",
+    "check": "certificate_flag", "params": { "flag": "waived" },
+    "grades": [ { "grade": "inform" } ],
+    "guidance": { "default": "{n} dimensions are off the sheet by a person's waiver: {detail}." },
+    "why": "A waiver is a decision someone owns; the reviewer must see it, not rediscover it.",
+    "resolve_with": ["drawing_certificate"], "evidence_required": [], "waivable": "no",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "omissions are signed for (Roshera design, tools spec rule 3)" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
+  },
+  {
+    "id": "cert.unprovenanced", "discipline": "drafting", "pack": "existing",
+    "title": "Facts that cannot be traced",
+    "check": "certificate_flag", "params": { "flag": "unprovenanced" },
+    "grades": [ { "grade": "inform" } ],
+    "guidance": { "default": "{n} facts on this sheet carry no provenance and cannot be re-checked; rebuilding the sheet may restore it." },
+    "why": "An unchecked fact is not a false one, but the reader should know which numbers are checked against the part.",
+    "resolve_with": ["make_drawing", "drawing_certificate"], "evidence_required": [], "waivable": "no",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "the certificate doctrine (Roshera)" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.internal_corner_radius", "discipline": "dfm", "pack": "existing",
+    "title": "Inside corners a cutter's side forms are at least the tool radius",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.internal_corner_radius" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "plan_confirmed": false, "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Inside corners are sharper than the smallest cutter leaves (R{measured} < R{limit}), with the assumed setups: faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A rotating cutter leaves at least its own radius in a corner; a sharper corner is a different, slower process or a part the shop cannot make as drawn.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.corner_reach", "discipline": "dfm", "pack": "existing",
+    "title": "A radiused corner is not too deep for the tool that cuts it",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.corner_reach" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "plan_confirmed": false, "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Corners are deeper than {limit}× their tool diameter (ratio {measured}): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A slender tool deflects and chatters; deep tight corners are slow, inaccurate and break tools.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.hole_depth_ratio", "discipline": "dfm", "pack": "existing",
+    "title": "Drilled holes within twist-drill depth",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.hole_depth_ratio" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are deeper than {limit}× their diameter (ratio {measured}): faces {faces} ({n} faces). Deeper needs peck or gun drilling.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Twist drills wander and choke on chips past about ten diameters.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.min_hole_diameter", "discipline": "dfm", "pack": "existing",
+    "title": "Holes no smaller than a general shop drills",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.min_hole_diameter" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are under Ø{limit} (smallest Ø{measured}): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Drills under a millimetre break easily and need special machines.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.standard_drill_size", "discipline": "dfm", "pack": "existing",
+    "title": "Drilled holes are a standard drill size",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.standard_drill_size" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are not a standard drill size (Ø{measured}, {limit} off the series): faces {faces} ({n} faces). If it is a fit or a thread, say so.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "An off-series hole needs a special drill or a slower milled hole; often the designer meant the nearest standard size.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.blind_hole_floor", "discipline": "dfm", "pack": "existing",
+    "title": "A blind hole's floor is a drill point, or flat on purpose",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.blind_hole_floor" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Blind-hole floors are not a drill point ({measured}°): faces {faces} ({n} faces). A flat floor needs a flat-bottom drill or a milling pass; state it if it is functional.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A drill leaves a cone; a flat floor is an extra operation the drawing must ask for on purpose.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.hole_access", "discipline": "dfm", "pack": "existing",
+    "title": "Every hole has a setup along its axis",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.hole_access" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "plan_confirmed": false, "grade": "nudge" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes have no setup along their axis, with the assumed setups +Z/−Z: faces {faces} ({n} faces). Add a setup, or plan 4/5-axis.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A drill enters along its own axis; a hole at an angle to every setup needs another setup or a more capable machine.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cnc.min_wall", "discipline": "dfm", "pack": "existing",
+    "title": "Walls thick enough to machine",
+    "check": "dfm_rule", "params": { "rule_id": "cnc.min_wall" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Walls are under {limit} mm (thinnest {measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Thin walls deflect under the cutter and chatter, so they come out thin, wavy or torn.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/cnc.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.turn.axisymmetry", "discipline": "dfm", "pack": "existing",
+    "title": "Faces a lathe cannot make need another operation",
+    "check": "dfm_rule", "params": { "rule_id": "turn.axisymmetry" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "inform" } ],
+    "guidance": { "default": "Not turned surfaces: faces {faces} ({n} faces): they need live tooling or a milling operation. Add it to the plan.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A lathe makes only surfaces of revolution; the rest decides how many machines the part visits.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/turning.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.turn.bore_depth_ratio", "discipline": "dfm", "pack": "existing",
+    "title": "Bores within a boring bar's reach",
+    "check": "dfm_rule", "params": { "rule_id": "turn.bore_depth_ratio" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Bores are deeper than {limit}× their diameter (ratio {measured}): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A long boring bar deflects and chatters, so the bore comes out tapered and rough.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/turning.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.turn.min_wall", "discipline": "dfm", "pack": "existing",
+    "title": "Turned walls thick enough to hold",
+    "check": "dfm_rule", "params": { "rule_id": "turn.min_wall" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Walls are under {limit} mm (thinnest {measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Chuck pressure and cutting force distort thin turned walls.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/turning.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.uniform_thickness", "discipline": "dfm", "pack": "existing",
+    "title": "One gauge throughout",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.uniform_thickness" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Walls are thinner than the gauge ({measured} < {limit} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A sheet part is cut from one gauge; a thinner wall is another process.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.bend_radius", "discipline": "dfm", "pack": "existing",
+    "title": "Bends no tighter than the material allows",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.bend_radius" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Bends are tighter than {limit} mm inside (tightest {measured} mm): faces {faces} ({n} faces). Check the material's minimum bend radius.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Too tight a bend cracks the outside fibre.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.hole_to_edge", "discipline": "dfm", "pack": "existing",
+    "title": "Holes clear of the cut edge",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.hole_to_edge" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are closer than {limit} mm to a cut edge ({measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Punching near an edge bulges the web and tears the ligament.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.hole_to_bend", "discipline": "dfm", "pack": "existing",
+    "title": "Holes clear of bends",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.hole_to_bend" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are too close to a bend ({measured} mm short): faces {faces} ({n} faces). They will distort when bent.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A hole in the bend zone stretches oval as the metal flows round the radius.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.flange_length", "discipline": "dfm", "pack": "existing",
+    "title": "Flanges long enough to bend",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.flange_length" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Flanges are shorter than {limit} mm ({measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "The press-brake die needs enough flange to grip; a short flange slips or twists.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.sheet.developable", "discipline": "dfm", "pack": "existing",
+    "title": "Every face can be bent from flat",
+    "check": "dfm_rule", "params": { "rule_id": "sheet.developable" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Doubly curved: faces {faces} ({n} faces): they cannot be bent from flat stock; they need forming.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Bending flat stock makes only developable surfaces.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/sheet.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.draft", "discipline": "dfm", "pack": "existing",
+    "title": "Faces along the pull carry draft",
+    "check": "dfm_rule", "params": { "rule_id": "cast.draft" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Faces have under {limit}° draft against the pull (least {measured}°): faces {faces} ({n} faces). If they are machined afterwards, say so.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A face without draft drags on the die, scores and sticks.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.min_wall", "discipline": "dfm", "pack": "existing",
+    "title": "Walls thick enough to fill",
+    "check": "dfm_rule", "params": { "rule_id": "cast.min_wall" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Walls are under {limit} mm (thinnest {measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Thin sections freeze before they fill: misruns and cold shuts.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.max_wall", "discipline": "dfm", "pack": "existing",
+    "title": "No hot spots",
+    "check": "dfm_rule", "params": { "rule_id": "cast.max_wall" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Sections are thicker than {limit} mm (thickest {measured} mm): faces {faces} ({n} faces). Core them out or say how they are fed.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Thick sections cool last: shrinkage porosity and long cycles.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.internal_fillet", "discipline": "dfm", "pack": "existing",
+    "title": "Inside corners filleted",
+    "check": "dfm_rule", "params": { "rule_id": "cast.internal_fillet" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Inside corners are under R{limit} (smallest R{measured}): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Sharp inside corners concentrate stress and stop the metal flowing.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.cored_hole", "discipline": "dfm", "pack": "existing",
+    "title": "Cored holes not too small",
+    "check": "dfm_rule", "params": { "rule_id": "cast.cored_hole" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are under Ø{limit} for a cored hole (Ø{measured}): faces {faces} ({n} faces). Drill them after casting, or say why.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Small core pins bend and erode.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.side_core", "discipline": "dfm", "pack": "existing",
+    "title": "Holes along the die opening, or plan a slide",
+    "check": "dfm_rule", "params": { "rule_id": "cast.side_core" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are not along the pull on faces {faces} ({n} faces): plan a side core or drill them after casting.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A fixed core pin withdraws only along the die opening.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.cast.trapped_core", "discipline": "dfm", "pack": "existing",
+    "title": "No sealed cavity",
+    "check": "dfm_rule", "params": { "rule_id": "cast.trapped_core" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Enclosed cavities on faces {faces} ({n} faces): a core there can never be removed.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A core inside a sealed cavity has no way out.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/casting.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.fdm.overhang", "discipline": "dfm", "pack": "existing",
+    "title": "Down-facing surfaces within the overhang angle",
+    "check": "dfm_rule", "params": { "rule_id": "fdm.overhang" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Down-facing regions overhang past {limit}° (worst {measured}°): faces {faces} ({n} faces). Re-orient, add support, or chamfer.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Unsupported overhangs sag and string.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/fdm.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.fdm.min_wall", "discipline": "dfm", "pack": "existing",
+    "title": "Walls at least two extrusion widths",
+    "check": "dfm_rule", "params": { "rule_id": "fdm.min_wall" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Walls are under {limit} mm (thinnest {measured} mm): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A wall thinner than two passes prints with gaps or not at all.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/fdm.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.fdm.min_bore", "discipline": "dfm", "pack": "existing",
+    "title": "Holes printable",
+    "check": "dfm_rule", "params": { "rule_id": "fdm.min_bore" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Bores are under Ø{limit} (Ø{measured}): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Small holes close up as the extrusion spreads.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/fdm.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.fdm.trapped_volume", "discipline": "dfm", "pack": "existing",
+    "title": "No sealed voids that trap support",
+    "check": "dfm_rule", "params": { "rule_id": "fdm.trapped_volume" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Sealed voids on faces {faces} ({n} faces) will trap support material.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Support inside a sealed void can never be removed.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/fdm.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.mold.draft", "discipline": "dfm", "pack": "existing",
+    "title": "Faces along the pull carry draft",
+    "check": "dfm_rule", "params": { "rule_id": "mold.draft" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Faces have under {limit}° draft (least {measured}°): faces {faces} ({n} faces).", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Without draft the part sticks on the core and drags on ejection.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/molding.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.mold.side_action", "discipline": "dfm", "pack": "existing",
+    "title": "Holes along the mould opening, or plan a side action",
+    "check": "dfm_rule", "params": { "rule_id": "mold.side_action" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Holes are not along the pull on faces {faces} ({n} faces): they need a side action or a secondary operation.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A core pin withdraws only along the opening direction.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/molding.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.mold.trapped_core", "discipline": "dfm", "pack": "existing",
+    "title": "No sealed cavity",
+    "check": "dfm_rule", "params": { "rule_id": "mold.trapped_core" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Enclosed cavities on faces {faces} ({n} faces): no core can be withdrawn.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "A sealed cavity cannot be moulded in one shot.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/molding.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  },
+  {
+    "id": "dfm.mold.sharp_internal_corner", "discipline": "dfm", "pack": "existing",
+    "title": "Inside corners radiused",
+    "check": "dfm_rule", "params": { "rule_id": "mold.sharp_internal_corner" },
+    "grades": [ { "finding": "unverifiable", "grade": "inform" }, { "grade": "nudge" } ],
+    "guidance": { "default": "Sharp inside corners on faces {faces} ({n} faces): radius them, commonly to about half the wall.", "unverifiable": "The {process} check could not decide on faces {faces} ({n} faces): {reason}." },
+    "why": "Sharp inside corners concentrate stress and moulded-in strain, where parts crack.",
+    "resolve_with": ["dfm_check", "blackboard_add_entry", "ask_choice", "kb_lookup"], "evidence_required": ["decisions"], "waivable": "by_engineer",
+    "sources": [ { "provenance": { "kind": "shop_practice", "note": "the pack rule's own provenance, carried on each finding (dfm/packs/molding.rs)" }, "equivalent": null, "edition_check_pending": false } ],
+    "status": "draft"
+  }
+]

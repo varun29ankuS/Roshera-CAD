@@ -131,8 +131,14 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * drawing_count_dimensions. Raised by exactly the overshoot, same policy: a
  * sheet the agent can only arrange and never dimension is the composition
  * test's main gap.
+ *
+ * 76 -> 79 (2026-12-04, agent guidance phase 1): guidance_status,
+ * guidance_review and guidance_decide joined the drawing bench (79, the sole
+ * max). Raised by exactly the overshoot, same policy: the agent drafting a
+ * sheet is the one that reads where it stands against the rulebook and says
+ * why it chose a datum.
  */
-export const LIVE_SURFACE_CEILING = 76;
+export const LIVE_SURFACE_CEILING = 79;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

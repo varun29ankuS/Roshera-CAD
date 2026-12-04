@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod dfm;
 pub mod drawing;
 pub mod gdt;
+pub mod guidance;
 pub mod harness;
 pub mod labels;
 pub mod lens;

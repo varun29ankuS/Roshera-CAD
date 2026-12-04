@@ -340,6 +340,7 @@ const NOT_A_SHEET_EDIT = {
   gdt_datum_update: "edits GD&T on the PART",
   gdt_datum_delete: "edits GD&T on the PART",
   gdt_dimensional_delete: "edits GD&T on the PART",
+  guidance_decide: "records a stated decision as the reading of the PART (audit log), no sheet route",
 };
 
 await check("(s5) every sheet-changing drawing tool surfaces the delta and its warning, first", async () => {

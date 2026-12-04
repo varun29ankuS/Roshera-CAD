@@ -314,6 +314,27 @@ impl DrawingManager {
         self.drawings.remove(id).map(|(_, v)| v.drawing)
     }
 
+    /// The solids the registered sheets draw (each sheet's first view's
+    /// part), each with its owner model's scope (`guidance::scope_of`):
+    /// whether a part has a sheet, for the guidance rulebook -- solid ids are
+    /// per model, so a sheet of one model never stands for a part of
+    /// another. The handles are collected first, so no map shard is held
+    /// across a sheet's read lock.
+    pub async fn solids_drawn(&self) -> std::collections::BTreeSet<(String, u32)> {
+        let handles: Vec<(ModelKey, Arc<RwLock<Drawing>>)> = self
+            .drawings
+            .iter()
+            .map(|e| (e.value().owner.clone(), Arc::clone(&e.value().drawing)))
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        for (owner, h) in handles {
+            if let Some(s) = crate::guidance::solid_of_sheet(&*h.read().await) {
+                out.insert((crate::guidance::scope_of(&owner), s));
+            }
+        }
+        out
+    }
+
     /// Every registered drawing's id AND owner, with its name, paper and
     /// view count — never filtered by which document/part is currently
     /// active. See `GET /api/drawings`'s own doc for why disclosure, not
@@ -811,7 +832,7 @@ pub async fn rename_drawing(
     let certificates =
         crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
     let mut answer = serde_json::json!({ "success": true, "id": id, "name": new_name });
-    crate::drawing_composition::change_report(before, after, certificates)
+    crate::drawing_composition::report_change(&state, id, before, after, certificates)
         .await
         .attach(&mut answer);
     Ok(Json(answer))
@@ -923,7 +944,7 @@ pub async fn update_title_block(
         crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
     let mut answer = serde_json::to_value(&updated)
         .map_err(|e| ApiError::new(ErrorCode::KernelError, e.to_string()))?;
-    crate::drawing_composition::change_report(before, after, certificates)
+    crate::drawing_composition::report_change(&state, id, before, after, certificates)
         .await
         .attach(&mut answer);
     Ok(Json(answer))
@@ -1235,7 +1256,9 @@ pub async fn add_view(
     );
     drop(sheet);
 
-    let report = crate::drawing_composition::change_report(
+    let report = crate::drawing_composition::report_change(
+        &state,
+        id,
         snapshot,
         added,
         crate::drawing_composition::Certificates::read(cert_before, cert_after),
@@ -1309,7 +1332,9 @@ pub async fn remove_view(
         "feedback": crate::policy::sheet::feedback(&before, &after),
         "policy": decision.facet(),
     });
-    crate::drawing_composition::change_report(
+    crate::drawing_composition::report_change(
+        &state,
+        id,
         was,
         now,
         crate::drawing_composition::Certificates::read(cert_before, cert_after),
@@ -1499,7 +1524,9 @@ pub async fn update_view(
         "feedback": crate::policy::sheet::feedback(&before, &after),
         "policy": decision.facet(),
     });
-    crate::drawing_composition::change_report(
+    crate::drawing_composition::report_change(
+        &state,
+        id,
         unedited,
         edited,
         crate::drawing_composition::Certificates::read(cert_before, cert_after),
@@ -2607,7 +2634,9 @@ pub async fn set_sheet(
             })
         })
         .collect();
-    let report = crate::drawing_composition::change_report(
+    let report = crate::drawing_composition::report_change(
+        &state,
+        id,
         before.clone(),
         after.clone(),
         crate::drawing_composition::Certificates::read(cert_before, cert_after.clone()),

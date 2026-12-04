@@ -239,39 +239,63 @@ pub struct CoverageReport {
     pub notes: Vec<String>,
 }
 
-/// Build the coverage report by rendering FaceIds across the 4 standard views
-/// and recording which face colors actually reach the framebuffer. Honest: a
-/// face counts as "seen" only if it painted ≥1 pixel from some standard view.
-pub fn coverage_report(
-    model: &BRepModel,
-    solid_id: SolidId,
-    tessellation: &TessellationParams,
-) -> Option<CoverageReport> {
-    use super::{render_solid, RenderMode, RenderOptions};
+/// The world "up" a look along `dir` (camera to scene) uses: +Z, or +Y when
+/// `dir` lies within 1e-6 of ±Z -- the canonical views' own hints (TOP, the
+/// only canonical view along Z, uses +Y).
+fn up_for(dir: Vector3) -> Vector3 {
+    if dir.x.abs() <= 1e-6 && dir.y.abs() <= 1e-6 {
+        Vector3::new(0.0, 1.0, 0.0)
+    } else {
+        Vector3::new(0.0, 0.0, 1.0)
+    }
+}
+
+/// What counts as a face shown in a `FaceIds` raster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// At least one pixel of the face's colour.
+    AnyPixel,
+    /// At least two EDGE-ADJACENT pixels of the face's colour. The raster's
+    /// edge test is not watertight: where two triangles of a nearer face
+    /// share an edge through pixel centres, rounding can leave a pixel in
+    /// neither, and a face BEHIND shows through it -- a lone pixel, or a
+    /// diagonal run of them (found 2026-12-04: a void's floor "seen" through
+    /// the cube's bottom face from below). A face really in view paints
+    /// neighbouring pixels.
+    AdjacentPixels,
+}
+
+/// What each of `dirs` (camera to scene) shows of an already-tessellated
+/// mesh: every face of the mesh, and per direction the faces a `FaceIds`
+/// raster of `size` px shows by the rule `shown`. `None` when the mesh is
+/// empty or a raster fails.
+pub(crate) fn visible_per_direction(
+    mesh: &crate::tessellation::mesh::TriangleMesh,
+    dirs: &[[f64; 3]],
+    size: u32,
+    shown: Shown,
+) -> Option<(
+    std::collections::BTreeSet<u32>,
+    Vec<std::collections::BTreeSet<u32>>,
+)> {
+    use super::{render_mesh_dir, RenderMode, RenderOptions};
     use std::collections::{BTreeSet, HashMap};
 
-    let views = [
-        CanonicalView::Isometric,
-        CanonicalView::Front,
-        CanonicalView::Top,
-        CanonicalView::Right,
-    ];
-
+    if mesh.triangles.is_empty() {
+        return None;
+    }
+    let opts = RenderOptions {
+        width: size as usize,
+        height: size as usize,
+        view: CanonicalView::Isometric, // ignored by the direction render
+        mode: RenderMode::FaceIds,
+        tessellation: TessellationParams::default(), // ignored: the mesh is given
+    };
     let mut all_faces: BTreeSet<u32> = BTreeSet::new();
-    let mut view_count: HashMap<u32, usize> = HashMap::new();
-
-    for view in views {
-        let frame = render_solid(
-            model,
-            solid_id,
-            &RenderOptions {
-                width: 512,
-                height: 512,
-                view,
-                mode: RenderMode::FaceIds,
-                tessellation: tessellation.clone(),
-            },
-        )?;
+    let mut per_dir: Vec<BTreeSet<u32>> = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        let dir = Vector3::new(d[0], d[1], d[2]);
+        let frame = render_mesh_dir(mesh, dir, up_for(dir), &opts, None, &[])?;
         // The legend covers EVERY face (visible or not) → the full face set.
         let by_color: HashMap<[u8; 3], u32> =
             frame.face_legend.iter().map(|&(f, c)| (c, f)).collect();
@@ -281,18 +305,160 @@ pub fn coverage_report(
         // Faces that actually painted a pixel this view (flat colors, no AA →
         // exact color↔face mapping).
         let mut seen_here: BTreeSet<u32> = BTreeSet::new();
-        for px in frame.pixels.chunks_exact(3) {
+        let w = frame.width;
+        let at = |i: usize| -> Option<[u8; 3]> {
+            frame
+                .pixels
+                .get(3 * i..3 * i + 3)
+                .map(|p| [p[0], p[1], p[2]])
+        };
+        for (i, px) in frame.pixels.chunks_exact(3).enumerate() {
             if px == [255, 255, 255] {
                 continue; // background
             }
-            if let Some(&fid) = by_color.get(&[px[0], px[1], px[2]]) {
+            let c = [px[0], px[1], px[2]];
+            let Some(&fid) = by_color.get(&c) else {
+                continue;
+            };
+            let counts = match shown {
+                Shown::AnyPixel => true,
+                Shown::AdjacentPixels => {
+                    let right = (i % w + 1 < w).then(|| at(i + 1)).flatten();
+                    let down = at(i + w);
+                    right == Some(c) || down == Some(c)
+                }
+            };
+            if counts {
                 seen_here.insert(fid);
             }
         }
+        per_dir.push(seen_here);
+    }
+    Some((all_faces, per_dir))
+}
+
+/// Every face of the solid's mesh, and for each face the number of `dirs`
+/// it painted at least one pixel from: one tessellation, one `FaceIds`
+/// raster of `size` px per direction. `None` when the solid is absent or
+/// tessellates empty.
+fn face_visibility(
+    model: &BRepModel,
+    solid_id: SolidId,
+    dirs: &[[f64; 3]],
+    size: u32,
+    tessellation: &TessellationParams,
+    shown: Shown,
+) -> Option<(
+    std::collections::BTreeSet<u32>,
+    std::collections::BTreeMap<u32, usize>,
+)> {
+    let solid = model.solids.get(solid_id)?;
+    let mesh = tessellate_solid(solid, model, tessellation);
+    let (all_faces, per_dir) = visible_per_direction(&mesh, dirs, size, shown)?;
+    let mut view_count: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for seen_here in per_dir {
         for fid in seen_here {
             *view_count.entry(fid).or_insert(0) += 1;
         }
     }
+    Some((all_faces, view_count))
+}
+
+/// The faces of `solid_id` a look along each of `dirs` (camera to scene,
+/// unit or not) shows: face id -> how many of `dirs` showed it, at `size`
+/// px. A face is shown from a direction when it paints two edge-adjacent
+/// pixels ([`Shown::AdjacentPixels`]: a lone pixel is a crack in a nearer
+/// face, not the face). A face shown from no direction is absent. The solid
+/// is tessellated once and rasterized per direction in `FaceIds` mode (flat
+/// colours, so the colour -> face mapping is exact). `None` when the solid
+/// is absent or tessellates empty.
+pub fn faces_visible_from(
+    model: &BRepModel,
+    solid_id: SolidId,
+    dirs: &[[f64; 3]],
+    size: u32,
+    tessellation: &TessellationParams,
+) -> Option<std::collections::BTreeMap<u32, usize>> {
+    face_visibility(
+        model,
+        solid_id,
+        dirs,
+        size,
+        tessellation,
+        Shown::AdjacentPixels,
+    )
+    .map(|(_, seen)| seen)
+}
+
+/// The faces of `solid_id` the plane through `origin` with normal `normal`
+/// cuts. TESSELLATION-BASED: a face is cut when any triangle of its mesh has
+/// vertices strictly on both sides of the plane (signed distance above 1e-9
+/// and below -1e-9), so a face the plane only touches is not cut. `None`
+/// when the solid is absent, tessellates empty, or the normal is zero.
+pub fn faces_cut_by_plane(
+    model: &BRepModel,
+    solid_id: SolidId,
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tessellation: &TessellationParams,
+) -> Option<std::collections::BTreeSet<u32>> {
+    let n = Vector3::new(normal[0], normal[1], normal[2])
+        .normalize()
+        .ok()?;
+    let solid = model.solids.get(solid_id)?;
+    let mesh = tessellate_solid(solid, model, tessellation);
+    if mesh.triangles.is_empty() {
+        return None;
+    }
+    let side = |vi: u32| -> f64 {
+        mesh.vertices
+            .get(vi as usize)
+            .map(|v| {
+                (v.position.x - origin[0]) * n.x
+                    + (v.position.y - origin[1]) * n.y
+                    + (v.position.z - origin[2]) * n.z
+            })
+            .unwrap_or(0.0)
+    };
+    let mut cut = std::collections::BTreeSet::new();
+    for (ti, tri) in mesh.triangles.iter().enumerate() {
+        let d = [side(tri[0]), side(tri[1]), side(tri[2])];
+        let above = d.iter().any(|&x| x > 1e-9);
+        let below = d.iter().any(|&x| x < -1e-9);
+        if above && below {
+            if let Some(&f) = mesh.face_map.get(ti) {
+                cut.insert(f);
+            }
+        }
+    }
+    Some(cut)
+}
+
+/// Build the coverage report by rendering FaceIds across the 4 standard views
+/// and recording which face colors actually reach the framebuffer. Honest: a
+/// face counts as "seen" only if it painted ≥1 pixel from some standard view.
+pub fn coverage_report(
+    model: &BRepModel,
+    solid_id: SolidId,
+    tessellation: &TessellationParams,
+) -> Option<CoverageReport> {
+    let views = [
+        CanonicalView::Isometric,
+        CanonicalView::Front,
+        CanonicalView::Top,
+        CanonicalView::Right,
+    ];
+    let dirs: Vec<[f64; 3]> = views
+        .iter()
+        .map(|v| {
+            let d = v.direction();
+            [d.x, d.y, d.z]
+        })
+        .collect();
+    // Any pixel, as this report has always counted (a face behind a crack
+    // in a nearer one counts too: see `Shown`).
+    let (all_faces, view_count) =
+        face_visibility(model, solid_id, &dirs, 512, tessellation, Shown::AnyPixel)?;
 
     let total = all_faces.len();
     if total == 0 {
@@ -610,7 +776,7 @@ fn fill_tri(
 /// triangle areas), and the volume centroid — all from the tessellated mesh.
 /// For a watertight, consistently-wound mesh these equal the polyhedron's exact
 /// values, and track the kernel's analytic mass properties within faceting.
-fn mesh_analytics(mesh: &crate::tessellation::TriangleMesh) -> (f64, f64, Point3) {
+fn mesh_analytics(mesh: &crate::tessellation::mesh::TriangleMesh) -> (f64, f64, Point3) {
     let mut vol6 = 0.0; // 6×volume
     let mut area2 = 0.0; // 2×area
     let mut cx = 0.0;
@@ -731,7 +897,7 @@ fn fit_view(
 /// Rasterize the mesh (headlight-shaded) into one cell, depth-tested and
 /// clamped to the cell rectangle.
 fn raster_cell(
-    mesh: &crate::tessellation::TriangleMesh,
+    mesh: &crate::tessellation::mesh::TriangleMesh,
     proj: &ViewProjection,
     pixels: &mut [u8],
     zbuf: &mut [f64],

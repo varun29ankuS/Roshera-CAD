@@ -216,6 +216,9 @@ export function scopeHeaders(): Record<string, string> {
     // gate 6's built-but-unverified tally (api-server verification_scope) —
     // keyed by it, so one agent's unchecked work never blocks another's.
     "X-Roshera-Agent-Session": AGENT_SESSION_ID,
+    // The reasoning session the guidance evidence is filed under (looks,
+    // sections, decisions): the same one id per process.
+    "X-Roshera-Session": AGENT_SESSION_ID,
     // Intent provenance: the open checkpoint phrase, when one exists.
     ...intentHeaders(),
     // Session→document binding: the birth-document id, when bound.

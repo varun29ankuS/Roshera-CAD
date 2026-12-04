@@ -467,7 +467,9 @@ pub async fn edit_dimension(
     let (sheet_feedback, report) = match (before, sheet_and_certificate(&state, id).await) {
         (Ok((db, cb)), Ok((da, ca))) => (
             feedback(&SheetReading::of(&cb), &SheetReading::of(&ca)),
-            crate::drawing_composition::change_report(
+            crate::drawing_composition::report_change(
+                &state,
+                id,
                 db,
                 da,
                 crate::drawing_composition::Certificates::read(cb, ca),
@@ -570,7 +572,9 @@ pub async fn set_projection(
         "feedback": feedback(&before, &after),
         "policy": decision.facet(),
     });
-    crate::drawing_composition::change_report(
+    crate::drawing_composition::report_change(
+        &state,
+        id,
         current,
         switched,
         crate::drawing_composition::Certificates::read(cert_before, cert_after),

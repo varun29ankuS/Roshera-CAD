@@ -26,6 +26,9 @@ pub enum StandardBody {
     IsoAstm,
     Astm,
     Din,
+    /// The Bureau of Indian Standards: its IS adoptions of the ISO drawing
+    /// standards, cited with the ISO standard they are identical with.
+    Bis,
 }
 
 /// Where a rule's threshold comes from — carried on every
@@ -57,6 +60,10 @@ pub enum RuleProvenance {
     /// non-authoritative — the note should say so rather than implying
     /// authority the threshold does not have.
     ShopPractice { note: String },
+    /// Learned from reference drawings, with the evidence (e.g. "in 31 of 34
+    /// reference sheets datum A is the largest seating plane"): a measured
+    /// regularity, not an authority.
+    LearnedFromReferences { evidence: String },
 }
 
 #[cfg(test)]

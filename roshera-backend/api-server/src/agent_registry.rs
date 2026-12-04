@@ -540,7 +540,9 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
                     "mode": {"type": "string", "enum": ["shaded", "ids", "depth", "normals", "diagnostic"], "default": "shaded", "description": "render channel"},
                     "view": {"type": "string", "enum": ["iso", "front", "top", "right"], "default": "iso", "description": "camera view"},
-                    "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512, "description": "image size in px"}
+                    "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512, "description": "image size in px"},
+                    "az": {"type": "number"},
+                    "el": {"type": "number"}
                 },
                 "required": ["part_id"]
             }),
@@ -1675,6 +1677,54 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "mode": {"type": "string", "enum": ["count", "uncount"], "description": "count or uncount"}
                 },
                 "required": ["drawing_id", "dimension_ids", "mode"]
+            }),
+        ),
+        // Agent guidance, phase 1 (guidance/routes.rs): the rulebook's reading
+        // of a part or a sheet, compactly or in full, and a stated decision
+        // recorded as evidence of the part's reading.
+        t(
+            "guidance_status",
+            Drawing,
+            Experimental,
+            Curated,
+            "Where the work on a part or sheet stands against the engineering rulebook, in under 1,000 tokens: open rules by grade, those waiting on the engineer, the top three, the next calls, and the sheet's soundness, completeness and fill.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {"type": "integer", "description": "kernel part id from list_parts (or drawing_id)"},
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing (or part_id)"}
+                }
+            }),
+        ),
+        t(
+            "guidance_review",
+            Drawing,
+            Experimental,
+            Curated,
+            "Every open rule on a part or sheet in full: its grade, sentence, reason, sources and the calls that resolve it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {"type": "integer", "description": "kernel part id from list_parts (or drawing_id)"},
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing (or part_id)"}
+                }
+            }),
+        ),
+        t(
+            "guidance_decide",
+            Drawing,
+            Experimental,
+            Curated,
+            "Say what a part does, how it is made, what it mates with, or which face a datum is on -- with the reason; recorded as the reading of the part and answered with the rules it opened or closed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
+                    "topic": {"type": "string", "enum": ["function", "process", "mating_faces", "datum"], "description": "what the decision is about"},
+                    "value": {"description": "the decision: a process tag (cnc_3_axis, cnc_turning, sheet_metal, casting, fdm, injection_molding), a datum {label, face_id}, or words"},
+                    "reason": {"type": "string", "minLength": 1, "description": "why: refused without one"}
+                },
+                "required": ["part_id", "topic", "value", "reason"]
             }),
         ),
         // Agent hands (POST /api/drawings/{id}/layout, drawing_hands.rs): one
@@ -2933,7 +2983,10 @@ mod tests {
         // drawing_delete_added_dimension, drawing_restore_dimension,
         // drawing_suppressed_dimensions, drawing_restyle_dimensions,
         // drawing_count_dimensions (drawing_dimensions.rs).
-        assert_eq!(tools.len(), 147, "expected 147 tools, got {}", tools.len());
+        // 147 -> 150 (2026-12-04, agent guidance phase 1): guidance_status,
+        // guidance_review, guidance_decide (GET /api/guidance/status,
+        // /review, POST /api/guidance/decisions).
+        assert_eq!(tools.len(), 150, "expected 150 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -2951,7 +3004,8 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         // 151 -> 159 (2026-12-03, drawing tools slice 2): 147 table rows.
-        assert_eq!(tools.len(), 159, "147 table rows + 12 assembly definitions");
+        // 159 -> 162 (2026-12-04, agent guidance phase 1): 150 table rows.
+        assert_eq!(tools.len(), 162, "150 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

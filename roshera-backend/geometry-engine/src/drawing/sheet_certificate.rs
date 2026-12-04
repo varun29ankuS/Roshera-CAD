@@ -205,6 +205,99 @@ pub struct LiveCheck {
     /// keeps pre-Task-17 certificates deserializing.
     #[serde(default)]
     pub detail: Option<String>,
+    /// WHY an unsound verdict was given, as a code a program reads (the
+    /// guidance rulebook's `cert.sound` grades by it): written where the
+    /// verdict is decided, beside [`Self::detail`], never parsed out of the
+    /// prose. `None` on a fact that is not unsound. `serde(default)` keeps
+    /// older certificates deserializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReasonCode>,
+}
+
+/// Why a fact is unsound (or cannot be confirmed): the reason code of a
+/// [`LiveCheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    /// The number the sheet prints is not the value the dimension carries.
+    LabelMismatch,
+    /// The part changed under the ink: the re-measured value differs.
+    StaleValue,
+    /// The model's tolerance was edited after the sheet was built.
+    StaleTolerance,
+    /// The ink claims something nothing recorded can confirm (a depth with no
+    /// recorded depth behind it).
+    StaleUnconfirmed,
+    /// A fit class the kernel's tables do not resolve, inked without limits.
+    FitUnresolved,
+    /// A counted callout's members are no longer all equal to it.
+    CountMismatch,
+    /// The fact's persistent id no longer resolves.
+    Dangling,
+    /// A bore on the part with no row or callout.
+    Omitted,
+    /// A frame locating a datum feature relative to itself.
+    Invalid,
+    /// The drawn part is not in the model.
+    PartMissing,
+    /// An added dimension's features no longer define its measurement.
+    NoLongerMeasurable,
+    /// An owed length's station moved off the face it was owed to.
+    StationMoved,
+    /// A recognised callout (bolt circle, hole stack, hole pattern) no longer
+    /// reads as the sheet inks it.
+    FeatureChanged,
+    /// The section plane no longer cuts what the sheet shows it cutting.
+    SectionChanged,
+    /// The sheet's unit is not the document's.
+    UnitMismatch,
+    /// A feature control frame the model no longer carries as inked.
+    StaleFrame,
+    /// A datum symbol whose datum is gone or designated elsewhere.
+    StaleDatum,
+}
+
+impl ReasonCode {
+    /// The code a verdict is its own reason for: dangling (a lost id, or the
+    /// whole part gone), omitted and invalid. A STALE verdict has no code of
+    /// its own: every site that decides one names why, beside its detail.
+    fn of_verdict(verdict: SheetVerdict, part_missing: bool) -> Option<ReasonCode> {
+        match verdict {
+            SheetVerdict::Dangling if part_missing => Some(ReasonCode::PartMissing),
+            SheetVerdict::Dangling => Some(ReasonCode::Dangling),
+            SheetVerdict::Omitted => Some(ReasonCode::Omitted),
+            SheetVerdict::Invalid => Some(ReasonCode::Invalid),
+            SheetVerdict::Stale
+            | SheetVerdict::Consistent
+            | SheetVerdict::RenderOnly
+            | SheetVerdict::Unprovenanced
+            | SheetVerdict::NotDimensioned
+            | SheetVerdict::Waived => None,
+        }
+    }
+
+    /// The code as the wire spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasonCode::LabelMismatch => "label_mismatch",
+            ReasonCode::StaleValue => "stale_value",
+            ReasonCode::StaleTolerance => "stale_tolerance",
+            ReasonCode::StaleUnconfirmed => "stale_unconfirmed",
+            ReasonCode::FitUnresolved => "fit_unresolved",
+            ReasonCode::CountMismatch => "count_mismatch",
+            ReasonCode::Dangling => "dangling",
+            ReasonCode::Omitted => "omitted",
+            ReasonCode::Invalid => "invalid",
+            ReasonCode::PartMissing => "part_missing",
+            ReasonCode::NoLongerMeasurable => "no_longer_measurable",
+            ReasonCode::StationMoved => "station_moved",
+            ReasonCode::FeatureChanged => "feature_changed",
+            ReasonCode::SectionChanged => "section_changed",
+            ReasonCode::UnitMismatch => "unit_mismatch",
+            ReasonCode::StaleFrame => "stale_frame",
+            ReasonCode::StaleDatum => "stale_datum",
+        }
+    }
 }
 
 /// One certified readable fact on the sheet: the stored value + its provenance +
@@ -403,6 +496,7 @@ fn dimension_live_check(
 ) -> LiveCheck {
     match pid {
         None => LiveCheck {
+            code: None,
             measured: None,
             deviation: None,
             verdict: SheetVerdict::Unprovenanced,
@@ -410,6 +504,7 @@ fn dimension_live_check(
         },
         Some(p) => match live_by_pid.get(p) {
             None => LiveCheck {
+                code: None,
                 measured: None,
                 deviation: None,
                 verdict: SheetVerdict::Dangling,
@@ -423,6 +518,7 @@ fn dimension_live_check(
                     SheetVerdict::Stale
                 };
                 LiveCheck {
+                    code: (verdict == SheetVerdict::Stale).then_some(ReasonCode::StaleValue),
                     measured: Some(live),
                     deviation: Some(dev),
                     verdict,
@@ -444,6 +540,7 @@ fn owed_live_check(
 ) -> LiveCheck {
     use super::station_graph::{remeasure_owed, StationRemeasure};
     let refuse = |verdict: SheetVerdict, detail: String| LiveCheck {
+        code: (verdict == SheetVerdict::Stale).then_some(ReasonCode::StationMoved),
         measured: None,
         deviation: None,
         verdict,
@@ -459,6 +556,7 @@ fn owed_live_check(
         Ok(measured) => {
             let dev = (measured - dim.value).abs();
             LiveCheck {
+                code: (dev > CERT_DIM_ORACLE_MM).then_some(ReasonCode::StaleValue),
                 measured: Some(measured),
                 deviation: Some(dev),
                 verdict: if dev <= CERT_DIM_ORACLE_MM {
@@ -494,6 +592,13 @@ fn added_live_check(
             let callout = matches!(dim.kind.as_str(), "hole_callout" | "pcd" | "chamfer");
             let reads_otherwise = callout && label != dim.label;
             LiveCheck {
+                code: if dev > CERT_DIM_ORACLE_MM {
+                    Some(ReasonCode::StaleValue)
+                } else if reads_otherwise {
+                    Some(ReasonCode::LabelMismatch)
+                } else {
+                    None
+                },
                 measured: Some(value),
                 deviation: Some(dev),
                 verdict: if dev <= CERT_DIM_ORACLE_MM && !reads_otherwise {
@@ -510,6 +615,7 @@ fn added_live_check(
             }
         }
         LiveMeasure::Refused(r) => LiveCheck {
+            code: (!is_gone(&r)).then_some(ReasonCode::NoLongerMeasurable),
             measured: None,
             deviation: None,
             verdict: if is_gone(&r) {
@@ -578,6 +684,7 @@ fn explicit_count_check(
         SheetVerdict::Consistent | SheetVerdict::Unprovenanced
     ) {
         live.verdict = SheetVerdict::Stale;
+        live.code = Some(ReasonCode::CountMismatch);
     }
     let finding = findings.join("; ");
     live.detail = Some(match live.detail.take() {
@@ -600,6 +707,7 @@ fn chain_live_check(
     live: &HashMap<&str, &DimensionRecord>,
 ) -> LiveCheck {
     let refuse = |verdict: SheetVerdict, detail: Option<String>| LiveCheck {
+        code: None,
         measured: None,
         deviation: None,
         verdict,
@@ -639,6 +747,7 @@ fn chain_live_check(
     let measured = (far.value - near.value * dot(near_dir, axis)).abs();
     let dev = (measured - sheet_value).abs();
     LiveCheck {
+        code: (dev > CERT_DIM_ORACLE_MM).then_some(ReasonCode::StaleValue),
         measured: Some(measured),
         deviation: Some(dev),
         verdict: if dev <= CERT_DIM_ORACLE_MM {
@@ -687,6 +796,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
     let sheet_dia = site.diameter_mm;
     if face_entities.is_empty() {
         return LiveCheck {
+            code: None,
             measured: None,
             deviation: None,
             verdict: SheetVerdict::Unprovenanced,
@@ -699,6 +809,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
         .map(|d| d.value);
     match live {
         None => LiveCheck {
+            code: None,
             measured: None,
             deviation: None,
             verdict: SheetVerdict::Dangling,
@@ -708,6 +819,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
             let dev = (v - sheet_dia).abs();
             if dev > CERT_DIM_ORACLE_MM {
                 return LiveCheck {
+                    code: Some(ReasonCode::StaleValue),
                     measured: Some(v),
                     deviation: Some(dev),
                     verdict: SheetVerdict::Stale,
@@ -753,6 +865,14 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
                     None => site.depth_label.clone(),
                 };
                 return LiveCheck {
+                    // A depth the row claims with none recorded behind it
+                    // cannot be confirmed; a recorded one that moved is a
+                    // stale value.
+                    code: Some(if site.depth_mm.is_none() {
+                        ReasonCode::StaleUnconfirmed
+                    } else {
+                        ReasonCode::StaleValue
+                    }),
                     measured: Some(v),
                     deviation: Some(dev),
                     verdict: SheetVerdict::Stale,
@@ -760,6 +880,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
                 };
             }
             LiveCheck {
+                code: None,
                 measured: Some(v),
                 deviation: Some(dev),
                 verdict: SheetVerdict::Consistent,
@@ -769,9 +890,19 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
     }
 }
 
+/// A stale non-numeric live check (a frame, a datum symbol), with its
+/// reason code and words.
+fn stale_annotation(code: ReasonCode, detail: Option<String>) -> LiveCheck {
+    LiveCheck {
+        code: Some(code),
+        ..annotation_check(SheetVerdict::Stale, detail)
+    }
+}
+
 /// A non-numeric live check carrying `verdict` and an optional reason.
 fn annotation_check(verdict: SheetVerdict, detail: Option<String>) -> LiveCheck {
     LiveCheck {
+        code: None,
         measured: None,
         deviation: None,
         verdict,
@@ -814,8 +945,8 @@ fn fcf_live_check(model: &BRepModel, block: &super::types::PlacedFcfBlock) -> Li
         return annotation_check(SheetVerdict::Dangling, None);
     }
     let gone = || {
-        annotation_check(
-            SheetVerdict::Stale,
+        stale_annotation(
+            ReasonCode::StaleFrame,
             Some(format!(
                 "sheet {}: the model no longer carries this frame",
                 block.full_text()
@@ -826,8 +957,8 @@ fn fcf_live_check(model: &BRepModel, block: &super::types::PlacedFcfBlock) -> Li
         Some(id) => match model.gdt.identified(id) {
             None => return gone(),
             Some((home, _)) if home.feature != pid => {
-                return annotation_check(
-                    SheetVerdict::Stale,
+                return stale_annotation(
+                    ReasonCode::StaleFrame,
                     Some(format!(
                         "sheet {}: the frame now controls another feature",
                         block.full_text()
@@ -869,8 +1000,8 @@ fn fcf_live_check(model: &BRepModel, block: &super::types::PlacedFcfBlock) -> Li
             None => annotation_check(SheetVerdict::Consistent, None),
         }
     } else {
-        annotation_check(
-            SheetVerdict::Stale,
+        stale_annotation(
+            ReasonCode::StaleFrame,
             Some(format!(
                 "sheet {}, model {}",
                 block.full_text(),
@@ -898,15 +1029,15 @@ fn datum_symbol_live_check(
         .and_then(|s| model.drf.get(&s))
         .and_then(|f| f.datum_by_label(&symbol.label));
     match datum {
-        None => annotation_check(
-            SheetVerdict::Stale,
+        None => stale_annotation(
+            ReasonCode::StaleDatum,
             Some(format!(
                 "the part no longer designates datum {}",
                 symbol.label
             )),
         ),
-        Some(d) if d.feature != pid => annotation_check(
-            SheetVerdict::Stale,
+        Some(d) if d.feature != pid => stale_annotation(
+            ReasonCode::StaleDatum,
             Some(format!(
                 "datum {} is now designated on another feature",
                 symbol.label
@@ -1081,6 +1212,7 @@ fn section_live_check(
 ) -> LiveCheck {
     if solid_id.is_none() {
         return LiveCheck {
+            code: None,
             measured: None,
             deviation: None,
             verdict: SheetVerdict::Dangling,
@@ -1089,6 +1221,7 @@ fn section_live_check(
     }
     if cut_through.is_empty() {
         return LiveCheck {
+            code: Some(ReasonCode::SectionChanged),
             measured: Some(0.0),
             deviation: None,
             verdict: SheetVerdict::Stale,
@@ -1108,6 +1241,7 @@ fn section_live_check(
         if let Some(live_dia) = live_bore_diameter(model, &cut.face_ids) {
             if (live_dia - site.diameter_mm).abs() > CERT_DIM_ORACLE_MM {
                 return LiveCheck {
+                    code: Some(ReasonCode::StaleValue),
                     measured: Some(live_dia),
                     deviation: Some((live_dia - site.diameter_mm).abs()),
                     verdict: SheetVerdict::Stale,
@@ -1117,6 +1251,7 @@ fn section_live_check(
         }
     }
     LiveCheck {
+        code: None,
         measured: Some(cut_through.cuts.len() as f64),
         deviation: None,
         verdict: SheetVerdict::Consistent,
@@ -1193,6 +1328,7 @@ fn omitted_bore_facts(
             datum: None,
             tolerance: None,
             live: LiveCheck {
+                code: None,
                 measured: Some(d.value),
                 deviation: None,
                 verdict: SheetVerdict::Omitted,
@@ -1235,6 +1371,7 @@ fn counted_members_check(
         SheetVerdict::Consistent | SheetVerdict::Unprovenanced
     ) {
         check.verdict = SheetVerdict::Stale;
+        check.code = Some(ReasonCode::CountMismatch);
     }
     let finding =
         format!("count: the sheet states {stated}\u{00D7}, the model has {still_equal} equal");
@@ -1471,6 +1608,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: None,
                     measured: None,
                     deviation: None,
                     verdict: SheetVerdict::RenderOnly,
@@ -1491,6 +1629,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: None,
                     measured: None,
                     deviation: None,
                     verdict: SheetVerdict::RenderOnly,
@@ -1543,6 +1682,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
                     deviation: None,
                     verdict: if finding.is_none() {
@@ -1576,6 +1716,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
                     deviation: None,
                     verdict: if finding.is_none() {
@@ -1611,6 +1752,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
                     deviation: None,
                     verdict: if finding.is_none() {
@@ -1669,6 +1811,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 section_live_check(model, solid_id, cut_through, &drawing.hole_sites)
             }
             None => LiveCheck {
+                code: None,
                 measured: None,
                 deviation: None,
                 verdict: SheetVerdict::Dangling,
@@ -1765,6 +1908,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: None,
                     measured: None,
                     deviation: None,
                     verdict: SheetVerdict::Dangling,
@@ -1804,6 +1948,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: None,
                     measured: None,
                     deviation: None,
                     verdict: SheetVerdict::Dangling,
@@ -1855,6 +2000,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             datum: None,
             tolerance: None,
             live: LiveCheck {
+                code: None,
                 measured: Some(o.value),
                 deviation: None,
                 verdict,
@@ -1889,6 +2035,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             datum: None,
             tolerance: None,
             live: LiveCheck {
+                code: (!unit_matches).then_some(ReasonCode::UnitMismatch),
                 measured: None,
                 deviation: None,
                 verdict: if unit_matches {
@@ -1941,6 +2088,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 datum: None,
                 tolerance: None,
                 live: LiveCheck {
+                    code: (verdict == SheetVerdict::Stale).then_some(ReasonCode::StaleValue),
                     measured,
                     deviation,
                     verdict,
@@ -1981,6 +2129,13 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         _ => None,
     };
 
+    // Every unsound fact carries its reason code: the specific one a check
+    // wrote where it decided the verdict, else the verdict's own.
+    for f in &mut facts {
+        if f.live.code.is_none() {
+            f.live.code = ReasonCode::of_verdict(f.live.verdict, missing_part.is_some());
+        }
+    }
     let counts = VerdictCounts::tally(&facts);
     let sound = missing_part.is_none()
         && counts.stale == 0
@@ -2042,6 +2197,7 @@ fn label_number_check(
     }
     if live.verdict == SheetVerdict::Consistent {
         live.verdict = SheetVerdict::Stale;
+        live.code = Some(ReasonCode::LabelMismatch);
     }
     let note = format!(
         "the sheet prints {}, the dimension carries {}",
@@ -2101,6 +2257,8 @@ fn dimension_ink_check(
     use crate::gdt::model::{Annotation, ToleranceBound};
     let mut notes: Vec<String> = Vec::new();
     let mut stale = false;
+    // The first reason the ink is stale, as a code.
+    let mut cause: Option<ReasonCode> = None;
 
     // The feature tolerance is what is inked only when no tolerance is
     // authored on the dimension itself.
@@ -2118,6 +2276,7 @@ fn dimension_ink_check(
         match live_annotation {
             None => {
                 stale = true;
+                cause.get_or_insert(ReasonCode::StaleTolerance);
                 notes.push(format!(
                     "tolerance: the sheet inks '{}', the model no longer carries it",
                     ink.label
@@ -2141,6 +2300,7 @@ fn dimension_ink_check(
                     || (dt.nominal - sheet.nominal).abs() > 1e-9
                 {
                     stale = true;
+                    cause.get_or_insert(ReasonCode::StaleTolerance);
                     let show = |l: Option<[f64; 2]>| match l {
                         Some([lo, hi]) => format!("{lo:.4}..{hi:.4}"),
                         None => "no limits".to_string(),
@@ -2157,6 +2317,7 @@ fn dimension_ink_check(
     }
     if let Some(why) = &ink.unresolved {
         stale = true;
+        cause.get_or_insert(ReasonCode::FitUnresolved);
         notes.push(format!("tolerance: {why}"));
     }
     // A precision prints the value rounded: the number a reader reads must
@@ -2172,6 +2333,7 @@ fn dimension_ink_check(
             };
             if (shown - carried).abs() * to_mm > CERT_DIM_ORACLE_MM {
                 stale = true;
+                cause.get_or_insert(ReasonCode::LabelMismatch);
                 notes.push(format!(
                     "precision: the sheet prints {shown} ({places} places), the part measures \
                      {carried:.4}"
@@ -2189,6 +2351,7 @@ fn dimension_ink_check(
             });
         if !states_value {
             stale = true;
+            cause.get_or_insert(ReasonCode::LabelMismatch);
             notes.push(format!(
                 "label: the sheet prints '{}', which does not state its value {:.3}\u{00B0}",
                 dim.label, dim.value
@@ -2207,6 +2370,7 @@ fn dimension_ink_check(
     }
     if stale && live.verdict == SheetVerdict::Consistent {
         live.verdict = SheetVerdict::Stale;
+        live.code = cause;
     }
     if !notes.is_empty() {
         let mut all: Vec<String> = live.detail.take().into_iter().collect();
@@ -2262,6 +2426,7 @@ mod tests {
     fn a_dimension_prints_the_value_it_carries() {
         use crate::units::LengthUnit;
         let consistent = || LiveCheck {
+            code: None,
             measured: Some(77.0),
             deviation: Some(0.0),
             verdict: SheetVerdict::Consistent,
@@ -3306,5 +3471,136 @@ mod tests {
             certify_drawing(&m, &rebuilt).sound,
             "fixed, the sheet is true"
         );
+    }
+
+    /// Every stale verdict names its reason where it is decided (review fix
+    /// 4), never a blanket `stale_value`: a frame the model now states
+    /// otherwise is `stale_frame`; a datum symbol whose datum moved is
+    /// `stale_datum`; a sheet in another unit than the document is
+    /// `unit_mismatch`; a counted head whose member left the sheet is
+    /// `count_mismatch`.
+    ///
+    /// Mutations (one per site): give each site `code: None` -> its fact
+    /// carries no code -> RED.
+    #[test]
+    fn every_stale_site_names_its_reason() {
+        use crate::drawing::dimensioning::standard_drawing_auto;
+        use crate::gdt::model::{Annotation, FeatureControlFrame, GeometricCharacteristic};
+        use crate::gdt::FeatureTarget;
+        use crate::primitives::surface::Plane;
+
+        let mut m = BRepModel::new();
+        m.set_event_key(Some("codes-plate".into()));
+        let s = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(40.0, 30.0, 10.0)
+            .expect("box"));
+        m.set_event_key(None);
+        let along = |m: &BRepModel, nz: f64| {
+            crate::gdt::drf::solid_face_ids(m, s)
+                .into_iter()
+                .find(|&f| {
+                    let face = m.faces.get(f).expect("face");
+                    m.surfaces
+                        .get(face.surface_id)
+                        .and_then(|x| x.as_any().downcast_ref::<Plane>())
+                        .is_some_and(|p| (p.normal * face.orientation.sign()).z * nz > 0.99)
+                })
+                .expect("a face along Z")
+        };
+        let (bottom, top) = (along(&m, -1.0), along(&m, 1.0));
+        m.gdt_designate_datum(s, "A", FeatureTarget::Face(bottom))
+            .expect("datum A");
+        let par = |tol: f64| {
+            Annotation::Geometric(FeatureControlFrame::orientation(
+                GeometricCharacteristic::Parallelism,
+                tol,
+                "A",
+            ))
+        };
+        m.gdt_create_annotation_as_recorded(s, "par", FeatureTarget::Face(top), par(0.05))
+            .expect("the frame");
+        let sheet = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
+        assert!(certify_drawing(&m, &sheet).sound, "fixture: true as built");
+
+        // The frame's tolerance edited and datum A moved to the top face.
+        m.gdt_update_annotation(s, "par", None, par(0.1))
+            .expect("tolerance edited");
+        let side = crate::gdt::drf::solid_face_ids(&m, s)
+            .into_iter()
+            .find(|&f| {
+                let face = m.faces.get(f).expect("face");
+                m.surfaces
+                    .get(face.surface_id)
+                    .and_then(|x| x.as_any().downcast_ref::<Plane>())
+                    .is_some_and(|p| (p.normal * face.orientation.sign()).x > 0.99)
+            })
+            .expect("a face along X");
+        m.gdt_update_datum(s, "A", None, Some(FeatureTarget::Face(side)))
+            .expect("datum A moved");
+        let cert = certify_drawing(&m, &sheet);
+        let code_of = |kind: SheetFactKind| {
+            cert.facts
+                .iter()
+                .find(|f| f.kind == kind && f.live.verdict == SheetVerdict::Stale)
+                .map(|f| f.live.code)
+        };
+        // Every site is checked before any is asserted, so one run names
+        // every site that lost its code.
+        let mut wrong: Vec<String> = Vec::new();
+        let mut expect = |site: &str, got: Option<ReasonCode>, want: ReasonCode| {
+            if got != Some(want) {
+                wrong.push(format!("{site}: {got:?}, not {want:?}"));
+            }
+        };
+        expect(
+            "frame",
+            code_of(SheetFactKind::Fcf).flatten(),
+            ReasonCode::StaleFrame,
+        );
+        expect(
+            "datum symbol",
+            code_of(SheetFactKind::DatumSymbol).flatten(),
+            ReasonCode::StaleDatum,
+        );
+
+        let mut inch = sheet.clone();
+        inch.document_unit = crate::units::LengthUnit::Inch;
+        let cert = certify_drawing(&m, &inch);
+        let note = cert
+            .facts
+            .iter()
+            .find(|f| f.kind == SheetFactKind::Note && f.live.verdict == SheetVerdict::Stale)
+            .expect("the unit note is stale");
+        expect("unit note", note.live.code, ReasonCode::UnitMismatch);
+
+        let head = sheet
+            .views
+            .iter()
+            .flat_map(|v| v.dimensions.iter())
+            .next()
+            .expect("a dimension")
+            .clone();
+        let edit = crate::drawing::dimension_edit::DimensionEdit {
+            counted: vec!["no-such-member".to_string()],
+            ..Default::default()
+        };
+        let mut live = LiveCheck {
+            code: None,
+            measured: Some(head.value),
+            deviation: Some(0.0),
+            verdict: SheetVerdict::Consistent,
+            detail: None,
+        };
+        let consistent = |_: &crate::drawing::dimensioning::Dimension2d| LiveCheck {
+            code: None,
+            measured: None,
+            deviation: None,
+            verdict: SheetVerdict::Consistent,
+            detail: None,
+        };
+        explicit_count_check(&sheet, &head, Some(&edit), &consistent, &mut live);
+        assert_eq!(live.verdict, SheetVerdict::Stale);
+        expect("count", live.code, ReasonCode::CountMismatch);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

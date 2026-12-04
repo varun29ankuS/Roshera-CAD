@@ -32,6 +32,8 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
   "drawing_dimensions", "drawing_look", "drawing_query", "drawing_read_semantics", "drawing_spaces",
   "drawing_layout_summary", "drawing_issues", "drawing_score", "drawing_certificate",
   "drawing_list", "drawing_get", "drawing_suppressed_dimensions",
+  // reading the rulebook's verdicts
+  "guidance_status", "guidance_review",
   "gdt_report", "iso286_limits",
   // reading a study
   "sim_materials", "sim_session",
@@ -54,6 +56,8 @@ export const ADDITIVE_TOOLS: ReadonlySet<string> = new Set([
   // new sheets and callouts
   "make_drawing", "dimension_part", "drawing_export_sheet", "gdt_datum", "gdt_fcf",
   "drawing_add_view", "drawing_add_dimension", "drawing_add_dimension_group",
+  // a stated decision: recorded beside what was said before, never replacing it
+  "guidance_decide",
   // sketches being built
   "create_sketch", "sketch_add_shape", "sketch_points", "sketch_extrude", "psketch_begin",
   "psketch_add_entity", "psketch_constrain", "psketch_plane_from_face", "psketch_extrude",

@@ -73,6 +73,7 @@ mod gdt_history_tests;
 #[cfg(test)]
 mod geometry_routes_coverage_tests;
 mod goose_acp;
+mod guidance;
 mod handlers;
 mod idempotency;
 mod import_blobs;
@@ -331,6 +332,10 @@ pub struct AppState {
     /// apart from the design history so undo, truncate and clear never
     /// rewrite them. See [`audit_log`].
     pub audit_log: Arc<audit_log::AuditLog>,
+    /// Agent guidance: the evidence index of each part's reading, its
+    /// cached facts and latest verdicts (guidance). Rebuilt from the
+    /// audit log when a document opens.
+    pub guidance: Arc<guidance::GuidanceState>,
     // `branch_manager` (timeline-engine `BranchManager`) was removed in the
     // one-lane collapse (2026-07-31): it was a parallel, broken branch model
     // (never seeded `main`, so every create through it 500'd). The one
@@ -10604,6 +10609,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         undo_redo_gate: Arc::new(tokio::sync::Mutex::new(())),
         audit_log,
+        guidance: Arc::new(guidance::GuidanceState::new()),
         model: model.clone(),
         solids: Arc::new(RwLock::new(HashMap::new())),
         uuid_to_local: Arc::new(DashMap::new()),
@@ -11605,6 +11611,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
             get(drawing_composition::issues),
         )
         .route("/api/drawings/{id}/score", get(drawing_composition::score))
+        // Agent guidance (phase 1): where the work stands against the
+        // rulebook, every verdict in full, and a stated decision recorded as
+        // evidence of the part's reading (guidance/routes.rs).
+        .route("/api/guidance/status", get(guidance::routes::status))
+        .route("/api/guidance/review", get(guidance::routes::review))
+        .route("/api/guidance/decisions", post(guidance::routes::decide))
         // Agent eyes (slice 2): the sheet, or one space of it, as a PNG; an
         // agent's look is also shown in every open app (AgentShow frame).
         .route(

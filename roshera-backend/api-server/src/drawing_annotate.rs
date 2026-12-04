@@ -510,7 +510,9 @@ pub async fn annotate_dimension(
         "feedback": feedback(&before, &after),
         "policy": decision.facet(),
     });
-    crate::drawing_composition::change_report(
+    crate::drawing_composition::report_change(
+        &state,
+        id,
         before_drawing,
         after_drawing,
         crate::drawing_composition::Certificates::read(before_cert, after_cert),

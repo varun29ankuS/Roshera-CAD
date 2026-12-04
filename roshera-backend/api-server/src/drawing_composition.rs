@@ -75,6 +75,12 @@ fn fixers() -> &'static BTreeMap<String, Vec<String>> {
     FIXERS.get_or_init(|| parse_fixers(DRAWING_ONTOLOGY))
 }
 
+/// The tools that fix issues of `kind` (none when the ontology names none or
+/// does not know the kind): what the guidance rulebook's next calls read.
+pub(crate) fn fix_tools_of(kind: &str) -> Vec<String> {
+    fixers().get(kind).cloned().unwrap_or_default()
+}
+
 /// The tools that fix issues of `kind`: `[]` when the ontology says no tool
 /// does, `null` when it does not know the kind (never a guess).
 fn fix_of(kind: &str) -> Value {
@@ -204,10 +210,11 @@ impl Certificates {
 }
 
 /// What a change did to a sheet: the `delta` a mutating route answers with,
-/// and its top-level `warning`.
+/// its top-level `warning`, and the `next` calls the rulebook ranks.
 pub(crate) struct ChangeReport {
     pub delta: Value,
     pub warning: Option<String>,
+    pub next: Value,
 }
 
 impl ChangeReport {
@@ -217,10 +224,11 @@ impl ChangeReport {
         ChangeReport {
             delta: json!({ "unavailable": true, "reason": reason.into() }),
             warning: None,
+            next: json!([]),
         }
     }
 
-    /// Put `delta` and `warning` on a route's JSON answer.
+    /// Put `delta`, `warning` and `next` on a route's JSON answer.
     pub(crate) fn attach(self, answer: &mut Value) {
         if let Some(obj) = answer.as_object_mut() {
             obj.insert("delta".to_string(), self.delta);
@@ -228,6 +236,7 @@ impl ChangeReport {
                 "warning".to_string(),
                 self.warning.map(Value::String).unwrap_or(Value::Null),
             );
+            obj.insert("next".to_string(), self.next);
         }
     }
 }
@@ -259,13 +268,32 @@ fn paired_fields(before: &Value, after: &Value) -> Value {
 /// Infallible by design: it runs after a change is committed, so a reading
 /// that fails is reported in the delta (`composition_unavailable`), never as
 /// an error that would make the committed change look refused.
+///
+/// `rules` is what the edit did to the rule verdicts
+/// ([`crate::guidance::routes::rule_readings_of`]): the delta's `rules`
+/// (opened, closed, regraded), the answer's `next` calls, and a warning when
+/// a rule escalated to ask or stop. Its compositions are reused, so the
+/// sheet is read once.
 pub(crate) async fn change_report(
+    rules: crate::guidance::routes::RuleReadings,
     before: Drawing,
     after: Drawing,
     certificates: Certificates,
 ) -> ChangeReport {
+    let (rules_block, next, rules_warning) = crate::guidance::routes::rules_delta(&rules);
+    let read_once = match rules {
+        crate::guidance::routes::RuleReadings::Read {
+            compositions: Some(c),
+            ..
+        } => {
+            let (cb, ca) = *c;
+            Ok(vec![cb, ca])
+        }
+        _ => compositions(vec![before, after]).await,
+    };
     let mut delta = serde_json::Map::new();
-    match compositions(vec![before, after]).await {
+    delta.insert("rules".to_string(), rules_block);
+    match read_once {
         Ok(mut read) => match (read.pop(), read.pop()) {
             (Some(after_c), Some(before_c)) => {
                 let d = composition_delta(&before_c, &after_c);
@@ -360,7 +388,34 @@ pub(crate) async fn change_report(
             }
         }
     }
-    ChangeReport { delta, warning }
+    let warning = match (warning, rules_warning) {
+        (Some(w), Some(r)) => Some(format!("{w} {r}")),
+        (w, r) => w.or(r),
+    };
+    ChangeReport {
+        delta,
+        warning,
+        next,
+    }
+}
+
+/// What a change to sheet `id` did, with the rule readings of both sides:
+/// the one way a mutating route reports its change, so none can answer
+/// without the rulebook's verdicts and next calls.
+pub(crate) async fn report_change(
+    state: &AppState,
+    id: Uuid,
+    before: Drawing,
+    after: Drawing,
+    certificates: Certificates,
+) -> ChangeReport {
+    change_report(
+        crate::guidance::routes::rule_readings_of(state, id, &before, &after, &certificates).await,
+        before,
+        after,
+        certificates,
+    )
+    .await
 }
 
 /// The certificates of `before` and `after` against the drawing's owner
