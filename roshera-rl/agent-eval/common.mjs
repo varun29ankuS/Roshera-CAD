@@ -72,8 +72,12 @@ export function scopeHeaders({ documentId, partId }) {
 /**
  * Run headless Claude Code once with only the roshera MCP tools, streaming
  * its stream-json to `streamPath`. -> { code, signal, stderr, timedOut }
+ *
+ * `prompt` is plain text. `message` (instead of `prompt`) is one user message's
+ * content blocks -- text and base64 images -- sent on stdin as stream-json, the
+ * only way to hand the agent a picture without giving it file tools.
  */
-export async function runClaude({ prompt, model, work, streamPath, documentId, partId, timeoutMs }) {
+export async function runClaude({ prompt, message, model, work, streamPath, documentId, partId, timeoutMs }) {
   mkdirSync(work, { recursive: true });
   const mcpConfig = join(work, "mcp.json");
   writeFileSync(
@@ -95,9 +99,12 @@ export async function runClaude({ prompt, model, work, streamPath, documentId, p
     }),
   );
   const stream = createWriteStream(streamPath);
+  const input = message
+    ? JSON.stringify({ type: "user", message: { role: "user", content: message } }) + "\n"
+    : null;
   const claudeArgs = [
     "-p",
-    prompt,
+    ...(input ? ["--input-format", "stream-json"] : [prompt]),
     "--model",
     model,
     "--output-format",
@@ -117,8 +124,12 @@ export async function runClaude({ prompt, model, work, streamPath, documentId, p
       cwd: work,
       env: agentEnv(),
       shell: process.platform === "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (input) {
+      child.stdin.write(input);
+      child.stdin.end();
+    }
     let stderr = "";
     let timedOut = false;
     child.stdout.pipe(stream);
