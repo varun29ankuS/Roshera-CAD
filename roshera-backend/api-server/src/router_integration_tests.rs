@@ -422,7 +422,9 @@ async fn csketch_extrude_refuses_a_sketch_that_violates_its_constraints() {
         Constraint, ConstraintPriority, DimensionalConstraint, EntityRef, Point2d,
     };
     let state = make_test_state().await;
-    let sid = state.csketches.create();
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
     let sketch = state.csketches.get(&sid).expect("sketch exists");
     let a = sketch.add_point(Point2d::new(0.0, 0.0));
     let b = sketch.add_point(Point2d::new(10.0, 0.0));
@@ -468,7 +470,9 @@ async fn csketch_extrude_refuses_a_sketch_that_violates_its_constraints() {
 /// A bow-tie: four lines that close one loop but cross at the centre.
 fn bow_tie(state: &AppState, x0: f64) -> geometry_engine::sketch2d::SketchId {
     use geometry_engine::sketch2d::Point2d;
-    let sid = state.csketches.create();
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
     let sketch = state.csketches.get(&sid).expect("sketch exists");
     let a = sketch.add_point(Point2d::new(x0, 0.0));
     let b = sketch.add_point(Point2d::new(x0 + 10.0, 10.0));

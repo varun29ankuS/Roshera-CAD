@@ -838,8 +838,10 @@ async fn prepare_branch_replay(
 /// holds, so a kernel id that survives names the same solid (the
 /// deterministic counter re-runs the same prefix identically) and keeps its
 /// uuid; a solid a rolled-past event consumed gets its tombstoned uuid back;
-/// anything else is minted. A uuid whose solid is gone leaves the registry
-/// and is broadcast `ObjectDeleted`; a kept uuid is `ObjectUpdated` (the
+/// anything else is minted. A legacy uuid whose solid is gone leaves the
+/// registry and is broadcast `ObjectDeleted` (a uuid a part owns is never
+/// touched: it names a solid of the part's model, not of the rebuilt one);
+/// a kept uuid is `ObjectUpdated` (the
 /// viewer keeps selection / gizmo / outliner state); a new one is
 /// `ObjectCreated`.
 async fn commit_prepared_replay(
@@ -856,10 +858,20 @@ async fn commit_prepared_replay(
         read_at: _,
     } = prepared;
 
-    // Snapshot the pre-replay uuid ↔ kernel-id registry.
+    // Snapshot the pre-replay uuid ↔ kernel-id registry of the LEGACY model
+    // only. The registry is one namespace shared with every part model, and
+    // this replay rebuilds the legacy model alone: a part's uuid names a
+    // solid of the part's own model, untouched here. Counted in, it would be
+    // unregistered whenever its kernel id is absent from the rebuild (an
+    // agent's part handles 404 after someone's undo), or handed to whatever
+    // legacy solid shares its small kernel id.
     let pre_replay_kernel_to_uuid: HashMap<u32, Uuid> = {
         let mut map = HashMap::new();
-        for uuid in state.snapshot_registered_uuids() {
+        for uuid in state
+            .snapshot_registered_uuids()
+            .into_iter()
+            .filter(|uuid| !state.parts.owns_uuid(uuid))
+        {
             if let Some(kid) = state.get_local_id(&uuid) {
                 map.insert(kid, uuid);
             }
@@ -3909,7 +3921,14 @@ pub async fn reopen_sketch(
             )
         }
     };
-    let id = state.csketches.insert(sketch);
+    // The sketch is paired with a step of the live document's timeline
+    // (`target_sequence` below), so the live document owns it: a document
+    // switch drops it rather than let a resketch edit the same-numbered
+    // step of another document.
+    let owner = crate::part_mgr::ModelKey::Legacy {
+        document_id: state.active_document.read().await.clone(),
+    };
+    let id = state.csketches.insert(sketch, owner);
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({

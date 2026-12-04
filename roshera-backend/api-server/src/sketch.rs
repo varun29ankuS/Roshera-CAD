@@ -438,6 +438,11 @@ pub enum SketchError {
 #[derive(Debug, Default)]
 pub struct SketchManager {
     sessions: DashMap<Uuid, SketchSession>,
+    /// The model scope each session was opened in, keyed like `sessions`:
+    /// stamped at creation from the request's `X-Roshera-Part-Id`
+    /// resolution. Kept beside the session, not in it, because
+    /// `SketchSession` is the wire shape.
+    owners: DashMap<Uuid, crate::part_mgr::ModelKey>,
 }
 
 impl SketchManager {
@@ -445,17 +450,33 @@ impl SketchManager {
         Self::default()
     }
 
-    /// Drop every in-progress click-to-place session. Used by
-    /// `documents::activate` when switching the live document.
-    pub fn clear(&self) {
-        self.sessions.clear();
+    /// Drop every session opened in the live document, keep every session
+    /// opened in a part. Used by `documents::activate`: a part's sketch
+    /// belongs to the part's own model, which a document switch does not
+    /// touch; a document's sketch has no owner check when it is extruded,
+    /// so kept, it would build into the newly opened document.
+    pub fn drop_document_owned(&self) {
+        let owners = &self.owners;
+        self.sessions.retain(|id, _| {
+            owners
+                .get(id)
+                .is_some_and(|o| matches!(o.value(), crate::part_mgr::ModelKey::Part { .. }))
+        });
+        let sessions = &self.sessions;
+        self.owners.retain(|id, _| sessions.contains_key(id));
     }
 
-    /// Create a new empty session on the chosen plane + tool. Returns
-    /// the freshly-allocated session so the caller can broadcast its
-    /// id back to clients.
-    pub fn create(&self, plane: SketchPlane, tool: SketchTool) -> SketchSession {
+    /// Create a new empty session on the chosen plane + tool, owned by
+    /// `owner`. Returns the freshly-allocated session so the caller can
+    /// broadcast its id back to clients.
+    pub fn create(
+        &self,
+        plane: SketchPlane,
+        tool: SketchTool,
+        owner: crate::part_mgr::ModelKey,
+    ) -> SketchSession {
         let session = SketchSession::new(plane, tool);
+        self.owners.insert(session.id, owner);
         self.sessions.insert(session.id, session.clone());
         session
     }
@@ -469,6 +490,7 @@ impl SketchManager {
     }
 
     pub fn delete(&self, id: &Uuid) -> Option<SketchSession> {
+        self.owners.remove(id);
         self.sessions.remove(id).map(|(_, v)| v)
     }
 
@@ -1572,12 +1594,16 @@ pub struct AddShapePointBody {
 
 // ── Handlers ────────────────────────────────────────────────────────
 
-/// `POST /api/sketch` — create a fresh empty session.
+/// `POST /api/sketch` — create a fresh empty session, owned by the model
+/// scope the request names: the part in `X-Roshera-Part-Id` (an unknown
+/// part 404s), else the live document. The owner decides whether the
+/// session outlives a document switch ([`SketchManager::drop_document_owned`]).
 pub async fn create_sketch(
     State(state): State<AppState>,
+    crate::part_mgr::ActiveModelKeyed(_, owner): crate::part_mgr::ActiveModelKeyed,
     Json(body): Json<CreateSketchBody>,
 ) -> Result<Json<SketchSession>, ApiError> {
-    let session = state.sketches.create(body.plane, body.tool);
+    let session = state.sketches.create(body.plane, body.tool, owner);
     broadcast_sketch_created(&session);
     Ok(Json(session))
 }
@@ -2144,7 +2170,7 @@ pub async fn extrude_sketch(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     let display_name = body
         .name
@@ -2462,7 +2488,7 @@ pub async fn extrude_cut_sketch(
         // SolidNotFound against a body that is live before and after.
         if cut_id != target_solid_id {
             state.unregister_id_mapping(&body.target_id);
-            state.register_id_mapping(body.target_id, cut_id);
+            state.register_id_mapping_in(&model_handle, body.target_id, cut_id);
         }
         cut_id
     };
@@ -2731,7 +2757,7 @@ pub async fn revolve_sketch(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     let display_name = body
         .name
@@ -3022,6 +3048,13 @@ fn publish_sketch_frame(kind: &str, payload: Option<serde_json::Value>) {
 mod tests {
     use super::*;
 
+    /// The owner a session opened in the default document gets.
+    fn doc_owner() -> crate::part_mgr::ModelKey {
+        crate::part_mgr::ModelKey::Legacy {
+            document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+        }
+    }
+
     /// Shorthand for building a session with a single shape carrying
     /// the supplied tool + points. Mirrors the old struct-literal
     /// pattern most tests used before the multi-shape rewrite.
@@ -3104,7 +3137,7 @@ mod tests {
     #[test]
     fn manager_create_get_delete_round_trip() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XZ, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XZ, SketchTool::Polyline, doc_owner());
         assert_eq!(mgr.get(&s.id).map(|x| x.id), Some(s.id));
         assert_eq!(mgr.list().len(), 1);
         assert_eq!(mgr.delete(&s.id).map(|x| x.id), Some(s.id));
@@ -3114,7 +3147,7 @@ mod tests {
     #[test]
     fn create_seeds_one_shape() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         assert_eq!(s.shapes.len(), 1);
         assert_eq!(s.shapes[0].tool, SketchTool::Polyline);
         assert!(s.shapes[0].points.is_empty());
@@ -3123,7 +3156,7 @@ mod tests {
     #[test]
     fn add_pop_set_point_update_active_shape() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         let s1 = mgr.add_point(&s.id, [1.0, 2.0]).expect("add");
         assert_eq!(s1.shapes[0].points, vec![[1.0, 2.0]]);
         let s2 = mgr.add_point(&s.id, [3.0, 4.0]).expect("add");
@@ -3137,7 +3170,7 @@ mod tests {
     #[test]
     fn set_tool_clears_active_shape_points_when_tool_changes() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         mgr.add_point(&s.id, [1.0, 2.0]).expect("add");
         let after = mgr.set_tool(&s.id, SketchTool::Rectangle).expect("tool");
         assert!(after.shapes[0].points.is_empty());
@@ -3147,7 +3180,7 @@ mod tests {
     #[test]
     fn set_plane_clears_every_shapes_points() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         mgr.add_point(&s.id, [1.0, 2.0]).expect("add");
         // Add a second shape with its own points so we can prove the
         // plane swap clears all of them, not just the active one.
@@ -3180,7 +3213,7 @@ mod tests {
     #[allow(clippy::unwrap_used)] // Test code: failure is the assertion.
     fn add_point_rejects_non_finite() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         let err = mgr.add_point(&s.id, [f64::NAN, 0.0]).unwrap_err();
         assert!(matches!(err, SketchError::NonFinitePoint { .. }));
     }
@@ -3188,7 +3221,7 @@ mod tests {
     #[test]
     fn add_shape_appends_and_makes_active() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         let after = mgr.add_shape(&s.id, SketchTool::Circle).expect("add shape");
         assert_eq!(after.shapes.len(), 2);
         assert_eq!(after.shapes[1].tool, SketchTool::Circle);
@@ -3201,7 +3234,7 @@ mod tests {
     #[test]
     fn delete_shape_refuses_to_remove_last() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         let err = mgr.delete_shape(&s.id, 0).expect_err("must reject");
         assert!(matches!(err, SketchError::CannotDeleteLastShape(_)));
     }
@@ -3209,7 +3242,7 @@ mod tests {
     #[test]
     fn delete_shape_removes_at_index_when_multiple_remain() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         mgr.add_shape(&s.id, SketchTool::Circle).expect("hole");
         mgr.add_shape(&s.id, SketchTool::Rectangle).expect("rect");
         let after = mgr.delete_shape(&s.id, 1).expect("delete middle");
@@ -3221,7 +3254,7 @@ mod tests {
     #[test]
     fn delete_shape_rejects_out_of_range() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         mgr.add_shape(&s.id, SketchTool::Circle).expect("hole");
         let err = mgr.delete_shape(&s.id, 7).expect_err("oob");
         assert!(matches!(err, SketchError::ShapeIndexOutOfRange { .. }));
@@ -3230,7 +3263,7 @@ mod tests {
     #[test]
     fn set_shape_tool_clears_points_only_for_target_index() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Rectangle);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Rectangle, doc_owner());
         mgr.add_point(&s.id, [0.0, 0.0]).expect("a");
         mgr.add_shape(&s.id, SketchTool::Circle).expect("hole");
         mgr.add_point(&s.id, [3.0, 3.0]).expect("centre");
@@ -3245,7 +3278,7 @@ mod tests {
     #[test]
     fn add_point_to_shape_targets_specific_index() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         mgr.add_shape(&s.id, SketchTool::Polyline).expect("hole");
         // Append into shape 0 explicitly even though shape 1 is active.
         let after = mgr
@@ -3258,7 +3291,7 @@ mod tests {
     #[test]
     fn add_point_to_shape_rejects_oob() {
         let mgr = SketchManager::new();
-        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline);
+        let s = mgr.create(SketchPlane::XY, SketchTool::Polyline, doc_owner());
         let err = mgr
             .add_point_to_shape(&s.id, 5, [0.0, 0.0])
             .expect_err("oob");

@@ -22,9 +22,10 @@ use crate::durability_boot_tests::{
 };
 use crate::{blackboard::BlackboardScope, documents, durability};
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
 use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// Live solid count in the model — the in-memory proof that a document
 /// switch actually changed what the kernel holds, not just a label.
@@ -700,4 +701,416 @@ async fn a_restart_reopens_the_last_open_document() {
         "the restart is in the document it left"
     );
     assert_eq!(solid_count(&restarted).await, 1, "with its geometry");
+}
+
+// ── A document switch is the viewport's, not everyone's ───────────────
+//
+// 12-04: a benchmark agent was building in its own part (`POST /api/parts`,
+// every call scoped by `X-Roshera-Part-Id`) when an app tab loaded and
+// reopened the last document. `documents::activate` cleared the part
+// registry, the uuid maps and every sketch session: every later call the
+// agent made 404'd `part_not_found` and its open sketch was gone.
+
+/// A request scoped to part `part` with the `X-Roshera-Part-Id` header,
+/// exactly as the MCP server sends it for a `ROSHERA_PART` session.
+fn in_part(method: Method, uri: &str, part: &str, payload: Option<Value>) -> Request<Body> {
+    let builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(crate::part_mgr::PART_ID_HEADER, part);
+    match payload {
+        Some(p) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(p.to_string())),
+        None => builder.body(Body::empty()),
+    }
+    .expect("request must build")
+}
+
+/// `POST /api/parts`; returns the part id.
+async fn create_part(state: &crate::AppState) -> String {
+    let (status, body) = dispatch(state, post("/api/parts", json!({ "name": "agent part" }))).await;
+    assert_eq!(status, StatusCode::OK, "create part; body = {body}");
+    body["id"].as_str().expect("part id").to_string()
+}
+
+/// A box of edge `edge` in `part`; returns its object uuid.
+async fn box_in_part(state: &crate::AppState, part: &str, edge: f64) -> String {
+    let (status, body) = dispatch(
+        state,
+        in_part(
+            Method::POST,
+            "/api/geometry/box",
+            part,
+            Some(json!({ "width": edge, "depth": edge, "height": edge })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "box in part; body = {body}");
+    body["object"]["id"]
+        .as_str()
+        .expect("box response carries object.id")
+        .to_string()
+}
+
+/// Create a document and open it, as the app does when a tab loads.
+async fn create_and_open_document(state: &crate::AppState, name: &str) -> String {
+    let (status, body) = dispatch(state, post("/api/documents", json!({ "name": name }))).await;
+    assert_eq!(status, StatusCode::OK, "create {name}; body = {body}");
+    let id = body["id"].as_str().expect("id").to_string();
+    let (status, body) =
+        dispatch(state, post(&format!("/api/documents/{id}/open"), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "open {name}; body = {body}");
+    id
+}
+
+/// Solid count of `part`, read through `GET /api/parts/{id}`.
+async fn part_solid_count(state: &crate::AppState, part: &str) -> u64 {
+    let (status, body) = dispatch(state, get(&format!("/api/parts/{part}"))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "part {part} must resolve; body = {body}"
+    );
+    body["solid_count"].as_u64().expect("solid_count")
+}
+
+/// The volume of the solid `uuid` names, measured by uuid in `part`; `None`
+/// when the uuid does not resolve.
+async fn volume_by_uuid_in_part(state: &crate::AppState, part: &str, uuid: &str) -> Option<f64> {
+    let (status, body) = dispatch(
+        state,
+        in_part(
+            Method::GET,
+            &format!("/api/agent/parts/uuid/{uuid}/mass"),
+            part,
+            None,
+        ),
+    )
+    .await;
+    if status == StatusCode::NOT_FOUND {
+        return None;
+    }
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mass must resolve or 404; body = {body}"
+    );
+    body["volume"]
+        .as_f64()
+        .or_else(|| body["volume"]["value"].as_f64())
+}
+
+/// Opening another document leaves a part someone else is building in
+/// exactly as it was: the part resolves, its box is still there and still
+/// answers to the uuid it was created with, and building in it goes on.
+///
+/// Mutation: put `state.parts.clear()` back in `documents::activate` ->
+/// `GET /api/parts/{id}` 404s -> RED. Mutation: reset the uuid maps
+/// wholesale (`uuid_to_local.clear()`) -> the box's uuid 404s -> RED.
+#[tokio::test]
+async fn activating_a_document_keeps_other_parts() {
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+
+    let part = create_part(&state).await;
+    let first_box = box_in_part(&state, &part, 5.0).await;
+    assert_eq!(part_solid_count(&state, &part).await, 1);
+
+    // Someone else opens a document.
+    create_and_open_document(&state, "Other").await;
+
+    assert_eq!(
+        part_solid_count(&state, &part).await,
+        1,
+        "the part and its box must survive another client's document switch"
+    );
+    let volume = volume_by_uuid_in_part(&state, &part, &first_box).await;
+    assert!(
+        volume.is_some_and(|v| (v - 125.0).abs() < 1e-6),
+        "the box must still answer to its uuid in the part; got {volume:?}"
+    );
+
+    box_in_part(&state, &part, 3.0).await;
+    assert_eq!(
+        part_solid_count(&state, &part).await,
+        2,
+        "building in the part goes on after the switch"
+    );
+    assert_eq!(
+        solid_count(&state).await,
+        0,
+        "the opened document is still a clean one: the part's boxes are not in it"
+    );
+}
+
+/// A constrained sketch opened in a part survives a document switch, and
+/// extruding it afterwards builds into that part.
+///
+/// Mutation: put the unconditional `csketches.clear()` back in
+/// `documents::activate` -> the extrude is refused "csketch .. not found"
+/// -> RED.
+#[tokio::test]
+async fn a_csketch_session_on_a_part_survives_a_document_switch() {
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+
+    let part = create_part(&state).await;
+    let (status, body) = dispatch(
+        &state,
+        in_part(Method::POST, "/api/csketch", &part, Some(json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "begin csketch; body = {body}");
+    let sketch = body["id"].as_str().expect("csketch id").to_string();
+    let (status, body) = dispatch(
+        &state,
+        in_part(
+            Method::POST,
+            &format!("/api/csketch/{sketch}/rectangle"),
+            &part,
+            Some(json!({ "x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 6.0 })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "add rectangle; body = {body}");
+    // The click-to-place sketch the MCP `sketch_*` tools drive, same rule.
+    let (status, body) = dispatch(
+        &state,
+        in_part(
+            Method::POST,
+            "/api/sketch",
+            &part,
+            Some(json!({ "plane": "xy", "tool": "rectangle" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "begin click sketch; body = {body}");
+    let click_sketch = body["id"].as_str().expect("sketch id").to_string();
+
+    create_and_open_document(&state, "Other").await;
+
+    let (status, body) = dispatch(
+        &state,
+        in_part(
+            Method::GET,
+            &format!("/api/sketch/{click_sketch}"),
+            &part,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the part's click-to-place sketch must survive the switch; body = {body}"
+    );
+
+    let (status, body) = dispatch(
+        &state,
+        in_part(
+            Method::POST,
+            &format!("/api/csketch/{sketch}/extrude"),
+            &part,
+            Some(json!({ "distance": 4.0 })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the part's sketch must extrude after the switch; body = {body}"
+    );
+    assert_eq!(
+        part_solid_count(&state, &part).await,
+        1,
+        "the extrude built into the part"
+    );
+    assert_eq!(
+        solid_count(&state).await,
+        0,
+        "and not into the opened document"
+    );
+}
+
+/// The existing guarantee, kept: what belonged to the outgoing document is
+/// reset. A uuid minted for a solid of document A must not resolve once B
+/// is open -- B's first box has the SAME small kernel id, so a stale
+/// mapping would measure B's box as A's (a silent wrong answer) -- and a
+/// sketch opened in A (no part header) does not follow the user into B.
+///
+/// Mutation: keep every uuid mapping on activation (`retain(|_, _| true)`)
+/// -> A's uuid resolves to B's box -> RED. Mutation: keep every csketch
+/// (`drop_document_owned` a no-op) -> A's sketch is still served -> RED.
+#[tokio::test]
+async fn the_legacy_model_still_resets_on_activation() {
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+
+    create_and_open_document(&state, "A").await;
+    let (status, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/box",
+            json!({ "width": 5.0, "depth": 5.0, "height": 5.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "box in A; body = {body}");
+    let a_box = body["object"]["id"]
+        .as_str()
+        .expect("object.id")
+        .to_string();
+    let a_box_uuid = uuid::Uuid::parse_str(&a_box).expect("uuid");
+    let (status, body) = dispatch(&state, post("/api/csketch", json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "csketch in A; body = {body}");
+    let a_sketch = body["id"].as_str().expect("csketch id").to_string();
+    let (status, body) = dispatch(
+        &state,
+        post("/api/sketch", json!({ "plane": "xy", "tool": "rectangle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "click sketch in A; body = {body}");
+    let a_click_sketch = body["id"].as_str().expect("sketch id").to_string();
+
+    create_and_open_document(&state, "B").await;
+    let (status, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/box",
+            json!({ "width": 7.0, "depth": 7.0, "height": 7.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "box in B; body = {body}");
+
+    assert_eq!(
+        state.get_local_id(&a_box_uuid),
+        None,
+        "A's uuid must not stay mapped once B is open"
+    );
+    let (status, body) =
+        dispatch(&state, get(&format!("/api/agent/parts/uuid/{a_box}/mass"))).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "A's uuid must not measure B's box; body = {body}"
+    );
+    // An unknown csketch is answered `invalid_parameter` "csketch .. not
+    // found" (csketch.rs `not_found`), not a 404.
+    let (status, body) = dispatch(&state, get(&format!("/api/csketch/{a_sketch}"))).await;
+    assert!(
+        !status.is_success()
+            && body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("not found")),
+        "a sketch opened in A must not follow into B; {status} {body}"
+    );
+    let (status, body) = dispatch(&state, get(&format!("/api/sketch/{a_click_sketch}"))).await;
+    assert!(
+        !status.is_success(),
+        "a click-to-place sketch opened in A must not follow into B; {status} {body}"
+    );
+}
+
+/// An undo in the live document rebuilds the legacy model only, so it
+/// must leave a part's uuids alone. The rebuild used to snapshot EVERY
+/// registered uuid and unregister each one whose kernel id the rebuilt
+/// legacy model lacks -- an agent's part handles 404'd after someone
+/// else's undo.
+///
+/// The part's boxes are built straight on the part's model with its
+/// recorder detached, so the legacy timeline the undo replays holds only
+/// the legacy box. (Through the routes, a part's ops are also recorded
+/// into the live document's timeline today, which a document replay then
+/// rebuilds into the legacy model -- a separate defect this test keeps out
+/// of the way.) The part's SECOND box is the one measured: its kernel id
+/// is one the one-box legacy model never holds (asserted below), so the
+/// RED does not depend on which uuid wins a kernel id both models share.
+///
+/// Mutation: drop the `!state.parts.owns_uuid` filter in
+/// `commit_prepared_replay` -> the part box's uuid is unregistered -> RED.
+#[tokio::test]
+async fn a_legacy_undo_keeps_part_uuids() {
+    use geometry_engine::primitives::topology_builder::TopologyBuilder;
+
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+    let part = create_part(&state).await;
+    let part_id = uuid::Uuid::parse_str(&part).expect("part uuid");
+    let model = state.parts.get(&part_id).expect("part model");
+
+    let mut second_box: Option<(uuid::Uuid, u32)> = None;
+    for edge in [2.0, 3.0] {
+        let solid = {
+            let mut m = model.write().await;
+            let recorder = m.attach_recorder(None);
+            let before: std::collections::HashSet<u32> =
+                m.solids.iter().map(|(id, _)| id).collect();
+            TopologyBuilder::new(&mut *m)
+                .create_box_3d(edge, edge, edge)
+                .expect("box in the part model");
+            let solid = m
+                .solids
+                .iter()
+                .map(|(id, _)| id)
+                .find(|id| !before.contains(id))
+                .expect("the new box's solid id");
+            m.attach_recorder(recorder);
+            solid
+        };
+        let uuid = uuid::Uuid::new_v4();
+        state.register_id_mapping_in(&model, uuid, solid);
+        second_box = Some((uuid, solid));
+    }
+    let (box_uuid, box_solid) = second_box.expect("two boxes seeded");
+
+    let (status, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/box",
+            json!({ "width": 5.0, "depth": 5.0, "height": 5.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "legacy box; body = {body}");
+    state
+        .timeline_recorder
+        .flush()
+        .await
+        .expect("recorder flush must succeed");
+    assert!(
+        state.model.read().await.solids.get(box_solid).is_none(),
+        "setup: the legacy model must not hold the part box's kernel id {box_solid}"
+    );
+
+    // A box create records more than one step; undo until the legacy box
+    // is gone (every undo is a legacy rebuild through the same commit).
+    let session = uuid::Uuid::new_v4();
+    for _ in 0..4 {
+        if solid_count(&state).await == 0 {
+            break;
+        }
+        let (status, body) = dispatch(
+            &state,
+            post(
+                "/api/timeline/undo",
+                json!({ "session_id": session.to_string() }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "undo; body = {body}");
+        assert_eq!(body["success"], true, "undo must step back; body = {body}");
+    }
+    assert_eq!(
+        solid_count(&state).await,
+        0,
+        "the undos removed the legacy box"
+    );
+
+    let volume = volume_by_uuid_in_part(&state, &part, &box_uuid.to_string()).await;
+    assert!(
+        volume.is_some_and(|v| (v - 27.0).abs() < 1e-6),
+        "the part's box must still answer to its uuid after a legacy undo; got {volume:?}"
+    );
 }

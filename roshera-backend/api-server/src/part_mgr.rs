@@ -96,6 +96,16 @@ impl PartMetadata {
 pub struct PartManager {
     parts: DashMap<Uuid, Arc<RwLock<BRepModel>>>,
     metadata: DashMap<Uuid, PartMetadata>,
+    /// Which part minted each public object uuid (object uuid -> part id).
+    ///
+    /// `AppState`'s uuid <-> kernel-id maps are ONE namespace shared by the
+    /// legacy model and every part model, and kernel solid ids are small
+    /// integers that collide across models -- so the maps alone cannot say
+    /// which model a mapping belongs to. This is that missing fact, stamped
+    /// once when the uuid is minted (`AppState::register_id_mapping_in`).
+    /// A document switch keeps exactly the mappings recorded here for a live
+    /// part and drops the rest (`documents::activate`).
+    uuid_owner: DashMap<Uuid, Uuid>,
     /// Recorder attached to every newly-created `BRepModel`. When
     /// `None`, parts are recorder-less — fine for unit tests; in
     /// production `main.rs` wires the shared `TimelineRecorder`.
@@ -113,16 +123,52 @@ impl PartManager {
         Self {
             parts: DashMap::new(),
             metadata: DashMap::new(),
+            uuid_owner: DashMap::new(),
             recorder: Some(recorder),
         }
     }
 
-    /// Drop every part. Used by `documents::activate` when switching the
-    /// live document — a new/reopened document starts with no per-tab parts
-    /// of its own, exactly like a fresh boot. The recorder stays attached.
-    pub fn clear(&self) {
-        self.parts.clear();
-        self.metadata.clear();
+    // There is deliberately no `clear()`. A part owns its own `BRepModel`,
+    // addressed by its uuid; it is not part of the document the legacy model
+    // holds, so a document switch has nothing of it to reset. The removed
+    // `clear()` was called only by `documents::activate`, and that call
+    // deleted every other client's live part whenever anyone opened a
+    // document (12-04: a benchmark agent's part 404'd mid-build when an app
+    // tab reopened the last document).
+
+    /// The id of the part whose model `model` is, or `None` when `model`
+    /// is not a registered part's model (the legacy `AppState.model`).
+    /// Identity is the `Arc` itself: every handler holding a part's model
+    /// got it from [`PartManager::get`], which hands out clones of the one
+    /// registered `Arc`.
+    pub fn part_of_model(&self, model: &Arc<RwLock<BRepModel>>) -> Option<Uuid> {
+        self.parts
+            .iter()
+            .find(|e| Arc::ptr_eq(e.value(), model))
+            .map(|e| *e.key())
+    }
+
+    /// Record that `part` minted the public object uuid `object`.
+    pub fn claim_uuid(&self, part: Uuid, object: Uuid) {
+        self.uuid_owner.insert(object, part);
+    }
+
+    /// True when `object` was minted by a part that is still registered.
+    /// A uuid of a deleted part is no longer owned: nothing can address
+    /// that part's model again.
+    pub fn owns_uuid(&self, object: &Uuid) -> bool {
+        self.uuid_owner
+            .get(object)
+            .is_some_and(|part| self.parts.contains_key(part.value()))
+    }
+
+    /// Forget ownership records whose uuid no longer satisfies `still_mapped`
+    /// or whose part is gone. Called by `documents::activate` after it has
+    /// pruned the uuid maps, so the owner table does not outgrow them.
+    pub fn retain_owned_uuids(&self, still_mapped: impl Fn(&Uuid) -> bool) {
+        let parts = &self.parts;
+        self.uuid_owner
+            .retain(|object, part| parts.contains_key(part) && still_mapped(object));
     }
 
     /// Emit one `RecordedOperation` through the attached recorder.

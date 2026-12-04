@@ -484,6 +484,30 @@ impl AppState {
         self.local_to_uuid.insert(local_id, uuid);
     }
 
+    /// Register a UUID-to-local ID mapping for a solid that lives in
+    /// `model`, and when `model` is a part's model, record that the part
+    /// owns the uuid (`PartManager::claim_uuid`).
+    ///
+    /// The uuid maps are one namespace shared by the legacy model and every
+    /// part model, so ownership is the only thing that lets a document
+    /// switch keep a part's handles while dropping the outgoing document's
+    /// (`documents::activate`). Every handler that mints a uuid for a solid
+    /// of the model it resolved through `ActiveModel` uses this; the plain
+    /// [`Self::register_id_mapping`] is for paths that only ever touch the
+    /// legacy model (replay, boot, the WebSocket surface), and for
+    /// re-pointing a uuid whose ownership was already recorded at mint.
+    pub fn register_id_mapping_in(
+        &self,
+        model: &Arc<tokio::sync::RwLock<geometry_engine::primitives::topology_builder::BRepModel>>,
+        uuid: uuid::Uuid,
+        local_id: u32,
+    ) {
+        self.register_id_mapping(uuid, local_id);
+        if let Some(part) = self.parts.part_of_model(model) {
+            self.parts.claim_uuid(part, uuid);
+        }
+    }
+
     /// Drop a UUID-to-local ID mapping. Called by every endpoint that
     /// retires a kernel solid (boolean ops consume their operands; the
     /// face-extrude path replaces the host solid with a new one; the
@@ -913,7 +937,7 @@ async fn create_geometry(
     let display_name = format!("{} {}", capitalize(&shape_type), solid_id);
     persist_display_name(&state, &model_handle, solid_id, &display_name).await;
 
-    state.register_id_mapping(object_uuid, solid_id);
+    state.register_id_mapping_in(&model_handle, object_uuid, solid_id);
 
     // The `sphere` arm bakes `position` into the kernel solid (world-absolute
     // mesh), so its DISPLAY transform must be zero — echoing `position` too
@@ -2458,7 +2482,7 @@ async fn shell_solid(
         // SolidNotFound against a body that is live before and after.
         if new_id != solid_id {
             state.unregister_id_mapping(&object_uuid);
-            state.register_id_mapping(object_uuid, new_id);
+            state.register_id_mapping_in(&model_handle, object_uuid, new_id);
         }
         new_id
         // model write guard drops here
@@ -3922,7 +3946,7 @@ async fn pattern_linear_endpoint(
 
         let result_uuid = Uuid::new_v4();
         let result_id_str = result_uuid.to_string();
-        state.register_id_mapping(result_uuid, new_solid_id);
+        state.register_id_mapping_in(&model_handle, result_uuid, new_solid_id);
 
         let display_name = format!("Linear Pattern {} #{}", solid_id, i);
         persist_display_name(&state, &model_handle, new_solid_id, &display_name).await;
@@ -4110,7 +4134,7 @@ async fn pattern_circular_endpoint(
 
         let result_uuid = Uuid::new_v4();
         let result_id_str = result_uuid.to_string();
-        state.register_id_mapping(result_uuid, new_solid_id);
+        state.register_id_mapping_in(&model_handle, result_uuid, new_solid_id);
 
         let display_name = format!("Circular Pattern {} #{}", solid_id, i);
         persist_display_name(&state, &model_handle, new_solid_id, &display_name).await;
@@ -4332,7 +4356,7 @@ async fn create_extrude(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     let name = display_name.unwrap_or_else(|| format!("Extrude {result_solid_id}"));
     persist_display_name(&state, &model_handle, result_solid_id, &name).await;
@@ -4557,7 +4581,7 @@ async fn create_cylinder_primitive(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     // A label nobody chose is not a name. Persisting an invented
     // "Cylinder 93" made it indistinguishable from one the builder meant, and a
@@ -4787,7 +4811,7 @@ async fn create_box_primitive(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     // A label nobody chose is not a name. Persisting an invented
     // "Box 93" made it indistinguishable from one the builder meant, and a
@@ -5006,7 +5030,7 @@ async fn create_cone_primitive(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     // A label nobody chose is not a name. Persisting an invented
     // "Cone 93" made it indistinguishable from one the builder meant, and a
@@ -5686,7 +5710,7 @@ async fn create_revolve_primitive(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     let name = display_name.unwrap_or_else(|| format!("Revolve {result_solid_id}"));
     persist_display_name(&state, &model_handle, result_solid_id, &name).await;
@@ -6189,7 +6213,7 @@ async fn register_imported_solids(
         drop(tri_mesh);
         let object_uuid = Uuid::new_v4();
         let id_str = object_uuid.to_string();
-        state.register_id_mapping(object_uuid, solid_id);
+        state.register_id_mapping_in(model_handle, object_uuid, solid_id);
         let parameters = serde_json::json!({ "source": source, "index": i });
         let sound = perception.get("sound").and_then(|v| v.as_bool());
         let extra = serde_json::json!({ "assembly": occurrence, "sound": sound });
@@ -6638,7 +6662,7 @@ async fn create_nurbs_loft_primitive(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
 
     let name = display_name.unwrap_or_else(|| format!("NURBS Loft {result_solid_id}"));
     persist_display_name(&state, &model_handle, result_solid_id, &name).await;
@@ -6884,7 +6908,7 @@ async fn extrude_face_endpoint(
         // 404'd SolidNotFound against a live part.
         if new_id != host_solid_id {
             state.unregister_id_mapping(&object_uuid);
-            state.register_id_mapping(object_uuid, new_id);
+            state.register_id_mapping_in(&model_handle, object_uuid, new_id);
         }
         new_id
     };

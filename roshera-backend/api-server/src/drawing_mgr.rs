@@ -381,12 +381,9 @@ impl DrawingManager {
 /// owner recorded at CREATION can.
 ///
 /// `None` means the owner is honestly unresolvable right now:
-/// - `ModelKey::Part` — the owning part is no longer registered
-///   (deleted, or a document switch cleared `state.parts` — see the
-///   module doc's "part-owned drawings" note: parts are NOT
-///   document-scoped or replayed, so a part-owned drawing's owner never
-///   becomes resolvable again after ANY document switch, even switching
-///   back).
+/// - `ModelKey::Part` — the owning part is no longer registered: it was
+///   deleted. A document switch keeps every part (`documents::activate`),
+///   so it does not make a part-owned drawing unresolvable.
 /// - `ModelKey::Legacy` — a DIFFERENT document is the one currently
 ///   active. Reactivating the SAME document (`POST
 ///   /api/documents/{id}/open`) makes it resolvable again — `activate`
@@ -3050,9 +3047,8 @@ fn unresolvable_reason(owner: &ModelKey) -> String {
     match owner {
         ModelKey::Part { id } => format!(
             "cannot re-measure: this drawing's owning part ({id}) is not \
-             currently registered — deleted, or a document switch cleared \
-             the part registry (part-owned drawings are never restored by \
-             reactivating a document; parts are not document-scoped)"
+             currently registered — it was deleted, and a deleted part \
+             does not come back"
         ),
         ModelKey::Legacy { document_id } => format!(
             "cannot re-measure: this drawing's owning document \

@@ -70,7 +70,18 @@ use uuid::Uuid;
 // and the per-sketch summary endpoint, not via `{:?}`.
 #[derive(Default)]
 pub struct CSketchManager {
-    sketches: DashMap<SketchId, Arc<Sketch>>,
+    sketches: DashMap<SketchId, OwnedCSketch>,
+}
+
+/// A registered sketch and the model scope it was opened in.
+struct OwnedCSketch {
+    sketch: Arc<Sketch>,
+    /// Stamped once at creation from the request's `X-Roshera-Part-Id`
+    /// resolution (`ActiveModelKeyed`): `Part` for a sketch opened in a
+    /// part, `Legacy { document_id }` for one opened in the live document.
+    /// A document switch keeps `Part`-owned sketches and drops the
+    /// outgoing document's (`documents::activate`).
+    owner: crate::part_mgr::ModelKey,
 }
 
 impl CSketchManager {
@@ -78,39 +89,53 @@ impl CSketchManager {
         Self::default()
     }
 
-    /// Drop every constrained sketch. Used by `documents::activate` when
-    /// switching the live document.
-    pub fn clear(&self) {
-        self.sketches.clear();
+    /// Drop every sketch opened in the live document (`ModelKey::Legacy`),
+    /// keep every sketch opened in a part. Used by `documents::activate`.
+    ///
+    /// A part's sketch belongs to the part's own model, which a document
+    /// switch does not touch. A document's sketch is dropped because
+    /// nothing checks its owner when it is used: `extrude`/`revolve`
+    /// build into whichever model the request names, so kept, it would
+    /// build into the newly opened document; and a sketch reopened from
+    /// the history (`POST /api/timeline/sketch/reopen`) is paired with a
+    /// step of the OUTGOING document's timeline, so a later resketch would
+    /// edit the same-numbered step of the new one.
+    pub fn drop_document_owned(&self) {
+        self.sketches
+            .retain(|_, entry| matches!(entry.owner, crate::part_mgr::ModelKey::Part { .. }));
     }
 
-    /// Allocate a fresh sketch anchored to the XY plane and return
-    /// its id. The anchor matches the click-to-place default; a
-    /// future endpoint will accept an explicit anchor request.
-    pub fn create(&self) -> SketchId {
+    /// Allocate a fresh sketch anchored to the XY plane, owned by
+    /// `owner`, and return its id. The anchor matches the click-to-place
+    /// default; a future endpoint will accept an explicit anchor request.
+    pub fn create(&self, owner: crate::part_mgr::ModelKey) -> SketchId {
         let sketch = Sketch::new("csketch".to_string(), SketchAnchor::xy());
-        let id = sketch.id;
-        self.sketches.insert(id, Arc::new(sketch));
-        id
+        self.insert(sketch, owner)
     }
 
     /// Register an existing sketch (e.g. one reopened from the history)
-    /// and return its id.
-    pub fn insert(&self, sketch: Sketch) -> SketchId {
+    /// under `owner` and return its id.
+    pub fn insert(&self, sketch: Sketch, owner: crate::part_mgr::ModelKey) -> SketchId {
         let id = sketch.id;
-        self.sketches.insert(id, Arc::new(sketch));
+        self.sketches.insert(
+            id,
+            OwnedCSketch {
+                sketch: Arc::new(sketch),
+                owner,
+            },
+        );
         id
     }
 
     /// Cloned handle to the sketch. `None` when the id is unknown.
     pub fn get(&self, id: &SketchId) -> Option<Arc<Sketch>> {
-        self.sketches.get(id).map(|e| Arc::clone(e.value()))
+        self.sketches.get(id).map(|e| Arc::clone(&e.value().sketch))
     }
 
     /// Remove a sketch. Returns the handle so the caller can do any
     /// last-mile bookkeeping (none today). `None` when unknown.
     pub fn delete(&self, id: &SketchId) -> Option<Arc<Sketch>> {
-        self.sketches.remove(id).map(|(_, v)| v)
+        self.sketches.remove(id).map(|(_, v)| v.sketch)
     }
 
     /// List every live sketch id.
@@ -753,11 +778,16 @@ fn summarise(sketch: &Sketch) -> CSketchSummary {
 
 // ── Handlers ────────────────────────────────────────────────────────
 
-/// `POST /api/csketch` — create a new empty constrained sketch.
+/// `POST /api/csketch` — create a new empty constrained sketch, owned by
+/// the model scope the request names: the part in `X-Roshera-Part-Id`
+/// (an unknown part 404s), else the live document. The owner decides
+/// whether the sketch outlives a document switch
+/// ([`CSketchManager::drop_document_owned`]).
 pub async fn create_csketch(
     State(state): State<AppState>,
+    crate::part_mgr::ActiveModelKeyed(_, owner): crate::part_mgr::ActiveModelKeyed,
 ) -> Result<(StatusCode, Json<EntityIdResponse>), ApiError> {
-    let id = state.csketches.create();
+    let id = state.csketches.create(owner);
     Ok((StatusCode::CREATED, Json(EntityIdResponse { id: id.0 })))
 }
 
@@ -2842,7 +2872,7 @@ pub async fn extrude_csketch(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
     let display_name = req.name.clone().unwrap_or_else(|| "Extrude".to_string());
     crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
 
@@ -3432,7 +3462,7 @@ pub async fn revolve_csketch(
 
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
-    state.register_id_mapping(result_uuid, result_solid_id);
+    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
     let display_name = req.name.clone().unwrap_or_else(|| "Revolve".to_string());
     crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
 
@@ -3646,6 +3676,13 @@ mod tests {
         CSketchManager::new()
     }
 
+    /// The owner a sketch opened in the default document gets.
+    fn doc_owner() -> crate::part_mgr::ModelKey {
+        crate::part_mgr::ModelKey::Legacy {
+            document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+        }
+    }
+
     // ── RecorderSuppressGuard wiring (BUG 2: sketch_extrude certifying
     // twice) ──────────────────────────────────────────────────────────
     //
@@ -3791,7 +3828,7 @@ mod tests {
     #[test]
     fn create_round_trip() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("just-created sketch must be retrievable");
         assert_eq!(sketch.id, id);
         assert_eq!(sketch.points().len(), 0);
@@ -3800,7 +3837,7 @@ mod tests {
     #[test]
     fn delete_returns_handle_then_none() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         assert!(m.delete(&id).is_some());
         assert!(m.delete(&id).is_none());
         assert!(m.get(&id).is_none());
@@ -3809,8 +3846,8 @@ mod tests {
     #[test]
     fn list_reports_every_live_id() {
         let m = manager();
-        let a = m.create();
-        let b = m.create();
+        let a = m.create(doc_owner());
+        let b = m.create(doc_owner());
         let ids = m.list();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&a));
@@ -3820,7 +3857,7 @@ mod tests {
     #[test]
     fn summarise_reflects_points_lines_circles() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p1 = sketch.add_point(Point2d::new(0.0, 0.0));
         let p2 = sketch.add_point(Point2d::new(10.0, 0.0));
@@ -3841,7 +3878,7 @@ mod tests {
     #[test]
     fn summarise_surfaces_fixed_flag() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let pid = sketch.add_point(Point2d::new(1.0, 2.0));
         sketch
@@ -3859,7 +3896,7 @@ mod tests {
     #[test]
     fn entity_exists_matches_every_kind() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p = sketch.add_point(Point2d::new(0.0, 0.0));
         assert!(entity_exists(&sketch, &EntityRef::Point(p)));
@@ -3887,7 +3924,7 @@ mod tests {
         // Direct test of the entity_exists guard logic; the handler
         // wraps it but the rejection is unit-testable without axum.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let phantom = EntityRef::Point(Point2dId(Uuid::new_v4()));
         assert!(!entity_exists(&sketch, &phantom));
@@ -3899,7 +3936,7 @@ mod tests {
         // drive a full solve to convergence — same flow the /solve
         // handler exercises.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
 
         // Anchor at origin; coincident a free point against it; expect
@@ -3934,7 +3971,7 @@ mod tests {
     #[test]
     fn dof_report_distinguishes_under_and_fully_constrained() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
 
         // Empty sketch is structurally fully constrained (0 free
@@ -3957,7 +3994,7 @@ mod tests {
             damping_factor: 0.0, // out of (0, 1]
         };
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let err = sketch
             .solve_constraints_with_options(bad)
@@ -3977,7 +4014,7 @@ mod tests {
     /// one the tests edit).
     fn distance_sketch(initial: f64) -> (Arc<Sketch>, Point2dId, Point2dId, ConstraintId) {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p0 = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch
@@ -4106,7 +4143,7 @@ mod tests {
         // this test — what matters is that the edit is rejected and
         // the state is restored.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p0 = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch.points().get_mut(&p0).expect("p0").value_mut().fix();
@@ -4178,7 +4215,7 @@ mod tests {
     #[test]
     fn update_constraint_value_rejects_missing_constraint() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let phantom = ConstraintId(Uuid::new_v4());
         let err = sketch
@@ -4195,7 +4232,7 @@ mod tests {
         // Geometric constraints carry no editable scalar — kernel
         // returns `NotDimensional`.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p = sketch.add_point(Point2d::new(0.0, 0.0));
         let q = sketch.add_point(Point2d::new(1.0, 1.0));
@@ -4250,7 +4287,7 @@ mod tests {
         // Distance(10) between two free points along the X axis;
         // solver should land at exactly 10 units apart.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let a = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch
@@ -4368,7 +4405,7 @@ mod tests {
         // plus `Sketch::find_snap_candidates` — without spinning up
         // an Axum router.
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         sketch.add_point(Point2d::new(0.1, 0.0));
 
@@ -4386,7 +4423,7 @@ mod tests {
     #[test]
     fn solve_response_embeds_certificate_summary_additively() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p0 = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch.points().get_mut(&p0).expect("p0").value_mut().fix();
@@ -4450,7 +4487,7 @@ mod tests {
     #[test]
     fn certify_flow_produces_witnessed_certificate() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("get");
         let p0 = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch.points().get_mut(&p0).expect("p0").value_mut().fix();
@@ -4506,7 +4543,7 @@ mod tests {
     #[test]
     fn infer_constraints_path_emits_horizontal_for_axis_aligned_line() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let draft = DraftEntity::Line {
             start: Point2d::new(0.0, 0.0),
@@ -4675,7 +4712,7 @@ mod tests {
     #[test]
     fn slice6_trim_flow_recertifies_and_reports_outcome() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let a = sketch.add_point(Point2d::new(0.0, 0.0));
         let b = sketch.add_point(Point2d::new(20.0, 0.0));
@@ -4722,7 +4759,7 @@ mod tests {
     #[test]
     fn slice6_op_errors_carry_typed_kind_discriminants() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let a = sketch.add_point(Point2d::new(0.0, 0.0));
         let b = sketch.add_point(Point2d::new(20.0, 0.0));
@@ -4758,7 +4795,7 @@ mod tests {
     #[test]
     fn slice6_construction_flow_roundtrips_and_recertifies() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let a = sketch.add_point(Point2d::new(0.0, 0.0));
         let b = sketch.add_point(Point2d::new(10.0, 0.0));
@@ -4813,7 +4850,7 @@ mod tests {
     #[test]
     fn slice7_spline_profile_materialises_analytically() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let a = sketch.add_point(Point2d::new(0.0, 0.0));
         let b = sketch.add_point(Point2d::new(30.0, 0.0));
@@ -4873,7 +4910,7 @@ mod tests {
     #[test]
     fn slice7_closed_spline_loop_materialises_analytically() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let p0 = Point2d::new(10.0, 0.0);
         sketch
@@ -4930,7 +4967,7 @@ mod tests {
     #[test]
     fn followups_b5_revolve_line_arc_loop_materialises_analytically() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         sketch
             .add_polyline(
@@ -4970,7 +5007,7 @@ mod tests {
     #[test]
     fn followups_b5_revolve_circle_loop_samples_explicitly() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         sketch
             .add_circle(Point2d::new(6.0, 0.0), 1.5)
@@ -5008,7 +5045,7 @@ mod tests {
     #[test]
     fn slice7_pattern_op_flows_produce_certified_outcomes() {
         let m = manager();
-        let id = m.create();
+        let id = m.create(doc_owner());
         let sketch = m.get(&id).expect("sketch");
         let center = sketch.add_point(Point2d::new(0.0, 0.0));
         sketch
@@ -5065,7 +5102,9 @@ mod tests {
         // definition of shape (`Constraint::shape_is_defined`) now runs
         // at this door too, via `Sketch::try_add_constraint`.
         let state = crate::router_integration_tests::make_test_state().await;
-        let sid = state.csketches.create();
+        let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+            document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+        });
         let sketch = state.csketches.get(&sid).expect("sketch exists");
         let c1 = sketch
             .add_circle(Point2d::new(0.0, 0.0), 2.0)

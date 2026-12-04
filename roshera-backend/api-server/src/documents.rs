@@ -662,27 +662,67 @@ pub async fn activate(state: &AppState, document_id: &str) -> durability::Durabi
     // document starts recording onto `main`.
     state.timeline_recorder.set_branch_id(BranchId::main());
 
-    // 3. Reset every id-mapping / side-channel / manager keyed by kernel
-    //    solid ids — small integers REUSED across documents. Left stale,
-    //    a mapping from the old document would resolve to a DIFFERENT
-    //    solid in the new one: a silent wrong answer, not cosmetic debris.
-    state.uuid_to_local.clear();
+    // 3. Reset what belongs to the legacy model being swapped, and ONLY
+    //    that. Kernel solid ids are small integers REUSED across models, so
+    //    a mapping left over from the old document would resolve to a
+    //    DIFFERENT solid in the new one: a silent wrong answer. But the
+    //    server is shared: parts (each with its own `BRepModel`) and the
+    //    sessions opened in them belong to whoever is working in them, not
+    //    to the document the viewport shows, and must survive a switch
+    //    (12-04: an app tab reopening the last document wiped a benchmark
+    //    agent's part mid-build -- every later call 404'd `part_not_found`).
+    //
+    //    Registry by registry:
+    //    - `uuid_to_local` / `local_to_uuid`: ONE namespace shared by the
+    //      legacy model and every part. KEEP the uuids a live part minted
+    //      (`PartManager::owns_uuid`, stamped by `register_id_mapping_in`);
+    //      RESET the rest, which are the outgoing document's. The reverse
+    //      map is rebuilt from what is kept.
+    //    - `consumed_uuids`: RESET. Undo tombstones keyed by event ids of
+    //      the outgoing document's timeline, reset in step 2.
+    //    - `solid_colors` / `solid_profiles` / `solids`: RESET. Keyed by
+    //      raw solid id with no owning model, so no entry can be told apart
+    //      from the outgoing document's (a part's colour or revolve profile
+    //      is lost here; it was already ambiguous with the legacy ids).
+    //    - `parts`: KEPT. Each part owns its own model, addressed by its
+    //      uuid; nothing in it is keyed to the legacy model.
+    //    - `sketches` / `csketches`: sessions opened in a part (owner
+    //      `ModelKey::Part`) KEPT; sessions opened in the outgoing document
+    //      (`ModelKey::Legacy`) RESET -- nothing checks a session's owner
+    //      when it is extruded, so it would build into the new document.
+    //    - `assemblies` (deprecated mate surface): RESET. Opened against
+    //      the outgoing document's solids and stamped with no owner.
+    //    - `instanced_assemblies`: RESET. Their instances name parts by
+    //      uuid, resolved through the shared map; the registry is the
+    //      outgoing document's event-sourced state (undo rebuilds it from
+    //      that document's log with `replace_all`).
+    state
+        .uuid_to_local
+        .retain(|uuid, _| state.parts.owns_uuid(uuid));
     state.local_to_uuid.clear();
+    for entry in state.uuid_to_local.iter() {
+        state
+            .local_to_uuid
+            .entry(*entry.value())
+            .or_insert(*entry.key());
+    }
+    state
+        .parts
+        .retain_owned_uuids(|uuid| state.uuid_to_local.contains_key(uuid));
     state.consumed_uuids.clear();
     state.solid_colors.clear();
     state.solid_profiles.clear();
     state.solids.write().await.clear();
-    state.parts.clear();
-    state.sketches.clear();
-    state.csketches.clear();
+    state.sketches.drop_document_owned();
+    state.csketches.drop_document_owned();
     state.assemblies.clear();
     state.instanced_assemblies.clear();
     // `state.drawings` is DELIBERATELY absent from this list (drawing-
     // ownership fix, 2026-08-16 — replaces `state.drawings.clear()`,
-    // which stood here previously). Every OTHER manager above is keyed
-    // DIRECTLY by a raw kernel solid id with no notion of which document
-    // produced it, so the "stale mapping resolves to a different solid"
-    // hazard this comment opens with applies to them exactly as written.
+    // which stood here previously). Every registry RESET above has no
+    // notion of which document produced an entry, so the "stale mapping
+    // resolves to a different solid" hazard this comment opens with
+    // applies to it exactly as written.
     // `DrawingManager` no longer has that shape: each registered drawing
     // now carries its OWNER (`ModelKey::Part` / `ModelKey::Legacy {
     // document_id }`, stamped once at creation — see `drawing_mgr.rs`'s
@@ -696,11 +736,8 @@ pub async fn activate(state: &AppState, document_id: &str) -> durability::Durabi
     // holds, and a `Legacy`-owned drawing's owner simply stops resolving
     // (`drawing_mgr::resolve_owner_model`) until that SAME document is
     // reactivated — at which point it is measurable again, with its
-    // content intact. A `Part`-owned drawing's owner does NOT come back
-    // on its own after this reset (`state.parts.clear()` two lines above
-    // is unconditional and parts are not document-scoped or replayed);
-    // that limitation is inherited from `PartManager`'s own reset, not
-    // introduced here, and is stated on `drawing_mgr::resolve_owner_model`.
+    // content intact. A `Part`-owned drawing is untouched by a switch:
+    // its part is kept above, so its owner keeps resolving.
 
     // 4. Point at the new document, then replay its persisted log — empty
     //    for a brand-new document (boots clean, `DurabilityStatus::Empty`);
