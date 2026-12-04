@@ -1,4 +1,5 @@
 import type { EntityKind, EntityRef, UserContextReport, Vec3 } from './user-context.ts'
+import { splitAttachments } from './prompt-attachments.ts'
 
 /**
  * THE SELECTION TRAVELS WITH THE MESSAGE (Varun, 2026-11-18)
@@ -383,9 +384,11 @@ export function splitSelection(text: string): { prose: string; attachment: Selec
 }
 
 /** A message's words alone, for places that show it as one short text
- *  (the queue strip, the collapsed board). */
+ *  (the queue strip, the collapsed board): without the attachments record
+ *  (`prompt-attachments.ts`, which follows the selection block) and without
+ *  the selection block. */
 export function messageText(text: string): string {
-  return splitSelection(text).prose
+  return splitSelection(splitAttachments(text).prose).prose
 }
 
 function num(v: number): string {

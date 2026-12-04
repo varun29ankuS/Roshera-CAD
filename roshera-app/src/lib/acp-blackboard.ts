@@ -43,9 +43,13 @@ import {
   AcpRateLimitError,
   acpCooldownRemainingMs,
   installPageHideRelease,
+  promptHasImages,
+  type AcpPromptContent,
   type AcpSessionUpdate,
   type AcpStopReason,
 } from '@/lib/acp-client'
+import { attachmentTurnFailure } from '@/lib/prompt-attachments'
+import { providerSafetyRefusal, verbatimTurnError } from '@/lib/turn-failure'
 
 /** "The backend behind this address is not answering." 502/504 is what the
  *  Vite dev proxy (and any reverse proxy) returns when the api-server is
@@ -266,7 +270,28 @@ const PROVIDER_CONNECTIVITY_RE =
  *  `.data` when it's a plain string (per `ai-client.ts`'s rule —
  *  `.message` alone is often just the generic JSON-RPC error class, e.g.
  *  "Internal error"), else `.message`. */
-function describeAcpTurnFailure(err: unknown, provider: string | null): string {
+function describeAcpTurnFailure(err: unknown, provider: string | null, hadImages: boolean): string {
+  // A turn that carried images and failed BECAUSE of them (a model without
+  // image input, a body over the transport's limit) says so before any of
+  // the framings below can read it as a network or provider fault --
+  // `PROVIDER_CONNECTIVITY_RE` matches "provider", which a "provider does
+  // not support images" error carries.
+  if (hadImages) {
+    const attachmentFailure = attachmentTurnFailure({
+      status: err instanceof AcpHttpError ? err.status : undefined,
+      detail:
+        err instanceof AcpProtocolError
+          ? typeof err.data === 'string'
+            ? err.data
+            : err.message
+          : err instanceof Error
+            ? err.message
+            : '',
+      hadImages,
+      provider,
+    })
+    if (attachmentFailure) return `⚠ ${attachmentFailure}`
+  }
   if (err instanceof AcpRateLimitError) {
     // Only reachable after `runAcpTurn` already waited out one cooldown
     // and retried once — this is the second consecutive 429.
@@ -289,9 +314,21 @@ function describeAcpTurnFailure(err: unknown, provider: string | null): string {
     return `⚠ ${describeBackendDown(err.status)}`
   }
   if (err instanceof AcpProtocolError) {
+    // The provider's safety system declining the turn travels in `.message`
+    // with a bare `{reason}` in `.data`, which would pass as a refusal card
+    // and hide the provider's words and request id.
+    const safety = providerSafetyRefusal(
+      `${typeof err.data === 'string' ? err.data : ''}\n${err.message}`,
+    )
+    if (safety) return `⚠ ${safety}`
     if (err.data !== null && typeof err.data === 'object') {
       const fence = fenceIfValid('refusal', err.data)
-      if (fence) return `⚠ Agent turn failed\n\n${fence}`
+      if (fence) {
+        const said = verbatimTurnError(err.message)
+        return said
+          ? `⚠ Agent turn failed\n\n${fence}\n\nThe error, verbatim: ${said}`
+          : `⚠ Agent turn failed\n\n${fence}`
+      }
     }
     const detail = typeof err.data === 'string' ? err.data : err.message
     if (PROVIDER_CONNECTIVITY_RE.test(detail)) {
@@ -327,7 +364,12 @@ function describeAcpTurnFailure(err: unknown, provider: string | null): string {
  * dead client — every failure is already rendered onto this turn's own
  * line before the rethrow; there is no fallback transport.
  */
-export async function runAcpTurn(client: AcpClient, text: string): Promise<void> {
+export async function runAcpTurn(client: AcpClient, content: AcpPromptContent): Promise<void> {
+  // The words alone, or the words with the attached images
+  // (`prompt-attachments.ts`). Every send of this turn -- the first, the 429
+  // retry below, and `AcpClient.prompt`'s own 404 rebuild -- sends exactly
+  // this, so a retried turn never drops its images.
+  const hadImages = promptHasImages(content)
   const board = useBlackboardStore.getState()
   board.setProcessing(true)
   board.setAgentAttention('writing')
@@ -446,7 +488,7 @@ export async function runAcpTurn(client: AcpClient, text: string): Promise<void>
   // `renderedTurnFailures` stops it from posting a second, duplicate
   // line for this same error.
   const renderTurnFailure = (err: unknown): void => {
-    useBlackboardStore.getState().editLine(lineId, describeAcpTurnFailure(err, client.provider))
+    useBlackboardStore.getState().editLine(lineId, describeAcpTurnFailure(err, client.provider, hadImages))
     useBlackboardStore.getState().setLineTurnStatus(lineId, 'failed')
     if (err && typeof err === 'object') renderedTurnFailures.add(err)
   }
@@ -482,7 +524,7 @@ export async function runAcpTurn(client: AcpClient, text: string): Promise<void>
               `for the shared request budget (100 requests/min), then sending.`,
           )
       }
-      ;({ stopReason } = await client.prompt(text))
+      ;({ stopReason } = await client.prompt(content))
     } catch (err) {
       if (!(err instanceof AcpRateLimitError)) {
         renderTurnFailure(err)
@@ -505,7 +547,7 @@ export async function runAcpTurn(client: AcpClient, text: string): Promise<void>
             `this turn once.`,
         )
       try {
-        ;({ stopReason } = await client.prompt(text))
+        ;({ stopReason } = await client.prompt(content))
       } catch (retryErr) {
         renderTurnFailure(retryErr)
         throw retryErr

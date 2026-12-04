@@ -36,7 +36,14 @@ import {
   resetAcpClient,
   runAcpTurn,
 } from '@/lib/acp-blackboard'
-import { AcpConnectionDeadError, AcpRateLimitError } from '@/lib/acp-client'
+import { AcpConnectionDeadError, AcpRateLimitError, type AcpPromptContent } from '@/lib/acp-client'
+import { rememberThumbs } from '@/lib/attachment-thumbs'
+import {
+  buildPrompt,
+  recordOf,
+  withAttachmentRecord,
+  type PreparedAttachment,
+} from '@/lib/prompt-attachments'
 
 /**
  * Render an ACP failure that `runAcpTurn` did NOT already put on the board
@@ -63,7 +70,7 @@ function renderAcpFailure(err: unknown): void {
  * serial queue below never needs a `.catch()` to keep the chain alive;
  * that's belt-and-braces only.
  */
-async function dispatchTurn(text: string): Promise<void> {
+async function dispatchTurn(content: AcpPromptContent): Promise<void> {
   try {
     let client
     try {
@@ -79,7 +86,7 @@ async function dispatchTurn(text: string): Promise<void> {
       if (!(connectErr instanceof AcpRateLimitError)) throw connectErr
       client = await getAcpClient()
     }
-    await runAcpTurn(client, text)
+    await runAcpTurn(client, content)
   } catch (err) {
     // A dead client can never serve another turn — discard it so the
     // next prompt transparently builds a fresh connection + session.
@@ -123,12 +130,24 @@ let turnQueue: Promise<void> = Promise.resolve()
  *
  * The user's line is added IMMEDIATELY, never delayed by a turn already in
  * flight; only the dispatch itself is serialized — see `turnQueue` above.
+ *
+ * `attachments` (images and PDF drawings, prepared in the browser — see
+ * `prompt-attachments.ts`) travel to the agent as image blocks after the
+ * words. The notebook keeps only what they were (names, page counts), the
+ * line's small thumbnails beside it (`attachment-thumbs.ts`): never an
+ * image in the saved text. With none attached, the line and the turn are
+ * exactly what they always were.
  */
-export function processBlackboardMessage(text: string): Promise<void> {
+export function processBlackboardMessage(
+  text: string,
+  attachments: readonly PreparedAttachment[] = [],
+): Promise<void> {
   const board = useBlackboardStore.getState()
-  board.addLine(text, 'user')
+  const lineId = board.addLine(withAttachmentRecord(text, attachments.map(recordOf)), 'user')
+  if (attachments.length > 0) rememberThumbs(lineId, attachments.map((a) => a.thumb))
+  const content: AcpPromptContent = attachments.length > 0 ? buildPrompt(text, attachments) : text
 
-  const run = turnQueue.then(() => dispatchTurn(text))
+  const run = turnQueue.then(() => dispatchTurn(content))
   turnQueue = run.catch(() => undefined)
   return run
 }

@@ -85,9 +85,27 @@ export interface AcpTextContent {
   text: string
 }
 
+/** An image the user attached, as `session/prompt` carries it: base64 with
+ *  no data-URL prefix (the goose ACP server advertises
+ *  `promptCapabilities.image`). */
+export interface AcpImageContent {
+  type: 'image'
+  data: string
+  mimeType: string
+}
+
 /** A content block. Only `text` is interpreted; other block types
  *  (image, audio, resource) pass through untouched for a future slice. */
 export type AcpContentBlock = AcpTextContent | { type: string; [key: string]: unknown }
+
+/** What one user turn sends: the words alone, or the full content array
+ *  (words, then attachment labels and images). */
+export type AcpPromptContent = string | ReadonlyArray<AcpTextContent | AcpImageContent>
+
+/** Whether a turn's content carries any image. */
+export function promptHasImages(content: AcpPromptContent): boolean {
+  return typeof content !== 'string' && content.some((b) => b.type === 'image')
+}
 
 export type AcpToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 
@@ -912,23 +930,27 @@ export class AcpClient {
    *  session on whatever the backend now pins. A 404 on the retried call
    *  — or any failure during the rebuild itself — propagates; there is
    *  deliberately no loop. */
-  async prompt(text: string): Promise<{ stopReason: AcpStopReason }> {
+  async prompt(content: AcpPromptContent): Promise<{ stopReason: AcpStopReason }> {
     if (!this.sessionId) throw new AcpProtocolError(-32000, 'prompt() called before newSession()')
     try {
-      return await this.promptRequest(text)
+      return await this.promptRequest(content)
     } catch (err) {
       const staleConnection =
         err instanceof AcpHttpError && err.status === 404 && !this.reconnecting
       if (!staleConnection) throw err
       await this.reestablish()
-      return await this.promptRequest(text)
+      return await this.promptRequest(content)
     }
   }
 
-  private async promptRequest(text: string): Promise<{ stopReason: AcpStopReason }> {
+  /** `session/prompt`. A string is the one text block it always was, byte
+   *  for byte; an array (words, then each attachment's labels and images --
+   *  `prompt-attachments.ts` `buildPrompt`) goes as the prompt unchanged. */
+  private async promptRequest(content: AcpPromptContent): Promise<{ stopReason: AcpStopReason }> {
+    const prompt = typeof content === 'string' ? [{ type: 'text', text: content }] : content
     const result = (await this.requestAsync(
       'session/prompt',
-      { sessionId: this.sessionId, prompt: [{ type: 'text', text }] },
+      { sessionId: this.sessionId, prompt },
       true,
     )) as { stopReason?: AcpStopReason } | undefined
     return { stopReason: result?.stopReason ?? 'end_turn' }

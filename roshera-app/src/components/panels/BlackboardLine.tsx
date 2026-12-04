@@ -40,6 +40,8 @@ import {
 import type { AgentTurnStatus } from '@/stores/blackboard-store'
 import { splitSelection } from '@/lib/selection-attachment'
 import { LineSelectionChips } from './SelectionChips'
+import { splitAttachments } from '@/lib/prompt-attachments'
+import { LineAttachmentChips } from './AttachmentChips'
 
 interface Props {
   line: Line
@@ -320,11 +322,17 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
   // `roshera:selection` block (`lib/selection-attachment.ts`). The board
   // shows the words and the selection as chips, never the raw block --
   // derived from the stored text, so a reload shows the same.
-  const sent = useMemo(
-    () => (line.author === 'user' ? splitSelection(line.text) : null),
-    [line.author, line.text],
-  )
-  const shownText = sent?.attachment ? sent.prose : line.text
+  // After the selection block, a trailing `roshera:attachments` block
+  // records the images and drawings the agent was given
+  // (`lib/prompt-attachments.ts`): shown as small pictures with their names
+  // and page counts, never as the block.
+  const sent = useMemo(() => {
+    if (line.author !== 'user') return null
+    const files = splitAttachments(line.text)
+    const selection = splitSelection(files.prose)
+    return { prose: selection.prose, attachment: selection.attachment, files: files.records }
+  }, [line.author, line.text])
+  const shownText = sent ? sent.prose : line.text
 
   // Content class decides both editability and shape (see
   // `lib/blackboard-content.ts`'s module doc). `evidence` is machine-
@@ -560,10 +568,11 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
                     {detectedChoices && <DetectedChoicesCard set={detectedChoices} />}
                   </RevealContext.Provider>
                 </CardActionsContext.Provider>
-              ) : (
+              ) : sent?.files || sent?.attachment ? null : (
                 <span className="italic text-muted-foreground/70">Empty line</span>
               )}
               {sent?.attachment && <LineSelectionChips attachment={sent.attachment} />}
+              {sent?.files && <LineAttachmentChips lineId={line.id} records={sent.files} />}
               {isSystem && line.repeatCount !== undefined && line.repeatCount > 1 && (
                 <span
                   className="ml-1 text-[11px] text-muted-foreground/60"

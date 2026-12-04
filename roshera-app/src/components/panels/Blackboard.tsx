@@ -29,8 +29,13 @@ import { BlackboardSection } from './BlackboardSection'
 import { ComposerSelectionChips } from './SelectionChips'
 import { useSelectionChips } from '@/hooks/use-selection-chips'
 import { attachSelection, messageText } from '@/lib/selection-attachment'
+import { ComposerAttachmentChips } from './AttachmentChips'
+import { useComposerAttachments } from '@/hooks/use-composer-attachments'
+import { ACCEPTED_FILES, checkPromptLimits } from '@/lib/prompt-attachments'
 import { Button } from '@/components/ui/button'
 import {
+  AlertTriangle,
+  FileUp,
   NotebookPen,
   Send,
   ChevronDown,
@@ -323,6 +328,33 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   const selectionChips = useSelectionChips(isPanelOpen)
   const { attachment: selectionAttachment, reset: resetSelectionChips } = selectionChips
 
+  // Images and PDF drawings the person attached (`lib/prompt-attachments.ts`):
+  // by the paperclip, by dropping files on the composer, or by pasting a
+  // screenshot. Each is prepared as soon as it lands (a PDF renders page by
+  // page, its chip saying so); the message waits for them. Anything that
+  // cannot be sent -- a refused file, or a message over a limit -- holds the
+  // Send button with the reason in words, naming the file: never a silent
+  // drop, never a half-sent turn.
+  const {
+    items: attachedItems,
+    add: addAttachments,
+    remove: removeAttachment,
+    reset: resetAttachments,
+    preparing: attachmentsPreparing,
+    ready: attachmentsReady,
+    refused: attachmentRefused,
+  } = useComposerAttachments()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [dropping, setDropping] = useState(false)
+  // Send was pressed while a file was still being prepared: send the moment
+  // the last one is ready.
+  const [sendWhenReady, setSendWhenReady] = useState(false)
+  const limitRefusal = useMemo(
+    () => checkPromptLimits(attachSelection(draft.trim(), selectionAttachment), attachmentsReady),
+    [draft, selectionAttachment, attachmentsReady],
+  )
+  const blockedReason = attachmentRefused?.refusal ?? limitRefusal?.message ?? null
+
   /**
    * ATTENTION-FOLLOWING SPLIT
    * -------------------------
@@ -436,7 +468,17 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
       // No `isProcessing` guard: the transport queues serially and the
       // queue is VISIBLE (the strip above the composer), so a prompt sent
       // mid-turn is accepted and shown waiting — never silently refused.
-      if (!text) return
+      // Attachments alone are a message too ("this drawing").
+      if (!text && attachedItems.length === 0) return
+      // A file still rendering: the message waits for it, visibly.
+      if (attachmentsPreparing) {
+        setSendWhenReady(true)
+        return
+      }
+      setSendWhenReady(false)
+      // A refused file or a limit crossed: the notice above the box says
+      // which file and by how much; nothing is sent until it is removed.
+      if (blockedReason !== null) return
       const nextHistory = pushPromptHistory(historyRef.current, text)
       historyRef.current = nextHistory
       savePromptHistory(nextHistory)
@@ -452,9 +494,42 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
       // only the words, so a recalled prompt never carries a stale block.
       const withSelection = attachSelection(text, selectionAttachment)
       resetSelectionChips()
-      void sendPrompt(withSelection, processBlackboardMessage)
+      // The images go to the agent as image blocks after the words; the
+      // notebook keeps their names, page counts and small thumbnails.
+      const files = attachmentsReady
+      resetAttachments()
+      void sendPrompt(withSelection, (prompt) => processBlackboardMessage(prompt, files))
     },
-    [draft, jumpToLatest, selectionAttachment, resetSelectionChips],
+    [
+      draft,
+      jumpToLatest,
+      selectionAttachment,
+      resetSelectionChips,
+      attachedItems,
+      attachmentsPreparing,
+      attachmentsReady,
+      blockedReason,
+      resetAttachments,
+      setSendWhenReady,
+    ],
+  )
+
+  // The last file finished preparing after Send was pressed: send now (or,
+  // if it was refused, stop waiting and let the notice say why). The
+  // preparation is outside React (file reads, pdf.js renders); its end is
+  // the event this answers.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (sendWhenReady && !attachmentsPreparing) handleSubmit()
+  }, [sendWhenReady, attachmentsPreparing, handleSubmit])
+
+  const attachFiles = useCallback(
+    (files: readonly File[]) => {
+      if (files.length === 0) return
+      addAttachments(files)
+      inputRef.current?.focus()
+    },
+    [addAttachments],
   )
 
   const handleKeyDown = useCallback(
@@ -878,7 +953,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
         )}
         {/* Starters (the mockup's suggestion chips), drawn from the part's
             history. A click fills the box -- it never sends by itself. */}
-        {!draft.trim() && !isProcessing && (
+        {!draft.trim() && !isProcessing && attachedItems.length === 0 && (
           <div className="flex flex-wrap gap-1 px-2 pt-2">
             {starters.map((s) => (
               <button
@@ -900,10 +975,57 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
             with the keys and Send. */}
         <form
           onSubmit={handleSubmit}
-          className="m-2 flex flex-col rounded-lg border border-border bg-card focus-within:border-ring"
+          // Files dropped anywhere on the composer card are attached.
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes('Files')) return
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+            setDropping(true)
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false)
+          }}
+          onDrop={(e) => {
+            if (!e.dataTransfer.types.includes('Files')) return
+            e.preventDefault()
+            setDropping(false)
+            attachFiles([...e.dataTransfer.files])
+          }}
+          className={cn(
+            'm-2 flex flex-col rounded-lg border bg-card focus-within:border-ring',
+            dropping ? 'border-dashed border-primary bg-primary/[0.04]' : 'border-border',
+          )}
         >
           {/* The selection this message carries (the design's chip row). */}
           <ComposerSelectionChips chips={selectionChips} />
+          {/* The files this message carries: a picture, the name, a PDF's
+              pages, and what each is doing. */}
+          <ComposerAttachmentChips items={attachedItems} onRemove={removeAttachment} />
+          {dropping && (
+            <div className="px-2.5 pt-1.5 text-[11px] text-primary">
+              Drop to attach — PNG, JPEG, WebP, GIF or PDF
+            </div>
+          )}
+          {/* Why this message cannot go yet, naming the file: Send stays
+              held until it is removed. */}
+          {blockedReason !== null && (
+            <div role="alert" className="flex items-start gap-1.5 px-2.5 pt-1.5 text-[11px] leading-snug text-red-600 dark:text-red-400">
+              <AlertTriangle size={11} className="mt-px shrink-0" aria-hidden />
+              <span>{blockedReason}</span>
+            </div>
+          )}
+          {sendWhenReady && blockedReason === null && (
+            <div role="status" className="flex items-center gap-1.5 px-2.5 pt-1.5 text-[11px] text-muted-foreground">
+              <span>Sends when the attachments are ready.</span>
+              <button
+                type="button"
+                onClick={() => setSendWhenReady(false)}
+                className="cad-focus rounded px-1 text-foreground underline-offset-2 hover:underline"
+              >
+                Don&apos;t send yet
+              </button>
+            </div>
+          )}
           <textarea name="message-the-agent"
             ref={inputRef}
             value={draft}
@@ -915,6 +1037,14 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
               saveDraft(e.target.value)
               setHistIdx(null)
             }}
+            // A pasted screenshot (or a copied file) is attached; pasted
+            // text stays text.
+            onPaste={(e) => {
+              const files = [...e.clipboardData.files]
+              if (files.length === 0 || e.clipboardData.getData('text/plain') !== '') return
+              e.preventDefault()
+              attachFiles(files)
+            }}
             onKeyDown={handleKeyDown}
             aria-label="Message the agent"
             placeholder={isProcessing ? 'The agent is working — a new message waits its turn…' : 'Ask the agent…'}
@@ -922,20 +1052,46 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
             className="max-h-40 min-h-12 resize-none overflow-y-auto bg-transparent px-2.5 pt-2 text-[12.5px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/70 scrollbar-thin"
           />
           <div className="flex items-center gap-2 px-2 pb-1.5">
-            <span className="text-[11px] text-muted-foreground/80">Enter sends · Shift+Enter new line</span>
+            {/* Attach images or PDF drawings for the agent to read. */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={ACCEPTED_FILES}
+              className="hidden"
+              aria-hidden
+              tabIndex={-1}
+              onChange={(e) => {
+                attachFiles([...(e.target.files ?? [])])
+                // The same file can be chosen again after removing it.
+                e.target.value = ''
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="cad-icon-btn -ml-0.5 h-6 shrink-0 gap-1 px-1 text-[11px] text-muted-foreground"
+              title="Attach images or PDF drawings for the agent to read — or drop them here, or paste a screenshot"
+              aria-label="Attach images or PDF drawings"
+            >
+              <FileUp size={13} aria-hidden />
+            </button>
+            <span className="truncate text-[11px] text-muted-foreground/80">Enter sends · Shift+Enter new line</span>
             <span className="flex-1" />
-            {/* A visible, labelled send control. Disabled only by an empty
-                draft, never by a turn in flight (that case queues, visibly). */}
+            {/* A visible, labelled send control. Disabled by an empty draft
+                with nothing attached, or by a file that cannot be sent (the
+                notice above says which) -- never by a turn in flight (that
+                case queues, visibly). */}
             <Button
               type="submit"
               size="sm"
-              disabled={!draft.trim()}
+              disabled={(!draft.trim() && attachedItems.length === 0) || blockedReason !== null || sendWhenReady}
               className="h-7 shrink-0 gap-1 rounded-md px-2.5"
-              title="Send"
+              title={blockedReason ?? (attachmentsPreparing ? 'Sends when the attachments are ready' : 'Send')}
               aria-label="Send prompt"
             >
               <Send size={12} />
-              <span className="text-[11px]">Send</span>
+              <span className="text-[11px]">{sendWhenReady ? 'Waiting…' : 'Send'}</span>
             </Button>
           </div>
         </form>

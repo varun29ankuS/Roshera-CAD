@@ -323,7 +323,11 @@ test('the serializer is on the send path: handleSubmit attaches before sendPromp
 
 test("the user's line renders its chips, read back from the stored text", () => {
   const line = src('components/panels/BlackboardLine.tsx')
-  assert.match(line, /splitSelection\(line\.text\)/)
+  // The attachments record (lib/prompt-attachments.ts) follows the selection
+  // block, so the line strips it first and reads the selection from what is
+  // before it.
+  assert.match(line, /const files = splitAttachments\(line\.text\)/)
+  assert.match(line, /splitSelection\(files\.prose\)/)
   assert.match(line, /<LineSelectionChips\b/)
 })
 
