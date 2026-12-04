@@ -15,7 +15,8 @@
 
 use super::blend_graph::{self, BlendGraph, BlendRadius, BlendVertexKind, EdgeFilletProfile};
 use super::diagnostics::{
-    BlendFailure, MixedKindRejectDetail, VertexBlendKindSet, VertexBlendUnsupportedReason,
+    BlendEdgeSkipReason, BlendFailure, MixedKindRejectDetail, SkippedBlendEdge, VertexBlendKindSet,
+    VertexBlendUnsupportedReason,
 };
 use super::edge_blend_topology::{
     coalesce_smooth_cocurve_chains, resolve_coalesced, splice_blend_edge,
@@ -359,13 +360,53 @@ pub enum FilletQuality {
     High,
 }
 
+/// What a fillet call actually did — the faces it built, the edges they
+/// round, and every requested edge it did not round with the reason.
+///
+/// `built_edges` is derived from the surgery's own edge → blend-face map,
+/// never from the request: an edge is listed iff a blend face was built
+/// for it. Ids are the ids the caller passed (an edge the kernel healed
+/// into a longer co-curve edge before blending is reported under the
+/// caller's id). Edges a `Tangent`/`Smooth`/`All` propagation pulled in and
+/// built are appended after the requested ones.
+///
+/// For an explicit list (`graceful_corner_skip == false`) `skipped_edges`
+/// never names a requested edge: such a list either builds every requested
+/// edge or is refused with [`BlendFailure::EdgesNotBuildable`]. It can name
+/// an edge propagation pulled in and could not build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilletReport {
+    /// Blend faces created (roll faces, then corner patches).
+    pub faces: Vec<FaceId>,
+    /// Edges a blend face was built for.
+    pub built_edges: Vec<EdgeId>,
+    /// Requested (or propagated) edges that were not built, with reasons.
+    pub skipped_edges: Vec<super::diagnostics::SkippedBlendEdge>,
+}
+
 /// Apply fillet to edges
+///
+/// Returns the blend faces. Callers that must tell an agent which edges
+/// were rounded — the api-server's `/api/geometry/fillet` endpoint — use
+/// [`fillet_edges_reported`], which returns the same call's
+/// [`FilletReport`].
 pub fn fillet_edges(
     model: &mut BRepModel,
     solid_id: SolidId,
     edges: Vec<EdgeId>,
     options: FilletOptions,
 ) -> OperationResult<Vec<FaceId>> {
+    fillet_edges_reported(model, solid_id, edges, options).map(|r| r.faces)
+}
+
+/// [`fillet_edges`], returning the full [`FilletReport`]: the faces, the
+/// edges actually built and the edges skipped with their reasons.
+pub fn fillet_edges_reported(
+    model: &mut BRepModel,
+    solid_id: SolidId,
+    edges: Vec<EdgeId>,
+    options: FilletOptions,
+) -> OperationResult<FilletReport> {
     // All or nothing: a refused fillet leaves the model exactly as it was.
     // The healing pass below (and any partial surgery) changes topology
     // before the blend can refuse; left in place, that change is in the live
@@ -387,22 +428,44 @@ fn fillet_edges_unguarded(
     solid_id: SolidId,
     mut edges: Vec<EdgeId>,
     options: FilletOptions,
-) -> OperationResult<Vec<FaceId>> {
+) -> OperationResult<FilletReport> {
     // Heal over-split topology before blending: a boolean can split one smooth
     // curve (e.g. a drilled hole's rim circle) into several co-curve arcs joined
     // at 2-valent smooth vertices, which the per-edge blend surgery cannot
     // coordinate. Coalescing them back to the canonical single edge lets the
     // existing (closed-)rim blend handle it; the selection is remapped onto the
     // survivors. No-op on already-canonical topology.
+    //
+    // `caller_ids` maps each working (post-coalesce) id back to the id(s) the
+    // caller passed, so the report and every refusal name the caller's edges.
+    let mut caller_ids: HashMap<EdgeId, Vec<EdgeId>> = HashMap::new();
     let coalesced = coalesce_smooth_cocurve_chains(model, solid_id);
-    if !coalesced.is_empty() {
+    {
         let mut seen = HashSet::new();
-        edges = edges
-            .into_iter()
-            .map(|e| resolve_coalesced(&coalesced, e))
-            .filter(|&e| seen.insert(e))
-            .collect();
+        let mut working = Vec::with_capacity(edges.len());
+        for e in edges {
+            let r = if coalesced.is_empty() {
+                e
+            } else {
+                resolve_coalesced(&coalesced, e)
+            };
+            let ids = caller_ids.entry(r).or_default();
+            if !ids.contains(&e) {
+                ids.push(e);
+            }
+            if seen.insert(r) {
+                working.push(r);
+            }
+        }
+        edges = working;
     }
+    // The requested edges in working ids, in request order — the set the
+    // "never report an edge it did not build" contract is checked against.
+    let requested: Vec<EdgeId> = edges.clone();
+    let explicit = !options.graceful_corner_skip;
+    // Edges this call will not build, with reasons (working ids). Under the
+    // explicit contract every entry naming a REQUESTED edge is a refusal.
+    let mut skipped: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
 
     // AUDIT 2026-09-03 — the chord → radius seam. Runs FIRST, before
     // any pre-filter, gate, graph build or surgery, so that from this
@@ -445,6 +508,11 @@ fn fillet_edges_unguarded(
                 kept,
                 edges.len(),
             );
+            skipped.extend(
+                unmeasurable
+                    .iter()
+                    .map(|&e| (e, BlendEdgeSkipReason::ChordUnmeasurable)),
+            );
             edges.retain(|e| !unmeasurable.contains(e));
         }
     }
@@ -466,7 +534,7 @@ fn fillet_edges_unguarded(
     // dropped. The EXPLICIT-`edge_ids` contract (`graceful_corner_skip ==
     // false`) is untouched: it still honest-refuses via the pre-flight.
     if options.graceful_corner_skip && edges.len() > 1 {
-        let (keep, skipped) = retain_all_mode_synthesizable_edges(
+        let (keep, skipped_corners) = retain_all_mode_synthesizable_edges(
             model,
             solid_id,
             &edges,
@@ -477,7 +545,7 @@ fn fillet_edges_unguarded(
                 // Nothing is roundable — refuse cleanly (transactionally: the
                 // model is untouched here) with a typed reason naming an
                 // offending corner rather than a surgery crash.
-                let (vertex, kind) = skipped
+                let (vertex, kind) = skipped_corners
                     .first()
                     .copied()
                     .unwrap_or((0, BlendVertexKind::Cliff));
@@ -493,11 +561,29 @@ fn fillet_edges_unguarded(
                 target: "geometry_engine::blend",
                 "fillet (all-edges): skipping {} corner(s) whose patch synthesis is \
                  unimplemented — {:?}; rounding {} of {} candidate edge(s)",
-                skipped.len(),
-                skipped,
+                skipped_corners.len(),
+                skipped_corners,
                 keep.len(),
                 edges.len(),
             );
+            for &e in edges.iter().filter(|e| !keep.contains(e)) {
+                // Name the skipped corner at one of this edge's endpoints;
+                // an edge with no such corner was dropped because the
+                // blend graph does not accept it (seam / open boundary).
+                let corner = model.edges.get(e).and_then(|ed| {
+                    skipped_corners
+                        .iter()
+                        .find(|(v, _)| *v == ed.start_vertex || *v == ed.end_vertex)
+                        .copied()
+                });
+                let reason = match corner {
+                    Some((vertex, corner)) => {
+                        BlendEdgeSkipReason::UnsupportedCorner { vertex, corner }
+                    }
+                    None => BlendEdgeSkipReason::NotFilletable,
+                };
+                skipped.push((e, reason));
+            }
             edges.retain(|e| keep.contains(e));
         }
     }
@@ -549,6 +635,16 @@ fn fillet_edges_unguarded(
                 kept,
                 edges.len(),
             );
+            for &e in &over_height {
+                skipped.push((
+                    e,
+                    BlendEdgeSkipReason::RimHeightExceeded {
+                        radius: edge_representative_radius(&options, &chord_radii, e),
+                        available_height: plane_cylinder_rim_available_height(model, e)
+                            .unwrap_or(0.0),
+                    },
+                ));
+            }
             edges.retain(|e| !over_height.contains(e));
         }
     }
@@ -601,6 +697,14 @@ fn fillet_edges_unguarded(
                 kept,
                 edges.len(),
             );
+            for &e in &overrun {
+                skipped.push((
+                    e,
+                    BlendEdgeSkipReason::BoreRimOverrun {
+                        radius: edge_representative_radius(&options, &chord_radii, e),
+                    },
+                ));
+            }
             edges.retain(|e| !overrun.contains(e));
         }
     }
@@ -725,10 +829,10 @@ fn fillet_edges_unguarded(
         // `Solid::blended_vertices` so the CF-α pre-flight gate can
         // detect shared-corner cross-kind conflicts in subsequent
         // blend calls.
-        let input_edge_endpoints: Vec<VertexId> = edges
+        let input_edge_endpoints: Vec<(EdgeId, VertexId)> = edges
             .iter()
-            .filter_map(|&eid| model.edges.get(eid))
-            .flat_map(|e| [e.start_vertex, e.end_vertex])
+            .filter_map(|&eid| model.edges.get(eid).map(|e| (eid, e)))
+            .flat_map(|(eid, e)| [(eid, e.start_vertex), (eid, e.end_vertex)])
             .collect();
 
         // CF-β.5.2-B — capture each opt-in partial-mixed corner's
@@ -780,6 +884,7 @@ fn fillet_edges_unguarded(
         // first concrete per-edge reason is surfaced (single-edge contract).
         let mut feasible: Vec<EdgeId> = Vec::with_capacity(edges.len());
         let mut first_reject: Option<OperationError> = None;
+        let mut preflight_rejects: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
         for &edge_id in &edges {
             let radii_to_check: Vec<f64> = match &options.fillet_type {
                 FilletType::Constant(r) => vec![*r],
@@ -839,13 +944,35 @@ fn fillet_edges_unguarded(
                 // `NaN > min_neighbour` are both false), so refuse it
                 // here rather than letting it reach surface assembly.
                 if !radius.is_finite() {
-                    first_reject.get_or_insert(OperationError::InvalidRadius(radius));
+                    let e = OperationError::InvalidRadius(radius);
+                    preflight_rejects.push((
+                        edge_id,
+                        BlendEdgeSkipReason::Refused {
+                            detail: e.to_string(),
+                        },
+                    ));
+                    first_reject.get_or_insert(e);
                     edge_ok = false;
                     break;
                 }
                 if let Err(e) =
                     validate_fillet_parameters(model, edge_id, radius, &options.common.tolerance)
                 {
+                    let reason = match &e {
+                        OperationError::InvalidRadius(r) if *r > 0.0 => {
+                            let neighbour =
+                                shortest_neighbour_edge(model, edge_id, &options.common.tolerance);
+                            BlendEdgeSkipReason::RadiusExceedsNeighbour {
+                                radius: *r,
+                                neighbour_edge: neighbour.map(|(n, _)| n),
+                                neighbour_length: neighbour.map(|(_, len)| len),
+                            }
+                        }
+                        other => BlendEdgeSkipReason::Refused {
+                            detail: other.to_string(),
+                        },
+                    };
+                    preflight_rejects.push((edge_id, reason));
                     first_reject.get_or_insert(e);
                     edge_ok = false;
                     break;
@@ -855,23 +982,29 @@ fn fillet_edges_unguarded(
                 feasible.push(edge_id);
             }
         }
+        if feasible.is_empty() && explicit && edges.len() > 1 {
+            // An explicit list of several edges, none buildable: name every
+            // one with its reason, not just the first refusal.
+            return Err(edges_not_buildable(
+                &requested,
+                &caller_ids,
+                preflight_rejects,
+            ));
+        }
         if feasible.is_empty() {
+            // Nothing in the selection is buildable: the single-edge
+            // contract surfaces the first concrete per-edge refusal.
             return Err(first_reject.unwrap_or_else(|| {
                 OperationError::InvalidGeometry(
                     "fillet: no blendable edges in the selection".to_string(),
                 )
             }));
         }
-        if feasible.len() < edges.len() {
-            tracing::debug!(
-                target: "geometry_engine::blend",
-                "fillet: dropped {} edge(s) whose radius overran the available corner room; \
-                 blending {} of {} requested",
-                edges.len() - feasible.len(),
-                feasible.len(),
-                edges.len(),
-            );
-        }
+        // Some, not all, of the list is buildable. These edges are never
+        // dropped silently: an explicit list is refused below (before any
+        // surgery) naming each of them; the round-what-it-can mode builds
+        // the rest and returns them as skipped.
+        skipped.extend(preflight_rejects);
         edges = feasible;
 
         // Get radius value(s)
@@ -1093,6 +1226,27 @@ fn fillet_edges_unguarded(
         // a seam edge's missing dihedral is not misread as a `Cliff` that would
         // spuriously drop the real rim edges around it.
         let filletable: HashSet<EdgeId> = blend_graph.edges.keys().copied().collect();
+        // Selected edges the graph refused (seam / open boundary: no
+        // dihedral). They are not built, so they are named, and taken out
+        // of the selection so no surgery is attempted on them.
+        {
+            let not_filletable: Vec<EdgeId> = selected_edges
+                .iter()
+                .copied()
+                .filter(|e| !filletable.contains(e))
+                .collect();
+            if !not_filletable.is_empty() {
+                // A propagated edge that is not on this solid (an orphan of a
+                // consumed operand) is not this fillet's business; the
+                // grounded filter below drops it as before.
+                for &e in &not_filletable {
+                    if requested.contains(&e) || get_adjacent_faces(model, solid_id, e).is_ok() {
+                        skipped.push((e, BlendEdgeSkipReason::NotFilletable));
+                    }
+                }
+                selected_edges.retain(|e| filletable.contains(e));
+            }
+        }
         let retained = retain_synthesizable_corner_edges(
             model,
             &filletable,
@@ -1120,18 +1274,20 @@ fn fillet_edges_unguarded(
                     },
                 )));
             }
-            tracing::debug!(
-                target: "geometry_engine::blend",
-                "fillet: dropped {} edge(s) incident to unsupported (Mixed / Cliff / \
-                 non-apex-degree) corners; rounding {} of {} filletable",
-                filletable.len() - retained.len(),
-                retained.len(),
-                filletable.len(),
-            );
-            // Keep non-filletable selected edges as-is (build re-drops them
-            // consistently); drop only the problematic filletable ones.
+            // Name every dropped edge with the corner that dropped it.
             let keep_filletable: HashSet<EdgeId> = retained.iter().copied().collect();
-            selected_edges.retain(|e| keep_filletable.contains(e) || !filletable.contains(e));
+            let mut dropped: Vec<EdgeId> = selected_edges
+                .iter()
+                .copied()
+                .filter(|e| filletable.contains(e) && !keep_filletable.contains(e))
+                .collect();
+            dropped.sort_unstable();
+            for e in dropped {
+                let (vertex, corner) =
+                    unsupported_corner_of_edge(model, e, &filletable, &exempt_vertices);
+                skipped.push((e, BlendEdgeSkipReason::UnsupportedCorner { vertex, corner }));
+            }
+            selected_edges.retain(|e| keep_filletable.contains(e));
             let blend_selection: Vec<(EdgeId, BlendRadius)> = selected_edges
                 .iter()
                 .map(|&eid| {
@@ -1227,6 +1383,27 @@ fn fillet_edges_unguarded(
             if let Ok(faces) = get_adjacent_faces(model, solid_id, e) {
                 edge_face_map.insert(e, faces);
                 grounded_edges.push(e);
+            } else if requested.contains(&e) {
+                // A REQUESTED edge off this solid is named; a propagated
+                // orphan (see above) is not this call's edge at all.
+                skipped.push((e, BlendEdgeSkipReason::NotOnSolid));
+            }
+        }
+
+        // THE EXPLICIT CONTRACT. Every requested edge either reaches the
+        // surgery below or is named here, and an explicit list that cannot
+        // build every requested edge is refused — typed, every edge with its
+        // reason, before any surgery (the enclosing rollback and the entry
+        // snapshot leave the model as it was). Only the round-what-it-can
+        // mode goes on to build a subset, and it returns the rest as skipped.
+        if explicit {
+            let refused: Vec<(EdgeId, BlendEdgeSkipReason)> = skipped
+                .iter()
+                .filter(|(e, _)| requested.contains(e))
+                .cloned()
+                .collect();
+            if !refused.is_empty() {
+                return Err(edges_not_buildable(&requested, &caller_ids, refused));
             }
         }
         if grounded_edges.is_empty() {
@@ -1370,6 +1547,40 @@ fn fillet_edges_unguarded(
             validate_filleted_solid(model, solid_id)?;
         }
 
+        // What was BUILT is read off the surgery's own edge → blend-face
+        // map, never off the request. A requested edge that reached this
+        // point without a blend face is a silent drop by some path above;
+        // the explicit contract refuses it (rolling everything back), the
+        // round-what-it-can mode reports it.
+        let built: HashSet<EdgeId> = edge_to_face.keys().copied().collect();
+        {
+            let named: HashSet<EdgeId> = skipped.iter().map(|(e, _)| *e).collect();
+            let unbuilt: Vec<(EdgeId, BlendEdgeSkipReason)> = requested
+                .iter()
+                .copied()
+                .filter(|e| !built.contains(e) && !named.contains(e))
+                .map(|e| (e, BlendEdgeSkipReason::NotBuilt))
+                .collect();
+            if explicit && !unbuilt.is_empty() {
+                return Err(edges_not_buildable(&requested, &caller_ids, unbuilt));
+            }
+            skipped.extend(unbuilt);
+        }
+        // Requested edges that were built, in request order (working ids):
+        // the recorded event's inputs, so a replay asks for exactly the
+        // edges this call rounded.
+        let built_requested: Vec<EdgeId> = input_edges_for_record
+            .iter()
+            .copied()
+            .filter(|e| built.contains(e))
+            .collect();
+        let built_requested_pids: Vec<serde_json::Value> = input_edges_for_record
+            .iter()
+            .zip(input_edge_pids_for_record.iter())
+            .filter(|(e, _)| built.contains(e))
+            .map(|(_, p)| p.clone())
+            .collect();
+
         // CF-α: populate the per-solid blend registry. Edges are
         // recorded by their pre-surgery IDs (they no longer exist in
         // `model.edges` — `splice_blend_edge` destroyed them — but
@@ -1385,13 +1596,19 @@ fn fillet_edges_unguarded(
             let mut seen: HashSet<VertexId> = HashSet::new();
             input_edge_endpoints
                 .iter()
-                .copied()
+                .filter(|(eid, _)| built.contains(eid))
+                .map(|&(_, vid)| vid)
                 .filter(|vid| seen.insert(*vid))
                 .filter(|vid| model.vertices.get(*vid).is_some())
                 .collect()
         };
         if let Some(solid) = model.solids.get_mut(solid_id) {
-            for &eid in &input_edges_for_record {
+            // Only edges a blend face was built for: recording a skipped
+            // edge here made a retry fail "conflicting blend" and made
+            // `select_edge` call a sharp edge blended.
+            let mut built_sorted: Vec<EdgeId> = built.iter().copied().collect();
+            built_sorted.sort_unstable();
+            for eid in built_sorted {
                 solid.record_blended_edge(eid, BlendKind::Fillet);
             }
             for vid in surviving_endpoints {
@@ -1470,6 +1687,33 @@ fn fillet_edges_unguarded(
             FilletType::Constant(r) => *r,
             _ => options.radius,
         };
+        // The report, in the caller's edge ids.
+        let report_skipped = to_caller_skips(&caller_ids, &skipped);
+        let report_built: Vec<EdgeId> = {
+            let mut out: Vec<EdgeId> = Vec::new();
+            for &e in &requested {
+                if built.contains(&e) {
+                    for &c in caller_ids.get(&e).map(Vec::as_slice).unwrap_or(&[e]) {
+                        if !out.contains(&c) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+            let mut extra: Vec<EdgeId> = built
+                .iter()
+                .copied()
+                .filter(|e| !requested.contains(e))
+                .collect();
+            extra.sort_unstable();
+            out.extend(extra);
+            out
+        };
+        // `inputs` / `edge_pids` name the edges this call BUILT (a skipped
+        // edge is not an input of the geometry it produced, and replaying it
+        // would ask the kernel for work it never did). `propagation` and
+        // `graceful_corner_skip` are recorded so replay re-runs the same
+        // call; `skipped_edges` keeps the call's honest account in the log.
         model.record_operation(
             crate::operations::recorder::RecordedOperation::new("fillet_edges")
                 .with_parameters(serde_json::json!({
@@ -1477,14 +1721,17 @@ fn fillet_edges_unguarded(
                     "fillet_type": format!("{:?}", options.fillet_type),
                     "radius": applied_radius,
                     "propagation": format!("{:?}", options.propagation),
+                    "graceful_corner_skip": options.graceful_corner_skip,
                     "preserve_edges": options.preserve_edges,
                     "quality": format!("{:?}", options.quality),
                     "pending_mixed_kind_corners": pending_after_call,
                     "partial_corner_vertices": partial_corner_vertices_payload,
-                    "edge_pids": input_edge_pids_for_record,
+                    "edge_pids": built_requested_pids,
+                    "skipped_edges": serde_json::to_value(&report_skipped)
+                        .unwrap_or(serde_json::Value::Null),
                 }))
                 .with_input_solids([solid_id as u64])
-                .with_input_edges(input_edges_for_record.iter().map(|&e| e as u64))
+                .with_input_edges(built_requested.iter().map(|&e| e as u64))
                 .with_output_solids([solid_id as u64])
                 .with_output_faces(fillet_faces.iter().map(|&f| f as u64)),
         );
@@ -1498,8 +1745,116 @@ fn fillet_edges_unguarded(
             solid.invalidate_mass_props_cache();
         }
 
-        Ok(fillet_faces)
+        Ok(FilletReport {
+            faces: fillet_faces,
+            built_edges: report_built,
+            skipped_edges: report_skipped,
+        })
     })
+}
+
+/// Translate working-id skips into the caller's edge ids (an edge healed
+/// into a co-curve survivor is reported under every id the caller used
+/// for it), keeping the first reason per edge, in first-seen order.
+fn to_caller_skips(
+    caller_ids: &HashMap<EdgeId, Vec<EdgeId>>,
+    skipped: &[(EdgeId, BlendEdgeSkipReason)],
+) -> Vec<SkippedBlendEdge> {
+    let mut out: Vec<SkippedBlendEdge> = Vec::new();
+    for (e, reason) in skipped {
+        let ids: &[EdgeId] = caller_ids
+            .get(e)
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(e));
+        for &c in ids {
+            if !out.iter().any(|s| s.edge == c) {
+                out.push(SkippedBlendEdge {
+                    edge: c,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The explicit-list refusal: every requested edge in `unbuildable`, named
+/// in the caller's ids, in request order.
+fn edges_not_buildable(
+    requested: &[EdgeId],
+    caller_ids: &HashMap<EdgeId, Vec<EdgeId>>,
+    mut unbuildable: Vec<(EdgeId, BlendEdgeSkipReason)>,
+) -> OperationError {
+    unbuildable.sort_by_key(|(e, _)| requested.iter().position(|r| r == e));
+    OperationError::BlendFailed(Box::new(BlendFailure::EdgesNotBuildable {
+        edges: to_caller_skips(caller_ids, &unbuildable),
+    }))
+}
+
+/// The corner that made the fixpoint drop `edge`: the first endpoint (in
+/// start, end order) whose incident edges in `universe` classify as a corner
+/// fillet cannot synthesize. When neither endpoint fails on the full
+/// universe (the edge fell to a cascade — a neighbour's drop demoted its
+/// corner), the start vertex's classification is reported.
+fn unsupported_corner_of_edge(
+    model: &BRepModel,
+    edge: EdgeId,
+    universe: &HashSet<EdgeId>,
+    exempt: &HashSet<VertexId>,
+) -> (VertexId, BlendVertexKind) {
+    let incidence = incident_edges_by_vertex(model, universe);
+    let Some(ed) = model.edges.get(edge) else {
+        return (0, BlendVertexKind::Cliff);
+    };
+    let classify = |v: VertexId| -> Option<BlendVertexKind> {
+        incidence
+            .get(&v)
+            .map(|inc| blend_graph::classify_vertex_kind(model, inc))
+    };
+    for v in [ed.start_vertex, ed.end_vertex] {
+        if exempt.contains(&v) {
+            continue;
+        }
+        if let (Some(kind), Some(inc)) = (classify(v), incidence.get(&v)) {
+            if inc.len() >= 2 && !is_synthesizable_corner(kind, inc.len()) {
+                return (v, kind);
+            }
+        }
+    }
+    (
+        ed.start_vertex,
+        classify(ed.start_vertex).unwrap_or(BlendVertexKind::Cliff),
+    )
+}
+
+/// The shortest edge sharing an endpoint with `edge_id`, and its length —
+/// the neighbour room `validate_fillet_parameters` bounds a radius by.
+fn shortest_neighbour_edge(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    tolerance: &Tolerance,
+) -> Option<(EdgeId, f64)> {
+    let edge = model.edges.get(edge_id)?;
+    let (start_v, end_v) = (edge.start_vertex, edge.end_vertex);
+    let mut best: Option<(EdgeId, f64)> = None;
+    for (other_id, other) in model.edges.iter() {
+        if other_id == edge_id {
+            continue;
+        }
+        let shares_endpoint = other.start_vertex == start_v
+            || other.start_vertex == end_v
+            || other.end_vertex == start_v
+            || other.end_vertex == end_v;
+        if !shares_endpoint {
+            continue;
+        }
+        if let Ok(len) = other.compute_arc_length(&model.curves, *tolerance) {
+            if best.map_or(true, |(_, b)| len < b) {
+                best = Some((other_id, len));
+            }
+        }
+    }
+    best
 }
 
 /// The chord length this fillet type asks for on `edge_id`, or `None`
@@ -10616,10 +10971,11 @@ fn validate_fillet_parameters(
     }
 
     // Get edge
-    let edge = model
-        .edges
-        .get(edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?;
+    if model.edges.get(edge_id).is_none() {
+        return Err(OperationError::InvalidGeometry(
+            "Edge not found".to_string(),
+        ));
+    }
 
     // A fillet radius is bounded by the PERPENDICULAR room on the two
     // adjacent faces, NOT by the filleted edge's own length. The rolling
@@ -10635,28 +10991,9 @@ fn validate_fillet_parameters(
     // overrun the shortest neighbour. (For a cube every neighbour equals the
     // edge length, recovering a sensible bound; for a slab the long
     // neighbours correctly permit a radius far exceeding the short edge.)
-    let start_v = edge.start_vertex;
-    let end_v = edge.end_vertex;
-    let mut min_neighbor = f64::INFINITY;
-    let mut min_neighbor_id: Option<EdgeId> = None;
-    for (other_id, other) in model.edges.iter() {
-        if other_id == edge_id {
-            continue;
-        }
-        let shares_endpoint = other.start_vertex == start_v
-            || other.start_vertex == end_v
-            || other.end_vertex == start_v
-            || other.end_vertex == end_v;
-        if !shares_endpoint {
-            continue;
-        }
-        if let Ok(len) = other.compute_arc_length(&model.curves, *tolerance) {
-            if len < min_neighbor {
-                min_neighbor = len;
-                min_neighbor_id = Some(other_id);
-            }
-        }
-    }
+    let shortest = shortest_neighbour_edge(model, edge_id, tolerance);
+    let min_neighbor = shortest.map_or(f64::INFINITY, |(_, len)| len);
+    let min_neighbor_id: Option<EdgeId> = shortest.map(|(id, _)| id);
 
     // `min_neighbor` is INFINITY only for an isolated edge with no
     // neighbours — a degenerate fixture, not a real solid feature; such an

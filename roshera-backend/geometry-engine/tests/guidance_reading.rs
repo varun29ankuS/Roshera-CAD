@@ -361,17 +361,38 @@ fn blends_and_slivers_are_never_unseen() {
 
 /// `coverage_report` over the four standard views reads the same as it did
 /// before it was rebuilt on `faces_visible_from` (captured 2026-12-04 on
-/// this fixture).
+/// this fixture) — except face 20, the block's -X side. No standard view
+/// faces it; the old, non-watertight raster edge test let it paint pixels
+/// along an edge it is seen edge-on across, and it was reported "seen" from
+/// one view (with a single-view note). With the watertight edge test (NIST
+/// CTC 01 finding f) it is, correctly, unseen.
 #[test]
 fn coverage_report_is_unchanged() {
     let (m, s) = block_with_bottom_pocket();
     let r = coverage_report(&m, s, &TessellationParams::default()).expect("report");
-    assert_eq!(r.total_faces, 11);
-    assert_eq!(r.seen_faces, vec![17, 19, 20, 21]);
-    assert_eq!(r.unseen_faces, vec![12, 13, 14, 15, 16, 18, 22]);
-    assert_eq!(r.single_view_faces, vec![20]);
-    assert!((r.coverage_fraction - 4.0 / 11.0).abs() < 1e-12);
-    assert_eq!(r.notes.len(), 2, "{:?}", r.notes);
+    // Face 20 is the block's -X side: no standard view faces it, the top and
+    // front views see it edge-on.
+    let f20 = m.faces.get(20).expect("face 20");
+    let outward = m
+        .surfaces
+        .get(f20.surface_id)
+        .and_then(|s| {
+            s.as_any()
+                .downcast_ref::<geometry_engine::primitives::surface::Plane>()
+                .map(|p| p.normal * f20.orientation.sign())
+        })
+        .expect("face 20 is planar");
+    assert!(outward.x < -0.999, "face 20 faces -X: {outward:?}");
+    assert_eq!(r.total_faces, 11, "{r:?}");
+    assert_eq!(r.seen_faces, vec![17, 19, 21], "{r:?}");
+    assert_eq!(
+        r.unseen_faces,
+        vec![12, 13, 14, 15, 16, 18, 20, 22],
+        "{r:?}"
+    );
+    assert!(r.single_view_faces.is_empty(), "{r:?}");
+    assert!((r.coverage_fraction - 3.0 / 11.0).abs() < 1e-12, "{r:?}");
+    assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
 }
 
 /// What has not been said is listed: with the function recorded, the

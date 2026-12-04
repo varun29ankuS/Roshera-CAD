@@ -781,6 +781,132 @@ async fn fillet_oversize_radius_routes_to_blend_failed_400() {
     );
 }
 
+/// The NIST CTC 01 pentagon — (0,0),(100,0),(100,80),(90,90),(0,90), 50
+/// thick — seeded straight into the live model, with its five vertical
+/// edges in profile order.
+async fn seed_pentagon_prism(state: &AppState) -> (Uuid, Vec<EdgeId>) {
+    use geometry_engine::math::{Point3, Tolerance, Vector3};
+    use geometry_engine::operations::extrude::{extrude_polygon, ExtrudeOptions};
+    let corners = [
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 80.0),
+        (90.0, 90.0),
+        (0.0, 90.0),
+    ];
+    let mut model_guard = state.model.write().await;
+    let model: &mut BRepModel = &mut *model_guard;
+    let pts: Vec<Point3> = corners
+        .iter()
+        .map(|&(x, y)| Point3::new(x, y, 0.0))
+        .collect();
+    let opts = ExtrudeOptions {
+        direction: Vector3::Z,
+        distance: 50.0,
+        ..ExtrudeOptions::default()
+    };
+    let solid_id = extrude_polygon(model, &pts, opts, Tolerance::default()).expect("prism");
+    let mut vertical = Vec::new();
+    for &(x, y) in &corners {
+        let on = |p: [f64; 3]| (p[0] - x).abs() < 1e-6 && (p[1] - y).abs() < 1e-6;
+        let found: Vec<EdgeId> = model
+            .edges
+            .iter()
+            .filter(|(_, e)| {
+                let a = model.vertices.get(e.start_vertex).map(|v| v.position);
+                let b = model.vertices.get(e.end_vertex).map(|v| v.position);
+                matches!((a, b), (Some(a), Some(b)) if on(a) && on(b))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(found.len(), 1, "one vertical edge at ({x},{y})");
+        vertical.push(found[0]);
+    }
+    drop(model_guard);
+    let uuid = Uuid::new_v4();
+    state.register_id_mapping(uuid, solid_id);
+    (uuid, vertical)
+}
+
+/// NIST CTC 01 defect (d) through the live router: the fillet endpoint
+/// never reports an edge the kernel did not build. An explicit list with
+/// two unbuildable edges is a typed 400 naming both; the all-edges mode
+/// answers 200 with `filleted_edges` read off the kernel's report (the
+/// three built edges, not the five requested) and the two skipped edges
+/// with their reasons.
+#[tokio::test]
+async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
+    let state = make_test_state().await;
+    let (uuid, edges) = seed_pentagon_prism(&state).await;
+
+    let (status, body) = dispatch(
+        &state,
+        fillet_post(json!({ "object": uuid.to_string(), "edges": edges, "radius": 20.0 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "explicit list refused; body = {body}"
+    );
+    assert_eq!(body["error_code"], "blend_failed");
+    let failure = &body["details"]["failure"];
+    assert_eq!(failure["type"], "EdgesNotBuildable", "failure = {failure}");
+    let named: Vec<u64> = failure["edges"]
+        .as_array()
+        .expect("edges array")
+        .iter()
+        .filter_map(|s| s["edge"].as_u64())
+        .collect();
+    assert_eq!(
+        named,
+        vec![edges[2] as u64, edges[3] as u64],
+        "failure = {failure}"
+    );
+    assert_eq!(
+        failure["edges"][0]["reason"]["kind"],
+        "radius_exceeds_neighbour"
+    );
+
+    let (status, body) = dispatch(
+        &state,
+        fillet_post(json!({
+            "object": uuid.to_string(),
+            "edges": edges,
+            "radius": 20.0,
+            "all_edges": true,
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "round-what-it-can succeeds; body = {body}"
+    );
+    let built: Vec<u64> = body["filleted_edges"]
+        .as_array()
+        .expect("filleted_edges array")
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert_eq!(
+        built,
+        vec![edges[0] as u64, edges[1] as u64, edges[4] as u64],
+        "the echo is what was built, not the request; body = {body}"
+    );
+    let skipped: Vec<u64> = body["skipped_edges"]
+        .as_array()
+        .expect("skipped_edges array")
+        .iter()
+        .filter_map(|s| s["edge"].as_u64())
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![edges[2] as u64, edges[3] as u64],
+        "body = {body}"
+    );
+}
+
 // =====================================================================
 // Tests — payload-validation negative paths through the router
 // =====================================================================

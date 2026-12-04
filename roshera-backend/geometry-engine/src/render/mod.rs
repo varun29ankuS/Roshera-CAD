@@ -620,6 +620,70 @@ pub fn render_solids_with_labels(
 /// blue). Keeps the original `render_mesh_dir` contract for callers that do not
 /// carry per-label colour.
 #[allow(clippy::too_many_arguments)]
+/// One triangle edge's coverage test, made watertight across a shared edge.
+///
+/// The edge function is always evaluated from the edge's lexicographically
+/// smaller endpoint, so the two triangles sharing an edge compute it from the
+/// same operands in the same order and get the SAME bits — only the side
+/// each calls "inside" differs. A pixel centre strictly on one side is in
+/// exactly one of them; one exactly on the edge (`E == 0`) is given to the
+/// triangle lying on the edge's positive side, a tie-break the two cannot
+/// both win. No centre on a shared edge is dropped by both (a crack) or
+/// drawn by both.
+struct CoverageEdge {
+    /// The canonical (smaller) endpoint.
+    s: (f64, f64),
+    /// The other endpoint.
+    t: (f64, f64),
+    /// `+1` when the triangle lies on the canonical edge function's positive
+    /// side, `-1` when on its negative side.
+    side: f64,
+}
+
+impl CoverageEdge {
+    /// The edge `p → q` of a triangle whose signed doubled area has sign
+    /// `area_sign`.
+    fn new(p: (f64, f64), q: (f64, f64), area_sign: f64) -> Self {
+        let p_first = p.0 < q.0 || (p.0 == q.0 && p.1 <= q.1);
+        let (s, t, traversal) = if p_first { (p, q, 1.0) } else { (q, p, -1.0) };
+        Self {
+            s,
+            t,
+            side: area_sign * traversal,
+        }
+    }
+
+    fn covers(&self, x: f64, y: f64) -> bool {
+        let e = (self.t.0 - self.s.0) * (y - self.s.1) - (self.t.1 - self.s.1) * (x - self.s.0);
+        let v = self.side * e;
+        v > 0.0 || (e == 0.0 && self.side > 0.0)
+    }
+}
+
+/// A screen triangle's watertight coverage test: the three
+/// [`CoverageEdge`]s of a non-degenerate triangle `a, b, c` (pixel space).
+struct TriangleCoverage {
+    edges: [CoverageEdge; 3],
+}
+
+impl TriangleCoverage {
+    fn new(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> Self {
+        let s = ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).signum();
+        Self {
+            edges: [
+                CoverageEdge::new(a, b, s),
+                CoverageEdge::new(b, c, s),
+                CoverageEdge::new(c, a, s),
+            ],
+        }
+    }
+
+    /// Is the point `(x, y)` (a pixel centre) drawn by this triangle?
+    fn covers(&self, x: f64, y: f64) -> bool {
+        self.edges.iter().all(|e| e.covers(x, y))
+    }
+}
+
 pub(crate) fn render_mesh_dir(
     mesh: &TriangleMesh,
     dir: Vector3,
@@ -859,19 +923,27 @@ fn render_mesh_dir_marks(
         let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as usize;
         let max_y = (a.1.max(b.1).max(c.1).ceil() as usize).min(opts.height.saturating_sub(1));
         let inv_area = 1.0 / area2;
+        let coverage = TriangleCoverage::new((a.0, a.1), (b.0, b.1), (c.0, c.1));
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
                 let pxc = x as f64 + 0.5;
                 let pyc = y as f64 + 0.5;
-                // Barycentric weights via edge functions (signed, then
-                // normalized by the signed area so winding cancels).
+                // Coverage is decided by the WATERTIGHT edge test (see
+                // `CoverageEdge`): a pixel centre on an edge two triangles
+                // share is drawn by exactly one of them. The old test —
+                // normalized barycentrics, the third weight by subtraction —
+                // could round a shared-edge centre negative for BOTH
+                // triangles, and the pixel showed whatever lay behind: a
+                // FaceIds render leaked hidden faces through the crack.
+                if !coverage.covers(pxc, pyc) {
+                    continue;
+                }
+                // Barycentric weights (signed, normalized by the signed area
+                // so winding cancels) — used only to interpolate depth.
                 let w0 = ((b.0 - pxc) * (c.1 - pyc) - (b.1 - pyc) * (c.0 - pxc)) * inv_area;
                 let w1 = ((c.0 - pxc) * (a.1 - pyc) - (c.1 - pyc) * (a.0 - pxc)) * inv_area;
                 let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
                 let depth = w0 * a.2 + w1 * b.2 + w2 * c.2;
                 let idx = y * opts.width + x;
                 if depth < zbuf[idx] {
@@ -1047,4 +1119,63 @@ fn render_mesh_dir_marks(
         open_edges,
         nonmanifold_edges,
     })
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::TriangleCoverage;
+
+    /// The rasterizer's coverage test is watertight across a shared edge:
+    /// for two triangles on opposite sides of one edge — the second listing
+    /// the edge's vertices the other way round, as a mesh does — every point
+    /// on or beside the edge is drawn by EXACTLY one of them. Points are
+    /// taken as `a + t·(b − a)`, which floating point puts within an ulp of
+    /// the line: the old normalized-barycentric test (third weight by
+    /// subtraction) rounded many of them out of BOTH triangles — the crack a
+    /// FaceIds render leaked hidden faces through — or into both.
+    ///
+    /// Mutation proof: put the old test back in `TriangleCoverage::covers`
+    /// (`w0, w1 ≥ 0` normalized, `w2 = 1 − w0 − w1 ≥ 0`) and this fails with
+    /// 10,529 cracks and 24,339 double covers.
+    #[test]
+    fn a_shared_edge_is_drawn_by_exactly_one_triangle() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let (mut cracks, mut doubles) = (0usize, 0usize);
+        for _ in 0..400 {
+            let a = (rnd() * 300.0, rnd() * 300.0);
+            let b = (rnd() * 300.0, rnd() * 300.0);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            if dx.hypot(dy) < 5.0 {
+                continue;
+            }
+            // Apexes on either side of the edge.
+            let (nx, ny) = (-dy, dx);
+            let mid = (a.0 + 0.5 * dx, a.1 + 0.5 * dy);
+            let k = 0.2 + rnd();
+            let c1 = (mid.0 + k * nx, mid.1 + k * ny);
+            let c2 = (mid.0 - k * nx, mid.1 - k * ny);
+            let t1 = TriangleCoverage::new(a, b, c1);
+            let t2 = TriangleCoverage::new(b, a, c2);
+            for i in 1..200 {
+                let t = 0.05 + 0.9 * (i as f64) / 200.0;
+                let p = (a.0 + t * dx, a.1 + t * dy);
+                match (t1.covers(p.0, p.1), t2.covers(p.0, p.1)) {
+                    (false, false) => cracks += 1,
+                    (true, true) => doubles += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            (cracks, doubles),
+            (0, 0),
+            "points on a shared edge drawn by neither triangle (cracks) or by both"
+        );
+    }
 }

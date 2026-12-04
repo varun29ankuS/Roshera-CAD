@@ -38,6 +38,21 @@ function stepHaltReason(p: any, noun: "base" | "part"): string {
   return `could not be certified, so the batch stopped here — ${perceptionField(p)}`;
 }
 
+/**
+ * The fillet result's account of the work, read off the server's answer —
+ * `filleted_edges` is the kernel's report of the edges a blend face was built
+ * for, `skipped_edges` the edges it did not round with each typed reason.
+ * Never the request: echoing the edge_ids sent made a skipped edge look
+ * rounded (NIST CTC 01, defect d). A server that states no report gets
+ * `null`, not a guess.
+ */
+export function filletEcho(r: any): { filleted_edges: number[] | null; skipped_edges: unknown[] } {
+  return {
+    filleted_edges: Array.isArray(r?.filleted_edges) ? r.filleted_edges : null,
+    skipped_edges: Array.isArray(r?.skipped_edges) ? r.skipped_edges : [],
+  };
+}
+
 export function registerModifyTools(server: ToolHost) {
   server.tool(
     "delete_part",
@@ -111,9 +126,12 @@ export function registerModifyTools(server: ToolHost) {
 
   server.tool(
     "fillet_edges",
-    "ROUND (fillet) edges with a constant radius. Identity-preserving. OMIT " +
-      "edge_ids to blend ALL edges (over-radius/seam edges are skipped rather " +
-      "than refusing the whole op). Check the returned verdict before trusting it.",
+    "ROUND (fillet) edges with a constant radius. Identity-preserving. With " +
+      "edge_ids, every listed edge is rounded or the call is refused naming each " +
+      "edge it cannot build and why. OMIT edge_ids to blend ALL edges: edges it " +
+      "cannot build are skipped, not refused, and come back in skipped_edges with " +
+      "reasons. filleted_edges lists only the edges actually rounded. Check the " +
+      "returned verdict before trusting it.",
     {
       part_id: z.number().int().describe(PART_ID_DOC),
       radius: z.number().positive().describe("fillet radius (mm)"),
@@ -146,7 +164,11 @@ export function registerModifyTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? object, // identity-preserving: same uuid
             part_id: id,
-            filleted_edges: edges,
+            // What the kernel BUILT, from its own report — never the request.
+            // An explicit list that cannot build every edge is refused by the
+            // kernel naming each edge; the ALL-edges mode returns the edges it
+            // could not round, each with its reason, in skipped_edges.
+            ...filletEcho(r),
             all_edges: allEdges,
             triangles: r?.stats?.triangle_count ?? null,
             placement: id !== null ? await placement(id) : null,

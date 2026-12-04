@@ -77,12 +77,14 @@ use geometry_engine::operations::{
     boolean::{boolean_operation, BooleanOp, BooleanOptions},
     chamfer::{chamfer_edges, ChamferOptions, ChamferType},
     deep_clone::deep_clone_solid,
+    diagnostics::BlendFailure,
     extrude::{extrude_face, ExtrudeOptions},
-    fillet::{fillet_edges, FilletOptions, FilletType},
+    fillet::{fillet_edges, FilletOptions, FilletType, PropagationMode},
     loft::{loft_profiles, LoftOptions, LoftType},
     revolve::{revolve_face, RevolveOptions},
     sweep::{sweep_profile, SweepOptions, SweepQuality, SweepType},
     transform::{mirror, transform_edges, transform_faces, transform_solid, TransformOptions},
+    OperationError,
 };
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::face::FaceId;
@@ -1995,13 +1997,59 @@ fn dispatch_generic(
             let radius = parse_fillet_constant_radius(inner)
                 .or_else(|| inner.get("radius").and_then(|v| v.as_f64()))
                 .unwrap_or(1.0);
+            // Re-run the SAME call: the recorded propagation (a `Debug`
+            // string — `None` / `Tangent` / `Smooth` / `All`) and the
+            // recorded round-what-it-can mode. Replaying with the default
+            // `Tangent` widened an API call recorded with `None` onto
+            // tangent neighbours the original never touched, so the replay
+            // was refused and an undo silently dropped the fillet. An event
+            // recorded before these keys existed keeps the old defaults.
+            let propagation =
+                parse_fillet_propagation(inner).ok_or_else(|| ReplayError::InvalidParameters {
+                    kind: kind.to_string(),
+                    reason: format!(
+                        "unknown propagation {:?}",
+                        inner.get("propagation").cloned().unwrap_or(Value::Null)
+                    ),
+                })?;
+            let graceful_corner_skip = inner
+                .get("graceful_corner_skip")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let options = FilletOptions {
                 fillet_type: FilletType::Constant(radius),
                 radius,
+                propagation,
+                graceful_corner_skip,
                 ..FilletOptions::default()
             };
-            let _faces =
-                fillet_edges(model, solid, edge_ids, options).map_err(|e| kernel_err(kind, &e))?;
+            // An event recorded before fillets reported what they built (no
+            // `skipped_edges` key) lists every REQUESTED edge as an input, and
+            // the kernel of that day dropped the unbuildable ones silently.
+            // Today an explicit list with such an edge is refused, naming it;
+            // for those old events only, the replay rebuilds what the original
+            // call built — the same list minus exactly the edges the kernel
+            // names — so a document recorded then still opens as it was.
+            let legacy_unreported = inner.get("skipped_edges").is_none();
+            match fillet_edges(model, solid, edge_ids.clone(), options.clone()) {
+                Ok(_) => {}
+                Err(OperationError::BlendFailed(failure)) if legacy_unreported => {
+                    let BlendFailure::EdgesNotBuildable { edges: unbuilt } = failure.as_ref()
+                    else {
+                        return Err(kernel_err(kind, &OperationError::BlendFailed(failure)));
+                    };
+                    let rest: Vec<EdgeId> = edge_ids
+                        .iter()
+                        .copied()
+                        .filter(|e| !unbuilt.iter().any(|s| s.edge == *e))
+                        .collect();
+                    if rest.is_empty() {
+                        return Err(kernel_err(kind, &OperationError::BlendFailed(failure)));
+                    }
+                    fillet_edges(model, solid, rest, options).map_err(|e| kernel_err(kind, &e))?;
+                }
+                Err(e) => return Err(kernel_err(kind, &e)),
+            }
             // Fillet outputs are face IDs; downstream replay does not
             // currently reference fillet faces by recorded ID, so we
             // leave the remap untouched here.
@@ -3008,6 +3056,23 @@ fn parse_fillet_constant_radius(params: &Value) -> Option<f64> {
     inner.trim().parse::<f64>().ok()
 }
 
+/// The recorded fillet propagation (`format!("{:?}", options.propagation)`).
+/// Absent — an event recorded before the key existed — is the kernel default
+/// the original call ran with (`Tangent`); an unrecognised string is `None`
+/// (the caller refuses the event rather than guessing).
+fn parse_fillet_propagation(params: &Value) -> Option<PropagationMode> {
+    match params.get("propagation") {
+        None | Some(Value::Null) => Some(FilletOptions::default().propagation),
+        Some(v) => match v.as_str()? {
+            "None" => Some(PropagationMode::None),
+            "Tangent" => Some(PropagationMode::Tangent),
+            "Smooth" => Some(PropagationMode::Smooth),
+            "All" => Some(PropagationMode::All),
+            _ => None,
+        },
+    }
+}
+
 /// Recover a `SweepType` from its Debug-formatted string. Sweep records
 /// use `format!("{:?}", options.sweep_type)` because `SweepOptions`
 /// carries non-`Serialize` callback fields and cannot round-trip through
@@ -3435,6 +3500,148 @@ mod tests {
     use crate::types::{Author, EventId, EventMetadata};
     use chrono::Utc;
     use uuid::Uuid;
+
+    /// The NIST CTC 01 pentagon (0,0),(100,0),(100,80),(90,90),(0,90), 50
+    /// thick, built straight in the kernel; returns the model, the solid and
+    /// its five vertical edges in profile order. R20 fits the three right-
+    /// angle corners and not the two at the ends of the 14.1 mm side.
+    fn ctc01_pentagon() -> (BRepModel, SolidId, Vec<EdgeId>) {
+        use geometry_engine::math::Tolerance;
+        use geometry_engine::operations::extrude::extrude_polygon;
+        let corners = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 80.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+        ];
+        let mut m = BRepModel::new();
+        let pts: Vec<Point3> = corners
+            .iter()
+            .map(|&(x, y)| Point3::new(x, y, 0.0))
+            .collect();
+        let s = extrude_polygon(
+            &mut m,
+            &pts,
+            ExtrudeOptions {
+                direction: Vector3::Z,
+                distance: 50.0,
+                ..ExtrudeOptions::default()
+            },
+            Tolerance::default(),
+        )
+        .expect("prism");
+        let mut vertical = Vec::new();
+        for &(x, y) in &corners {
+            let on = |p: [f64; 3]| (p[0] - x).abs() < 1e-6 && (p[1] - y).abs() < 1e-6;
+            let hit: Vec<EdgeId> = m
+                .edges
+                .iter()
+                .filter(|(_, e)| {
+                    let a = m.vertices.get(e.start_vertex).map(|v| v.position);
+                    let b = m.vertices.get(e.end_vertex).map(|v| v.position);
+                    matches!((a, b), (Some(a), Some(b)) if on(a) && on(b))
+                })
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(hit.len(), 1);
+            vertical.push(hit[0]);
+        }
+        (m, s, vertical)
+    }
+
+    fn ctc01_fillet_event(solid: SolidId, edges: &[EdgeId], extra: Value) -> TimelineEvent {
+        let mut params = serde_json::json!({
+            "solid_id": solid,
+            "fillet_type": "Constant(20.0)",
+            "radius": 20.0,
+            "propagation": "None",
+        });
+        if let (Some(p), Some(x)) = (params.as_object_mut(), extra.as_object()) {
+            for (k, v) in x {
+                p.insert(k.clone(), v.clone());
+            }
+        }
+        let mut inputs = vec![format!("solid:{solid}")];
+        inputs.extend(edges.iter().map(|e| format!("edge:{e}")));
+        mk_event(
+            "fillet_edges",
+            serde_json::json!({ "params": params, "inputs": inputs, "outputs": [format!("solid:{solid}")] }),
+        )
+    }
+
+    /// An event recorded BEFORE fillets reported what they built lists every
+    /// requested edge, and that kernel built only the buildable ones. Its
+    /// replay rebuilds exactly that: the three R20 corners, not a refusal.
+    /// Mutation proof: delete the legacy branch in the `fillet_edges` arm and
+    /// this event is refused (`EdgesNotBuildable`), quarantining the document.
+    #[test]
+    fn a_legacy_fillet_event_replays_the_edges_its_kernel_built() {
+        let (mut m, s, edges) = ctc01_pentagon();
+        let before = m.calculate_solid_volume(s).expect("volume");
+        let ev = ctc01_fillet_event(s, &edges, serde_json::json!({}));
+        apply_event(
+            &mut m,
+            &mut AssemblyStore::default(),
+            &ev,
+            &mut HashMap::new(),
+        )
+        .expect("the legacy event replays what it built");
+        let loss = 3.0 * 400.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 50.0;
+        let after = m.calculate_solid_volume(s).expect("volume");
+        assert!(
+            (after - (before - loss)).abs() < 1e-3 * before,
+            "three R20 corners: {after} vs {}",
+            before - loss
+        );
+    }
+
+    /// A REPORTED event (it carries `skipped_edges`) names only built edges;
+    /// one that names an edge the kernel cannot build is refused, never
+    /// quietly reduced. And the recorded propagation is read: a value the
+    /// arm does not know is refused, typed, rather than replaced by the
+    /// kernel default (mutation: ignore the key, and the bogus value
+    /// replays).
+    #[test]
+    fn a_reported_fillet_event_is_held_to_its_edges_and_its_propagation() {
+        let (mut m, s, edges) = ctc01_pentagon();
+        let ev = ctc01_fillet_event(s, &edges, serde_json::json!({ "skipped_edges": [] }));
+        let err = apply_event(
+            &mut m,
+            &mut AssemblyStore::default(),
+            &ev,
+            &mut HashMap::new(),
+        )
+        .expect_err("an unbuildable edge in a reported event is refused");
+        assert!(err.to_string().contains("cannot be built"), "{err}");
+
+        let (mut m, s, edges) = ctc01_pentagon();
+        let ev = ctc01_fillet_event(
+            s,
+            &[edges[0]],
+            serde_json::json!({ "skipped_edges": [], "propagation": "Sideways" }),
+        );
+        let err = apply_event(
+            &mut m,
+            &mut AssemblyStore::default(),
+            &ev,
+            &mut HashMap::new(),
+        )
+        .expect_err("an unknown propagation is refused");
+        assert!(
+            matches!(err, ReplayError::InvalidParameters { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            parse_fillet_propagation(&serde_json::json!({ "propagation": "None" })),
+            Some(PropagationMode::None)
+        );
+        assert_eq!(
+            parse_fillet_propagation(&serde_json::json!({})),
+            Some(PropagationMode::Tangent),
+            "an event recorded before the key existed ran with the default"
+        );
+    }
 
     fn mk_event(kind: &str, params: Value) -> TimelineEvent {
         TimelineEvent {
@@ -5910,19 +6117,20 @@ mod tests {
                     .map(|kind| vec![kind.to_string()])
                     .unwrap_or_default()
             }),
-            // `RecordedOperation::new(kind)` in the drawing policy's
-            // approvals: the values of its `*_EVENT` consts (approval.* and
-            // policy.*). All dotted audit records (no B-Rep arm, never a
-            // size: `dimension_drive::is_audit_kind`), excluded exactly like
-            // the dotted kinds above.
-            ("api-server/src/policy/approvals.rs", "kind", |code| {
-                code.split("_EVENT: &str = \"")
-                    .skip(1)
-                    .filter_map(|rest| rest.split('"').next())
-                    .filter(|kind| !kind.contains('.'))
-                    .map(str::to_string)
-                    .collect()
-            }),
+            // `RecordedOperation::new(LAYOUT_UPDATE_EVENT)` in the dimension
+            // verbs (imported bare from `geometry_engine::drawing`): the SAME
+            // dotted layout-update kind as the `hands` site above, replayed by
+            // `drawing_history`, no B-Rep arm.
+            (
+                "api-server/src/drawing_dimensions.rs",
+                "LAYOUT_UPDATE_EVENT",
+                |_code| {
+                    Some(geometry_engine::drawing::LAYOUT_UPDATE_EVENT)
+                        .filter(|kind| !kind.contains('.'))
+                        .map(|kind| vec![kind.to_string()])
+                        .unwrap_or_default()
+                },
+            ),
             // `RecordedOperation::new(timeline_engine::replay::DRAWING_SET_SHEET_KIND)`:
             // the sheet route records this crate's own sheet-pin kind, a
             // dotted drawing event (replayed by `drawing_history`, no B-Rep

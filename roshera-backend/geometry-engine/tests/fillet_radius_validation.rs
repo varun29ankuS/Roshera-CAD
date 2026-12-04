@@ -206,10 +206,19 @@ fn multi_edge_call_rejected_if_any_edge_violates_bound() {
     };
     let err = fillet_edges(&mut model, solid, vec![e1, e2], bad_opts)
         .expect_err("over-radius constant fillet must fail validation");
-    assert!(
-        matches!(err, OperationError::InvalidRadius(_)),
-        "expected InvalidRadius; got {err:?}"
-    );
+    // An explicit list of several edges names EVERY unbuildable edge with
+    // its reason (NIST CTC 01, defect d) — not just the first refusal, which
+    // as a bare `InvalidRadius(5)` named no edge at all.
+    match &err {
+        OperationError::BlendFailed(f) => match f.as_ref() {
+            geometry_engine::operations::diagnostics::BlendFailure::EdgesNotBuildable { edges } => {
+                let named: Vec<EdgeId> = edges.iter().map(|s| s.edge).collect();
+                assert_eq!(named, vec![e1, e2], "both edges are named; got {err:?}");
+            }
+            other => panic!("expected EdgesNotBuildable; got {other:?}"),
+        },
+        other => panic!("expected EdgesNotBuildable; got {other:?}"),
+    }
     assert_eq!(
         model.faces.len(),
         face_count_before,

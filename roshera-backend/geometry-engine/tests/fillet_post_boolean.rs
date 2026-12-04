@@ -117,6 +117,11 @@ fn fillet_all_on_holed_block_is_sound() {
         "holed block must be sound BEFORE filleting"
     );
 
+    // "Fillet ALL edges" is the round-what-it-can request (the MCP sends it
+    // with `all_edges: true`): the bore wall's seam has no corner to round and
+    // is skipped, reported. As an EXPLICIT list the seam is refused, named —
+    // this test used to pass the explicit list and rely on the seam being
+    // dropped silently (NIST CTC 01, defect d).
     let edges = all_edges(&m, block);
     let faces = fillet_edges(
         &mut m,
@@ -125,6 +130,7 @@ fn fillet_all_on_holed_block_is_sound() {
         FilletOptions {
             fillet_type: FilletType::Constant(2.0),
             radius: 2.0,
+            graceful_corner_skip: true,
             ..Default::default()
         },
     )

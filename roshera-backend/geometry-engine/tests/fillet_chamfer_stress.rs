@@ -708,7 +708,13 @@ fn blends_on_non_box_solids() {
     }
 
     let counts = table.render("BLENDS on NON-BOX solids");
-    gate(&counts, "BLENDS on NON-BOX solids", 1);
+    // 2 since 2026-12-04: 5e passes an EXPLICIT list of every straight edge of
+    // the box∪box union, and twelve of them end at corners fillet cannot patch
+    // (`Mixed`, and convex corners left at an unsupported degree). The kernel
+    // used to drop those twelve silently, round the rest and
+    // answer "ok" (NIST CTC 01, defect d); it now refuses the list, naming
+    // each edge and its corner. (The cone chamfer is the other refusal.)
+    gate(&counts, "BLENDS on NON-BOX solids", 2);
 }
 
 // ===========================================================================

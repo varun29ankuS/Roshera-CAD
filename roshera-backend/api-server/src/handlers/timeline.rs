@@ -407,6 +407,16 @@ async fn replay_undo_redo(
     let prepared = prepare_branch_replay(state, branch_id, limit as usize)
         .await
         .map_err(UndoReplayError::Refused)?;
+    // An undo/redo never commits a rebuild that skipped work: refused
+    // before the head moves, so the live model and the head stay as they
+    // were.
+    if let Some((sequence, reason)) = prepared.geometry_skips.first() {
+        return Err(UndoReplayError::Refused(ReplayRefusal::EventsSkipped {
+            branch: branch_id,
+            skipped: prepared.geometry_skips.len(),
+            first: Some((*sequence, reason.clone())),
+        }));
+    }
     let prepared_at = started.elapsed();
     #[cfg(test)]
     replay_race_hook::pause(session_uuid).await;
@@ -602,6 +612,17 @@ pub enum ReplayRefusal {
         read_at: u64,
         now: u64,
     },
+    /// The rebuild skipped events: the history replays to a model that is
+    /// missing work the history records (NIST CTC 01: an undo came back with
+    /// 18 events applied and 12 skipped, and the four fillets were gone).
+    /// Committing that model would drop work silently, so nothing is swapped.
+    /// Counts GEOMETRY events only (failed, or a lost reference); `first` is
+    /// the first one's `(sequence, reason)`.
+    EventsSkipped {
+        branch: BranchId,
+        skipped: usize,
+        first: Option<(u64, String)>,
+    },
     /// The history could not be read (no session position, unknown branch).
     Unavailable(String),
 }
@@ -610,15 +631,15 @@ impl std::fmt::Display for ReplayRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReplayRefusal::Boundary { boundary, .. } => write!(f, "{}", boundary.reason),
-            ReplayRefusal::HistoryMoved { .. } | ReplayRefusal::Unavailable(_) => {
-                match self.typed_parts() {
-                    Some((_, _, _, reason)) => write!(f, "{reason}"),
-                    None => match self {
-                        ReplayRefusal::Unavailable(e) => write!(f, "{e}"),
-                        _ => Ok(()),
-                    },
-                }
-            }
+            ReplayRefusal::HistoryMoved { .. }
+            | ReplayRefusal::EventsSkipped { .. }
+            | ReplayRefusal::Unavailable(_) => match self.typed_parts() {
+                Some((_, _, _, reason)) => write!(f, "{reason}"),
+                None => match self {
+                    ReplayRefusal::Unavailable(e) => write!(f, "{e}"),
+                    _ => Ok(()),
+                },
+            },
         }
     }
 }
@@ -649,6 +670,27 @@ impl ReplayRefusal {
                         "not swapped in; retrying reads the history as it now is"
                     ),
                     read_at, now
+                ),
+            )),
+            ReplayRefusal::EventsSkipped {
+                branch,
+                skipped,
+                first,
+            } => Some((
+                *branch,
+                first.as_ref().map(|(seq, _)| *seq),
+                "events_skipped".to_string(),
+                format!(
+                    concat!(
+                        "the rebuild skipped {} geometry event(s) the history records{}, ",
+                        "so it is not the model the history describes and was not swapped ",
+                        "in; the live model and the history are unchanged"
+                    ),
+                    skipped,
+                    first
+                        .as_ref()
+                        .map(|(seq, why)| format!(" (first: step {seq}: {why})"))
+                        .unwrap_or_default()
                 ),
             )),
             ReplayRefusal::Unavailable(_) => None,
@@ -712,6 +754,10 @@ struct PreparedReplay {
     model: BRepModel,
     /// The replay's outcome.
     outcome: ReplayOutcome,
+    /// `(sequence, reason)` of every GEOMETRY event the rebuild skipped
+    /// (failed, or lost a reference) — work the history records and the
+    /// rebuilt model lacks. Non-geometry stale records are not listed.
+    geometry_skips: Vec<(u64, String)>,
     /// The history's events past the replayed prefix (an undo cursor).
     skipped: Vec<TimelineEvent>,
     /// The timeline's next sequence number when the history was read. The
@@ -756,13 +802,29 @@ async fn prepare_branch_replay(
     // replay and reattaches it before returning.
     // Through the frame cache: the frames before the first changed event are
     // reused, so an undo/redo/mould reconcile re-shoots only the suffix.
-    let (mut model, outcome, _frames) = state.frames.replay(&events);
+    let (mut model, outcome, _frames, verdicts) = state.frames.replay_reporting(&events);
+    // The geometry work the rebuild did NOT do: every event that failed or
+    // lost a reference. A `Stale` verdict is a non-geometry document event
+    // with no B-Rep replay arm (a drawing record): the geometry is unaffected,
+    // so it is not dropped work.
+    let geometry_skips: Vec<(u64, String)> = verdicts
+        .into_iter()
+        .filter_map(|(seq, v)| match v {
+            timeline_engine::frames::StepVerdict::Failed(why) => Some((seq, why)),
+            timeline_engine::frames::StepVerdict::Dangling(entity) => {
+                Some((seq, format!("a reference no longer resolves: {entity}")))
+            }
+            timeline_engine::frames::StepVerdict::Ok
+            | timeline_engine::frames::StepVerdict::Stale(_) => None,
+        })
+        .collect();
     let recorder: Arc<dyn OperationRecorder> = state.timeline_recorder.clone();
     model.attach_recorder(Some(recorder));
     Ok(PreparedReplay {
         branch,
         model,
         outcome,
+        geometry_skips,
         skipped,
         read_at,
     })
@@ -789,6 +851,7 @@ async fn commit_prepared_replay(
         branch,
         model,
         outcome,
+        geometry_skips: _,
         skipped,
         read_at: _,
     } = prepared;
@@ -5784,7 +5847,9 @@ async fn finish_undo_redo(
                 return Err(err);
             }
             Err(UndoReplayError::Refused(
-                refusal @ (ReplayRefusal::Boundary { .. } | ReplayRefusal::HistoryMoved { .. }),
+                refusal @ (ReplayRefusal::Boundary { .. }
+                | ReplayRefusal::HistoryMoved { .. }
+                | ReplayRefusal::EventsSkipped { .. }),
             )) => {
                 let (branch, sequence, kind, reason) = refusal.typed_parts().unwrap_or((
                     before_branch,
@@ -7146,6 +7211,86 @@ mod undo_redo_entities_affected_tests {
             first.starts_with("solid:"),
             "entities_affected must render the kernel ref (\"solid:<n>\"), not a bare \
              UUID; got {first:?}"
+        );
+    }
+
+    /// NIST CTC 01 defect (e): an undo whose rebuild SKIPS an event of the
+    /// history is refused, typed, and commits nothing. Here the history holds
+    /// an event replay cannot run (a raw `/api/timeline/record` primitive);
+    /// undoing the box made after it would rebuild a model missing that
+    /// event's work. Before the fix the rebuild was swapped in anyway and the
+    /// undo answered success.
+    ///
+    /// Mutation proof: drop the `events_skipped > 0` refusal in
+    /// `replay_undo_redo` and the undo answers `success: true`.
+    #[tokio::test]
+    async fn an_undo_whose_rebuild_skips_an_event_is_refused_and_commits_nothing() {
+        let state = make_test_state().await;
+        let (status, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/box",
+                json!({ "width": 10.0, "depth": 10.0, "height": 10.0 }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "first box; body = {body}");
+        let _ = state.timeline_recorder.settle().await;
+        let recording_session = uuid::Uuid::new_v4().to_string();
+        {
+            let timeline = state.timeline.write().await;
+            let head = timeline
+                .applied_count(&timeline_engine::BranchId::main())
+                .expect("applied head");
+            timeline
+                .update_session_position(
+                    timeline_engine::SessionId::new(recording_session.clone()),
+                    timeline_engine::BranchId::main(),
+                    head,
+                )
+                .expect("seed the recording session at the head");
+        }
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let (status, body) = dispatch(
+            &state,
+            post(
+                "/api/timeline/record",
+                json!({
+                    "session_id": recording_session,
+                    "operation": {
+                        "type": "CreatePrimitive",
+                        "primitive_type": "box",
+                        "parameters": {"width": 1.0, "depth": 1.0, "height": 1.0},
+                    },
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw record; body = {body}");
+        let (status, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/box",
+                json!({ "width": 20.0, "depth": 20.0, "height": 20.0 }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "second box; body = {body}");
+        let solids_before = state.model.read().await.solids.len();
+
+        let (status, resp) = dispatch(
+            &state,
+            post("/api/timeline/undo", json!({ "session_id": session_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body = {resp}");
+        assert_eq!(resp["success"], false, "the undo is refused; body = {resp}");
+        assert_eq!(resp["error_code"], "branch_replay_refused", "body = {resp}");
+        assert_eq!(resp["details"]["kind"], "events_skipped", "body = {resp}");
+        assert_eq!(
+            state.model.read().await.solids.len(),
+            solids_before,
+            "nothing was committed"
         );
     }
 }

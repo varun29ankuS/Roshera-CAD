@@ -2911,6 +2911,28 @@ fn parse_seam_continuity(
     }
 }
 
+/// The fillet response's account of the work: every edge a blend face was
+/// built for (in call order, deduplicated) and every skipped edge with its
+/// typed reason, merged across the endpoint's kernel calls.
+fn fillet_report_echo(
+    reports: &[geometry_engine::operations::fillet::FilletReport],
+) -> (Vec<u32>, serde_json::Value) {
+    let mut built: Vec<u32> = Vec::new();
+    let mut skipped: Vec<&geometry_engine::operations::diagnostics::SkippedBlendEdge> = Vec::new();
+    for r in reports {
+        for &e in &r.built_edges {
+            if !built.contains(&e) {
+                built.push(e);
+            }
+        }
+        skipped.extend(r.skipped_edges.iter());
+    }
+    // An edge a later call built is not skipped.
+    skipped.retain(|s| !built.contains(&s.edge));
+    let skipped = serde_json::to_value(&skipped).unwrap_or(serde_json::Value::Array(Vec::new()));
+    (built, skipped)
+}
+
 async fn fillet_edges_endpoint(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -2918,7 +2940,8 @@ async fn fillet_edges_endpoint(
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::operations::fillet::{
-        fillet_edges as kernel_fillet, FilletOptions, FilletType, PropagationMode,
+        fillet_edges_reported as kernel_fillet, FilletOptions, FilletReport, FilletType,
+        PropagationMode,
     };
     use geometry_engine::primitives::edge::EdgeId;
     use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
@@ -3088,11 +3111,15 @@ async fn fillet_edges_endpoint(
     // `FilletType` `!Send`; it is now `Arc<… + Send + Sync>`, so the
     // ordering is a design choice rather than a trait-bound
     // requirement.)
-    {
+    // Every kernel call's report: the edges it BUILT and the edges it
+    // skipped with reasons. The response echoes these — never the request —
+    // so an agent sees exactly the work done.
+    let reports: Vec<FilletReport> = {
         let mut model = model_handle.write().await;
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
             ack_unsound,
-            || -> Result<(), ApiError> {
+            || -> Result<Vec<FilletReport>, ApiError> {
+                let mut reports: Vec<FilletReport> = Vec::new();
                 if radii_parsed.per_edge_overrides.is_some() {
                     // F5-β.5.9 — Mixed{default, overrides} → PerEdgeProfile.
                     // The expansion fills every edge in `edges` with either
@@ -3122,8 +3149,10 @@ async fn fillet_edges_endpoint(
                         graceful_corner_skip,
                         ..FilletOptions::default()
                     };
-                    kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                        .map_err(ApiError::from)?;
+                    reports.push(
+                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
+                            .map_err(ApiError::from)?,
+                    );
                 } else if radii_parsed.uniform_constant {
                     let opts = FilletOptions {
                         fillet_type: radii_parsed.to_fillet_type(0),
@@ -3133,8 +3162,10 @@ async fn fillet_edges_endpoint(
                         graceful_corner_skip,
                         ..FilletOptions::default()
                     };
-                    kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                        .map_err(ApiError::from)?;
+                    reports.push(
+                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
+                            .map_err(ApiError::from)?,
+                    );
                 } else if radii_parsed.all_constant {
                     // F5-β.5.3 — distinct per-edge constants in one atomic
                     // call. `to_per_edge_constant_map` returns `Some` iff
@@ -3160,8 +3191,10 @@ async fn fillet_edges_endpoint(
                         graceful_corner_skip,
                         ..FilletOptions::default()
                     };
-                    kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                        .map_err(ApiError::from)?;
+                    reports.push(
+                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
+                            .map_err(ApiError::from)?,
+                    );
                 } else {
                     // Per-edge variable-profile loop. The opt-in vector is
                     // cloned per iteration: at each kernel call the same
@@ -3177,14 +3210,17 @@ async fn fillet_edges_endpoint(
                             graceful_corner_skip,
                             ..FilletOptions::default()
                         };
-                        kernel_fillet(&mut model, solid_id, vec![edge_id], opts)
-                            .map_err(ApiError::from)?;
+                        reports.push(
+                            kernel_fillet(&mut model, solid_id, vec![edge_id], opts)
+                                .map_err(ApiError::from)?,
+                        );
                     }
                 }
-                Ok(())
+                Ok(reports)
             },
-        )?;
+        )?
     };
+    let (filleted_edges, skipped_edges) = fillet_report_echo(&reports);
 
     // Bind for the downstream broadcast block — the canonical per-edge
     // wire echo and uniform flag remain readable below.
@@ -3294,6 +3330,10 @@ async fn fillet_edges_endpoint(
         "solid_id": solid_id,
         "perception": perception,
         "consumed": [],
+        // What the kernel BUILT — read off its own report, never the
+        // request — and what it skipped with each reason.
+        "filleted_edges": filleted_edges,
+        "skipped_edges": skipped_edges,
         "object": {
             "id":         result_id_str,
             "name":       display_name,

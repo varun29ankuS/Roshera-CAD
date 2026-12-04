@@ -526,6 +526,21 @@ pub enum BlendFailure {
         /// Specific geometric obstruction.
         reason: String,
     },
+    /// An EXPLICIT edge list (`graceful_corner_skip == false`) contains
+    /// edges the kernel cannot build. The whole call is refused — the
+    /// model is unchanged — and every unbuildable edge is named with its
+    /// own reason. A fillet never reports an edge it did not build: the
+    /// historical behaviour dropped these edges silently, rounded the
+    /// rest and answered "ok".
+    ///
+    /// Recovery: remove the named edges from the list (or reduce the
+    /// radius they overrun), or opt into the round-what-it-can mode,
+    /// which builds the rest and returns these edges as skipped.
+    EdgesNotBuildable {
+        /// Every requested edge that cannot be built, with its reason,
+        /// in request order.
+        edges: Vec<SkippedBlendEdge>,
+    },
     /// Catch-all for irreducible failures not yet classified. The
     /// `detail` string is freeform; when a recurring `detail` pattern
     /// emerges in production telemetry, promote it to a structured
@@ -535,6 +550,116 @@ pub enum BlendFailure {
         /// Human-readable detail.
         detail: String,
     },
+}
+
+/// One requested blend edge the kernel did not build, and why.
+///
+/// Carried by [`BlendFailure::EdgesNotBuildable`] (an explicit list is
+/// refused) and by the fillet report's skipped list (the round-what-it-
+/// can mode builds the rest). Edge ids are the ids the caller passed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SkippedBlendEdge {
+    /// The edge, as the caller named it.
+    pub edge: EdgeId,
+    /// Why it was not built.
+    pub reason: BlendEdgeSkipReason,
+}
+
+/// Why one requested blend edge was not built.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlendEdgeSkipReason {
+    /// The radius is larger than the shortest edge meeting this one at
+    /// an endpoint, so the blend's tangent line would run off that
+    /// neighbour.
+    RadiusExceedsNeighbour {
+        /// The radius asked for on this edge.
+        radius: f64,
+        /// The shortest neighbouring edge, when one was measured.
+        neighbour_edge: Option<EdgeId>,
+        /// Its length.
+        neighbour_length: Option<f64>,
+    },
+    /// The per-edge pre-flight refused the edge for a reason other than
+    /// neighbour room; `detail` is that refusal verbatim.
+    Refused {
+        /// The refusal's message.
+        detail: String,
+    },
+    /// An endpoint is a corner whose patch the kernel cannot yet
+    /// synthesize for this selection.
+    UnsupportedCorner {
+        /// The corner vertex.
+        vertex: VertexId,
+        /// Its classification.
+        corner: BlendVertexKind,
+    },
+    /// A seam or open-boundary edge: it has no dihedral, so there is no
+    /// corner to roll a ball into.
+    NotFilletable,
+    /// The edge is not on the solid's boundary.
+    NotOnSolid,
+    /// A chord length that does not convert to a radius on this edge
+    /// (tangent-flat or unmeasurable dihedral).
+    ChordUnmeasurable,
+    /// A plane–cylinder rim whose radius reaches the wall's available
+    /// height; the lateral surface would collapse.
+    RimHeightExceeded {
+        /// The radius asked for.
+        radius: f64,
+        /// The wall height available.
+        available_height: f64,
+    },
+    /// A bore rim whose rounded opening would run off the cap face.
+    BoreRimOverrun {
+        /// The radius asked for.
+        radius: f64,
+    },
+    /// The surgery produced no blend face for the edge.
+    NotBuilt,
+}
+
+impl std::fmt::Display for BlendEdgeSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlendEdgeSkipReason::RadiusExceedsNeighbour {
+                radius,
+                neighbour_edge: Some(n),
+                neighbour_length: Some(len),
+            } => write!(
+                f,
+                "radius {radius} is larger than the {len:.3} mm neighbouring edge {n}"
+            ),
+            BlendEdgeSkipReason::RadiusExceedsNeighbour { radius, .. } => {
+                write!(f, "radius {radius} overruns a neighbouring edge")
+            }
+            BlendEdgeSkipReason::Refused { detail } => write!(f, "{detail}"),
+            BlendEdgeSkipReason::UnsupportedCorner { vertex, corner } => write!(
+                f,
+                "its corner at vertex {vertex} ({corner:?}) cannot be patched yet"
+            ),
+            BlendEdgeSkipReason::NotFilletable => {
+                write!(f, "a seam or open-boundary edge has no corner to round")
+            }
+            BlendEdgeSkipReason::NotOnSolid => write!(f, "the edge is not on this solid"),
+            BlendEdgeSkipReason::ChordUnmeasurable => write!(
+                f,
+                "the chord does not convert to a radius on this edge (tangent-flat dihedral)"
+            ),
+            BlendEdgeSkipReason::RimHeightExceeded {
+                radius,
+                available_height,
+            } => write!(
+                f,
+                "radius {radius} reaches the {available_height:.3} mm wall height of this rim"
+            ),
+            BlendEdgeSkipReason::BoreRimOverrun { radius } => write!(
+                f,
+                "radius {radius} would run the rounded bore opening off its cap face"
+            ),
+            BlendEdgeSkipReason::NotBuilt => write!(f, "no blend face was built for it"),
+        }
+    }
 }
 
 // `BlendKind` is defined alongside the per-`Solid` blend registry in
@@ -672,6 +797,22 @@ impl std::fmt::Display for BlendFailure {
                  vertex {vertex}, but the crossing termination is infeasible: {reason}. \
                  Retry with a chamfer distance strictly smaller than the fillet radius"
             ),
+            BlendFailure::EdgesNotBuildable { edges } => {
+                write!(
+                    f,
+                    "{} of the requested edge(s) cannot be built, so nothing was changed:",
+                    edges.len()
+                )?;
+                for (i, s) in edges.iter().enumerate() {
+                    let sep = if i == 0 { " " } else { "; " };
+                    write!(f, "{sep}edge {}: {}", s.edge, s.reason)?;
+                }
+                write!(
+                    f,
+                    ". Remove these edges from the list or reduce the radius, or round all \
+                     edges to build the rest and get these back as skipped"
+                )
+            }
             BlendFailure::TopologyViolation { detail } => {
                 write!(f, "topology violation: {}", detail)
             }
@@ -750,6 +891,11 @@ impl From<BlendFailure> for OperationError {
             // fillet radius or re-order the features — typed
             // BlendFailed, same rationale as AdjacentSameKindBlendScar.
             BlendFailure::FilletCrossingInfeasible { .. } => {
+                OperationError::BlendFailed(Box::new(failure))
+            }
+            // The per-edge list is the whole point of this refusal: the
+            // agent must see which edges and why. Typed, never flattened.
+            BlendFailure::EdgesNotBuildable { .. } => {
                 OperationError::BlendFailed(Box::new(failure))
             }
             BlendFailure::RadiusExceedsCurvature { .. }

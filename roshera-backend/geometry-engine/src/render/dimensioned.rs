@@ -255,13 +255,15 @@ fn up_for(dir: Vector3) -> Vector3 {
 pub(crate) enum Shown {
     /// At least one pixel of the face's colour.
     AnyPixel,
-    /// At least two EDGE-ADJACENT pixels of the face's colour. The raster's
-    /// edge test is not watertight: where two triangles of a nearer face
-    /// share an edge through pixel centres, rounding can leave a pixel in
-    /// neither, and a face BEHIND shows through it -- a lone pixel, or a
-    /// diagonal run of them (found 2026-12-04: a void's floor "seen" through
-    /// the cube's bottom face from below). A face really in view paints
-    /// neighbouring pixels.
+    /// At least two EDGE-ADJACENT pixels of the face's colour. Introduced
+    /// while the raster's edge test was not watertight: where two triangles
+    /// of a nearer face shared an edge through pixel centres, rounding could
+    /// leave a pixel in neither, and a face BEHIND showed through it -- a
+    /// lone pixel, or a diagonal run of them (found 2026-12-04: a void's
+    /// floor "seen" through the cube's bottom face from below). The edge test
+    /// is watertight now (`render::CoverageEdge`), so a shared edge leaves no
+    /// crack; a face really in view still paints neighbouring pixels, so the
+    /// stricter reading stays correct.
     AdjacentPixels,
 }
 
@@ -455,8 +457,9 @@ pub fn coverage_report(
             [d.x, d.y, d.z]
         })
         .collect();
-    // Any pixel, as this report has always counted (a face behind a crack
-    // in a nearer one counts too: see `Shown`).
+    // Any pixel, as this report has always counted. Until the raster's edge
+    // test was made watertight (2026-12-04) a face behind a crack in a nearer
+    // one counted too (see `Shown`); it no longer can.
     let (all_faces, view_count) =
         face_visibility(model, solid_id, &dirs, 512, tessellation, Shown::AnyPixel)?;
 

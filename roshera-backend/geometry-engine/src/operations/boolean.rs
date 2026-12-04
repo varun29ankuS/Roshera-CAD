@@ -13681,12 +13681,232 @@ fn clip_circle_to_cylindrical_face(
         }
     }
 
-    // Angular extent. Full-revolution lateral surfaces preserve the
-    // circle entirely; partial-revolution faces defer to the DCEL.
-    if cyl.angle_limits.is_none() {
-        Ok(CircleClipOutcome::Full)
-    } else {
-        Ok(CircleClipOutcome::NotApplicable)
+    // Angular extent. A full-revolution lateral surface preserves the
+    // circle entirely. A PARTIAL one — the wall an extruded arc makes,
+    // `angle_limits = [a0, a1]` — carries only the arc of the circle that
+    // lies on it. Answering anything wider here is the NIST CTC 01 phantom:
+    // `NotApplicable` paired with a planar `Full` kept the whole 360° circle,
+    // and its half off the wall was imprinted on the planar cap.
+    //
+    // The face's extent is read off its TRIMMING LOOP, not only the
+    // surface's `angle_limits`: a boolean that trims a full cylinder (a
+    // cylinder ∩ box "D-plate", K1 of the CADGenBench 101 run) leaves
+    // partial faces on a surface whose `angle_limits` is still `None`.
+    match cylinder_face_angular_extent(model, face_id, cyl) {
+        FaceAngularExtent::Full => Ok(CircleClipOutcome::Full),
+        FaceAngularExtent::Arc { start, span } => Ok(partial_cylinder_circle_arc(
+            circle,
+            cyl,
+            start,
+            start + span,
+            tolerance,
+        )),
+        // The loop could not be read: fall back on the surface's own trim.
+        FaceAngularExtent::Unknown => match cyl.angle_limits {
+            None => Ok(CircleClipOutcome::Full),
+            Some([a0, a1]) => Ok(partial_cylinder_circle_arc(circle, cyl, a0, a1, tolerance)),
+        },
+    }
+}
+
+/// The angular extent of a cylindrical face about its surface's axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FaceAngularExtent {
+    /// The face goes all the way round.
+    Full,
+    /// The face covers one arc of angles, `[start, start + span]` in the
+    /// cylinder's `u` (measured from `ref_dir` about `axis`).
+    Arc { start: f64, span: f64 },
+    /// The loop could not be read, or it covers several separate arcs.
+    Unknown,
+}
+
+/// Read a cylindrical face's angular extent off its trimming loop(s).
+///
+/// Every boundary edge is sampled (64 steps, each well under π of turn) and
+/// each step's short angular arc about the axis is unioned: an arc edge
+/// covers the angles it sweeps, a line parallel to the axis covers one
+/// angle. The union is exact for the strips booleans and extrusions make,
+/// whatever the surface's own `angle_limits` say — a face going all the way
+/// round (rim circles) covers 2π, a D-plate's curved end covers its arc.
+fn cylinder_face_angular_extent(
+    model: &BRepModel,
+    face_id: FaceId,
+    cyl: &crate::primitives::surface::Cylinder,
+) -> FaceAngularExtent {
+    const STEPS: usize = 64;
+    let tau = std::f64::consts::TAU;
+    let Ok(boundary) = get_face_boundary_edges(model, face_id) else {
+        return FaceAngularExtent::Unknown;
+    };
+    if boundary.is_empty() {
+        return FaceAngularExtent::Unknown;
+    }
+    let y_dir = cyl.axis.cross(&cyl.ref_dir);
+    let angle_of = |p: Point3| -> Option<f64> {
+        let d = p - cyl.origin;
+        let (x, y) = (d.dot(&cyl.ref_dir), d.dot(&y_dir));
+        // A point on the axis has no angle (never on a cylinder face).
+        (x.hypot(y) > 1e-9 * cyl.radius.max(1.0)).then(|| y.atan2(x).rem_euclid(tau))
+    };
+    // Covered arcs, each (start in [0, 2π), length).
+    let mut covered: Vec<(f64, f64)> = Vec::new();
+    for &(edge_id, _) in &boundary {
+        let Some(edge) = model.edges.get(edge_id) else {
+            return FaceAngularExtent::Unknown;
+        };
+        let mut prev: Option<f64> = None;
+        for k in 0..=STEPS {
+            let Ok(p) = edge.evaluate(k as f64 / STEPS as f64, &model.curves) else {
+                return FaceAngularExtent::Unknown;
+            };
+            let Some(a) = angle_of(p) else {
+                return FaceAngularExtent::Unknown;
+            };
+            match prev {
+                None => covered.push((a, 0.0)),
+                Some(b) => {
+                    // The short way from b to a (each step turns < π).
+                    let delta =
+                        (a - b + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+                    if delta >= 0.0 {
+                        covered.push((b, delta));
+                    } else {
+                        covered.push((a, -delta));
+                    }
+                }
+            }
+            prev = Some(a);
+        }
+    }
+    // Union on the circle: sort by start, merge overlaps, then join the
+    // last arc to the first across 2π.
+    covered.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
+    let join = 1e-9;
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, len) in covered {
+        if let Some(last) = merged.last_mut() {
+            let end = last.0 + last.1;
+            if s <= end + join {
+                last.1 = last.1.max(s + len - last.0);
+                continue;
+            }
+        }
+        merged.push((s, len));
+    }
+    if merged.len() > 1 {
+        let (first_s, first_len) = merged[0];
+        if let Some(last) = merged.last_mut() {
+            if last.0 + last.1 >= first_s + tau - join {
+                // The last arc runs over 2π into the first: one arc.
+                last.1 = (first_s + tau + first_len - last.0).max(last.1);
+                merged.remove(0);
+            }
+        }
+    }
+    match merged.as_slice() {
+        [(_, span)] if *span >= tau - 1e-9 => FaceAngularExtent::Full,
+        [(start, span)] => FaceAngularExtent::Arc {
+            start: *start,
+            span: *span,
+        },
+        _ => FaceAngularExtent::Unknown,
+    }
+}
+
+/// The arc of `circle` (the canonical perpendicular plane-cylinder circle,
+/// already checked coherent with `cyl`) lying on the cylinder's angular trim
+/// `[a0, a1]`, in the circle's INTRINSIC frame — the frame
+/// [`CircleClipOutcome::Arc`] is measured in.
+///
+/// The two frames differ. The cylinder measures `u` from its seam-aligned
+/// `ref_dir` about `axis` (`d(u) = cos u·ref_dir + sin u·(axis × ref_dir)`);
+/// the circle measures from its own `x_axis` about its own normal, which can
+/// point either way along the axis. Each trim end is mapped to a circle angle
+/// through its 3D direction, and the trim's midpoint decides which of the two
+/// arcs between those ends is the trim — so a reversed normal and an arc that
+/// crosses the circle's 0/2π cut are both exact. The sweep is the trim's own
+/// `a1 − a0`.
+fn partial_cylinder_circle_arc(
+    circle: &crate::primitives::curve::Circle,
+    cyl: &crate::primitives::surface::Cylinder,
+    a0: f64,
+    a1: f64,
+    tolerance: &Tolerance,
+) -> CircleClipOutcome {
+    let tau = std::f64::consts::TAU;
+    let span = a1 - a0;
+    let radius = circle.radius();
+    let eps = (tolerance.distance() / radius.max(tolerance.distance())).max(1e-12);
+    if !span.is_finite() || span <= eps {
+        // A degenerate trim: nothing here to keep or to measure against.
+        return CircleClipOutcome::NotApplicable;
+    }
+    if span >= tau - eps {
+        return CircleClipOutcome::Full;
+    }
+    let center = circle.center();
+    let (Ok(p_zero), Ok(p_quarter)) = (circle.evaluate(0.0), circle.evaluate(0.25)) else {
+        return CircleClipOutcome::NotApplicable;
+    };
+    let inv_r = 1.0 / radius;
+    let x_axis = (p_zero.position - center) * inv_r;
+    let y_axis = (p_quarter.position - center) * inv_r;
+    let y_dir = cyl.axis.cross(&cyl.ref_dir);
+    let circle_angle = |u: f64| -> f64 {
+        let d = cyl.ref_dir * u.cos() + y_dir * u.sin();
+        d.dot(&y_axis).atan2(d.dot(&x_axis)).rem_euclid(tau)
+    };
+    let (phi0, phi1, phi_mid) = (
+        circle_angle(a0),
+        circle_angle(a1),
+        circle_angle(0.5 * (a0 + a1)),
+    );
+    // Counter-clockwise (in the circle's frame) from phi0: does the trim's
+    // midpoint come before phi1? Then the circle runs with the cylinder and
+    // the arc starts at phi0; otherwise it runs against it and starts at phi1.
+    let ccw_to_end = (phi1 - phi0).rem_euclid(tau);
+    let ccw_to_mid = (phi_mid - phi0).rem_euclid(tau);
+    let start_angle = if ccw_to_mid < ccw_to_end { phi0 } else { phi1 };
+    CircleClipOutcome::Arc {
+        start_angle,
+        sweep_angle: span,
+    }
+}
+
+/// How two arcs of one circle overlap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ArcOverlap {
+    /// They do not overlap (beyond the angular tolerance).
+    Disjoint,
+    /// One overlapping arc, `(start, sweep)`.
+    One(f64, f64),
+    /// Two disjoint overlapping arcs — not representable as one trimmed
+    /// cutting curve.
+    Two,
+}
+
+/// Intersection of two arcs of one circle, each `(start, sweep)` in the
+/// circle's intrinsic frame with `0 < sweep < 2π`.
+fn intersect_circle_arcs(a: (f64, f64), b: (f64, f64), eps: f64) -> ArcOverlap {
+    let tau = std::f64::consts::TAU;
+    let (sa, wa) = (a.0.rem_euclid(tau), a.1);
+    // B in A-local angles: A = [0, wa]; B starts at d and may wrap, so test
+    // both copies [d, d + wb] and [d − 2π, d + wb − 2π].
+    let d = (b.0 - sa).rem_euclid(tau);
+    let wb = b.1;
+    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    for shift in [0.0, -tau] {
+        let lo = (d + shift).max(0.0);
+        let hi = (d + shift + wb).min(wa);
+        if hi - lo > eps {
+            pieces.push((lo, hi));
+        }
+    }
+    match pieces.as_slice() {
+        [] => ArcOverlap::Disjoint,
+        [(lo, hi)] => ArcOverlap::One(sa + lo, hi - lo),
+        _ => ArcOverlap::Two,
     }
 }
 
@@ -14938,6 +15158,37 @@ fn apply_circle_clip_to_faces(
             if !matches!(sph, CircleClipOutcome::NotApplicable) {
                 clip_b = sph;
             }
+        }
+    }
+
+    // Two arcs — a planar face's trim and a partial cylinder's angular
+    // extent, say — keep only their overlap: the cutting curve must lie on
+    // BOTH faces. Passing the whole circle through here would imprint the
+    // part of it that is on neither.
+    if let (
+        CircleClipOutcome::Arc {
+            start_angle: s_a,
+            sweep_angle: w_a,
+        },
+        CircleClipOutcome::Arc {
+            start_angle: s_b,
+            sweep_angle: w_b,
+        },
+    ) = (&clip_a, &clip_b)
+    {
+        let eps = (tolerance.distance() / circle.radius()).max(1e-12);
+        match intersect_circle_arcs((*s_a, *w_a), (*s_b, *w_b), eps) {
+            ArcOverlap::Disjoint => return Ok(None),
+            ArcOverlap::One(start_angle, sweep_angle) => {
+                clip_a = CircleClipOutcome::Arc {
+                    start_angle,
+                    sweep_angle,
+                };
+                clip_b = CircleClipOutcome::NotApplicable;
+            }
+            // Two separate pieces cannot be one trimmed curve; the
+            // downstream DCEL splitter receives the circle as before.
+            ArcOverlap::Two => return Ok(Some(curve)),
         }
     }
 
@@ -25600,6 +25851,151 @@ must be dropped; a 1·tol band rejects it and lets it double the rim"
         assert!(
             matches!(outcome, CircleClipOutcome::Misses),
             "circle below finite cylinder should be Misses, got {outcome:?}"
+        );
+    }
+
+    /// A box (its +Z cap is the planar face) and, through that cap, the
+    /// right half of an R20 disc extruded 20 each side of it: the half-
+    /// cylinder wall is a PARTIAL cylinder face. Returns the model, the cap,
+    /// the wall and the cap's height.
+    fn half_disc_through_box_cap() -> (BRepModel, FaceId, FaceId, f64) {
+        use crate::operations::extrude::{extrude_profile_regions, ProfileLoop, ProfileRegion};
+        use crate::primitives::surface::Plane;
+        use crate::sketch2d::sketch_topology::{AnalyticLoop, ProfileExtractor, SketchTopology};
+        use crate::sketch2d::{Point2d, Sketch, SketchAnchor, Tolerance2d};
+        let mut model = BRepModel::new();
+        let bx = expect_solid(
+            TopologyBuilder::new(&mut model)
+                .create_box_3d(200.0, 200.0, 10.0)
+                .expect("box"),
+        );
+        let (cap, cap_z) = get_solid_faces(&model, bx)
+            .expect("faces")
+            .into_iter()
+            .filter_map(|f| {
+                let face = model.faces.get(f)?;
+                let p = model
+                    .surfaces
+                    .get(face.surface_id)?
+                    .as_any()
+                    .downcast_ref::<Plane>()?;
+                (p.normal.z.abs() > 0.999).then_some((f, p.origin.z))
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .expect("a Z cap");
+        let sketch = Sketch::new("half-disc".to_string(), SketchAnchor::xy());
+        let lo = sketch.add_point(Point2d::new(0.0, -20.0));
+        let hi = sketch.add_point(Point2d::new(0.0, 20.0));
+        sketch.add_line(hi, lo).expect("line");
+        sketch
+            .add_arc_center_angles(
+                Point2d::new(0.0, 0.0),
+                20.0,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            )
+            .expect("arc");
+        let topo = SketchTopology::analyze(&sketch, &Tolerance2d::default()).expect("topology");
+        let profiles = ProfileExtractor::extract_for_extrusion(&topo).expect("profiles");
+        let AnalyticLoop::Edges(outer) =
+            ProfileExtractor::analytic_loop_edges(&sketch, &topo, &profiles[0].outer_boundary)
+                .expect("extraction")
+        else {
+            panic!("the half-disc extracts analytically");
+        };
+        let solid = extrude_profile_regions(
+            &mut model,
+            Point3::new(0.0, 0.0, cap_z - 20.0),
+            Vector3::X,
+            Vector3::Y,
+            &[ProfileRegion {
+                outer: ProfileLoop::Edges(outer),
+                holes: Vec::new(),
+            }],
+            40.0,
+            None,
+            Tolerance::default(),
+        )
+        .expect("extrude");
+        let wall = pick_cylindrical_face(&model, solid);
+        (model, cap, wall, cap_z)
+    }
+
+    /// The NIST CTC 01 phantom, at its source: the plane–cylinder circle
+    /// through a box cap and a HALF-cylinder wall is `Full` on the cap and
+    /// must come back as the wall's half — the +X half, sweep π — never
+    /// the full circle.
+    #[test]
+    fn apply_circle_clip_keeps_only_the_partial_cylinders_arc() {
+        use crate::primitives::curve::Circle;
+        let (model, cap, wall, cap_z) = half_disc_through_box_cap();
+        let tol = Tolerance::default();
+        let circle = Circle::new(Point3::new(0.0, 0.0, cap_z), Vector3::Z, 20.0).unwrap();
+
+        // The wall alone: an arc of sweep π.
+        match clip_circle_to_cylindrical_face(&circle, wall, &model, &tol).unwrap() {
+            CircleClipOutcome::Arc { sweep_angle, .. } => {
+                assert!((sweep_angle - std::f64::consts::PI).abs() < 1e-9)
+            }
+            other => panic!("a half-cylinder wall clips to an arc, got {other:?}"),
+        }
+
+        let curve = SurfaceIntersectionCurve {
+            curve: Box::new(circle.clone()),
+            on_surface_a: ParametricCurve {
+                u_of_t: Box::new(|t| t),
+                v_of_t: Box::new(|_| 0.0),
+                t_range: (0.0, 1.0),
+            },
+            on_surface_b: ParametricCurve {
+                u_of_t: Box::new(|t| t),
+                v_of_t: Box::new(|_| 0.0),
+                t_range: (0.0, 1.0),
+            },
+            crossings: Vec::new(),
+        };
+        let trimmed = apply_circle_clip_to_faces(curve, &circle, cap, wall, &model, &tol)
+            .unwrap()
+            .expect("the cut is on both faces");
+        // Every point of the trimmed curve is on the +X half (the wall), and
+        // its ends are the line's ends (0, ±20).
+        for k in 0..=16 {
+            let p = trimmed.curve.evaluate(k as f64 / 16.0).unwrap().position;
+            assert!(
+                p.x >= -1e-6,
+                "the trimmed curve leaves the wall at t = {}: {p:?}",
+                k as f64 / 16.0
+            );
+        }
+        let a = trimmed.curve.evaluate(0.0).unwrap().position;
+        let b = trimmed.curve.evaluate(1.0).unwrap().position;
+        for p in [a, b] {
+            assert!(
+                p.x.abs() < 1e-6 && (p.y.abs() - 20.0).abs() < 1e-6,
+                "end {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn intersect_circle_arcs_handles_the_two_pi_cut() {
+        let tau = std::f64::consts::TAU;
+        let pi = std::f64::consts::PI;
+        // [3π/2, 5π/2] (crossing 0) ∩ [0, π] = [0, π/2].
+        match intersect_circle_arcs((1.5 * pi, pi), (0.0, pi), 1e-12) {
+            ArcOverlap::One(s, w) => {
+                assert!((s.rem_euclid(tau)).abs() < 1e-9 && (w - 0.5 * pi).abs() < 1e-9)
+            }
+            other => panic!("one overlap expected, got {other:?}"),
+        }
+        assert_eq!(
+            intersect_circle_arcs((0.0, 0.5 * pi), (pi, 0.5 * pi), 1e-12),
+            ArcOverlap::Disjoint
+        );
+        // [0, 3π/2] and [π, 5π/2] overlap twice: [π, 3π/2] and [0, π/2].
+        assert_eq!(
+            intersect_circle_arcs((0.0, 1.5 * pi), (pi, 1.5 * pi), 1e-12),
+            ArcOverlap::Two
         );
     }
 

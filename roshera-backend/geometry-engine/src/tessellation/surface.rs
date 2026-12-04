@@ -1640,6 +1640,24 @@ pub(crate) fn triangulate_planar_polygon(
                     }
                 }
             }
+            // No frame helps when the misreading comes from the contour's
+            // own STRAIGHT RUNS: two boxes united leave the merged cap with
+            // a 2-valent vertex in the middle of each long side (the old
+            // seam), and a hole centred on that seam line — a cut whose end
+            // walls sit on the two boxes' centre planes — puts those
+            // vertices exactly on the hole's axis of symmetry. `cdt` then
+            // returns the hole's own triangles as part of the face in every
+            // frame (defect (b) of the NIST CTC 01 run: the cap covered its
+            // hole, 8 non-manifold edges, the volume 866,667 for 800,000).
+            // Without the run vertices the contour is the plain one `cdt`
+            // reads right; they are split back in, and the result is kept
+            // only if it tiles the polygon.
+            if let Some(t) = triangulate_past_collinear_runs(&pts2d, outer_range, &inner_ranges) {
+                if tiles_polygon(&pts2d, &t, outer_range, &inner_ranges) {
+                    trace("did not tile its polygon; without its straight-run vertices it did");
+                    return t;
+                }
+            }
             trace("did not tile its polygon in any frame");
             tris
         }
