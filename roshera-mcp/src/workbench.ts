@@ -121,8 +121,18 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * served). Raised by exactly the overshoot, same policy: the 11-30
  * composition test found an agent that could see a sheet but whose tools
  * boxed it in, and these are the cheapest of the hands and eyes it lacked.
+ *
+ * 68 -> 76 (2026-12-03, drawing tools slice 2): eight tools joined the drawing
+ * bench (31 + 45 = 76, the sole max) -- drawing_add_dimension (its callouts
+ * too) and drawing_add_dimension_group (the agent names what and where, the
+ * kernel measures), drawing_reattach_dimension,
+ * drawing_delete_added_dimension, drawing_restore_dimension,
+ * drawing_suppressed_dimensions, drawing_restyle_dimensions and
+ * drawing_count_dimensions. Raised by exactly the overshoot, same policy: a
+ * sheet the agent can only arrange and never dimension is the composition
+ * test's main gap.
  */
-export const LIVE_SURFACE_CEILING = 68;
+export const LIVE_SURFACE_CEILING = 76;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

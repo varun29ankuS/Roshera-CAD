@@ -212,15 +212,50 @@ pub fn dimension_omissions(model: &BRepModel, drawing: &Drawing) -> Vec<Dimensio
         ids.push(identity(d));
         ids
     };
-    let inked_identities: HashSet<String> =
-        inked.iter().flatten().flat_map(|d| statements(d)).collect();
+    // A chained location's number is its distance from the location it is
+    // chained from: it states its place only while that one is stated (from
+    // the datum, or by a chain that is). Take the anchor off the sheet and
+    // the locations after it are owed again.
+    let chain_located = chain_located(inked.iter().flatten().copied());
+    let states_place = |d: &&&Dimension2d| {
+        d.chain_from.is_none() || d.pid.as_deref().is_some_and(|p| chain_located.contains(p))
+    };
+    let mut inked_identities: HashSet<String> = inked
+        .iter()
+        .flatten()
+        .filter(states_place)
+        .flat_map(|d| statements(d))
+        .collect();
+    // A feature counted on the sheet into another's callout ("3× R5",
+    // `counted` on the head's edit) is stated by that callout when it is
+    // inked.
+    {
+        let counted_in = super::added_dimension::counted_members(drawing);
+        let inked_keys: HashSet<&str> = inked
+            .iter()
+            .flatten()
+            .filter_map(|d| d.key.as_deref())
+            .collect();
+        let by_count: Vec<String> = drawing
+            .views
+            .iter()
+            .flat_map(|v| v.dimensions.iter())
+            .filter(|d| {
+                d.key
+                    .as_ref()
+                    .and_then(|k| counted_in.get(k))
+                    .is_some_and(|head| inked_keys.contains(head.as_str()))
+            })
+            .flat_map(statements)
+            .collect();
+        inked_identities.extend(by_count);
+    }
     let carried: HashSet<String> = drawing
         .views
         .iter()
         .flat_map(|v| v.dimensions.iter())
         .flat_map(statements)
         .collect();
-    let chain_located = chain_located(inked.iter().flatten().copied());
     let stated_bores = super::sheet_certificate::stated_bore_faces(drawing);
     // The bore locations a hole-table row or callout states, per view: they
     // are not inked as dimensions, but the sheet prints their numbers. A

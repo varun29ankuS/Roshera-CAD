@@ -159,6 +159,12 @@ const stub = http.createServer((req, res) => {
     if (m === "PATCH" && url === `${P}/sheet`) return json(200, withDelta({ success: true, sheet: { sheet_size: body?.sheet_size } }));
     if (url.startsWith(`${P}/dimensions/`) && (m === "POST" || m === "PATCH"))
       return json(200, withDelta({ success: true, dimension: { id: "d20" }, certificate: { sound: true, complete: false } }));
+    // The dimensioning tools (slice 2).
+    if (
+      (m === "POST" && (url === `${P}/added-dimensions` || url === `${P}/restyle` || url === `${P}/count`)) ||
+      (url.startsWith(`${P}/added-dimensions/`) && (m === "PATCH" || m === "DELETE"))
+    )
+      return json(200, withDelta({ success: true, done: "stub", dimensions: [{ id: "a1b2c3", kind: "length", value: 20 }] }));
     json(404, { error_code: "not_found", error: `no stub for ${m} ${url}` });
   });
 });
@@ -306,6 +312,21 @@ const CHANGES = {
   drawing_remove_dimension: { drawing_id: D, dimension: "d19", by: "agent", reason: "stated twice" },
   drawing_add_view: { drawing_id: D, name: "LEFT", projection: "left", like_view: FRONT_ID },
   drawing_rename: { drawing_id: D, name: "BRACKET 2" },
+  // The dimensioning tools (slice 2).
+  drawing_add_dimension: { drawing_id: D, view: "TOP", kind: "diameter", face: 7 },
+  drawing_add_dimension_group: {
+    drawing_id: D,
+    view: "FRONT",
+    datum: { type: "plane", face: 1 },
+    features: [{ type: "plane", face: 2 }],
+    along: "z",
+    style: "chain",
+  },
+  drawing_reattach_dimension: { drawing_id: D, dimension_id: "a1b2c3", face: 8 },
+  drawing_delete_added_dimension: { drawing_id: D, dimension_id: "a1b2c3" },
+  drawing_restore_dimension: { drawing_id: D, dimension_id: "d19" },
+  drawing_restyle_dimensions: { drawing_id: D, style: "ordinate", view: "FRONT", along: "x" },
+  drawing_count_dimensions: { drawing_id: D, dimension_ids: ["d3", "d4"], mode: "count" },
 };
 const NOT_A_SHEET_EDIT = {
   make_drawing: "makes a new sheet: there is no sheet before it to compare",

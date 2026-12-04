@@ -1265,6 +1265,15 @@ pub struct Drawing {
     /// parsing.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub gdt_placements: std::collections::BTreeMap<String, GdtPlacement>,
+    /// Dimensions an agent or a person ADDED to the sheet, by key
+    /// ([`super::added_dimension`]): what each measures, by the persistent
+    /// ids of its faces -- never a coordinate or a value. Re-measured onto
+    /// their views whenever the sheet is rebuilt; one whose face is gone is
+    /// reported dangling by the certificate. Each is part of a recorded
+    /// `drawing.layout.update` event. `serde(default)` keeps older sheets
+    /// parsing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub added_dimensions: super::added_dimension::AddedDimensions,
     /// The rigid move the part was drawn under, when it was not drawn where
     /// the model holds it: an assembly placement undone and/or the part
     /// squared to its natural frame ([`super::part_frame`]). Every view,
@@ -1333,6 +1342,7 @@ impl Drawing {
             hole_features: None,
             dimension_edits: super::dimension_edit::DimensionEdits::new(),
             gdt_placements: std::collections::BTreeMap::new(),
+            added_dimensions: super::added_dimension::AddedDimensions::new(),
             drawn_frame: None,
             profile_table: None,
             render_facts: RenderFacts::default(),

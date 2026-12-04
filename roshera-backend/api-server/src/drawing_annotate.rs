@@ -27,14 +27,17 @@ use axum::{
     response::Json,
     Extension,
 };
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 use geometry_engine::drawing::dimension_edit::{
     dimension_ink, DimTolerance, DimensionEdit, DimensionEditError, Waiver,
 };
+use geometry_engine::drawing::hands;
 use geometry_engine::drawing::types::Drawing;
-use geometry_engine::drawing::SheetReadbackCertificate;
+use geometry_engine::drawing::{HandsRefusal, SheetReadbackCertificate};
 use geometry_engine::gdt::iso286::{self, FitRefusal};
 use geometry_engine::operations::recorder::RecordedOperation;
 
@@ -52,6 +55,18 @@ fn drawing_not_found(id: Uuid) -> ApiError {
     ApiError::new(ErrorCode::SolidNotFound, format!("drawing {id} not found"))
 }
 
+/// An annotation the kernel's gates refuse (a value no longer stated, a
+/// sheet made unsound, a layout error or ink past the frame): nothing was
+/// changed.
+fn gate_refusal(drawing: Uuid, dimension: &str, r: HandsRefusal) -> ApiError {
+    ApiError::new(ErrorCode::LayoutVerbRefused, r.message).with_details(serde_json::json!({
+        "gate": "dimension_annotation",
+        "reason": r.reason,
+        "drawing_id": drawing,
+        "dimension": dimension,
+    }))
+}
+
 /// A refused annotation on the wire: the kernel's reason, under one gate.
 fn edit_refusal(drawing: Uuid, dimension: &str, e: DimensionEditError) -> ApiError {
     let (code, reason) = match &e {
@@ -66,6 +81,7 @@ fn edit_refusal(drawing: Uuid, dimension: &str, e: DimensionEditError) -> ApiErr
         DimensionEditError::BadShift => (ErrorCode::InvalidParameter, "bad_move"),
         DimensionEditError::UnsignedWaiver => (ErrorCode::InvalidParameter, "unsigned_suppression"),
         DimensionEditError::BadLane { .. } => (ErrorCode::InvalidParameter, "bad_lane"),
+        DimensionEditError::BadPrecision(_) => (ErrorCode::InvalidParameter, "bad_precision"),
     };
     ApiError::new(code, e.to_string()).with_details(serde_json::json!({
         "gate": "dimension_annotation",
@@ -110,6 +126,31 @@ pub struct AnnotateDimensionRequest {
     /// puts it back.
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<Option<Waiver>>,
+    /// The value printed to this many decimal places (the measured value,
+    /// rounded); `null` back to the sheet's own style.
+    #[serde(default, deserialize_with = "present")]
+    pub decimals: Option<Option<u8>>,
+    /// `true` makes it a REFERENCE dimension (inked in parentheses: given for
+    /// information, located by nothing); `false` takes that back.
+    #[serde(default)]
+    pub reference: Option<bool>,
+    /// `true` makes it a BASIC (theoretically exact) dimension, boxed.
+    #[serde(default)]
+    pub basic: Option<bool>,
+    /// `true` makes it an INSPECTION dimension, its text in an oval.
+    #[serde(default)]
+    pub inspection: Option<bool>,
+    /// `true` asks for it to be marked not to scale. Refused: every view on
+    /// a sheet is projected from the part at its scale, so the mark would be
+    /// untrue.
+    #[serde(default)]
+    pub not_to_scale: Option<bool>,
+    /// Turn its arrowheads to the other side of the extension lines.
+    #[serde(default)]
+    pub arrows_flipped: Option<bool>,
+    /// Put its text on the other side of the dimension line.
+    #[serde(default)]
+    pub text_flipped: Option<bool>,
 }
 
 impl AnnotateDimensionRequest {
@@ -118,6 +159,30 @@ impl AnnotateDimensionRequest {
         let mut edit = current.cloned().unwrap_or_default();
         if let Some(t) = &self.tolerance {
             edit.tolerance = t.clone();
+        }
+        // A reference or a basic dimension is a form of its tolerance
+        // (`DimTolerance::Reference` / `Basic`, inked by `dimension_ink`).
+        for (flag, form) in [
+            (self.reference, DimTolerance::Reference),
+            (self.basic, DimTolerance::Basic),
+        ] {
+            match flag {
+                Some(true) => edit.tolerance = Some(form),
+                Some(false) if edit.tolerance.as_ref() == Some(&form) => edit.tolerance = None,
+                _ => {}
+            }
+        }
+        if let Some(d) = self.decimals {
+            edit.decimals = d;
+        }
+        if let Some(b) = self.inspection {
+            edit.inspection = b;
+        }
+        if let Some(b) = self.arrows_flipped {
+            edit.arrows_flipped = b;
+        }
+        if let Some(b) = self.text_flipped {
+            edit.text_flipped = b;
         }
         if let Some(p) = &self.prefix {
             edit.prefix = p.trim().to_string();
@@ -141,6 +206,42 @@ impl AnnotateDimensionRequest {
             && self.suffix.is_none()
             && self.text_shift_mm.is_none()
             && self.suppressed.is_none()
+            && self.decimals.is_none()
+            && self.reference.is_none()
+            && self.basic.is_none()
+            && self.inspection.is_none()
+            && self.not_to_scale.is_none()
+            && self.arrows_flipped.is_none()
+            && self.text_flipped.is_none()
+    }
+
+    /// A request that asks for something untrue or contradictory, refused
+    /// before anything is planned.
+    fn refusal(&self) -> Option<(&'static str, String)> {
+        if self.not_to_scale == Some(true) {
+            return Some((
+                "drawn_to_scale",
+                "every view on this sheet is projected from the part at its scale, so this \
+                 dimension IS drawn to scale: marking it not to scale would be untrue"
+                    .to_string(),
+            ));
+        }
+        if self.reference == Some(true) && self.basic == Some(true) {
+            return Some((
+                "conflicting_flags",
+                "a dimension is a reference or a basic dimension, not both".to_string(),
+            ));
+        }
+        let names_a_tolerance = matches!(&self.tolerance, Some(Some(_)));
+        if names_a_tolerance && (self.reference == Some(true) || self.basic == Some(true)) {
+            return Some((
+                "conflicting_flags",
+                "a reference or basic dimension carries no other tolerance: give one or the \
+                 other"
+                    .to_string(),
+            ));
+        }
+        None
     }
 }
 
@@ -267,8 +368,19 @@ pub async fn annotate_dimension(
     if req.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
-            "nothing to change: give tolerance, prefix, suffix, text_shift_mm or suppressed",
+            "nothing to change: give tolerance, prefix, suffix, text_shift_mm, suppressed, \
+             decimals, reference, basic, inspection, arrows_flipped or text_flipped",
         ));
+    }
+    if let Some((reason, message)) = req.refusal() {
+        return Err(
+            ApiError::new(ErrorCode::InvalidParameter, message).with_details(serde_json::json!({
+                "gate": "dimension_annotation",
+                "reason": reason,
+                "drawing_id": id,
+                "dimension": dim,
+            })),
+        );
     }
     let principal = Principal::of_request(auth.as_deref(), &headers);
     let (owner, handle) = state
@@ -315,6 +427,43 @@ pub async fn annotate_dimension(
         change_facts(&before, &after, suppresses, reason_given),
         waiver.reason(),
     )?;
+    // Then the kernel's own gates, as every change of a sheet's dimensions
+    // passes them: the sheet stays sound and states every value it stated
+    // -- but the one this request's signed suppression takes off, which is
+    // the act the policy just judged; and arrows or text turned over add no
+    // layout error and no ink past the frame. A dimension brought back
+    // (`suppressed: null`) must not count a feature a second time.
+    if matches!(req.suppressed, Some(None))
+        && before_drawing
+            .dimension_edits
+            .get(&key)
+            .is_some_and(|e| e.suppressed.is_some())
+    {
+        if let Some(r) =
+            geometry_engine::drawing::added_dimension::restore_conflict(&before_drawing, &key)
+        {
+            return Err(
+                ApiError::new(ErrorCode::InvalidParameter, r.message).with_details(
+                    serde_json::json!({
+                        "gate": "dimension_annotation",
+                        "reason": r.reason,
+                        "drawing_id": id,
+                        "dimension": dim,
+                    }),
+                ),
+            );
+        }
+    }
+    let suppressing: BTreeSet<String> = if suppresses {
+        [key.clone()].into()
+    } else {
+        BTreeSet::new()
+    };
+    hands::certificate_gate_allowing(&before_cert, &after_cert, &suppressing)
+        .map_err(|r| gate_refusal(id, &dim, r))?;
+    if req.arrows_flipped.is_some() || req.text_flipped.is_some() || req.text_shift_mm.is_some() {
+        hands::layout_gate(&before_drawing, &candidate).map_err(|r| gate_refusal(id, &dim, r))?;
+    }
 
     let view_name = candidate
         .views

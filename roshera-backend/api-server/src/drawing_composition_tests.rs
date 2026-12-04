@@ -327,6 +327,10 @@ async fn every_mutating_drawing_route_answers_its_delta() {
 /// true -> false and the dimensions it no longer states, by id. (A view
 /// whose dimensions no other view states is taken off the box's sheet.)
 ///
+/// Through the route that change is now refused by the certificate gate
+/// (`remove_view` passes it, review round 3): nothing changes. The warning
+/// such a change carries is the report's, made here for that same removal.
+///
 /// RED before the delta was wired (no `warning`). Mutation: drop the warning
 /// in `change_report` -> RED.
 #[tokio::test]
@@ -348,12 +352,46 @@ async fn a_change_that_makes_the_sheet_incomplete_says_so_in_its_warning() {
         .collect();
     for view in views {
         let (s, b) = dispatch(&state, del(&format!("/api/drawings/{id}/views/{view}"))).await;
-        assert_eq!(s, StatusCode::OK, "{b}");
-        assert_delta("remove view", &b);
-        if b["delta"]["completeness_lost"] != true {
+        if s == StatusCode::OK {
+            assert_delta("remove view", &b);
+            assert_ne!(
+                b["delta"]["completeness_lost"], true,
+                "the gate passed it: {b}"
+            );
             assert!(b["warning"].is_null(), "nothing was lost: {b}");
             continue;
         }
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(b["details"]["gate"], "sheet_certificate", "{b}");
+        assert_eq!(b["details"]["reason"], "drops_value", "{b}");
+        let (_, still) = dispatch(&state, get(&format!("/api/drawings/{id}/certificate"))).await;
+        assert_eq!(still["complete"], true, "nothing changed: {still}");
+        // The same removal, outside the gate: its report.
+        let uuid = uuid::Uuid::parse_str(&id).expect("uuid");
+        let (owner, handle) = state.drawings.get_with_owner(&uuid).expect("the drawing");
+        let before = handle.read().await.clone();
+        let mut after = before.clone();
+        assert!(after.remove_view(geometry_engine::drawing::ProjectedViewId(
+            uuid::Uuid::parse_str(&view).expect("view uuid")
+        )));
+        let model = crate::drawing_mgr::resolve_owner_model(&state, &owner)
+            .await
+            .expect("the owner model");
+        let (cb, ca) = {
+            let m = model.read().await;
+            (
+                geometry_engine::drawing::certify_drawing(&m, &before),
+                geometry_engine::drawing::certify_drawing(&m, &after),
+            )
+        };
+        let mut b = json!({});
+        crate::drawing_composition::change_report(
+            before,
+            after,
+            crate::drawing_composition::Certificates::read(cb, ca),
+        )
+        .await
+        .attach(&mut b);
         let warning = b["warning"].as_str().expect("a warning string");
         assert!(
             warning.contains("NO LONGER COMPLETE"),
@@ -365,7 +403,7 @@ async fn a_change_that_makes_the_sheet_incomplete_says_so_in_its_warning() {
         for u in unplaced {
             assert!(u["id"].is_string() && u["label"].is_string(), "{u}");
         }
-        assert_eq!(b["feedback"]["completeness_lost"], true, "the two agree");
+
         println!(
             "SAMPLE remove-view answer: warning={} delta={}",
             b["warning"], b["delta"]

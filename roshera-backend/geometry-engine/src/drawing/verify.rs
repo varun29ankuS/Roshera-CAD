@@ -2118,6 +2118,7 @@ mod harness_invariant_tests {
             boxed: false,
             ext_breaks: Default::default(),
             ordinate: false,
+            inspection: false,
             arc: None,
         }
     }
@@ -2161,6 +2162,7 @@ mod harness_invariant_tests {
             boxed: false,
             ext_breaks: Default::default(),
             ordinate: false,
+            inspection: false,
             arc: None,
         }
     }

@@ -103,7 +103,9 @@ console.log("(w1) WORKBENCH status shape");
     // 28 -> 37 (2026-12-03, drawing tools slice 1): drawing_layout_summary,
     // drawing_issues, drawing_score, drawing_certificate, drawing_add_view,
     // drawing_list, drawing_get, drawing_delete, drawing_rename (ceiling 59 -> 68).
-    drawing: 37,
+    // 37 -> 45 (2026-12-03, drawing tools slice 2): the eight dimensioning
+    // tools (ceiling 68 -> 76).
+    drawing: 45,
     // 14 -> 19 (sim_* landed 2026-11-23) -> 14 (2026-11-24): the five sim_*
     // tools moved to their own 'simulate' bench.
     analysis: 14,

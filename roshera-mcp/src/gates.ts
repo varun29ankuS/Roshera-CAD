@@ -299,6 +299,8 @@ const READ_ONLY = new Set<string>([
   "drawing_certificate",
   "drawing_list",
   "drawing_get",
+  // The suppressed dimensions listed: a GET that changes no sheet.
+  "drawing_suppressed_dimensions",
   // Found by test/tool_annotations.test.mjs (2026-11-24), which checks this
   // list against the tools' MCP read-only annotations: all four only read --
   // drawing_dimensions and iso286_limits are GETs; psketch_certify and

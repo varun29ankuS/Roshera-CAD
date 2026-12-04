@@ -171,7 +171,52 @@ pub struct DimensionEdit {
     /// falls back to that search when the lane has no room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<DimPlacement>,
+    /// The value printed to this many decimal places (the measured value,
+    /// rounded; the certificate reads the printed number against the part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u8>,
+    /// An inspection dimension: the text drawn in an oval (ASME Y14.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspection: bool,
+    /// The arrowheads turned to the other side of their extension lines from
+    /// where the layout put them (inside <-> outside).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrows_flipped: bool,
+    /// The text put on the other side of its dimension line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_flipped: bool,
+    /// How this location is stated with the others from its datum: a
+    /// baseline (never taken into an ordinate ladder), a chain (restated from
+    /// the location before it), or an ordinate value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<DimStyle>,
+    /// In a chain (`style: chain`): the key of the location this one is
+    /// restated from; `None` for the location the chain starts at (stated
+    /// from its datum). Recorded, so a sheet rebuilt from its history links
+    /// exactly what the live sheet linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_after: Option<String>,
+    /// Equal features this dimension states with its count ("3× R5"), by
+    /// their keys: they are not drawn on their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counted: Vec<String>,
+    /// The automatic sheet's count on this callout is undone: each feature
+    /// it counted is stated on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncounted: bool,
 }
+
+/// How a location is stated with the others from its datum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DimStyle {
+    Baseline,
+    Chain,
+    Ordinate,
+}
+
+/// Most decimal places a dimension's value is printed to.
+pub(crate) const MAX_DIM_DECIMALS: u8 = 6;
 
 /// Where a dimension was put among its view's annotation bands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +249,29 @@ impl DimensionEdit {
             && self.text_shift_mm.is_none()
             && self.suppressed.is_none()
             && self.placement.is_none_or(|p| p.is_empty())
+            && self.decimals.is_none()
+            && !self.inspection
+            && !self.arrows_flipped
+            && !self.text_flipped
+            && self.style.is_none()
+            && self.chain_after.is_none()
+            && self.counted.is_empty()
+            && !self.uncounted
+    }
+
+    /// True when it carries nothing but a suppression (and placement): what
+    /// waives a dimension the sheet does not carry.
+    pub fn only_waiver(&self) -> bool {
+        self.suppressed.is_some()
+            && self.tolerance.is_none()
+            && self.prefix.is_empty()
+            && self.suffix.is_empty()
+            && self.decimals.is_none()
+            && !self.inspection
+            && self.style.is_none()
+            && self.chain_after.is_none()
+            && self.counted.is_empty()
+            && !self.uncounted
     }
 }
 
@@ -245,6 +313,9 @@ pub enum DimensionEditError {
     /// A lane outside the layout's lanes.
     #[error("a dimension's lane is 1 (nearest the outline) to {max}")]
     BadLane { max: usize },
+    /// A precision the dimension cannot be printed to.
+    #[error("{0}")]
+    BadPrecision(String),
 }
 
 /// The kinds a size tolerance can be inked on: the label states one value.
@@ -263,6 +334,27 @@ fn tolerable_kind(kind: &str) -> bool {
             | "fillet"
             | "angle"
     )
+}
+
+/// The kinds whose label's first number (past a count) IS the value they
+/// carry, so a precision can print that value: not a hole callout, whose
+/// value is its entry diameter and whose label starts with the drill.
+fn precision_kind(kind: &str) -> bool {
+    tolerable_kind(kind) && kind != "hole_callout"
+}
+
+/// `label` with its value printed to `places` decimals: the measured value,
+/// rounded, in the unit the label is written in (degrees for an angle).
+fn with_precision(label: &str, dim: &Dimension2d, places: usize, unit: LengthUnit) -> String {
+    let Some((s, e)) = value_run(label) else {
+        return label.to_string();
+    };
+    let shown = if dim.unit == "deg" {
+        dim.value
+    } else {
+        dim.value / unit.per_mm()
+    };
+    format!("{}{shown:.places$}{}", &label[..s], &label[e..])
 }
 
 /// Byte range of the VALUE in a dimension label: the first number that is not
@@ -417,6 +509,8 @@ pub struct DimInk {
     /// Set when an ISO 286 class is inked WITHOUT limits because it does not
     /// resolve at the measured size.
     pub unresolved: Option<String>,
+    /// An inspection dimension: the text is drawn in an oval.
+    pub inspection: bool,
 }
 
 impl DimInk {
@@ -467,7 +561,13 @@ pub fn dimension_ink(dim: &Dimension2d, edit: Option<&DimensionEdit>, unit: Leng
             .and_then(|t| tolerance_of_feature(t, unit))
     });
 
-    let label = dim.label.as_str();
+    // A precision prints the measured value to the places asked; everything
+    // else reads the label as printed.
+    let relabeled = match edit.and_then(|e| e.decimals) {
+        Some(n) if precision_kind(&dim.kind) => with_precision(&dim.label, dim, n as usize, unit),
+        _ => dim.label.clone(),
+    };
+    let label = relabeled.as_str();
     let run = value_run(label);
     let (lead, number, rest) = match run {
         Some((s, e)) => (&label[..s], &label[s..e], &label[e..]),
@@ -624,6 +724,7 @@ pub fn dimension_ink(dim: &Dimension2d, edit: Option<&DimensionEdit>, unit: Leng
         authored,
         tolerance: readback,
         unresolved,
+        inspection: edit.is_some_and(|e| e.inspection),
     }
 }
 
@@ -664,6 +765,21 @@ pub fn validate_dimension_edit(
         let max = super::layout::MAX_LANES;
         if lane == 0 || lane as usize > max {
             return Err(DimensionEditError::BadLane { max });
+        }
+    }
+    if let Some(n) = edit.decimals {
+        if n > MAX_DIM_DECIMALS {
+            return Err(DimensionEditError::BadPrecision(format!(
+                "a value is printed to at most {MAX_DIM_DECIMALS} decimal places"
+            )));
+        }
+        if let Some(dim) = dim {
+            if !precision_kind(&dim.kind) || label_value(&dim.label).is_none() {
+                return Err(DimensionEditError::BadPrecision(format!(
+                    "a {} callout's label states no one value a precision applies to",
+                    dim.kind
+                )));
+            }
         }
     }
     if let Some(w) = &edit.suppressed {

@@ -326,6 +326,23 @@ pub enum DrawingAction {
     Resketch,
     /// `POST /api/timeline/suppress`.
     SuppressFeature,
+    /// `POST /api/drawings/{id}/added-dimensions` -- a dimension, a callout
+    /// or a group added to a sheet, measured by the kernel.
+    AddDimension,
+    /// `PATCH /api/drawings/{id}/added-dimensions/{dim}` -- an added
+    /// dimension pointed at other features, re-measured.
+    ReattachDimension,
+    /// `DELETE /api/drawings/{id}/added-dimensions/{dim}`.
+    DeleteDimension,
+    /// `POST /api/drawings/{id}/dimensions/{dim}/restore` -- a suppressed
+    /// dimension brought back.
+    RestoreDimension,
+    /// `POST /api/drawings/{id}/restyle` -- locations as baseline, chain or
+    /// ordinate.
+    RestyleDimensions,
+    /// `POST /api/drawings/{id}/count` -- equal features counted or
+    /// uncounted.
+    CountDimensions,
 }
 
 impl DrawingAction {
@@ -348,6 +365,12 @@ impl DrawingAction {
             DrawingAction::DecideApproval => "decide_approval",
             DrawingAction::Resketch => "resketch",
             DrawingAction::SuppressFeature => "suppress_feature",
+            DrawingAction::AddDimension => "add_dimension",
+            DrawingAction::ReattachDimension => "reattach_dimension",
+            DrawingAction::DeleteDimension => "delete_dimension",
+            DrawingAction::RestoreDimension => "restore_dimension",
+            DrawingAction::RestyleDimensions => "restyle_dimensions",
+            DrawingAction::CountDimensions => "count_dimensions",
         }
     }
 
@@ -371,6 +394,12 @@ impl DrawingAction {
             DrawingAction::DecideApproval,
             DrawingAction::Resketch,
             DrawingAction::SuppressFeature,
+            DrawingAction::AddDimension,
+            DrawingAction::ReattachDimension,
+            DrawingAction::DeleteDimension,
+            DrawingAction::RestoreDimension,
+            DrawingAction::RestyleDimensions,
+            DrawingAction::CountDimensions,
         ]
         .into_iter()
         .find(|a| a.as_str() == name)
@@ -648,7 +677,7 @@ impl PolicyDecision {
             });
         let hint = match waiting {
             Some(id) => Some(approval_request_hint(id)),
-            None => hint_for(&self.policies),
+            None => hint_for(&self.policies, self.action),
         };
         let mut error = ApiError::new(ErrorCode::PolicyDenied, message).with_details(json!({
             "gate": "drawing_policy",
@@ -687,9 +716,57 @@ pub fn approval_request_hint(id: &str) -> String {
     )
 }
 
-/// What the caller can do about a refusal, per rule.
-fn hint_for(policies: &[String]) -> Option<String> {
+/// What the caller can do about a refusal, per rule -- and, for the
+/// dimension tools, per action: the tool to use instead.
+pub(crate) fn hint_for(policies: &[String], action: DrawingAction) -> Option<String> {
     let first = policies.first()?;
+    let dimension_hint = match (first.as_str(), action) {
+        ("std.iso129_1.dimension_once", DrawingAction::AddDimension) => Some(
+            "The sheet states this dimension already (ISO 129-1: each once). Move the one it \
+             has (drawing_move_dimension) or restyle it (drawing_restyle_dimensions); to state \
+             it here instead, remove the other first (drawing_remove_dimension, or \
+             drawing_delete_added_dimension for one you added).",
+        ),
+        ("std.iso129_1.dimension_once", DrawingAction::RestoreDimension) => Some(
+            "Restoring it would state a dimension twice: it was taken off because the sheet \
+             states it elsewhere. Remove that statement first (drawing_remove_dimension or \
+             drawing_delete_added_dimension), then restore this one.",
+        ),
+        ("std.iso129_1.dimension_once", DrawingAction::ReattachDimension) => Some(
+            "Those features are dimensioned on the sheet already: reattach it to others, or \
+             delete it (drawing_delete_added_dimension).",
+        ),
+        ("std.iso129_1.dimension_once", DrawingAction::RestyleDimensions) => Some(
+            "In that style a location would be stated a second time (the sheet states it \
+             elsewhere already): remove the other statement first (drawing_remove_dimension, \
+             or drawing_delete_added_dimension for one you added), or keep this style.",
+        ),
+        ("std.iso129_1.dimension_once", DrawingAction::CountDimensions) => Some(
+            "Stated one by one, a feature would be stated a second time: keep the count, or \
+             remove the other statement first (drawing_remove_dimension).",
+        ),
+        ("authority.no_unsound_commit", DrawingAction::AnnotateDimension) => Some(
+            "The change would print something untrue of the part (a precision that rounds \
+             the value by more than the sheet's 0.1 mm oracle prints a size the part does not \
+             have): give more decimal places in drawing_dimension_properties, or leave it.",
+        ),
+        (
+            "authority.no_unsound_commit",
+            DrawingAction::AddDimension
+            | DrawingAction::ReattachDimension
+            | DrawingAction::RestyleDimensions
+            | DrawingAction::CountDimensions
+            | DrawingAction::DeleteDimension
+            | DrawingAction::RestoreDimension,
+        ) => Some(
+            "The change would make the sheet state something untrue of the part; read \
+             drawing_certificate for the fact it breaks and choose another change.",
+        ),
+        _ => None,
+    };
+    if let Some(h) = dimension_hint {
+        return Some(h.to_string());
+    }
     let hint = match first.as_str() {
         "authority.agent_value_needs_human" => {
             "A person confirms this change first: the refusal opens an approval request \

@@ -1668,6 +1668,9 @@ fn sheet_graph(
     let mut seen: HashSet<&str> = HashSet::new();
     for view in &drawing.views {
         for d in &view.dimensions {
+            if !states_on_sheet(drawing, d) {
+                continue;
+            }
             if seen.insert(d.id.as_str()) {
                 dims.push((d, view.projection));
             }
@@ -1886,6 +1889,23 @@ pub(crate) fn owed_dimensions(
         }
     }
     out
+}
+
+/// Does the sheet STATE this dimension, as a statement the station graph
+/// joins? Not when it is taken off the sheet (a signed suppression), and not
+/// when the edit authored on it makes it a REFERENCE dimension (inked in
+/// parentheses, [`super::dimension_edit::DimTolerance::Reference`]):
+/// information, not a requirement, exactly as a label the automatic sheet
+/// printed in parentheses ([`is_reference_label`]).
+fn states_on_sheet(drawing: &Drawing, d: &Dimension2d) -> bool {
+    let edit = d.key.as_ref().and_then(|k| drawing.dimension_edits.get(k));
+    !edit.is_some_and(|e| {
+        e.suppressed.is_some()
+            || matches!(
+                e.tolerance,
+                Some(super::dimension_edit::DimTolerance::Reference)
+            )
+    })
 }
 
 /// A reference (auxiliary) dimension's label: its value in parentheses, the

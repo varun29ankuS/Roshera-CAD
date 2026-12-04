@@ -619,6 +619,25 @@ pub struct ExportQuery {
 
 // ── Handlers ────────────────────────────────────────────────────────
 
+/// The kernel's certificate gate on a change of a sheet, after the drawing
+/// policy decided it: the sheet stays sound and states every value it
+/// stated (a view removed, moved, renamed or rescaled, or the sheet re-laid,
+/// must not drop or orphan one). Refused as the layout verbs are, nothing
+/// changed.
+fn sheet_certificate_gate(
+    id: Uuid,
+    before: &SheetReadbackCertificate,
+    after: &SheetReadbackCertificate,
+) -> Result<(), ApiError> {
+    geometry_engine::drawing::certificate_gate(before, after).map_err(|r| {
+        ApiError::new(ErrorCode::LayoutVerbRefused, r.message).with_details(serde_json::json!({
+            "gate": "sheet_certificate",
+            "reason": r.reason,
+            "drawing_id": id,
+        }))
+    })
+}
+
 fn not_found(id: Uuid) -> ApiError {
     ApiError::new(
         ErrorCode::SolidNotFound,
@@ -1274,6 +1293,7 @@ pub async fn remove_view(
         crate::policy::sheet::change_facts(&before, &after, false, false),
         waiver.reason(),
     )?;
+    sheet_certificate_gate(id, &cert_before, &cert_after)?;
     let (was, now) = (sheet.clone(), candidate.clone());
     *sheet = candidate;
     state.drawings.record_event(
@@ -1440,6 +1460,7 @@ pub async fn update_view(
             crate::policy::sheet::change_facts(&before, &after, false, false),
             waiver.reason(),
         )?;
+        sheet_certificate_gate(id, &cert_before, &cert_after)?;
         Ok::<_, ApiError>((decision, before, after, cert_before, cert_after))
     }
     .await;
@@ -2407,6 +2428,11 @@ pub async fn set_sheet(
         }
         ModelSnapshot::take(&model)
     };
+    // What was authored and added on the sheet travels to the new paper: the
+    // added dimensions are measured onto it here (the history replay below,
+    // when it applies, does the same from the recorded events).
+    let carried_edits = before.dimension_edits.clone();
+    let carried_added = before.added_dimensions.clone();
     let built = tokio::task::spawn_blocking(move || {
         let mut owned = BRepModel::new();
         snap.restore(&mut owned);
@@ -2416,6 +2442,14 @@ pub async fn set_sheet(
         ) {
             Ok(mut drawing) => {
                 drawing.drawn_frame = drawn_frame;
+                drawing.dimension_edits = carried_edits;
+                drawing.added_dimensions = carried_added;
+                // `owned` is in the sheet's frame already.
+                geometry_engine::drawing::added_dimension::materialize_added_dimensions_in_frame(
+                    &owned,
+                    &mut drawing,
+                    None,
+                );
                 Ok(drawing)
             }
             Err(e) => {
@@ -2557,6 +2591,7 @@ pub async fn set_sheet(
         crate::policy::sheet::change_facts(&reading_before, &reading_after, false, false),
         waiver.reason(),
     )?;
+    sheet_certificate_gate(id, &cert_before, &cert_after)?;
     state.drawings.record_event(decision.stamp(op));
 
     let quality = verify_drawing(&after);

@@ -28,7 +28,13 @@ permit (
         Roshera::Action::"add_view",
         Roshera::Action::"remove_view",
         Roshera::Action::"update_view",
-        Roshera::Action::"delete_drawing"
+        Roshera::Action::"delete_drawing",
+        Roshera::Action::"add_dimension",
+        Roshera::Action::"reattach_dimension",
+        Roshera::Action::"delete_dimension",
+        Roshera::Action::"restore_dimension",
+        Roshera::Action::"restyle_dimensions",
+        Roshera::Action::"count_dimensions"
     ],
     resource
 );
@@ -109,7 +115,10 @@ when { context.four_eyes && context.decider_is_requester };
 // as unsound), which is every sheet built view by view. The answer's
 // feedback reports it (completeness and soundness before -> after). A sheet that is
 // already unsound (an import, a part edited since) stays editable, so the
-// edit that fixes it is not refused.
+// edit that fixes it is not refused. The dimension tools are judged by it:
+// an added, reattached, restyled, counted or restored dimension is a stated
+// fact (an annotation's precision too: a value rounded past the oracle
+// prints a size the part does not have).
 @id("authority.no_unsound_commit")
 forbid (
     principal,
@@ -119,7 +128,13 @@ forbid (
         Roshera::Action::"set_sheet",
         Roshera::Action::"layout",
         Roshera::Action::"remove_view",
-        Roshera::Action::"update_view"
+        Roshera::Action::"update_view",
+        Roshera::Action::"add_dimension",
+        Roshera::Action::"reattach_dimension",
+        Roshera::Action::"delete_dimension",
+        Roshera::Action::"restore_dimension",
+        Roshera::Action::"restyle_dimensions",
+        Roshera::Action::"count_dimensions"
     ],
     resource
 )

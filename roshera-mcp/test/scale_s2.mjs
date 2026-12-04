@@ -164,8 +164,13 @@ const table = buildTable();
   // 145 -> 154 (2026-12-03, drawing tools slice 1): drawing_layout_summary,
   // drawing_issues, drawing_score, drawing_certificate, drawing_add_view,
   // drawing_list, drawing_get, drawing_delete, drawing_rename.
-  if (table.size === 154) pass("table holds 154 tools (149 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 154`);
+  // 154 -> 162 (2026-12-03, drawing tools slice 2): drawing_add_dimension
+  // (callouts too), drawing_add_dimension_group, drawing_reattach_dimension,
+  // drawing_delete_added_dimension, drawing_restore_dimension,
+  // drawing_suppressed_dimensions, drawing_restyle_dimensions,
+  // drawing_count_dimensions.
+  if (table.size === 162) pass("table holds 162 tools (157 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 162`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count
@@ -209,8 +214,9 @@ const table = buildTable();
   // 139 -> 140 (2026-11-26): drawing_set_sheet.
   // 140 -> 142 (2026-11-30): ontology_resolve + ontology_issue_fix.
   // 142 -> 151 (2026-12-03): the nine drawing tools of slice 1.
-  if (full.length === 151) pass("full surface exposes exactly 151 tools (meta excluded)");
-  else fail(`full surface exposes ${full.length}, expected 151`);
+  // 151 -> 159 (2026-12-03): the eight dimensioning tools of slice 2.
+  if (full.length === 159) pass("full surface exposes exactly 159 tools (meta excluded)");
+  else fail(`full surface exposes ${full.length}, expected 159`);
   if (!full.some((n) => META_SURFACE.includes(n)))
     pass("full surface omits the meta-tools (they are the minimal-surface mechanism)");
   else fail("full surface unexpectedly includes meta-tools");

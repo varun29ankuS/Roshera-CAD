@@ -474,6 +474,118 @@ fn owed_live_check(
     }
 }
 
+/// Live-check a dimension ADDED to the sheet ([`super::added_dimension`]):
+/// its record re-measured on the live model -- the faces it names resolved by
+/// their persistent ids, the measurement made again. `Dangling` when a face
+/// (or the view) is gone, `Stale` when the value moved or the features no
+/// longer define the measurement; a callout is also stale when what it reads
+/// changed (a hole's depth, a pattern's count).
+fn added_live_check(
+    model: &BRepModel,
+    solid_id: Option<SolidId>,
+    drawing: &Drawing,
+    added: &super::added_dimension::AddedDimension,
+    dim: &super::dimensioning::Dimension2d,
+) -> LiveCheck {
+    use super::added_dimension::{is_gone, live_measure, LiveMeasure};
+    match live_measure(model, solid_id, drawing, added) {
+        LiveMeasure::Measured { value, label } => {
+            let dev = (value - dim.value).abs();
+            let callout = matches!(dim.kind.as_str(), "hole_callout" | "pcd" | "chamfer");
+            let reads_otherwise = callout && label != dim.label;
+            LiveCheck {
+                measured: Some(value),
+                deviation: Some(dev),
+                verdict: if dev <= CERT_DIM_ORACLE_MM && !reads_otherwise {
+                    SheetVerdict::Consistent
+                } else {
+                    SheetVerdict::Stale
+                },
+                detail: reads_otherwise.then(|| {
+                    format!(
+                        "the callout reads '{label}' on the part now, the sheet '{}'",
+                        dim.label
+                    )
+                }),
+            }
+        }
+        LiveMeasure::Refused(r) => LiveCheck {
+            measured: None,
+            deviation: None,
+            verdict: if is_gone(&r) {
+                SheetVerdict::Dangling
+            } else {
+                SheetVerdict::Stale
+            },
+            detail: Some(r.message),
+        },
+    }
+}
+
+/// A head that states equal features with its count, counted on the sheet
+/// (`counted` on its edit): every member must still be on the sheet, still
+/// re-measure (its own check) and still equal the head. Anything else makes
+/// the head's fact stale, naming the member.
+fn explicit_count_check(
+    drawing: &Drawing,
+    head: &super::dimensioning::Dimension2d,
+    edit: Option<&super::dimension_edit::DimensionEdit>,
+    value_check: &dyn Fn(&super::dimensioning::Dimension2d) -> LiveCheck,
+    live: &mut LiveCheck,
+) {
+    let Some(edit) = edit else {
+        return;
+    };
+    let mut findings: Vec<String> = Vec::new();
+    // A suppressed member has left the count (a waived omission of its own).
+    for key in edit
+        .counted
+        .iter()
+        .filter(|k| super::added_dimension::not_suppressed(&drawing.dimension_edits, k))
+    {
+        let member = drawing
+            .views
+            .iter()
+            .flat_map(|v| v.dimensions.iter())
+            .find(|d| d.key.as_deref() == Some(key.as_str()));
+        match member {
+            None => findings.push(format!(
+                "count: a counted feature ({}) is no longer on the sheet",
+                key.get(..8).unwrap_or(key)
+            )),
+            Some(m) => {
+                let check = value_check(m);
+                if check.verdict != SheetVerdict::Consistent {
+                    findings.push(format!(
+                        "count: counted feature {} is {}",
+                        m.id,
+                        check.verdict.label()
+                    ));
+                } else if m.kind != head.kind || (m.value - head.value).abs() > CERT_DIM_ORACLE_MM {
+                    findings.push(format!(
+                        "count: counted feature {} ({}) is not equal to {}",
+                        m.id, m.label, head.label
+                    ));
+                }
+            }
+        }
+    }
+    if findings.is_empty() {
+        return;
+    }
+    if matches!(
+        live.verdict,
+        SheetVerdict::Consistent | SheetVerdict::Unprovenanced
+    ) {
+        live.verdict = SheetVerdict::Stale;
+    }
+    let finding = findings.join("; ");
+    live.detail = Some(match live.detail.take() {
+        Some(d) => format!("{d}; {finding}"),
+        None => finding,
+    });
+}
+
 /// Live-check a CHAIN location ([`super::dimensioning::Dimension2d::chain_from`]):
 /// the distance from the `anchor` feature's location to this one's (`pid`),
 /// both re-measured on the live model. The two records must locate their
@@ -1281,6 +1393,29 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     stage("drafting_dimensions + members");
     let mut facts: Vec<SheetFact> = Vec::new();
 
+    // The live check of one dimension's value, by what it measures: an
+    // ADDED dimension re-measured from its record, a chain link at both
+    // ends, a station the graph owed, else the table's record by pid.
+    let value_check = |dim: &super::dimensioning::Dimension2d| -> LiveCheck {
+        let added = dim
+            .key
+            .as_ref()
+            .and_then(|k| drawing.added_dimensions.get(k));
+        match (added, &dim.chain_from) {
+            (Some(added), _) => added_live_check(model, solid_id, drawing, added, dim),
+            (None, Some(anchor)) => {
+                chain_live_check(&dim.pid, anchor, dim.value, &live_record_by_pid)
+            }
+            (None, None) if super::station_graph::is_owed_dimension(dim.datum.as_ref()) => {
+                owed_live_check(model, solid_id, dim)
+            }
+            (None, None) => dimension_live_check(&dim.pid, dim.value, &live_by_pid),
+        }
+    };
+    // Members a head states with its count ("3× R5", counted on the sheet):
+    // not ink of their own -- checked as part of their head's fact.
+    let counted_in = super::added_dimension::counted_members(drawing);
+
     // ── Per-view facts ────────────────────────────────────────────────────────
     for (vi, view) in drawing.views.iter().enumerate() {
         for dim in &view.dimensions {
@@ -1293,20 +1428,23 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             if edit.is_some_and(|e| e.suppressed.is_some()) {
                 continue;
             }
+            if dim.key.as_ref().is_some_and(|k| counted_in.contains_key(k)) {
+                continue;
+            }
             // The fact states the dimension AS INKED -- measured value plus
             // the tolerance and text authored on it -- from the same function
             // the layout and every renderer ink it with.
-            let ink = super::dimension_edit::dimension_ink(dim, edit, drawing.document_unit);
-            let mut live = match &dim.chain_from {
-                Some(anchor) => chain_live_check(&dim.pid, anchor, dim.value, &live_record_by_pid),
-                None if super::station_graph::is_owed_dimension(dim.datum.as_ref()) => {
-                    owed_live_check(model, solid_id, dim)
-                }
-                None => dimension_live_check(&dim.pid, dim.value, &live_by_pid),
-            };
+            let mut ink = super::dimension_edit::dimension_ink(dim, edit, drawing.document_unit);
+            let mut live = value_check(dim);
             dimension_ink_check(model, dim, edit, &ink, &mut live);
             label_number_check(dim, drawing.document_unit, &mut live);
             counted_members_check(dim, &live_members, &mut live);
+            if let Some(head_key) = dim.key.as_deref() {
+                if let Some(n) = super::added_dimension::explicit_count(drawing, head_key) {
+                    ink.label = format!("{}{}", super::dimensioning::count_prefix(n), ink.label);
+                    explicit_count_check(drawing, dim, edit, &value_check, &mut live);
+                }
+            }
             facts.push(SheetFact {
                 kind: SheetFactKind::Dimension,
                 owner_view: Some(vi),
@@ -1569,11 +1707,12 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             if on_sheet.contains(key.as_str()) {
                 continue;
             }
-            let only_waiver = edit.suppressed.is_some()
-                && edit.tolerance.is_none()
-                && edit.prefix.is_empty()
-                && edit.suffix.is_empty();
-            if only_waiver {
+            if edit.only_waiver() {
+                continue;
+            }
+            // An added dimension that is not drawn is reported once, below,
+            // with why it does not measure.
+            if drawing.added_dimensions.contains_key(key) {
                 continue;
             }
             let mut what: Vec<String> = Vec::new();
@@ -1593,6 +1732,24 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             }
             if edit.text_shift_mm.is_some() {
                 what.push("a move".to_string());
+            }
+            if let Some(n) = edit.decimals {
+                what.push(format!("a precision of {n} places"));
+            }
+            if edit.inspection {
+                what.push("an inspection oval".to_string());
+            }
+            if let Some(style) = edit.style {
+                what.push(format!("a {style:?} style").to_lowercase());
+            }
+            if !edit.counted.is_empty() {
+                what.push(format!("a count of {}", edit.counted.len() + 1));
+            }
+            if edit.uncounted {
+                what.push("an undone count".to_string());
+            }
+            if what.is_empty() {
+                what.push("a placement".to_string());
             }
             facts.push(SheetFact {
                 kind: SheetFactKind::Dimension,
@@ -1616,6 +1773,44 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                          another one. Clear the edit, or author it again on the new dimension"
                             .to_string(),
                     ),
+                },
+            });
+        }
+        // An ADDED dimension the sheet does not draw: its face is gone (the
+        // rebuild could not measure it), or its view was taken off. It is
+        // reported, never dropped, never moved to another face.
+        for (key, added) in &drawing.added_dimensions {
+            if on_sheet.contains(key.as_str()) {
+                continue;
+            }
+            let why = match super::added_dimension::live_measure(model, solid_id, drawing, added) {
+                super::added_dimension::LiveMeasure::Refused(r) => r.message,
+                super::added_dimension::LiveMeasure::Measured { label, .. } => format!(
+                    "it measures {label} now but is not drawn: rebuild the sheet to draw it"
+                ),
+            };
+            facts.push(SheetFact {
+                kind: SheetFactKind::Dimension,
+                owner_view: None,
+                label: format!(
+                    "added dimension {} on {} is not on the sheet",
+                    added.id,
+                    super::added_dimension::view_label(drawing, &added.view)
+                ),
+                value: None,
+                unit: String::new(),
+                pid: Some(key.clone()),
+                face_ids: Vec::new(),
+                datum: None,
+                tolerance: None,
+                live: LiveCheck {
+                    measured: None,
+                    deviation: None,
+                    verdict: SheetVerdict::Dangling,
+                    detail: Some(format!(
+                        "{why}. Reattach it (drawing_reattach_dimension) or delete it \
+                         (drawing_delete_added_dimension)"
+                    )),
                 },
             });
         }
@@ -1963,6 +2158,26 @@ fn dimension_ink_check(
     if let Some(why) = &ink.unresolved {
         stale = true;
         notes.push(format!("tolerance: {why}"));
+    }
+    // A precision prints the value rounded: the number a reader reads must
+    // still be the part's within the oracle (a length rounded to whole
+    // millimetres can print a size the part does not have).
+    if let Some(places) = edit.and_then(|e| e.decimals) {
+        if let Some((shown, _)) = super::dimension_edit::label_value(&ink.label) {
+            let unit = model.document_unit();
+            let (carried, to_mm) = if dim.unit == "deg" {
+                (dim.value, 1.0)
+            } else {
+                (dim.value / unit.per_mm(), unit.per_mm())
+            };
+            if (shown - carried).abs() * to_mm > CERT_DIM_ORACLE_MM {
+                stale = true;
+                notes.push(format!(
+                    "precision: the sheet prints {shown} ({places} places), the part measures \
+                     {carried:.4}"
+                ));
+            }
+        }
     }
     // An angle's printed number IS its claim, and the number re-measured is
     // its value: a label that no longer states that value (to the places it

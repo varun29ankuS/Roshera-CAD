@@ -47,6 +47,9 @@ mod drawing_annotate;
 mod drawing_composition;
 #[cfg(test)]
 mod drawing_composition_tests;
+mod drawing_dimensions;
+#[cfg(test)]
+mod drawing_dimensions_tests;
 mod drawing_edit;
 mod drawing_hands;
 mod drawing_mgr;
@@ -11501,6 +11504,35 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             "/api/drawings/{id}/dimensions/{dim_id}/driver",
             get(drawing_edit::dimension_driver),
+        )
+        // The agent's dimensioning tools (drawing tools slice 2): add what
+        // the kernel measures, reattach, delete, restore, restyle, count --
+        // each planned on a copy, decided by the drawing policy and the
+        // certificate gate, recorded as one `drawing.layout.update`.
+        .route(
+            "/api/drawings/{id}/added-dimensions",
+            post(drawing_dimensions::add_dimension),
+        )
+        .route(
+            "/api/drawings/{id}/added-dimensions/{dim_id}",
+            axum::routing::patch(drawing_dimensions::reattach_dimension)
+                .delete(drawing_dimensions::delete_dimension),
+        )
+        .route(
+            "/api/drawings/{id}/dimensions/{dim_id}/restore",
+            post(drawing_dimensions::restore_dimension),
+        )
+        .route(
+            "/api/drawings/{id}/suppressed-dimensions",
+            get(drawing_dimensions::list_suppressed),
+        )
+        .route(
+            "/api/drawings/{id}/restyle",
+            post(drawing_dimensions::restyle_dimensions),
+        )
+        .route(
+            "/api/drawings/{id}/count",
+            post(drawing_dimensions::count_dimensions),
         )
         .route(
             "/api/drawings/{id}/projection",

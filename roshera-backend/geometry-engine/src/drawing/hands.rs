@@ -115,6 +115,12 @@ pub struct LayoutEdit {
     pub removed_views: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gdt_placements: Vec<KeyedGdtPlacement>,
+    /// Dimensions added to the sheet, reattached (the whole record), or
+    /// deleted (`dimension: None`) ([`super::added_dimension`]). Applying
+    /// the edit records them; [`super::added_dimension::
+    /// materialize_added_dimensions`] measures them onto their views.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_dimensions: Vec<super::added_dimension::KeyedAddedDimension>,
 }
 
 impl LayoutEdit {
@@ -124,6 +130,7 @@ impl LayoutEdit {
             && self.view_move.is_none()
             && self.removed_views.is_empty()
             && self.gdt_placements.is_empty()
+            && self.added_dimensions.is_empty()
     }
 }
 
@@ -167,6 +174,23 @@ impl Drawing {
                 }
                 None => {
                     probe.gdt_placements.remove(&g.key);
+                }
+            }
+        }
+        // Added dimensions: the record is kept (or dropped); what was drawn
+        // of a dropped one goes with it. A kept one is measured onto its view
+        // by `materialize_added_dimensions`, which needs the model.
+        for a in &edit.added_dimensions {
+            match &a.dimension {
+                Some(d) => {
+                    probe.added_dimensions.insert(a.key.clone(), d.clone());
+                }
+                None => {
+                    probe.added_dimensions.remove(&a.key);
+                    for v in &mut probe.views {
+                        v.dimensions
+                            .retain(|d| d.key.as_deref() != Some(a.key.as_str()));
+                    }
                 }
             }
         }
@@ -1572,12 +1596,26 @@ pub fn certificate_gate(
     before: &SheetReadbackCertificate,
     after: &SheetReadbackCertificate,
 ) -> Result<(), HandsRefusal> {
+    certificate_gate_allowing(before, after, &BTreeSet::new())
+}
+
+/// [`certificate_gate`] for a change that is itself a signed suppression:
+/// the omission of each dimension keyed in `suppressing` is that act (a
+/// person's, or an agent's with its reason -- the drawing policy judged who
+/// may), not a side effect. Every other value no longer stated, and a sheet
+/// made unsound, is refused as by the gate.
+pub fn certificate_gate_allowing(
+    before: &SheetReadbackCertificate,
+    after: &SheetReadbackCertificate,
+    suppressing: &BTreeSet<String>,
+) -> Result<(), HandsRefusal> {
     // What would no longer be stated, first: the most specific answer.
     let was: BTreeSet<String> = before.omissions.iter().map(omission_id).collect();
     let lost: Vec<String> = after
         .omissions
         .iter()
         .filter(|o| !was.contains(&omission_id(o)))
+        .filter(|o| !o.key.as_ref().is_some_and(|k| suppressing.contains(k)))
         .map(|o| format!("'{}' ({} on {})", o.label, o.kind, o.view))
         .collect();
     if !lost.is_empty() {
@@ -1760,12 +1798,25 @@ pub struct Assessed {
     pub map_after: SpaceMap,
 }
 
-/// Assess `plan` against the sheet `before` it was planned on: refused when
-/// it adds a layout error (an export of the sheet would be refused for it);
-/// otherwise the space-map delta and the act.
-pub fn assess(before: &Drawing, plan: Plan) -> Result<Assessed, HandsRefusal> {
+/// The layout gate every change of a sheet's ink passes: refused when it
+/// adds a layout error (an export of the sheet would be refused for it) or
+/// puts ink past the drawing frame. A layout verb ([`assess`]) and a flip of
+/// a dimension's arrows or text (the annotate route) pass it alike.
+pub fn layout_gate(before: &Drawing, after: &Drawing) -> Result<(), HandsRefusal> {
+    let lb = compute_layout(before);
+    let la = compute_layout(after);
+    layout_gate_with(before, after, &lb, &la)
+}
+
+/// [`layout_gate`] with the two sheets' layouts already made.
+fn layout_gate_with(
+    before: &Drawing,
+    after: &Drawing,
+    lb: &SheetLayout,
+    la: &SheetLayout,
+) -> Result<(), HandsRefusal> {
     let (errs_before, _) = error_counts(before);
-    let (errs_after, msgs_after) = error_counts(&plan.drawing);
+    let (errs_after, msgs_after) = error_counts(after);
     let worse: Vec<String> = errs_after
         .iter()
         .filter(|(k, n)| **n > errs_before.get(*k).copied().unwrap_or(0))
@@ -1786,13 +1837,11 @@ pub fn assess(before: &Drawing, plan: Plan) -> Result<Assessed, HandsRefusal> {
             ),
         ));
     }
-    let lb = compute_layout(before);
-    let la = compute_layout(&plan.drawing);
     // Ink pushed past the drawing frame is refused too: sliding a number off
     // the paper once LOWERED the sheet's empty-paper finding.
     let frame = frame_rect(&before.sheet());
-    let outside_before = find_ink_outside_frame(&lb, frame).len();
-    let outside: Vec<String> = find_ink_outside_frame(&la, frame)
+    let outside_before = find_ink_outside_frame(lb, frame).len();
+    let outside: Vec<String> = find_ink_outside_frame(la, frame)
         .into_iter()
         .map(|o| format!("{:?} '{}'", o.kind, o.text))
         .collect();
@@ -1805,6 +1854,16 @@ pub fn assess(before: &Drawing, plan: Plan) -> Result<Assessed, HandsRefusal> {
             ),
         ));
     }
+    Ok(())
+}
+
+/// Assess `plan` against the sheet `before` it was planned on: refused when
+/// it does not pass the [`layout_gate`]; otherwise the space-map delta and
+/// the act.
+pub fn assess(before: &Drawing, plan: Plan) -> Result<Assessed, HandsRefusal> {
+    let lb = compute_layout(before);
+    let la = compute_layout(&plan.drawing);
+    layout_gate_with(before, &plan.drawing, &lb, &la)?;
     let mb = space_map(before, &lb);
     let ma = space_map(&plan.drawing, &la);
     let delta = sheet_delta(&mb, &ma);

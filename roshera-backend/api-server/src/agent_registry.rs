@@ -1533,6 +1533,150 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "required": ["drawing_id", "name"]
             }),
         ),
+        // The agent's dimensioning tools (drawing_dimensions.rs, drawing tools
+        // slice 2): it names what and where, the kernel measures every number
+        // (geometry_engine::drawing::added_dimension); each change policy-gated
+        // and recorded as one drawing.layout.update.
+        t(
+            "drawing_add_dimension",
+            Drawing,
+            Experimental,
+            Curated,
+            "Add a dimension the kernel measures: linear between two features (plane, feature axis, tangent, edge, vertex, rim) along an axis or aligned, a diameter, radius, angle, cone angle, arc length, or a callout it recognises (hole stack, hole pattern, pitch circle, chamfer; a thread is refused); refused typed when the features define no such measurement. Recorded by persistent face ids; answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "view": {"type": "string", "description": "the view to draw it in (name or id)"},
+                    "kind": {"type": "string", "enum": ["linear", "diameter", "radius", "angle", "cone_angle", "arc_length", "callout"], "description": "what is measured"},
+                    "from": {"type": "object", "description": "linear / angle: the first feature"},
+                    "to": {"type": "object", "description": "linear / angle: the second feature"},
+                    "along": {"type": "string", "enum": ["x", "y", "z", "horizontal", "vertical", "aligned"], "description": "the direction measured"},
+                    "face": {"type": "integer", "description": "diameter / radius / cone_angle / callout: the face id"},
+                    "edge": {"type": "object", "description": "arc_length: the arc edge"},
+                    "callout": {"type": "string", "enum": ["hole", "pattern", "pcd", "chamfer", "thread"], "description": "kind=callout: which recognised callout"},
+                    "opening": {"type": "string", "enum": ["acute", "obtuse"], "description": "kind=angle: which of the two angles, where the features do not meet at an edge or a corner"}
+                },
+                "required": ["drawing_id", "view", "kind"]
+            }),
+        ),
+        t(
+            "drawing_add_dimension_group",
+            Drawing,
+            Experimental,
+            Curated,
+            "Add a group of locations from one datum feature through several features along one direction, each measured: baseline, chain or ordinate. Answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "view": {"type": "string", "description": "the view to draw it in (name or id)"},
+                    "datum": {"type": "object", "description": "the datum feature every location is measured from"},
+                    "features": {"type": "array", "items": {"type": "object"}, "minItems": 1, "description": "the features located from it"},
+                    "along": {"type": "string", "enum": ["x", "y", "z", "horizontal", "vertical", "aligned"], "description": "the direction measured"},
+                    "style": {"type": "string", "enum": ["baseline", "chain", "ordinate"], "description": "how the group is stated"}
+                },
+                "required": ["drawing_id", "view", "datum", "features", "along", "style"]
+            }),
+        ),
+        t(
+            "drawing_reattach_dimension",
+            Drawing,
+            Experimental,
+            Curated,
+            "Point a dimension you added at other features of the same kind, re-measured; its id, tolerance and text stay. Answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "dimension_id": {"type": "string", "description": "the added dimension's id"},
+                    "from": {"type": "object", "description": "linear / angle: the new first feature"},
+                    "to": {"type": "object", "description": "linear / angle: the new second feature"},
+                    "along": {"type": "string", "enum": ["x", "y", "z", "horizontal", "vertical", "aligned"], "description": "the direction measured"},
+                    "face": {"type": "integer", "description": "the new face"},
+                    "edge": {"type": "object", "description": "arc_length: the new arc edge"}
+                },
+                "required": ["drawing_id", "dimension_id"]
+            }),
+        ),
+        t(
+            "drawing_delete_added_dimension",
+            Drawing,
+            Experimental,
+            Curated,
+            "Delete a dimension you added, for good (a dangling one too); an automatic dimension is refused (suppress it instead). Answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "dimension_id": {"type": "string", "description": "the added dimension's id"}
+                },
+                "required": ["drawing_id", "dimension_id"]
+            }),
+        ),
+        t(
+            "drawing_restore_dimension",
+            Drawing,
+            Experimental,
+            Curated,
+            "Bring back a suppressed dimension (the inverse of drawing_remove_dimension); answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "dimension_id": {"type": "string", "description": "its id (or key) from drawing_suppressed_dimensions"}
+                },
+                "required": ["drawing_id", "dimension_id"]
+            }),
+        ),
+        t(
+            "drawing_suppressed_dimensions",
+            Drawing,
+            Experimental,
+            Curated,
+            "List every suppressed dimension of a sheet: id, key, view, kind, label, who and why.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"}
+                },
+                "required": ["drawing_id"]
+            }),
+        ),
+        t(
+            "drawing_restyle_dimensions",
+            Drawing,
+            Experimental,
+            Curated,
+            "Restyle locations from one datum as baseline, chain or ordinate (named dimensions, or a view's along one axis); answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "style": {"type": "string", "enum": ["baseline", "chain", "ordinate"], "description": "the style to state them in"},
+                    "dimensions": {"type": "array", "items": {"type": "string"}, "description": "the dimension ids to restyle"},
+                    "view": {"type": "string", "description": "or: every location of this view along `along`"},
+                    "along": {"type": "string", "enum": ["x", "y", "z"], "description": "with view: the axis"}
+                },
+                "required": ["drawing_id", "style"]
+            }),
+        ),
+        t(
+            "drawing_count_dimensions",
+            Drawing,
+            Experimental,
+            Curated,
+            "Count equal radii, diameters, angles or blends of one view on one callout ('3× R5'), or uncount a counted callout; answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "dimension_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "count: the equal dimensions; uncount: the counted callout(s)"},
+                    "mode": {"type": "string", "enum": ["count", "uncount"], "description": "count or uncount"}
+                },
+                "required": ["drawing_id", "dimension_ids", "mode"]
+            }),
+        ),
         // Agent hands (POST /api/drawings/{id}/layout, drawing_hands.rs): one
         // layout verb per tool, each recorded and undoable, refused when the
         // sheet would go unsound or stop stating a value, answered with the
@@ -1657,7 +1801,12 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "move_mm": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "move the text / dimension line [right, down] in sheet mm from its automatic place; [0,0] puts it back"},
                     "suppress": {"type": "boolean", "description": "true takes it off the sheet (needs by); false puts it back"},
                     "by": {"type": "string", "description": "who suppresses it (required with suppress=true)"},
-                    "reason": {"type": "string", "description": "why it is suppressed"}
+                    "reason": {"type": "string", "description": "why it is suppressed"},
+                    "decimals": {"type": ["integer", "null"], "description": "the measured value printed to this many places; null back to the sheet's style"},
+                    "inspection": {"type": "boolean", "description": "an inspection dimension, its text in an oval"},
+                    "arrows_flipped": {"type": "boolean", "description": "arrowheads to the other side of the extension lines"},
+                    "text_flipped": {"type": "boolean", "description": "the text on the other side of the dimension line"},
+                    "not_to_scale": {"type": "boolean", "description": "refused when true: every view is drawn to scale"}
                 },
                 "required": ["drawing_id", "dimension_id"]
             }),
@@ -2778,7 +2927,13 @@ mod tests {
         // /issues, /score), drawing_certificate (GET .../certificate), and the
         // sheet as a document -- drawing_add_view, drawing_list, drawing_get,
         // drawing_delete, drawing_rename (the existing drawing_mgr routes).
-        assert_eq!(tools.len(), 139, "expected 139 tools, got {}", tools.len());
+        // 139 -> 147 (2026-12-03, drawing tools slice 2): the dimensioning
+        // tools -- drawing_add_dimension (callouts too),
+        // drawing_add_dimension_group, drawing_reattach_dimension,
+        // drawing_delete_added_dimension, drawing_restore_dimension,
+        // drawing_suppressed_dimensions, drawing_restyle_dimensions,
+        // drawing_count_dimensions (drawing_dimensions.rs).
+        assert_eq!(tools.len(), 147, "expected 147 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -2795,7 +2950,8 @@ mod tests {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 151, "139 table rows + 12 assembly definitions");
+        // 151 -> 159 (2026-12-03, drawing tools slice 2): 147 table rows.
+        assert_eq!(tools.len(), 159, "147 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

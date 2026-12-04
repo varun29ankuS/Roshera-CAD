@@ -230,6 +230,7 @@ fn write_stylesheet(out: &mut String) {
         super::dimension_edit::TOL_FONT_MM
     ));
     out.push_str("    .dim-box { stroke: #111; stroke-width: 0.18; fill: none; }\n");
+    out.push_str("    .dim-inspection { stroke: #111; stroke-width: 0.18; fill: none; }\n");
     // Zone markers — 3 mm bold, centred in the margin cells.
     out.push_str(
         "    .zone { font: 700 3.6px sans-serif; fill: #111; text-anchor: middle; \
@@ -665,7 +666,35 @@ fn render_dimensions(out: &mut String, layout: &SheetLayout) {
         if pd.boxed {
             dim_box(out, pd);
         }
+        if pd.inspection {
+            dim_oval(out, pd);
+        }
     }
+}
+
+/// Ink an inspection dimension's oval (ASME Y14.5): the box of a basic
+/// dimension with half-circle ends, round the text, turned with it.
+fn dim_oval(out: &mut String, pd: &super::layout::PlacedDimension) {
+    use super::layout::{DIM_TEXT_FONT_MM, GLYPH_ADVANCE_EM};
+    let h = DIM_TEXT_FONT_MM + 0.9;
+    let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6 + h;
+    let [x, y] = pd.text_anchor;
+    let transform = if pd.text_rot_deg.abs() < 1e-6 {
+        String::new()
+    } else {
+        format!(
+            " transform=\"rotate({:.1} {x:.3} {y:.3})\"",
+            pd.text_rot_deg
+        )
+    };
+    let _ = writeln!(
+        out,
+        "  <rect class=\"dim-inspection\" x=\"{:.3}\" y=\"{:.3}\" width=\"{w:.3}\" height=\"{h:.3}\" rx=\"{:.3}\" ry=\"{:.3}\"{transform} />",
+        x - 0.5 * w,
+        y - DIM_TEXT_FONT_MM - 0.35,
+        0.5 * h,
+        0.5 * h,
+    );
 }
 
 /// Ink a dimension whose tolerance is two stacked lines: the value, then the
@@ -1768,6 +1797,7 @@ pub(crate) mod ordinate_ink_tests {
             ext_breaks: Default::default(),
             arc: None,
             ordinate: true,
+            inspection: false,
         }
     }
 

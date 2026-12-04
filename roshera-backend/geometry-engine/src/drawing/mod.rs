@@ -23,6 +23,7 @@
 //! SVG rendering lives in [`svg`]; REST and frontend integration lives
 //! in `api-server` and `roshera-app` respectively.
 
+pub mod added_dimension;
 pub mod arcs;
 pub mod centerlines;
 pub mod completeness;
@@ -56,6 +57,12 @@ pub mod types;
 pub mod verify;
 pub mod visibility;
 
+pub use added_dimension::{
+    materialize_added_dimensions, plan_add, plan_add_group, plan_count, plan_delete, plan_reattach,
+    plan_restore, plan_restyle, suppressed_dimensions, AddedDimension, AddedSpec, Along,
+    CalloutKind, CountMode, DimensionPlan, DimensionRefusal, DimensionRequest, Feature,
+    FeaturePick, GroupStyle, ReattachRequest, RestyleRequest, Side, SuppressedDimension,
+};
 pub use centerlines::{centerlines, Centerline};
 pub use completeness::{dimension_omissions, DimensionOmission, OmissionReason};
 pub use composition::{
@@ -63,7 +70,7 @@ pub use composition::{
     Issue, IssueSource, LayoutSummary, SCORE_DEFINITIONS,
 };
 pub use dimension_edit::{
-    dimension_ink, DimInk, DimStack, DimTolerance, DimensionEdit, DimensionEditError,
+    dimension_ink, DimInk, DimStack, DimStyle, DimTolerance, DimensionEdit, DimensionEditError,
     DimensionEdits, Waiver,
 };
 pub use dimensioning::{

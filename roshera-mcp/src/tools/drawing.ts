@@ -341,7 +341,11 @@ export function registerDrawingTools(server: ToolHost): void {
       "TOLERANCE (symmetric, bilateral, limits, ISO 286 class such as H7 or g6, " +
       "basic, reference), text before/after the value ('4X', 'TYP', " +
       "'M12x1.75-6H'), move it, or SUPPRESS it (signed with `by`; the " +
-      "certificate lists it as a waived omission). The value itself is measured " +
+      "certificate lists it as a waived omission); its FLAGS: decimals (the measured " +
+      "value printed to N places -- refused by policy when the rounding prints a size " +
+      "the part does not have), inspection (an oval), arrows_flipped and text_flipped " +
+      "(to the other side), reference and basic via tolerance; not_to_scale is refused " +
+      "(every view is drawn to scale). The value itself is measured " +
       "and cannot be typed (drawing_set_dimension changes the part). Recorded " +
       "in the timeline; undoable. Refused typed for a class outside the ISO 286 " +
       "tables or a dimension without a persistent identity.",
@@ -378,10 +382,30 @@ export function registerDrawingTools(server: ToolHost): void {
       suppress: z.boolean().optional().describe("true takes it off the sheet (needs by); false puts it back"),
       by: z.string().optional().describe("who suppresses it (required with suppress=true)"),
       reason: z.string().optional().describe("why it is suppressed (an agent must say: refused by policy without one)"),
+      decimals: z
+        .number()
+        .int()
+        .min(0)
+        .max(6)
+        .nullable()
+        .optional()
+        .describe("print the measured value to this many decimal places; null back to the sheet's style"),
+      inspection: z.boolean().optional().describe("true: an inspection dimension, its text in an oval"),
+      arrows_flipped: z.boolean().optional().describe("true: arrowheads to the other side of the extension lines"),
+      text_flipped: z.boolean().optional().describe("true: the text on the other side of the dimension line"),
+      not_to_scale: z
+        .boolean()
+        .optional()
+        .describe("refused when true: every view is projected at its scale, so the mark would be untrue"),
     },
     async (a) => {
       try {
         const body: Record<string, unknown> = {};
+        if (a.decimals !== undefined) body.decimals = a.decimals;
+        if (a.inspection !== undefined) body.inspection = a.inspection;
+        if (a.arrows_flipped !== undefined) body.arrows_flipped = a.arrows_flipped;
+        if (a.text_flipped !== undefined) body.text_flipped = a.text_flipped;
+        if (a.not_to_scale !== undefined) body.not_to_scale = a.not_to_scale;
         if (a.tolerance !== undefined) {
           switch (a.tolerance) {
             case "none":

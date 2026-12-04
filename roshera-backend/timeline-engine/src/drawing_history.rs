@@ -472,5 +472,45 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
             _ => {}
         }
     }
+    // Dimensions ADDED to a sheet, and the edits that reshape its automatic
+    // ones (a chain restyle, an undone count), were replayed above as
+    // records; they are measured onto their views on the part as it stands
+    // now -- by the persistent ids of their faces. One that no longer
+    // measures is left off its view and stated here; the sheet certificate
+    // reports it dangling.
+    let needs: Vec<Uuid> = out
+        .drawings
+        .iter()
+        .filter(|(_, d)| {
+            !d.added_dimensions.is_empty()
+                || d.dimension_edits.values().any(|e| {
+                    e.uncounted || e.style == Some(geometry_engine::drawing::DimStyle::Chain)
+                })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    if !needs.is_empty() {
+        let (model, _, _) = frames.replay(&geometry);
+        for id in needs {
+            if let Some(d) = out.drawings.get_mut(&id) {
+                for m in geometry_engine::drawing::materialize_added_dimensions(&model, d, None) {
+                    if let Some(r) = m.refused {
+                        out.issues.push(if m.reshape {
+                            format!(
+                                "drawing {id}: the restyle or count authored on {} is not \
+                                 applied: {}",
+                                m.id, r.message
+                            )
+                        } else {
+                            format!(
+                                "drawing {id}: the added dimension {} is not drawn: {}",
+                                m.id, r.message
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
     out
 }

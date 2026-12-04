@@ -176,6 +176,56 @@ namespace Roshera {
         context: SheetChange,
     };
 
+    // A dimension, a recognised callout or a group of locations ADDED to a
+    // sheet (POST /api/drawings/{id}/added-dimensions): the caller names the
+    // features, the kernel measures the value. The facts are the
+    // certificates of the sheet before and of the candidate with it.
+    action add_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // An added dimension pointed at other features of the same kind,
+    // re-measured (PATCH /api/drawings/{id}/added-dimensions/{dim}).
+    action reattach_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Dimension],
+        context: SheetChange,
+    };
+
+    // An added dimension taken off the sheet for good
+    // (DELETE /api/drawings/{id}/added-dimensions/{dim}).
+    action delete_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Dimension],
+        context: SheetChange,
+    };
+
+    // A suppressed dimension brought back
+    // (POST /api/drawings/{id}/dimensions/{dim}/restore).
+    action restore_dimension appliesTo {
+        principal: [Human, Agent],
+        resource: [Dimension],
+        context: SheetChange,
+    };
+
+    // Locations restated as baseline, chain or ordinate
+    // (POST /api/drawings/{id}/restyle).
+    action restyle_dimensions appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
+    // Equal features stated once with their count, or one by one again
+    // (POST /api/drawings/{id}/count).
+    action count_dimensions appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
     // The sheet's title.
     action rename appliesTo {
         principal: [Human, Agent],

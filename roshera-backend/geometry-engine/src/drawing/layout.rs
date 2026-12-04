@@ -458,6 +458,10 @@ pub struct PlacedDimension {
     /// layouts parsing.
     #[serde(default)]
     pub ordinate: bool,
+    /// An inspection dimension (ASME Y14.5): the text is drawn in an oval.
+    /// `#[serde(default)]` keeps stored layouts parsing.
+    #[serde(default)]
+    pub inspection: bool,
 }
 
 /// Is this an ALIGNED dimension (ISO 129-1): a straight dimension whose line
@@ -3602,6 +3606,7 @@ fn angular_dimension(
         boxed: false,
         ext_breaks: Default::default(),
         ordinate: false,
+        inspection: false,
         arc: Some(DimArc {
             centre: a,
             radius: r,
@@ -3850,6 +3855,28 @@ fn place_dimensions_led(
     // ([`super::dimension_edit::DimPlacement`]), honoured before the search.
     let mut pins: std::collections::HashMap<String, super::dimension_edit::DimPlacement> =
         std::collections::HashMap::new();
+    // Arrowheads and text turned to the other side (`arrows_flipped`,
+    // `text_flipped`), and how a location is stated with the others from its
+    // datum (`style`), by dimension id.
+    let mut flips: std::collections::HashMap<String, (bool, bool)> =
+        std::collections::HashMap::new();
+    let mut styles: std::collections::HashMap<String, super::dimension_edit::DimStyle> =
+        std::collections::HashMap::new();
+    // Equal features counted into another's callout ("3× R5", `counted` on
+    // the head's edit) are stated by that callout, not drawn on their own.
+    // The count a head prints is the members its count states: on the sheet
+    // and not suppressed -- the rule the certificate reads the count by.
+    let present: std::collections::HashSet<&str> = view
+        .dimensions
+        .iter()
+        .filter_map(|d| d.key.as_deref())
+        .filter(|k| super::added_dimension::not_suppressed(edits, k))
+        .collect();
+    let counted_in: std::collections::HashSet<&str> = edits
+        .values()
+        .filter(|e| e.suppressed.is_none())
+        .flat_map(|e| e.counted.iter().map(String::as_str))
+        .collect();
     let shown: Vec<crate::drawing::dimensioning::Dimension2d> = view
         .dimensions
         .iter()
@@ -3858,12 +3885,35 @@ fn place_dimensions_led(
             if edit.is_some_and(|e| e.suppressed.is_some()) {
                 return None;
             }
-            let ink = super::dimension_edit::dimension_ink(d, edit, unit);
+            if d.key.as_deref().is_some_and(|k| counted_in.contains(k)) {
+                return None;
+            }
+            let mut ink = super::dimension_edit::dimension_ink(d, edit, unit);
+            if let Some(e) = edit.filter(|e| !e.counted.is_empty()) {
+                let n = 1 + e
+                    .counted
+                    .iter()
+                    .filter(|k| present.contains(k.as_str()))
+                    .count();
+                let prefix = crate::drawing::dimensioning::count_prefix(n);
+                ink.label = format!("{prefix}{}", ink.label);
+                if let Some(stack) = &mut ink.stack {
+                    stack.lead = format!("{prefix}{}", stack.lead);
+                }
+            }
             let mut inked = d.clone();
             inked.label = ink.label.clone();
             inks.insert(d.id.clone(), (ink, edit.and_then(|e| e.text_shift_mm)));
             if let Some(p) = edit.and_then(|e| e.placement).filter(|p| !p.is_empty()) {
                 pins.insert(d.id.clone(), p);
+            }
+            if let Some(e) = edit {
+                if e.arrows_flipped || e.text_flipped {
+                    flips.insert(d.id.clone(), (e.arrows_flipped, e.text_flipped));
+                }
+                if let Some(s) = e.style {
+                    styles.insert(d.id.clone(), s);
+                }
             }
             Some(inked)
         })
@@ -3888,6 +3938,10 @@ fn place_dimensions_led(
         /// Put in a band or lane by a layout verb: kept where it was put,
         /// never taken into an ordinate ladder.
         pinned: bool,
+        /// How it is stated with the others from its datum, when that was
+        /// chosen: an ORDINATE one is written in the band whatever the
+        /// ladder's length, a BASELINE one never is.
+        style: Option<super::dimension_edit::DimStyle>,
     }
     let mut horiz: Vec<Lin> = Vec::new();
     let mut vert: Vec<Lin> = Vec::new();
@@ -3925,7 +3979,10 @@ fn place_dimensions_led(
         let (mut below, mut left) = (false, false);
         for d in &shown {
             if is_tabled(d)
-                || matches!(d.kind.as_str(), "hole_callout" | "radius" | "angle")
+                || matches!(
+                    d.kind.as_str(),
+                    "hole_callout" | "radius" | "angle" | "arc_length"
+                )
                 || crate::drawing::dimensioning::is_blend_callout(&d.kind)
                 || crate::drawing::dimensioning::draws_aligned(d)
             {
@@ -4045,6 +4102,8 @@ fn place_dimensions_led(
         } else if crate::drawing::dimensioning::is_blend_callout(&d.kind)
             || d.kind == "radius"
             || (d.kind == "angle" && !d.entities.is_empty())
+            // An arc length is called out on a leader to the arc's middle.
+            || d.kind == "arc_length"
         {
             // An arc's radius: the arrow touches the arc at `a` (its span
             // runs from there to the arc's centre). A cone's angle: the arrow
@@ -4437,6 +4496,7 @@ fn place_dimensions_led(
                 boxed: false,
                 ext_breaks: Default::default(),
                 ordinate: false,
+                inspection: false,
                 arc: None,
             });
             if let Some(note) = note {
@@ -4468,6 +4528,7 @@ fn place_dimensions_led(
                     boxed: false,
                     ext_breaks: Default::default(),
                     ordinate: false,
+                    inspection: false,
                     arc: None,
                 });
             }
@@ -4503,6 +4564,7 @@ fn place_dimensions_led(
                 boxed: false,
                 ext_breaks: Default::default(),
                 ordinate: false,
+                inspection: false,
                 arc: None,
             });
             continue;
@@ -4532,6 +4594,7 @@ fn place_dimensions_led(
                 tc: 0.5 * (a[0] + b[0]),
                 position: d.kind == "position",
                 pinned: pins.contains_key(&d.id),
+                style: styles.get(&d.id).copied(),
             });
         } else {
             vert.push(Lin {
@@ -4544,6 +4607,7 @@ fn place_dimensions_led(
                 tc: 0.5 * (a[1] + b[1]),
                 position: d.kind == "position",
                 pinned: pins.contains_key(&d.id),
+                style: styles.get(&d.id).copied(),
             });
         }
     }
@@ -4652,19 +4716,33 @@ fn place_dimensions_led(
                                                    // values in one band nearest the part ([`place_ordinate_band`]); the
                                                    // rest of the stack is laid in lanes beyond it.
         let ordinate_ids: std::collections::HashSet<String> = {
-            let cands: Vec<usize> = stack
+            use super::dimension_edit::DimStyle;
+            // Locations restyled as ORDINATE form the ladder, however few
+            // (all of them must share their datum); else the automatic
+            // ladder of ten or more, never taking one restyled BASELINE.
+            let forced: Vec<usize> = stack
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.position && !d.pinned)
+                .filter(|(_, d)| d.style == Some(DimStyle::Ordinate))
                 .map(|(i, _)| i)
                 .collect();
+            let (cands, min): (Vec<usize>, usize) = if forced.is_empty() {
+                (
+                    stack
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| d.position && !d.pinned && d.style.is_none())
+                        .map(|(i, _)| i)
+                        .collect(),
+                    super::ordinate::ORDINATE_MIN_LADDER,
+                )
+            } else {
+                let n = forced.len();
+                (forced, n)
+            };
             let spans: Vec<(f64, f64)> =
                 cands.iter().map(|&i| (stack[i].lo, stack[i].hi)).collect();
-            match super::ordinate::find_ladder(
-                &spans,
-                super::ordinate::ORDINATE_MIN_LADDER,
-                CHAIN_EPS,
-            ) {
+            match super::ordinate::find_ladder(&spans, min, CHAIN_EPS) {
                 Some((datum, members)) => {
                     let members: Vec<&Lin> = members.iter().map(|&k| &stack[cands[k]]).collect();
                     let values: Vec<OrdinateValue> = std::iter::once(OrdinateValue {
@@ -5057,6 +5135,7 @@ fn place_dimensions_led(
                 boxed: false,
                 ext_breaks: Default::default(),
                 ordinate: false,
+                inspection: false,
                 arc: None,
             });
         }
@@ -5132,6 +5211,17 @@ fn place_dimensions_led(
         if pd.label == ink.label {
             pd.stack = ink.stack.clone();
             pd.boxed = ink.boxed;
+            pd.inspection = ink.inspection;
+        }
+        if let Some(&(arrows, text)) = flips.get(id) {
+            if pd.dim_id == id {
+                if arrows {
+                    flip_arrows(pd);
+                }
+                if text {
+                    flip_text(pd);
+                }
+            }
         }
         if let Some(by) = shift {
             shift_placed_dimension(pd, *by);
@@ -5143,6 +5233,79 @@ fn place_dimensions_led(
     break_extension_lines_round_numbers(&mut result);
 
     result
+}
+
+/// How far a dimension line runs on past an arrowhead turned to the outside
+/// of its extension line (sheet mm): the arrow's length and a gap.
+const OUTSIDE_ARROW_RUN_MM: f64 = 4.0;
+
+/// A straight dimension: a line between two extension lines, not an
+/// ordinate value, an angle's arc, a leader or a point callout.
+fn is_straight(pd: &PlacedDimension) -> bool {
+    let len = |s: &[[f64; 2]; 2]| (s[0][0] - s[1][0]).hypot(s[0][1] - s[1][1]);
+    !pd.ordinate
+        && pd.arc.is_none()
+        && len(&pd.line) > 1e-6
+        && len(&pd.ext[0]) > 1e-6
+        && len(&pd.ext[1]) > 1e-6
+}
+
+/// Turn a straight dimension's arrowheads to the other side of their
+/// extension lines (`arrows_flipped`): inside -> outside, pointing in, with
+/// the dimension line run on past each; outside -> inside. The tips stay on
+/// the extension lines, so the span it states does not change.
+pub(crate) fn flip_arrows(pd: &mut PlacedDimension) {
+    if !is_straight(pd) {
+        return;
+    }
+    let [t0, t1] = [pd.arrows[0].tip, pd.arrows[1].tip];
+    let (dx, dy) = (t1[0] - t0[0], t1[1] - t0[1]);
+    let len = dx.hypot(dy);
+    if len < 1e-9 {
+        return;
+    }
+    let u = [dx / len, dy / len];
+    for ar in &mut pd.arrows {
+        ar.dir = [-ar.dir[0], -ar.dir[1]];
+    }
+    // Pointing in from outside: the base of arrow 0 lies before t0.
+    let outside = pd.arrows[0].dir[0] * u[0] + pd.arrows[0].dir[1] * u[1] < 0.0;
+    let along = |p: [f64; 2]| (p[0] - t0[0]) * u[0] + (p[1] - t0[1]) * u[1];
+    let (mut lo, mut hi) = (
+        along(pd.line[0]).min(along(pd.line[1])),
+        along(pd.line[0]).max(along(pd.line[1])),
+    );
+    if outside {
+        lo = lo.min(-OUTSIDE_ARROW_RUN_MM);
+        hi = hi.max(len + OUTSIDE_ARROW_RUN_MM);
+    } else {
+        lo = lo.min(0.0);
+        hi = hi.max(len);
+    }
+    let at = |s: f64| [t0[0] + u[0] * s, t0[1] + u[1] * s];
+    pd.line = [at(lo), at(hi)];
+}
+
+/// Put a straight dimension's text on the other side of its dimension line
+/// (`text_flipped`): mirrored across the line, at the same distance from it.
+pub(crate) fn flip_text(pd: &mut PlacedDimension) {
+    if !is_straight(pd) {
+        return;
+    }
+    let [p0, p1] = pd.line;
+    let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+    let len = dx.hypot(dy);
+    if len < 1e-9 {
+        return;
+    }
+    let n = [-dy / len, dx / len];
+    let b = placed_text_box(pd);
+    let c = [0.5 * (b.x0 + b.x1), 0.5 * (b.y0 + b.y1)];
+    let s = (c[0] - p0[0]) * n[0] + (c[1] - p0[1]) * n[1];
+    pd.text_anchor = [
+        pd.text_anchor[0] - 2.0 * s * n[0],
+        pd.text_anchor[1] - 2.0 * s * n[1],
+    ];
 }
 
 /// A length a view draws true only ALIGNED
@@ -5272,6 +5435,7 @@ fn place_aligned(
                 ext_breaks: Default::default(),
                 arc: None,
                 ordinate: false,
+                inspection: false,
             };
             if !blocked(&pd) {
                 let n_cross = crossings(&pd);
@@ -5390,6 +5554,7 @@ fn place_ordinate_band(
                 ext_breaks: Default::default(),
                 arc: None,
                 ordinate: true,
+                inspection: false,
             };
             if text_blocked(&placed_text_box(&pd)) {
                 continue 'side;
@@ -6500,6 +6665,7 @@ mod tests {
             boxed: false,
             ext_breaks: [Vec::new(), Vec::new()],
             ordinate: false,
+            inspection: false,
             arc: None,
         };
         let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &[], std::slice::from_ref(&pd));

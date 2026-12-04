@@ -36,7 +36,12 @@ forbid (
         Roshera::Action::"layout",
         Roshera::Action::"add_view",
         Roshera::Action::"remove_view",
-        Roshera::Action::"update_view"
+        Roshera::Action::"update_view",
+        Roshera::Action::"add_dimension",
+        Roshera::Action::"reattach_dimension",
+        Roshera::Action::"restore_dimension",
+        Roshera::Action::"restyle_dimensions",
+        Roshera::Action::"count_dimensions"
     ],
     resource
 )

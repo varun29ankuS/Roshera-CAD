@@ -1324,6 +1324,34 @@ fn dimension_ink(pd: &PlacedDimension, sheet_h: f64) -> Vec<Entity> {
             ));
         }
     }
+    // An inspection dimension's oval: the two long sides and a half circle
+    // at each end, in chords, turned with the text (the SVG's rounded box).
+    if pd.inspection {
+        let (lo, hi) = (-0.75, DIM_TEXT_FONT_MM + 0.15);
+        let r = 0.5 * (hi - lo);
+        let mid = 0.5 * (hi + lo);
+        let half =
+            0.5 * (pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6);
+        let (sin, cos) = rotation_deg.to_radians().sin_cos();
+        let at = |u: f64, v: f64| [x + u * cos - v * sin, y + u * sin + v * cos];
+        out.push(line_entity(LAYER_DIMENSIONS, at(-half, lo), at(half, lo)));
+        out.push(line_entity(LAYER_DIMENSIONS, at(-half, hi), at(half, hi)));
+        const CHORDS: usize = 8;
+        for (cx, from) in [
+            (half, -std::f64::consts::FRAC_PI_2),
+            (-half, std::f64::consts::FRAC_PI_2),
+        ] {
+            for k in 0..CHORDS {
+                let t0 = from + std::f64::consts::PI * k as f64 / CHORDS as f64;
+                let t1 = from + std::f64::consts::PI * (k + 1) as f64 / CHORDS as f64;
+                out.push(line_entity(
+                    LAYER_DIMENSIONS,
+                    at(cx + r * t0.cos(), mid + r * t0.sin()),
+                    at(cx + r * t1.cos(), mid + r * t1.sin()),
+                ));
+            }
+        }
+    }
     out
 }
 
