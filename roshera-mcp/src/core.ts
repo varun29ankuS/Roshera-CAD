@@ -908,8 +908,14 @@ function errorHint(msg: string): string | null {
     m.includes("not certified")
   )
     return "the kernel produced an unsound result and refused it (the moat held) — inspect with verify_part / ground_truth; do NOT assume the geometry is valid.";
-  if (m.includes("api_key_rate_limited") || m.includes("429"))
+  // The server answers 429 for two different reasons (auth_middleware.rs),
+  // and they want different next steps. Most specific first.
+  if (m.includes("rate_limit_exceeded"))
+    return "rate limited for a few seconds, not refused: too many requests in the last minute (the server's per-minute limiter, separate from the key's hourly budget). Wait a few seconds and retry the same call. A cad_program sends one request per op and more for its checks, so split a very long program into shorter ones. Do not replace the key or reconnect.";
+  if (m.includes("api_key_rate_limited"))
     return "rate limited, not refused: the key is valid but has used its request budget for now — wait the seconds the message names, then retry the same call. Do not replace the key or reconnect.";
+  if (m.includes("429"))
+    return "rate limited, not refused: the server answered 429 without saying which limit. Wait a few seconds and retry the same call; if it repeats, wait longer. Do not replace the key or reconnect.";
   if (m.includes("401") || m.includes("unauthorized"))
     return "the backend refused the credential — set ROSHERA_API_KEY to a valid key and reconnect the MCP (the key is read once at process start).";
   if (m.includes("no live solid") || m.includes("not found"))
@@ -1014,6 +1020,144 @@ export async function uuidForPart(partId: number): Promise<string> {
       `is dead. Use the ids from the op's own result, or list_parts for the ` +
       `current set.`,
   );
+}
+
+/** The live scene's part_id → object_uuid map, read once (one snapshot). */
+async function liveUuidsByPartId(): Promise<Map<number, string>> {
+  const snap = await api("GET", "/api/scene/snapshot");
+  const objects = Array.isArray(snap?.objects) ? snap.objects : [];
+  const out = new Map<number, string>();
+  for (const o of objects) {
+    const id = o?.analytical_geometry?.solid_id;
+    if (typeof id === "number" && typeof o?.id === "string") out.set(id, o.id);
+  }
+  return out;
+}
+
+/**
+ * A part named by EITHER of its two ids, resolved to its `object_uuid`.
+ *
+ * Every tool whose route speaks object_uuid takes the part's integer part_id
+ * as well — the id every inspect/render/label tool speaks, and the one agents
+ * reach for (pilot 2026-12-04, P4: `part_rename` refused a part_id at the
+ * schema). Such a tool takes both, optional, and resolves here:
+ *   - the uuid alone: used as given (no lookup — the route answers for it);
+ *   - part_id alone: resolved through the live scene snapshot;
+ *   - both: resolved, and refused if they name different parts;
+ *   - neither, or a part_id that names no live solid: a typed refusal naming
+ *     both forms. Never a guess.
+ * `uuidParam` / `partIdParam` are the tool's own names for the two fields
+ * (`object` / `part_id`, `object_a` / `part_id_a`, …), so the refusal speaks
+ * the tool's vocabulary. Gating: gates.ts `BASE_REFS` reads BOTH fields, so a
+ * part named by part_id meets the unsound-base gate exactly as a uuid does.
+ */
+export type PartRef =
+  | { ok: true; object_uuid: string }
+  | { ok: false; payload: Record<string, unknown> };
+
+function bothForms(tool: string, partIdParam: string, uuidParam: string): string {
+  return `${tool} names its part by ${partIdParam} (integer part_id, list_parts) or ${uuidParam} (string object_uuid)`;
+}
+
+function notLive(tool: string, partIdParam: string, uuidParam: string, dead: number[]) {
+  // A live fact (ids renumber with every mutation), so no `refused` flag: the
+  // refusal cache must not answer a later, valid re-issue with it.
+  return {
+    error_code: "part_not_live",
+    reason:
+      `${bothForms(tool, partIdParam, uuidParam)}; part_id ${dead.join(", ")} ` +
+      `name${dead.length === 1 ? "s" : ""} no live solid.`,
+    hint:
+      "every mutating op (boolean, shell, blend) mints a NEW part_id and consumes its inputs. " +
+      `Use the part_id or ${uuidParam} from your most recent op's result, or list_parts for the current set.`,
+    details: { [partIdParam]: dead.length === 1 ? dead[0] : dead },
+    retryable: false,
+  };
+}
+
+export async function resolvePartRef(
+  tool: string,
+  uuidParam: string,
+  part_id: number | undefined,
+  object_uuid: string | undefined,
+  partIdParam = "part_id",
+): Promise<PartRef> {
+  const both = bothForms(tool, partIdParam, uuidParam);
+  if (part_id === undefined && object_uuid === undefined) {
+    return {
+      ok: false,
+      payload: {
+        refused: true,
+        error_code: "missing_part_ref",
+        reason: `${both}; neither was given.`,
+        hint: `pass ${partIdParam} (as render_part / get_part take it) or ${uuidParam}; list_parts gives both.`,
+        retryable: false,
+      },
+    };
+  }
+  if (part_id === undefined) return { ok: true, object_uuid: object_uuid as string };
+  // A failed scene read throws ApiError: transport, never "not live".
+  const resolved = (await liveUuidsByPartId()).get(part_id);
+  if (resolved === undefined) {
+    return { ok: false, payload: notLive(tool, partIdParam, uuidParam, [part_id]) };
+  }
+  if (object_uuid !== undefined && object_uuid.toLowerCase() !== resolved.toLowerCase()) {
+    return {
+      ok: false,
+      payload: {
+        refused: true,
+        error_code: "part_ref_mismatch",
+        reason:
+          `${both}; both were given and they name different parts: ${partIdParam} ${part_id} is ` +
+          `${resolved}, not ${object_uuid}.`,
+        hint: "pass one of them.",
+        details: { [partIdParam]: part_id, [uuidParam]: object_uuid, part_id_resolves_to: resolved },
+        retryable: false,
+      },
+    };
+  }
+  return { ok: true, object_uuid: resolved };
+}
+
+/**
+ * A LIST of parts named by part_ids OR object_uuids (boolean_many's tools,
+ * export_part's objects), resolved in ONE scene read, before anything runs —
+ * part_ids renumber after every boolean, uuids do not, so a list is resolved
+ * up front and the op works on uuids from then on.
+ *   - uuids alone: used as given;
+ *   - part_ids alone: every one resolved, or a typed `part_not_live` naming
+ *     each dead id (nothing runs);
+ *   - both lists: refused typed — two lists cannot be merged without guessing
+ *     an order;
+ *   - neither: `undefined` (the tool decides what an absent list means —
+ *     export_part: every solid; boolean_many's schema requires one).
+ */
+export async function resolvePartRefs(
+  tool: string,
+  uuidParam: string,
+  partIdParam: string,
+  part_ids: number[] | undefined,
+  uuids: string[] | undefined,
+): Promise<{ ok: true; object_uuids: string[] | undefined } | { ok: false; payload: Record<string, unknown> }> {
+  const hasIds = part_ids !== undefined && part_ids.length > 0;
+  const hasUuids = uuids !== undefined && uuids.length > 0;
+  if (hasIds && hasUuids) {
+    return {
+      ok: false,
+      payload: {
+        refused: true,
+        error_code: "part_ref_mismatch",
+        reason: `${bothForms(tool, partIdParam, uuidParam)}; both lists were given — give one.`,
+        hint: `pass ${partIdParam} or ${uuidParam}, not both.`,
+        retryable: false,
+      },
+    };
+  }
+  if (!hasIds) return { ok: true, object_uuids: hasUuids ? uuids : undefined };
+  const live = await liveUuidsByPartId();
+  const dead = (part_ids as number[]).filter((id) => !live.has(id));
+  if (dead.length > 0) return { ok: false, payload: notLive(tool, partIdParam, uuidParam, dead) };
+  return { ok: true, object_uuids: (part_ids as number[]).map((id) => live.get(id) as string) };
 }
 
 /**

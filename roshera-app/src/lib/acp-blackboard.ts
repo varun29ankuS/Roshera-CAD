@@ -28,6 +28,7 @@
  */
 
 import { joinAgentText, needsNewSegment } from './agent-segments'
+import { reduceThinking, type ThinkingUpdate } from './agent-thinking'
 import { useBlackboardStore } from '@/stores/blackboard-store'
 import { useAcpSessionStore } from '@/stores/acp-session-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
@@ -409,9 +410,21 @@ export async function runAcpTurn(client: AcpClient, content: AcpPromptContent): 
   }
 
   const unsubscribe = client.onUpdate((update: AcpSessionUpdate) => {
+    // The turn's thinking row (`agent-thinking.ts`): reasoning as it streams,
+    // tool calls, whether the reply has begun. Presentation state, never a
+    // notebook line.
+    {
+      const b = useBlackboardStore.getState()
+      const next = reduceThinking(b.turnThinking, update as ThinkingUpdate)
+      if (next !== b.turnThinking) b.setTurnThinking(next)
+    }
     switch (update.sessionUpdate) {
-      case 'agent_message_chunk':
-      case 'agent_thought_chunk': {
+      case 'agent_thought_chunk':
+        // The agent's REASONING is shown live under the turn (above), and is
+        // never joined into the reply: the reply line is persisted as the
+        // agent's authored text, and its working is not that.
+        return
+      case 'agent_message_chunk': {
         const content = update.content
         const chunk = content.type === 'text' ? (content as { text: string }).text : ''
         if (!chunk) return

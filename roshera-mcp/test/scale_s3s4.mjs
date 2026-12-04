@@ -419,7 +419,10 @@ console.log("(b) cad_program: 3rd op fails at execution → ledger [ok,ok,err], 
   const { state, restore } = installBoxMock({ failBoxAt: 3 });
   try {
     const ops = [boxOp(1), boxOp(2), boxOp(3), boxOp(4), boxOp(5)];
-    const res = await table.get("cad_program").handler({ ops });
+    // atomic:false — this block pins the NON-atomic stop contract (the
+    // completed prefix stays live, "no rollback"); test/program_atomic.test.mjs
+    // covers the atomic default.
+    const res = await table.get("cad_program").handler({ ops, atomic: false });
     const led = jsonOf(res);
     if (led.completed === 2 && led.total === 5 && led.stopped_at === 2)
       pass("ledger: completed=2, total=5, stopped_at=2");
@@ -451,7 +454,9 @@ console.log("(c) cad_program: ok ops carry the op's own soundness certificate");
   const { table } = buildTableWithControls();
   const { restore } = installBoxMock();
   try {
-    const res = await table.get("cad_program").handler({ ops: [boxOp(1), boxOp(2)] });
+    // atomic:false — the box mock models no timeline for a rollback baseline;
+    // this block is about certificates, not rollback.
+    const res = await table.get("cad_program").handler({ ops: [boxOp(1), boxOp(2)], atomic: false });
     const led = jsonOf(res);
     const allCertified = led.ops.length === 2 && led.ops.every((o) => o.ok && typeof o.certificate === "string" && o.certificate.includes("SOUND"));
     if (led.ok === true && allCertified)

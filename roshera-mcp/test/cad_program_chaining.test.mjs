@@ -15,7 +15,8 @@
  *     resolution — a post-resolution schema failure stops the program there,
  *     prefix applied, honestly reported;
  *   - an unresolvable path is a typed error naming the placeholder and the
- *     keys that WERE available; the program stops there (no rollback);
+ *     keys that WERE available; the program stops there (an atomic program
+ *     then rolls back what it recorded: test/program_atomic.test.mjs);
  *   - `$$` escapes a literal leading `$` in any op's string args.
  *
  * Exercises the REAL modules (compiled src → test/.build) against a stub
@@ -90,6 +91,12 @@ const stub = http.createServer((req, res) => {
     }
     if (req.method === "POST" && url === "/api/timeline/checkpoint") {
       return send({ id: "cp-1", name: JSON.parse(body || "{}").name });
+    }
+    if (req.method === "GET" && url === "/api/timeline/sessions") {
+      // An empty timeline: an atomic program's baseline (and rollback) read
+      // it. This stub records no events; the programs below stop only after
+      // sketch-session ops, which a rollback names as kept, not undone.
+      return send({ sessions: [], count: 0 });
     }
     if (req.method === "POST" && url === "/api/blackboard/entries") {
       const text = JSON.parse(body || "{}").text;

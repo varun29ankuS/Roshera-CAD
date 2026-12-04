@@ -98,12 +98,14 @@ await check("(c4) the schema advertises confirm", async () => {
 await check("(c5) cad_program: allow_destructive is not confirmation", async () => {
   // clear_timeline above wiped the ledger the open intent lived in.
   await call("timeline_checkpoint", { name: "destructive-confirm proof — programmatic scene reset", branch: "main" });
-  const stopped = await call("cad_program", { allow_destructive: true, ops: [{ tool: "clear_parts" }] });
+  // atomic:false — the stub models no timeline for a rollback baseline; this
+  // check is about the confirmation gate, not rollback.
+  const stopped = await call("cad_program", { allow_destructive: true, atomic: false, ops: [{ tool: "clear_parts" }] });
   assert.equal(stopped.isError, true);
   assert.equal(stopped.structuredContent?.stopped_at, 0);
   assert.ok(!seen.some((s) => s.url === "/api/agent/parts" && s.method === "DELETE"));
 
-  const ran = await call("cad_program", { allow_destructive: true, ops: [{ tool: "clear_parts", args: { confirm: true } }] });
+  const ran = await call("cad_program", { allow_destructive: true, atomic: false, ops:[{ tool: "clear_parts", args: { confirm: true } }] });
   assert.notEqual(ran.isError, true, ran.content?.[0]?.text);
   assert.ok(seen.some((s) => s.url === "/api/agent/parts" && s.method === "DELETE"));
 });

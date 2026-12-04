@@ -10,8 +10,10 @@ import {
   newestPartId,
   saveBinary,
   defaultSaveDir,
+  resolvePartRefs,
 } from "../core.js";
 import { ACK_UNSOUND } from "./modify.js";
+import { typedErrorResult } from "../gates.js";
 
 export function registerIoTools(server: ToolHost) {
   server.tool(
@@ -100,7 +102,11 @@ export function registerIoTools(server: ToolHost) {
       objects: z
         .array(z.string().uuid())
         .default([])
-        .describe("object_uuids to export; empty = every solid"),
+        .describe("object_uuids to export; or part_ids; both empty = every solid"),
+      part_ids: z
+        .array(z.number().int())
+        .default([])
+        .describe("integer part_ids to export; or objects (object_uuids)"),
       file_name: z
         .string()
         .regex(/^[\w.-]+$/)
@@ -115,8 +121,11 @@ export function registerIoTools(server: ToolHost) {
         .describe("tessellation quality for STL/OBJ meshes"),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ format, objects, file_name, save_path, quality, acknowledge_unsound }) => {
+    async ({ format, objects: given_objects, part_ids, file_name, save_path, quality, acknowledge_unsound }) => {
       try {
+        const refs = await resolvePartRefs("export_part", "objects", "part_ids", part_ids, given_objects);
+        if (!refs.ok) return typedErrorResult(refs.payload);
+        const objects = refs.object_uuids ?? [];
         const r = await api("POST", "/api/export", {
           format,
           objects,

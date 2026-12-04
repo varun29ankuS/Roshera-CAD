@@ -196,6 +196,7 @@ await openIntent("mould proof — base plate 100 x 60 x 8");
   const before = { ...counts };
   const prog = await call("cad_program", {
     name: "mould-refusal",
+    atomic: false, // the stop contract itself; rollback: program_atomic.test.mjs
     ops: [
       boxOp(10),
       { tool: "timeline_mould", args: { value: 12, target_event_id: EVENT_ID, parameter: "radius" } },
@@ -233,6 +234,7 @@ await openIntent("halt proof — cross bores in the 100 x 60 block");
   const before = { ...counts };
   const prog = await call("cad_program", {
     name: "halt",
+    atomic: false,
     ops: [
       boxOp(10),
       { tool: "boolean_many", args: { op: "difference", base: BASE_UUID, tools: [TOOL_UUID] } },
@@ -263,7 +265,7 @@ console.log("3. all-ok program");
 await openIntent("clean proof — two stacked blocks 10 x 10 x 5");
 {
   const before = { ...counts };
-  const prog = await call("cad_program", { name: "clean", ops: [boxOp(10), boxOp(11)] });
+  const prog = await call("cad_program", { name: "clean", atomic: false, ops: [boxOp(10), boxOp(11)] });
   const j = firstJson(prog);
   check("an all-ok program completes and is NOT an error", () => {
     assert.equal(counts.box, before.box + 2);
@@ -282,6 +284,7 @@ await openIntent("cache proof — bolt circle 6 x D12 on D40 B.C.");
   // error — the exact marker the refusal cache recognises in an error result.
   const program = {
     name: "cache",
+    atomic: false,
     ops: [
       boxOp(40),
       {

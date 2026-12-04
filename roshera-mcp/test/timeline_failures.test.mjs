@@ -127,7 +127,10 @@ await check("(t4) successes stay successes", async () => {
 
 await check("(t5) cad_program stops at a failed undo", async () => {
   undoAnswer = { success: false, message: "Nothing to undo - at beginning of timeline", can_undo: false };
+  // atomic:false — an atomic program refuses timeline_undo up front (its
+  // rollback cannot undo an undo); this check is about a NON-atomic stop.
   const r = await call("cad_program", {
+    atomic: false,
     ops: [{ tool: "timeline_undo" }, { tool: "timeline_checkpoints" }],
   });
   assert.equal(r.isError, true, "a stopped program is a failure");

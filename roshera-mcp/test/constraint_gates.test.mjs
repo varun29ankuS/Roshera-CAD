@@ -20,7 +20,11 @@
  *      without acknowledge_unsound:true, proceeds with it (through the
  *      invoke funnel, proving the flag survives schema validation), is NEVER
  *      served from cache (re-issues re-read the live verdict), and proceeds
- *      the moment the live verdict flips sound.
+ *      the moment the live verdict flips sound. Since 2026-12-04 the refusal
+ *      for shell (and boolean, boolean_many, transform, fillet_edges,
+ *      chamfer_edges, export_part) is the BACKEND's, surfaced typed — the
+ *      MCP pre-flight remains only for drill_pattern and make_drawing, and
+ *      its fail-open marking is proven through drill_pattern.
  */
 
 import assert from "node:assert/strict";
@@ -39,10 +43,13 @@ const UUID2 = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 
 // ─── Stub backend ───────────────────────────────────────────────────────────
 
+const BORE_UUID = "99999999-8888-4777-8666-555555555555";
 const counts = {
   snapshot: 0,
   perception: 0,
   shell: 0,
+  cylinder: 0,
+  boolean: 0,
   checkpoint: 0,
   blackboard: 0,
   perception2: 0,
@@ -115,8 +122,45 @@ const stub = http.createServer((req, res) => {
     if (req.method === "GET" && url === "/api/document/units") {
       return send({ unit: "mm" });
     }
+    if (req.method === "POST" && url === "/api/geometry/cylinder") {
+      // drill_pattern's bore blank (part 42's gate-3 fail-open tests below).
+      counts.cylinder++;
+      return send({ object: { id: BORE_UUID }, solid_id: 99 });
+    }
+    if (req.method === "POST" && url === "/api/geometry/boolean") {
+      counts.boolean++;
+      // A certified embedded verdict, so drill_pattern's per-hole perceive()
+      // reads it here and never re-fetches part 42's perception (whose
+      // fetch the fail-open checks below count and break on purpose).
+      return send({
+        object: { id: UUID2 },
+        solid_id: 42,
+        perception: { sound: true, cert: { sound: true, brep_valid: true, watertight: true } },
+      });
+    }
+    if (req.method === "GET" && url === "/api/agent/parts/42") {
+      return send({ id: 42, location: { center_world: [0, 0, 0], dimensions_world: [1, 1, 1] } });
+    }
     if (req.method === "POST" && url === "/api/geometry/shell") {
       counts.shell++;
+      // The backend's OWN unsound-base gate (main.rs::refuse_unsound_base):
+      // since 2026-12-04 the MCP no longer pre-flights shell, so the 409
+      // typed refusal below is what the agent receives.
+      const sent = JSON.parse(body || "{}");
+      if (!partSound && sent.object === UUID && sent.acknowledge_unsound !== true) {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({
+            error_code: "unsound_base",
+            error:
+              "solid 7 is UNSOUND by the kernel's live verdict (UNSOUND) — 'shell' would stack new work onto a defective solid, and every downstream certificate would inherit the defect.",
+            retryable: false,
+            hint: "Diagnose with GET /api/agent/parts/7/perception, then repair or roll back; if THIS operation is the deliberate repair, re-issue with acknowledge_unsound: true.",
+            details: { gate: "unsound_base", solid_id: 7, verdict: "UNSOUND", operation: "shell" },
+            success: false,
+          }),
+        );
+      }
       return send({
         object: { id: UUID },
         solid_id: 7,
@@ -301,46 +345,49 @@ check("real intent phrase records the checkpoint + notebook line", () => {
 
 // ─── 3. unsound-base gate ───────────────────────────────────────────────────
 
+// Since 2026-12-04 shell (with boolean, boolean_many, transform,
+// fillet_edges, chamfer_edges and export_part) has NO MCP pre-flight: the
+// backend refuses an unsound base itself (main.rs::refuse_unsound_base), and
+// the MCP's duplicate cost a full scene-snapshot read per call. What the
+// agent receives is the BACKEND's refusal, typed.
+const snapshotsBefore = counts.snapshot;
 const r4 = await call("shell", shellArgs);
-check("checkpoint success cleared the cache; unsound base now refused live", () => {
-  assert.ok(isRefusal(r4, "unsound_base"));
-  assert.equal(r4.content.length, 1, "not a cache replay");
-  assert.equal(counts.perception, 1, "live verdict was read");
-  assert.equal(counts.shell, 0, "kernel op never ran");
-  assert.match(firstJson(r4).reason, /part 7 is UNSOUND/);
+check("an unsound base is refused by the BACKEND, and the refusal reaches the agent typed", () => {
+  assert.equal(r4.isError, true);
+  assert.equal(r4.structuredContent?.error_code, "unsound_base");
+  assert.equal(r4.structuredContent?.details?.gate, "unsound_base");
+  assert.equal(r4.structuredContent?.retryable, false);
+  assert.match(r4.structuredContent?.hint ?? "", /acknowledge_unsound: true/, "the backend's own remedy is carried");
+  assert.match(r4.content[0].text, /solid 7 is UNSOUND/);
+  assert.equal(counts.shell, 1, "the call reached the backend, which refused it");
+  assert.equal(counts.perception, 0, "no MCP pre-flight verdict read");
+  assert.equal(counts.snapshot, snapshotsBefore, "no MCP pre-flight snapshot read");
 });
 
 const r5 = await call("shell", shellArgs);
-check("unsound_base refusals are never cached — re-issue re-reads live state", () => {
-  assert.ok(isRefusal(r5, "unsound_base"));
-  assert.equal(r5.content.length, 1);
-  assert.equal(counts.perception, 2, "verdict fetched again");
+check("the backend's unsound_base refusal is never cached — the re-issue reaches the backend again", () => {
+  assert.equal(r5.structuredContent?.error_code, "unsound_base");
+  assert.equal(r5.content.length, 1, "not a cache replay");
+  assert.equal(counts.shell, 2, "re-read live by the backend");
 });
 
 const inv = await call("invoke", {
   name: "shell",
   args: { ...shellArgs, acknowledge_unsound: true },
 });
-check("acknowledge_unsound:true proceeds (via invoke — flag survives schema)", () => {
-  assert.equal(firstJson(inv).refused, undefined);
-  assert.equal(counts.shell, 1, "kernel op ran exactly once");
+check("acknowledge_unsound:true reaches the backend and proceeds (via invoke — flag survives schema)", () => {
+  assert.notEqual(inv.isError, true, inv.content?.[0]?.text);
+  assert.equal(counts.shell, 3);
 });
 
 partSound = true;
 const r6 = await call("shell", shellArgs);
-check("repaired base (live verdict sound) proceeds without the flag", () => {
-  assert.equal(firstJson(r6).refused, undefined);
-  assert.equal(counts.shell, 2);
-  // A result with a COMPLETE pre-flight must be unchanged — no key added, no
-  // shape change (item 1's own constraint). Pinned here, on a call that ran
-  // through the real gate 3 loop and found the base genuinely sound, so a
-  // regression that started stamping `gate_preflight` on every proceed (not
-  // only a fail-open one) would be caught here, not only on the new tests
-  // below that expect the marker.
+check("repaired base (live verdict sound) proceeds without the flag, unchanged in shape", () => {
+  assert.notEqual(r6.isError, true, r6.content?.[0]?.text);
+  assert.equal(counts.shell, 4);
   assert.deepEqual(
     Object.keys(firstJson(r6)).sort(),
     ["object_uuid", "part_id", "perception", "placement", "triangles"].sort(),
-    "no gate_preflight (or any other new key) on a call whose pre-flight completed",
   );
 });
 
@@ -358,14 +405,28 @@ check("repaired base (live verdict sound) proceeds without the flag", () => {
 // UUID2/part 42 is used throughout so `counts.shell` / `counts.perception`
 // from the part-7 tests above are never touched by these.
 
-const shellArgs2 = { object: UUID2, thickness: 2, faces_to_remove: [] };
+// drill_pattern keeps the MCP pre-flight (it makes a bore cylinder BEFORE the
+// subtraction the backend gates), so it is the tool these fail-open checks
+// run through.
+const shellArgs2 = {
+  object: UUID2,
+  plane: "xy",
+  cx: 0,
+  cy: 0,
+  z_offset: -1,
+  start_angle_deg: 0,
+  count: 1,
+  ring_r: 5,
+  hole_r: 1,
+  depth: 20,
+};
 
 snapshotMode = "fail"; // GET /api/scene/snapshot → 404, so the resolve step throws
-const shellBeforeResolveFail = counts.shell;
-const r7 = await call("shell", shellArgs2);
+const shellBeforeResolveFail = counts.boolean;
+const r7 = await call("drill_pattern", shellArgs2);
 check("resolve-stage fail-open (404 on snapshot) still lets the op proceed", () => {
   assert.equal(firstJson(r7).refused, undefined, "the fail-open must REMAIN open — never a refusal");
-  assert.equal(counts.shell, shellBeforeResolveFail + 1, "the kernel op actually ran");
+  assert.equal(counts.boolean, shellBeforeResolveFail + 1, "the kernel op actually ran");
 });
 check("resolve-stage fail-open is now MARKED, naming the ref and the 404", () => {
   const j = firstJson(r7);
@@ -379,12 +440,14 @@ snapshotMode = "ok";
 
 perceptionMode2 = "hang"; // resolves fine (part 42); the perception read times out
 const perception2Before = counts.perception2;
-const shellBeforeVerifyFail = counts.shell;
-const r8 = await call("shell", shellArgs2);
+const shellBeforeVerifyFail = counts.boolean;
+const r8 = await call("drill_pattern", shellArgs2);
 check("verify-stage fail-open (perception timeout) still lets the op proceed", () => {
   assert.equal(firstJson(r8).refused, undefined, "the fail-open must REMAIN open — never a refusal");
-  assert.equal(counts.shell, shellBeforeVerifyFail + 1, "the kernel op actually ran");
-  assert.equal(counts.perception2, perception2Before + 1, "the live fetch really was attempted");
+  assert.equal(counts.boolean, shellBeforeVerifyFail + 1, "the kernel op actually ran");
+  // Two reads of part 42's perception: the pre-flight's (the one that timed
+  // out) and drill_pattern's own closing perceive() after its holes.
+  assert.equal(counts.perception2, perception2Before + 2, "the live fetch really was attempted");
 });
 check("verify-stage fail-open is MARKED, and the reason names a TIMEOUT — distinct from the 404 above", () => {
   const j = firstJson(r8);
@@ -398,13 +461,36 @@ check("verify-stage fail-open is MARKED, and the reason names a TIMEOUT — dist
 });
 perceptionMode2 = "ok";
 
-const r9 = await call("shell", shellArgs2);
+const r9 = await call("drill_pattern", shellArgs2);
 check("once both fetches answer again, the SAME base ref proceeds with no marker at all", () => {
   const j = firstJson(r9);
   assert.equal(j.refused, undefined);
   assert.equal(j.gate_preflight, undefined, "absent marker means the gate ran — must stay true");
   assert.equal(j.gate_preflight_gaps, undefined);
+  // A COMPLETE pre-flight adds no key and changes no shape (item 1's own
+  // constraint): a regression stamping `gate_preflight` on every proceed is
+  // caught here, not only where the marker is expected.
+  assert.deepEqual(
+    Object.keys(j).sort(),
+    ["holes", "object_uuid", "part_id", "perception", "placement"].sort(),
+  );
 });
+
+// The kept pre-flight still refuses drill_pattern on an unsound target BEFORE
+// any bore cylinder is made — the reason it was kept.
+partSound = false;
+const cylBefore = counts.cylinder;
+const r9b = await call("drill_pattern", { ...shellArgs2, object: UUID });
+check("drill_pattern on an unsound target is refused by the MCP pre-flight before a bore is made", () => {
+  assert.ok(isRefusal(r9b, "unsound_base"));
+  assert.equal(counts.cylinder, cylBefore, "no bore cylinder was created");
+});
+const r9c = await call("drill_pattern", { ...shellArgs2, object: undefined, part_id: 7 });
+check("...and by part_id exactly as by uuid", () => {
+  assert.ok(isRefusal(r9c, "unsound_base"));
+  assert.equal(counts.cylinder, cylBefore);
+});
+partSound = true;
 
 // ─── S6/S7 — timeline_mould, delete_part, clear_parts require an open intent ─
 //

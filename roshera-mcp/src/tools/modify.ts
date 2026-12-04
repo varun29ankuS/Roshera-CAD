@@ -2,20 +2,19 @@
 
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
-import { api, ok, fail, okp, withStructured, CONFIRM, confirmationRequired, perceive, compactVerdict, perceptionField, placement, newestPartId, uuidForPart, allEdgeIds, PlaneSchema, resolvePlane, cross3, unit3, PART_ID_DOC, UUID_NOTE } from "../core.js";
+import { api, ok, fail, okp, withStructured, CONFIRM, confirmationRequired, perceive, compactVerdict, perceptionField, placement, newestPartId, uuidForPart, allEdgeIds, resolvePartRef, resolvePartRefs, PlaneSchema, resolvePlane, cross3, unit3, PART_ID_DOC, UUID_NOTE } from "../core.js";
 import { typedErrorResult } from "../gates.js";
 
 /**
  * Shared schema field for every op that stacks work onto an existing solid.
- * The unsound-base gate (gates.ts) refuses such an op when the base's live
- * kernel verdict is sound==false — UNLESS the caller passes this flag, which
- * exists for deliberate repair flows (a boolean used to heal an open shell,
- * a rebuild from a known-good state). The flag is read by the dispatch gate
- * AND forwarded to the backend: the same rule now also lives in Rust
- * (`api-server/src/main.rs::refuse_unsound_base`, the same 9 mutating
- * routes), enforced independently of this MCP client, so an acknowledged
- * repair must carry the flag across the wire or the server-side gate refuses
- * it right back. Each handler below forwards it only when the caller
+ * The backend's unsound-base gate (`api-server/src/main.rs::
+ * refuse_unsound_base`; `export_soundness_gate` for exports) refuses such an
+ * op when the base's live kernel verdict is sound==false — UNLESS the request
+ * carries this flag, which exists for deliberate repair flows (a boolean used
+ * to heal an open shell, a rebuild from a known-good state). Since 2026-12-04
+ * the MCP pre-flight (gates.ts `BASE_REFS`) runs only for the tools the
+ * backend does not cover the same way (drill_pattern, make_drawing) and reads
+ * the flag there too. Each handler below forwards it only when the caller
  * actually passed `true` — never defaulted onto a call that omitted it.
  */
 export const ACK_UNSOUND = z
@@ -89,7 +88,8 @@ export function registerModifyTools(server: ToolHost) {
       "the listed cap faces. Identity-preserving (same uuid). Shelling can leave " +
       "a self-intersecting or open wall — ALWAYS verify_part.",
     {
-      object: z.string().uuid().describe(`object_uuid of the solid to hollow; ${UUID_NOTE}`),
+      part_id: z.number().int().optional().describe("integer part_id of the solid to hollow; or object (its object_uuid)"),
+      object: z.string().uuid().optional().describe("object_uuid of the solid to hollow; or part_id"),
       thickness: z.number().describe("inward wall thickness (mm); must be non-zero"),
       faces_to_remove: z
         .array(z.number().int().nonnegative())
@@ -100,8 +100,11 @@ export function registerModifyTools(server: ToolHost) {
         ),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ object, thickness, faces_to_remove, acknowledge_unsound }) => {
+    async ({ part_id: given_part_id, object: given_object, thickness, faces_to_remove, acknowledge_unsound }) => {
       try {
+        const ref = await resolvePartRef("shell", "object", given_part_id, given_object);
+        if (!ref.ok) return typedErrorResult(ref.payload);
+        const object = ref.object_uuid;
         const r = await api("POST", "/api/geometry/shell", {
           object,
           thickness,
@@ -228,23 +231,30 @@ export function registerModifyTools(server: ToolHost) {
 
   server.tool(
     "boolean",
-    "Combine two solids. Operands are object_uuid values returned by the calls " +
-      "that made them (create_*/revolve/boolean — NOT integer part_ids). Both " +
-      "inputs are CONSUMED: the result is a NEW solid with a NEW object_uuid + " +
-      "part_id (in this call's result) and the input uuids are dead afterwards " +
-      "— chain later ops off the RESULT's ids. ALWAYS verify_part after " +
-      "differences (bores/slots can leave open faces). For many tools against " +
-      "one base, use boolean_many.",
+    "Combine two solids, each named by object_uuid or part_id. Both inputs " +
+      "are CONSUMED: the result is a NEW solid with a NEW object_uuid + " +
+      "part_id (in this call's result); the inputs' ids are dead — chain " +
+      "later ops off the RESULT's ids. ALWAYS verify_part after " +
+      "differences (bores/slots can leave open faces). Many tools against " +
+      "one base: boolean_many.",
     {
       op: z
         .enum(["union", "difference", "intersection"])
-        .describe("difference cuts object_b out of object_a"),
-      object_a: z.string().uuid().describe("base solid's object_uuid"),
-      object_b: z.string().uuid().describe("tool solid's object_uuid"),
+        .describe("difference cuts b out of a"),
+      object_a: z.string().uuid().optional().describe("base solid's object_uuid"),
+      part_id_a: z.number().int().optional().describe("or the base's part_id"),
+      object_b: z.string().uuid().optional().describe("tool solid's object_uuid"),
+      part_id_b: z.number().int().optional().describe("or the tool's part_id"),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ op, object_a, object_b, acknowledge_unsound }) => {
+    async ({ op, object_a: given_a, part_id_a, object_b: given_b, part_id_b, acknowledge_unsound }) => {
       try {
+        const a = await resolvePartRef("boolean", "object_a", part_id_a, given_a, "part_id_a");
+        if (!a.ok) return typedErrorResult(a.payload);
+        const b = await resolvePartRef("boolean", "object_b", part_id_b, given_b, "part_id_b");
+        if (!b.ok) return typedErrorResult(b.payload);
+        const object_a = a.object_uuid;
+        const object_b = b.object_uuid;
         const r = await api("POST", "/api/geometry/boolean", {
           operation: op,
           object_a,
@@ -274,23 +284,32 @@ export function registerModifyTools(server: ToolHost) {
       "result inherits its base's name, so an unnamed base propagates namelessness " +
       "through every cut and the part you actually shipped ends up as `solid_11` " +
       "while the cutters you threw away are called `circlip_groove_cutter`. Call " +
-      "this on the RESULT uuid after a boolean to say what the geometry became. " +
+      "this on the RESULT after a boolean to say what the geometry became. Name " +
+      "the part by part_id OR object_uuid (one is enough; both must agree). " +
       "Writes Solid::name durably (`POST /api/parts/uuid/{uuid}/name`), the single " +
       "name source every reader derives from — model tree, part list, drawings.",
     {
+      part_id: z
+        .number()
+        .int()
+        .optional()
+        .describe("integer part_id of the solid to name (list_parts) — for a boolean, the RESULT's; or give object_uuid"),
       object_uuid: z
         .string()
         .uuid()
-        .describe(`object_uuid of the solid to name — for a boolean, the RESULT's uuid, not an operand's (operands are consumed); ${UUID_NOTE}`),
+        .optional()
+        .describe(`object_uuid of the solid to name — for a boolean, the RESULT's uuid, not an operand's (operands are consumed); or give part_id`),
       name: z
         .string()
         .describe("what this solid IS, in the vocabulary of the design — 'piston body', 'ring groove z55'. Trimmed server-side; non-empty; ≤200 chars"),
     },
-    async ({ object_uuid, name }) => {
+    async ({ part_id, object_uuid, name }) => {
       try {
+        const ref = await resolvePartRef("part_rename", "object_uuid", part_id, object_uuid);
+        if (!ref.ok) return typedErrorResult(ref.payload);
         const r = await api(
           "POST",
-          `/api/parts/uuid/${encodeURIComponent(object_uuid)}/name`,
+          `/api/parts/uuid/${encodeURIComponent(ref.object_uuid)}/name`,
           { name },
         );
         return ok(r);
@@ -303,23 +322,46 @@ export function registerModifyTools(server: ToolHost) {
   server.tool(
     "boolean_many",
     "BATCH boolean: apply MANY tool solids against one base sequentially in a " +
-      "single MCP call — the backend still runs ONE boolean mutation + ONE " +
+      "single MCP call (union many bodies into one solid, or cut many tools out " +
+      "of one) — each named by object_uuid or part_id. The backend still runs ONE boolean mutation + ONE " +
       "certification PER tool (N tools = N backend ops; the saving is MCP " +
       "turns, not kernel work). The batch HALTS at the first unsound step (an " +
       "ERROR) and names the tool that did it. The base keeps its uuid; " +
       "consumed tools are gone.",
     {
       op: z.enum(["union", "difference"]).describe("operation applied at each step"),
-      base: z.string().uuid().describe(`object_uuid of the base solid (kept); ${UUID_NOTE}`),
+      base: z.string().uuid().optional().describe("object_uuid of the base solid (kept); or base_part_id"),
+      base_part_id: z.number().int().optional().describe("integer part_id of the base; or base (its object_uuid)"),
       tools: z
         .array(z.string().uuid())
-        .min(1)
         .max(64)
-        .describe("object_uuids applied in order; all consumed"),
+        .optional()
+        .describe("object_uuids applied in order; all consumed; or tool_part_ids"),
+      tool_part_ids: z
+        .array(z.number().int())
+        .max(64)
+        .optional()
+        .describe("integer part_ids applied in order (resolved before step 1); or tools"),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ op, base, tools, acknowledge_unsound }) => {
+    async ({ op, base: given_base, base_part_id, tools: given_tools, tool_part_ids, acknowledge_unsound }) => {
       try {
+        const b = await resolvePartRef("boolean_many", "base", base_part_id, given_base, "base_part_id");
+        if (!b.ok) return typedErrorResult(b.payload);
+        const base = b.object_uuid;
+        // Every tool is resolved BEFORE step 1: part_ids renumber after each
+        // boolean, uuids do not.
+        const t = await resolvePartRefs("boolean_many", "tools", "tool_part_ids", tool_part_ids, given_tools);
+        if (!t.ok) return typedErrorResult(t.payload);
+        if (t.object_uuids === undefined) {
+          return typedErrorResult({
+            refused: true,
+            error_code: "missing_part_ref",
+            reason: "boolean_many needs at least one tool: tools (object_uuids) or tool_part_ids (integer part_ids).",
+            retryable: false,
+          });
+        }
+        const tools = t.object_uuids;
         let lastId: number | null = null;
         for (let i = 0; i < tools.length; i++) {
           // NO `fast: true`: the step's own response carries the FULL
@@ -384,7 +426,8 @@ export function registerModifyTools(server: ToolHost) {
       "call, but the backend runs TWO mutations + a certification PER hole " +
       "(cylinder then subtract — `count` holes = 2·count backend ops).",
     {
-      object: z.string().uuid().describe(`object_uuid of the solid to drill; ${UUID_NOTE}`),
+      part_id: z.number().int().optional().describe("integer part_id of the solid to drill; or object (its object_uuid)"),
+      object: z.string().uuid().optional().describe("object_uuid of the solid to drill; or part_id"),
       plane: PlaneSchema.default("xy").describe("ring plane when center/axis omitted"),
       center: z
         .array(z.number()).length(3)
@@ -405,7 +448,8 @@ export function registerModifyTools(server: ToolHost) {
       acknowledge_unsound: ACK_UNSOUND,
     },
     async ({
-      object,
+      part_id: given_part_id,
+      object: given_object,
       plane,
       center,
       axis,
@@ -420,6 +464,9 @@ export function registerModifyTools(server: ToolHost) {
       acknowledge_unsound,
     }) => {
       try {
+        const ref = await resolvePartRef("drill_pattern", "object", given_part_id, given_object);
+        if (!ref.ok) return typedErrorResult(ref.payload);
+        const object = ref.object_uuid;
         // The same guard the kernel's exploration recipe uses: adjacent holes
         // whose chord spacing is below 2·hole_r intersect each other, and the
         // resulting cyl∩cyl saddle boolean is a known open kernel bug — refuse
@@ -540,11 +587,12 @@ export function registerModifyTools(server: ToolHost) {
 
   server.tool(
     "transform",
-    "Move and/or rotate a solid IN PLACE by its object_uuid (identity preserved " +
-      "— same uuid). Rotation (about optional center, default origin) applies " +
-      "first, then translation.",
+    "Move and/or rotate a solid IN PLACE by its object_uuid or part_id (identity " +
+      "preserved — same uuid). Rotation (about optional center, default origin) " +
+      "applies first, then translation.",
     {
-      object: z.string().uuid().describe(`object_uuid of the solid to move; ${UUID_NOTE}`),
+      part_id: z.number().int().optional().describe("integer part_id of the solid to move; or object (its object_uuid)"),
+      object: z.string().uuid().optional().describe("object_uuid of the solid to move; or part_id"),
       translation: z
         .array(z.number()).length(3)
         .optional()
@@ -564,11 +612,14 @@ export function registerModifyTools(server: ToolHost) {
         .describe("optional rotation; applied before translation"),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ object, translation, rotation, acknowledge_unsound }) => {
+    async ({ part_id: given_part_id, object: given_object, translation, rotation, acknowledge_unsound }) => {
       try {
         if (!translation && !rotation) {
           return fail(new Error("provide translation and/or rotation"));
         }
+        const ref = await resolvePartRef("transform", "object", given_part_id, given_object);
+        if (!ref.ok) return typedErrorResult(ref.payload);
+        const object = ref.object_uuid;
         const body: any = { object };
         if (translation) body.translation = translation;
         if (rotation) {

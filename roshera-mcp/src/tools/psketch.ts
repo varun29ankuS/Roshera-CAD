@@ -2,7 +2,7 @@
 
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
-import { api, ok, fail, okp, newestPartId, withStructured } from "../core.js";
+import { api, ok, fail, okp, newestPartId, withStructured, resolvePartRef } from "../core.js";
 import { typedErrorResult } from "../gates.js";
 
 /** Wire shape of a sketch plane: a standard-plane string or a custom
@@ -23,6 +23,131 @@ const planeSchema = z
     "sketch plane: 'xy'|'xz'|'yz' or {origin,u_axis,v_axis} custom frame " +
       "(use psketch_plane_from_face for a face-anchored frame); default 'xy'",
   );
+
+/**
+ * How far |end - center| may differ from |start - center| (mm) for an arc
+ * given by its endpoints. The arc's radius is |start - center|, so its far
+ * end lands this far at most from the `end` given. Ten times tighter than the
+ * sketch's profile-contact tolerance (`PROFILE_CONTACT_TOLERANCE` = 1e-6 mm,
+ * geometry-engine sketch2d/profile_contacts.rs), so an end inside it still
+ * joins the line that ends there.
+ */
+export const ARC_ENDPOINT_RADIUS_TOLERANCE = 1e-7;
+
+/** What an arc given by endpoints became, echoed in the result. */
+export interface ArcByEndpoints {
+  center: [number, number];
+  radius: number;
+  /** CCW angles sent to the backend (radians); the arc runs CCW from start_angle to end_angle. */
+  start_angle: number;
+  end_angle: number;
+  ccw: boolean;
+  /** Which given point the backend arc starts at: `end` when ccw is false (the span is swapped). */
+  starts_at: "start" | "end";
+}
+
+function point2(v: unknown): [number, number] | null {
+  return Array.isArray(v) &&
+    v.length === 2 &&
+    typeof v[0] === "number" &&
+    typeof v[1] === "number" &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1])
+    ? [v[0], v[1]]
+    : null;
+}
+
+/**
+ * An arc by {center, start, end, ccw?} (sketch coordinates, mm) → the
+ * backend's centre-and-angles form. The angles come from `atan2` of the given
+ * points, so the arc's ends reproduce `start` and `end` to rounding, instead
+ * of the ~1e-5 mm an agent's hand-computed angles leave (pilot 2026-12-04, P5 /
+ * K2: a closed arc+line loop read "Open").
+ *
+ * The backend (`csketch.rs::AddArcRequest`) takes the centre form
+ * {cx, cy, radius, start_angle, end_angle} — always CCW — or ends ON existing
+ * point entities {start, end: point-uuids}; it takes no endpoint coordinates,
+ * so none are sent (an ignored field would be a pretence). `ccw: false` is
+ * the same arc run the other way: the span is sent swapped, so the backend
+ * arc starts at the given `end` (`starts_at` says so).
+ *
+ * Refused, typed: mixing this form with the centre-angle fields, a missing or
+ * non-[x,y] point, an unknown field, a start on the centre, |end - center|
+ * differing from |start - center| beyond `ARC_ENDPOINT_RADIUS_TOLERANCE`, and
+ * start == end (a full circle is kind 'circle').
+ */
+export function arcFromEndpoints(
+  params: Record<string, unknown>,
+):
+  | { ok: true; body: Record<string, number>; arc: ArcByEndpoints }
+  | { ok: false; payload: Record<string, unknown> } {
+  const refuse = (reason: string, details?: Record<string, unknown>) => ({
+    ok: false as const,
+    payload: {
+      refused: true,
+      error_code: "invalid_parameter",
+      reason: `psketch_add_entity arc by endpoints: ${reason}`,
+      hint:
+        "give {center:[x,y], start:[x,y], end:[x,y], ccw?} alone; or {start,end point-uuids, radius} " +
+        "to put the arc's ends on existing points; or {cx,cy,radius,start_angle,end_angle}.",
+      ...(details ? { details } : {}),
+      retryable: false,
+    },
+  });
+  const allowed = new Set(["center", "start", "end", "ccw"]);
+  const extra = Object.keys(params).filter((k) => !allowed.has(k));
+  if (extra.length > 0) {
+    return refuse(
+      `'${extra.join("', '")}' cannot go with center/start/end (the radius and angles come from the points)`,
+      { unexpected: extra },
+    );
+  }
+  const center = point2(params.center);
+  const start = point2(params.start);
+  const end = point2(params.end);
+  if (!center || !start || !end) {
+    const bad = (["center", "start", "end"] as const).filter((k) => !point2(params[k]));
+    return refuse(`${bad.join(", ")} must be [x, y] points of two finite numbers (sketch mm)`, {
+      not_points: bad,
+    });
+  }
+  if (params.ccw !== undefined && typeof params.ccw !== "boolean") {
+    return refuse("ccw must be true or false (default true)");
+  }
+  const ccw = params.ccw !== false;
+  const [cx, cy] = center;
+  const radius = Math.hypot(start[0] - cx, start[1] - cy);
+  const endRadius = Math.hypot(end[0] - cx, end[1] - cy);
+  if (radius <= ARC_ENDPOINT_RADIUS_TOLERANCE) {
+    return refuse("start lies on the center, so the arc has no radius", { radius });
+  }
+  if (Math.abs(endRadius - radius) > ARC_ENDPOINT_RADIUS_TOLERANCE) {
+    return refuse(
+      `start is ${radius} mm from the center but end is ${endRadius} mm from it ` +
+        `(differ by ${Math.abs(endRadius - radius)} mm, more than ${ARC_ENDPOINT_RADIUS_TOLERANCE}); ` +
+        "no circular arc about that center passes through both — fix the points or the center",
+      { start_radius: radius, end_radius: endRadius },
+    );
+  }
+  if (Math.hypot(end[0] - start[0], end[1] - start[1]) <= ARC_ENDPOINT_RADIUS_TOLERANCE) {
+    return refuse("start and end are the same point; a full circle is kind 'circle'");
+  }
+  const aStart = Math.atan2(start[1] - cy, start[0] - cx);
+  const aEnd = Math.atan2(end[1] - cy, end[0] - cx);
+  const [start_angle, end_angle] = ccw ? [aStart, aEnd] : [aEnd, aStart];
+  return {
+    ok: true,
+    body: { cx, cy, radius, start_angle, end_angle },
+    arc: {
+      center,
+      radius,
+      start_angle,
+      end_angle,
+      ccw,
+      starts_at: ccw ? "start" : "end",
+    },
+  };
+}
 
 export function registerPsketchTools(server: ToolHost) {
   server.tool(
@@ -49,21 +174,21 @@ export function registerPsketchTools(server: ToolHost) {
   server.tool(
     "psketch_add_entity",
     "ADD an entity to a parametric sketch (open the session with psketch_begin " +
-      "first). THE BULK PATH FOR PROFILE GEOMETRY: kind:'polyline' with " +
-      "params:{points:[[x,y],…], closed:true} sends an ENTIRE closed loop — " +
-      "hundreds of vertices — in ONE call and ONE backend mutation. A gear " +
-      "outline, cam or airfoil is ONE polyline call; add a second polyline " +
-      "for each interior loop (psketch_extrude classifies them " +
-      "geometrically), then psketch_extrude. NEVER loop this tool with " +
-      "kind:'point' to lay out a profile — one call per vertex burns the rate " +
-      "budget and the context window for geometry one call already expresses. " +
-      "kind:'point' is for a named vertex that constraints will reference. " +
-      "Returns the entity id. kind→params (sketch-plane mm/radians): " +
+      "first). THE BULK PATH FOR PROFILE GEOMETRY: kind:'polyline' " +
+      "{points:[[x,y],…], closed:true} sends an ENTIRE closed loop, hundreds " +
+      "of vertices, in ONE call. A gear outline, cam or airfoil is ONE " +
+      "polyline; one more per interior loop (psketch_extrude classifies them), " +
+      "then psketch_extrude. NEVER loop kind:'point' for a profile " +
+      "(burns the rate budget); a point is a vertex constraints or lines " +
+      "reference. Returns {id, entity_id} (one uuid). kind→params (sketch-plane mm/radians): " +
       "polyline {points:[[x,y]…],closed} · spline {degree, control_point_ids:" +
-      "[point-uuids]} — SHARED CPs make the spline a solver citizen (clamped, " +
-      "interpolates first/last CP; optional weights[]); raw {degree, " +
+      "[point-uuids]} (shared CPs: a solver citizen, clamped, ends on first/" +
+      "last CP; optional weights[]); raw {degree, " +
       "control_points:[[x,y]…], knots[]} also accepted · circle {cx,cy,radius} " +
-      "· arc {cx,cy,radius,start_angle,end_angle} · rectangle {x1,y1,x2,y2} · " +
+      "· arc {center:[x,y],start:[x,y],end:[x,y],ccw?} or {start,end " +
+      "point-uuids,radius,ccw?,large_arc?} (PREFER both where an arc meets lines: exact " +
+      "ends) or {cx,cy,radius,start_angle,end_angle} (CCW; ends drift ~1e-5) · " +
+      "rectangle {x1,y1,x2,y2} · " +
       "line {start,end point-uuids} · point {x,y,fixed?}.",
     {
       csketch_id: z.string().uuid().describe("csketch id (psketch_begin)"),
@@ -83,9 +208,20 @@ export function registerPsketchTools(server: ToolHost) {
         .describe("entity params for `kind` (see description); sketch-plane mm/radians"),
     },
     async ({ csketch_id, kind, params }) => {
+      let body: Record<string, unknown> = params;
+      let arc: ArcByEndpoints | undefined;
+      if (kind === "arc" && "center" in params) {
+        const resolved = arcFromEndpoints(params);
+        if (!resolved.ok) return typedErrorResult(resolved.payload);
+        arc = resolved.arc;
+        body = resolved.body;
+      }
       try {
-        const r = await api("POST", `/api/csketch/${csketch_id}/${kind}`, params);
-        return ok({ id: r.id });
+        const r = await api("POST", `/api/csketch/${csketch_id}/${kind}`, body);
+        // `entity_id` carries the same value as `id`: agents chaining in
+        // cad_program reach for `$N.entity_id` (pilot 2026-12-04, twice a
+        // whole program stopped on it). Both names, one value.
+        return ok(arc ? { id: r.id, entity_id: r.id, arc } : { id: r.id, entity_id: r.id });
       } catch (e) {
         return fail(e);
       }
@@ -270,23 +406,26 @@ export function registerPsketchTools(server: ToolHost) {
   server.tool(
     "psketch_plane_from_face",
     "Derive a CUSTOM sketch plane from a planar face of an existing part " +
-      "(sketch-on-face). Returns {origin,u_axis,v_axis} — pass it as `plane` " +
-      "to psketch_extrude/psketch_revolve to place the profile on that face; " +
-      "the frame's normal points OUT of the part, so a positive extrude " +
-      "distance grows a boss and a negative one cuts inward only via boolean. " +
-      "Refuses typed when the face is not planar or not owned by the part.",
+      "(sketch-on-face). Returns {origin,u_axis,v_axis}: pass as `plane` to " +
+      "psketch_extrude/psketch_revolve to put the profile on that face; " +
+      "its normal points OUT of the part (+distance grows a boss; cut inward " +
+      "via boolean). Part by part_id OR object_uuid. Refuses typed if the " +
+      "face is not planar or not on the part.",
     {
-      object_uuid: z.string().uuid().describe("part object uuid (e.g. from list_parts)"),
+      part_id: z.number().int().optional().describe("integer part_id; or object_uuid"),
+      object_uuid: z.string().uuid().optional().describe("part object uuid; or part_id"),
       face_id: z
         .number()
         .int()
         .nonnegative()
         .describe("kernel face id on that part (inspect/perception tools list them)"),
     },
-    async ({ object_uuid, face_id }) => {
+    async ({ part_id, object_uuid, face_id }) => {
       try {
+        const ref = await resolvePartRef("psketch_plane_from_face", "object_uuid", part_id, object_uuid);
+        if (!ref.ok) return typedErrorResult(ref.payload);
         const plane = await api("POST", "/api/sketch/plane-from-face", {
-          object_id: object_uuid,
+          object_id: ref.object_uuid,
           face_id,
         });
         return ok({ plane });

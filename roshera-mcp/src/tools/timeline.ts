@@ -24,6 +24,13 @@ import { typedErrorResult, type GateDecision } from "../gates.js";
  */
 const AGENT_SESSION_ID = randomUUID();
 
+/** The undo/redo session id `timeline_undo`/`timeline_redo` use — also the
+ * one `cad_program`'s atomic rollback undoes through, so the agent's undo
+ * cursor and the program's rollback walk the same position. */
+export function timelineUndoSessionId(): string {
+  return AGENT_SESSION_ID;
+}
+
 /**
  * A mould / bind endpoint returns a TYPED refusal (409/422/404) when the edit
  * is not honourable — a broken-downstream feature, an unknown parameter name,

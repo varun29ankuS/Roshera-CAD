@@ -58,12 +58,19 @@ context replayed. cad_program dispatches through the same handlers a single call
 returns a per-op certificate ledger, so composing costs you no evidence: every operation
 still carries its own verdict, and you must read them.
 
+Curves are curves. A hole, bore, round end or fillet is an arc or circle entity (or a
+cylinder / fillet op) -- never a polyline of points around it. A polyline stand-in makes one
+flat face per segment: the part looks faceted, its holes cannot be dimensioned as a diameter,
+and the drawing is wrong. If an arc is refused, read the refusal and fix the arc (give it by
+its endpoints where it meets lines); do not fall back to points.
+
 Compose the MECHANICAL steps only. A reference lookup, a checkpoint and verify_part stay
 their own calls -- they are how you decide and how you check, and neither belongs inside
 the thing being decided. Ops are validated up front, so one bad argument refuses the whole
-program before anything runs; but a failure MID-run stops there with no rollback, and the
-completed prefix is really applied. Read where the ledger stopped before you build on it --
-the model in front of you is the prefix, not what you asked for.
+program before anything runs. A failure MID-run is rolled back by default (`atomic: true`):
+the program undoes exactly the events it recorded and says "Rolled back N op(s)". If the
+note says ROLLBACK INCOMPLETE, or you passed `atomic: false`, the completed prefix is really
+applied -- read where the ledger stopped before you build on it.
 
 Declare intent before you build (ENFORCED: the server refuses any agent change to
 geometry -- create, modify, import or delete -- that carries no declared intent):

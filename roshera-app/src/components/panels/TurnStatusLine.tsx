@@ -16,6 +16,12 @@
  * the operation the kernel itself most recently served for this agent
  * (`lib/agent-activity.ts`) — never guessed. This is the turn's ONLY status
  * row; the reply line no longer carries its own. Between turns it is gone.
+ *
+ * Before the agent visibly does anything (2026-12-04: a turn's first tool
+ * call came 2 min 42 s in, under nothing but a verb), the row says so
+ * (`lib/agent-thinking.ts`): the agent's reasoning, when the stream carries
+ * it, as a dim collapsible "thinking" line; otherwise "thinking · 2 min 10 s,
+ * no tool calls yet". The reasoning lives only here — never in the notebook.
  */
 
 import { useEffect, useMemo, useState } from 'react'
@@ -26,6 +32,7 @@ import { useBlackboardStore } from '@/stores/blackboard-store'
 import { useAcpSessionStore } from '@/stores/acp-session-store'
 import { useObservedTurnActivity } from '@/lib/agent-activity'
 import { cancelAcpTurn } from '@/lib/acp-blackboard'
+import { thinkingLine } from '@/lib/agent-thinking'
 
 /** Shop-floor verbs, cycled while a turn runs. */
 const SHOP_VERBS = [
@@ -100,9 +107,12 @@ export function TurnStatusLine() {
   const startedAt = useBlackboardStore((s) => s.turnStartedAt)
   const activity = useBlackboardStore((s) => s.currentActivity)
   const attention = useBlackboardStore((s) => s.agentAttention)
-  const streaming = useBlackboardStore((s) => s.streamingLineId !== null)
   const tokensUsed = useAcpSessionStore((s) => s.tokensUsed)
   const turnStartTokens = useAcpSessionStore((s) => s.turnStartTokens)
+  const thinking = useBlackboardStore((s) => s.turnThinking)
+  // The thinking row opens to the whole reasoning; collapsed it shows the
+  // newest line. Per turn: a new turn starts collapsed.
+  const [openThinkingTurn, setOpenThinkingTurn] = useState<number | null>(null)
 
   const reduced = useMemo(() => prefersReducedMotion(), [])
   const [now, setNow] = useState(() => Date.now())
@@ -130,16 +140,23 @@ export function TurnStatusLine() {
 
   const observedLabel =
     observed.kind === 'operation' ? (observed.label ?? 'unnamed operation') : null
+  const opCount = observed.kind === 'operation' ? observed.opsThisTurn : 0
+  const think = thinkingLine(thinking, elapsed, opCount)
+  // "Writing the reply" only once reply text has arrived: the reply line is
+  // created (and marked streaming) when the turn starts, so the line's mere
+  // existence said "writing" through minutes of silence.
   const doing = activity
     ? activity
     : observedLabel
       ? observedLabel
       : attention === 'geometry'
         ? 'working on the model'
-        : streaming
+        : thinking.replied
           ? 'writing the reply'
-          : 'thinking — no kernel operation yet'
-  const opCount = observed.kind === 'operation' ? observed.opsThisTurn : 0
+          : think?.kind === 'silent'
+            ? think.label
+            : 'thinking'
+  const thinkingOpen = openThinkingTurn !== null && openThinkingTurn === startedAt
 
   return (
     <div
@@ -185,6 +202,28 @@ export function TurnStatusLine() {
           {doing}
         </span>
       </div>
+      {think?.kind === 'thought' && (
+        <div className="pl-5 text-[11px] text-muted-foreground/60" data-thinking="thought">
+          <button
+            type="button"
+            onClick={() => setOpenThinkingTurn(thinkingOpen ? null : startedAt)}
+            aria-expanded={thinkingOpen}
+            className="flex w-full min-w-0 items-baseline gap-1.5 text-left italic hover:text-muted-foreground"
+            title={thinkingOpen ? 'Hide the reasoning' : 'Show the reasoning so far'}
+          >
+            <span aria-hidden className="shrink-0">
+              {thinkingOpen ? '▾' : '▸'}
+            </span>
+            <span className="shrink-0">{think.label}</span>
+            {!thinkingOpen && <span className="truncate">— {think.latest}</span>}
+          </button>
+          {thinkingOpen && (
+            <div className="mt-0.5 max-h-48 overflow-y-auto whitespace-pre-wrap pl-4 italic">
+              {think.full}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

@@ -13,7 +13,9 @@ import {
   resolvePlane,
   cross3,
   UUID_NOTE,
+  resolvePartRef,
 } from "../core.js";
+import { typedErrorResult } from "../gates.js";
 
 export function registerCreateTools(server: ToolHost) {
   server.tool(
@@ -134,18 +136,30 @@ export function registerCreateTools(server: ToolHost) {
   server.tool(
     "plane_from_face",
     "Derive a sketch plane FROM an existing planar face ('sketch on this face'). " +
-      "Returns {origin, u_axis, v_axis} to pass as a `plane` to create_*/create_sketch.",
+      "Returns {origin, u_axis, v_axis} to pass as a `plane` to create_*/create_sketch. " +
+      "Name the part by part_id OR object_id (its object_uuid).",
     {
-      object_id: z.string().uuid().describe(`the part's object_uuid; ${UUID_NOTE}`),
+      part_id: z
+        .number()
+        .int()
+        .optional()
+        .describe("integer part_id (list_parts); or give object_id (the object_uuid)"),
+      object_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(`the part's object_uuid; ${UUID_NOTE}; or give part_id`),
       face_id: z
         .number()
         .int()
         .describe("planar face id from get_pointer or a render 'ids' legend"),
     },
-    async ({ object_id, face_id }) => {
+    async ({ part_id, object_id, face_id }) => {
       try {
+        const ref = await resolvePartRef("plane_from_face", "object_id", part_id, object_id);
+        if (!ref.ok) return typedErrorResult(ref.payload);
         return ok(
-          await api("POST", "/api/sketch/plane-from-face", { object_id, face_id }),
+          await api("POST", "/api/sketch/plane-from-face", { object_id: ref.object_uuid, face_id }),
         );
       } catch (e) {
         return fail(e);

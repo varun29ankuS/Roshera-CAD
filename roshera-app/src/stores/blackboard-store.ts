@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { NO_THINKING, type TurnThinking } from '@/lib/agent-thinking'
 
 /**
  * BLACKBOARD STORE
@@ -227,6 +228,11 @@ interface BlackboardState {
   /** The tool call running right now (its title), or null. Set from ACP
    *  `tool_call` / `tool_call_update` frames, never guessed. */
   currentActivity: string | null
+  /** The running turn's thinking (`lib/agent-thinking.ts`): the agent's
+   *  reasoning as it streams, tool calls seen, whether it has replied.
+   *  Presentation state only — NEVER persisted, never a line: reset when a
+   *  turn starts and dropped when it ends. */
+  turnThinking: TurnThinking
 
   /** Append a line; returns its id. Pushes an `add` event + persists. */
   addLine: (text: string, author: LineAuthor) => string
@@ -244,6 +250,8 @@ interface BlackboardState {
 
   setProcessing: (v: boolean) => void
   setCurrentActivity: (activity: string | null) => void
+  /** Replace the running turn's thinking state (not persisted). */
+  setTurnThinking: (thinking: TurnThinking) => void
   /** Simple setter for the attention state — the seam the ACP wiring will
    *  drive in a later slice. */
   setAgentAttention: (attention: AgentAttention) => void
@@ -296,6 +304,7 @@ export const useBlackboardStore = create<BlackboardState>((set) => ({
   streamingLineId: null,
   turnStartedAt: null,
   currentActivity: null,
+  turnThinking: NO_THINKING,
 
   addLine: (text, author) => {
     const now = Date.now()
@@ -411,8 +420,12 @@ export const useBlackboardStore = create<BlackboardState>((set) => ({
       // A turn's clock starts when it starts and survives re-asserts.
       turnStartedAt: v ? (s.isProcessing && s.turnStartedAt !== null ? s.turnStartedAt : Date.now()) : null,
       currentActivity: v ? s.currentActivity : null,
+      // A new turn starts with no thinking; an ended turn's thinking goes
+      // with it (it was never the notebook's). A re-assert keeps it.
+      turnThinking: v && s.isProcessing ? s.turnThinking : NO_THINKING,
     })),
   setCurrentActivity: (activity) => set({ currentActivity: activity }),
+  setTurnThinking: (thinking) => set({ turnThinking: thinking }),
   setAgentAttention: (attention) => set({ agentAttention: attention }),
   setStreamingLine: (id) => set({ streamingLineId: id }),
   togglePanel: () => set((s) => ({ isPanelOpen: !s.isPanelOpen })),

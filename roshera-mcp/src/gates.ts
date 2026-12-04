@@ -45,7 +45,11 @@
  *      `make_drawing` rides this gate too: a sheet projected from a defective
  *      solid prints that defect as dimensioned truth, and the only honest
  *      exception (an inspection sheet OF the defect) is exactly what
- *      acknowledge_unsound exists to express.
+ *      acknowledge_unsound exists to express. Since 2026-12-04 this MCP
+ *      pre-flight runs only where the backend does not refuse the same thing
+ *      itself (drill_pattern, make_drawing — see `BASE_REFS`); every other
+ *      base-taking route is gated by the backend (`refuse_unsound_base`), whose
+ *      typed refusal the agent receives through `fail()`.
  *
  *   4. SHEET-EXPORT GATE (2026-08-01 drawing-harness pass). Export is the one
  *      moment a drawing stops being live data and becomes a shop artifact —
@@ -411,40 +415,43 @@ const MUTATES_SOLIDS = new Set<string>([
 ]);
 
 /**
- * How each base-taking mutating tool names the solid(s) it stacks work onto.
- * Only ops with a pre-existing base are listed — pure creators have nothing
- * to gate. boolean gates BOTH operands (an unsound tool solid poisons the
- * result exactly as an unsound base does); boolean_many gates the kept base
- * (its per-step certification already halts on a step that goes unsound).
+ * The unsound-base PRE-FLIGHT — kept only where the backend does not refuse
+ * the same thing itself (2026-12-04 round 2).
+ *
+ * The backend refuses building on an unsound solid, typed (`unsound_base`,
+ * 409) and honouring `acknowledge_unsound`, on every route these tools call:
+ * `boolean` and `boolean_many` (`/api/geometry/boolean`, BOTH operands),
+ * `shell`, `transform`, `fillet_edges`, `chamfer_edges`
+ * (`main.rs::refuse_unsound_base`, a fresh full certificate) and
+ * `export_part` (`handlers/export.rs::export_soundness_gate`, every exported
+ * solid — stricter: an unverified one is refused too). For those the MCP
+ * pre-flight was a duplicate: one full scene-snapshot read per uuid plus a
+ * perception read, before a call the backend gates anyway. They are gone
+ * from this table; the backend's refusal reaches the agent typed through
+ * `fail()` (error_code, hint, details), and every handler forwards
+ * `acknowledge_unsound`.
+ *
+ * Kept, because the backend does not cover them the same way:
+ *  - `drill_pattern`: a composition. It creates the bore cylinders, THEN
+ *    subtracts; the backend refuses at the first subtraction, after a bore
+ *    cylinder already exists in the model. This pre-flight refuses before
+ *    anything is made.
+ *  - `make_drawing`: the sheet route (`drawing_mgr.rs::refuse_unsound_solid`)
+ *    reads the solid's RECORDED soundness and passes one whose reading is
+ *    stale; this pre-flight reads the live verdict.
+ * Both name their part by object_uuid OR part_id, and both forms are gated (a
+ * part_id goes straight to its live verdict, a uuid is resolved first), so no
+ * id form bypasses the gate.
  */
 const BASE_REFS: Record<
   string,
   (args: any) => Array<{ uuid?: string; part_id?: number }>
 > = {
-  boolean: (a) => [{ uuid: a?.object_a }, { uuid: a?.object_b }],
-  boolean_many: (a) => [{ uuid: a?.base }],
-  shell: (a) => [{ uuid: a?.object }],
-  drill_pattern: (a) => [{ uuid: a?.object }],
-  transform: (a) => [{ uuid: a?.object }],
-  fillet_edges: (a) => [{ part_id: a?.part_id }],
-  chamfer_edges: (a) => [{ part_id: a?.part_id }],
+  drill_pattern: (a) => [{ uuid: a?.object }, { part_id: a?.part_id }],
   // Not a solid mutation, but the same inheritance argument: a sheet projected
   // from an unsound solid dimensions the defect as truth. acknowledge_unsound
   // is the deliberate inspection-sheet flow (a drawing OF the defect).
   make_drawing: (a) => [{ part_id: a?.part_id }],
-  // Item 8 (audit S5, 2026-08-15): an STL/STEP/OBJ file on disk carries NO
-  // ambient certificate — the exact argument gate 4 (sheet-export) was built
-  // on, applied to the more common export path. `objects` empty means
-  // "every solid" (io.ts: export_part) and is left UNCHECKED here — this
-  // pre-flight can only gate refs it can name without a second fetch — the
-  // server-side mirror in export.rs has no such gap: it iterates the
-  // resolved solid set unconditionally, empty selection included.
-  export_part: (a) =>
-    Array.isArray(a?.objects)
-      ? a.objects
-          .filter((u: unknown) => typeof u === "string")
-          .map((uuid: string) => ({ uuid }))
-      : [],
 };
 
 /**
@@ -593,9 +600,25 @@ let intentUnverified: { tools: Set<string>; count: number } = {
   count: 0,
 };
 
-/** A fresh, empty unverified-work record. */
+/**
+ * Ops a COMPLETE atomic rollback undid that the SERVER's own gate 6
+ * (api-server `verification_scope.rs`) still counts: it records each
+ * successful agent change and settles only on a look, a checkpoint or a wipe
+ * — an undo does not reduce it. The work no longer exists, so it is not in
+ * `intentUnverified`; but a checkpoint the server would refuse must not pass
+ * this gate silently either (the server's refusal would then name work the
+ * agent can no longer find, and `skip_verification` would never be forwarded
+ * — see `timeline_checkpoint` — leaving no way through). Kept here, named in
+ * gate 6's refusal, and cleared by exactly what settles the server's record
+ * (`clearUnverified`'s callers: checkpoint, verify, clear_parts,
+ * clear_timeline).
+ */
+let serverCountsUndone: string[] = [];
+
+/** A fresh, empty unverified-work record (and the server residue with it). */
 function clearUnverified(): void {
   intentUnverified = { tools: new Set(), count: 0 };
+  serverCountsUndone = [];
 }
 
 /**
@@ -689,6 +712,64 @@ function singlePointKey(tool: string, args: any): string | null {
 
 /** Test seam: drop all session gate state. Production never calls this — a
  *  fresh MCP process starts clean by construction. */
+/**
+ * Gate 6's record as it stood at a moment — taken by `cad_program` before an
+ * atomic program's first op, so that a COMPLETE rollback can put the record
+ * back to the document it restored (2026-12-04). The undone ops' work no
+ * longer exists, so it is not unverified work; a verify that ran inside the
+ * program looked at geometry that no longer exists either, so it settles
+ * nothing. The open intent is part of the mark: an intent opened inside the
+ * program (a checkpoint is not undone) owns no surviving work at all.
+ */
+export interface UnverifiedMark {
+  intent: { name: string; turn: number } | null;
+  tools: string[];
+  count: number;
+}
+
+export function markUnverified(): UnverifiedMark {
+  return {
+    intent: openIntent === null ? null : { ...openIntent },
+    tools: [...intentUnverified.tools],
+    count: intentUnverified.count,
+  };
+}
+
+/**
+ * After a COMPLETE rollback only (the document is as it was at `mark`):
+ * the record becomes `mark`'s when the same intent is still open, and empty
+ * when the program opened a new intent (nothing built under it survived).
+ * Never called after an incomplete rollback — work the rollback did not undo
+ * is still unverified, and stays counted.
+ */
+export function restoreUnverifiedAfterRollback(
+  mark: UnverifiedMark,
+  /** The undone ops, in program order (tool names), the mark's open intent
+   *  included or not: only the solid-changing ones after the program's last
+   *  server settle (a checkpoint or a verify inside it) are still counted by
+   *  the server, and only those are kept as its residue. */
+  undoneOps: string[],
+): void {
+  const sameIntent =
+    openIntent !== null &&
+    mark.intent !== null &&
+    openIntent.name === mark.intent.name &&
+    openIntent.turn === mark.intent.turn;
+  // What the server still counts: settles reset it, solid changes add to it.
+  let residue = sameIntent ? [...serverCountsUndone] : [];
+  for (const tool of undoneOps) {
+    if (tool === "timeline_checkpoint" || VERIFIES.has(tool) || tool === "clear_parts" || tool === "clear_timeline") {
+      residue = [];
+    } else if (MUTATES_SOLIDS.has(tool)) {
+      residue.push(tool);
+    }
+  }
+  intentUnverified = sameIntent
+    ? { tools: new Set(mark.tools), count: mark.count }
+    : { tools: new Set(), count: 0 };
+  serverCountsUndone = residue;
+}
+
 export function resetSessionGates(): void {
   refusalCache.clear();
   openIntent = null;
@@ -911,6 +992,31 @@ function verificationScopeRefusal(
       "a cutter you are about to subtract away), re-issue this exact call with " +
       "skip_verification: true — the intent then closes unverified ON THE " +
       "RECORD rather than by omission.",
+  });
+}
+
+/**
+ * Gate 6, when the only unverified work is work a rollback UNDID that the
+ * server's record still counts (`serverCountsUndone`). Nothing was left to
+ * look at, so the refusal says so and names the two ways through.
+ */
+function rolledBackResidueRefusal(closingIntent: string, undone: string[], nextName: string) {
+  return gateRefusal({
+    gate: "verification_scope",
+    reason:
+      `the open intent '${closingIntent}' has no unverified work left in the document, ` +
+      `but the server's verification record still counts ${undone.length} op(s) ` +
+      `(${[...new Set(undone)].join(", ")}) that a cad_program rollback undid — an ` +
+      `undo does not reduce that record. Opening '${nextName}' would be refused by ` +
+      `the server for work that no longer exists.`,
+    closing_intent: closingIntent,
+    rolled_back_operations: [...new Set(undone)],
+    rolled_back_count: undone.length,
+    how_to_proceed:
+      "Re-issue this exact call with skip_verification: true — the intent then " +
+      "closes with the undone ops recorded as never verified, which is true: they " +
+      "were undone. Or verify_part any live part (a full certificate read settles " +
+      "the server's record), then re-issue it unchanged.",
   });
 }
 
@@ -1272,7 +1378,7 @@ export async function preDispatchGate(
     // re-derived later by the handler (M6, 2026-08-16 residuals; see
     // `GateDecision`'s own doc comment for the race that reintroduces).
     const gate6WouldRefuseWithoutEscape =
-      openIntent !== null && intentUnverified.count > 0;
+      openIntent !== null && (intentUnverified.count > 0 || serverCountsUndone.length > 0);
     if (
       openIntent !== null &&
       intentUnverified.count > 0 &&
@@ -1285,6 +1391,15 @@ export async function preDispatchGate(
           intentUnverified.count,
           trimmed,
         ),
+      };
+    }
+    if (
+      openIntent !== null &&
+      serverCountsUndone.length > 0 &&
+      (args as any)?.skip_verification !== true
+    ) {
+      return {
+        refusal: rolledBackResidueRefusal(openIntent.name, serverCountsUndone, trimmed),
       };
     }
     // a real intent phrase — let the handler record it. The verdict rides

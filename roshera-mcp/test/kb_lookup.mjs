@@ -146,11 +146,17 @@ console.log("(s) SURFACE: kb_lookup in the FULL table only; minimal bill unmoved
   // gained `az` / `el` (look from any side; the look is evidence of the
   // part's reading) and its description was cut to pay for them, net -7.
   // Neither touches kb_lookup.
+  // Pin moved 7992 -> 7996 (2026-12-04, plumbing slice from the pilot gaps):
+  // cad_program gained `atomic` (rollback on failure, default true),
+  // psketch_add_entity documents `entity_id` and the exact-end arc forms, and
+  // psketch_plane_from_face takes part_id OR object_uuid. All three
+  // descriptions were cut to pay for it; round 2 gave boolean part_id_a/
+  // part_id_b and cut its description to match. Net +4. None touches kb_lookup.
   const minimalBill = billFor(table, MINIMAL_SURFACE);
-  if (minimalBill === 7992)
-    pass(`minimal bill ${minimalBill} == pin 7992 (kb_lookup's zero marginal cost holds)`);
+  if (minimalBill === 7996)
+    pass(`minimal bill ${minimalBill} == pin 7996 (kb_lookup's zero marginal cost holds)`);
   else
-    fail(`minimal bill ${minimalBill} != 7992 — something moved the resident surface`);
+    fail(`minimal bill ${minimalBill} != 7996 — something moved the resident surface`);
 }
 
 // ── (p) PROVENANCE ──────────────────────────────────────────────────────────
