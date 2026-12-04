@@ -99,6 +99,17 @@ const stub = http.createServer((req, res) => {
           },
         });
       }
+      if (parsed.radius === 5) {
+        // (s6) the api-server's per-key budget refusal
+        // (auth_middleware.rs::validate_api_key): a VALID key that has
+        // used its requests -- 429, never the 401 it used to answer.
+        return send(429, {
+          error:
+            "This API key has used its 1000 requests per 3600 s (counted over a sliding window); retry in 42 s. The key itself is valid.",
+          code: "API_KEY_RATE_LIMITED",
+          status: 429,
+        });
+      }
       if (parsed.radius === 3) {
         // (s2) a catalog error WITH a backend-authored hint
         // (ApiError::part_not_found — error_catalog.rs).
@@ -213,6 +224,18 @@ check("(s3) errorHint's substring fallback still fires unchanged", () => {
   const text = r3.content[0].text;
   assert.match(text, /HINT:/);
   assert.match(text, /smaller radius|edge_ids/);
+});
+
+// ─── (s6) a spent key budget — wait and retry, never "replace the key" ─────
+
+const r6 = await call("fillet_edges", { part_id: 7, radius: 5, edge_ids: [7] });
+
+check("(s6) a 429 key-budget refusal hints WAIT AND RETRY, not replace-and-reconnect", () => {
+  const text = r6.content[0].text;
+  assert.equal(r6.isError, true);
+  assert.match(text, /HINT: rate limited/);
+  assert.match(text, /retry in 42 s/);
+  assert.doesNotMatch(text, /set ROSHERA_API_KEY/);
 });
 
 stub.close();

@@ -318,6 +318,12 @@ pub struct AuthConfig {
     pub api_key_prefix: String,
     /// Password requirements
     pub password_requirements: PasswordRequirements,
+    /// The per-API-key request budget per hour, overriding the budget
+    /// each key was minted with (1000/h, AUDIT-H9). `None` keeps every
+    /// key's own budget. An operator raises it where agents do long
+    /// builds against a local server: one complex part takes several
+    /// hundred tool calls, each one or more requests.
+    pub api_key_requests_per_hour: Option<u32>,
 }
 
 /// Password requirements
@@ -354,6 +360,7 @@ impl Default for AuthConfig {
                 require_numbers: true,
                 require_special: true,
             },
+            api_key_requests_per_hour: None,
         }
     }
 }
@@ -381,6 +388,7 @@ impl AuthConfig {
     /// | `ROSHERA_PASSWORD_REQUIRE_LOWERCASE`  | `password_requirements.require_lowercase`   | `true`           |
     /// | `ROSHERA_PASSWORD_REQUIRE_NUMBERS`    | `password_requirements.require_numbers`     | `true`           |
     /// | `ROSHERA_PASSWORD_REQUIRE_SPECIAL`    | `password_requirements.require_special`     | `true`           |
+    /// | `ROSHERA_API_KEY_REQUESTS_PER_HOUR`   | `api_key_requests_per_hour` (0 = unset)     | unset (per key)  |
     ///
     /// Booleans parse `"true"`/`"false"`/`"1"`/`"0"`/`"yes"`/`"no"`
     /// case-insensitively. Anything else falls back to the default.
@@ -458,6 +466,10 @@ impl AuthConfig {
                     "ROSHERA_PASSWORD_REQUIRE_SPECIAL",
                     default.password_requirements.require_special,
                 ),
+            },
+            api_key_requests_per_hour: match env_u32(&get, "ROSHERA_API_KEY_REQUESTS_PER_HOUR", 0) {
+                0 => default.api_key_requests_per_hour,
+                n => Some(n),
             },
         }
     }
@@ -1652,7 +1664,7 @@ impl AuthManager {
     /// receive the 1000 req/h default, so this branch is dead in
     /// production after a key rotation.
     fn enforce_api_key_rate_limit(&self, api_key: &ApiKey) -> Result<(), SessionError> {
-        let rate_limit = match &api_key.rate_limit {
+        let rate_limit = match self.api_key_budget(api_key.rate_limit.as_ref()) {
             Some(rl) => rl,
             None => return Ok(()),
         };
@@ -1671,6 +1683,55 @@ impl AuthManager {
         }
         bucket.push(now);
         Ok(())
+    }
+
+    /// The budget a key is held to: the operator's
+    /// [`AuthConfig::api_key_requests_per_hour`] when set, else the
+    /// key's own minted budget.
+    fn api_key_budget(&self, own: Option<&RateLimit>) -> Option<RateLimit> {
+        match self.config.api_key_requests_per_hour {
+            Some(requests) => Some(RateLimit {
+                requests,
+                window_seconds: 3600,
+            }),
+            None => own.cloned(),
+        }
+    }
+
+    /// The per-key budget of `raw_key` and how long until its next request
+    /// fits: `(requests, window_seconds, retry_after_seconds)`.
+    ///
+    /// Read-only (it records nothing), for the refusal a caller gets after
+    /// [`verify_api_key`](Self::verify_api_key) returned
+    /// `RateLimitExceeded`: the window slides, so the wait is until the
+    /// oldest request still counted leaves it. `None` when the key is
+    /// unknown or carries no budget.
+    pub fn api_key_rate_limit_retry(&self, raw_key: &str) -> Option<(u32, u64, i64)> {
+        let mut hasher = Sha256::new();
+        hasher.update(raw_key.as_bytes());
+        let key_hash = format!("{:x}", hasher.finalize());
+        let (key_id, rate_limit) = {
+            let mut found = None;
+            for entry in self.api_keys.iter() {
+                if entry.value().key_hash == key_hash {
+                    found = Some((entry.key().clone(), entry.value().rate_limit.clone()));
+                    break;
+                }
+            }
+            found?
+        };
+        let rate_limit = self.api_key_budget(rate_limit.as_ref())?;
+        let window = Duration::seconds(rate_limit.window_seconds as i64);
+        let now = Utc::now();
+        let oldest = self
+            .rate_limits
+            .get(&key_id)
+            .and_then(|bucket| bucket.iter().filter(|&&t| t > now - window).min().copied());
+        let retry = oldest
+            .map(|t| (t + window - now).num_seconds() + 1)
+            .unwrap_or(0)
+            .max(0);
+        Some((rate_limit.requests, rate_limit.window_seconds, retry))
     }
 
     /// Check rate limit for a client (legacy 100 req/min single bucket).
@@ -2564,6 +2625,47 @@ mod tests {
         env.insert("ROSHERA_AUTH_AUDIENCE", "  one  ,,  two  ");
         let cfg = AuthConfig::from_env_with(|k| env.get(k).map(|s| s.to_string()));
         assert_eq!(cfg.audience, vec!["one", "two"]);
+    }
+
+    /// The operator's per-key budget replaces the budget a key was minted
+    /// with, in both directions -- and unset (or 0) keeps the key's own.
+    #[tokio::test]
+    async fn the_operator_budget_overrides_every_key_budget() {
+        use std::collections::HashMap;
+        assert_eq!(
+            AuthConfig::from_env_with(|_| None).api_key_requests_per_hour,
+            None
+        );
+        let mut env = HashMap::new();
+        env.insert("ROSHERA_API_KEY_REQUESTS_PER_HOUR", "0");
+        let cfg = AuthConfig::from_env_with(|k| env.get(k).map(|s| s.to_string()));
+        assert_eq!(cfg.api_key_requests_per_hour, None, "0 means unset");
+
+        env.insert("ROSHERA_API_KEY_REQUESTS_PER_HOUR", "3");
+        let cfg = AuthConfig::from_env_with(|k| env.get(k).map(|s| s.to_string()));
+        assert_eq!(cfg.api_key_requests_per_hour, Some(3));
+        let auth = AuthManager::new(cfg, "test-secret").unwrap();
+        let (raw, minted) = auth
+            .provision_api_key("budget-user", "k", vec![], Some(1), PrincipalKind::Human)
+            .await
+            .unwrap();
+        assert!(minted.rate_limit.as_ref().is_some_and(|rl| rl.requests > 3));
+        for _ in 0..3 {
+            auth.verify_api_key(&raw).unwrap();
+        }
+        assert!(
+            matches!(
+                auth.verify_api_key(&raw),
+                Err(SessionError::RateLimitExceeded)
+            ),
+            "the 4th request in the hour is over the operator's budget of 3"
+        );
+        let (requests, window, retry) = auth.api_key_rate_limit_retry(&raw).unwrap();
+        assert_eq!((requests, window), (3, 3600));
+        assert!(
+            retry > 3500 && retry <= 3601,
+            "retry when the oldest request ages out: {retry}"
+        );
     }
 
     /// A legacy claims payload with no `principal` field at all — the

@@ -905,6 +905,8 @@ function errorHint(msg: string): string | null {
     m.includes("not certified")
   )
     return "the kernel produced an unsound result and refused it (the moat held) — inspect with verify_part / ground_truth; do NOT assume the geometry is valid.";
+  if (m.includes("api_key_rate_limited") || m.includes("429"))
+    return "rate limited, not refused: the key is valid but has used its request budget for now — wait the seconds the message names, then retry the same call. Do not replace the key or reconnect.";
   if (m.includes("401") || m.includes("unauthorized"))
     return "the backend refused the credential — set ROSHERA_API_KEY to a valid key and reconnect the MCP (the key is read once at process start).";
   if (m.includes("no live solid") || m.includes("not found"))

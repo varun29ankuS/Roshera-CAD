@@ -551,6 +551,24 @@ async fn validate_api_key(
                 crate::agent_activity::ApiKeyIdentity(key_info.id),
             ))
         }
+        // A spent budget is not a bad key: answering 401 here sent the
+        // agent to replace a credential that was fine.
+        Err(shared_types::SessionError::RateLimitExceeded) => {
+            let (requests, window, retry) = auth_manager
+                .api_key_rate_limit_retry(api_key)
+                .unwrap_or((0, 0, 0));
+            warn!(
+                "API key rate limited: {requests} requests per {window} s used; retry in {retry} s"
+            );
+            Err(AuthError {
+                error: format!(
+                    "This API key has used its {requests} requests per {window} s \
+                     (counted over a sliding window); retry in {retry} s. The key itself is valid."
+                ),
+                code: "API_KEY_RATE_LIMITED".to_string(),
+                status: 429,
+            })
+        }
         Err(e) => {
             warn!("API key validation failed: {}", e);
             Err(AuthError {
@@ -1007,6 +1025,65 @@ mod tests {
              the permission set, which is exactly the live defect this \
              guards against"
         );
+    }
+
+    /// A valid key that has used up its per-key budget is RATE LIMITED,
+    /// not invalid: 429 with its own code and the time to wait. It used to
+    /// answer 401 "Invalid API key", and the MCP's hint for a 401 told the
+    /// agent to replace its key and reconnect -- so a NIST benchmark build
+    /// (12-04) stopped dead mid-part on a key that was fine.
+    #[tokio::test]
+    async fn a_key_over_its_budget_is_rate_limited_not_invalid() {
+        let auth_manager = AuthManager::new(
+            session_manager::AuthConfig::default(),
+            "test-secret-not-a-real-jwt-key",
+        )
+        .expect("AuthManager::new with a default config and no DB must succeed");
+        let (raw_key, minted) = auth_manager
+            .provision_api_key(
+                "budget-user",
+                "budget-key",
+                vec![Permission::ViewGeometry.as_str().to_string()],
+                Some(1),
+                PrincipalKind::Agent {
+                    model: "test:model".to_string(),
+                },
+            )
+            .await
+            .expect("provisioning must succeed");
+        let budget = minted
+            .rate_limit
+            .as_ref()
+            .map(|rl| rl.requests)
+            .expect("a minted key carries its per-key budget");
+
+        for _ in 0..budget {
+            validate_api_key(&auth_manager, &raw_key)
+                .await
+                .expect("every request within the budget validates");
+        }
+        let over = validate_api_key(&auth_manager, &raw_key)
+            .await
+            .err()
+            .expect("the request past the budget is refused");
+        assert_eq!(
+            over.status, 429,
+            "a spent budget is 429, not 401: {}",
+            over.error
+        );
+        assert_eq!(over.code, "API_KEY_RATE_LIMITED");
+        assert!(
+            over.error.contains("retry in"),
+            "the refusal says when to retry: {}",
+            over.error
+        );
+
+        let bogus = validate_api_key(&auth_manager, "not-a-key-anyone-minted")
+            .await
+            .err()
+            .expect("an unknown key is refused");
+        assert_eq!(bogus.status, 401, "an unknown key is still 401");
+        assert_eq!(bogus.code, "API_KEY_INVALID");
     }
 
     /// Permission matrix for `enforce_permission`.
