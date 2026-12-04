@@ -33,9 +33,9 @@ import { ComposerAttachmentChips } from './AttachmentChips'
 import { useComposerAttachments } from '@/hooks/use-composer-attachments'
 import { ACCEPTED_FILES, checkPromptLimits } from '@/lib/prompt-attachments'
 import { Button } from '@/components/ui/button'
+import { Paperclip } from 'lucide-react'
 import {
   AlertTriangle,
-  FileUp,
   NotebookPen,
   Send,
   ChevronDown,
@@ -1070,11 +1070,12 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="cad-icon-btn -ml-0.5 h-6 shrink-0 gap-1 px-1 text-[11px] text-muted-foreground"
+              className="-ml-0.5 inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border px-1.5 text-[11px] font-medium text-foreground/85 hover:bg-muted hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-ring"
               title="Attach images or PDF drawings for the agent to read — or drop them here, or paste a screenshot"
               aria-label="Attach images or PDF drawings"
             >
-              <FileUp size={13} aria-hidden />
+              <Paperclip size={13} strokeWidth={2} aria-hidden />
+              Attach
             </button>
             <span className="truncate text-[11px] text-muted-foreground/80">Enter sends · Shift+Enter new line</span>
             <span className="flex-1" />

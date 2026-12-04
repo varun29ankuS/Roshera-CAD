@@ -41,9 +41,11 @@ import { rememberThumbs } from '@/lib/attachment-thumbs'
 import {
   buildPrompt,
   recordOf,
+  sentAttachments,
   withAttachmentRecord,
   type PreparedAttachment,
 } from '@/lib/prompt-attachments'
+import { sentAttachmentStore } from '@/lib/sent-attachments'
 
 /**
  * Render an ACP failure that `runAcpTurn` did NOT already put on the board
@@ -144,7 +146,12 @@ export function processBlackboardMessage(
 ): Promise<void> {
   const board = useBlackboardStore.getState()
   const lineId = board.addLine(withAttachmentRecord(text, attachments.map(recordOf)), 'user')
-  if (attachments.length > 0) rememberThumbs(lineId, attachments.map((a) => a.thumb))
+  if (attachments.length > 0) {
+    rememberThumbs(lineId, attachments.map((a) => a.thumb))
+    // The images themselves, kept in this browser beside the line (never in
+    // its text) so its chips can show exactly what the agent was sent.
+    void sentAttachmentStore.remember(lineId, sentAttachments(attachments))
+  }
   const content: AcpPromptContent = attachments.length > 0 ? buildPrompt(text, attachments) : text
 
   const run = turnQueue.then(() => dispatchTurn(content))

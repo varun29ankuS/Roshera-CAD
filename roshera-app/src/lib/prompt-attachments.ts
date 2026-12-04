@@ -163,6 +163,20 @@ export interface PagePlan {
 
 const ROW_NAMES = ['top', 'bottom']
 const COL_NAMES = ['left', 'right']
+const WHOLE_PAGE = 'whole page'
+
+function quarterName(row: number, col: number): string {
+  return `${ROW_NAMES[row]}-${COL_NAMES[col]} quarter`
+}
+
+/** The parts of one page, in the order they are sent: the whole page, then
+ *  its quarters in reading order. The names `pagePlan` gives its rectangles,
+ *  so a sent line's record can name every image again without the images. */
+export function pageParts(): string[] {
+  const parts = [WHOLE_PAGE]
+  for (let row = 0; row < TILE_GRID; row++) for (let col = 0; col < TILE_GRID; col++) parts.push(quarterName(row, col))
+  return parts
+}
 
 function rect(label: string, x: number, y: number, w: number, h: number, longEdge: number): RenderRect {
   const scale = longEdge / Math.max(w, h)
@@ -201,10 +215,10 @@ export function pagePlan(width: number, height: number, longEdge: number = LONG_
       const top = Math.max(0, row * cellH - padH)
       const right = Math.min(width, (col + 1) * cellW + padW)
       const bottom = Math.min(height, (row + 1) * cellH + padH)
-      tiles.push(rect(`${ROW_NAMES[row]}-${COL_NAMES[col]} quarter`, left, top, right - left, bottom - top, longEdge))
+      tiles.push(rect(quarterName(row, col), left, top, right - left, bottom - top, longEdge))
     }
   }
-  return { full: rect('whole page', 0, 0, width, height, longEdge), tiles }
+  return { full: rect(WHOLE_PAGE, 0, 0, width, height, longEdge), tiles }
 }
 
 /** The name an attachment goes by in this message: its file name, or
@@ -256,8 +270,12 @@ function plural(n: number, one: string, many: string = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
 
+/** What an attachment's opening text block is written from: its name, its
+ *  kind and a PDF's page count -- all three kept by the sent line's record. */
+export type AttachmentHead = Pick<PreparedAttachment, 'name' | 'kind' | 'pages'>
+
 /** The text block that opens one attachment. */
-export function attachmentIntro(att: PreparedAttachment, index: number, total: number): string {
+export function attachmentIntro(att: AttachmentHead, index: number, total: number): string {
   const head = `Attachment ${index + 1} of ${total}: ${att.name}`
   const what =
     att.kind === 'pdf'
@@ -271,7 +289,9 @@ export function attachmentIntro(att: PreparedAttachment, index: number, total: n
   )
 }
 
-function attachmentBlocks(att: PreparedAttachment, index: number, total: number): PromptBlock[] {
+/** The blocks one attachment adds to the message, attachment `index` of
+ *  `total`: its opening text block, then each image after its own label. */
+export function attachmentBlocks(att: PreparedAttachment, index: number, total: number): PromptBlock[] {
   const blocks: PromptBlock[] = [{ type: 'text', text: attachmentIntro(att, index, total) }]
   for (const image of att.images) {
     blocks.push({ type: 'text', text: image.label })
@@ -288,6 +308,85 @@ export function buildPrompt(text: string, atts: readonly PreparedAttachment[]): 
   if (text.trim() !== '') blocks.push({ type: 'text', text })
   atts.forEach((att, i) => blocks.push(...attachmentBlocks(att, i, atts.length)))
   return blocks
+}
+
+// ── What one attachment gave the agent, for the person to see ────────
+
+/** One image as the agent got it: the label block just before it, verbatim,
+ *  and the image block's own type and base64. */
+export interface SentImage {
+  label: string
+  mimeType: ImageMime
+  data: string
+}
+
+/** One attachment as the agent got it (or will get it, from the composer):
+ *  its opening text block verbatim, then its images in send order. */
+export interface SentAttachment {
+  name: string
+  kind: 'image' | 'pdf'
+  pages?: number
+  intro: string
+  images: SentImage[]
+}
+
+/**
+ * Attachment `index` of `total`, read back from the very blocks
+ * `buildPrompt` sends for it (`attachmentBlocks`): the opening text block,
+ * then each image with the text block before it as its label. Never a second
+ * walk over the prepared images, so what the viewer lists cannot drift from
+ * what was sent.
+ */
+export function sentAttachmentOf(att: PreparedAttachment, index: number, total: number): SentAttachment {
+  const [intro, ...rest] = attachmentBlocks(att, index, total)
+  const images: SentImage[] = []
+  let label = ''
+  for (const b of rest) {
+    if (b.type === 'text') label = b.text
+    else images.push({ label, mimeType: b.mimeType, data: b.data })
+  }
+  const head = att.kind === 'pdf' && att.pages !== undefined ? { pages: att.pages } : {}
+  return { name: att.name, kind: att.kind, ...head, intro: intro.type === 'text' ? intro.text : '', images }
+}
+
+/** Every attachment of one message, as the agent got them, in order. */
+export function sentAttachments(atts: readonly PreparedAttachment[]): SentAttachment[] {
+  return atts.map((att, i) => sentAttachmentOf(att, i, atts.length))
+}
+
+const SENT_MIMES: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
+
+/** A stored `SentAttachment` read back from this browser's storage: the
+ *  exact shape, image types the agent can be sent, base64 data -- else null,
+ *  so nothing malformed ever becomes an `<img>` source. */
+export function parseSentAttachment(raw: unknown): SentAttachment | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.name !== 'string' || typeof o.intro !== 'string' || !Array.isArray(o.images)) return null
+  if (o.kind !== 'image' && o.kind !== 'pdf') return null
+  if (o.pages !== undefined && !(o.kind === 'pdf' && Number.isInteger(o.pages) && (o.pages as number) >= 1)) return null
+  const images: SentImage[] = []
+  for (const img of o.images as unknown[]) {
+    if (typeof img !== 'object' || img === null) return null
+    const i = img as Record<string, unknown>
+    if (typeof i.label !== 'string' || typeof i.data !== 'string' || typeof i.mimeType !== 'string') return null
+    if (!SENT_MIMES.includes(i.mimeType) || !BASE64_RE.test(i.data)) return null
+    images.push({ label: i.label, mimeType: i.mimeType as ImageMime, data: i.data })
+  }
+  const head = o.pages !== undefined ? { pages: o.pages as number } : {}
+  return { name: o.name, kind: o.kind, ...head, intro: o.intro, images }
+}
+
+/** The image as the browser shows it: the base64 that was sent, unchanged. */
+export function sentImageUrl(image: SentImage): string {
+  return `data:${image.mimeType};base64,${image.data}`
+}
+
+/** The bytes base64 `data` decodes to: the image file the agent received. */
+export function base64DecodedBytes(data: string): number {
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  return Math.floor((data.length * 3) / 4) - pad
 }
 
 // ── Sizes on the wire ────────────────────────────────────────────────
@@ -483,6 +582,42 @@ export function splitAttachments(text: string): { prose: string; records: Attach
 /** What a record's chip says after the name: "PDF · 5 pages", "image". */
 export function recordDetail(r: AttachmentRecord): string {
   return r.kind === 'pdf' ? `PDF · ${plural(r.pages ?? 0, 'page')}` : 'image'
+}
+
+/**
+ * The labels the agent read before each of a record's images, named again
+ * from the record alone: an image is its name; a PDF is every page as the
+ * whole page and its quarters (`pageParts`, the names `pagePlan` gives).
+ * `null` when the record's image count is not what that plan makes -- then
+ * the count is all that is known, and no list is guessed.
+ */
+export function recordImageLabels(r: AttachmentRecord): string[] | null {
+  if (r.kind === 'image') return r.images === 1 ? [r.name] : null
+  if (r.pages === undefined || r.images !== r.pages * IMAGES_PER_PDF_PAGE) return null
+  const labels: string[] = []
+  for (let page = 1; page <= r.pages; page++) {
+    for (const part of pageParts()) labels.push(pdfImageLabel(r.name, page, r.pages, part))
+  }
+  return labels
+}
+
+/** What the viewer says of an attachment whose full images this browser no
+ *  longer holds: that plainly, the count, and the labels from the record. */
+export interface GoneView {
+  message: string
+  images: number
+  labels: string[] | null
+}
+
+export function goneView(r: AttachmentRecord): GoneView {
+  const labels = recordImageLabels(r)
+  return {
+    message:
+      `The full images of this message are no longer stored in this browser. ` +
+      `The agent was sent ${plural(r.images, 'image')} for ${r.name}${labels ? ':' : '.'}`,
+    images: r.images,
+    labels,
+  }
 }
 
 // ── A turn the model could not take ──────────────────────────────────
