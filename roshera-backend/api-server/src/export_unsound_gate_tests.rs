@@ -295,11 +295,18 @@ async fn a_verified_sound_solid_is_never_refused() {
 }
 
 // =====================================================================
-// 5. gates.ts covers export_part (the client half of item 8)
+// 5. export_part is refused by the SERVER, and only the server
 // =====================================================================
 
+/// The MCP client used to pre-flight `export_part` itself (`gates.ts`
+/// `BASE_REFS`), building a whole scene snapshot to read a verdict the
+/// export route already enforces. That duplicate was deleted (2026-12-04,
+/// MCP plumbing slice): the backend's refusal below is the one gate, and
+/// the agent receives its typed 409 through `fail()`. This test pins BOTH
+/// halves: the client pre-flight stays deleted, and the server refusal it
+/// relies on is real.
 #[tokio::test]
-async fn gates_ts_base_refs_covers_export_part() {
+async fn export_part_is_refused_by_the_server_not_a_client_preflight() {
     let gates_ts =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roshera-mcp/src/gates.ts");
     let src = std::fs::read_to_string(&gates_ts).unwrap_or_else(|e| {
@@ -311,9 +318,10 @@ async fn gates_ts_base_refs_covers_export_part() {
         )
     });
     assert!(
-        src.contains("export_part:"),
-        "gates.ts::BASE_REFS no longer covers export_part — item 8's client \
-         half regressed"
+        !src.contains("export_part:"),
+        "gates.ts::BASE_REFS covers export_part again — a second, slower copy \
+         of the server's own export refusal (a full scene snapshot per call); \
+         the server gate below is the one gate"
     );
 
     let state = make_test_state().await;

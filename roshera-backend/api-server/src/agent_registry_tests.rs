@@ -550,8 +550,16 @@ fn part_rename_tool_calls_the_rename_route() {
          say what the geometry it just built IS"
     );
     // The exact path the router serves. If either side moves, this fails.
+    // The uuid is the RESOLVED one (`resolvePartRef` accepts part_id or
+    // object_uuid and refuses a missing, dead or mismatched pair), never the
+    // raw argument.
     assert!(
-        source.contains("/api/parts/uuid/${encodeURIComponent(object_uuid)}/name"),
+        source.contains("resolvePartRef(\"part_rename\""),
+        "part_rename must resolve its part through resolvePartRef, so a \
+         part_id alone names the part and a mismatched pair is refused"
+    );
+    assert!(
+        source.contains("/api/parts/uuid/${encodeURIComponent(ref.object_uuid)}/name"),
         "part_rename must POST to /api/parts/uuid/{{uuid}}/name — the route \
          registered in main.rs. A tool that exists but calls nothing is the \
          disconnection this gate is for."

@@ -152,33 +152,27 @@ fn canonical(name: &str) -> &str {
     }
 }
 
+/// The comparison changed direction on 2026-12-04 (MCP plumbing slice). It
+/// used to demand that the client pre-flight (`gates.ts` `BASE_REFS`) mirror
+/// every server gate, so each base-taking call built a whole scene snapshot
+/// to read a verdict the server was about to enforce anyway. Now the SERVER
+/// is the gate: every base-taking MCP tool relies on the server's typed
+/// refusal, and a client pre-flight survives only where the server's gate is
+/// missing or weaker, with that reason written down here. When the server
+/// closes a gap, the pre-flight must go (the ratchet below).
 #[tokio::test]
-async fn the_two_base_ref_surfaces_are_equal_modulo_the_exemption_list() {
+async fn the_server_gates_every_base_and_the_client_preflights_only_its_gaps() {
     let gates_ts = repo_file("../../roshera-mcp/src/gates.ts");
     let main_rs = repo_file("src/main.rs");
     let sketch_rs = repo_file("src/sketch.rs");
     let export_rs = repo_file("src/handlers/export.rs");
     let drawing_mgr_rs = repo_file("src/drawing_mgr.rs");
 
-    let ts_keys = ts_base_refs_keys(&gates_ts);
-    assert!(
-        ts_keys.len() >= 5,
-        "sanity: the BASE_REFS extractor found only {} key(s) ({:?}) — the \
-         regex likely stopped matching gates.ts's real shape, which would \
-         make every assertion below pass VACUOUSLY (an empty set is a \
-         subset of anything)",
-        ts_keys.len(),
-        ts_keys
-    );
-
     let mut rust_ops = rust_refuse_unsound_base_operations(&main_rs);
     rust_ops.extend(rust_refuse_unsound_base_operations(&sketch_rs));
     rust_ops.extend(rust_direct_unsound_base_operations(&main_rs));
     rust_ops.extend(rust_direct_unsound_base_operations(&sketch_rs));
     rust_ops.extend(rust_direct_unsound_base_operations(&export_rs));
-    // Concern A, 2026-08-15 closeout: the sheet surface's own gate,
-    // `drawing_mgr::refuse_unsound_solid` — closes `make_drawing`'s
-    // exemption for real (below) rather than leaving the comment stale.
     rust_ops.extend(rust_drawing_solid_gate_operations(&drawing_mgr_rs));
     assert!(
         rust_ops.len() >= 5,
@@ -188,216 +182,60 @@ async fn the_two_base_ref_surfaces_are_equal_modulo_the_exemption_list() {
         rust_ops.len(),
         rust_ops
     );
-
-    // ── L4 (2026-08-15 whole-branch review), concern F of the closeout ──
-    // This comparison proves NAME parity only: that both surfaces agree an
-    // operation called "boolean" is gated. It does NOT prove they gate the
-    // SAME REFS — `gates.ts`'s `boolean: (a) => [{ uuid: a?.object_a },
-    // { uuid: a?.object_b }]` (gates.ts:321) checks BOTH operands, and
-    // Rust's `refuse_unsound_base(&model_handle, &payload, "boolean",
-    // &[solid_a, solid_b])` (main.rs) also checks both — but nothing here
-    // reads either array's LENGTH or contents. A change that drops one
-    // operand from either side's array — TS returning only `object_a`, or
-    // Rust passing `&[solid_a]` — passes this test silently: canonical name
-    // sets still match, and the dropped operand is invisible to a
-    // string-level scan of an argument list. Left as a follow-up rather
-    // than attempted here: a real arity check would need to parse each
-    // side's array LITERAL (not just detect that one exists) — TS's is a
-    // multi-line arrow-function body, Rust's is a `&[...]` slice literal —
-    // and correlate operation names across two different literal syntaxes,
-    // which is a meaningfully different (and more fragile) parser than the
-    // presence-only regexes above. Per the review's own assessment: worth
-    // stating the limit precisely rather than a real fix in this pass.
-    let ts_canonical: BTreeSet<&str> = ts_keys.iter().map(|k| canonical(k)).collect();
     let rust_canonical: BTreeSet<&str> = rust_ops.iter().map(|k| canonical(k)).collect();
 
-    // TS keys with no Rust counterpart under their canonical name.
-    let ts_only: BTreeSet<&str> = ts_canonical.difference(&rust_canonical).copied().collect();
-    // Rust operations with no TS `BASE_REFS` key under their canonical name.
-    let rust_only: BTreeSet<&str> = rust_canonical.difference(&ts_canonical).copied().collect();
+    // The client pre-flights deleted on 2026-12-04 are safe only because the
+    // server refuses each of these itself. `boolean_many` is a composition of
+    // per-step `boolean` calls, so it is covered by "boolean".
+    for op in [
+        "boolean",
+        "shell",
+        "transform",
+        "fillet",
+        "chamfer",
+        "export",
+    ] {
+        assert!(
+            rust_canonical.contains(op),
+            "the server no longer refuses an unsound base for {op:?} (found \
+             {rust_canonical:?}), and the MCP client no longer pre-flights it \
+             either — an unsound base would now pass both"
+        );
+    }
 
-    // ── TS-only exemptions ──────────────────────────────────────────────
-    // Each is either an MCP-side composition over an ALREADY-gated REST
-    // primitive, or a genuinely open, documented gap — never a silent pass.
-    let ts_only_exempt: &[(&str, &str)] = &[
-        (
-            "boolean_many",
-            "MCP composition over per-step POST /api/geometry/boolean calls \
-             (modify.ts) — each step is already gated under \"boolean\"; \
-             boolean_many's own per-step certification halts on the first \
-             unsound step, so there is nothing further to gate here.",
-        ),
+    // The pre-flights that remain, each because the server's gate is missing
+    // or weaker than the client's.
+    let client_preflights: &[(&str, &str)] = &[
         (
             "drill_pattern",
-            "MCP composition over per-hole POST /api/geometry/cylinder + \
-             POST /api/geometry/boolean calls (modify.ts) — NOT the Rust \
-             pattern/linear or pattern/circular routes, which are an \
-             unrelated whole-solid-replication feature. Each boolean step \
-             is already gated under \"boolean\".",
-        ),
-        // `make_drawing` REMOVED (concern A, 2026-08-15 closeout): CLOSED
-        // for real, not relabelled. `drawing_mgr::create_part_drawing_
-        // inner` now calls `refuse_unsound_solid(&model_handle,
-        // "make_drawing", &[solid_id], q.acknowledge_unsound)` before
-        // building the sheet — the canonical name matches gates.ts's own
-        // `BASE_REFS` key (`gates.ts:349`) exactly, so it now falls out of
-        // `ts_only` on its own; there is nothing left to exempt. See
-        // `unsound_solid_sheet_gate_tests.rs` for the tests, and this
-        // file's own mutation-proof (the gate call site was temporarily
-        // forced open, confirmed RED, then restored).
-    ];
-
-    // ── Rust-only exemptions ────────────────────────────────────────────
-    // Two different reasons appear below, both legitimate. `mirror` through
-    // `sketch/extrude_cut` are verified by grep across roshera-mcp/src (not
-    // assumed): NO MCP tool calls those five REST routes, under any name.
-    // `BASE_REFS` is keyed by MCP TOOL NAME, so there is structurally no TS
-    // key to add for a route nothing in roshera-mcp ever dispatches to — the
-    // Rust gate is the ONLY gate those operations need, because an agent
-    // cannot walk around a client-side pre-flight that does not exist for a
-    // route it cannot reach through MCP in the first place.
-    //
-    // `drawing_export` and `drawing_svg` (concern A, 2026-08-15 closeout)
-    // are the OTHER reason: an MCP tool DOES reach `drawing_export`
-    // (`drawing_export_sheet`, `io.ts`), but its client-side gate is
-    // `sheetExportGate` (gate 4) — a DIFFERENT mechanism from `BASE_REFS`
-    // (gate 3), which is specifically what this module compares. `BASE_REFS`
-    // genuinely has no key for either name; that is not drift, it is gate 4
-    // not yet having grown a solid-soundness branch to mirror this one. See
-    // each entry.
-    let rust_only_exempt: &[(&str, &str)] = &[
-        (
-            "mirror",
-            "POST /api/geometry/mirror has no MCP tool. psketch_op's own \
-             \"mirror\" op targets POST /api/csketch/{id}/mirror — a 2D \
-             SKETCH mirror, a different route entirely.",
+            "an MCP composition: it creates the bore cylinders, then cuts them \
+             one boolean at a time, so the server's per-boolean refusal arrives \
+             after work was already done. The client pre-flight stays until the \
+             server refuses drill_pattern before any bore is created.",
         ),
         (
-            "pattern/linear",
-            "POST /api/geometry/pattern/linear (whole-SOLID replication) \
-             has no MCP tool. psketch_op's \"linear_pattern\" targets \
-             POST /api/csketch/{id}/pattern/linear — a 2D sketch-ENTITY \
-             pattern, a different route.",
-        ),
-        (
-            "pattern/circular",
-            "Same as pattern/linear, circular case: POST /api/geometry/\
-             pattern/circular (solid) has no MCP tool; psketch_op's \
-             \"circular_pattern\" is the unrelated sketch-entity route.",
-        ),
-        (
-            "face/extrude",
-            "POST /api/geometry/face/extrude has no MCP tool — zero \
-             references anywhere in roshera-mcp/src.",
-        ),
-        (
-            "sketch/extrude_cut",
-            "POST /api/csketch/{id}/extrude_cut (sketch.rs) has no MCP \
-             tool — zero references anywhere in roshera-mcp/src (only \
-             named in kb_data.ts's prose, never dispatched).",
-        ),
-        (
-            "drawing_export",
-            "GENUINE gap, but between gate 3 and gate 4, not a missing \
-             forwarding: `export_svg`/`export_pdf`/`export_dxf` \
-             (drawing_mgr.rs) check the underlying SOLID's soundness \
-             server-side via `refuse_unsound_solid` — a DIFFERENT \
-             mechanism from the `refuse_unsound_base` call sites THIS \
-             module's `BASE_REFS`/gate-3 comparison actually tracks — so \
-             `drawing_export` structurally can never appear as a \
-             `BASE_REFS` key, independent of what the MCP side forwards. \
-             Reached from MCP via `drawing_export_sheet` (io.ts); as of \
-             `348cfadb` (one commit after this exemption was first \
-             written, same branch) that tool's `acknowledge_unsound` IS \
-             forwarded (io.ts:245 schema, io.ts:256 handler) alongside \
-             `sheetExportGate`'s own `acknowledge_layout_issues` (gate 4) \
-             — the MCP half is closed, and a raw HTTP client was already \
-             covered (`?acknowledge_unsound=true`). This entry documents \
-             gate-3/gate-4 non-comparability, which `348cfadb` does not \
-             and cannot change.",
-        ),
-        (
-            "drawing_svg",
-            "GENUINE, DELIBERATE gap: `GET /api/parts/{id}/drawing.svg` / \
-             .../uuid/{uuid}/drawing.svg` (drawing_mgr::part_drawing_svg / \
-             _by_uuid) now check the underlying solid's soundness \
-             server-side, but no MCP tool calls this one-call route at \
-             all — verified by grep, zero references to \"drawing.svg\" \
-             anywhere in roshera-mcp/src. Same shape as `mirror` above: \
-             there is structurally no TS key to add.",
+            "make_drawing",
+            "drawing_mgr::refuse_unsound_solid reads the RECORDED verdict; the \
+             client pre-flight reads the live one. It stays until the sheet \
+             route reads the live verdict.",
         ),
     ];
-
-    let ts_only_exempt_names: BTreeSet<&str> = ts_only_exempt.iter().map(|(n, _)| *n).collect();
-    let rust_only_exempt_names: BTreeSet<&str> = rust_only_exempt.iter().map(|(n, _)| *n).collect();
-
-    // Forward direction: every MEASURED divergence must be an EXPLICIT,
-    // documented exemption — an unexempted name here is real, unnoticed
-    // drift between the two surfaces.
-    let unexempted_ts: Vec<&&str> = ts_only
-        .iter()
-        .filter(|n| !ts_only_exempt_names.contains(**n))
-        .collect();
-    assert!(
-        unexempted_ts.is_empty(),
-        "gates.ts::BASE_REFS has key(s) {unexempted_ts:?} with no Rust \
-         refuse_unsound_base / ApiError::unsound_base counterpart and no \
-         documented exemption — real coverage drift (audit S8); either add \
-         the Rust-side gate or add a justified exemption entry"
-    );
-    let unexempted_rust: Vec<&&str> = rust_only
-        .iter()
-        .filter(|n| !rust_only_exempt_names.contains(**n))
-        .collect();
-    assert!(
-        unexempted_rust.is_empty(),
-        "Rust has unsound-base call site(s) {unexempted_rust:?} with no \
-         gates.ts::BASE_REFS counterpart and no documented exemption — \
-         either the two surfaces have drifted or this exemption list needs \
-         an entry explaining why not"
+    let expected: BTreeSet<&str> = client_preflights.iter().map(|(n, _)| *n).collect();
+    let ts_keys = ts_base_refs_keys(&gates_ts);
+    let actual: BTreeSet<&str> = ts_keys.iter().map(|k| canonical(k)).collect();
+    assert_eq!(
+        actual, expected,
+        "gates.ts::BASE_REFS must hold exactly the documented client \
+         pre-flights. A new key duplicates a server gate (delete it) or covers \
+         a server gap (document it here); a missing key is a gap no longer \
+         pre-flighted (restore it, or close the server gap and delete its entry)"
     );
 
-    // Ratchet direction: an exemption whose key is no longer part of the
-    // MEASURED divergence means the gap it documents has been closed — the
-    // entry is now stale and must be DELETED, exactly like
-    // `KNOWN_REDS.md`'s RATCHET_VIOLATION rule (an allowlist entry that
-    // now passes is an error, not a free pass).
-    for (name, _) in ts_only_exempt {
-        assert!(
-            ts_only.contains(name),
-            "the TS-only exemption for {name:?} is STALE — it now has a \
-             Rust counterpart (or is no longer a BASE_REFS key at all); \
-             delete this exemption entry rather than leaving it to cover a \
-             gap that no longer exists"
-        );
-    }
-    for (name, _) in rust_only_exempt {
-        assert!(
-            rust_only.contains(name),
-            "the Rust-only exemption for {name:?} is STALE — it now has a \
-             gates.ts::BASE_REFS counterpart (or the Rust call site is \
-             gone); delete this exemption entry"
-        );
-    }
-
-    // The exemption list should be as close to empty as the code actually
-    // allows (brief, item 6). It is NOT empty: 2 TS-only + 7 Rust-only = 9
-    // documented divergences remain (2026-08-15 closeout, concern A —
-    // `make_drawing` CLOSED for real, `drawing_export` and `drawing_svg`
-    // ADDED as the sheet surface grew its own gate). Of the 9, 7 are
-    // legitimate (compositions over an already-gated primitive, or routes
-    // no MCP tool reaches) and 2 (`drawing_export`, `drawing_svg`) stand for
-    // a structural reason, not an outstanding gap: this module compares
-    // `BASE_REFS` (gate 3, the `refuse_unsound_base` call sites) against
-    // gates.ts, but the sheet surface's solid-soundness check runs through
-    // `refuse_unsound_solid` — a different gate entirely, client-gated by
-    // `sheetExportGate` (gate 4) — so neither name can ever be a `BASE_REFS`
-    // key regardless of what MCP forwards. `348cfadb`, the very next commit
-    // on this branch after this exemption was first written, closed the MCP
-    // half of gate 4's own forwarding (`io.ts:245`/`:256`); that closure
-    // does not and cannot retire this exemption, because gate 3 and gate 4
-    // were never the same comparison (M1, 2026-08-15 whole-branch review —
-    // this file's exemption text previously described the now-closed gate-4
-    // gap as the reason for a gate-3 exemption, which stopped being true the
-    // moment `348cfadb` landed).
+    // Ratchet: once the server gates drill_pattern under that name, the client
+    // pre-flight is a duplicate and must be deleted with its entry above.
+    assert!(
+        !rust_canonical.contains("drill_pattern"),
+        "the server now gates drill_pattern itself — delete its BASE_REFS key \
+         in gates.ts and its client_preflights entry here"
+    );
 }
