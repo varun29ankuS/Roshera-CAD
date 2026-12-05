@@ -639,18 +639,33 @@ pub async fn logout(
     }))
 }
 
-/// Default permission strings returned on successful login.
+/// The permissions a logged-in user holds, as wire strings: the login
+/// response's list and the ceiling for any key the user mints.
 ///
-/// These reflect the baseline "user" role. Fine-grained per-session permissions
-/// are enforced by the `PermissionManager` when the user joins a session and are
-/// stored in `UserPermissions` records, not in the JWT itself.
+/// Read from the ONE list the request-time grant uses
+/// (`auth_middleware::get_default_user_permissions`). It used to be a second,
+/// hand-written list that left out `DeleteGeometry`, so a key could never be
+/// granted delete rights its own human held, and every delete an agent sent
+/// through the MCP bridge was a 403.
 fn get_user_permission_strings() -> Vec<String> {
-    vec![
-        "ViewGeometry".to_string(),
-        "CreateGeometry".to_string(),
-        "ModifyGeometry".to_string(),
-        "ExportGeometry".to_string(),
-    ]
+    crate::auth_middleware::get_default_user_permissions()
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect()
+}
+
+/// What a key carries when its request names no permissions: everything its
+/// user holds over geometry (create, edit, delete, view, export, record),
+/// but not `ModifySettings`. Which AI provider backs the account is a human
+/// decision, the same line the in-app agent's key draws
+/// (`goose_acp::AGENT_SESSION_KEY_DENY_LIST`). A key may still be granted it
+/// by naming it, since it is inside the user's own baseline.
+fn default_key_permission_strings() -> Vec<String> {
+    crate::auth_middleware::get_default_user_permissions()
+        .iter()
+        .filter(|p| !matches!(p, session_manager::Permission::ModifySettings))
+        .map(|p| p.as_str().to_string())
+        .collect()
 }
 
 // =====================================================================
@@ -754,7 +769,9 @@ pub async fn provision_api_key_handler(
     }
 
     let baseline = get_user_permission_strings();
-    let permissions = payload.permissions.unwrap_or_else(|| baseline.clone());
+    let permissions = payload
+        .permissions
+        .unwrap_or_else(default_key_permission_strings);
     if let Some(outside) = permissions.iter().find(|p| !baseline.contains(p)) {
         warn!(
             "API-key provisioning refused for {} — permission outside baseline: {}",

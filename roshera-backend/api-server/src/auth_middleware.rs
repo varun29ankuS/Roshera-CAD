@@ -589,7 +589,7 @@ async fn validate_api_key(
 /// — an inconsistency that only surfaces once auth is actually enforced.
 /// Scoped-down credentials (API keys) still carry exactly the
 /// permissions minted into them; this default applies to JWT sessions.
-fn get_default_user_permissions() -> Vec<Permission> {
+pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
     vec![
         Permission::CreateGeometry,
         Permission::ModifyGeometry,

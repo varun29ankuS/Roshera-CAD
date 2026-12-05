@@ -206,6 +206,114 @@ async fn permissions_outside_the_user_baseline_are_refused() {
 // Listing
 // =====================================================================
 
+/// Varun, 2026-12-05: "agent should have the ability to delete / to edit".
+/// A key minted with the default permissions carries what the human who
+/// minted it can do to geometry: create, edit, delete and export. Before
+/// this, the key baseline left `DeleteGeometry` out, so every delete an
+/// agent sent through the MCP bridge was a 403, while the same human could
+/// delete in the app and the in-app agent (which inherits the human's
+/// permissions) could too.
+#[tokio::test]
+async fn a_default_key_can_delete_geometry() {
+    let state = keyed_state().await;
+    let (_id, raw) = provision(&state, "user_alpha", "agent").await;
+    let (status, body) = dispatch(
+        &state,
+        request(
+            Method::DELETE,
+            "/api/agent/parts",
+            Some(&format!("ApiKey {raw}")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a key minted with the default permissions must be able to delete \
+         geometry; body: {body}"
+    );
+}
+
+/// Delete rights can be named explicitly, and a key scoped without them is
+/// still refused: the key carries exactly what it was minted with.
+#[tokio::test]
+async fn delete_rights_are_grantable_and_a_key_without_them_is_refused() {
+    let state = keyed_state().await;
+    let bearer = bearer_for(&state, "user_alpha");
+    let mint = |perms: Value| {
+        request(
+            Method::POST,
+            "/api/auth/keys",
+            Some(&bearer),
+            Some(json!({ "name": "scoped", "permissions": perms })),
+        )
+    };
+
+    let (status, body) = dispatch(&state, mint(json!(["ViewGeometry", "DeleteGeometry"]))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "DeleteGeometry is inside the user baseline and must be grantable to a key; body: {body}"
+    );
+
+    let (status, body) = dispatch(&state, mint(json!(["ViewGeometry", "CreateGeometry"]))).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let raw = body["key"].as_str().expect("raw key").to_string();
+    let (status, body) = dispatch(
+        &state,
+        request(
+            Method::DELETE,
+            "/api/agent/parts",
+            Some(&format!("ApiKey {raw}")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a key minted without DeleteGeometry must not delete; body: {body}"
+    );
+}
+
+/// Reconfiguring which AI provider backs the account is a human decision,
+/// not an agent's: a key minted with the default permissions does not carry
+/// `ModifySettings` (the same line the in-app agent's key draws,
+/// `goose_acp::AGENT_SESSION_KEY_DENY_LIST`).
+#[tokio::test]
+async fn a_default_key_does_not_carry_settings_rights() {
+    let state = keyed_state().await;
+    let bearer = bearer_for(&state, "user_alpha");
+    let (status, body) = dispatch(
+        &state,
+        request(
+            Method::POST,
+            "/api/auth/keys",
+            Some(&bearer),
+            Some(json!({ "name": "agent" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let raw = body["key"].as_str().expect("raw key").to_string();
+    let (status, body) = dispatch(
+        &state,
+        request(
+            Method::GET,
+            "/api/ai/provider",
+            Some(&format!("ApiKey {raw}")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a default key must not reach the AI-provider settings; body: {body}"
+    );
+}
+
 #[tokio::test]
 async fn listing_returns_own_keys_without_any_secret_material() {
     let state = keyed_state().await;
