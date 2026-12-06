@@ -585,15 +585,38 @@ fn refuse_profile_contacts(sketch: &Sketch) -> Result<(), ApiError> {
         return Ok(());
     }
     let message = match (cert.profile_contacts.first(), cert.unchecked_pairs.first()) {
-        (Some(c), _) => format!(
-            "the profile touches itself away from its joins ({} contact(s); first: {} and {} \
-             at ({:.6}, {:.6})) — a solid built from it would not be valid",
-            cert.profile_contacts.len(),
-            c.first,
-            c.second,
-            c.point[0],
-            c.point[1]
-        ),
+        (Some(c), _) => match &c.missed_join {
+            // The two curves were meant to join near the contact and miss:
+            // name both ends and the gap -- that is the fix.
+            Some(m) => format!(
+                "the profile touches itself away from its joins ({} contact(s); first: {} and {} \
+                 at ({:.6}, {:.6})): the end ({:.6}, {:.6}) of {} and the end ({:.6}, {:.6}) of \
+                 {} miss each other by {:.3e} mm (ends join within {:.0e} mm), so the curves \
+                 cross there instead of joining — a solid built from it would not be valid",
+                cert.profile_contacts.len(),
+                c.first,
+                c.second,
+                c.point[0],
+                c.point[1],
+                m.first_end[0],
+                m.first_end[1],
+                c.first,
+                m.second_end[0],
+                m.second_end[1],
+                c.second,
+                m.gap,
+                m.join_tolerance
+            ),
+            None => format!(
+                "the profile touches itself away from its joins ({} contact(s); first: {} and {} \
+                 at ({:.6}, {:.6})) — a solid built from it would not be valid",
+                cert.profile_contacts.len(),
+                c.first,
+                c.second,
+                c.point[0],
+                c.point[1]
+            ),
+        },
         (None, Some(u)) => format!(
             "the profile could not be proved free of contact ({} undecided pair(s); first: {} and \
              {}: {})",
@@ -606,7 +629,12 @@ fn refuse_profile_contacts(sketch: &Sketch) -> Result<(), ApiError> {
     };
     Err(ApiError::new(ErrorCode::InvalidParameter, message)
         .with_hint(
-            "Move or trim the named curves so they meet only at shared endpoints.".to_string(),
+            "Move or trim the named curves so they meet only at shared endpoints. Where an arc \
+             meets a line, give the arc by its end points (arc {center,start,end} or \
+             {start,end point-uuids,radius}) so its ends are the line's ends exactly; round a \
+             corner of two lines with the sketch fillet (POST /api/csketch/{id}/fillet, MCP \
+             psketch_op fillet) instead of computing tangent points by hand."
+                .to_string(),
         )
         .with_details(serde_json::json!({
             "gate": "sketch_profile_contacts",
@@ -614,6 +642,170 @@ fn refuse_profile_contacts(sketch: &Sketch) -> Result<(), ApiError> {
             "unchecked": cert.unchecked_pairs,
             "contact_tolerance": cert.contact_tolerance,
         })))
+}
+
+/// F1: refuse a chain of straight segments that stands in for a circular
+/// arc (`geometry_engine::sketch2d::faceting` has the test: four or more
+/// evenly spaced, co-circular vertices turning the same small angle). The
+/// refusal names each vertex range with its fitted centre and radius, and
+/// carries the exact arc (or circle) entity to send instead, in the
+/// `psketch_add_entity` shape, ready to paste. `what` names the chain
+/// ("this polyline", "the line chain Line2d_… .. Line2d_…").
+pub(crate) fn refuse_faceted_arcs(
+    vertices: &[Point2d],
+    closed: bool,
+    what: &str,
+) -> Result<(), ApiError> {
+    let runs = geometry_engine::sketch2d::faceting::faceted_arcs(vertices, closed);
+    let Some(first) = runs.first() else {
+        return Ok(());
+    };
+    let replace_with: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|r| {
+            if r.full_circle {
+                serde_json::json!({
+                    "kind": "circle",
+                    "params": { "cx": r.center[0], "cy": r.center[1], "radius": r.radius },
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "arc",
+                    "params": {
+                        "center": r.center,
+                        "start": r.start,
+                        "end": r.end,
+                        "ccw": r.ccw,
+                    },
+                    "replaces_vertices": [r.first_vertex, r.last_vertex],
+                })
+            }
+        })
+        .collect();
+    let shape = if first.full_circle {
+        format!(
+            "a Ø{:.4} circle (all {} vertices, every {:.2}°)",
+            2.0 * first.radius,
+            first.vertex_count,
+            first.facet_turn_deg
+        )
+    } else {
+        format!(
+            "an R{:.4} arc (vertices {}..{}, {} co-circular vertices every {:.2}°, {:.1}° in all)",
+            first.radius,
+            first.first_vertex,
+            first.last_vertex,
+            first.vertex_count,
+            first.facet_turn_deg,
+            first.total_turn_deg
+        )
+    };
+    Err(ApiError::new(
+        ErrorCode::FacetedArc,
+        format!(
+            "{what} stands in for {shape} centred at ({:.4}, {:.4}){} — send the curve itself: \
+             a faceted curve builds one flat strip face per segment, and no drawing can \
+             dimension it as a radius or diameter",
+            first.center[0],
+            first.center[1],
+            if runs.len() > 1 {
+                format!(" ({} faceted runs in all)", runs.len())
+            } else {
+                String::new()
+            }
+        ),
+    )
+    .with_hint(
+        "Send each entity in details.replace_with as it stands (psketch_add_entity kind/params), \
+         and the straight stretches between them as lines or a polyline that start and end on \
+         the arc end points. To round a corner of two lines use the sketch fillet (MCP psketch_op \
+         fillet {corner, radius}); for a slot or rounded rectangle use the sketch helpers \
+         (psketch_op slot / rounded_rectangle). A deliberate polygon (hexagon, octagon) is never \
+         refused: its facets turn more than 15° each."
+            .to_string(),
+    )
+    .with_details(serde_json::json!({
+        "runs": runs,
+        "replace_with": replace_with,
+        "rule": {
+            "min_vertices": geometry_engine::sketch2d::faceting::MIN_RUN_VERTICES,
+            "max_facet_turn_deg": geometry_engine::sketch2d::faceting::MAX_FACET_TURN.to_degrees(),
+            "min_total_turn_deg": geometry_engine::sketch2d::faceting::MIN_TOTAL_TURN.to_degrees(),
+            "fit_tolerance": geometry_engine::sketch2d::faceting::FIT_TOL,
+        },
+    })))
+}
+
+/// F1 at the feature: every maximal chain of STRAIGHT edges in a loop
+/// (lines drawn one by one, rectangle sides, polyline segments) is checked
+/// for a faceted arc before extrude / revolve builds it -- the line-chain
+/// path to the same stand-in the polyline route refuses.
+fn refuse_faceted_line_chains(
+    topology: &geometry_engine::sketch2d::sketch_topology::SketchTopology,
+) -> Result<(), ApiError> {
+    use geometry_engine::sketch2d::sketch_topology::EdgeType;
+    let edges = topology.edges();
+    for lp in topology.loops() {
+        let n = lp.edges.len();
+        // (straight?, start, end, entity) in walk order.
+        let walk: Vec<(bool, Point2d, Point2d, EntityRef)> = lp
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| {
+                let e = edges.get(i)?;
+                let fwd = lp.orientations.get(k).copied().unwrap_or(true);
+                let (a, b) = if fwd {
+                    (e.start, e.end)
+                } else {
+                    (e.end, e.start)
+                };
+                let straight = matches!(e.edge_type, EdgeType::Line | EdgeType::PolylineSegment(_));
+                Some((straight, a, b, e.entity))
+            })
+            .collect();
+        if walk.len() != n || n == 0 {
+            continue;
+        }
+        let all_straight = walk.iter().all(|w| w.0);
+        // Start each chain just after a curved edge (or anywhere, if none).
+        let offset = if all_straight {
+            0
+        } else {
+            walk.iter()
+                .position(|w| !w.0)
+                .map(|i| (i + 1) % n)
+                .unwrap_or(0)
+        };
+        let mut chain: Vec<(Point2d, Point2d, EntityRef)> = Vec::new();
+        let flush = |chain: &mut Vec<(Point2d, Point2d, EntityRef)>| -> Result<(), ApiError> {
+            if chain.len() >= 3 {
+                let mut pts: Vec<Point2d> = chain.iter().map(|c| c.0).collect();
+                if !all_straight {
+                    if let Some(last) = chain.last() {
+                        pts.push(last.1);
+                    }
+                }
+                let (Some(a), Some(b)) = (chain.first(), chain.last()) else {
+                    return Ok(());
+                };
+                let what = format!("the straight chain {} .. {} of the profile", a.2, b.2);
+                refuse_faceted_arcs(&pts, all_straight, &what)?;
+            }
+            chain.clear();
+            Ok(())
+        };
+        for k in 0..n {
+            let (straight, a, b, entity) = walk[(offset + k) % n];
+            if straight {
+                chain.push((a, b, entity));
+            } else {
+                flush(&mut chain)?;
+            }
+        }
+        flush(&mut chain)?;
+    }
+    Ok(())
 }
 
 fn require_sketch(state: &AppState, id: Uuid) -> Result<Arc<Sketch>, ApiError> {
@@ -1743,6 +1935,98 @@ async fn corner_op(
     }))
 }
 
+/// Request body for `POST /api/csketch/{id}/slot`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlotRequest {
+    /// Centre of the first semicircular end.
+    pub c1: [f64; 2],
+    /// Centre of the second semicircular end.
+    pub c2: [f64; 2],
+    /// End radius (half the slot width).
+    pub radius: f64,
+}
+
+/// `POST /api/csketch/{id}/slot` -- a straight slot of exact tangent arcs
+/// and lines on shared points (`sketch_ops::add_slot`), held tangent by
+/// minted constraints (F1, 2026-12-05: the helper that spares an agent
+/// computing tangent points by hand -- and faceting the ends instead).
+pub async fn slot_op(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SlotRequest>,
+) -> Result<Json<SketchOpResponse>, ApiError> {
+    let sketch = require_sketch(&state, id)?;
+    let outcome = geometry_engine::sketch2d::sketch_ops::add_slot(
+        &sketch,
+        Point2d::new(req.c1[0], req.c1[1]),
+        Point2d::new(req.c2[0], req.c2[1]),
+        req.radius,
+    )
+    .map_err(op_error_to_api)?;
+    record_csketch_op(
+        &state,
+        "csketch_slot",
+        id,
+        serde_json::json!({ "c1": req.c1, "c2": req.c2, "radius": req.radius }),
+        &outcome,
+    );
+    let certificate = sketch.certify().compact();
+    Ok(Json(SketchOpResponse {
+        outcome,
+        certificate,
+    }))
+}
+
+/// Request body for `POST /api/csketch/{id}/rounded-rectangle`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RoundedRectangleRequest {
+    /// Centre of the rectangle.
+    pub center: [f64; 2],
+    /// Width along the (turned) u direction.
+    pub width: f64,
+    /// Height along the (turned) v direction.
+    pub height: f64,
+    /// Corner radius (0 = sharp corners).
+    pub radius: f64,
+    /// Rotation about the centre, radians (default 0).
+    #[serde(default)]
+    pub angle: f64,
+}
+
+/// `POST /api/csketch/{id}/rounded-rectangle` -- a rectangle whose corners
+/// are rounded by exact tangent arcs (`sketch_ops::add_rounded_rectangle`).
+pub async fn rounded_rectangle_op(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RoundedRectangleRequest>,
+) -> Result<Json<SketchOpResponse>, ApiError> {
+    let sketch = require_sketch(&state, id)?;
+    let outcome = geometry_engine::sketch2d::sketch_ops::add_rounded_rectangle(
+        &sketch,
+        Point2d::new(req.center[0], req.center[1]),
+        req.width,
+        req.height,
+        req.radius,
+        req.angle,
+    )
+    .map_err(op_error_to_api)?;
+    record_csketch_op(
+        &state,
+        "csketch_rounded_rectangle",
+        id,
+        serde_json::json!({
+            "center": req.center, "width": req.width, "height": req.height,
+            "radius": req.radius, "angle": req.angle,
+        }),
+        &outcome,
+    );
+    let certificate = sketch.certify().compact();
+    Ok(Json(SketchOpResponse {
+        outcome,
+        certificate,
+    }))
+}
+
 /// One step of `POST /api/csketch/{id}/build`. References name an earlier
 /// step's `key`, or an existing point as `id:<uuid>`.
 #[derive(Debug, Clone, Deserialize)]
@@ -2547,6 +2831,10 @@ pub async fn add_polyline(
         .iter()
         .map(|p| Point2d::new(p[0], p[1]))
         .collect();
+    // F1 (Varun 2026-12-04, "why are cylinders looking like polygons?"):
+    // a polyline standing in for an arc is refused before it is stored,
+    // with the exact arc to send instead.
+    refuse_faceted_arcs(&vertices, req.closed, "this polyline")?;
     let pid = sketch
         .add_polyline(vertices, req.closed)
         .map_err(|e| ApiError::new(ErrorCode::InvalidParameter, e.to_string()))?;
@@ -2794,7 +3082,7 @@ pub async fn extrude_csketch(
             Some(direction),
             Tolerance::default(),
         )
-        .map_err(ApiError::kernel_error)
+        .map_err(ApiError::from)
     };
     // Close the suppression window (drop = abort_pending) before the
     // consolidated event below is recorded for real.
@@ -2967,24 +3255,66 @@ fn checked_topology(
     let topology = SketchTopology::analyze(sketch, &tol2d)
         .map_err(|e| ApiError::new(ErrorCode::InvalidParameter, e.to_string()))?;
     if !topology.is_valid_for_extrusion() {
+        use geometry_engine::sketch2d::sketch_topology::TopologyIssue;
         let issues: Vec<String> = topology.issues().iter().map(|i| format!("{i:?}")).collect();
         let open: Vec<[f64; 2]> = topology
             .open_endpoints()
             .iter()
             .map(|p| [p.x, p.y])
             .collect();
+        // Every place the profile fails to close, named by both curves,
+        // both ends and the gap (mutual-nearest dangling ends).
+        let gaps: Vec<serde_json::Value> = topology
+            .issues()
+            .iter()
+            .filter_map(|i| match i {
+                TopologyIssue::Gap {
+                    entity1,
+                    entity2,
+                    distance,
+                    points,
+                } => Some(serde_json::json!({
+                    "first": entity1.to_string(),
+                    "first_end": [points[0].x, points[0].y],
+                    "second": entity2.to_string(),
+                    "second_end": [points[1].x, points[1].y],
+                    "gap": distance,
+                })),
+                _ => None,
+            })
+            .collect();
+        let first_gap = topology.issues().iter().find_map(|i| match i {
+            TopologyIssue::Gap {
+                entity1,
+                entity2,
+                distance,
+                points,
+            } => Some(format!(
+                "; first gap: the end ({:.6}, {:.6}) of {} misses the end ({:.6}, {:.6}) of {} \
+                 by {:.3e} mm",
+                points[0].x, points[0].y, entity1, points[1].x, points[1].y, entity2, distance
+            )),
+            _ => None,
+        });
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
             format!(
-                "sketch topology is not valid for {what} (profiles must be closed, non-self-intersecting regions)"
+                "sketch topology is not valid for {what} (profiles must be closed, \
+                 non-self-intersecting regions; {} open end(s), ends join within {:.0e} mm){}",
+                open.len(),
+                topology.join_tolerance(),
+                first_gap.unwrap_or_default()
             ),
         )
         .with_details(serde_json::json!({
             "profile_type": format!("{:?}", topology.profile_type()),
             "issues": issues,
             "open_endpoints": open,
+            "gaps": gaps,
+            "join_tolerance": topology.join_tolerance(),
         })));
     }
+    refuse_faceted_line_chains(&topology)?;
     Ok(topology)
 }
 
@@ -3413,7 +3743,7 @@ pub async fn revolve_csketch(
             req.segments,
             Tolerance::default(),
         )
-        .map_err(ApiError::kernel_error)
+        .map_err(ApiError::from)
     };
     drop(suppress);
     let result_solid_id = build_result?;

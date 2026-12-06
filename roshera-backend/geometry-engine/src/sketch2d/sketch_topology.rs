@@ -20,8 +20,24 @@
 use super::constraints::EntityRef;
 use super::line2d::LineGeometry;
 use super::{Point2d, Sketch2dError, Sketch2dResult, SketchEntity2d, Tolerance2d, Vector2d};
-use dashmap::DashMap;
-use std::sync::Arc;
+
+/// Two profile-curve ENDPOINTS closer than this are one join (mm).
+///
+/// This is the single join distance of the sketch-to-solid path: the
+/// topology walker closes loops at it, the profile-contact check divides
+/// out joins at it, and the analytic materialiser welds every join it
+/// accepted to one exact point (a straight edge's end moves onto the
+/// curved edge's end; see [`ProfileExtractor::analytic_loop_edges`]).
+///
+/// Why 1e-4 mm (0.1 µm): an arc given by centre, radius and angles has
+/// computed endpoints, and an agent that types coordinates to four
+/// decimals rounds each by up to 5e-5 mm — so an arc that is MEANT to
+/// end on a line end sits ~1e-6 .. 7e-5 mm off it (CADGenBench 101,
+/// 2026-12-04: 5e-6 off at R100 from 7-digit angles). The old walker
+/// used 1e-6 and refused every such loop as "Open". Two ends further
+/// apart than this are NOT joined: the refusal names both ends and the
+/// gap, never silently bridges a real miss.
+pub const SKETCH_JOIN_TOLERANCE: f64 = 1e-4;
 
 /// Type of sketch entity edge
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,8 +152,6 @@ pub enum ProfileType {
 pub struct SketchTopology {
     /// All edges in the topology
     edges: Vec<TopologyEdge>,
-    /// All vertices in the topology
-    vertices: Arc<DashMap<u64, TopologyVertex>>,
     /// Detected loops
     loops: Vec<SketchLoop>,
     /// Detected regions
@@ -146,6 +160,16 @@ pub struct SketchTopology {
     profile_type: ProfileType,
     /// Connectivity issues
     issues: Vec<TopologyIssue>,
+    /// Join (vertex) id of each edge's `[start, end]`: ends within
+    /// [`SKETCH_JOIN_TOLERANCE`] of the same seed share one id.
+    edge_joins: Vec<[usize; 2]>,
+    /// Position of each join: its seed endpoint.
+    join_positions: Vec<Point2d>,
+    /// Number of edge ends incident to each join (a closed single-edge
+    /// curve contributes both of its ends to its own join).
+    join_degree: Vec<usize>,
+    /// The join distance this topology was built with.
+    join_tolerance: f64,
 }
 
 /// Topology analysis issues
@@ -161,11 +185,15 @@ pub enum TopologyIssue {
         edge2: EntityRef,
         point: Point2d,
     },
-    /// Gap between entities
+    /// Two dangling ends (each the end of exactly one curve) that are
+    /// each other's nearest dangling end but further apart than the join
+    /// tolerance: the profile does not close there. `points[0]` is the
+    /// end of `entity1`, `points[1]` the end of `entity2`.
     Gap {
         entity1: EntityRef,
         entity2: EntityRef,
         distance: f64,
+        points: [Point2d; 2],
     },
     /// Overlapping edges
     Overlap {
@@ -179,11 +207,14 @@ impl SketchTopology {
     pub fn analyze(sketch: &super::Sketch, tolerance: &Tolerance2d) -> Sketch2dResult<Self> {
         let mut topology = Self {
             edges: Vec::new(),
-            vertices: Arc::new(DashMap::new()),
             loops: Vec::new(),
             regions: Vec::new(),
             profile_type: ProfileType::Open,
             issues: Vec::new(),
+            edge_joins: Vec::new(),
+            join_positions: Vec::new(),
+            join_degree: Vec::new(),
+            join_tolerance: tolerance.distance.max(SKETCH_JOIN_TOLERANCE),
         };
 
         // Build edge list from sketch entities
@@ -402,43 +433,75 @@ impl SketchTopology {
         Ok(())
     }
 
-    /// Build vertex connectivity graph
-    fn build_vertices(&mut self, tolerance: &Tolerance2d) -> Sketch2dResult<()> {
-        // Hash function for vertex position
-        let hash_point = |p: &Point2d| -> u64 {
-            let x = (p.x / tolerance.distance).round() as i32;
-            let y = (p.y / tolerance.distance).round() as i32;
-            ((x as u64) << 32) | (y as u32 as u64)
-        };
-
-        // Add vertices and build connectivity
+    /// Build the join (vertex) graph: every edge end is assigned to a
+    /// join, and ends within the join tolerance of a join's SEED share
+    /// it (so a join's ends lie within twice the tolerance of each
+    /// other — never a chain that creeps across the sketch).
+    ///
+    /// History (2026-12-05, CADGenBench K2): this used to key vertices
+    /// by `round(x / 1e-10) as i32`. At 1e-10 every coordinate beyond
+    /// ±0.21 mm saturated the cast to `i32::MIN`/`MAX`, so nearly every
+    /// endpoint of a real sketch hashed into one of four buckets: no
+    /// vertex ever had degree 1, and an open profile reported
+    /// `open_endpoints: []` beside "Open". Joins are now decided by
+    /// distance, once, and the loop walk reads the same joins.
+    fn build_vertices(&mut self, _tolerance: &Tolerance2d) -> Sketch2dResult<()> {
+        let tol = self.join_tolerance;
+        // Ends sorted by x: a seed's candidates lie in an x-window of
+        // width `tol`, so the sweep is near-linear in practice.
+        let mut ends: Vec<(usize, usize, Point2d)> = Vec::with_capacity(self.edges.len() * 2);
         for (edge_idx, edge) in self.edges.iter().enumerate() {
-            // Start vertex
-            let start_hash = hash_point(&edge.start);
-            self.vertices
-                .entry(start_hash)
-                .or_insert_with(|| TopologyVertex {
-                    position: edge.start,
-                    edges: Vec::new(),
-                })
-                .edges
-                .push((edge_idx, true)); // Outgoing
-
-            // End vertex (if different from start)
-            if edge.start.distance_to(&edge.end) > tolerance.distance {
-                let end_hash = hash_point(&edge.end);
-                self.vertices
-                    .entry(end_hash)
-                    .or_insert_with(|| TopologyVertex {
-                        position: edge.end,
-                        edges: Vec::new(),
-                    })
-                    .edges
-                    .push((edge_idx, false)); // Incoming
+            ends.push((edge_idx, 0, edge.start));
+            ends.push((edge_idx, 1, edge.end));
+        }
+        ends.sort_by(|a, b| {
+            a.2.x
+                .partial_cmp(&b.2.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+        });
+        let mut edge_joins = vec![[usize::MAX; 2]; self.edges.len()];
+        let mut join_positions: Vec<Point2d> = Vec::new();
+        for i in 0..ends.len() {
+            let (ei, side, p) = ends[i];
+            if edge_joins[ei][side] != usize::MAX {
+                continue;
+            }
+            let join = join_positions.len();
+            join_positions.push(p);
+            edge_joins[ei][side] = join;
+            for &(ej, side_j, q) in ends.iter().skip(i + 1) {
+                if q.x - p.x > tol {
+                    break;
+                }
+                if edge_joins[ej][side_j] == usize::MAX && p.distance_to(&q) <= tol {
+                    edge_joins[ej][side_j] = join;
+                }
             }
         }
-
+        let mut join_degree = vec![0usize; join_positions.len()];
+        for joins in &edge_joins {
+            join_degree[joins[0]] += 1;
+            join_degree[joins[1]] += 1;
+        }
+        self.edge_joins = edge_joins;
+        self.join_positions = join_positions;
+        self.join_degree = join_degree;
         Ok(())
+    }
+
+    /// The join distance this topology closed loops at.
+    pub fn join_tolerance(&self) -> f64 {
+        self.join_tolerance
+    }
+
+    /// Join id of an edge's start (`end == false`) or end.
+    fn join_of(&self, edge_idx: usize, end: bool) -> usize {
+        self.edge_joins
+            .get(edge_idx)
+            .map(|j| j[usize::from(end)])
+            .unwrap_or(usize::MAX)
     }
 
     /// Find all closed loops by oriented boundary walking.
@@ -467,8 +530,7 @@ impl SketchTopology {
             // walk direction of its own; the kernel parameterises
             // closed curves CCW, so the loop reports that convention
             // (pinned by `lone_circle_loop_is_ccw_by_kernel_convention`).
-            let e = &self.edges[start_edge];
-            if e.start.distance_to(&e.end) < 1e-6 {
+            if self.join_of(start_edge, false) == self.join_of(start_edge, true) {
                 visited_edges[start_edge] = true;
                 let edges = vec![start_edge];
                 let orientations = vec![true];
@@ -513,15 +575,17 @@ impl SketchTopology {
         start_edge: usize,
         visited: &mut [bool],
     ) -> Option<(Vec<usize>, Vec<bool>)> {
-        const TOL: f64 = 1e-6;
-        let origin = self.edges[start_edge].start;
-        let mut cursor = self.edges[start_edge].end;
+        // Walk on JOIN ids (see `build_vertices`), not raw distances:
+        // the walker and the dangling-end report read one join graph,
+        // so a loop is "open" exactly where an end has no partner.
+        let origin = self.join_of(start_edge, false);
+        let mut cursor = self.join_of(start_edge, true);
         let mut path = vec![start_edge];
         let mut orientations = vec![true];
         visited[start_edge] = true;
 
         loop {
-            if cursor.distance_to(&origin) < TOL {
+            if cursor == origin {
                 return Some((path, orientations));
             }
 
@@ -530,15 +594,15 @@ impl SketchTopology {
             // touches the cursor — not by parity, not by the edge's
             // stored entity-relative `forward` flag.
             let mut next: Option<(usize, bool)> = None;
-            for (edge_idx, edge) in self.edges.iter().enumerate() {
+            for edge_idx in 0..self.edges.len() {
                 if visited[edge_idx] {
                     continue;
                 }
-                if edge.start.distance_to(&cursor) < TOL {
+                if self.join_of(edge_idx, false) == cursor {
                     next = Some((edge_idx, true));
                     break;
                 }
-                if edge.end.distance_to(&cursor) < TOL {
+                if self.join_of(edge_idx, true) == cursor {
                     next = Some((edge_idx, false));
                     break;
                 }
@@ -547,11 +611,7 @@ impl SketchTopology {
             match next {
                 Some((edge_idx, forward)) => {
                     visited[edge_idx] = true;
-                    cursor = if forward {
-                        self.edges[edge_idx].end
-                    } else {
-                        self.edges[edge_idx].start
-                    };
+                    cursor = self.join_of(edge_idx, forward);
                     path.push(edge_idx);
                     orientations.push(forward);
                 }
@@ -843,38 +903,48 @@ impl SketchTopology {
     }
 
     /// Check for topology issues
-    fn check_issues(&mut self, tolerance: &Tolerance2d) {
-        // Check for gaps
-        for i in 0..self.edges.len() {
-            for j in i + 1..self.edges.len() {
-                let edge_i = &self.edges[i];
-                let edge_j = &self.edges[j];
-
-                // Check end-to-end distances
-                let distances = [
-                    edge_i.start.distance_to(&edge_j.start),
-                    edge_i.start.distance_to(&edge_j.end),
-                    edge_i.end.distance_to(&edge_j.start),
-                    edge_i.end.distance_to(&edge_j.end),
-                ];
-
-                for &dist in &distances {
-                    if dist > tolerance.distance && dist < 10.0 * tolerance.distance {
-                        self.issues.push(TopologyIssue::Gap {
-                            entity1: edge_i.entity,
-                            entity2: edge_j.entity,
-                            distance: dist,
-                        });
-                    }
-                }
+    ///
+    /// A GAP is reported between two dangling ends (joins of degree 1)
+    /// that are each other's nearest dangling end: the place the profile
+    /// was evidently meant to close and does not, named by both curves,
+    /// both points and the distance. Crossings, T-contacts and overlaps
+    /// are decided exactly by the profile-contact check
+    /// (`profile_contacts`), which every extrude/revolve runs first.
+    fn check_issues(&mut self, _tolerance: &Tolerance2d) {
+        // Dangling ends: (join, edge, which end).
+        let dangling: Vec<(usize, usize, bool)> = self
+            .edge_joins
+            .iter()
+            .enumerate()
+            .flat_map(|(edge_idx, joins)| [(joins[0], edge_idx, false), (joins[1], edge_idx, true)])
+            .filter(|(join, _, _)| self.join_degree.get(*join) == Some(&1))
+            .collect();
+        let nearest = |k: usize| -> Option<(usize, f64)> {
+            let pk = self.join_positions[dangling[k].0];
+            dangling
+                .iter()
+                .enumerate()
+                .filter(|(m, d)| *m != k && d.0 != dangling[k].0)
+                .map(|(m, d)| (m, pk.distance_to(&self.join_positions[d.0])))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        };
+        for k in 0..dangling.len() {
+            let Some((m, distance)) = nearest(k) else {
+                continue;
+            };
+            // Each mutual-nearest pair once.
+            if m < k || nearest(m).map(|(back, _)| back) != Some(k) {
+                continue;
             }
+            let (jk, ek, _) = dangling[k];
+            let (jm, em, _) = dangling[m];
+            self.issues.push(TopologyIssue::Gap {
+                entity1: self.edges[ek].entity,
+                entity2: self.edges[em].entity,
+                distance,
+                points: [self.join_positions[jk], self.join_positions[jm]],
+            });
         }
-
-        // Check for T-junctions
-        // This would require checking if edge endpoints lie on other edges
-
-        // Check for self-intersections
-        // This would require intersection testing between edges
     }
 
     /// Get all loops
@@ -914,16 +984,12 @@ impl SketchTopology {
     /// with degree ≥ 2 either lie on a closed loop or at an interior
     /// junction and are excluded.
     pub fn open_endpoints(&self) -> Vec<Point2d> {
-        self.vertices
+        // Join order (= sweep order), so the report is deterministic.
+        self.join_degree
             .iter()
-            .filter_map(|entry| {
-                let v = entry.value();
-                if v.edges.len() == 1 {
-                    Some(v.position)
-                } else {
-                    None
-                }
-            })
+            .enumerate()
+            .filter(|(_, &d)| d == 1)
+            .map(|(j, _)| self.join_positions[j])
             .collect()
     }
 
@@ -1320,8 +1386,148 @@ impl ProfileExtractor {
                 }
             }
         }
+        let entities: Vec<EntityRef> = sketch_loop
+            .edges
+            .iter()
+            .filter_map(|&i| edges.get(i).map(|e| e.entity))
+            .collect();
+        weld_loop_joins(&mut out, &entities)?;
         Ok(AnalyticLoop::Edges(out))
     }
+}
+
+/// Distance below which two materialised edge ends are already one point
+/// for the kernel: two orders under its 1e-6 mm vertex weld.
+const WELD_EXACT: f64 = 1e-7;
+
+/// Start and end of a loop-ordered profile edge (`None` for a full
+/// circle, which joins nothing).
+fn profile_edge_ends(e: &ProfileEdge) -> Option<([f64; 2], [f64; 2])> {
+    match e {
+        ProfileEdge::Line { start, end } => Some((*start, *end)),
+        ProfileEdge::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+            ..
+        } => Some((
+            [
+                center[0] + radius * start_angle.cos(),
+                center[1] + radius * start_angle.sin(),
+            ],
+            [
+                center[0] + radius * end_angle.cos(),
+                center[1] + radius * end_angle.sin(),
+            ],
+        )),
+        ProfileEdge::Nurbs { control_points, .. } => {
+            // Clamped knot vectors (every sketch spline and the ellipse
+            // net): the curve interpolates its end control points.
+            match (control_points.first(), control_points.last()) {
+                (Some(s), Some(e)) => Some((*s, *e)),
+                _ => None,
+            }
+        }
+        ProfileEdge::Circle { .. } => None,
+    }
+}
+
+/// Weld every join of a materialised loop to ONE exact point.
+///
+/// The topology walk accepted each join because the two ends lie within
+/// [`SKETCH_JOIN_TOLERANCE`]; the solid must not inherit the gap, or the
+/// two ends become two kernel vertices and the loop never closes. The
+/// straight side of a join moves onto the curved side's end (a line has
+/// no shape to lose; an arc's end is fixed by its centre, radius and
+/// angle); failing that, a spline's end control point moves (a clamped
+/// spline passes through it). Between two arcs the second arc's angle is re-aimed at the
+/// first one's end; if the ends still differ (their circles miss each
+/// other there) the join cannot be welded exactly, and the loop is
+/// refused naming both curves and the gap. Nothing moves further than
+/// twice the join tolerance.
+fn weld_loop_joins(out: &mut [ProfileEdge], entities: &[EntityRef]) -> Sketch2dResult<()> {
+    let n = out.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let dist = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    for k in 0..n {
+        let next = (k + 1) % n;
+        let (Some((_, a_end)), Some((b_start, _))) =
+            (profile_edge_ends(&out[k]), profile_edge_ends(&out[next]))
+        else {
+            continue;
+        };
+        let gap = dist(a_end, b_start);
+        if gap <= WELD_EXACT {
+            continue;
+        }
+        if let ProfileEdge::Line { start, .. } = &mut out[next] {
+            *start = a_end;
+            continue;
+        }
+        if let ProfileEdge::Line { end, .. } = &mut out[k] {
+            *end = b_start;
+            continue;
+        }
+        // A clamped spline passes through its end control points
+        // (`profile_edge_ends`), so moving that point onto the other
+        // curve's end welds the join exactly.
+        if let ProfileEdge::Nurbs { control_points, .. } = &mut out[next] {
+            if let Some(first) = control_points.first_mut() {
+                *first = a_end;
+                continue;
+            }
+        }
+        if let ProfileEdge::Nurbs { control_points, .. } = &mut out[k] {
+            if let Some(last) = control_points.last_mut() {
+                *last = b_start;
+                continue;
+            }
+        }
+        if let ProfileEdge::Arc {
+            center,
+            start_angle,
+            ..
+        } = &mut out[next]
+        {
+            *start_angle = (a_end[1] - center[1]).atan2(a_end[0] - center[0]);
+        } else if let ProfileEdge::Arc {
+            center, end_angle, ..
+        } = &mut out[k]
+        {
+            *end_angle = (b_start[1] - center[1]).atan2(b_start[0] - center[0]);
+        }
+        let residual = match (profile_edge_ends(&out[k]), profile_edge_ends(&out[next])) {
+            (Some((_, a)), Some((b, _))) => dist(a, b),
+            _ => gap,
+        };
+        if residual > WELD_EXACT {
+            let name = |i: usize| {
+                entities
+                    .get(i)
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("edge {i}"))
+            };
+            return Err(Sketch2dError::InvalidTopology {
+                reason: format!(
+                    "{} ends at ({:.6}, {:.6}) and {} starts at ({:.6}, {:.6}): {:.3e} mm apart, \
+                     inside the join tolerance, but both are arcs whose circles miss each \
+                     other there, so the join cannot be welded exactly — make them meet (a Coincident constraint and \
+                     a solve, or an arc drawn between the two shared end points)",
+                    name(k),
+                    a_end[0],
+                    a_end[1],
+                    name(next),
+                    b_start[0],
+                    b_start[1],
+                    residual
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Profile ready for extrusion
@@ -1654,5 +1860,169 @@ mod ellipse_profile_tests {
         let topo = SketchTopology::analyze(&s, &Tolerance2d::default()).expect("analysis succeeds");
         assert_eq!(topo.regions().len(), 1, "ellipse nests as hole");
         assert_eq!(topo.regions()[0].inner_loops.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod join_tolerance_tests {
+    //! CADGenBench 2026-12-04 K2 / Neon N5: closed arc+line profiles were
+    //! refused as "Open" with `open_endpoints: []` -- the join hash
+    //! saturated `i32` past 0.21 mm and the walker closed loops at 1e-6
+    //! while arcs given by angles end ~5e-6 off the line ends.
+    use super::*;
+    use crate::sketch2d::profile_contacts::profile_contacts;
+    use crate::sketch2d::{Sketch, SketchAnchor, Tolerance2d};
+
+    fn analyze(s: &Sketch) -> SketchTopology {
+        SketchTopology::analyze(s, &Tolerance2d::default()).expect("analysis succeeds")
+    }
+
+    /// The exact K2 recipe: two R100 arcs from 7-digit angles, two lines
+    /// through the 4-decimal flat ends at y = +-54.
+    fn k2_d_profile(right_arc_end: f64) -> Sketch {
+        let s = Sketch::new("k2".to_string(), SketchAnchor::xy());
+        s.add_arc_center_angles(Point2d::new(0.0, 0.0), 100.0, -0.5704371, right_arc_end)
+            .expect("right arc");
+        let a = s.add_point(Point2d::new(84.1665, 54.0));
+        let b = s.add_point(Point2d::new(-84.1665, 54.0));
+        s.add_line(a, b).expect("top flat");
+        s.add_arc_center_angles(Point2d::new(0.0, 0.0), 100.0, 2.5711556, 3.7120297)
+            .expect("left arc");
+        let c = s.add_point(Point2d::new(-84.1665, -54.0));
+        let d = s.add_point(Point2d::new(84.1665, -54.0));
+        s.add_line(c, d).expect("bottom flat");
+        s
+    }
+
+    #[test]
+    fn k2_arc_line_loop_with_angle_drift_closes_and_is_contact_free() {
+        let s = k2_d_profile(0.5704371);
+        let topo = analyze(&s);
+        assert_eq!(
+            topo.profile_type(),
+            ProfileType::Simple,
+            "one closed region"
+        );
+        assert_eq!(topo.loops().len(), 1);
+        assert_eq!(topo.loops()[0].edges.len(), 4);
+        assert!(topo.is_valid_for_extrusion(), "issues: {:?}", topo.issues());
+        assert!(topo.open_endpoints().is_empty());
+        let contacts = profile_contacts(&s);
+        assert!(contacts.is_free(), "joins are not contacts: {contacts:?}");
+    }
+
+    #[test]
+    fn materialised_k2_loop_is_welded_exactly_at_every_join() {
+        let s = k2_d_profile(0.5704371);
+        let topo = analyze(&s);
+        let AnalyticLoop::Edges(edges) =
+            ProfileExtractor::analytic_loop_edges(&s, &topo, &topo.loops()[0]).expect("loop")
+        else {
+            panic!("arc+line loop lifts analytically");
+        };
+        let n = edges.len();
+        for k in 0..n {
+            let (_, a_end) = profile_edge_ends(&edges[k]).expect("ends");
+            let (b_start, _) = profile_edge_ends(&edges[(k + 1) % n]).expect("ends");
+            let gap = (a_end[0] - b_start[0]).hypot(a_end[1] - b_start[1]);
+            assert!(gap <= 1e-12, "join {k} left open by {gap:e}");
+        }
+    }
+
+    /// An arc closed by a spline, each join 3e-5 mm open (inside the join
+    /// tolerance). A clamped spline passes through its end control points,
+    /// so moving that point onto the arc's end is an exact weld -- it was
+    /// refused as "neither curve is straight" (review of kernel round 2).
+    #[test]
+    fn a_spline_join_inside_the_tolerance_is_welded_exactly() {
+        let mut edges = vec![
+            ProfileEdge::Arc {
+                center: [0.0, 0.0],
+                radius: 10.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::PI,
+                ccw: true,
+            },
+            ProfileEdge::Nurbs {
+                degree: 1,
+                control_points: vec![[-10.0 + 3e-5, 0.0], [0.0, -5.0], [10.0, 3e-5]],
+                weights: None,
+                knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            },
+        ];
+        weld_loop_joins(&mut edges, &[]).expect("a spline end can be welded exactly");
+        for k in 0..2 {
+            let (_, a_end) = profile_edge_ends(&edges[k]).expect("ends");
+            let (b_start, _) = profile_edge_ends(&edges[(k + 1) % 2]).expect("ends");
+            let gap = (a_end[0] - b_start[0]).hypot(a_end[1] - b_start[1]);
+            assert!(gap <= 1e-12, "join {k} left open by {gap:e}");
+        }
+    }
+
+    #[test]
+    fn a_real_gap_is_named_by_both_curves_both_ends_and_the_distance() {
+        // Shorten the right arc: its top end drops ~0.0084 mm below the
+        // flat's end -- a real miss, 84x the join tolerance.
+        let s = k2_d_profile(0.5703371);
+        let topo = analyze(&s);
+        assert_eq!(topo.profile_type(), ProfileType::Open);
+        let open = topo.open_endpoints();
+        assert_eq!(open.len(), 2, "the two ends of the miss: {open:?}");
+        let gaps: Vec<_> = topo
+            .issues()
+            .iter()
+            .filter_map(|i| match i {
+                TopologyIssue::Gap {
+                    entity1,
+                    entity2,
+                    distance,
+                    points,
+                } => Some((*entity1, *entity2, *distance, *points)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1, "one mutual-nearest pair: {gaps:?}");
+        let (e1, e2, distance, points) = gaps[0];
+        let kinds = [e1.kind_name(), e2.kind_name()];
+        assert!(
+            kinds.contains(&"arc") && kinds.contains(&"line"),
+            "{kinds:?}"
+        );
+        assert!(
+            distance > 1e-3 && distance < 2e-2,
+            "gap distance {distance}"
+        );
+        assert!(
+            (points[0].distance_to(&points[1]) - distance).abs() < 1e-12,
+            "the points are the gap's ends"
+        );
+    }
+
+    #[test]
+    fn a_lone_circle_has_no_open_end() {
+        let s = Sketch::new("c".to_string(), SketchAnchor::xy());
+        s.add_circle(Point2d::new(40.0, 30.0), 12.0)
+            .expect("circle");
+        let topo = analyze(&s);
+        assert!(topo.is_valid_for_extrusion());
+        assert!(
+            topo.open_endpoints().is_empty(),
+            "{:?}",
+            topo.open_endpoints()
+        );
+    }
+
+    #[test]
+    fn two_lines_whose_ends_miss_by_more_than_the_join_tolerance_stay_open() {
+        // 2e-4 apart: twice the join tolerance -- never silently bridged.
+        let s = Sketch::new("t".to_string(), SketchAnchor::xy());
+        let p = |x: f64, y: f64| s.add_point(Point2d::new(x, y));
+        let (a, b, c, d) = (p(0.0, 0.0), p(50.0, 0.0), p(50.0, 40.0), p(0.0002, 0.0));
+        s.add_line(a, b).expect("ab");
+        s.add_line(b, c).expect("bc");
+        s.add_line(c, d).expect("cd");
+        let topo = analyze(&s);
+        assert_eq!(topo.profile_type(), ProfileType::Open);
+        assert_eq!(topo.open_endpoints().len(), 2);
     }
 }

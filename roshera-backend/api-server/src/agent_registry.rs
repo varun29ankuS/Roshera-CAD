@@ -1220,12 +1220,12 @@ fn raw_tools() -> Vec<ToolSpec> {
             Sketch,
             Experimental,
             Curated,
-            "Sketch operation maintained by minted constraints: trim/extend/offset/mirror/linear|circular|curve|phyllotaxis pattern/construction.",
+            "Sketch operation maintained by minted constraints: trim/extend/offset/mirror/linear|circular|curve|phyllotaxis pattern/construction, and exact tangent-arc outlines: fillet/chamfer a corner, slot, rounded_rectangle.",
             json!({
                 "type": "object",
                 "properties": {
                     "csketch_id": {"type": "string", "format": "uuid", "description": "csketch_id from psketch_begin"},
-                    "op": {"type": "string", "enum": ["trim", "extend", "offset", "mirror", "linear_pattern", "circular_pattern", "curve_pattern", "phyllotaxis_pattern", "construction"], "description": "operation; see description for each op's params"},
+                    "op": {"type": "string", "enum": ["trim", "extend", "offset", "mirror", "linear_pattern", "circular_pattern", "curve_pattern", "phyllotaxis_pattern", "construction", "fillet", "chamfer", "slot", "rounded_rectangle"], "description": "operation; see description for each op's params"},
                     "params": {"type": "object", "description": "op params (lengths mm, angles radians)"}
                 },
                 "required": ["csketch_id", "op", "params"]

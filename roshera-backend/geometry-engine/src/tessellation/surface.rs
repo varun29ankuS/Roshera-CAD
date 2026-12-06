@@ -104,6 +104,13 @@ fn linear_steps_for_quality(length: f64, params: &TessellationParams) -> usize {
         .min(params.max_segments)
 }
 
+/// The untrimmed grid can stand in for `face` only when the face has no
+/// hole: it meshes the surface's band and reads no trim loop, so a bore
+/// through the wall would come back covered (kernel round 2, A9).
+pub(crate) fn untrimmed_grid_can_express(face: &Face) -> bool {
+    face.inner_loops.is_empty()
+}
+
 /// May a curved-CDT failure on a CYLINDER face be answered with the untrimmed
 /// analytic grid?
 ///
@@ -330,6 +337,24 @@ pub fn tessellate_face(
                         ),
                         face.id,
                         e
+                    );
+                    return;
+                }
+                // THIRD REFUSAL (kernel round 2, A9): the untrimmed grid
+                // meshes the whole band and reads no trim loop at all, so a
+                // face with a HOLE (a bore through the wall, a window a
+                // boolean cut) would come back covered -- solid where the
+                // B-Rep is open, invisible to watertightness, to export and
+                // to every mass property. No mesh instead: the shell reads
+                // open and `certify_solid` says so.
+                if !untrimmed_grid_can_express(face) {
+                    tracing::warn!(
+                        "curved_cdt failed for cylinder face {:?}: {}; the face has {} hole(s) \
+                         the untrimmed grid cannot express, so no mesh is emitted and the shell \
+                         will read open",
+                        face.id,
+                        e,
+                        face.inner_loops.len()
                     );
                     return;
                 }
@@ -17412,6 +17437,44 @@ mod sphere_seam_excursion_tests {
             patch_boundary_is_the_outline(&face, &model, &cache, &mesh, 0),
             "the patch's mesh is not bounded by its rim ({} facets)",
             mesh.triangles.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod untrimmed_grid_hole_tests {
+    //! A9 (kernel round 2): the untrimmed cylinder grid never stands in for a
+    //! face with a hole, and the refusal is wired before the grid runs.
+    use super::*;
+    use crate::primitives::face::FaceOrientation;
+
+    #[test]
+    fn a_face_with_a_hole_is_never_gridded_untrimmed() {
+        let mut face = Face::new(0, 0, 0, FaceOrientation::Forward);
+        assert!(
+            untrimmed_grid_can_express(&face),
+            "a plain wall may be gridded"
+        );
+        face.add_inner_loop(1);
+        assert!(
+            !untrimmed_grid_can_express(&face),
+            "a wall with a bore may not"
+        );
+    }
+
+    #[test]
+    fn the_hole_refusal_returns_before_the_untrimmed_grid() {
+        let source = include_str!("surface.rs").replace("\r\n", "\n");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or_default();
+        let refusal = production
+            .find("if !untrimmed_grid_can_express(face) {")
+            .unwrap_or(usize::MAX);
+        let grid = production
+            .find("let u_steps =\n                    arc_steps_for_quality(u_max - u_min, radius, params)")
+            .unwrap_or(0);
+        assert!(
+            refusal < grid,
+            "the hole refusal must run before the cylinder arm's untrimmed grid"
         );
     }
 }

@@ -265,6 +265,32 @@ fn box_corner_mixed_kind_intermediate_state_skips_watertight_validation() {
     );
 }
 
+/// A10 (kernel round 2, 2026-12-05): the deliberately OPEN intermediate
+/// state the fillet returns `Ok` for must never certify sound -- the
+/// post-flight carve-out relaxes the op's own validation, not the
+/// certificate every API response reports as `sound`.
+#[test]
+fn a_pending_mixed_kind_corner_never_certifies_sound() {
+    let mut model = BRepModel::new();
+    let solid_id = make_cube(&mut model, BOX_SIZE);
+    let edges = corner_edges(&model);
+    let corner = vertex_at(&model, HALF_BOX, HALF_BOX, HALF_BOX);
+    fillet_edges(
+        &mut model,
+        solid_id,
+        vec![edges[1], edges[2]],
+        fillet_opts_with_partial_corner(D, vec![corner]),
+    )
+    .expect("the partial first call is accepted");
+    let cert = model.certify_solid(solid_id);
+    assert!(
+        !cert.is_sound(),
+        "an open pending corner must certify UNSOUND (watertight {}, manifold {})",
+        cert.watertight,
+        cert.manifold
+    );
+}
+
 /// CF-β.3.4 — degree-3 carve-out only. A degree-4 mixed-kind corner
 /// (built on a square pyramid apex with the 4 sloped edges split
 /// between chamfer and fillet) must still surface a typed

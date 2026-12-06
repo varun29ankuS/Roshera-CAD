@@ -1918,6 +1918,15 @@ pub async fn extrude_sketch(
         Vec::with_capacity(session.shapes.len());
     for shape in session.shapes.iter().filter(|s| !s.points.is_empty()) {
         let polygon_2d = materialise_shape(shape, session.circle_segments)?;
+        if shape.tool == SketchTool::Polyline {
+            // F1: a clicked polyline standing in for an arc is refused like
+            // the csketch polyline route (the circle tool builds a true circle).
+            let points: Vec<geometry_engine::sketch2d::Point2d> = polygon_2d
+                .iter()
+                .map(|p| geometry_engine::sketch2d::Point2d::new(p[0], p[1]))
+                .collect();
+            crate::csketch::refuse_faceted_arcs(&points, true, "this sketch polyline")?;
+        }
         let lifted = lift_polygon(&session, &polygon_2d);
         shape_polygons.push((shape.id, shape.tool, polygon_2d, lifted));
     }
@@ -1987,7 +1996,7 @@ pub async fn extrude_sketch(
                 plane_origin,
                 plane_normal,
             )
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
 
             // Inner loops → one `LoopType::Inner` per hole, registered
             // on the face via `add_inner_loop`. The kernel's
@@ -2024,7 +2033,7 @@ pub async fn extrude_sketch(
                 ..ExtrudeOptions::default()
             };
             let region_solid_id =
-                extrude_face(&mut model, face_id, options).map_err(ApiError::kernel_error)?;
+                extrude_face(&mut model, face_id, options).map_err(ApiError::from)?;
             region_solids.push(region_solid_id);
         }
 
@@ -2040,7 +2049,7 @@ pub async fn extrude_sketch(
                 BooleanOp::Union,
                 BooleanOptions::default(),
             )
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         }
         Ok::<u32, ApiError>(accumulator)
     };
@@ -2374,6 +2383,15 @@ pub async fn extrude_cut_sketch(
         Vec::with_capacity(session.shapes.len());
     for shape in session.shapes.iter().filter(|s| !s.points.is_empty()) {
         let polygon_2d = materialise_shape(shape, session.circle_segments)?;
+        if shape.tool == SketchTool::Polyline {
+            // F1: a clicked polyline standing in for an arc is refused like
+            // the csketch polyline route (the circle tool builds a true circle).
+            let points: Vec<geometry_engine::sketch2d::Point2d> = polygon_2d
+                .iter()
+                .map(|p| geometry_engine::sketch2d::Point2d::new(p[0], p[1]))
+                .collect();
+            crate::csketch::refuse_faceted_arcs(&points, true, "this sketch polyline")?;
+        }
         let lifted = lift_polygon(&session, &polygon_2d);
         shape_polygons.push((shape.id, shape.tool, polygon_2d, lifted));
     }
@@ -2419,8 +2437,8 @@ pub async fn extrude_cut_sketch(
                 distance: body.distance,
                 ..ExtrudeOptions::default()
             };
-            let solid_id = extrude_profile(&mut model, profile_edges, options)
-                .map_err(ApiError::kernel_error)?;
+            let solid_id =
+                extrude_profile(&mut model, profile_edges, options).map_err(ApiError::from)?;
             shape_solids.push(solid_id);
         }
 
@@ -2435,7 +2453,7 @@ pub async fn extrude_cut_sketch(
                     BooleanOp::Difference,
                     BooleanOptions::default(),
                 )
-                .map_err(ApiError::kernel_error)?;
+                .map_err(ApiError::from)?;
             }
             region_solids.push(acc);
         }
@@ -2448,7 +2466,7 @@ pub async fn extrude_cut_sketch(
                 BooleanOp::Union,
                 BooleanOptions::default(),
             )
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         }
 
         // Now subtract the cutter from the target. The kernel's
@@ -2476,7 +2494,7 @@ pub async fn extrude_cut_sketch(
                     BooleanOptions::default(),
                 )
             })
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         if let (Some(name), Some(result)) = (host_name, model.solids.get_mut(cut_id)) {
             result.name = Some(name);
         }
@@ -2662,6 +2680,15 @@ pub async fn revolve_sketch(
         Vec::with_capacity(session.shapes.len());
     for shape in session.shapes.iter().filter(|s| !s.points.is_empty()) {
         let polygon_2d = materialise_shape(shape, session.circle_segments)?;
+        if shape.tool == SketchTool::Polyline {
+            // F1: a clicked polyline standing in for an arc is refused like
+            // the csketch polyline route (the circle tool builds a true circle).
+            let points: Vec<geometry_engine::sketch2d::Point2d> = polygon_2d
+                .iter()
+                .map(|p| geometry_engine::sketch2d::Point2d::new(p[0], p[1]))
+                .collect();
+            crate::csketch::refuse_faceted_arcs(&points, true, "this sketch polyline")?;
+        }
         let lifted = lift_polygon(&session, &polygon_2d);
         shape_polygons.push((shape.id, shape.tool, polygon_2d, lifted));
     }
@@ -2701,8 +2728,8 @@ pub async fn revolve_sketch(
                 segments: body.segments,
                 ..RevolveOptions::default()
             };
-            let solid_id = revolve_profile(&mut model, profile_edges, options)
-                .map_err(ApiError::kernel_error)?;
+            let solid_id =
+                revolve_profile(&mut model, profile_edges, options).map_err(ApiError::from)?;
             shape_solids.push(solid_id);
         }
 
@@ -2717,7 +2744,7 @@ pub async fn revolve_sketch(
                     BooleanOp::Difference,
                     BooleanOptions::default(),
                 )
-                .map_err(ApiError::kernel_error)?;
+                .map_err(ApiError::from)?;
             }
             region_solids.push(acc);
         }
@@ -2730,7 +2757,7 @@ pub async fn revolve_sketch(
                 BooleanOp::Union,
                 BooleanOptions::default(),
             )
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         }
         accumulator
     };

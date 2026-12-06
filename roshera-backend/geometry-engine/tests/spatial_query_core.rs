@@ -166,6 +166,8 @@ fn adaptive_field_sign_matches_classify_everywhere() {
                 assert!(sd > -1e-6, "outside cell has sd {sd} at {:?}", c.center)
             }
             PointClass::On => assert!(sd.abs() < 1e-3, "on cell has sd {sd} at {:?}", c.center),
+            // A box decides a side at every point off its boundary.
+            PointClass::Undetermined => panic!("undetermined side at {:?}", c.center),
         }
     }
 }

@@ -1287,6 +1287,7 @@ mod tests {
             peer_count: 0,
             tolerant_edges: vec![],
             accepted_self_intersections: vec![],
+            faceted_curves: vec![],
             topology: ValidityCertificate::fully_sound_for_test().topology,
         }
     }

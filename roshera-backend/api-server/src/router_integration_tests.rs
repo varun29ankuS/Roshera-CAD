@@ -15079,3 +15079,333 @@ async fn sim_materials_serves_the_cited_library() {
         );
     }
 }
+
+// ── Kernel round 2 (2026-12-05): sketch joins, faceted curves ──────────
+
+/// The CADGenBench 101 K2 D-profile, built the way the agent sent it: two
+/// R100 arcs from 7-digit angles (ends ~5e-6 off the flats) and two lines
+/// through 4-decimal points.
+fn k2_d_profile_sketch(state: &AppState) -> geometry_engine::sketch2d::SketchId {
+    use geometry_engine::sketch2d::Point2d;
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
+    let sketch = state.csketches.get(&sid).expect("sketch exists");
+    sketch
+        .add_arc_center_angles(Point2d::new(0.0, 0.0), 100.0, -0.5704371, 0.5704371)
+        .expect("right arc");
+    let a = sketch.add_point(Point2d::new(84.1665, 54.0));
+    let b = sketch.add_point(Point2d::new(-84.1665, 54.0));
+    sketch.add_line(a, b).expect("top flat");
+    sketch
+        .add_arc_center_angles(Point2d::new(0.0, 0.0), 100.0, 2.5711556, 3.7120297)
+        .expect("left arc");
+    let c = sketch.add_point(Point2d::new(-84.1665, -54.0));
+    let d = sketch.add_point(Point2d::new(84.1665, -54.0));
+    sketch.add_line(c, d).expect("bottom flat");
+    sid
+}
+
+/// K2: the closed arc+line loop used to be refused as "Open" with
+/// `open_endpoints: []`. It extrudes, and the solid is sound -- true
+/// cylinder walls, no facets.
+#[tokio::test]
+async fn k2_arc_and_line_profile_extrudes_to_a_sound_solid() {
+    let state = make_test_state().await;
+    let sid = k2_d_profile_sketch(&state);
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{}/extrude", sid.0),
+            json!({ "distance": 30.0 }),
+        ),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "K2 profile must extrude: {status} {body}"
+    );
+    assert_eq!(body["stats"]["analytic_loops"], 1, "{body}");
+    let solid_id = body["solid_id"].as_u64().expect("solid id");
+    let (status, perception) = dispatch(
+        &state,
+        json_get(&format!("/api/agent/parts/{solid_id}/perception")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{perception}");
+    assert_eq!(perception["sound"], true, "{perception}");
+    assert_eq!(
+        perception["cert"]["fidelity_warnings"],
+        json!([]),
+        "true arcs are not facets: {perception}"
+    );
+}
+
+/// N5/K2: a real gap is refused naming both curves, both ends and the gap --
+/// and the open ends are listed (never `open_endpoints: []` beside "open").
+#[tokio::test]
+async fn an_open_profile_names_its_gap_and_its_open_ends() {
+    use geometry_engine::sketch2d::Point2d;
+    let state = make_test_state().await;
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
+    let sketch = state.csketches.get(&sid).expect("sketch exists");
+    let p = |x: f64, y: f64| sketch.add_point(Point2d::new(x, y));
+    let (a, b, c, d) = (p(0.0, 0.0), p(50.0, 0.0), p(50.0, 40.0), p(0.0, 40.0));
+    sketch.add_line(a, b).expect("ab");
+    sketch.add_line(b, c).expect("bc");
+    sketch.add_line(c, d).expect("cd");
+    // The last side stops 0.004 short of where it began.
+    let e = p(0.0, 0.004);
+    sketch.add_line(d, e).expect("de");
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{}/extrude", sid.0),
+            json!({ "distance": 5.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let open = body["details"]["open_endpoints"]
+        .as_array()
+        .expect("open ends");
+    assert_eq!(open.len(), 2, "{body}");
+    let gaps = body["details"]["gaps"].as_array().expect("gaps");
+    assert_eq!(gaps.len(), 1, "{body}");
+    let gap = gaps[0]["gap"].as_f64().expect("gap distance");
+    assert!((gap - 0.004).abs() < 1e-9, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("misses"),
+        "{body}"
+    );
+}
+
+fn cg101_line3_points() -> serde_json::Value {
+    json!([
+        [84.1665, -54],
+        [86.603, -50],
+        [91.355, -40.674],
+        [95.106, -30.902],
+        [97.815, -20.791],
+        [99.452, -10.453],
+        [100, 0],
+        [99.452, 10.453],
+        [97.815, 20.791],
+        [95.106, 30.902],
+        [91.355, 40.674],
+        [86.603, 50],
+        [84.1665, 54],
+        [-84.1665, 54],
+        [-86.603, 50],
+        [-91.355, 40.674],
+        [-95.106, 30.902],
+        [-97.815, 20.791],
+        [-99.452, 10.453],
+        [-100, 0],
+        [-99.452, -10.453],
+        [-97.815, -20.791],
+        [-95.106, -30.902],
+        [-91.355, -40.674],
+        [-86.603, -50],
+        [-84.1665, -54]
+    ])
+}
+
+/// F1: the exact 26-point polyline of CADGenBench 101 (two R100 ends faceted
+/// every ~6 deg) is refused with a typed `faceted_arc`, naming each run and
+/// carrying the exact arcs to send. A hexagon is accepted.
+#[tokio::test]
+async fn a_polyline_standing_in_for_an_arc_is_refused_with_the_arc_to_send() {
+    let state = make_test_state().await;
+    let (_, body) = dispatch(&state, json_post("/api/csketch", json!({}))).await;
+    let sketch = body["id"].as_str().expect("sketch id").to_string();
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{sketch}/polyline"),
+            json!({ "points": cg101_line3_points(), "closed": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error_code"], "faceted_arc", "{body}");
+    let replace = body["details"]["replace_with"]
+        .as_array()
+        .expect("replacement entities");
+    assert_eq!(replace.len(), 2, "two R100 ends: {body}");
+    let first = &replace[0];
+    assert_eq!(first["kind"], "arc", "{body}");
+    let center = first["params"]["center"].as_array().expect("centre");
+    assert!(center[0].as_f64().unwrap_or(9.0).abs() < 0.01, "{body}");
+    assert!(center[1].as_f64().unwrap_or(9.0).abs() < 0.01, "{body}");
+    assert_eq!(first["params"]["start"], json!([84.1665, -54.0]), "{body}");
+    assert_eq!(first["params"]["end"], json!([84.1665, 54.0]), "{body}");
+    assert_eq!(first["params"]["ccw"], true, "{body}");
+    let radius = body["details"]["runs"][0]["radius"]
+        .as_f64()
+        .expect("radius");
+    assert!((radius - 100.0).abs() < 0.01, "{body}");
+    // Nothing was stored.
+    let (_, summary) = dispatch(&state, json_get(&format!("/api/csketch/{sketch}"))).await;
+    assert_eq!(summary["polylines"], json!([]), "{summary}");
+
+    let hexagon: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / 6.0;
+            [20.0 * a.cos(), 20.0 * a.sin()]
+        })
+        .collect();
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{sketch}/polyline"),
+            json!({ "points": hexagon, "closed": true }),
+        ),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a hexagon is a polygon: {status} {body}"
+    );
+}
+
+/// F1: the same stand-in drawn as a chain of separate lines is refused at
+/// extrude.
+#[tokio::test]
+async fn a_line_chain_standing_in_for_a_circle_is_refused_at_extrude() {
+    use geometry_engine::sketch2d::Point2d;
+    let state = make_test_state().await;
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
+    let sketch = state.csketches.get(&sid).expect("sketch exists");
+    let pts: Vec<_> = (0..36)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / 36.0;
+            sketch.add_point(Point2d::new(12.0 * a.cos(), 12.0 * a.sin()))
+        })
+        .collect();
+    for i in 0..36 {
+        sketch.add_line(pts[i], pts[(i + 1) % 36]).expect("side");
+    }
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{}/extrude", sid.0),
+            json!({ "distance": 5.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error_code"], "faceted_arc", "{body}");
+    assert_eq!(
+        body["details"]["replace_with"][0]["kind"], "circle",
+        "{body}"
+    );
+    let r = body["details"]["replace_with"][0]["params"]["radius"]
+        .as_f64()
+        .expect("radius");
+    assert!((r - 12.0).abs() < 1e-9, "{body}");
+}
+
+/// F1: a solid that ALREADY carries a faceted round (an older part, a STEP
+/// import) is sound but carries a fidelity warning naming the faces, axis
+/// and radius; a hexagonal prism carries none.
+#[tokio::test]
+async fn a_faceted_solid_carries_a_fidelity_warning_and_stays_sound() {
+    use geometry_engine::operations::extrude::{extrude_polygon, ExtrudeOptions};
+    let state = make_test_state().await;
+    let mut ids = Vec::new();
+    for sides in [40usize, 6] {
+        let solid_id = {
+            let mut model = state.model.write().await;
+            let pts: Vec<Point3> = (0..sides)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / sides as f64;
+                    Point3::new(15.0 * a.cos(), 15.0 * a.sin(), 0.0)
+                })
+                .collect();
+            extrude_polygon(
+                &mut model,
+                &pts,
+                ExtrudeOptions {
+                    direction: geometry_engine::math::Vector3::new(0.0, 0.0, 1.0),
+                    distance: 10.0,
+                    ..ExtrudeOptions::default()
+                },
+                geometry_engine::math::Tolerance::default(),
+            )
+            .expect("prism")
+        };
+        state.register_id_mapping(Uuid::new_v4(), solid_id);
+        ids.push(solid_id);
+    }
+    let (status, faceted) = dispatch(
+        &state,
+        json_get(&format!("/api/agent/parts/{}/perception", ids[0])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{faceted}");
+    assert_eq!(
+        faceted["sound"], true,
+        "a faceted solid is still sound: {faceted}"
+    );
+    let warnings = faceted["cert"]["fidelity_warnings"]
+        .as_array()
+        .expect("fidelity warnings");
+    assert_eq!(warnings.len(), 1, "{faceted}");
+    assert_eq!(warnings[0]["kind"], "faceted_curve");
+    assert_eq!(warnings[0]["faces"].as_array().map(|f| f.len()), Some(40));
+    let r = warnings[0]["radius"].as_f64().expect("radius");
+    assert!((r - 15.0).abs() < 1e-6, "{faceted}");
+    let (_, hex) = dispatch(
+        &state,
+        json_get(&format!("/api/agent/parts/{}/perception", ids[1])),
+    )
+    .await;
+    assert_eq!(hex["cert"]["fidelity_warnings"], json!([]), "{hex}");
+}
+
+/// F1 helpers: the slot and rounded-rectangle routes build exact tangent
+/// outlines that extrude to sound solids.
+#[tokio::test]
+async fn slot_and_rounded_rectangle_routes_build_sound_tangent_outlines() {
+    let state = make_test_state().await;
+    for (route, payload) in [
+        (
+            "slot",
+            json!({ "c1": [-20.0, 0.0], "c2": [25.0, 0.0], "radius": 7.5 }),
+        ),
+        (
+            "rounded-rectangle",
+            json!({ "center": [0.0, 0.0], "width": 60.0, "height": 30.0, "radius": 6.0 }),
+        ),
+    ] {
+        let (_, body) = dispatch(&state, json_post("/api/csketch", json!({}))).await;
+        let sketch = body["id"].as_str().expect("sketch id").to_string();
+        let (status, body) = dispatch(
+            &state,
+            json_post(&format!("/api/csketch/{sketch}/{route}"), payload),
+        )
+        .await;
+        assert!(status.is_success(), "{route}: {status} {body}");
+        let (status, body) = dispatch(
+            &state,
+            json_post(
+                &format!("/api/csketch/{sketch}/extrude"),
+                json!({ "distance": 8.0 }),
+            ),
+        )
+        .await;
+        assert!(status.is_success(), "{route} extrude: {status} {body}");
+        let solid_id = body["solid_id"].as_u64().expect("solid id");
+        let (_, perception) = dispatch(
+            &state,
+            json_get(&format!("/api/agent/parts/{solid_id}/perception")),
+        )
+        .await;
+        assert_eq!(perception["sound"], true, "{route}: {perception}");
+    }
+}

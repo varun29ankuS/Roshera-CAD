@@ -15,7 +15,7 @@
 //! an isosurface, probe for clearance, or difference between timeline states to
 //! see where material moved.
 
-use super::point::{inside_by_parity, inside_by_pseudonormal, BoundaryIndex};
+use super::point::{inside_by_pseudonormal, BoundaryIndex};
 use crate::math::{Point3, Vector3};
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
@@ -23,8 +23,9 @@ use crate::primitives::topology_builder::BRepModel;
 
 /// Signed distance from `p` to the solid boundary: negative inside the
 /// material, positive outside, ~0 on the surface. Returns the nearest face too,
-/// so the value stays recoverable to `(face, world-xyz)`. `None` only when the
-/// solid has no reachable boundary face.
+/// so the value stays recoverable to `(face, world-xyz)`. `None` when the
+/// solid has no reachable boundary face, or when the SIGN is undetermined
+/// at `p` (see [`SignedDistanceField::at`]) -- never a guessed sign.
 ///
 /// The SIGN comes from the angle-weighted pseudonormal at the nearest
 /// boundary point (see [`super::point::boundary_pseudonormal`]) — exact for
@@ -61,13 +62,23 @@ impl<'m> SignedDistanceField<'m> {
     }
 
     /// Signed distance at `p` and the nearest face: negative inside the
-    /// material, positive outside. `None` only when the solid has no
-    /// reachable boundary face.
+    /// material, positive outside.
+    ///
+    /// `None` when the solid has no reachable boundary face, and when the
+    /// side of `p` is UNDETERMINED: the pseudonormal at its nearest boundary
+    /// point cannot be evaluated, or `p` lies on that point's tangent plane
+    /// off the surface. A point on the surface itself (distance within the
+    /// kernel's 1e-12-relative zero) has distance 0, whose sign does not
+    /// matter. The ray-parity fallback that used to guess a sign here is
+    /// gone (kernel round 2, A7): its ray solver skips torus, NURBS and
+    /// ruled faces, so its sign was wrong exactly where it was needed.
     pub fn at(&self, p: Point3) -> Option<(f64, FaceId)> {
         let nearest = self.boundary.nearest(p)?;
-        let inside = inside_by_pseudonormal(self.model, self.solid_id, p, &nearest)
-            .unwrap_or_else(|| inside_by_parity(self.model, self.solid_id, p));
         let d = nearest.distance;
+        if d <= 1e-12 * d.max(1.0) {
+            return Some((0.0, nearest.face));
+        }
+        let inside = inside_by_pseudonormal(self.model, self.solid_id, p, &nearest)?;
         Some((if inside { -d } else { d }, nearest.face))
     }
 }

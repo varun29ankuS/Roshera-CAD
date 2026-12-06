@@ -1395,6 +1395,31 @@ pub(crate) fn certificate_json(
             "notes": c.topology.notes,
         },
         "errors":                  c.errors,
+        // FIDELITY WARNINGS (F1) -- never ANDed into `sound`: a fan of narrow
+        // planar faces tangent to one cylinder is a polyline/STEP faceting
+        // standing in for a round. Each names its faces, axis and radius.
+        "fidelity_warnings": c.faceted_curves.iter().map(|f| serde_json::json!({
+            "kind":           "faceted_curve",
+            "faces":          f.faces,
+            "axis_point":     f.axis_point,
+            "axis_direction": f.axis_direction,
+            "radius":         f.radius,
+            "tangent_radius": f.tangent_radius,
+            "facet_turn_deg": f.facet_turn_deg,
+            "convex":         f.convex,
+            "message": format!(
+                "{} flat faces stand in for an R{:.4} {} (every {:.2} deg about the axis \
+                 through ({:.4}, {:.4}, {:.4})) -- not a true round: rebuild it from an arc \
+                 or circle so it can be dimensioned",
+                f.faces.len(),
+                f.radius,
+                if f.convex { "round" } else { "bore" },
+                f.facet_turn_deg,
+                f.axis_point[0],
+                f.axis_point[1],
+                f.axis_point[2],
+            ),
+        })).collect::<Vec<_>>(),
         // MODEL-level debris — faces live in the store but owned by no solid
         // (orphan topology a broken boolean can leave). NOT this part's fault
         // and NOT ANDed into `sound`; surfaced so debris stays visible without
@@ -2226,7 +2251,7 @@ async fn boolean_operation(
                             "object_b": uuid_b.to_string(),
                         }))
                     }
-                    other => ApiError::kernel_error(other),
+                    other => ApiError::from(other),
                 })?;
             if let (Some(name), Some(result)) = (base_kernel_name, model.solids.get_mut(id)) {
                 result.name = Some(name);
@@ -2473,7 +2498,7 @@ async fn shell_solid(
                     },
                 )
             })
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         // Re-point the host UUID under the SAME write lock (see
         // boolean_operation): if the kernel minted a fresh SolidId the
         // remap must be atomic with the mutation, else a window opened
@@ -2693,7 +2718,7 @@ async fn mirror_solid(
                     TransformOptions::default(),
                 )
             })
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
     };
 
     let (tri_mesh, tessellation_ms) = {
@@ -3749,7 +3774,7 @@ async fn transform_geometry_endpoint(
             || -> Result<(), ApiError> {
                 for m in &mats {
                     transform_solid(&mut model, solid_id, *m, TransformOptions::default())
-                        .map_err(ApiError::kernel_error)?;
+                        .map_err(ApiError::from)?;
                 }
                 Ok(())
             },
@@ -3914,15 +3939,15 @@ async fn pattern_linear_endpoint(
             timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
                 ack_unsound,
                 || -> Result<u32, ApiError> {
-                    let cloned = deep_clone_solid(&mut model, solid_id, None)
-                        .map_err(ApiError::kernel_error)?;
+                    let cloned =
+                        deep_clone_solid(&mut model, solid_id, None).map_err(ApiError::from)?;
                     transform_solid(
                         &mut model,
                         cloned,
                         Matrix4::from_translation(&translation),
                         TransformOptions::default(),
                     )
-                    .map_err(ApiError::kernel_error)?;
+                    .map_err(ApiError::from)?;
                     Ok(cloned)
                 },
             )?
@@ -4107,10 +4132,10 @@ async fn pattern_circular_endpoint(
             timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
                 ack_unsound,
                 || -> Result<u32, ApiError> {
-                    let cloned = deep_clone_solid(&mut model, solid_id, None)
-                        .map_err(ApiError::kernel_error)?;
+                    let cloned =
+                        deep_clone_solid(&mut model, solid_id, None).map_err(ApiError::from)?;
                     transform_solid(&mut model, cloned, rot, TransformOptions::default())
-                        .map_err(ApiError::kernel_error)?;
+                        .map_err(ApiError::from)?;
                     Ok(cloned)
                 },
             )?
@@ -4299,7 +4324,7 @@ async fn create_extrude(
                 received,
                 ..
             } if parameter == "profile" => ApiError::new(ErrorCode::InvalidParameter, received),
-            other => ApiError::kernel_error(other),
+            other => ApiError::from(other),
         })
     };
     drop(suppress);
@@ -6899,7 +6924,7 @@ async fn extrude_face_endpoint(
         };
         let new_id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
             .sync_scope(ack_unsound, || extrude_face(&mut model, face_id, options))
-            .map_err(ApiError::kernel_error)?;
+            .map_err(ApiError::from)?;
         // Re-point the host UUID under the SAME write lock (see
         // boolean_operation): when the kernel mints a fresh SolidId the
         // remap must be atomic with the mutation, else a window opened
@@ -7176,7 +7201,7 @@ async fn preview_face_extrude(
                 let elapsed = tess_start.elapsed().as_millis() as u64;
                 Ok((mesh, elapsed, preview_solid_id))
             }
-            Err(e) => Err(ApiError::kernel_error(e)),
+            Err(e) => Err(ApiError::from(e)),
         };
 
         snap.restore(&mut model);
@@ -11400,6 +11425,11 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/csketch/{id}/trim-at", post(csketch::trim_at_op))
         .route("/api/csketch/{id}/fillet", post(csketch::fillet_op))
         .route("/api/csketch/{id}/chamfer", post(csketch::chamfer_op))
+        .route("/api/csketch/{id}/slot", post(csketch::slot_op))
+        .route(
+            "/api/csketch/{id}/rounded-rectangle",
+            post(csketch::rounded_rectangle_op),
+        )
         .route("/api/csketch/{id}/extend", post(csketch::extend_op))
         .route("/api/csketch/{id}/offset", post(csketch::offset_op))
         .route("/api/csketch/{id}/mirror", post(csketch::mirror_op))

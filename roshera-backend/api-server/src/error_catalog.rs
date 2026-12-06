@@ -138,8 +138,36 @@ pub enum ErrorCode {
     VerificationRequired,
 
     // ── Kernel surface ────────────────────────────────────────────
-    /// The kernel rejected the operation (topology, tolerance, etc.).
+    /// The kernel failed INTERNALLY: a numerical method did not converge,
+    /// an intersection could not be computed, an internal invariant broke.
+    /// The one kernel outcome that is a server fault (500, retryable).
+    /// Caller-input refusals, unsupported cases and results that failed
+    /// their own validation have their own codes below -- an agent must be
+    /// able to tell a crash from a refusal (Neon pilot 2026-12-04, T4).
     KernelError,
+    /// The kernel does not support this case (an `OperationError::
+    /// NotImplemented` or an unresolved coplanar configuration): a fillet
+    /// corner whose vertex kind has no patch synthesis yet, a boolean
+    /// configuration with no resolution path. Well-formed request, honest
+    /// refusal: HTTP 422, non-retryable (the same inputs meet the same
+    /// gap). `details.unsupported` names the case verbatim;
+    /// `details.kernel_variant` the kernel error variant.
+    Unsupported,
+    /// The operation ran, and its result failed the kernel's own
+    /// validation (an invalid B-Rep, a topology check, a self-intersection,
+    /// an empty result): the kernel refused to hand back a solid it could
+    /// not certify. HTTP 422, non-retryable -- the same inputs produce the
+    /// same result. `details.check` names the failing check;
+    /// `details.kernel_message` carries the kernel's full diagnosis.
+    ResultInvalid,
+    /// A sketch polyline (or chain of lines) stands in for a circular arc:
+    /// four or more consecutive vertices, evenly spaced, co-circular and
+    /// turning the same small angle (`geometry_engine::sketch2d::faceting`).
+    /// The solid would carry one planar strip per facet and could never be
+    /// dimensioned as a radius. HTTP 422, non-retryable; `details.runs`
+    /// names each vertex range with its fitted centre and radius, and
+    /// `details.replace_with` the exact arc / circle entities to send.
+    FacetedArc,
     /// The kernel returned a structured
     /// [`geometry_engine::operations::diagnostics::BlendFailure`]
     /// (fillet / chamfer / sew). The typed payload is serialised
@@ -619,7 +647,10 @@ impl ErrorCode {
             // intent".
             ErrorCode::CheckpointNameRejected
             | ErrorCode::IntentRequired
-            | ErrorCode::VerificationRequired => StatusCode::UNPROCESSABLE_ENTITY,
+            | ErrorCode::VerificationRequired
+            | ErrorCode::Unsupported
+            | ErrorCode::ResultInvalid
+            | ErrorCode::FacetedArc => StatusCode::UNPROCESSABLE_ENTITY,
 
             ErrorCode::SolidNotFound
             | ErrorCode::PartNotFound
@@ -681,6 +712,11 @@ impl ErrorCode {
             | ErrorCode::VerificationRequired
             | ErrorCode::BlendFailed
             | ErrorCode::BooleanDisjoint
+            // A kernel refusal is deterministic in its inputs: the same
+            // case meets the same gap, the same result fails the same check.
+            | ErrorCode::Unsupported
+            | ErrorCode::ResultInvalid
+            | ErrorCode::FacetedArc
             | ErrorCode::SolidNotFound
             | ErrorCode::PartNotFound
             | ErrorCode::IdempotencyKeyEmpty
@@ -788,6 +824,9 @@ impl ErrorCode {
             ErrorCode::IntentRequired => "intent_required",
             ErrorCode::VerificationRequired => "verification_required",
             ErrorCode::KernelError => "kernel_error",
+            ErrorCode::Unsupported => "unsupported",
+            ErrorCode::ResultInvalid => "result_invalid",
+            ErrorCode::FacetedArc => "faceted_arc",
             ErrorCode::BlendFailed => "blend_failed",
             ErrorCode::BooleanDisjoint => "boolean_disjoint",
             ErrorCode::OpTimeout => "op_timeout",
@@ -853,6 +892,9 @@ impl ErrorCode {
             ErrorCode::IntentRequired,
             ErrorCode::VerificationRequired,
             ErrorCode::KernelError,
+            ErrorCode::Unsupported,
+            ErrorCode::ResultInvalid,
+            ErrorCode::FacetedArc,
             ErrorCode::BlendFailed,
             ErrorCode::BooleanDisjoint,
             ErrorCode::OpTimeout,
@@ -1895,22 +1937,122 @@ impl IntoResponse for ApiError {
 }
 
 /// Map a kernel [`geometry_engine::operations::OperationError`] onto
-/// an [`ApiError`]. The typed [`BlendFailed`](ErrorCode::BlendFailed)
-/// variant is preserved end-to-end with its full taxonomy in
-/// `details.failure`; every other variant is funnelled through
-/// [`ApiError::kernel_error`] (legacy stringified surface).
+/// an [`ApiError`] with an HONEST status (Neon pilot 2026-12-04, T4: a
+/// fillet's "not implemented" reached agents as a 500 `kernel_error`, so an
+/// agent could not tell a crash from a refusal).
 ///
-/// Call sites that previously had `.map_err(ApiError::kernel_error)`
-/// can become `.map_err(ApiError::from)` — and any kernel site that
-/// returns `OperationError::BlendFailed(...)` will start surfacing
-/// structured JSON to agents instead of a flattened message.
+/// | kernel variant | code | status |
+/// |---|---|---|
+/// | `BlendFailed` | `blend_failed` (typed taxonomy in `details.failure`) | 400 |
+/// | `DisjointDifference` | `boolean_disjoint` | 400 |
+/// | `InvalidGeometry`, `InvalidInput`, `InvalidRadius`, `OpenProfile`, `IncompatibleProfiles`, `InvalidPattern`, `FeatureTooSmall` | `invalid_parameter` | 400 |
+/// | `NotImplemented`, `CoplanarFaces` | `unsupported` (the case in `details.unsupported`) | 422 |
+/// | `InvalidBRep`, `TopologyError`, `SelfIntersection`, `EmptyResult` | `result_invalid` (the check in `details.check`) | 422 |
+/// | `NumericalError`, `InternalError`, `IntersectionFailed` | `kernel_error` | 500 |
+///
+/// Every mapping keeps the kernel's own words in `details.kernel_message`
+/// and the variant in `details.kernel_variant`. Call sites holding an
+/// `OperationError` use `.map_err(ApiError::from)`, never
+/// `ApiError::kernel_error`, which is for genuinely internal failures.
 impl From<geometry_engine::operations::OperationError> for ApiError {
     fn from(err: geometry_engine::operations::OperationError) -> Self {
         use geometry_engine::operations::OperationError;
+        let message = err.to_string();
+        let variant = kernel_variant_name(&err);
+        let details = |extra: serde_json::Value| {
+            let mut d = serde_json::json!({
+                "kernel_variant": variant,
+                "kernel_message": message.clone(),
+            });
+            if let (Some(map), serde_json::Value::Object(more)) = (d.as_object_mut(), extra) {
+                map.extend(more);
+            }
+            d
+        };
         match err {
             OperationError::BlendFailed(failure) => ApiError::blend_failed(&failure),
-            other => ApiError::kernel_error(other),
+            OperationError::DisjointDifference => Self::new(
+                ErrorCode::BooleanDisjoint,
+                format!("difference removed nothing: {message}"),
+            )
+            .with_hint("Re-position the tool so it overlaps the target, then retry.".to_string())
+            .with_details(details(serde_json::json!({}))),
+            OperationError::InvalidGeometry(_)
+            | OperationError::InvalidInput { .. }
+            | OperationError::InvalidRadius(_)
+            | OperationError::OpenProfile
+            | OperationError::IncompatibleProfiles
+            | OperationError::InvalidPattern(_)
+            | OperationError::FeatureTooSmall => Self::new(
+                ErrorCode::InvalidParameter,
+                format!("kernel refused the input: {message}"),
+            )
+            .with_details(details(serde_json::json!({}))),
+            OperationError::NotImplemented(ref case) | OperationError::CoplanarFaces(ref case) => {
+                let case = case.clone();
+                Self::new(ErrorCode::Unsupported, format!("unsupported: {message}"))
+                    .with_hint(
+                        "The kernel does not support this case yet -- this is a refusal, not \
+                         a crash. Change the inputs (a different edge selection, radius or \
+                         operand layout) rather than retrying."
+                            .to_string(),
+                    )
+                    .with_details(details(serde_json::json!({ "unsupported": case })))
+            }
+            OperationError::InvalidBRep(_)
+            | OperationError::TopologyError(_)
+            | OperationError::SelfIntersection
+            | OperationError::EmptyResult => {
+                let check = match &err {
+                    OperationError::InvalidBRep(_) => "brep_valid",
+                    OperationError::TopologyError(_) => "topology",
+                    OperationError::SelfIntersection => "self_intersection_free",
+                    _ => "non_empty_result",
+                };
+                Self::new(
+                    ErrorCode::ResultInvalid,
+                    format!("the result failed the kernel's own validation ({check}): {message}"),
+                )
+                .with_hint(
+                    "The kernel refused to hand back a solid it could not certify; the model \
+                     is unchanged. Read details.kernel_message for the failing entities and \
+                     change the operands -- the same inputs fail the same check."
+                        .to_string(),
+                )
+                .with_details(details(serde_json::json!({ "check": check })))
+            }
+            OperationError::NumericalError(_)
+            | OperationError::InternalError(_)
+            | OperationError::IntersectionFailed => {
+                Self::new(ErrorCode::KernelError, format!("kernel error: {message}"))
+                    .with_details(details(serde_json::json!({})))
+            }
         }
+    }
+}
+
+/// The `OperationError` variant's name, for `details.kernel_variant`.
+fn kernel_variant_name(err: &geometry_engine::operations::OperationError) -> &'static str {
+    use geometry_engine::operations::OperationError;
+    match err {
+        OperationError::InvalidGeometry(_) => "InvalidGeometry",
+        OperationError::TopologyError(_) => "TopologyError",
+        OperationError::NumericalError(_) => "NumericalError",
+        OperationError::SelfIntersection => "SelfIntersection",
+        OperationError::InvalidBRep(_) => "InvalidBRep",
+        OperationError::EmptyResult => "EmptyResult",
+        OperationError::DisjointDifference => "DisjointDifference",
+        OperationError::FeatureTooSmall => "FeatureTooSmall",
+        OperationError::NotImplemented(_) => "NotImplemented",
+        OperationError::InternalError(_) => "InternalError",
+        OperationError::IntersectionFailed => "IntersectionFailed",
+        OperationError::InvalidRadius(_) => "InvalidRadius",
+        OperationError::OpenProfile => "OpenProfile",
+        OperationError::IncompatibleProfiles => "IncompatibleProfiles",
+        OperationError::InvalidPattern(_) => "InvalidPattern",
+        OperationError::InvalidInput { .. } => "InvalidInput",
+        OperationError::CoplanarFaces(_) => "CoplanarFaces",
+        OperationError::BlendFailed(_) => "BlendFailed",
     }
 }
 
@@ -2519,20 +2661,135 @@ mod tests {
         );
     }
 
-    /// Non-`BlendFailed` `OperationError` variants must still funnel
-    /// through `kernel_error` so the legacy surface is preserved
-    /// while the typed surface lands incrementally.
+    /// T4 / A6 (Neon pilot 2026-12-04): every `OperationError` variant maps
+    /// to an HONEST status -- a caller-input refusal 400, an unsupported case
+    /// or a result that failed validation 422, only a genuine internal
+    /// failure 500 -- and every mapping keeps the kernel's own words and
+    /// names its variant. (Replaces the test that pinned EVERY variant to a
+    /// 500 `kernel_error`: that was the defect.)
     #[test]
-    fn non_blend_operation_error_funnels_through_kernel_error() {
+    fn every_operation_error_variant_maps_to_an_honest_status() {
         use geometry_engine::operations::OperationError;
-        let op_err = OperationError::InvalidGeometry("non-manifold edge".into());
-        let api_err: ApiError = op_err.into();
-        assert_eq!(api_err.code, ErrorCode::KernelError);
-        let v = serde_json::to_value(&api_err).unwrap();
-        assert!(v["details"]["kernel_message"]
+        let cases: Vec<(OperationError, ErrorCode, StatusCode)> = vec![
+            (
+                OperationError::InvalidGeometry("non-manifold edge".into()),
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::InvalidInput {
+                    parameter: "radius".into(),
+                    expected: "> 0".into(),
+                    received: "-1".into(),
+                },
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::InvalidRadius(-1.0),
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::OpenProfile,
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::IncompatibleProfiles,
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::InvalidPattern("count 0".into()),
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::FeatureTooSmall,
+                ErrorCode::InvalidParameter,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::DisjointDifference,
+                ErrorCode::BooleanDisjoint,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                OperationError::NotImplemented(
+                    "Edges 157 and 158 share corner vertex 45 (Some(ConvexCorner { degree: 2 }))"
+                        .into(),
+                ),
+                ErrorCode::Unsupported,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::CoplanarFaces("faces 3 and 9".into()),
+                ErrorCode::Unsupported,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::InvalidBRep("Shell solid failed validation".into()),
+                ErrorCode::ResultInvalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::TopologyError("loop does not chain".into()),
+                ErrorCode::ResultInvalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::SelfIntersection,
+                ErrorCode::ResultInvalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::EmptyResult,
+                ErrorCode::ResultInvalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::NumericalError("newton diverged".into()),
+                ErrorCode::KernelError,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                OperationError::InternalError("invariant".into()),
+                ErrorCode::KernelError,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                OperationError::IntersectionFailed,
+                ErrorCode::KernelError,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (op_err, code, status) in cases {
+            let display = op_err.to_string();
+            let variant = kernel_variant_name(&op_err);
+            let api_err: ApiError = op_err.into();
+            assert_eq!(api_err.code, code, "{variant}");
+            assert_eq!(api_err.code.status(), status, "{variant}");
+            let v = serde_json::to_value(&api_err).unwrap();
+            assert_eq!(v["details"]["kernel_variant"], variant);
+            assert_eq!(v["details"]["kernel_message"], display.as_str());
+            assert!(v["error"].as_str().unwrap().contains(&display), "{variant}");
+            match code {
+                ErrorCode::Unsupported => assert!(v["details"]["unsupported"].is_string()),
+                ErrorCode::ResultInvalid => assert!(v["details"]["check"].is_string()),
+                _ => {}
+            }
+        }
+        // The T4 refusal names its case and is not retryable.
+        let corner: ApiError =
+            OperationError::NotImplemented("ConvexCorner { degree: 2 }".into()).into();
+        assert!(!corner.retryable);
+        let v = serde_json::to_value(&corner).unwrap();
+        assert_eq!(v["error_code"], "unsupported");
+        assert!(v["details"]["unsupported"]
             .as_str()
             .unwrap()
-            .contains("non-manifold edge"));
+            .contains("ConvexCorner"));
     }
 
     #[test]

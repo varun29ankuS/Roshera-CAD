@@ -622,19 +622,12 @@ impl SketchValidator {
                 // Check for topology issues
                 for issue in topology.issues() {
                     match issue {
-                        TopologyIssue::Gap {
-                            entity1,
-                            entity2: _,
-                            distance,
-                        } => {
-                            if *distance > self.config.tolerance.distance {
-                                issues.push(ValidationIssue::InvalidEntity {
-                                    entity: *entity1,
-                                    reason: format!("Gap of {} to another entity", distance),
-                                    severity: ValidationSeverity::Error,
-                                });
-                            }
-                        }
+                        // A gap is where an OPEN profile fails to close: the
+                        // dangling ends are already reported (as a warning)
+                        // by `OpenProfile` above, and an open sketch is a
+                        // valid sketch -- it is the extrude that needs it
+                        // closed, and the extrude's refusal names the gap.
+                        TopologyIssue::Gap { .. } => {}
                         TopologyIssue::TJunction {
                             edge1,
                             edge2,

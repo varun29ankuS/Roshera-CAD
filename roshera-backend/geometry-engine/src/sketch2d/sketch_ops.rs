@@ -70,6 +70,10 @@ pub enum SketchOpKind {
     Fillet,
     /// A sketch corner cut straight across.
     Chamfer,
+    /// A straight slot: two semicircular ends joined by tangent lines.
+    Slot,
+    /// A rectangle with every corner rounded by a tangent arc.
+    RoundedRectangle,
 }
 
 /// Op lineage of one minted entity (stored on the sketch, queryable
@@ -1514,6 +1518,201 @@ pub fn chamfer_corner(
         &mut outcome,
     );
     drop_corner(sketch, corner, &mut outcome)?;
+    Ok(outcome)
+}
+
+// ── slot / rounded rectangle (F1, 2026-12-05) ──────────────────────
+//
+// Agents that could not get an arc to meet a line exactly drew rounded
+// outlines as polylines with a vertex every few degrees (the faceted
+// cylinders and fillets Varun saw). These two helpers build the two most
+// common rounded outlines from EXACT tangent arcs on SHARED points, held
+// tangent by minted constraints -- no coordinate of a tangent point is
+// ever computed by the caller.
+
+/// A straight slot: two semicircular ends of `radius` centred on `c1` and
+/// `c2`, joined by two lines tangent to both (a stadium, width `2·radius`,
+/// centre-to-centre length `|c2 − c1|`). The four boundary points are
+/// shared by the lines and arcs, so the loop is closed by construction,
+/// and each arc is held tangent to both lines.
+pub fn add_slot(
+    sketch: &Sketch,
+    c1: Point2d,
+    c2: Point2d,
+    radius: f64,
+) -> Result<SketchOpOutcome, SketchOpError> {
+    const OP: &str = "slot";
+    if !(radius.is_finite() && radius > OP_EPS) {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "radius",
+            reason: format!("must be a positive length (got {radius})"),
+        });
+    }
+    if ![c1.x, c1.y, c2.x, c2.y].iter().all(|v| v.is_finite()) {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "centers",
+            reason: "centre coordinates must be finite".to_string(),
+        });
+    }
+    let axis = Vector2d::from_points(&c1, &c2);
+    let length = axis.magnitude();
+    if length <= OP_EPS {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "centers",
+            reason: "the two end centres coincide: that is a circle, not a slot".to_string(),
+        });
+    }
+    let u = Vector2d::new(axis.x / length, axis.y / length);
+    let n = Vector2d::new(-u.y, u.x);
+    let at = |c: Point2d, s: f64| Point2d::new(c.x + n.x * s, c.y + n.y * s);
+    let kind = SketchOpKind::Slot;
+    let mut outcome = SketchOpOutcome::new(kind);
+    // Walk CCW: bottom line c1→c2 on the −n side, the c2 end round, the
+    // top line back, the c1 end round.
+    let p_bottom_1 = mint_point(sketch, at(c1, -radius), kind, None, None, &mut outcome);
+    let p_bottom_2 = mint_point(sketch, at(c2, -radius), kind, None, None, &mut outcome);
+    let p_top_2 = mint_point(sketch, at(c2, radius), kind, None, None, &mut outcome);
+    let p_top_1 = mint_point(sketch, at(c1, radius), kind, None, None, &mut outcome);
+    let bottom = sketch.add_line(p_bottom_1, p_bottom_2)?;
+    record_created(
+        sketch,
+        EntityRef::Line(bottom),
+        kind,
+        None,
+        None,
+        &mut outcome,
+    );
+    let end_2 = sketch.add_arc(p_bottom_2, p_top_2, radius, true, false)?;
+    record_created(
+        sketch,
+        EntityRef::Arc(end_2),
+        kind,
+        None,
+        None,
+        &mut outcome,
+    );
+    let top = sketch.add_line(p_top_2, p_top_1)?;
+    record_created(sketch, EntityRef::Line(top), kind, None, None, &mut outcome);
+    let end_1 = sketch.add_arc(p_top_1, p_bottom_1, radius, true, false)?;
+    record_created(
+        sketch,
+        EntityRef::Arc(end_1),
+        kind,
+        None,
+        None,
+        &mut outcome,
+    );
+    for (arc, line) in [(end_2, bottom), (end_2, top), (end_1, top), (end_1, bottom)] {
+        mint_constraint(
+            sketch,
+            Constraint::new_geometric(
+                GeometricConstraint::Tangent,
+                vec![EntityRef::Arc(arc), EntityRef::Line(line)],
+                ConstraintPriority::High,
+            ),
+            &mut outcome,
+        );
+    }
+    Ok(outcome)
+}
+
+/// A rectangle `width` × `height` centred on `center`, turned `angle`
+/// radians, with every corner rounded by a tangent arc of `radius`
+/// ([`fillet_corner`] on each corner: the arcs share their end points with
+/// the shortened sides and are held tangent to them). `radius == 0` gives
+/// the sharp rectangle. A radius of half the shorter side or more leaves
+/// no straight side between two rounds: refused, naming [`add_slot`].
+pub fn add_rounded_rectangle(
+    sketch: &Sketch,
+    center: Point2d,
+    width: f64,
+    height: f64,
+    radius: f64,
+    angle: f64,
+) -> Result<SketchOpOutcome, SketchOpError> {
+    const OP: &str = "rounded_rectangle";
+    for (name, v) in [("width", width), ("height", height)] {
+        if !(v.is_finite() && v > OP_EPS) {
+            return Err(SketchOpError::InvalidParameter {
+                op: OP,
+                parameter: if name == "width" { "width" } else { "height" },
+                reason: format!("must be a positive length (got {v})"),
+            });
+        }
+    }
+    if !(radius.is_finite() && radius >= 0.0) {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "radius",
+            reason: format!("must be zero or a positive length (got {radius})"),
+        });
+    }
+    if !(angle.is_finite() && center.x.is_finite() && center.y.is_finite()) {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "center",
+            reason: "centre and angle must be finite".to_string(),
+        });
+    }
+    let short = width.min(height);
+    if radius > 0.0 && radius >= 0.5 * short - OP_EPS {
+        return Err(SketchOpError::InvalidParameter {
+            op: OP,
+            parameter: "radius",
+            reason: format!(
+                "a {radius} round on a {width} x {height} rectangle leaves no straight side \
+                 (the radius must be below half the shorter side, {}); for fully rounded ends \
+                 use a slot",
+                0.5 * short
+            ),
+        });
+    }
+    let (s, c) = angle.sin_cos();
+    let corner =
+        |dx: f64, dy: f64| Point2d::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c);
+    let (hw, hh) = (0.5 * width, 0.5 * height);
+    let kind = SketchOpKind::RoundedRectangle;
+    let mut outcome = SketchOpOutcome::new(kind);
+    let corners: Vec<Point2dId> = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+        .iter()
+        .map(|&(dx, dy)| mint_point(sketch, corner(dx, dy), kind, None, None, &mut outcome))
+        .collect();
+    for i in 0..4 {
+        let line = sketch.add_line(corners[i], corners[(i + 1) % 4])?;
+        record_created(
+            sketch,
+            EntityRef::Line(line),
+            kind,
+            None,
+            None,
+            &mut outcome,
+        );
+    }
+    if radius > 0.0 {
+        for p in &corners {
+            let round = fillet_corner(sketch, p, radius)?;
+            outcome.created.extend(round.created);
+            outcome.deleted.extend(round.deleted);
+            outcome.modified.extend(round.modified);
+            outcome.constraints_added.extend(round.constraints_added);
+            outcome
+                .constraints_removed
+                .extend(round.constraints_removed);
+            outcome
+                .constraints_reapplied
+                .extend(round.constraints_reapplied);
+            outcome.provenance.extend(round.provenance);
+        }
+        // Report the net result: entities this call minted and then
+        // replaced (the sharp corners, the full-length sides) are neither
+        // created nor deleted from the caller's point of view.
+        let gone: Vec<EntityRef> = std::mem::take(&mut outcome.deleted);
+        outcome.created.retain(|e| !gone.contains(e));
+        outcome.provenance.retain(|(e, _)| !gone.contains(e));
+    }
     Ok(outcome)
 }
 
@@ -4532,4 +4731,81 @@ pub fn curve_pattern(
         }
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod rounded_outline_tests {
+    //! F1 helpers: a slot and a rounded rectangle are closed, contact-free,
+    //! extrudable profiles of EXACT tangent arcs on shared points.
+    use super::*;
+    use crate::sketch2d::profile_contacts::profile_contacts;
+    use crate::sketch2d::sketch_topology::{ProfileType, SketchTopology};
+    use crate::sketch2d::{SketchAnchor, Tolerance2d};
+
+    fn edge_kinds(s: &Sketch) -> (usize, usize) {
+        let topo = SketchTopology::analyze(s, &Tolerance2d::default()).expect("topology");
+        assert_eq!(
+            topo.profile_type(),
+            ProfileType::Simple,
+            "{:?}",
+            topo.issues()
+        );
+        assert!(topo.is_valid_for_extrusion());
+        let AnalyticLoop::Edges(edges) =
+            ProfileExtractor::analytic_loop_edges(s, &topo, &topo.loops()[0]).expect("loop")
+        else {
+            panic!("lines and arcs lift analytically");
+        };
+        let arcs = edges
+            .iter()
+            .filter(|e| matches!(e, ProfileEdge::Arc { .. }))
+            .count();
+        (edges.len() - arcs, arcs)
+    }
+
+    #[test]
+    fn a_slot_is_two_lines_and_two_tangent_semicircles() {
+        let s = Sketch::new("slot".to_string(), SketchAnchor::xy());
+        let out =
+            add_slot(&s, Point2d::new(-20.0, 5.0), Point2d::new(30.0, 5.0), 6.0).expect("slot");
+        assert_eq!(out.op, SketchOpKind::Slot);
+        assert_eq!(
+            out.constraints_added.len(),
+            4,
+            "each end round tangent to both lines"
+        );
+        assert_eq!(edge_kinds(&s), (2, 2));
+        assert!(profile_contacts(&s).is_free());
+        let cert = s.certify();
+        assert!(cert.constraints_satisfied, "tangency holds as built");
+        for a in s.arcs().iter() {
+            assert!((a.value().arc.radius - 6.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_rounded_rectangle_is_four_sides_and_four_tangent_rounds() {
+        let s = Sketch::new("rr".to_string(), SketchAnchor::xy());
+        let out = add_rounded_rectangle(&s, Point2d::new(10.0, -4.0), 80.0, 40.0, 8.0, 0.3)
+            .expect("rounded rectangle");
+        assert_eq!(out.op, SketchOpKind::RoundedRectangle);
+        assert!(
+            out.deleted.is_empty(),
+            "net result: nothing pre-existing removed"
+        );
+        assert_eq!(edge_kinds(&s), (4, 4));
+        assert!(profile_contacts(&s).is_free());
+        assert!(s.certify().constraints_satisfied);
+        assert_eq!(s.arcs().len(), 4);
+        assert_eq!(s.lines().len(), 4);
+    }
+
+    #[test]
+    fn a_round_of_half_the_short_side_is_refused_toward_a_slot() {
+        let s = Sketch::new("rr".to_string(), SketchAnchor::xy());
+        let err = add_rounded_rectangle(&s, Point2d::new(0.0, 0.0), 40.0, 20.0, 10.0, 0.0)
+            .expect_err("no straight side left");
+        assert!(err.to_string().contains("slot"), "{err}");
+        assert!(s.lines().is_empty() && s.arcs().is_empty(), "nothing built");
+    }
 }

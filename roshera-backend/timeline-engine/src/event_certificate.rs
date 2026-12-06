@@ -319,6 +319,7 @@ mod tests {
             peer_count: 0,
             tolerant_edges: vec![],
             accepted_self_intersections: vec![],
+            faceted_curves: vec![],
             topology: TopologyCertificate {
                 brep: Some(BettiNumbers {
                     b0: 1,

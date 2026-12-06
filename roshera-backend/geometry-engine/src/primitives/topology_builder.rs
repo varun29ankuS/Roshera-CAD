@@ -3083,10 +3083,23 @@ impl BRepModel {
         let band = (solid_bbox.diagonal_length() * 0.01).max(self.tolerance.distance());
         let expanded = solid_bbox.expand(band);
 
+        // A sketch plane's origin is a point of the drawn sketch; a
+        // revolution's `plane_origin` is only the NAMED point of its axis --
+        // any point of the axis line names the same revolution, and the one
+        // an agent names (the world origin, for a port cutter revolved about
+        // Y from z = 10) need not lie on the solid at all (Neon pilot N4:
+        // a valid, watertight revolve certified UNSOUND for it). The
+        // meridian points lie ON the solid either way, and they move with
+        // it, so they alone carry the co-location claim for a revolution.
+        let origin_is_a_profile_point = construction.revolution_axis.is_none();
         let all_inside = construction
             .profile_points
             .iter()
-            .chain(std::iter::once(&construction.plane_origin))
+            .chain(
+                origin_is_a_profile_point
+                    .then_some(&construction.plane_origin)
+                    .into_iter(),
+            )
             .all(|p| expanded.contains_point(p));
 
         if all_inside {
@@ -3655,6 +3668,7 @@ impl BRepModel {
             peer_count,
             tolerant_edges: self.tolerant_edges_of(solid_id),
             accepted_self_intersections: self_intersection.accepted,
+            faceted_curves: crate::queries::faceting::faceted_cylinder_fans(self, solid_id),
             topology,
             brep_valid,
             watertight,

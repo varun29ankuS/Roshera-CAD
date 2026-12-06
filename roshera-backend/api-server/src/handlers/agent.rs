@@ -3332,11 +3332,14 @@ pub struct PointQueryRequest {
 pub struct PointQueryResponse {
     pub solid_id: u32,
     pub point: Vec3Wire,
-    /// Signed distance: negative inside the material, positive outside.
-    pub signed_distance: f64,
-    /// `true` when the query point lies inside the material.
-    pub inside: bool,
-    /// `inside` / `outside` / `on` — exact ray-parity classification.
+    /// Signed distance: negative inside the material, positive outside;
+    /// `null` when the side of the point could not be decided.
+    pub signed_distance: Option<f64>,
+    /// `true` when the query point lies inside the material; `null` when
+    /// undetermined.
+    pub inside: Option<bool>,
+    /// `inside` / `outside` / `on` / `undetermined` -- the pseudonormal side
+    /// test at the nearest boundary point; never a guessed side.
     pub classification: String,
     /// Nearest boundary face id (recoverable to the B-Rep).
     pub nearest_face_id: u32,
@@ -3378,12 +3381,15 @@ pub async fn point_query(
     // honest fit (see the module-level report).
     let (face_id, near_pt, dist) =
         nearest_on_solid(&model, sid, p).ok_or_else(|| ApiError::solid_not_found(id))?;
-    let (sd, _) = signed_distance(&model, sid, p).ok_or_else(|| ApiError::solid_not_found(id))?;
+    // `None` here (the solid exists and has a nearest boundary point) means
+    // the SIGN is undetermined -- reported as such, never guessed (A7).
+    let sd = signed_distance(&model, sid, p).map(|(d, _)| d);
     let class = classify_point(&model, sid, p, Tolerance::default().distance());
     let classification = match class {
         PointClass::Inside => "inside",
         PointClass::Outside => "outside",
         PointClass::On => "on",
+        PointClass::Undetermined => "undetermined",
     };
 
     Ok(Json(PointQueryResponse {
@@ -3394,7 +3400,7 @@ pub async fn point_query(
             z: p.z,
         },
         signed_distance: sd,
-        inside: sd < 0.0,
+        inside: sd.map(|d| d < 0.0),
         classification: classification.to_string(),
         nearest_face_id: face_id,
         nearest_point: Vec3Wire {

@@ -181,7 +181,9 @@ export function registerPsketchTools(server: ToolHost) {
       "then psketch_extrude. NEVER loop kind:'point' for a profile " +
       "(burns the rate budget); a point is a vertex constraints or lines " +
       "reference. Returns {id, entity_id} (one uuid). kind→params (sketch-plane mm/radians): " +
-      "polyline {points:[[x,y]…],closed} · spline {degree, control_point_ids:" +
+      "polyline {points:[[x,y]…],closed} (REFUSED 422 faceted_arc when evenly spaced " +
+      "co-circular vertices stand in for an arc/circle: details.replace_with is the exact arc to send) · " +
+      "spline {degree, control_point_ids:" +
       "[point-uuids]} (shared CPs: a solver citizen, clamped, ends on first/" +
       "last CP; optional weights[]); raw {degree, " +
       "control_points:[[x,y]…], knots[]} also accepted · circle {cx,cy,radius} " +
@@ -360,7 +362,12 @@ export function registerPsketchTools(server: ToolHost) {
       "circular_pattern {entities, center:uuid|center_position:[x,y], count, angle_step (rad)};\n" +
       "curve_pattern {entities, rail:EntityRef (spline/arc), count, spacing? (arc-length; omit=even)};\n" +
       "phyllotaxis_pattern {entities, center…, count, spacing (c in r=c·√n)} (golden-angle Vogel spiral);\n" +
-      "construction {entity:EntityRef, is_construction:bool}.\n" +
+      "construction {entity:EntityRef, is_construction:bool};\n" +
+      "EXACT TANGENT-ARC OUTLINES (never compute tangent points or facet a round by hand):\n" +
+      "fillet {corner:point-uuid where two lines meet, size:radius} rounds a corner with a tangent arc;\n" +
+      "chamfer {corner, size:distance along each line};\n" +
+      "slot {c1:[x,y], c2:[x,y], radius} two semicircular ends + tangent lines (width 2·radius);\n" +
+      "rounded_rectangle {center:[x,y], width, height, radius, angle?:rad} (radius < half the short side).\n" +
       "Returns the typed outcome + a fresh certificate digest; refusals typed (details.kind).",
     {
       csketch_id: z.string().uuid().describe("csketch id (psketch_begin)"),
@@ -375,6 +382,10 @@ export function registerPsketchTools(server: ToolHost) {
           "curve_pattern",
           "phyllotaxis_pattern",
           "construction",
+          "fillet",
+          "chamfer",
+          "slot",
+          "rounded_rectangle",
         ])
         .describe("operation; see description for each op's params"),
       params: z
@@ -393,6 +404,10 @@ export function registerPsketchTools(server: ToolHost) {
           curve_pattern: ["POST", "pattern/curve"],
           phyllotaxis_pattern: ["POST", "pattern/phyllotaxis"],
           construction: ["PATCH", "construction"],
+          fillet: ["POST", "fillet"],
+          chamfer: ["POST", "chamfer"],
+          slot: ["POST", "slot"],
+          rounded_rectangle: ["POST", "rounded-rectangle"],
         };
         const [method, path] = route[op];
         const r = await api(method, `/api/csketch/${csketch_id}/${path}`, params);

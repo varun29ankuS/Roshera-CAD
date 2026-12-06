@@ -826,6 +826,14 @@ pub struct ValidityCertificate {
     /// after every currently-sound CADGenBench part (70/81, 2026-11-28) and
     /// every test solid measured consistent.
     pub topology: TopologyCertificate,
+    /// FIDELITY WARNING (F1, 2026-12-05) -- fans of narrow planar faces
+    /// tangent to a common cylinder: a polyline or STEP faceting standing in
+    /// for a round ([`crate::queries::faceting`]). It does NOT block
+    /// [`ValidityCertificate::is_sound`]: the faceted solid is a closed,
+    /// valid B-Rep. It says the solid is not the round it looks meant to be
+    /// -- no drawing can dimension it as a radius -- naming the faces, the
+    /// fitted axis and the radius. Empty for a solid with no such fan.
+    pub faceted_curves: Vec<crate::queries::faceting::FacetedFan>,
 }
 
 /// An edge tolerance above this (mm) is disclosed on the solid's certificate
@@ -943,6 +951,21 @@ impl GroundTruth {
                     .iter()
                     .map(|a| a.depth)
                     .fold(0.0_f64, f64::max)
+            )
+        } + &if self.certificate.faceted_curves.is_empty() {
+            String::new()
+        } else {
+            // Fidelity warning (F1): flat faces standing in for a round.
+            // Sound -- but not the round it looks meant to be.
+            format!(
+                " | ⚠ {} faceted round(s): {}",
+                self.certificate.faceted_curves.len(),
+                self.certificate
+                    .faceted_curves
+                    .iter()
+                    .map(|f| format!("{} flat faces ≈ R{:.3}", f.faces.len(), f.radius))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         } + &if self.certificate.peer_count > 0 {
             // Multi-body disclosure — the result is several disjoint lumps, not
@@ -1103,6 +1126,7 @@ impl ValidityCertificate {
             peer_count: 0,
             tolerant_edges: vec![],
             accepted_self_intersections: vec![],
+            faceted_curves: vec![],
             topology: TopologyCertificate {
                 brep: Some(BettiNumbers {
                     b0: 1,

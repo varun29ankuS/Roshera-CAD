@@ -137,6 +137,9 @@ fn merge_in_shell(model: &mut BRepModel, shell: ShellId, tolerance: &Tolerance) 
         .into_values()
         .filter(|g| g.len() > 1)
         .map(|g| {
+            if std::env::var("ROSHERA_BOOL_TRACE").is_ok() {
+                eprintln!("[bool]   merge_coplanar: shell {shell} group {g:?}");
+            }
             if merge_group(model, shell, &g, &planes) {
                 g.len() - 1
             } else {
@@ -146,17 +149,40 @@ fn merge_in_shell(model: &mut BRepModel, shell: ShellId, tolerance: &Tolerance) 
         .sum()
 }
 
-/// The signed area of a closed vertex walk projected on the plane normal.
-fn loop_area(model: &BRepModel, walk: &[VertexId], normal: Vector3) -> f64 {
-    let pts: Vec<Point3> = walk
-        .iter()
-        .filter_map(|&v| {
-            model
-                .vertices
-                .get(v)
-                .map(|p| Point3::new(p.position[0], p.position[1], p.position[2]))
-        })
-        .collect();
+/// The signed area of a closed walk of edge uses about `normal`, from points
+/// SAMPLED along each edge's curve -- a loop of two arcs, or of a chord and an
+/// arc, has too few vertices for the vertex polygon to show its winding.
+fn walk_area(model: &BRepModel, walk: &[(EdgeId, bool)], normal: Vector3) -> f64 {
+    const SAMPLES: usize = 8;
+    let mut pts: Vec<Point3> = Vec::new();
+    for &(e, fwd) in walk {
+        let Some(edge) = model.edges.get(e) else {
+            continue;
+        };
+        let curve = model.curves.get(edge.curve_id);
+        let (a, b) = if fwd {
+            (edge.param_range.start, edge.param_range.end)
+        } else {
+            (edge.param_range.end, edge.param_range.start)
+        };
+        for k in 0..SAMPLES {
+            let t = a + (b - a) * (k as f64) / (SAMPLES as f64);
+            let p = curve.and_then(|c| c.point_at(t).ok()).or_else(|| {
+                let v = if fwd {
+                    edge.start_vertex
+                } else {
+                    edge.end_vertex
+                };
+                (k == 0)
+                    .then(|| model.vertices.get(v))
+                    .flatten()
+                    .map(|q| Point3::new(q.position[0], q.position[1], q.position[2]))
+            });
+            if let Some(p) = p {
+                pts.push(p);
+            }
+        }
+    }
     let mut sum = Vector3::new(0.0, 0.0, 0.0);
     for i in 0..pts.len() {
         let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
@@ -165,20 +191,51 @@ fn loop_area(model: &BRepModel, walk: &[VertexId], normal: Vector3) -> f64 {
     0.5 * sum.dot(&normal)
 }
 
+/// The edge uses of `face`'s outer loop, in walk order.
+fn outer_walk(model: &BRepModel, face: FaceId) -> Vec<(EdgeId, bool)> {
+    model
+        .faces
+        .get(face)
+        .and_then(|f| model.loops.get(f.outer_loop))
+        .map(|l| {
+            l.edges
+                .iter()
+                .copied()
+                .zip(l.orientations.iter().copied())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn merge_group(
     model: &mut BRepModel,
     shell: ShellId,
     group: &[FaceId],
     planes: &HashMap<FaceId, (Point3, Vector3)>,
 ) -> bool {
+    let normal = match planes.get(&group[0]) {
+        Some(&(_, n)) => n,
+        None => return false,
+    };
     // Edge uses inside the group: an edge used twice is between two of its
     // faces (interior, dropped); used once, it bounds the merged face.
+    //
+    // Every face's uses are first brought to ONE winding: counter-clockwise
+    // about the group's outward normal for its outer loop. Faces a boolean
+    // keeps from different operands can be wound by different conventions
+    // (one operand's bottom cap counter-clockwise about its surface normal,
+    // the other's about the opposite one, each with the matching orientation
+    // flag): the same outward side, opposite loop directions. Chained as
+    // found, such a group's boundary reads as pinched (kernel round 2,
+    // CADGenBench K3/K6: a boss flush with a D-base bottom left three faces
+    // on z = 0 and the hole through it then failed).
     let mut count: HashMap<EdgeId, usize> = HashMap::new();
     let mut all: Vec<(EdgeId, bool)> = Vec::new();
     for &f in group {
-        for u in edge_uses(model, f) {
-            *count.entry(u.0).or_default() += 1;
-            all.push(u);
+        let flip = walk_area(model, &outer_walk(model, f), normal) < 0.0;
+        for (e, fwd) in edge_uses(model, f) {
+            *count.entry(e).or_default() += 1;
+            all.push((e, fwd != flip));
         }
     }
     let boundary: Vec<(EdgeId, bool)> = all
@@ -199,6 +256,9 @@ fn merge_group(
             (edge.end_vertex, edge.start_vertex)
         };
         if leaving.insert(s, i).is_some() {
+            if std::env::var("ROSHERA_BOOL_TRACE").is_ok() {
+                eprintln!("[bool]     merge_coplanar: boundary pinches at vertex {s}: left as is");
+            }
             return false;
         }
         ends.push((s, t));
@@ -221,6 +281,12 @@ fn merge_group(
             walk.push(boundary[i]);
             verts.push(ends[i].0);
             let Some(&next) = leaving.get(&ends[i].1) else {
+                if std::env::var("ROSHERA_BOOL_TRACE").is_ok() {
+                    eprintln!(
+                        "[bool]     merge_coplanar: boundary does not close at vertex {}: left as is",
+                        ends[i].1
+                    );
+                }
                 return false;
             };
             if next == start {
@@ -235,29 +301,8 @@ fn merge_group(
     }
     // The keeper: the group's largest face lends its surface, orientation
     // and persistent id.
-    let normal = match planes.get(&group[0]) {
-        Some(&(_, n)) => n,
-        None => return false,
-    };
-    let area_of = |m: &BRepModel, f: FaceId| -> f64 {
-        m.faces
-            .get(f)
-            .and_then(|face| m.loops.get(face.outer_loop))
-            .map(|l| {
-                let vs: Vec<VertexId> = l
-                    .edges
-                    .iter()
-                    .zip(&l.orientations)
-                    .filter_map(|(&e, &fw)| {
-                        m.edges
-                            .get(e)
-                            .map(|ed| if fw { ed.start_vertex } else { ed.end_vertex })
-                    })
-                    .collect();
-                loop_area(m, &vs, normal).abs()
-            })
-            .unwrap_or(0.0)
-    };
+    let area_of =
+        |m: &BRepModel, f: FaceId| -> f64 { walk_area(m, &outer_walk(m, f), normal).abs() };
     let keeper = group
         .iter()
         .copied()
@@ -279,13 +324,26 @@ fn merge_group(
         .iter()
         .enumerate()
         .max_by(|a, b| {
-            loop_area(model, &a.1 .1, normal)
+            walk_area(model, &a.1 .0, normal)
                 .abs()
-                .partial_cmp(&loop_area(model, &b.1 .1, normal).abs())
+                .partial_cmp(&walk_area(model, &b.1 .0, normal).abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(i, _)| i)
         .unwrap_or(0);
+    // The merged loops run in the KEEPER's convention: the normalised
+    // (counter-clockwise outer) walks reversed when the keeper's own outer
+    // loop ran clockwise about the outward normal.
+    let keeper_ccw = walk_area(model, &outer_walk(model, keeper), normal) >= 0.0;
+    if !keeper_ccw {
+        for (walk, verts) in loops.iter_mut() {
+            walk.reverse();
+            for u in walk.iter_mut() {
+                u.1 = !u.1;
+            }
+            verts.reverse();
+        }
+    }
     let mut make_loop = |walk: &[(EdgeId, bool)], kind: LoopType| {
         let mut l = Loop::new(0, kind);
         for &(e, fwd) in walk {

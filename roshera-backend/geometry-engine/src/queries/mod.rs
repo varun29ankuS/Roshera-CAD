@@ -8,6 +8,7 @@ pub mod bvh;
 pub mod cd;
 pub mod change;
 pub mod erosion;
+pub mod faceting;
 pub mod features;
 pub mod fidelity;
 pub mod field;

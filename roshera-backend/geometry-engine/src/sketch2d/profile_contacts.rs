@@ -32,12 +32,21 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use super::line2d::LineGeometry;
+use super::sketch_topology::SKETCH_JOIN_TOLERANCE;
 use super::spline2d::Spline2d;
 use super::{Ellipse2d, EntityRef, Sketch};
 
-/// Two profile curves closer than this touch; two endpoints closer than this
-/// are one join. The same distance sketch topology closes loops at.
+/// Two profile curves closer than this touch.
+///
+/// Two ENDPOINTS are one join at the coarser
+/// [`SKETCH_JOIN_TOLERANCE`] -- the distance sketch topology closes loops
+/// at -- so a join the walker accepts is never also reported as a contact.
 pub const PROFILE_CONTACT_TOLERANCE: f64 = 1e-6;
+
+/// Two curve ends this close to each other and to a contact between their
+/// curves were evidently meant to join: the contact reports them as a
+/// [`MissedJoin`] (mm).
+const MISSED_JOIN_RADIUS: f64 = 0.1;
 
 /// Subdivision steps one spline pair (or one spline against itself) may take
 /// before it is reported unchecked.
@@ -72,6 +81,25 @@ pub struct ProfileContact {
     pub kind: ContactKind,
     /// Where (a point of the overlap, for an overlap).
     pub point: [f64; 2],
+    /// Set when an end of each curve lies near the contact and near each
+    /// other, but further apart than the join tolerance: the curves were
+    /// meant to join there and miss by `gap`, so they cross or touch
+    /// instead. Names the fix, not only the symptom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_join: Option<MissedJoin>,
+}
+
+/// Two curve ends that miss each other near a contact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissedJoin {
+    /// The end of `first` nearest the contact.
+    pub first_end: [f64; 2],
+    /// The end of `second` nearest the contact.
+    pub second_end: [f64; 2],
+    /// Distance between the two ends (mm).
+    pub gap: f64,
+    /// Ends closer than this are one join (mm).
+    pub join_tolerance: f64,
 }
 
 /// A pair of curves the check could not decide.
@@ -1251,8 +1279,47 @@ fn spline_self(c: &Curve, tol: f64) -> Result<Vec<P>, String> {
 
 // ── Driver ───────────────────────────────────────────────────────────────
 
+/// The found point `p` is the join `j` itself, smeared by rounding.
+///
+/// A join the walker accepted may be up to [`SKETCH_JOIN_TOLERANCE`] wide,
+/// and at a TANGENT join the double root splits into two roots that drift
+/// far along the curves even for a tiny gap. Either way the two curves stay
+/// within the join tolerance of each other all the way from `j` to `p`: for
+/// line/circle carriers the separation between two common points peaks at
+/// their midpoint (the lens sagitta), so it is measured there. A real
+/// second contact leaves a lens wider than the tolerance and is kept.
+fn is_join_root(p: P, a: &Curve, b: &Curve, j: P, join_radius: f64) -> bool {
+    if dist(j, p) <= join_radius {
+        return true;
+    }
+    let m = [0.5 * (j[0] + p[0]), 0.5 * (j[1] + p[1])];
+    match (carrier_distance(&a.geom, m), carrier_distance(&b.geom, m)) {
+        (Some(da), Some(db)) => da + db <= SKETCH_JOIN_TOLERANCE,
+        _ => false,
+    }
+}
+
+/// The ends of `a` and `b` nearest `p`, when both lie within
+/// [`MISSED_JOIN_RADIUS`] of it and of each other.
+fn missed_join(p: P, a: &Curve, b: &Curve) -> Option<MissedJoin> {
+    let nearest = |c: &Curve| -> Option<P> {
+        let (s, e) = c.ends?;
+        Some(if dist(s, p) <= dist(e, p) { s } else { e })
+    };
+    let (ea, eb) = (nearest(a)?, nearest(b)?);
+    let gap = dist(ea, eb);
+    (dist(ea, p) <= MISSED_JOIN_RADIUS && dist(eb, p) <= MISSED_JOIN_RADIUS && gap > 0.0).then_some(
+        MissedJoin {
+            first_end: ea,
+            second_end: eb,
+            gap,
+            join_tolerance: SKETCH_JOIN_TOLERANCE,
+        },
+    )
+}
+
 fn classify(p: P, a: &Curve, b: &Curve, joins: &[P], join_radius: f64) -> Option<ContactKind> {
-    if joins.iter().any(|j| dist(*j, p) <= join_radius) {
+    if joins.iter().any(|j| is_join_root(p, a, b, *j, join_radius)) {
         return None;
     }
     let near_end = |c: &Curve| {
@@ -1273,6 +1340,7 @@ fn push_contact(
     kind: ContactKind,
     p: P,
     tol: f64,
+    missed_join: Option<MissedJoin>,
 ) {
     let dup = report.contacts.iter().any(|c| {
         c.first == first && c.second == second && c.kind == kind && dist(c.point, p) <= 100.0 * tol
@@ -1283,6 +1351,7 @@ fn push_contact(
             second: second.to_string(),
             kind,
             point: p,
+            missed_join,
         });
     }
 }
@@ -1318,12 +1387,22 @@ pub fn profile_contacts(sketch: &Sketch) -> ProfileContactReport {
             };
             match outcome {
                 Ok(o) => {
-                    let joins = shared_join(a, b, tol);
+                    // Joins at the TOPOLOGY's join distance: an end pair the
+                    // walker closes a loop through is a join here too.
+                    let joins = shared_join(a, b, SKETCH_JOIN_TOLERANCE);
                     for f in o.found {
                         match f {
                             Found::At(p) => {
                                 if let Some(kind) = classify(p, a, b, &joins, o.join_radius) {
-                                    push_contact(&mut report, &a.label, &b.label, kind, p, tol);
+                                    push_contact(
+                                        &mut report,
+                                        &a.label,
+                                        &b.label,
+                                        kind,
+                                        p,
+                                        tol,
+                                        missed_join(p, a, b),
+                                    );
                                 }
                             }
                             Found::Overlap(p) => {
@@ -1334,6 +1413,7 @@ pub fn profile_contacts(sketch: &Sketch) -> ProfileContactReport {
                                     ContactKind::Overlap,
                                     p,
                                     tol,
+                                    None,
                                 );
                             }
                         }
@@ -1358,6 +1438,7 @@ pub fn profile_contacts(sketch: &Sketch) -> ProfileContactReport {
                         ContactKind::Crossing,
                         p,
                         tol,
+                        None,
                     );
                 }
             }
@@ -1442,5 +1523,80 @@ mod tests {
             &cubic([(0.0, 0.0), (3.0, 3.0), (6.0, 3.0), (9.0, 0.0)]),
             1e-6
         ));
+    }
+}
+
+#[cfg(test)]
+mod join_contact_tests {
+    //! Neon pilot 2026-12-04 N5: profiles with tangent line-arc joins
+    //! were refused as "the profile touches itself away from its joins".
+    use super::*;
+    use crate::sketch2d::{Point2d, Sketch, SketchAnchor};
+
+    /// Part 110's plate outline: a line leaving an R15 arc tangentially;
+    /// the agent's 7-digit angle puts the arc end 4.3e-6 mm off the line
+    /// end (above the old 1e-6 join distance, inside the 1e-4 one).
+    #[test]
+    fn a_tangent_line_arc_join_with_rounding_drift_is_not_a_contact() {
+        let s = Sketch::new("110".to_string(), SketchAnchor::xy());
+        s.add_arc_center_angles(
+            Point2d::new(221.728218, 29.666645),
+            15.0,
+            -2.20574711,
+            -1.1501417,
+        )
+        .expect("arc");
+        let a = s.add_point(Point2d::new(212.831153, 17.590129));
+        let b = s.add_point(Point2d::new(133.325075, 76.164201));
+        s.add_line(a, b).expect("line");
+        let report = profile_contacts(&s);
+        assert!(report.is_free(), "a tangent join is a join: {report:?}");
+    }
+
+    /// Part 101's figure-8: four arcs whose hand-computed ends miss by
+    /// 2.6e-4 .. 3.1e-3 mm, so they cross. Still refused -- but every
+    /// contact names the two ends that were meant to join and the gap.
+    #[test]
+    fn arcs_whose_ends_miss_are_contacts_that_name_the_missed_join() {
+        let s = Sketch::new("101".to_string(), SketchAnchor::xy());
+        for (cx, cy, r, a0, a1) in [
+            (-20.0, 15.0, 30.0, 0.7184145484, 5.0748566665),
+            (
+                -5.8169356283,
+                -22.4010782179,
+                10.0,
+                0.4547387747,
+                1.9332640129,
+            ),
+            (40.0, 0.0, 41.0, -2.6868538789, 2.1968255987),
+            (
+                10.1149759599,
+                41.326568135,
+                10.0,
+                -2.4231781052,
+                -0.9447670549,
+            ),
+        ] {
+            s.add_arc_center_angles(Point2d::new(cx, cy), r, a0, a1)
+                .expect("arc");
+        }
+        let report = profile_contacts(&s);
+        assert!(!report.contacts.is_empty(), "the misses cross");
+        for c in &report.contacts {
+            let m = c
+                .missed_join
+                .as_ref()
+                .unwrap_or_else(|| panic!("contact without its missed join: {c:?}"));
+            assert!(
+                m.gap > SKETCH_JOIN_TOLERANCE && m.gap < 5e-3,
+                "gap {} of {c:?}",
+                m.gap
+            );
+            let named = ((m.first_end[0] - m.second_end[0])
+                .hypot(m.first_end[1] - m.second_end[1])
+                - m.gap)
+                .abs();
+            assert!(named < 1e-12, "the ends span the gap");
+        }
     }
 }

@@ -8,7 +8,6 @@
 //! never a tessellation lookup. A point inside a through-hole reads OUTSIDE the
 //! solid, because the hole is genuinely not material.
 
-use super::raycast::raycast_all;
 use crate::math::{Point3, Vector3};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
@@ -26,6 +25,12 @@ pub enum PointClass {
     Outside,
     /// Within `tol` of the boundary surface.
     On,
+    /// Off the boundary, but no side could be decided: the pseudonormal at
+    /// the nearest boundary point could not be evaluated, or `p` lies on its
+    /// tangent plane. Never resolved by ray parity, whose ray solver skips
+    /// torus, NURBS and ruled faces -- a guessed side is the lie this kernel
+    /// refuses to tell (kernel round 2, A7).
+    Undetermined,
 }
 
 /// Closest point on the solid's boundary to `p`, as `(face_id, surface_point,
@@ -419,37 +424,29 @@ pub fn side_of_shell(model: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> 
 
 /// Classify `p`: `On` if within `tol` of the boundary, else `Inside`/`Outside`
 /// by the PSEUDONORMAL at its nearest boundary point
-/// ([`boundary_pseudonormal`]) — exact for every surface type.
+/// ([`boundary_pseudonormal`]) — exact for every surface type — and
+/// [`PointClass::Undetermined`] where no pseudonormal decides the side.
 ///
 /// It used ray parity alone, and the ray solver intersects only Plane,
 /// Sphere, Cylinder and Cone: a ray through a torus (a fillet round a circular
 /// edge), a NURBS face or a ruled wall (an extruded sketch arc) was not
 /// counted, so those solids classified wrong (measured: a point 3 deep inside
-/// a torus read Outside). Parity remains only as the fallback where no
-/// pseudonormal can be evaluated.
+/// a torus read Outside). Parity then stayed on as the fallback where no
+/// pseudonormal could be evaluated -- the same wrong answer on the same
+/// faces, now only rarer. It is gone: undecided is reported as undecided,
+/// as [`side_of_shell`] does.
 pub fn classify_point(model: &BRepModel, solid_id: SolidId, p: Point3, tol: f64) -> PointClass {
-    let nearest = nearest_boundary(model, solid_id, p);
-    if let Some(n) = &nearest {
-        if n.distance <= tol {
-            return PointClass::On;
-        }
+    let Some(nearest) = nearest_boundary(model, solid_id, p) else {
+        return PointClass::Undetermined;
+    };
+    if nearest.distance <= tol {
+        return PointClass::On;
     }
-    let inside = nearest
-        .and_then(|n| inside_by_pseudonormal(model, solid_id, p, &n))
-        .unwrap_or_else(|| inside_by_parity(model, solid_id, p));
-    if inside {
-        PointClass::Inside
-    } else {
-        PointClass::Outside
+    match inside_by_pseudonormal(model, solid_id, p, &nearest) {
+        Some(true) => PointClass::Inside,
+        Some(false) => PointClass::Outside,
+        None => PointClass::Undetermined,
     }
-}
-
-/// Ray parity (odd crossings = inside) along a generic direction — the
-/// fallback side test. Correct only when every face crossed is one the ray
-/// solver intersects (Plane / Sphere / Cylinder / Cone).
-pub(crate) fn inside_by_parity(model: &BRepModel, solid_id: SolidId, p: Point3) -> bool {
-    let dir = Vector3::new(0.5212, 0.3389, 0.7831);
-    raycast_all(model, solid_id, p, dir).len() % 2 == 1
 }
 
 #[cfg(test)]
@@ -624,6 +621,24 @@ mod tests {
             classify_point(&m, cyl, Point3::new(8.0, -2.0, 9.0), 1e-6),
             PointClass::Inside,
             "radial distance from axis is 2 < radius 6, z=9 in [-15,15] -> genuinely inside"
+        );
+    }
+}
+
+#[cfg(test)]
+mod undetermined_tests {
+    //! A7 (kernel round 2): where no side can be decided, the answer is
+    //! `Undetermined` -- never a ray-parity guess.
+    use super::*;
+
+    #[test]
+    fn a_point_with_no_reachable_boundary_is_undetermined_not_outside() {
+        // No solid 7 exists: there is no boundary to read a side from. Ray
+        // parity counted zero crossings and answered `Outside`.
+        let model = BRepModel::new();
+        assert_eq!(
+            classify_point(&model, 7, Point3::new(1.0, 2.0, 3.0), 1e-6),
+            PointClass::Undetermined
         );
     }
 }
