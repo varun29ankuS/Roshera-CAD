@@ -11,9 +11,13 @@
 //   gate        -- a harness gate refused (declared intent, unverified work,
 //                  unsound base)
 //   infeasible  -- a typed refusal saying the operation cannot be done as
-//                  asked (blend_failed, boolean_disjoint, ...)
+//                  asked (blend_failed, boolean_disjoint, unsupported, ...)
+//   result_invalid -- the operation ran and its result failed the kernel's
+//                  own validation (result_invalid): a kernel gap, not the
+//                  agent's input
 //   untyped     -- kernel_error: the kernel failed and said so only in prose
-//   input       -- malformed arguments (missing/invalid field)
+//   input       -- malformed arguments (missing/invalid field), or a
+//                  polyline standing in for an arc (faceted_arc)
 //   transport   -- timeouts, connection, rate limits
 //   other       -- anything else that came back as an error
 // plus `unsound_result`: a call that succeeded but returned sound: false.
@@ -25,6 +29,11 @@ import { join } from "node:path";
 
 function kindOf(text) {
   const t = text.toLowerCase();
+  // The kernel's typed codes (kernel round 2) decide first: their messages
+  // quote the kernel's own words, which can trip the prose patterns below.
+  if (/faceted_arc/.test(t)) return "input";
+  if (/result_invalid/.test(t)) return "result_invalid";
+  if (/\bunsupported\b/.test(t)) return "infeasible";
   if (/(face|edge|vertex|part|solid|object)[^.]{0,40}(not found|unknown|stale|ambiguous|no longer|does not exist)|resolve|selector|wrong kind|not a (face|edge)/.test(t))
     return "selection";
   if (/intent|unverified|verification_scope|unsound_base|gate/.test(t)) return "gate";
