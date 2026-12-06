@@ -54,9 +54,9 @@ slow-timeout = { period = "300s", terminate-after = 5 }
 [profile.ci]
 default-filter = '''
 not (
-    test(=operations::boolean::tests::diff_skew_perp_bores_35)
-  | test(=operations::boolean::tests::diff_intersecting_unequal_bores_35)
-  | test(=operations::boolean::tests::unequal_bores_near_tangent_35)
+    test(=operations::boolean::tests::skew_bores_35::diff_skew_perp_bores_35)
+  | test(=operations::boolean::tests::unequal_bores_35::diff_intersecting_unequal_bores_35)
+  | test(=operations::boolean::tests::unequal_bores_35::unequal_bores_near_tangent_35)
   | test(=diff_cyl_offaxis_sphere_bite_seam_7)
   | test(=signed_area_2d_matches_exact_rational_oracle_on_adversarial_inputs)
   | test(=orient3d_matches_exact_rational_oracle_on_adversarial_inputs)

@@ -6059,7 +6059,7 @@ mod tests {
         // emit, read from that file's production code).
         let dynamic_sites: &[(&str, &str, fn(&str) -> Vec<String>)] = &[
             // `let op_kind = match operation { BooleanOp::X => "boolean_x" … }`.
-            ("operations/boolean.rs", "op_kind", |code| {
+            ("operations/boolean/mod.rs", "op_kind", |code| {
                 literals_of(code)
                     .into_iter()
                     .filter(|s| s.starts_with("boolean_") && is_kind_literal(s))
