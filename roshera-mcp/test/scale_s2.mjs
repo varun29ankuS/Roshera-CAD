@@ -253,6 +253,9 @@ const table = buildTable();
   // 2026-11-18: 7998 — +14 clear_parts (`confirm`) and +11 psketch_revolve
   // (`angle_deg`); both new parameter texts were cut to the bone to fit.
   // 2 left: the next resident growth re-opens the budget decision.
+  // 2026-12-06: 7997 -- kernel round 2 gave psketch_op fillet/chamfer/slot/
+  // rounded_rectangle and psketch_add_entity the faceted_arc refusal (+153);
+  // paid for by cutting add_entity's bulk-path prose, so the target stands.
   const minimalBill = billFor(table, MINIMAL_SURFACE);
   const fullBill = billFor(table, table.names());
   console.log(`      token bill: minimal=${minimalBill}, full=${fullBill}`);

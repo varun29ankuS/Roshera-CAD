@@ -173,16 +173,12 @@ export function registerPsketchTools(server: ToolHost) {
 
   server.tool(
     "psketch_add_entity",
-    "ADD an entity to a parametric sketch (open the session with psketch_begin " +
-      "first). THE BULK PATH FOR PROFILE GEOMETRY: kind:'polyline' " +
-      "{points:[[x,y],…], closed:true} sends an ENTIRE closed loop, hundreds " +
-      "of vertices, in ONE call. A gear outline, cam or airfoil is ONE " +
-      "polyline; one more per interior loop (psketch_extrude classifies them), " +
-      "then psketch_extrude. NEVER loop kind:'point' for a profile " +
-      "(burns the rate budget); a point is a vertex constraints or lines " +
-      "reference. Returns {id, entity_id} (one uuid). kind→params (sketch-plane mm/radians): " +
-      "polyline {points:[[x,y]…],closed} (REFUSED 422 faceted_arc when evenly spaced " +
-      "co-circular vertices stand in for an arc/circle: details.replace_with is the exact arc to send) · " +
+    "ADD an entity to a parametric sketch (after psketch_begin). Bulk " +
+      "profiles: ONE kind:'polyline' {points:[[x,y]…], closed:true} per loop " +
+      "(holes = more loops), then psketch_extrude. Never " +
+      "loop kind:'point' for a profile. Arcs are arcs: evenly spaced " +
+      "co-circular vertices are refused 422 faceted_arc (send " +
+      "details.replace_with). Returns {id, entity_id}. kind→params (mm/radians): " +
       "spline {degree, control_point_ids:" +
       "[point-uuids]} (shared CPs: a solver citizen, clamped, ends on first/" +
       "last CP; optional weights[]); raw {degree, " +
@@ -363,11 +359,8 @@ export function registerPsketchTools(server: ToolHost) {
       "curve_pattern {entities, rail:EntityRef (spline/arc), count, spacing? (arc-length; omit=even)};\n" +
       "phyllotaxis_pattern {entities, center…, count, spacing (c in r=c·√n)} (golden-angle Vogel spiral);\n" +
       "construction {entity:EntityRef, is_construction:bool};\n" +
-      "EXACT TANGENT-ARC OUTLINES (never compute tangent points or facet a round by hand):\n" +
-      "fillet {corner:point-uuid where two lines meet, size:radius} rounds a corner with a tangent arc;\n" +
-      "chamfer {corner, size:distance along each line};\n" +
-      "slot {c1:[x,y], c2:[x,y], radius} two semicircular ends + tangent lines (width 2·radius);\n" +
-      "rounded_rectangle {center:[x,y], width, height, radius, angle?:rad} (radius < half the short side).\n" +
+      "exact tangent arcs, never hand-faceted: fillet|chamfer {corner:point-uuid, size}; " +
+      "slot {c1,c2:[x,y], radius}; rounded_rectangle {center, width, height, radius, angle?}.\n" +
       "Returns the typed outcome + a fresh certificate digest; refusals typed (details.kind).",
     {
       csketch_id: z.string().uuid().describe("csketch id (psketch_begin)"),

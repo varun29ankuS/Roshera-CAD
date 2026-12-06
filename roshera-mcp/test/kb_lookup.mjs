@@ -152,11 +152,15 @@ console.log("(s) SURFACE: kb_lookup in the FULL table only; minimal bill unmoved
   // psketch_plane_from_face takes part_id OR object_uuid. All three
   // descriptions were cut to pay for it; round 2 gave boolean part_id_a/
   // part_id_b and cut its description to match. Net +4. None touches kb_lookup.
+  // Pin moved 7996 -> 7997 (2026-12-06, kernel round 2): psketch_op gained
+  // fillet/chamfer/slot/rounded_rectangle and psketch_add_entity the
+  // faceted_arc refusal; add_entity's bulk-path prose was cut to pay for it.
+  // Net +1. None touches kb_lookup.
   const minimalBill = billFor(table, MINIMAL_SURFACE);
-  if (minimalBill === 7996)
-    pass(`minimal bill ${minimalBill} == pin 7996 (kb_lookup's zero marginal cost holds)`);
+  if (minimalBill === 7997)
+    pass(`minimal bill ${minimalBill} == pin 7997 (kb_lookup's zero marginal cost holds)`);
   else
-    fail(`minimal bill ${minimalBill} != 7996 — something moved the resident surface`);
+    fail(`minimal bill ${minimalBill} != 7997 — something moved the resident surface`);
 }
 
 // ── (p) PROVENANCE ──────────────────────────────────────────────────────────
