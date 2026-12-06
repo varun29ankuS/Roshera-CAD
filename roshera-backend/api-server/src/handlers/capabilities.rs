@@ -129,41 +129,22 @@ fn build_capabilities(ai_configured: bool) -> Value {
                 (all six required together to take effect); `fov_deg` \
                 (1-179, default 35). Empty scenes return a solid \
                 background image so the response is always a valid PNG.",
-            "ai_streaming": "POST /api/ai/command/stream returns an SSE \
-                stream of LLM tokens at provider cadence (~30/s for \
-                Claude Sonnet). Frames in order: `event: start` with \
-                `{command, session_id}`; then a sequence of `event: \
-                token` frames each carrying `{text}` for one delta; \
-                terminated by `event: complete` with `{text, \
-                session_id, user_id}` containing the full concatenated \
-                response. Failures surface as a single `event: error` \
-                frame with `{error, stage}` and the connection closes. \
-                If the client disconnects mid-stream the upstream HTTP \
-                request to the LLM is dropped immediately so no \
-                further tokens are billed.",
-            "ai_configuration": "AI routes (`/api/ai/command`, \
-                `/api/ai/command/stream`) require a REST-usable LLM \
-                credential (api_key or oauth_profile) to be active — \
-                either `ANTHROPIC_API_KEY` set in the server \
-                environment at startup, or a provider connected via \
-                `PUT /api/ai/provider` (no restart required, takes \
-                effect immediately). When neither is active, both \
-                routes refuse with `503 ai_not_configured` (the \
-                streaming route emits a single `event: error` frame \
-                carrying the same JSON body and closes). There is no \
-                silent mock fallback: a server with no credential \
-                returns the structured error every time so \
-                misconfiguration is visible to agents and operators. \
-                The live state is published as `runtime.ai_configured` \
-                on this same document, so agents can branch their \
-                behaviour off the same GET they use for capability \
-                discovery without provoking a 503. `GET /api/ai/status` \
-                exposes the same flag plus the active provider name and \
-                remediation hint. `GET /api/ai/provider` exposes the \
-                full picture: the server-owned provider/mode allowlist, \
-                the credential resolution chain with shadow reporting, \
-                and local CLI sign-in detection — all gated on the \
-                `modify_settings` permission."
+            "ai_configuration": "The REST AI command routes were retired \
+                (2026-12-06); agents drive the kernel through the MCP \
+                tools and this REST API, and the in-app agent runs over \
+                `/acp`. A REST-usable LLM credential (api_key or \
+                oauth_profile) is active when `ANTHROPIC_API_KEY` was set \
+                at startup or a provider was connected via `PUT \
+                /api/ai/provider` (no restart). The live state is \
+                published as `runtime.ai_configured` on this document; \
+                `GET /api/ai/status` exposes the same flag plus the \
+                active provider name and remediation hint (no silent \
+                mock: an unconfigured server says `ai_not_configured`). \
+                `GET /api/ai/provider` exposes the full picture: the \
+                server-owned provider/mode allowlist, the credential \
+                resolution chain with shadow reporting, and local CLI \
+                sign-in detection — all gated on the `modify_settings` \
+                permission."
         },
         "primitives": primitives(),
         "operations": operations(),
@@ -354,8 +335,6 @@ fn endpoints() -> Value {
             "redo": "POST /api/timeline/redo"
         },
         "ai": {
-            "command": "POST /api/ai/command",
-            "command_stream": "POST /api/ai/command/stream",
             "status": "GET /api/ai/status",
             "provider": "GET /api/ai/provider, PUT /api/ai/provider, DELETE /api/ai/provider",
             "provider_test": "POST /api/ai/provider/test"

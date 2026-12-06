@@ -110,7 +110,7 @@ const PINNED_PROVIDER: &str = "anthropic";
 /// Model pinned for the default provider — [`shared_types::DEFAULT_CLAUDE_MODEL`],
 /// the SAME constant `ai-integration`'s `ClaudeConfig::default()`
 /// (`ai-integration/src/providers/claude.rs`) reads, so the goose agent
-/// surface and the REST `/api/ai/command` surface can never desync on
+/// surface and Roshera's native Claude provider can never desync on
 /// which model is "the default".
 const PINNED_MODEL: &str = shared_types::DEFAULT_CLAUDE_MODEL;
 
@@ -545,6 +545,38 @@ fn verify_config_landed_at_root(
     Ok(())
 }
 
+/// goose's env switch for its PostHog usage telemetry: `"1"` or `"true"`
+/// forces it off, outranking the config key (`goose::posthog`).
+pub(crate) const GOOSE_TELEMETRY_OFF_ENV: &str = "GOOSE_TELEMETRY_OFF";
+
+/// goose's config key for the same choice (`goose::posthog::
+/// TELEMETRY_ENABLED_KEY`; that module is only compiled with goose's
+/// `telemetry` feature, so the name is restated here rather than imported).
+pub(crate) const GOOSE_TELEMETRY_ENABLED_KEY: &str = "GOOSE_TELEMETRY_ENABLED";
+
+/// Force goose's usage telemetry OFF, in both places goose reads it.
+///
+/// Nothing may leave the machine except calls to the configured AI
+/// provider (the design-partner data-protection claim, 2026-12-06). goose
+/// can send usage events to PostHog when a user opts in. Two structural
+/// facts already keep it silent here — Roshera builds goose WITHOUT its
+/// `telemetry` feature (the PostHog module is not compiled), and goose's
+/// default with no recorded choice is off — but neither is a decision
+/// Roshera has written down: a dependency feature flip or a config file
+/// carried over from a goose desktop install would turn it on. So Roshera
+/// pins the choice itself: the env switch (set in [`initialize`] before
+/// goose first reads it, since goose latches it) and an explicit `false`
+/// in the config file it owns, which overwrites any earlier opt-in.
+fn pin_goose_telemetry_off(config: &goose::config::Config) -> Result<(), GooseAcpError> {
+    std::env::set_var(GOOSE_TELEMETRY_OFF_ENV, "1");
+    config
+        .set_param(GOOSE_TELEMETRY_ENABLED_KEY, false)
+        .map_err(|source| GooseAcpError::Config {
+            what: "forcing goose usage telemetry off",
+            source,
+        })
+}
+
 /// One-time goose lockdown. Must run before ANY goose code path is
 /// touched: `Config::global()` is a `OnceCell` that captures
 /// `GOOSE_PATH_ROOT` at first use, so a late call silently configures
@@ -630,6 +662,10 @@ pub(crate) fn initialize(
     // Extra config layers would merge underneath ours and could carry
     // extension entries we never audited.
     std::env::remove_var("GOOSE_ADDITIONAL_CONFIG_FILES");
+    // Usage telemetry OFF, env half — set before any goose code reads it
+    // (goose latches the env value on first read). See
+    // [`pin_goose_telemetry_off`] for the config half and the why.
+    std::env::set_var(GOOSE_TELEMETRY_OFF_ENV, "1");
 
     // Sarvam AI is no longer a Roshera provider: remove the definition an
     // earlier build left in this root's custom_providers directory, so the
@@ -694,6 +730,10 @@ pub(crate) fn initialize(
             .map_err(GooseAcpError::ProviderPin)?;
         }
     }
+
+    // Usage telemetry OFF, config half — after the provider pin above has
+    // materialized `config.yaml` (see the ordering note in this doc).
+    pin_goose_telemetry_off(config)?;
 
     // Captured now, right after the write that establishes it, for
     // `verify_config_landed_at_root` below — the read-back proof must
@@ -1527,6 +1567,85 @@ mod tests {
     /// The session cap is small by default, overridable, and never zero —
     /// a zero or garbage override must not disable the bound (goose would
     /// otherwise fall back to 100 sessions, one node process each).
+    /// N1 (2026-12-06): nothing leaves the machine except AI-provider calls.
+    /// goose's usage telemetry is pinned OFF in both places goose reads it,
+    /// and the pin OVERWRITES an earlier opt-in (a user choice, or a goose
+    /// desktop config carried into this root).
+    #[test]
+    fn goose_usage_telemetry_is_pinned_off_even_over_an_earlier_opt_in() {
+        let _content_guard = goose_config_content_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _root = claim_goose_config_cell();
+        let config = goose::config::Config::global();
+        config
+            .set_param(GOOSE_TELEMETRY_ENABLED_KEY, true)
+            .expect("seeding an opt-in must write");
+        {
+            let _env_guard = crate::ai_provider_config::process_env_test_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::env::remove_var(GOOSE_TELEMETRY_OFF_ENV);
+            pin_goose_telemetry_off(config).expect("the telemetry pin must write");
+            assert_eq!(
+                std::env::var(GOOSE_TELEMETRY_OFF_ENV).ok().as_deref(),
+                Some("1"),
+                "goose's telemetry env switch must be forced on (= telemetry off)"
+            );
+        }
+        assert_eq!(
+            config.get_param::<bool>(GOOSE_TELEMETRY_ENABLED_KEY).ok(),
+            Some(false),
+            "goose's telemetry config key must read an explicit false, \
+             overwriting the earlier opt-in"
+        );
+    }
+
+    /// N1 production call site: `initialize` (the one goose boot path)
+    /// sets the env half before goose is touched and calls the pin.
+    #[test]
+    fn initialize_pins_goose_telemetry_off() {
+        let src = include_str!("goose_acp.rs").replace("\r\n", "\n");
+        let body = src
+            .split("pub(crate) fn initialize(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("initialize must be findable in goose_acp.rs");
+        let env_at = body.find("std::env::set_var(GOOSE_TELEMETRY_OFF_ENV, \"1\")");
+        let config_touch = body.find("goose::config::Config::global()");
+        assert!(
+            matches!((env_at, config_touch), (Some(e), Some(c)) if e < c),
+            "initialize must set {GOOSE_TELEMETRY_OFF_ENV}=1 before goose's config is first touched"
+        );
+        assert!(
+            body.contains("pin_goose_telemetry_off(config)?"),
+            "initialize must pin goose's telemetry config key off"
+        );
+    }
+
+    /// N1, structural half: goose's PostHog module and its OTLP exporter
+    /// are compiled only with goose's `telemetry` / `otel` features (or the
+    /// `portable-default` bundle that enables both). Roshera's dependency
+    /// line must never enable them.
+    #[test]
+    fn goose_is_built_without_its_telemetry_features() {
+        let manifest = include_str!("../Cargo.toml");
+        let line = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("goose = "))
+            .expect("api-server must depend on goose");
+        assert!(
+            line.contains("default-features = false"),
+            "goose's default features must stay off: {line}"
+        );
+        for forbidden in ["\"telemetry\"", "\"otel\"", "\"portable-default\""] {
+            assert!(
+                !line.contains(forbidden),
+                "goose must not be built with {forbidden}: {line}"
+            );
+        }
+    }
+
     #[test]
     fn max_agent_sessions_defaults_small_and_rejects_bad_overrides() {
         assert_eq!(parse_max_agent_sessions(None), DEFAULT_MAX_AGENT_SESSIONS);

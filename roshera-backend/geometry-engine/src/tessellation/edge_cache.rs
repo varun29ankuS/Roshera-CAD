@@ -58,7 +58,7 @@
 //! reference across rayon worker threads. The first request for a
 //! given [`EdgeId`] populates the entry under one shard's write lock;
 //! subsequent reads are lock-free. This is required by the parallel
-//! face tessellator (`tessellate_solid_parallel`).
+//! face tessellator (`tessellate_shell_with`, parallel over a shell's faces).
 
 use super::TessellationParams;
 use crate::math::{Point3, Tolerance, Vector3};

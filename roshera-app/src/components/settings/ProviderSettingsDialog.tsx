@@ -969,9 +969,10 @@ export function AgentButton() {
             )}
 
             {/* Two surfaces, two facts — never one global verdict.
-                `ai_configured` describes ONLY the REST surface
-                (/api/ai/command needs a native provider with a real
-                credential); the agent surface (/acp) is the LIVE session
+                `ai_configured` describes ONLY Roshera's native REST
+                provider (a real api_key / oauth credential); the
+                REST AI command routes it once served were retired
+                2026-12-06. The agent surface (/acp) is the LIVE session
                 fact (`acpLive`), never just "a provider is pinned" — the
                 same distinction the chip and the readout above now make.
                 Collapsing "pinned" and "running" into one boolean here is

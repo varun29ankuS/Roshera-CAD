@@ -115,8 +115,8 @@ if ($Crates -ne "") {
 
 # -- Shared file classification -----------------------------------------------
 #
-# "Test code" boundary, per roshera-backend/CLAUDE.md: a file's first
-# `#[cfg(test)]` line is the boundary; everything below it is test code. Files
+# "Test code", per roshera-backend/CLAUDE.md: every inline
+# `#[cfg(test)] mod name { ... }` block is test code. Files
 # under tests/ benches/ examples/ primitive_tests/ test_math/ and files named
 # *_tests.rs / *.test.ts / *.spec.ts are test code by definition.
 
@@ -138,7 +138,19 @@ function Test-IsTestFile([string]$path) {
     return $false
 }
 
-# Production text of a file: for Rust, everything above the first `#[cfg(test)]`.
+# The test boundary is the first `#[cfg(test)]` that opens an INLINE test
+# module (`#[cfg(test)]`, optional further attributes or comments, then
+# `mod name {`). A `#[cfg(test)]` on a single statement or item inside
+# production code (a test hook such as `replay_race_hook::pause` in
+# handlers/timeline.rs, a test-only method in drawing_mgr.rs) or on a
+# `mod name;` file declaration (main.rs registers its *_tests.rs files that
+# way at line ~45) is NOT the start of test code -- cutting there hid ~8000
+# production lines of handlers/timeline.rs and nearly all of main.rs, so
+# symbols those files consume were reported as disconnected (2026-12-06).
+$TestModuleRe = [regex]::new('(?m)^[ \t]*#\[cfg\(test\)\][ \t]*\r?\n(?:[ \t]*(?:#\[[^\r\n]*\]|//[^\r\n]*)?[ \t]*\r?\n)*[ \t]*(?:pub(?:\([^)\r\n]*\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\{')
+
+# Production text of a file: for Rust, the file with every inline
+# `#[cfg(test)] mod name { ... }` block removed (see $TestModuleRe).
 function Get-ProductionText([string]$path) {
     try {
         $txt = [System.IO.File]::ReadAllText($path)
@@ -149,11 +161,50 @@ function Get-ProductionText([string]$path) {
         Write-Warning "Unreadable, contributing no references: $path"
         return ""
     }
-    if ($path -like "*.rs") {
-        $idx = $txt.IndexOf("#[cfg(test)]")
-        if ($idx -ge 0) { $txt = $txt.Substring(0, $idx) }
-    }
+    if ($path -like "*.rs") { $txt = Remove-TestModules $txt }
     return $txt
+}
+
+# Cut every inline `#[cfg(test)] mod name { ... }` block (brace-matched from
+# the module's opening brace) out of a Rust source text, keeping the
+# production code before, between and after them.
+function Remove-TestModules([string]$txt) {
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    while ($true) {
+        $m = $TestModuleRe.Match($txt, $pos)
+        if (-not $m.Success) { break }
+        [void]$sb.Append($txt, $pos, $m.Index - $pos)
+        $depth = 0
+        $i = $m.Index + $m.Length - 1          # the module's opening '{'
+        $end = $txt.Length
+        # Braces inside string literals, char literals and `//` comments do
+        # not count (a test asserting on "\n}\n" must not close its module).
+        $inStr = $false
+        for (; $i -lt $txt.Length; $i++) {
+            $ch = $txt[$i]
+            if ($inStr) {
+                if ($ch -eq '\') { $i++ }
+                elseif ($ch -eq '"') { $inStr = $false }
+                continue
+            }
+            if ($ch -eq '"') { $inStr = $true; continue }
+            if ($ch -eq '/' -and ($i + 1) -lt $txt.Length -and $txt[$i + 1] -eq '/') {
+                $nl = $txt.IndexOf("`n", $i)
+                if ($nl -lt 0) { $i = $txt.Length } else { $i = $nl }
+                continue
+            }
+            if ($ch -eq "'" -and ($i + 2) -lt $txt.Length -and $txt[$i + 2] -eq "'") { $i += 2; continue }
+            if ($ch -eq '{') { $depth++ }
+            elseif ($ch -eq '}') {
+                $depth--
+                if ($depth -eq 0) { $end = $i + 1; break }
+            }
+        }
+        $pos = $end
+    }
+    if ($pos -lt $txt.Length) { [void]$sb.Append($txt, $pos, $txt.Length - $pos) }
+    return $sb.ToString()
 }
 
 function Get-SourceFiles([string]$root, [string[]]$extensions) {

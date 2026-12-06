@@ -383,6 +383,66 @@ struct EdgeUsage {
     pub orientations: Vec<bool>,
 }
 
+/// The entities a SCOPED sweep visits: the named solids, every face of their
+/// shells, and every edge of those faces' loops.
+///
+/// # Why (speed round, 2026-12-06)
+///
+/// [`validate_solid_scoped`] used to run the WHOLE-model sweep and then drop
+/// the errors attributed to other solids. Every phase of that sweep is
+/// per-entity (per solid, per face, per edge), so its cost grew with
+/// everything else in the model, and three of them ran per op (the
+/// response's perception seed, the record-time certificate, the response
+/// certificate): with one large NURBS loft in the model, a 3-face cylinder
+/// spent ~8 s validating the loft it never touched. A scoped sweep visits
+/// only the scoped solids' own topology. Every check is per entity and every
+/// finding is attributed to the solid that owns its entity, so the errors a
+/// scoped sweep keeps are the ones the whole-model sweep attributed to these
+/// solids (pinned by `validation::scoped_sweep_tests`); only findings about
+/// OTHER solids' entities, which the scoped verdict dropped anyway, are no
+/// longer computed.
+#[derive(Debug, Default, Clone)]
+struct ValidationScope {
+    solids: Vec<SolidId>,
+    faces: std::collections::HashSet<FaceId>,
+    edges: std::collections::HashSet<EdgeId>,
+}
+
+impl ValidationScope {
+    fn of_solids(model: &BRepModel, solid_ids: &[SolidId]) -> Self {
+        let mut scope = ValidationScope::default();
+        for &sid in solid_ids {
+            let Some(solid) = model.solids.get(sid) else {
+                continue;
+            };
+            if !scope.solids.contains(&sid) {
+                scope.solids.push(sid);
+            }
+            for shell_id in solid_shells(solid) {
+                let Some(shell) = model.shells.get(shell_id) else {
+                    continue;
+                };
+                for &face_id in &shell.faces {
+                    if !scope.faces.insert(face_id) {
+                        continue;
+                    }
+                    let Some(face) = model.faces.get(face_id) else {
+                        continue;
+                    };
+                    let loops =
+                        std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied());
+                    for loop_id in loops {
+                        if let Some(loop_data) = model.loops.get(loop_id) {
+                            scope.edges.extend(loop_data.edges.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        scope
+    }
+}
+
 /// Multi-threaded validator
 pub struct ParallelValidator {
     progress: Arc<Mutex<ValidationProgress>>,
@@ -415,19 +475,31 @@ impl ParallelValidator {
         tolerance: Tolerance,
         level: ValidationLevel,
     ) -> ValidationResult {
+        self.validate_in(model, tolerance, level, None)
+    }
+
+    /// The sweep, over the whole model (`scope = None`) or only the
+    /// entities of a [`ValidationScope`].
+    fn validate_in(
+        &self,
+        model: &BRepModel,
+        tolerance: Tolerance,
+        level: ValidationLevel,
+        scope: Option<&ValidationScope>,
+    ) -> ValidationResult {
         let mut context = ValidationContext::new();
         let phase_start = Instant::now();
 
         // Phase 1: Parallel topology validation
         self.update_progress("Topology Validation", 0, model.solids.len());
-        let topology_results = self.validate_topology_parallel(model, tolerance);
+        let topology_results = self.validate_topology_parallel(model, tolerance, scope);
         context.record_phase("topology", phase_start.elapsed());
 
         // Phase 2: Parallel geometry validation (if needed)
         let geometry_results = if level >= ValidationLevel::Standard {
             let phase_start = Instant::now();
             self.update_progress("Geometry Validation", 0, model.faces.len());
-            let results = self.validate_geometry_parallel(model, tolerance);
+            let results = self.validate_geometry_parallel(model, tolerance, scope);
             context.record_phase("geometry", phase_start.elapsed());
             results
         } else {
@@ -438,7 +510,7 @@ impl ParallelValidator {
         let deep_results = if level == ValidationLevel::Deep {
             let phase_start = Instant::now();
             self.update_progress("Deep Analysis", 0, model.edges.len());
-            let results = self.validate_deep_parallel(model, tolerance);
+            let results = self.validate_deep_parallel(model, tolerance, scope);
             context.record_phase("deep", phase_start.elapsed());
             results
         } else {
@@ -467,13 +539,17 @@ impl ParallelValidator {
         &self,
         model: &BRepModel,
         tolerance: Tolerance,
+        scope: Option<&ValidationScope>,
     ) -> TopologyValidationResults {
         use rayon::prelude::*;
 
         // Validate solids in parallel. Ids are STABLE (holes after
         // deletion) — collect the real id set first; `0..len()` is not
         // the id range.
-        let solid_ids: Vec<u32> = model.solids.iter().map(|(id, _)| id).collect();
+        let solid_ids: Vec<u32> = match scope {
+            Some(scope) => scope.solids.clone(),
+            None => model.solids.iter().map(|(id, _)| id).collect(),
+        };
         let solid_results: Vec<_> = solid_ids
             .into_par_iter()
             .filter_map(|id| {
@@ -537,10 +613,20 @@ impl ParallelValidator {
             .collect();
 
         // Build edge usage map in parallel
+        // The edge tally walks EVERY face (a cheap loop walk, no geometry):
+        // an edge's use count must be the same whether or not the sweep is
+        // scoped, or a scoped verdict would differ from the whole-model one.
         let edge_usage = self.analyze_edge_usage_parallel(model);
 
         // Check for gaps in the model
         let mut gap_errors = self.check_topology_gaps(model, &edge_usage, tolerance);
+        if let Some(scope) = scope {
+            gap_errors.retain(|e| {
+                e.location()
+                    .and_then(|l| l.edge_id)
+                    .is_none_or(|edge| scope.edges.contains(&edge))
+            });
+        }
 
         // Resolve which solid owns each face/edge so the checks below — which are
         // expressed model-wide — attribute their findings to the right solid (the
@@ -553,7 +639,7 @@ impl ParallelValidator {
         // mis-anchored pcurve is a real B-Rep defect the topology/Euler checks
         // cannot see. Re-stamp each error onto its owning solid (via the pcurve's
         // face, then the edge).
-        for mut err in validate_pcurve_references(model) {
+        for mut err in pcurve_reference_errors(model, scope.map(|s| &s.edges)) {
             Self::reattribute_owner(&mut err, &face_owner, &edge_owner);
             gap_errors.push(err);
         }
@@ -562,6 +648,9 @@ impl ParallelValidator {
         // edge must traverse it in OPPOSITE senses. Run per shell of every solid so
         // each error is born attributed to its solid.
         for (sid, solid) in model.solids.iter() {
+            if scope.is_some_and(|s| !s.solids.contains(&sid)) {
+                continue;
+            }
             let shells = std::iter::once(solid.outer_shell)
                 .chain(solid.inner_shells.iter().copied())
                 .chain(solid.peer_shells.iter().copied());
@@ -659,6 +748,7 @@ impl ParallelValidator {
         &self,
         model: &BRepModel,
         tolerance: Tolerance,
+        scope: Option<&ValidationScope>,
     ) -> GeometryValidationResults {
         use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Torus};
         use rayon::prelude::*;
@@ -682,7 +772,16 @@ impl ParallelValidator {
         // validates its output returns `Err`). Only 1b (the conservative
         // curved-surface (u,v)-grid upper bound, an APPROXIMATION) stays a
         // non-blocking `ValidationWarning` — it must never hard-fail a valid op.
-        let face_ids: Vec<FaceId> = (0..model.faces.slot_count() as u32).collect();
+        let face_ids: Vec<FaceId> = match scope {
+            // Ascending, as the whole-model sweep visits them, so the error
+            // order (and any "first error" message) is deterministic.
+            Some(scope) => {
+                let mut ids: Vec<FaceId> = scope.faces.iter().copied().collect();
+                ids.sort_unstable();
+                ids
+            }
+            None => (0..model.faces.slot_count() as u32).collect(),
+        };
         let face_findings: Vec<(Vec<ValidationError>, Vec<ValidationWarning>)> = face_ids
             .par_iter()
             .map(|&face_id| {
@@ -969,7 +1068,10 @@ impl ParallelValidator {
         // fillet class, where a topologically-clean planar face's boundary loop
         // geometrically crosses itself). Cheap + exact for planar faces (a
         // projected-polygon crossing in the face's own plane). BLOCKING (exact).
-        let solid_ids: Vec<SolidId> = (0..model.solids.len() as u32).collect();
+        let solid_ids: Vec<SolidId> = match scope {
+            Some(scope) => scope.solids.clone(),
+            None => (0..model.solids.len() as u32).collect(),
+        };
         let overlaps: Vec<ValidationError> = solid_ids
             .par_iter()
             .flat_map(|&sid| {
@@ -1036,6 +1138,7 @@ impl ParallelValidator {
         &self,
         model: &BRepModel,
         tolerance: Tolerance,
+        scope: Option<&ValidationScope>,
     ) -> DeepValidationResults {
         use rayon::prelude::*;
 
@@ -1045,7 +1148,10 @@ impl ParallelValidator {
         // triangle-pair scan, so it is a DEEP-level check (not run at Standard).
         // BLOCKING (exact): a positive hit makes validation FAIL.
         let chord = tolerance.distance().max(1.0e-3);
-        let solid_ids: Vec<SolidId> = (0..model.solids.len() as u32).collect();
+        let solid_ids: Vec<SolidId> = match scope {
+            Some(scope) => scope.solids.clone(),
+            None => (0..model.solids.len() as u32).collect(),
+        };
         let errors: Vec<ValidationError> = solid_ids
             .par_iter()
             .filter_map(|&sid| {
@@ -1531,7 +1637,8 @@ pub fn validate_solid_scoped(
     tolerance: Tolerance,
     level: ValidationLevel,
 ) -> ValidationResult {
-    let mut result = validate_model_enhanced(model, tolerance, level);
+    let scope = ValidationScope::of_solids(model, &[solid_id]);
+    let mut result = ParallelValidator::new().validate_in(model, tolerance, level, Some(&scope));
     let face_owner = face_owner_map(model);
     let shell_owner = shell_owner_map(model);
     result
@@ -1552,7 +1659,8 @@ pub fn scoped_errors_by_solid(
     tolerance: Tolerance,
     level: ValidationLevel,
 ) -> Vec<Vec<ValidationError>> {
-    let result = validate_model_enhanced(model, tolerance, level);
+    let scope = ValidationScope::of_solids(model, solid_ids);
+    let result = ParallelValidator::new().validate_in(model, tolerance, level, Some(&scope));
     let face_owner = face_owner_map(model);
     let shell_owner = shell_owner_map(model);
     solid_ids
@@ -1705,7 +1813,10 @@ pub fn validate_faces_scoped(
         }
     }
 
-    let mut result = validate_model_enhanced(model, tolerance, level);
+    let mut touched: Vec<SolidId> = touched_solids.iter().copied().collect();
+    touched.sort_unstable();
+    let scope = ValidationScope::of_solids(model, &touched);
+    let mut result = ParallelValidator::new().validate_in(model, tolerance, level, Some(&scope));
     let face_owner = face_owner_map(model);
     let shell_owner = shell_owner_map(model);
     result.errors.retain(|e| match e.location() {
@@ -1841,6 +1952,17 @@ pub fn validate_shell_closure(model: &BRepModel, shell_id: ShellId) -> Vec<Valid
 /// case, but each edge typically carries at most two pcurves and the
 /// adjacency lookup is amortised over a single pass.
 pub fn validate_pcurve_references(model: &BRepModel) -> Vec<ValidationError> {
+    pcurve_reference_errors(model, None)
+}
+
+/// [`validate_pcurve_references`], optionally restricted to the edges in
+/// `only_edges` (a scoped sweep). Adjacency is still read from every face,
+/// so a scoped edge is judged against exactly the faces the whole-model
+/// check judges it against.
+fn pcurve_reference_errors(
+    model: &BRepModel,
+    only_edges: Option<&std::collections::HashSet<EdgeId>>,
+) -> Vec<ValidationError> {
     // Build edge -> adjacent-face map in one pass over loops.
     let mut edge_faces: std::collections::HashMap<EdgeId, Vec<FaceId>> =
         std::collections::HashMap::new();
@@ -1861,6 +1983,9 @@ pub fn validate_pcurve_references(model: &BRepModel) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     for (edge_id, edge) in model.edges.iter() {
         if edge.pcurves.is_empty() {
+            continue;
+        }
+        if only_edges.is_some_and(|set| !set.contains(&edge_id)) {
             continue;
         }
         let adjacent = edge_faces.get(&edge_id).cloned().unwrap_or_default();
@@ -3782,6 +3907,128 @@ mod manufacturing_valid_option_gate {
             "a genuine DfmSummary attached by a caller must read back exactly, \
              proving the field can carry a real verdict, not just an absence"
         );
+    }
+}
+
+/// The scoped sweep ([`ValidationScope`], speed round 2026-12-06) must keep
+/// exactly the errors the whole-model sweep attributed to each solid.
+#[cfg(test)]
+mod scoped_sweep_tests {
+    use super::*;
+    use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+
+    fn solid<E: std::fmt::Debug>(gid: Result<GeometryId, E>) -> SolidId {
+        match gid {
+            Ok(GeometryId::Solid(id)) => id,
+            other => panic!("fixture must build a solid, got {other:?}"),
+        }
+    }
+
+    /// A sound box, a sound cylinder, and a box with one face torn out of
+    /// its shell (boundary edges, a broken Euler count) — so the defective
+    /// solid's errors are real and the sound solids must not inherit them.
+    fn mixed_model() -> (BRepModel, Vec<SolidId>) {
+        let mut model = BRepModel::new();
+        let sound_box = solid(TopologyBuilder::new(&mut model).create_box_3d(10.0, 10.0, 10.0));
+        let cylinder = solid(TopologyBuilder::new(&mut model).create_cylinder_3d(
+            Point3::new(40.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            3.0,
+            12.0,
+        ));
+        let torn = solid(TopologyBuilder::new(&mut model).create_box_3d(6.0, 6.0, 6.0));
+        let shell_id = model
+            .solids
+            .get(torn)
+            .map(|s| s.outer_shell)
+            .expect("torn box");
+        let removed = model
+            .shells
+            .get_mut(shell_id)
+            .expect("torn box shell")
+            .faces
+            .pop()
+            .expect("a box shell has faces");
+        // Gone from the store too, so no orphan face shares the torn box's
+        // rim edges (both sweeps count every face in the edge tally).
+        model.faces.remove(removed);
+        (model, vec![sound_box, cylinder, torn])
+    }
+
+    /// The pre-2026-12-06 definition, kept here as the oracle: the whole-model
+    /// sweep, filtered by the one attribution rule.
+    fn whole_model_then_filter(model: &BRepModel, sid: SolidId) -> Vec<String> {
+        let result =
+            validate_model_enhanced(model, Tolerance::default(), ValidationLevel::Standard);
+        let face_owner = face_owner_map(model);
+        let shell_owner = shell_owner_map(model);
+        let mut kept: Vec<String> = result
+            .errors
+            .iter()
+            .filter(|e| error_belongs_to(e, sid, &face_owner, &shell_owner))
+            .map(|e| format!("{e:?}"))
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    fn sorted(errors: &[ValidationError]) -> Vec<String> {
+        let mut v: Vec<String> = errors.iter().map(|e| format!("{e:?}")).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn scoped_sweep_matches_whole_model_sweep_per_solid() {
+        let (model, solids) = mixed_model();
+        for &sid in &solids {
+            let scoped =
+                validate_solid_scoped(&model, sid, Tolerance::default(), ValidationLevel::Standard);
+            assert_eq!(
+                sorted(&scoped.errors),
+                whole_model_then_filter(&model, sid),
+                "solid {sid}: the scoped sweep must keep exactly what the whole-model sweep \
+                 attributed to it"
+            );
+        }
+        let batched = scoped_errors_by_solid(
+            &model,
+            &solids,
+            Tolerance::default(),
+            ValidationLevel::Standard,
+        );
+        for (i, &sid) in solids.iter().enumerate() {
+            assert_eq!(sorted(&batched[i]), whole_model_then_filter(&model, sid));
+        }
+        // Not vacuous: the torn box really fails, and the sound ones really pass.
+        assert!(!whole_model_then_filter(&model, solids[2]).is_empty());
+        assert!(whole_model_then_filter(&model, solids[0]).is_empty());
+        assert!(whole_model_then_filter(&model, solids[1]).is_empty());
+    }
+
+    /// The scope is the solid's own topology: its faces and their edges,
+    /// nothing of any other solid.
+    #[test]
+    fn a_scope_holds_only_its_solids_topology() {
+        let (model, solids) = mixed_model();
+        let scope = ValidationScope::of_solids(&model, &[solids[1]]);
+        assert_eq!(scope.solids, vec![solids[1]]);
+        let own_faces: std::collections::HashSet<FaceId> = model
+            .solids
+            .get(solids[1])
+            .map(|s| solid_shells(s))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&sh| model.shells.get(sh))
+            .flat_map(|sh| sh.faces.iter().copied())
+            .collect();
+        assert!(!own_faces.is_empty());
+        assert_eq!(scope.faces, own_faces);
+        let box_faces = face_owner_map(&model)
+            .into_iter()
+            .filter(|(_, owner)| *owner == solids[0])
+            .count();
+        assert!(box_faces > 0 && scope.faces.len() < model.faces.len());
     }
 }
 

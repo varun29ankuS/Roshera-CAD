@@ -3,7 +3,8 @@
  * never manufactured.
  * =====================================================================
  * There used to be a second transport here: a legacy single-shot
- * `/api/ai/command[/stream]` path that `dispatchTurn` fell back to when
+ * `/api/ai/command[/stream]` path (both routes removed from the server
+ * 2026-12-06) that `dispatchTurn` fell back to when
  * the ACP turn failed. It committed "Command processed." for any 2xx —
  * including a stream that delivered zero chunks — which is how a dead
  * agent answered the board convincingly for two full turns on 2026-08-01

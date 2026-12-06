@@ -58,6 +58,8 @@ mod drawing_ownership_tests;
 mod durability;
 #[cfg(test)]
 mod durability_boot_tests;
+#[cfg(test)]
+mod egress_gate_tests;
 mod error_catalog;
 mod evidence_pack_tests;
 #[cfg(test)]
@@ -88,6 +90,8 @@ mod lens_routes;
 mod metrics;
 mod ontology;
 #[cfg(test)]
+mod op_speed_gate_tests;
+#[cfg(test)]
 mod open_snapshot_tests;
 mod part_mgr;
 mod policy;
@@ -97,6 +101,7 @@ mod protocol; // ClientMessage/ServerMessage protocol (WebSocket is just transpo
 mod reconcile_task;
 #[cfg(test)]
 mod refusal_token_tests;
+mod request_values;
 #[cfg(test)]
 mod router_integration_tests;
 #[cfg(test)]
@@ -106,6 +111,8 @@ mod sheet_orientation_tests;
 #[cfg(test)]
 mod sheet_resize_tests;
 mod sketch;
+#[cfg(test)]
+mod state_model_gate_tests;
 mod transactions;
 #[cfg(test)]
 mod unsound_base_gate_tests;
@@ -137,15 +144,8 @@ use uuid::Uuid;
 // Import enhanced components
 use geometry_engine::math::{Point3, Vector3};
 
-// Import enhanced AI integration
-use ai_integration::{
-    executor::CommandExecutor,
-    full_integration_executor::FullIntegrationExecutor,
-    processor::AIProcessor,
-    providers::{CommandIntent, ParsedCommand, ProviderManager},
-    session_aware_processor::{SessionAwareAIProcessor, SessionAwareConfig},
-    ProcessedCommand,
-};
+// AI provider registry (Claude / OpenAI-compatible, API-only).
+use ai_integration::providers::ProviderManager;
 
 // Import enhanced session management
 use session_manager::{
@@ -226,18 +226,15 @@ pub struct AppState {
     /// (served by `lens_routes`).
     pub lens: lens_routes::LensStore,
 
-    // Enhanced AI integration
-    ai_processor: Arc<Mutex<AIProcessor>>,
-    session_aware_ai: Arc<SessionAwareAIProcessor>,
-    full_integration_executor: Arc<FullIntegrationExecutor>,
-    command_executor: Arc<Mutex<CommandExecutor>>,
+    /// The registered LLM providers (`PUT`/`DELETE /api/ai/provider` swap
+    /// them live; `GET /api/ai/status` reports them).
     provider_manager: Arc<Mutex<ProviderManager>>,
 
     /// True iff a real, REST-usable LLM credential (api_key or
     /// oauth_profile) is currently active — from server start OR from a
-    /// later `PUT /api/ai/provider` / `DELETE /api/ai/provider`. AI
-    /// handlers (`/api/ai/command`, `/api/ai/command/stream`) refuse to
-    /// serve traffic with `503 ai_not_configured` when this is false.
+    /// later `PUT /api/ai/provider` / `DELETE /api/ai/provider`.
+    /// `GET /api/ai/status` reports `not_configured` (with the
+    /// `ai_not_configured` code) when this is false.
     /// There is no mock fallback in production — silent mock responses
     /// would make the system look like it works while quietly returning
     /// placeholder text, which is worse than failing loudly.
@@ -249,8 +246,7 @@ pub struct AppState {
     /// the `/acp` agent surface via a spawned CLI, not the REST
     /// tool_use protocol these routes speak (see
     /// `allowlist.rs`'s `SubscriptionCli` doc comment) — flipping this
-    /// for it would make `/api/ai/command` stop 503-ing and instead
-    /// fail deep inside the provider, a silent wrong answer.
+    /// for it would report a REST-usable provider that is not there.
     ai_configured: Arc<AtomicBool>,
 
     /// Persistence + resolution for the AI provider connection dialog
@@ -586,23 +582,10 @@ impl AppState {
     }
 }
 
-// === Enhanced Request/Response Types ===
-
-#[derive(Deserialize, Clone)]
-struct EnhancedAICommandRequest {
-    command: String,
-    context: Option<serde_json::Value>,
-    session_id: Option<String>,
-    stream_response: Option<bool>,
-    use_cache: Option<bool>,
-}
-
 // AUDIT-M6: the local `AuthenticationRequest`, `AuthenticationResponse`,
 // and `HealthResponse` structs were removed — none were ever
 // constructed. Auth payloads now flow through `handlers::auth::*` types
 // and the `/health` route uses an inline `Json` value.
-
-use std::error::Error as StdError;
 
 // AUDIT-M6: the 13 `*_wrapper` shims (get_geometry, update_geometry,
 // delete_geometry, process_enhanced_ai_command, process_voice_command,
@@ -707,17 +690,11 @@ async fn create_geometry(
         "POST /api/geometry — primitive create request received"
     );
 
-    let position: [f32; 3] = payload
-        .get("position")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            [
-                arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-            ]
-        })
-        .unwrap_or([0.0, 0.0, 0.0]);
+    // Optional; omitted means the origin. Present, it must be 3 finite numbers.
+    let position: [f32; 3] = {
+        let p = request_values::optional_vec3(&payload, "position", "position", [0.0; 3])?;
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    };
 
     // Per-shape parameters are required input from the caller — never
     // silently substitute defaults. Missing or non-numeric values surface
@@ -746,20 +723,16 @@ async fn create_geometry(
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| error_catalog::ApiError::missing_parameter("anchor.datum_id"))?
                 as u32;
-            let read_triple = |key: &str, default: [f64; 3]| -> [f64; 3] {
-                node.get(key)
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        [
-                            arr.first().and_then(|x| x.as_f64()).unwrap_or(default[0]),
-                            arr.get(1).and_then(|x| x.as_f64()).unwrap_or(default[1]),
-                            arr.get(2).and_then(|x| x.as_f64()).unwrap_or(default[2]),
-                        ]
-                    })
-                    .unwrap_or(default)
-            };
-            let t = read_triple("translation", [0.0, 0.0, 0.0]);
-            let r = read_triple("rotation_euler", [0.0, 0.0, 0.0]);
+            // Both optional (omitted = no offset / no rotation); present,
+            // each must be 3 finite numbers.
+            let t =
+                request_values::optional_vec3(node, "translation", "anchor.translation", [0.0; 3])?;
+            let r = request_values::optional_vec3(
+                node,
+                "rotation_euler",
+                "anchor.rotation_euler",
+                [0.0; 3],
+            )?;
             let local =
                 Matrix4::translation(t[0], t[1], t[2]) * Matrix4::from_euler_xyz(r[0], r[1], r[2]);
             Some((datum_id, local))
@@ -1760,6 +1733,17 @@ fn certified_response_given(
     durability: Option<durability::DurabilityStatus>,
     known_brep_valid: Option<bool>,
 ) -> serde_json::Value {
+    // VALIDATE ONCE (speed round, 2026-12-06): with the full certificate on
+    // (the default), certify FIRST and hand its `brep_valid` — the same
+    // `validate_solid_scoped` Standard verdict `perception_json` would
+    // compute — to the seed, instead of validating the solid twice per
+    // response. The certificate is memoised on the solid, so this is the
+    // same work the block below used to do, moved up. (The certificate
+    // validates at `model.tolerance`, which no production path changes from
+    // the `Tolerance::default()` `perception_json` and `GET /perception`'s
+    // fingerprint use, so the reconcile cache key is unchanged.)
+    let cert = full.then(|| model.certify_solid(solid_id));
+    let known_brep_valid = known_brep_valid.or_else(|| cert.as_ref().map(|c| c.brep_valid));
     let (mut base, valid) = match known_brep_valid {
         Some(valid) => (perception_seed(model, solid_id, valid), valid),
         None => perception_json(model, solid_id),
@@ -1796,10 +1780,9 @@ fn certified_response_given(
     // latency opt OUT via `"fast": true` in the request body, which skips this
     // block: the response then carries the seed plus an explicit NOT-RUN
     // marker and NO verdict key (see `insert_certificate_not_run`).
-    if full {
-        let cert = model.certify_solid(solid_id);
+    if let Some(cert) = &cert {
         if let serde_json::Value::Object(map) = &mut base {
-            insert_full_certificate(map, &cert, valid);
+            insert_full_certificate(map, cert, valid);
         }
     } else if let serde_json::Value::Object(map) = &mut base {
         insert_certificate_not_run(map, valid, mesh);
@@ -2200,6 +2183,14 @@ async fn boolean_operation(
         bounded_exec::OpClass::Boolean,
         state.op_budgets,
         vec![solid_a, solid_b],
+        // A2: the result is certified on the clone; an unsound one is
+        // refused (422 result_invalid, failing checks named) and never
+        // swapped in, unless the caller sent `acknowledge_unsound: true`.
+        bounded_exec::ResultGate::certify(
+            "boolean",
+            ack_unsound,
+            |id: &geometry_engine::primitives::solid::SolidId| vec![*id],
+        ),
         move |model| {
             let base_kernel_name = model.solids.get(solid_a).and_then(|s| s.name.clone());
             // Re-enter the `ACK_UNSOUND_OVERRIDE` scope HERE, on the
@@ -3713,11 +3704,8 @@ async fn transform_geometry_endpoint(
             .and_then(|v| v.as_array())
             .filter(|a| a.len() == 3)
             .ok_or_else(|| ApiError::missing_field("rotation.axis (3 numbers)"))?;
-        let av = Vector3::new(
-            axis[0].as_f64().unwrap_or(0.0),
-            axis[1].as_f64().unwrap_or(0.0),
-            axis[2].as_f64().unwrap_or(0.0),
-        );
+        let [ax, ay, az] = request_values::vec3_elements("rotation.axis", axis)?;
+        let av = Vector3::new(ax, ay, az);
         let len = av.magnitude();
         if !len.is_finite() || len < 1e-9 {
             return Err(ApiError::new(
@@ -3730,15 +3718,10 @@ async fn transform_geometry_endpoint(
             .get("angle")
             .and_then(|v| v.as_f64())
             .ok_or_else(|| ApiError::missing_field("rotation.angle (radians)"))?;
-        let c = rot.get("center").and_then(|v| v.as_array());
-        let center = match c {
-            Some(a) if a.len() == 3 => Point3::new(
-                a[0].as_f64().unwrap_or(0.0),
-                a[1].as_f64().unwrap_or(0.0),
-                a[2].as_f64().unwrap_or(0.0),
-            ),
-            _ => Point3::ORIGIN,
-        };
+        // Optional; omitted means rotate about the origin.
+        let [cx, cy, cz] =
+            request_values::optional_vec3(rot, "center", "rotation.center", [0.0; 3])?;
+        let center = Point3::new(cx, cy, cz);
         let rmat = Matrix4::rotation_axis(center, axis_norm, angle).map_err(|e| {
             ApiError::new(
                 ErrorCode::InvalidParameter,
@@ -3754,11 +3737,8 @@ async fn transform_geometry_endpoint(
                 "'translation' must be a 3-element array".to_string(),
             ));
         }
-        mats.push(Matrix4::from_translation(&Vector3::new(
-            t[0].as_f64().unwrap_or(0.0),
-            t[1].as_f64().unwrap_or(0.0),
-            t[2].as_f64().unwrap_or(0.0),
-        )));
+        let [tx, ty, tz] = request_values::vec3_elements("translation", t)?;
+        mats.push(Matrix4::from_translation(&Vector3::new(tx, ty, tz)));
     }
     if mats.is_empty() {
         return Err(ApiError::new(
@@ -4279,9 +4259,7 @@ async fn create_extrude(
                     format!("direction needs 3 numbers, got {}", arr.len()),
                 ));
             }
-            let dx = arr[0].as_f64().unwrap_or(0.0);
-            let dy = arr[1].as_f64().unwrap_or(0.0);
-            let dz = arr[2].as_f64().unwrap_or(1.0);
+            let [dx, dy, dz] = request_values::vec3_elements("direction", arr)?;
             Vector3::new(dx, dy, dz)
         }
         None => Vector3::Z,
@@ -4526,11 +4504,7 @@ async fn create_cylinder_primitive(
                         format!("'{key}' must be an array of 3 numbers"),
                     )
                 })?;
-                Ok([
-                    a[0].as_f64().unwrap_or(0.0),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                ])
+                request_values::vec3_elements(key, a)
             }
             None => default.ok_or_else(|| ApiError::missing_field(key)),
         }
@@ -4725,11 +4699,7 @@ async fn create_box_primitive(
                         format!("'{key}' must be an array of 3 numbers"),
                     )
                 })?;
-                Ok([
-                    a[0].as_f64().unwrap_or(0.0),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                ])
+                request_values::vec3_elements(key, a)
             }
             None => default.ok_or_else(|| ApiError::missing_field(key)),
         }
@@ -4956,11 +4926,7 @@ async fn create_cone_primitive(
                         format!("'{key}' must be an array of 3 numbers"),
                     )
                 })?;
-                Ok([
-                    a[0].as_f64().unwrap_or(0.0),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                ])
+                request_values::vec3_elements(key, a)
             }
             None => default.ok_or_else(|| ApiError::missing_field(key)),
         }
@@ -5386,11 +5352,7 @@ async fn create_revolve_primitive(
                         format!("'{key}' must be an array of 3 numbers"),
                     )
                 })?;
-                Ok([
-                    a[0].as_f64().unwrap_or(0.0),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                ])
+                request_values::vec3_elements(key, a)
             }
             None => Ok(default),
         }
@@ -6892,11 +6854,10 @@ async fn extrude_face_endpoint(
                     format!("direction needs 3 numbers, got {}", arr.len()),
                 ));
             }
-            Vector3::new(
-                arr[0].as_f64().unwrap_or(0.0),
-                arr[1].as_f64().unwrap_or(0.0),
-                arr[2].as_f64().unwrap_or(0.0),
-            )
+            {
+                let [x, y, z] = request_values::vec3_elements("direction", arr)?;
+                Vector3::new(x, y, z)
+            }
         }
         None => {
             let model = model_handle.read().await;
@@ -7138,11 +7099,10 @@ async fn preview_face_extrude(
                         format!("direction needs 3 numbers, got {}", arr.len()),
                     ));
                 }
-                Vector3::new(
-                    arr[0].as_f64().unwrap_or(0.0),
-                    arr[1].as_f64().unwrap_or(0.0),
-                    arr[2].as_f64().unwrap_or(0.0),
-                )
+                {
+                    let [x, y, z] = request_values::vec3_elements("direction", arr)?;
+                    Vector3::new(x, y, z)
+                }
             }
             None => {
                 let face = model.faces.get(face_id).ok_or_else(|| {
@@ -7430,250 +7390,6 @@ async fn post_section_preview(
 // Auth handlers (login, logout, refresh_token) live in handlers::auth and are
 // brought into scope via `use handlers::*;`. The export endpoint dispatches to
 // handlers::export::export_mesh.
-
-/// Parse AI command text into a geometry command
-fn parse_ai_command_to_geometry_command(
-    command_text: &str,
-) -> Result<shared_types::geometry_commands::Command, Box<dyn std::error::Error + Send + Sync>> {
-    let lower = command_text.to_lowercase();
-
-    // Parse create commands
-    if lower.contains("create") || lower.contains("make") || lower.contains("add") {
-        if lower.contains("box") || lower.contains("cube") {
-            // Extract dimensions from command
-            let dimensions = extract_dimensions_from_text(command_text, 3)?;
-            return Ok(shared_types::geometry_commands::Command::CreateBox {
-                width: dimensions.get(0).copied().unwrap_or(10.0),
-                height: dimensions.get(1).copied().unwrap_or(10.0),
-                depth: dimensions.get(2).copied().unwrap_or(10.0),
-            });
-        } else if lower.contains("sphere") || lower.contains("ball") {
-            let radius = extract_single_dimension(command_text, "radius").unwrap_or(5.0);
-            return Ok(shared_types::geometry_commands::Command::CreateSphere { radius });
-        } else if lower.contains("cylinder") {
-            let radius = extract_single_dimension(command_text, "radius").unwrap_or(2.0);
-            let height = extract_single_dimension(command_text, "height").unwrap_or(10.0);
-            return Ok(shared_types::geometry_commands::Command::CreateCylinder { radius, height });
-        } else if lower.contains("cone") {
-            let radius = extract_single_dimension(command_text, "radius").unwrap_or(3.0);
-            let height = extract_single_dimension(command_text, "height").unwrap_or(8.0);
-            return Ok(shared_types::geometry_commands::Command::CreateCone { radius, height });
-        } else if lower.contains("torus") || lower.contains("donut") {
-            let major_radius = extract_single_dimension(command_text, "major").unwrap_or(5.0);
-            let minor_radius = extract_single_dimension(command_text, "minor").unwrap_or(1.0);
-            return Ok(shared_types::geometry_commands::Command::CreateTorus {
-                major_radius,
-                minor_radius,
-            });
-        }
-    }
-
-    // Parse boolean operations
-    if lower.contains("union") || lower.contains("combine") || lower.contains("merge") {
-        // Extract object references from text
-        let extract_object_references =
-            |command_text: &str| -> Result<(uuid::Uuid, uuid::Uuid), StatusCode> {
-                // Look for explicit object IDs (UUIDs)
-                let uuid_pattern = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
-                if let Ok(uuid_regex) = regex::Regex::new(uuid_pattern) {
-                    let matches: Vec<_> = uuid_regex.find_iter(command_text).collect();
-                    if matches.len() >= 2 {
-                        // Found explicit UUIDs
-                        if let (Ok(uuid_a), Ok(uuid_b)) = (
-                            uuid::Uuid::parse_str(matches[0].as_str()),
-                            uuid::Uuid::parse_str(matches[1].as_str()),
-                        ) {
-                            return Ok((uuid_a, uuid_b));
-                        }
-                    }
-                }
-
-                // Anaphoric / positional references ("first and second",
-                // "last two", "object 1 and object 2", "selected", etc.)
-                // cannot be resolved at this layer because the parser has
-                // no view of the live scene. Fabricating sentinel UUIDs
-                // (`Uuid::nil`, `u128::MAX`, `0xFF` byte patterns) — the
-                // previous behaviour — silently routes boolean operations
-                // at unrelated objects in the model and corrupts results.
-                //
-                // The correct path is for callers that need positional /
-                // selection-aware resolution to first call the
-                // scene-aware command parser (`ai-integration::commands::
-                // parser`) which has access to `SessionState::history`,
-                // or to send canonical UUIDs in the request body. Until
-                // then, fail loudly when no explicit UUIDs are present.
-                tracing::warn!(
-                    command_text = command_text,
-                    "Boolean command lacks two canonical UUIDs; positional/selection \
-                     references are not resolvable from this endpoint"
-                );
-                Err(StatusCode::BAD_REQUEST)
-            };
-
-        let (object_a, object_b) = extract_object_references(command_text).map_err(|_| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Failed to extract object references",
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })?;
-        return Ok(shared_types::geometry_commands::Command::BooleanUnion {
-            object_a: shared_types::GeometryId(object_a),
-            object_b: shared_types::GeometryId(object_b),
-        });
-    } else if lower.contains("intersect") || lower.contains("intersection") {
-        // Define extract_object_references closure for intersection
-        let extract_object_references =
-            |command_text: &str| -> Result<(uuid::Uuid, uuid::Uuid), StatusCode> {
-                // Look for explicit object IDs (UUIDs)
-                let uuid_pattern = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
-                if let Ok(uuid_regex) = regex::Regex::new(uuid_pattern) {
-                    let matches: Vec<_> = uuid_regex.find_iter(command_text).collect();
-                    if matches.len() >= 2 {
-                        if let (Ok(uuid_a), Ok(uuid_b)) = (
-                            uuid::Uuid::parse_str(matches[0].as_str()),
-                            uuid::Uuid::parse_str(matches[1].as_str()),
-                        ) {
-                            return Ok((uuid_a, uuid_b));
-                        }
-                    }
-                }
-
-                // No anaphoric/positional fallback at this layer — see the
-                // BooleanUnion branch above for the rationale. Fail loudly
-                // rather than fabricating sentinel UUIDs that silently
-                // misroute the operation.
-                tracing::warn!(
-                    command_text = command_text,
-                    "Intersection command lacks two canonical UUIDs; \
-                     positional/selection references are not resolvable from this endpoint"
-                );
-                Err(StatusCode::BAD_REQUEST)
-            };
-
-        let (object_a, object_b) = extract_object_references(command_text).map_err(|_| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Failed to extract object references",
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })?;
-        return Ok(
-            shared_types::geometry_commands::Command::BooleanIntersection {
-                object_a: shared_types::GeometryId(object_a),
-                object_b: shared_types::GeometryId(object_b),
-            },
-        );
-    } else if lower.contains("subtract") || lower.contains("difference") || lower.contains("cut") {
-        // Define extract_object_references closure for difference
-        let extract_object_references =
-            |command_text: &str| -> Result<(uuid::Uuid, uuid::Uuid), StatusCode> {
-                // Look for explicit object IDs (UUIDs)
-                let uuid_pattern = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
-                if let Ok(uuid_regex) = regex::Regex::new(uuid_pattern) {
-                    let matches: Vec<_> = uuid_regex.find_iter(command_text).collect();
-                    if matches.len() >= 2 {
-                        if let (Ok(uuid_a), Ok(uuid_b)) = (
-                            uuid::Uuid::parse_str(matches[0].as_str()),
-                            uuid::Uuid::parse_str(matches[1].as_str()),
-                        ) {
-                            return Ok((uuid_a, uuid_b));
-                        }
-                    }
-                }
-
-                // No anaphoric/positional fallback at this layer — see the
-                // BooleanUnion branch above for the rationale. Fail loudly
-                // rather than fabricating sentinel UUIDs that silently
-                // misroute the operation.
-                tracing::warn!(
-                    command_text = command_text,
-                    "Difference command lacks two canonical UUIDs; \
-                     positional/selection references are not resolvable from this endpoint"
-                );
-                Err(StatusCode::BAD_REQUEST)
-            };
-
-        let (object_a, object_b) = extract_object_references(command_text).map_err(|_| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Failed to extract object references",
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })?;
-        return Ok(
-            shared_types::geometry_commands::Command::BooleanDifference {
-                object_a: shared_types::GeometryId(object_a),
-                object_b: shared_types::GeometryId(object_b),
-            },
-        );
-    }
-
-    // Other operations require object context or don't exist in the Command enum
-
-    // Default to creating a box if command is unclear
-    Ok(shared_types::geometry_commands::Command::CreateBox {
-        width: 10.0,
-        height: 10.0,
-        depth: 10.0,
-    })
-}
-
-/// Extract dimensions from text
-fn extract_dimensions_from_text(
-    text: &str,
-    count: usize,
-) -> Result<Vec<f64>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut dimensions = Vec::new();
-    let words: Vec<&str> = text.split_whitespace().collect();
-
-    for i in 0..words.len() {
-        if let Ok(num) = words[i].parse::<f64>() {
-            dimensions.push(num);
-            if dimensions.len() == count {
-                break;
-            }
-        }
-    }
-
-    if dimensions.is_empty() {
-        // Use default dimensions
-        for _ in 0..count {
-            dimensions.push(10.0);
-        }
-    }
-
-    Ok(dimensions)
-}
-
-/// Extract single dimension with keyword
-fn extract_single_dimension(text: &str, keyword: &str) -> Option<f64> {
-    let lower = text.to_lowercase();
-    let words: Vec<&str> = text.split_whitespace().collect();
-
-    for i in 0..words.len() {
-        if words[i].to_lowercase().contains(keyword) {
-            // Check next word for number
-            if i + 1 < words.len() {
-                if let Ok(num) = words[i + 1].parse::<f64>() {
-                    return Some(num);
-                }
-            }
-            // Check for pattern like "radius=5" or "radius:5"
-            if let Some(pos) = words[i].find(['=', ':']) {
-                if let Ok(num) = words[i][pos + 1..].parse::<f64>() {
-                    return Some(num);
-                }
-            }
-        }
-    }
-
-    // Try to find any number in the text
-    for word in words {
-        if let Ok(num) = word.parse::<f64>() {
-            return Some(num);
-        }
-    }
-
-    None
-}
 
 // AUDIT-M6: legacy keyword-scraping AI command parsers removed
 // (extract_coordinates_from_text, extract_intent_from_command,
@@ -8273,314 +7989,6 @@ async fn rename_part_by_uuid(
         "solid_id": solid_id,
         "name":     name,
     })))
-}
-
-async fn process_enhanced_ai_command(
-    Extension(auth_info): Extension<auth_middleware::AuthInfo>,
-    State(state): State<AppState>,
-    Json(payload): Json<EnhancedAICommandRequest>,
-) -> Result<Json<serde_json::Value>, axum::response::Response> {
-    use axum::response::IntoResponse;
-
-    // Refuse loudly if no LLM key was configured at startup. Returning
-    // a structured 503 (vs. silently invoking a mock) makes the
-    // misconfiguration visible to operators and to agents.
-    if !state.ai_configured.load(Ordering::SeqCst) {
-        return Err(crate::error_catalog::ApiError::ai_not_configured().into_response());
-    }
-
-    // Check permissions
-    if !auth_info.permissions.contains(&Permission::CreateGeometry) {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
-
-    let start = std::time::Instant::now();
-
-    // Check cache if requested
-    let use_cache = payload.use_cache.unwrap_or(true);
-    let cache_key = format!("ai_command_{}", payload.command);
-
-    if use_cache {
-        if let Some(cached_result) = state.cache_manager.get_command_result(&cache_key).await {
-            return Ok(Json(serde_json::json!({
-                "success": true,
-                "cached": true,
-                "result": cached_result,
-                "execution_time_ms": start.elapsed().as_millis()
-            })));
-        }
-    }
-
-    // Process AI command
-    let ai_result = if let Some(session_id) = &payload.session_id {
-        // Use session-aware processing
-        // Create a temporary auth token for the session
-        let auth_token = format!("session_{}", session_id);
-        state
-            .session_aware_ai
-            .process_text_with_session(&auth_token, &payload.command)
-            .await
-    } else {
-        // Parse the command and execute it properly. Surface the parser's
-        // actual rejection reason — `_ => BAD_REQUEST` swallowed the message
-        // and left agents guessing whether the command was malformed,
-        // unsupported, or referred to missing entities.
-        let command = parse_ai_command_to_geometry_command(&payload.command).map_err(|e| {
-            crate::error_catalog::ApiError::new(
-                crate::error_catalog::ErrorCode::InvalidParameter,
-                format!("AI command rejected by parser: {e}"),
-            )
-            .into_response()
-        })?;
-
-        state
-            .command_executor
-            .lock()
-            .await
-            .execute(command)
-            .await
-            .map(|result| ProcessedCommand {
-                original_text: payload.command.clone(),
-                command: ParsedCommand {
-                    original_text: payload.command.clone(),
-                    intent: CommandIntent::CreatePrimitive {
-                        shape: "box".to_string(),
-                    },
-                    parameters: {
-                        let mut params = std::collections::HashMap::new();
-                        params.insert(
-                            "command".to_string(),
-                            serde_json::Value::String(payload.command.clone()),
-                        );
-                        params
-                    },
-                    confidence: calculate_confidence_from_command(&payload.command),
-                    language: "en".to_string(),
-                },
-                result: {
-                    let mut cmd_result = CommandResult::success("Geometry created successfully");
-                    cmd_result.object_id = Some(result);
-                    cmd_result
-                },
-                execution_time_ms: start.elapsed().as_millis() as u64,
-            })
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-    };
-
-    match ai_result {
-        Ok(result) => {
-            // Cache successful result
-            if use_cache {
-                state
-                    .cache_manager
-                    .cache_command_result(&cache_key, &result.result)
-                    .await;
-            }
-
-            Ok(Json(serde_json::json!({
-                "success": true,
-                "cached": false,
-                "result": result,
-                "execution_time_ms": start.elapsed().as_millis(),
-                "session_id": payload.session_id
-            })))
-        }
-        Err(e) => {
-            // Don't dress an execution failure up as a 200 with
-            // `success: false` — agents pattern-match on HTTP status as
-            // their first signal. Surface as a proper structured error so
-            // the client can distinguish "command parsed and executed
-            // successfully but the result was negative" from "the
-            // command never actually ran." Provider/runtime details flow
-            // through the message; the structured `error_code` lets
-            // agents branch without parsing prose.
-            tracing::error!(
-                target: "ai.command",
-                command = %payload.command,
-                error = %e,
-                "AI command processing failed"
-            );
-            Err(crate::error_catalog::ApiError::new(
-                crate::error_catalog::ErrorCode::Internal,
-                format!("AI command execution failed: {e}"),
-            )
-            .into_response())
-        }
-    }
-}
-
-/// Stream an LLM response for an AI command via Server-Sent Events.
-///
-/// Wire protocol — emitted in this order, one SSE event per frame:
-///
-/// * `event: start`     `{"command": "<input>", "session_id": "<id>"}`
-/// * `event: token`     `{"text": "<delta>"}` (repeated, one per LLM delta)
-/// * `event: complete`  `{"text": "<full>", "session_id": "...", "user_id": "..."}`
-///
-/// On failure a single `event: error` frame replaces the token stream
-/// and the connection is closed. If the client disconnects mid-stream
-/// the spawned task notices the closed `mpsc::Sender` and drops the
-/// outstanding LLM read so the upstream HTTP request is cancelled
-/// promptly — no orphaned tokens get billed against the API key.
-///
-/// Replaces the previous fake "Analyzing… / Creating… / Finalizing…"
-/// chunk loop, which was a placeholder for real provider streaming.
-async fn process_ai_command_stream(
-    Extension(auth_info): Extension<auth_middleware::AuthInfo>,
-    State(state): State<AppState>,
-    Json(payload): Json<EnhancedAICommandRequest>,
-) -> Sse<
-    impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
-> {
-    use futures::StreamExt;
-    use tokio_stream::wrappers::ReceiverStream;
-    let (tx, rx) = tokio::sync::mpsc::channel(128);
-
-    // Configuration gate — refuse loudly when no LLM key is set.
-    // SSE doesn't have a clean way to emit an HTTP status alongside
-    // the stream, so we mirror the JSON shape of `ApiError` in a
-    // single terminal `event: error` frame and close. Agents already
-    // pattern-match on `error_code`; the wire shape matches what
-    // POST /api/ai/command would have returned as a 503.
-    if !state.ai_configured.load(Ordering::SeqCst) {
-        let payload = serde_json::to_value(&crate::error_catalog::ApiError::ai_not_configured())
-            .unwrap_or_else(|_| {
-                serde_json::json!({
-                    "success": false,
-                    "error_code": "ai_not_configured",
-                    "error": "AI provider not configured",
-                    "retryable": false,
-                })
-            });
-        tokio::spawn(async move {
-            let _ = tx
-                .send(Ok(axum::response::sse::Event::default()
-                    .event("error")
-                    .data(payload.to_string())))
-                .await;
-        });
-        return Sse::new(ReceiverStream::new(rx));
-    }
-
-    // Permission gate — emit a single error frame and close.
-    if !auth_info.permissions.contains(&Permission::CreateGeometry) {
-        tokio::spawn(async move {
-            let _ = tx
-                .send(Ok(axum::response::sse::Event::default()
-                    .event("error")
-                    .data(
-                        serde_json::json!({
-                            "error": "Permission denied",
-                            "code": "FORBIDDEN"
-                        })
-                        .to_string(),
-                    )))
-                .await;
-        });
-        return Sse::new(ReceiverStream::new(rx));
-    }
-
-    let session_id = payload.session_id.clone().unwrap_or_default();
-    let command = payload.command.clone();
-    let user_id = auth_info.user_id.clone();
-    let provider_manager = state.provider_manager.clone();
-
-    tokio::spawn(async move {
-        // Frame 1: start event so the client knows the stream is live
-        // before any tokens have arrived (LLM cold-start can be ~500ms).
-        let _ = tx
-            .send(Ok(axum::response::sse::Event::default()
-                .event("start")
-                .data(
-                    serde_json::json!({
-                        "command": command,
-                        "session_id": session_id,
-                    })
-                    .to_string(),
-                )))
-            .await;
-
-        // Open the upstream stream. We hold the provider-manager lock
-        // only across this single network round-trip; once we have the
-        // owned stream object we drop the guard so concurrent AI
-        // commands aren't blocked behind us.
-        let stream_result = {
-            let mgr = provider_manager.lock().await;
-            match mgr.llm() {
-                Ok(provider) => provider.generate_stream(&command, 1024).await,
-                Err(e) => Err(e),
-            }
-        };
-
-        let mut stream = match stream_result {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = tx
-                    .send(Ok(axum::response::sse::Event::default()
-                        .event("error")
-                        .data(
-                            serde_json::json!({
-                                "error": e.to_string(),
-                                "stage": "open_stream",
-                            })
-                            .to_string(),
-                        )))
-                    .await;
-                return;
-            }
-        };
-
-        // Forward deltas verbatim. We accumulate the full text so the
-        // `complete` frame carries the whole response in one place for
-        // clients that prefer post-hoc consumption (e.g. tests).
-        let mut full = String::new();
-        while let Some(delta) = stream.next().await {
-            match delta {
-                Ok(text) => {
-                    full.push_str(&text);
-                    let send = tx
-                        .send(Ok(axum::response::sse::Event::default()
-                            .event("token")
-                            .data(serde_json::json!({ "text": text }).to_string())))
-                        .await;
-                    if send.is_err() {
-                        // Client hung up — drop the stream so the
-                        // upstream HTTP connection is cancelled.
-                        return;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(Ok(axum::response::sse::Event::default()
-                            .event("error")
-                            .data(
-                                serde_json::json!({
-                                    "error": e.to_string(),
-                                    "stage": "stream",
-                                })
-                                .to_string(),
-                            )))
-                        .await;
-                    return;
-                }
-            }
-        }
-
-        let _ = tx
-            .send(Ok(axum::response::sse::Event::default()
-                .event("complete")
-                .data(
-                    serde_json::json!({
-                        "text": full,
-                        "session_id": session_id,
-                        "user_id": user_id,
-                    })
-                    .to_string(),
-                )))
-            .await;
-    });
-
-    Sse::new(ReceiverStream::new(rx))
 }
 
 // Session lifecycle handlers (real implementations follow).
@@ -9517,10 +8925,8 @@ async fn enhanced_health(State(state): State<AppState>) -> Json<serde_json::Valu
 ///
 /// Returns `status: "operational"` only if a real LLM provider key was
 /// configured at server start. When `ai_configured` is false the
-/// endpoint reports `status: "not_configured"` plus the same
-/// remediation hint that `/api/ai/command` returns in its 503 body, so
-/// agents can branch their behaviour off this single GET without
-/// having to first issue a failing POST.
+/// endpoint reports `status: "not_configured"` plus a remediation
+/// hint, so agents can branch their behaviour off this single GET.
 async fn get_ai_status(State(state): State<AppState>) -> Json<serde_json::Value> {
     if !state.ai_configured.load(Ordering::SeqCst) {
         return Json(serde_json::json!({
@@ -10532,14 +9938,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Policy: API-only providers (Claude/OpenAI). Local-model runtimes are
     // not permitted.
     //
-    // Failure mode: if no provider key is set at server start the AI
-    // routes refuse to serve traffic — see `AppState.ai_configured`
-    // and the gate at the top of `process_enhanced_ai_command` /
-    // `process_ai_command_stream`. We deliberately DO NOT register
+    // Failure mode: if no provider key is set at server start,
+    // `GET /api/ai/status` reports `not_configured` — see
+    // `AppState.ai_configured`. We deliberately DO NOT register
     // `MockLLMProvider` as the active LLM in production: silent mock
-    // responses would make `/api/ai/command` look like it works while
+    // responses would make the AI surface look like it works while
     // returning placeholder text, which is worse than failing loudly
-    // with `503 ai_not_configured`. The mock provider stays available
+    // with `ai_not_configured`. The mock provider stays available
     // in the codebase for in-process tests that construct their own
     // `ProviderManager` directly.
     // `ai_provider_manager` was already constructed above, ahead of the
@@ -10604,25 +10009,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ai_configured = Arc::new(AtomicBool::new(ai_configured));
 
-    // Bind the AI command executor to the same kernel `model` that REST and
-    // WebSocket handlers mutate. Previously each `CommandExecutor::new()`
-    // instantiated its own isolated `BRepModel`, so AI-issued commands and
-    // direct API commands operated on disjoint kernels and agents could
-    // never observe a coherent world.
-    let command_executor = Arc::new(Mutex::new(CommandExecutor::with_model(model.clone())));
     let provider_manager_arc = Arc::new(Mutex::new(provider_manager));
-    let ai_processor = Arc::new(Mutex::new(AIProcessor::new(
-        provider_manager_arc.clone(),
-        command_executor.clone(),
-    )));
-
-    let session_aware_config = SessionAwareConfig::default();
-    let session_aware_ai = Arc::new(SessionAwareAIProcessor::new(
-        provider_manager_arc.clone(),
-        command_executor.clone(),
-        session_manager.clone(),
-        session_aware_config,
-    ));
 
     // Initialize timeline components
     let timeline_config = timeline_engine::TimelineConfig::default();
@@ -10679,15 +10066,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // stored files; this process is the one that holds the store.
     import_blobs::install();
 
-    // Initialize full integration executor (needs timeline and export engine)
-    let full_integration_executor = Arc::new(FullIntegrationExecutor::new(
-        model.clone(),
-        export_engine.clone(),
-        session_manager.clone(),
-        timeline.clone(),
-        ai_integration::full_integration_executor::FullIntegrationConfig::default(),
-    ));
-
     // Vision pipeline not yet implemented
 
     // Create application state
@@ -10708,10 +10086,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         solid_profiles: Arc::new(DashMap::new()),
         sim_sessions: Arc::new(DashMap::new()),
         lens: lens_routes::LensStore::default(),
-        ai_processor,
-        session_aware_ai,
-        full_integration_executor,
-        command_executor,
         provider_manager: provider_manager_arc.clone(),
         ai_configured,
         ai_provider_manager,
@@ -10950,8 +10324,6 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/ws", get(protocol::message_handlers::websocket_handler))
         // AI endpoints
         .route("/api/ai/status", get(get_ai_status))
-        .route("/api/ai/command", post(process_enhanced_ai_command))
-        .route("/api/ai/command/stream", post(process_ai_command_stream))
         // AI provider connection dialog. Gated end-to-end (including the
         // GET) on `Permission::ModifySettings` — the response surfaces
         // CLI sign-in state and the resolution/shadow chain, which is
@@ -11773,6 +11145,9 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/parts",
             post(part_mgr::create_part).get(part_mgr::list_parts),
         )
+        // The light id lookup: {part_id, object_uuid, name, alive} without
+        // building the scene snapshot (speed round, 2026-12-06).
+        .route("/api/parts/resolve", get(part_mgr::resolve_part_ref))
         .route(
             "/api/parts/{id}",
             get(part_mgr::get_part)

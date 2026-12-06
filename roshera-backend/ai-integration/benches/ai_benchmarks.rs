@@ -1,15 +1,11 @@
 use ai_integration::providers::{ASRProvider, AudioFormat, LLMProvider, TTSProvider};
-use ai_integration::{AIProcessor, ProviderManager};
 /// Benchmarks for AI operations
 ///
 /// Performance targets:
 /// - ASR: < 500ms for 5s audio
 /// - LLM: < 100ms for command parsing
 /// - TTS: < 200ms for typical response
-/// - End-to-end: < 600ms
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Create test audio samples of different lengths
 fn create_audio_samples() -> Vec<(String, Vec<u8>)> {
@@ -110,60 +106,6 @@ fn benchmark_tts(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark end-to-end processing
-fn benchmark_end_to_end(c: &mut Criterion) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-
-    // Setup processor
-    let mut provider_manager = ProviderManager::new();
-    provider_manager.register_asr(
-        "mock".to_string(),
-        Box::new(ai_integration::providers::mock::MockASRProvider::new()),
-    );
-    provider_manager.register_llm(
-        "mock".to_string(),
-        Box::new(ai_integration::providers::mock::MockLLMProvider::new()),
-    );
-    provider_manager.set_active("mock".to_string(), "mock".to_string(), None);
-
-    let provider_manager = Arc::new(Mutex::new(provider_manager));
-    let executor = Arc::new(Mutex::new(ai_integration::executor::CommandExecutor::new()));
-
-    let processor = Arc::new(AIProcessor::new(provider_manager, executor));
-
-    let test_cases = vec![
-        ("text_only", None, Some("create a sphere with radius 5")),
-        ("voice_only", Some(vec![0u8; 16000 * 2 * 3]), None), // 3s audio
-    ];
-
-    let mut group = c.benchmark_group("end_to_end");
-
-    for (name, audio, text) in test_cases {
-        group.bench_function(name, |b| {
-            let audio_clone = audio.clone();
-            let text_clone = text.clone();
-            let processor_clone = processor.clone();
-            b.to_async(&runtime).iter(|| async {
-                if let Some(audio_data) = &audio_clone {
-                    processor_clone
-                        .process_voice(black_box(audio_data), AudioFormat::Raw16kHz)
-                        .await
-                        .unwrap()
-                } else if let Some(text_data) = &text_clone {
-                    processor_clone
-                        .process_text(black_box(text_data))
-                        .await
-                        .unwrap()
-                } else {
-                    panic!("No input provided");
-                }
-            });
-        });
-    }
-
-    group.finish();
-}
-
 /// Benchmark memory usage patterns
 fn benchmark_memory(c: &mut Criterion) {
     let mut group = c.benchmark_group("memory");
@@ -185,7 +127,6 @@ criterion_group!(
     benchmark_asr,
     benchmark_llm,
     benchmark_tts,
-    benchmark_end_to_end,
     benchmark_memory
 );
 criterion_main!(benches);

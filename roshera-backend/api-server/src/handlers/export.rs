@@ -210,6 +210,7 @@ pub(crate) fn refuse_empty_tessellation(index_count: usize) -> Result<(), Export
 
 pub async fn export_mesh(
     State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
     Json(request): Json<ExportRequest>,
 ) -> Result<Json<ExportResponse>, Response> {
     let start = Instant::now();
@@ -268,7 +269,9 @@ pub async fn export_mesh(
     // Hold a read guard for the duration of the export — both the
     // tessellation pass below and (later) the ROS/STEP exporters need
     // a stable kernel snapshot.
-    let model = state.model.read().await;
+    // The PART-SCOPED model (`X-Roshera-Part-Id`), never the legacy
+    // singleton: a pinned part exports its own solids (A4, 2026-12-06).
+    let model = model_handle.read().await;
 
     // Resolve which kernel solid_ids to export. Three input shapes:
     // * empty list  → every reachable solid

@@ -16,25 +16,16 @@ pub mod audio_processor_advanced;
 pub mod audio_processor_simple;
 pub mod commands;
 pub mod context_builder;
-pub mod executor;
-pub mod full_integration_executor;
 pub mod parser;
-pub mod processor;
 pub mod providers;
-pub mod session_aware_processor;
 pub mod smart_router;
-pub mod timeline_aware_executor;
 pub mod tool_dispatch;
 pub mod translator;
 pub mod universal_endpoint;
 
 pub use commands::{Operation, VoiceCommand};
 pub use context_builder::{ContextBuilder, RichAIContext, SceneAnalysis, UserContext};
-pub use full_integration_executor::{FullIntegrationConfig, FullIntegrationExecutor};
-pub use processor::*;
 pub use providers::{ASRProvider, LLMProvider, ProviderManager, TTSProvider};
-pub use session_aware_processor::{AIAuthContext, SessionAwareAIProcessor, SessionAwareConfig};
-pub use timeline_aware_executor::{AISuggestion, TimelineAwareExecutor, TimelineConfig};
 
 // Vision pipeline types
 pub use smart_router::{SmartRouter, SmartRouterConfig, SmartRouterError};

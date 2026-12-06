@@ -192,9 +192,8 @@ pub const PROVIDER_ALLOWLIST: &[AllowlistedProvider] = &[
                          Rust implementation, not a declarative JSON definition \
                          — `crates/goose/src/providers/openai_def.rs`) — see \
                          xai's entry for the repin mechanism, identical here. \
-                         REST routes (/api/ai/command) still have no native \
-                         Roshera LLMProvider for OpenAI and stay unavailable \
-                         through this key — that gap is unchanged by this repin. \
+                         Roshera has no native LLMProvider for OpenAI, so \
+                         this key reaches the agent and nothing else. \
                          The key is accepted unverified; an invalid key surfaces \
                          at first use. Because goose implements this provider \
                          natively rather than declaratively, model discovery \
@@ -233,11 +232,9 @@ pub const PROVIDER_ALLOWLIST: &[AllowlistedProvider] = &[
                      native `xai` provider (`repin_goose_to_declarative_provider`) \
                      — the same env-var-first credential resolution that \
                      already makes a bare ANTHROPIC_API_KEY work for goose's \
-                     anthropic default, generalized. REST routes \
-                     (/api/ai/command) have no native Roshera LLMProvider for \
-                     xAI and stay unavailable through this key — same \
-                     REST/agent split already documented on anthropic's \
-                     subscription_cli entry. The key itself is accepted \
+                     anthropic default, generalized. Roshera has no native \
+                     LLMProvider for xAI, so this key reaches the agent and \
+                     nothing else. The key itself is accepted \
                      unverified (no vetted synchronous credential-check \
                      client for xAI exists in this build); an invalid key \
                      surfaces at first use, not at save time.",
@@ -256,9 +253,9 @@ pub const PROVIDER_ALLOWLIST: &[AllowlistedProvider] = &[
                      (MISTRAL_API_KEY). Wires the agent (/acp) surface only, \
                      via goose's bundled `mistral` declarative provider — see \
                      xai's entry above for the exact repin mechanism, \
-                     identical here. REST routes (/api/ai/command) have no \
-                     native Roshera LLMProvider for Mistral and stay \
-                     unavailable through this key. The key is accepted \
+                     identical here. Roshera has no native LLMProvider for \
+                     Mistral, so this key reaches the agent and nothing \
+                     else. The key is accepted \
                      unverified; an invalid key surfaces at first use.",
         }],
     },
@@ -277,9 +274,9 @@ pub const PROVIDER_ALLOWLIST: &[AllowlistedProvider] = &[
                      via goose's native `openrouter` provider; see xai's entry \
                      for the repin mechanism, identical here. The caller must \
                      name a model (no default — the catalogue changes daily). \
-                     REST routes (/api/ai/command) have no native Roshera \
-                     LLMProvider for OpenRouter and stay unavailable through \
-                     this key. The key is accepted unverified; an invalid key \
+                     Roshera has no native LLMProvider for OpenRouter, so \
+                     this key reaches the agent and nothing else. The key is \
+                     accepted unverified; an invalid key \
                      surfaces at first use.",
         }],
     },
@@ -303,9 +300,9 @@ pub const PROVIDER_ALLOWLIST: &[AllowlistedProvider] = &[
                      xai's entry for the repin mechanism, identical here. \
                      Because it has a declarative JSON definition (unlike \
                      openai/xai's native Rust providers), model discovery CAN \
-                     resolve a base URL for it. REST routes (/api/ai/command) \
-                     have no native Roshera LLMProvider for DeepSeek and stay \
-                     unavailable through this key. The key is accepted \
+                     resolve a base URL for it. Roshera has no native \
+                     LLMProvider for DeepSeek, so this key reaches the agent \
+                     and nothing else. The key is accepted \
                      unverified; an invalid key surfaces at first use. Its \
                      default model is `None` here: the bundled JSON lists \
                      `deepseek-v4-flash`/`deepseek-v4-pro`, but querying that \
@@ -556,9 +553,7 @@ mod tests {
         // ANTHROPIC_API_KEY-env-var-first mechanism that already served
         // anthropic to any goose provider that resolves its credential
         // the same way. These five wire the /acp agent surface only —
-        // REST (/api/ai/command) has no native Roshera LLMProvider for
-        // any of them, same split already true of anthropic's
-        // subscription_cli entry above.
+        // Roshera has no native LLMProvider for any of them.
         ("xai", CredentialMode::ApiKey),
         ("mistral", CredentialMode::ApiKey),
         // openai resolves through goose's own NATIVE OpenAI provider (Rust,

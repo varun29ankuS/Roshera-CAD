@@ -274,17 +274,15 @@ pub async fn put_provider(
                 .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
 
             let repin_note = if provider == "anthropic" {
-                // Roshera's own native ClaudeProvider serves BOTH the
-                // REST `/api/ai/command` surface and (via the same
-                // ANTHROPIC_API_KEY goose's hardcoded default already
-                // reads) the /acp agent surface — no explicit goose
-                // repin needed, exactly as before this change.
+                // Roshera's own native ClaudeProvider is registered (it is
+                // what `GET /api/ai/status` reports), and the /acp agent
+                // surface reads the same ANTHROPIC_API_KEY through goose's
+                // hardcoded default — no explicit goose repin needed.
                 register_claude_credential(&state, ClaudeCredential::ApiKey(key)).await;
                 state.ai_configured.store(true, Ordering::SeqCst);
                 None
             } else {
-                // No Roshera-native LLMProvider exists for these vendors
-                // — /api/ai/command stays unavailable through this key.
+                // No Roshera-native LLMProvider exists for these vendors.
                 // Only the /acp agent surface is wired, via goose's own
                 // provider for this vendor.
                 ai_provider_config::repin_goose_to_declarative_provider(
@@ -295,9 +293,9 @@ pub async fn put_provider(
                 .map_err(|e| ApiError::new(ErrorCode::Internal, e))?;
                 Some(format!(
                     "this wires the agent (/acp) surface only, via goose's own \
-                     provider for '{provider}'. REST routes (/api/ai/command) \
-                     have no native Roshera provider for this vendor and remain \
-                     unavailable through this key."
+                     provider for '{provider}'. Roshera has no native provider \
+                     for this vendor, so the key reaches the agent and nothing \
+                     else."
                 ))
             };
 
@@ -466,10 +464,10 @@ pub async fn put_provider(
                 },
                 "acl": acl,
                 "note": "this wires the agent (/acp) surface via the Claude \
-                         Code CLI. REST routes (/api/ai/command) still need \
-                         an api_key or oauth_profile credential — their \
-                         tool_use protocol isn't carried over the CLI \
-                         transport.",
+                         Code CLI. It registers no REST-usable provider: \
+                         GET /api/ai/status reports one only for an api_key \
+                         or oauth_profile credential, whose tool_use protocol \
+                         the CLI transport does not carry.",
             })))
         }
     }

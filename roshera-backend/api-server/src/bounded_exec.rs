@@ -33,21 +33,24 @@
 //!  spawn_blocking:
 //!    ├─ brief blocking_read  ── ModelSnapshot::take + recorder + fingerprint
 //!    ├─ (lock released)
-//!    ├─ restore snapshot into an owned clone, attach the live recorder
-//!    └─ run the kernel op ON THE CLONE                 ← the heavy, unbounded part
+//!    ├─ restore snapshot into an owned clone, attach a SwapGatedRecorder
+//!    ├─ run the kernel op ON THE CLONE                 ← the heavy, unbounded part
+//!    └─ certify the result ON THE CLONE (ResultGate)  ← unsound → refused
 //!  timeout(budget, join):
-//!    ├─ Elapsed ─────────────── OpTimeout (clone + zombie thread discarded)
-//!    ├─ op returned typed err ─ propagate it (live model untouched)
-//!    └─ Ok(value) ───────────── re-acquire write lock, verify unchanged, SWAP
+//!    ├─ Elapsed ─────────────── OpTimeout (clone + zombie thread + held records discarded)
+//!    ├─ op returned typed err ─ propagate it (live model untouched, nothing recorded)
+//!    └─ Ok(value) ───────────── re-acquire write lock, verify unchanged, SWAP,
+//!                               forward the held records under the same guard
 //! ```
 //!
 //! `ModelSnapshot` is the kernel's own deep-copy primitive (the same one
 //! `reconcile_task` and the F2-δ rollback path use); its docs cite "well
 //! under a millisecond and well under 10 MB" for a 10 k-vertex part, so the
 //! per-op clone is negligible for the demo-scale models this protects. The
-//! recorder is re-attached to the clone so a successful op records its
-//! timeline event exactly as an in-place op would; `restore`/swap preserve
-//! the live model's own recorder identity.
+//! clone records into a [`SwapGatedRecorder`] that holds its events until
+//! the swap, so a successful op records exactly as an in-place op would and
+//! an abandoned or refused one records nothing; the live recorder is
+//! re-attached to the clone before it becomes the live model.
 //!
 //! # Honest residuals
 //!
@@ -67,14 +70,19 @@
 //!   cardinality and mints no id (e.g. a bare transform); such an interleave
 //!   would be lost on swap. Documented, not defended, for slice 1.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use geometry_engine::operations::recorder::Origin;
+use geometry_engine::operations::recorder::{
+    OperationRecorder, Origin, RecordedOperation, RecorderError,
+};
+use geometry_engine::primitives::provenance::ValidityCertificate;
 use geometry_engine::primitives::snapshot::ModelSnapshot;
+use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use timeline_engine::recorder_bridge::{
-    IntentContext, AUTHOR_OVERRIDE, DOCUMENT_OVERRIDE, INTENT_OVERRIDE, ORIGIN_OVERRIDE,
+    IntentContext, ACK_UNSOUND_OVERRIDE, AUTHOR_OVERRIDE, DOCUMENT_OVERRIDE, INTENT_OVERRIDE,
+    ORIGIN_OVERRIDE,
 };
 use timeline_engine::Author;
 use tokio::sync::RwLock;
@@ -174,6 +182,269 @@ fn with_request_scope<R>(overrides: RequestScopeOverrides, op: impl FnOnce() -> 
         }),
         None => with_intent(overrides.intent, overrides.origin, overrides.document, op),
     }
+}
+
+/// One record the clone's op emitted, held back until the swap, with the
+/// five provenance task-locals `TimelineRecorder::record` stamps captured
+/// as they were AT RECORD TIME (on the blocking thread, where
+/// [`with_request_scope`] and the handler's own `ACK_UNSOUND_OVERRIDE`
+/// scope are live) so forwarding later, from the request task, stamps
+/// exactly what an in-place record would have.
+struct HeldRecord {
+    operation: RecordedOperation,
+    scope: RequestScopeOverrides,
+    ack_unsound: Option<bool>,
+}
+
+/// The records a clone's op emitted, plus the open `begin_pending` marks.
+#[derive(Default)]
+struct HeldRecords {
+    records: Vec<HeldRecord>,
+    /// Buffer length at each open `begin_pending`; `abort_pending`
+    /// truncates back to its mark, `commit_pending` just pops it.
+    marks: Vec<usize>,
+}
+
+/// The recorder a bounded op's CLONE carries: it HOLDS every record the op
+/// emits and forwards them to the live recorder only from
+/// [`bounded_model_op`]'s success arm, under the swap write guard.
+///
+/// # The defect this closes (A1, 2026-12-06)
+///
+/// The clone used to carry the LIVE recorder itself. A record is emitted
+/// mid-op, on the blocking thread, before the executor knows whether the
+/// op's result will ever reach the live model — so an op that blew its
+/// budget (its zombie thread finishing later on the discarded clone) or
+/// lost the concurrent-write race still put an event on the timeline for
+/// a result the live model never got, and replay diverged from the live
+/// model.
+///
+/// # What is delegated and what is held
+///
+/// - `record` is HELD (with its provenance captured, see [`HeldRecord`]).
+/// - The `begin_pending` / `commit_pending` / `abort_pending` trio is run
+///   LOCALLY on the held buffer, never on the live recorder: the live
+///   `TimelineRecorder`'s staging depth is one counter shared by every
+///   request, and a held record never reaches it until the swap, so its
+///   staging could not discard what it never saw. A local abort truncates
+///   exactly the records its scope emitted.
+/// - `reserve_event_key` and the discard-scope trio are DELEGATED: the
+///   sequence a root persistent-id is seeded from must come from the live
+///   timeline counter, at the moment the id is minted, or replay re-derives
+///   different ids. An abandoned op's reservation becomes a sequence hole,
+///   which the timeline already tolerates (see `begin_discard_scope`).
+pub(crate) struct SwapGatedRecorder {
+    live: Arc<dyn OperationRecorder>,
+    held: Mutex<HeldRecords>,
+}
+
+impl std::fmt::Debug for SwapGatedRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let held = self.lock_held();
+        f.debug_struct("SwapGatedRecorder")
+            .field("live", &self.live)
+            .field("held_records", &held.records.len())
+            .field("open_pending_scopes", &held.marks.len())
+            .finish()
+    }
+}
+
+impl SwapGatedRecorder {
+    fn new(live: Arc<dyn OperationRecorder>) -> Self {
+        Self {
+            live,
+            held: Mutex::new(HeldRecords::default()),
+        }
+    }
+
+    /// Poisoning only means another thread panicked while holding the
+    /// buffer; the `Vec` itself is still structurally sound, so keep it.
+    fn lock_held(&self) -> std::sync::MutexGuard<'_, HeldRecords> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The live recorder this gate holds records for — re-attached to the
+    /// clone before it becomes the live model, so every LATER op records
+    /// straight to the timeline, never into a buffer nobody drains.
+    fn live(&self) -> Arc<dyn OperationRecorder> {
+        Arc::clone(&self.live)
+    }
+
+    /// Forward every held record to the live recorder, in emission order,
+    /// each inside the provenance scopes captured when it was recorded.
+    /// Called ONLY from the swap arm, under the model write guard. Records
+    /// still inside a `begin_pending` scope the op never resolved were never
+    /// committed by it, so they are dropped (and logged), exactly as the
+    /// live recorder would never have forwarded them.
+    fn forward_to_live(&self) {
+        let (records, unresolved) = {
+            let mut held = self.lock_held();
+            let cut = held.marks.first().copied().unwrap_or(held.records.len());
+            let mut records = std::mem::take(&mut held.records);
+            let unresolved = records.split_off(cut.min(records.len()));
+            held.marks.clear();
+            (records, unresolved)
+        };
+        if !unresolved.is_empty() {
+            tracing::warn!(
+                dropped = unresolved.len(),
+                "bounded op left a pending recording scope open; its records were never \
+                 committed and are not forwarded"
+            );
+        }
+        for HeldRecord {
+            operation,
+            scope,
+            ack_unsound,
+        } in records
+        {
+            let kind = operation.kind.clone();
+            let live = &self.live;
+            let outcome = with_request_scope(scope, || match ack_unsound {
+                Some(ack) => ACK_UNSOUND_OVERRIDE.sync_scope(ack, || live.record(operation)),
+                None => live.record(operation),
+            });
+            if let Err(e) = outcome {
+                // Same posture as `BRepModel::record_operation`: the geometry
+                // op is complete; a recorder failure is logged, never turned
+                // into a geometry failure (the timeline recorder also lists
+                // the loss for the next response to disclose).
+                tracing::warn!(kind = %kind, error = %e, "live recorder rejected a forwarded record");
+            }
+        }
+    }
+}
+
+impl OperationRecorder for SwapGatedRecorder {
+    fn record(&self, operation: RecordedOperation) -> Result<(), RecorderError> {
+        let held = HeldRecord {
+            operation,
+            scope: snapshot_request_scope(),
+            ack_unsound: ACK_UNSOUND_OVERRIDE.try_with(|v| *v).ok(),
+        };
+        self.lock_held().records.push(held);
+        Ok(())
+    }
+
+    fn begin_pending(&self) {
+        let mut held = self.lock_held();
+        let mark = held.records.len();
+        held.marks.push(mark);
+    }
+
+    fn commit_pending(&self) {
+        if self.lock_held().marks.pop().is_none() {
+            tracing::warn!("commit_pending with no open pending scope on a bounded op; ignoring");
+        }
+    }
+
+    fn abort_pending(&self) {
+        let mut held = self.lock_held();
+        match held.marks.pop() {
+            Some(mark) => held.records.truncate(mark),
+            None => {
+                tracing::warn!("abort_pending with no open pending scope on a bounded op; ignoring")
+            }
+        }
+    }
+
+    fn begin_discard_scope(&self) {
+        self.live.begin_discard_scope();
+    }
+
+    fn end_discard_scope(&self) {
+        self.live.end_discard_scope();
+    }
+
+    fn records_are_discarded(&self) -> bool {
+        self.live.records_are_discarded()
+    }
+
+    fn reserve_event_key(&self) -> Option<String> {
+        self.live.reserve_event_key()
+    }
+}
+
+/// The certificate gate a bounded op's RESULT must pass before it may be
+/// swapped into the live model (A2, 2026-12-06).
+///
+/// Before this, the boolean route swapped its result in first and certified
+/// it afterwards, so an unsound result was already live — and recorded —
+/// by the time the response said `sound: false`. Now the full certificate
+/// runs on the CLONE, off the write lock, and an unsound result is refused
+/// with [`ApiError::unsound_result`] and never swapped (nor recorded: its
+/// held records die with the clone). The certificate is memoised on the
+/// solid, and the solid moves into the live model with the swap, so the
+/// response's own certification afterwards is a cache hit.
+pub struct ResultGate<T> {
+    operation: &'static str,
+    acknowledge_unsound: bool,
+    result_solids: fn(&T) -> Vec<SolidId>,
+}
+
+impl<T> ResultGate<T> {
+    /// Certify every solid `result_solids` names in the op's value; refuse
+    /// the swap on any unsound one unless the caller acknowledged it.
+    pub fn certify(
+        operation: &'static str,
+        acknowledge_unsound: bool,
+        result_solids: fn(&T) -> Vec<SolidId>,
+    ) -> Self {
+        Self {
+            operation,
+            acknowledge_unsound,
+            result_solids,
+        }
+    }
+
+    /// Run the gate on the clone. `acknowledge_unsound` skips it entirely:
+    /// the caller has said an unsound result is deliberate, and the
+    /// response will still carry the full verdict.
+    fn check(&self, model: &mut BRepModel, value: &T) -> Result<(), ApiError> {
+        if self.acknowledge_unsound {
+            return Ok(());
+        }
+        for solid_id in (self.result_solids)(value) {
+            let cert = model.certify_solid(solid_id);
+            if !cert.is_sound() {
+                return Err(ApiError::unsound_result(
+                    self.operation,
+                    solid_id,
+                    &failing_checks(&cert),
+                    crate::certificate_json(&cert),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The names of the [`ValidityCertificate::is_sound`] conjuncts that fail,
+/// in that function's order, under the keys `certificate_json` uses.
+pub(crate) fn failing_checks(cert: &ValidityCertificate) -> Vec<&'static str> {
+    let checks = [
+        ("brep_valid", cert.brep_valid),
+        ("watertight", cert.watertight),
+        ("manifold", cert.manifold),
+        ("oriented", cert.oriented),
+        ("shells_outward", cert.shells_outward),
+        ("self_intersection_free", cert.self_intersection_free),
+        (
+            "construction_consistent",
+            cert.construction_consistent.is_sound(),
+        ),
+        ("eyes_consistent", cert.eyes_consistent.is_sound()),
+        ("tessellation_clean", cert.tessellation.clean),
+        ("mesh_quality_clean", cert.mesh_quality.clean),
+        ("topology_consistent", cert.topology.consistent.is_sound()),
+    ];
+    checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| *name)
+        .collect()
 }
 
 /// Handle to the model a bounded op runs against — the same
@@ -359,6 +630,7 @@ pub async fn bounded_model_op<T, F, C>(
     class: OpClass,
     budgets: OpBudgets,
     operands: Vec<u32>,
+    gate: ResultGate<T>,
     op: F,
     commit: C,
 ) -> Result<T, ApiError>
@@ -392,15 +664,28 @@ where
                 model_fingerprint(&guard),
             )
         };
-        // Independent owned model; the live recorder is re-attached so a
-        // successful op records its timeline event exactly as in place.
+        // Independent owned model. It carries a SwapGatedRecorder around the
+        // live recorder, never the live recorder itself: the op's records
+        // are held until the swap arm forwards them under the write guard,
+        // so an op that times out or loses the race records nothing (A1).
         let mut clone = BRepModel::new();
         snapshot.restore(&mut clone);
-        clone.attach_recorder(recorder);
+        let gated = recorder.map(|live| Arc::new(SwapGatedRecorder::new(live)));
+        clone.attach_recorder(
+            gated
+                .as_ref()
+                .map(|g| Arc::clone(g) as Arc<dyn OperationRecorder>),
+        );
         // Re-enter the snapshotted scopes HERE, on the thread that actually
         // runs the kernel op — see `with_request_scope`.
-        let outcome = with_request_scope(scope_overrides, || op(&mut clone));
-        (outcome, clone, fingerprint)
+        let outcome = with_request_scope(scope_overrides, || {
+            let value = op(&mut clone)?;
+            // A2: certify the result on the clone, off the write lock; an
+            // unsound result never reaches the swap.
+            gate.check(&mut clone, &value)?;
+            Ok(value)
+        });
+        (outcome, clone, fingerprint, gated)
     });
 
     match tokio::time::timeout(budget, join).await {
@@ -438,11 +723,13 @@ where
         }
         // Op returned a typed error (BooleanDisjoint, kernel_error, …). The
         // clone is dropped; the live model was never touched.
-        Ok(Ok((Err(api_err), _clone, _fp))) => Err(api_err),
+        // Its held records die with the clone's gate.
+        Ok(Ok((Err(api_err), _clone, _fp, _gated))) => Err(api_err),
         // Success. Re-acquire the write lock, verify no concurrent writer
         // changed the live model since the snapshot, then swap the mutated
-        // clone in and run `commit` atomically under the same guard.
-        Ok(Ok((Ok(value), mut clone, fingerprint))) => {
+        // clone in, forward its held records, and run `commit` — all
+        // atomically under the same guard.
+        Ok(Ok((Ok(value), mut clone, fingerprint, gated))) => {
             let mut guard = model_handle.write().await;
             if model_fingerprint(&guard) != fingerprint {
                 tracing::warn!(
@@ -455,10 +742,21 @@ where
                      computed; the change was not applied — retry",
                 ));
             }
-            // O(1) swap: the clone (with the op applied and the same shared
-            // recorder Arc) becomes the live model; the old live model is
-            // dropped. `commit` sees the swapped-in state.
+            // The clone becomes the live model, so it must carry the LIVE
+            // recorder again — a gate left attached would hold every later
+            // op's record in a buffer nobody drains.
+            if let Some(gated) = &gated {
+                clone.attach_recorder(Some(gated.live()));
+            }
+            // O(1) swap: the clone (with the op applied) becomes the live
+            // model; the old live model is dropped. `commit` sees the
+            // swapped-in state.
             std::mem::swap(&mut *guard, &mut clone);
+            // A1: only now, under the swap guard, do the op's records reach
+            // the live timeline.
+            if let Some(gated) = &gated {
+                gated.forward_to_live();
+            }
             commit(&value);
             drop(guard);
             Ok(value)
@@ -467,6 +765,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -581,6 +880,300 @@ mod tests {
                 }
             });
         }
+    }
+
+    // ── A1 / A2 (2026-12-06): a bounded op's records reach the live
+    // recorder only through the swap, and an unsound result never swaps.
+    // Every interleaving below is DRIVEN by channels — the op closure blocks
+    // until the test releases it — never by sleeping and hoping.
+
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+
+    /// What the live recorder saw, per record: the kind, the ack facet in
+    /// scope when `record` ran, and whether the live model's lock was held
+    /// at that moment (true ⇔ the record arrived under the swap guard).
+    #[derive(Debug, Clone, PartialEq)]
+    struct Seen {
+        kind: String,
+        ack_unsound: Option<bool>,
+        under_swap_guard: bool,
+    }
+
+    #[derive(Debug, Default)]
+    struct LiveCapture {
+        seen: Mutex<Vec<Seen>>,
+        model: OnceLock<ModelHandle>,
+    }
+
+    impl LiveCapture {
+        fn kinds(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|s| s.kind.clone())
+                .collect()
+        }
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+    }
+
+    impl OperationRecorder for LiveCapture {
+        fn record(&self, operation: RecordedOperation) -> Result<(), RecorderError> {
+            let under_swap_guard = self
+                .model
+                .get()
+                .map(|m| m.try_read().is_err())
+                .unwrap_or(false);
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Seen {
+                    kind: operation.kind,
+                    ack_unsound: ACK_UNSOUND_OVERRIDE.try_with(|v| *v).ok(),
+                    under_swap_guard,
+                });
+            Ok(())
+        }
+    }
+
+    fn live_model_with_capture() -> (ModelHandle, Arc<LiveCapture>) {
+        let capture = Arc::new(LiveCapture::default());
+        let mut model = BRepModel::new();
+        model.attach_recorder(Some(capture.clone() as Arc<dyn OperationRecorder>));
+        let handle: ModelHandle = Arc::new(RwLock::new(model));
+        let _ = capture.model.set(Arc::clone(&handle));
+        (handle, capture)
+    }
+
+    fn no_gate() -> ResultGate<()> {
+        ResultGate::certify("test_op", true, |_| Vec::new())
+    }
+
+    fn tight(boolean: Duration) -> OpBudgets {
+        OpBudgets::from_durations(boolean, Duration::from_secs(60), Duration::from_secs(60))
+    }
+
+    /// Wait (off the runtime) for the abandoned op to signal it recorded.
+    async fn await_signal(rx: mpsc::Receiver<()>) {
+        let got = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(60)))
+            .await
+            .unwrap_or(Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(got.is_ok(), "the released op must finish and signal");
+    }
+
+    /// A1, timeout half: the op blows its budget, THEN records on its
+    /// zombie thread. The live timeline must never see that record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_op_records_nothing_on_the_live_timeline() {
+        let (handle, capture) = live_model_with_capture();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let result = bounded_model_op(
+            Arc::clone(&handle),
+            OpClass::Boolean,
+            tight(Duration::from_millis(50)),
+            vec![1, 2],
+            no_gate(),
+            move |model| {
+                let _ = release_rx.recv();
+                model.record_operation(RecordedOperation::new("zombie_boolean"));
+                let _ = done_tx.send(());
+                Ok(())
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(e) if e.code == ErrorCode::OpTimeout),
+            "the op must time out; got {result:?}"
+        );
+        let _ = release_tx.send(());
+        await_signal(done_rx).await;
+        assert!(
+            capture.kinds().is_empty(),
+            "a timed-out op's record reached the live timeline: {:?}",
+            capture.kinds()
+        );
+        // The live model still records straight to its own recorder.
+        handle
+            .read()
+            .await
+            .record_operation(RecordedOperation::new("after"));
+        assert_eq!(capture.kinds(), vec!["after".to_string()]);
+    }
+
+    /// A1, race half: a concurrent write lands while the op computes, the
+    /// swap is refused — and the refused op's record must not be live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_race_refused_op_records_nothing_on_the_live_timeline() {
+        let (handle, capture) = live_model_with_capture();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let op_handle = Arc::clone(&handle);
+        let op = tokio::spawn(async move {
+            bounded_model_op(
+                op_handle,
+                OpClass::Boolean,
+                tight(Duration::from_secs(60)),
+                vec![1, 2],
+                no_gate(),
+                move |model| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    model.record_operation(RecordedOperation::new("raced_boolean"));
+                    Ok(())
+                },
+                |_| {},
+            )
+            .await
+        });
+        await_signal(started_rx).await;
+        // The concurrent writer: moves the fingerprint, records nothing.
+        handle.write().await.root_counter += 1;
+        let _ = release_tx.send(());
+        let result = op
+            .await
+            .unwrap_or_else(|e| Err(ApiError::new(ErrorCode::Internal, e.to_string())));
+        assert!(result.is_err(), "the raced swap must be refused");
+        assert!(
+            capture.kinds().is_empty(),
+            "a race-refused op's record reached the live timeline: {:?}",
+            capture.kinds()
+        );
+    }
+
+    /// A1, success half: exactly one record, forwarded under the swap
+    /// guard, carrying the ack facet the op scoped on its own thread; and
+    /// the live model keeps recording to the live recorder afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swapped_op_forwards_its_record_once_under_the_guard_with_its_facets() {
+        let (handle, capture) = live_model_with_capture();
+        let result = bounded_model_op(
+            Arc::clone(&handle),
+            OpClass::Boolean,
+            tight(Duration::from_secs(60)),
+            vec![1, 2],
+            no_gate(),
+            move |model| {
+                ACK_UNSOUND_OVERRIDE.sync_scope(true, || {
+                    model.record_operation(RecordedOperation::new("swapped_boolean"))
+                });
+                // A rolled-back inner scope must not reach the timeline.
+                if let Some(rec) = model.recorder.clone() {
+                    rec.begin_pending();
+                    model.record_operation(RecordedOperation::new("rolled_back_inner"));
+                    rec.abort_pending();
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .await;
+        assert!(result.is_ok(), "the op must swap; got {result:?}");
+        assert_eq!(
+            capture.seen(),
+            vec![Seen {
+                kind: "swapped_boolean".to_string(),
+                ack_unsound: Some(true),
+                under_swap_guard: true,
+            }],
+            "exactly the committed record, forwarded under the swap guard, facet intact"
+        );
+        handle
+            .read()
+            .await
+            .record_operation(RecordedOperation::new("after"));
+        assert_eq!(
+            capture.kinds(),
+            vec!["swapped_boolean".to_string(), "after".to_string()],
+            "after the swap the live model must record straight to the live recorder"
+        );
+    }
+
+    /// A solid whose full certificate is NOT sound: a valid box whose
+    /// linked construction geometry sits ~1000 units away (the same
+    /// fixture as `router_integration_tests::seed_box_with_drifted_construction`).
+    fn drifted_box(model: &mut BRepModel) -> Result<SolidId, ApiError> {
+        use geometry_engine::math::Point3;
+        use geometry_engine::primitives::provenance::ConstructionGeometry;
+        use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
+        let id = match TopologyBuilder::new(model).create_box_3d(10.0, 10.0, 10.0) {
+            Ok(GeometryId::Solid(id)) => id,
+            other => {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("box fixture did not build a solid: {other:?}"),
+                ))
+            }
+        };
+        let far = Point3::new(1000.0, 1000.0, 1000.0);
+        model.set_solid_construction(
+            id,
+            ConstructionGeometry::new(far, vec![far, Point3::new(1001.0, 1000.0, 1000.0)]),
+        );
+        Ok(id)
+    }
+
+    /// A2: an unsound result is refused with the typed 422 naming the
+    /// failing check, the clone is NOT swapped (the live model has no
+    /// solid) and nothing is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unsound_result_is_refused_and_never_swapped() {
+        let (handle, capture) = live_model_with_capture();
+        let result = bounded_model_op(
+            Arc::clone(&handle),
+            OpClass::Boolean,
+            tight(Duration::from_secs(60)),
+            vec![],
+            ResultGate::certify("boolean", false, |id: &SolidId| vec![*id]),
+            drifted_box,
+            |_| {},
+        )
+        .await;
+        let err = match result {
+            Err(e) => e,
+            Ok(id) => panic!("an unsound result was swapped in as solid {id}"),
+        };
+        assert_eq!(err.code, ErrorCode::ResultInvalid);
+        let details = err.details.clone().unwrap_or_default();
+        assert_eq!(details["gate"], "unsound_result");
+        assert!(
+            details["failing_checks"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c == "construction_consistent")),
+            "the refusal must name the failing check; details = {details}"
+        );
+        assert_eq!(details["certificate"]["sound"], false);
+        assert_eq!(
+            handle.read().await.solids.len(),
+            0,
+            "the live model must be unchanged"
+        );
+        assert!(
+            capture.kinds().is_empty(),
+            "a refused result must record nothing"
+        );
+    }
+
+    /// A2 escape: `acknowledge_unsound` keeps the unsound result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_acknowledged_unsound_result_is_swapped() {
+        let (handle, _capture) = live_model_with_capture();
+        let result = bounded_model_op(
+            Arc::clone(&handle),
+            OpClass::Boolean,
+            tight(Duration::from_secs(60)),
+            vec![],
+            ResultGate::certify("boolean", true, |id: &SolidId| vec![*id]),
+            drifted_box,
+            |_| {},
+        )
+        .await;
+        assert!(result.is_ok(), "acknowledged: must swap; got {result:?}");
+        assert_eq!(handle.read().await.solids.len(), 1);
     }
 
     #[test]

@@ -164,7 +164,8 @@ pub fn export_stl_ascii(mesh: &Mesh, name: &str) -> String {
 ///
 /// Given three vertices of a triangle, calculates the unit normal vector
 /// using the cross product of two edges.
-pub fn calculate_triangle_normal(v0: &[f32; 3], v1: &[f32; 3], v2: &[f32; 3]) -> [f32; 3] {
+#[cfg(test)]
+fn calculate_triangle_normal(v0: &[f32; 3], v1: &[f32; 3], v2: &[f32; 3]) -> [f32; 3] {
     let edge1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
     let edge2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
 

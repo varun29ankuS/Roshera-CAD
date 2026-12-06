@@ -1111,6 +1111,12 @@ async fn gallery_typed_revolves_and_drill_survive_reboot() {
             .as_str()
             .expect("cylinder object.id")
             .to_string();
+        // The drilled nozzle is UNSOUND (kernel certificate: brep_valid,
+        // watertight and topology_consistent fail). Since A2 (2026-12-06)
+        // the boolean refuses such a result unless the caller acknowledges
+        // it — it used to answer 200 and commit the unsound solid. This test
+        // is about replaying the gallery history, so it keeps the drill:
+        // first pin the refusal, then take the documented escape.
         let (s, body) = dispatch(
             &state,
             post(
@@ -1120,9 +1126,27 @@ async fn gallery_typed_revolves_and_drill_survive_reboot() {
         )
         .await;
         assert_eq!(
+            (s, body["error_code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("result_invalid")),
+            "an unsound drill result must be refused without acknowledge_unsound; body = {body}"
+        );
+        let (s, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/boolean",
+                json!({
+                    "operation": "difference",
+                    "object_a": nozzle,
+                    "object_b": drill,
+                    "acknowledge_unsound": true,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
             s,
             StatusCode::OK,
-            "drill boolean must succeed; body = {body}"
+            "the acknowledged drill boolean must succeed; body = {body}"
         );
 
         // Typed revolve #2 (barrel) at an off-origin axis.

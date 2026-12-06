@@ -167,7 +167,6 @@ ai-integration::CollaborativeAction  # class=dead-symbol file=roshera-backend/ai
 ai-integration::ContextAnalyzer  # class=dead-symbol file=roshera-backend/ai-integration/src/commands/parser.rs:99 date=2026-08-10
 ai-integration::ContextualSuggestion  # class=dead-symbol file=roshera-backend/ai-integration/src/context_builder.rs:169 date=2026-08-10
 ai-integration::EndpointCapabilities  # class=dead-symbol file=roshera-backend/ai-integration/src/universal_endpoint.rs:48 date=2026-08-10
-ai-integration::ExecutorError  # class=dead-symbol file=roshera-backend/ai-integration/src/executor.rs:515 date=2026-08-10
 ai-integration::get_command_examples  # class=dead-symbol file=roshera-backend/ai-integration/src/knowledge/roshera_knowledge.rs:75 date=2026-08-10
 ai-integration::get_noise_level  # class=dead-symbol file=roshera-backend/ai-integration/src/audio_processor_advanced.rs:471 date=2026-08-10
 ai-integration::get_speech_probability  # class=dead-symbol file=roshera-backend/ai-integration/src/audio_processor_advanced.rs:476 date=2026-08-10
@@ -191,11 +190,9 @@ ai-integration::TranslationError  # class=dead-symbol file=roshera-backend/ai-in
 ai-integration::UniversalEndpointError  # class=dead-symbol file=roshera-backend/ai-integration/src/providers/universal_endpoint.rs:23 date=2026-08-10
 ai-integration::update_config  # class=dead-symbol file=roshera-backend/ai-integration/src/pipeline/smart_router.rs:308 date=2026-08-10
 ai-integration::UserPreferences  # class=dead-symbol file=roshera-backend/ai-integration/src/context_builder.rs:68 date=2026-08-10
-ai-integration::with_model  # class=dead-symbol file=roshera-backend/ai-integration/src/executor.rs:64 date=2026-08-10
 assembly-engine::assemblable_phase1  # class=dead-symbol file=roshera-backend/assembly-engine/src/report.rs:23 date=2026-08-10
 assembly-engine::mate_violations  # class=dead-symbol file=roshera-backend/assembly-engine/src/solve_input.rs:66 date=2026-08-10
 assembly-engine::MateEnforcement  # class=dead-symbol file=roshera-backend/assembly-engine/src/mate_residual.rs:70 date=2026-08-10
-assembly-engine::MateEnforcementReport  # class=dead-symbol file=roshera-backend/assembly-engine/src/mate_residual.rs:78 date=2026-08-10
 assembly-engine::phase1_report  # class=dead-symbol file=roshera-backend/assembly-engine/src/report.rs:35 date=2026-08-10
 assembly-engine::static_contradictory_pairs  # class=dead-symbol file=roshera-backend/assembly-engine/src/constrainedness.rs:319 date=2026-08-10
 assembly-engine::structural_rank  # class=dead-symbol file=roshera-backend/assembly-engine/src/decompose.rs:131 date=2026-08-10
@@ -206,7 +203,6 @@ export-engine::ADVANCED_FACE_HANDLER  # class=dead-symbol file=roshera-backend/e
 export-engine::AdvancedFaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:892 date=2026-08-10
 export-engine::application_context  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:2002 date=2026-08-10
 export-engine::as_enum  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:179 date=2026-08-10
-export-engine::as_string  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:139 date=2026-08-10
 export-engine::as_typed  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:303 date=2026-08-10
 export-engine::AXIS2_PLACEMENT_3D_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:282 date=2026-08-10
 export-engine::Axis2Placement3DHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:280 date=2026-08-10
@@ -260,17 +256,14 @@ export-engine::OpenShellHandler  # class=dead-symbol file=roshera-backend/export
 export-engine::optimize_for_export  # class=dead-symbol file=roshera-backend/export-engine/src/validation.rs:94 date=2026-08-10
 export-engine::ORIENTED_EDGE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:551 date=2026-08-10
 export-engine::OrientedEdgeHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:549 date=2026-08-10
-export-engine::ParamError  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:27 date=2026-08-10
 export-engine::PLANE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:578 date=2026-08-10
 export-engine::PlaneHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:576 date=2026-08-10
-export-engine::preprocess  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/parser.rs:34 date=2026-08-10
 export-engine::protocol_definition  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:2014 date=2026-08-10
 export-engine::ResolveOutcome  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/resolver.rs:45 date=2026-08-10
 export-engine::RosChunkSummary  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:1125 date=2026-08-10
 export-engine::RosKeyRecoverability  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:1152 date=2026-08-10
 export-engine::RosReplayFailure  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:271 date=2026-08-10
 export-engine::RosReplayStatus  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:290 date=2026-08-10
-export-engine::RosSignatureVerdict  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:191 date=2026-08-10
 export-engine::RosWriteSignature  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:258 date=2026-08-10
 export-engine::schema_name  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:1984 date=2026-08-10
 export-engine::SHAPE_REPRESENTATION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/root.rs:68 date=2026-08-10
@@ -280,7 +273,6 @@ export-engine::SphericalSurfaceHandler  # class=dead-symbol file=roshera-backend
 export-engine::StepApplicationProtocol  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:1959 date=2026-08-10
 export-engine::StepExportOptions  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:1941 date=2026-08-10
 export-engine::StepHeader  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:27 date=2026-08-10
-export-engine::StepId  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:66 date=2026-08-10
 export-engine::StepWriter  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:75 date=2026-08-10
 export-engine::SURFACE_OF_LINEAR_EXTRUSION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/swept.rs:212 date=2026-08-10
 export-engine::SURFACE_OF_REVOLUTION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/swept.rs:84 date=2026-08-10
@@ -322,7 +314,6 @@ ros-format::ai_provenance  # class=dead-symbol file=roshera-backend/ros-format/s
 ros-format::AIProvenanceHeader  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:113 date=2026-08-10
 ros-format::as_u8  # class=dead-symbol file=roshera-backend/ros-format/src/keys.rs:62 date=2026-08-10
 ros-format::AuditContext  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:161 date=2026-08-10
-ros-format::AuditEntry  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:108 date=2026-08-10
 ros-format::AuditEvent  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:14 date=2026-08-10
 ros-format::AuditExport  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:410 date=2026-08-10
 ros-format::AuditFilter  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:170 date=2026-08-10
@@ -352,7 +343,6 @@ ros-format::FileHeaderBuilder  # class=dead-symbol file=roshera-backend/ros-form
 ros-format::FileSignatureMetadata  # class=dead-symbol file=roshera-backend/ros-format/src/signature.rs:28 date=2026-08-10
 ros-format::find_all_by_type  # class=dead-symbol file=roshera-backend/ros-format/src/chunk.rs:459 date=2026-08-10
 ros-format::from_hex  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:194 date=2026-08-10
-ros-format::from_u32  # class=dead-symbol file=roshera-backend/ros-format/src/access.rs:24 date=2026-08-10
 ros-format::generate_chunk_iv  # class=dead-symbol file=roshera-backend/ros-format/src/encryption.rs:304 date=2026-08-10
 ros-format::generate_proof  # class=dead-symbol file=roshera-backend/ros-format/src/merkle.rs:176 date=2026-08-10
 ros-format::get_command  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:495 date=2026-08-10
@@ -400,7 +390,6 @@ ros-format::ROSHERA_MAGIC  # class=dead-symbol file=roshera-backend/ros-format/s
 ros-format::SecureRng  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:100 date=2026-08-10
 ros-format::SecureString  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:75 date=2026-08-10
 ros-format::SecurityAuditLog  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:210 date=2026-08-10
-ros-format::SessionInfo  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:340 date=2026-08-10
 ros-format::sha512  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:29 date=2026-08-10
 ros-format::should_encrypt  # class=dead-symbol file=roshera-backend/ros-format/src/chunk.rs:97 date=2026-08-10
 ros-format::should_track_parameters  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:49 date=2026-08-10
@@ -418,7 +407,6 @@ ros-format::verify_chain  # class=dead-symbol file=roshera-backend/ros-format/sr
 ros-format::verify_signature  # class=dead-symbol file=roshera-backend/ros-format/src/signature.rs:129 date=2026-08-10
 ros-format::with_ai_provenance  # class=dead-symbol file=roshera-backend/ros-format/src/header.rs:160 date=2026-08-10
 ros-format::with_constraint  # class=dead-symbol file=roshera-backend/ros-format/src/access.rs:68 date=2026-08-10
-ros-format::with_context  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:136 date=2026-08-10
 ros-format::with_default_level  # class=dead-symbol file=roshera-backend/ros-format/src/access.rs:198 date=2026-08-10
 ros-format::with_expiration  # class=dead-symbol file=roshera-backend/ros-format/src/access.rs:73 date=2026-08-10
 ros-format::with_feature_flags  # class=dead-symbol file=roshera-backend/ros-format/src/header.rs:616 date=2026-08-10
@@ -430,12 +418,9 @@ ros-format::with_timestamped  # class=dead-symbol file=roshera-backend/ros-forma
 ros-format::xor_bytes  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:181 date=2026-08-10
 session-manager::add_user  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:455 date=2026-08-10
 session-manager::apply_local  # class=dead-symbol file=roshera-backend/session-manager/src/conflict_resolution.rs:346 date=2026-08-10
-session-manager::attach_api_key_store  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:790 date=2026-08-10
-session-manager::auth_manager_arc  # class=dead-symbol file=roshera-backend/session-manager/src/manager.rs:75 date=2026-08-10
 session-manager::CacheEntry  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:20 date=2026-08-10
 session-manager::CacheManagerStats  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:528 date=2026-08-10
 session-manager::can_access_object  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:563 date=2026-08-10
-session-manager::check_permission  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:319 date=2026-08-10
 session-manager::check_rate_limit  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:1243 date=2026-08-10
 session-manager::CollaborationError  # class=dead-symbol file=roshera-backend/session-manager/src/collaboration.rs:173 date=2026-08-10
 session-manager::CollaborationEventType  # class=dead-symbol file=roshera-backend/session-manager/src/collaboration.rs:75 date=2026-08-10
@@ -443,8 +428,6 @@ session-manager::CollaborationTracker  # class=dead-symbol file=roshera-backend/
 session-manager::create_api_key  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:734 date=2026-08-10
 session-manager::create_session_channel  # class=dead-symbol file=roshera-backend/session-manager/src/broadcast.rs:188 date=2026-08-10
 session-manager::create_session_permissions  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:287 date=2026-08-10
-session-manager::DatabaseConfig  # class=dead-symbol file=roshera-backend/session-manager/src/database.rs:83 date=2026-08-10
-session-manager::DatabaseType  # class=dead-symbol file=roshera-backend/session-manager/src/database.rs:74 date=2026-08-10
 session-manager::DeltaStatistics  # class=dead-symbol file=roshera-backend/session-manager/src/delta_manager.rs:24 date=2026-08-10
 session-manager::DeltaType  # class=dead-symbol file=roshera-backend/session-manager/src/delta.rs:17 date=2026-08-10
 session-manager::deny_permission  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:420 date=2026-08-10
@@ -452,8 +435,6 @@ session-manager::enable_2fa  # class=dead-symbol file=roshera-backend/session-ma
 session-manager::geometry_cache_key  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:577 date=2026-08-10
 session-manager::GeometryMetadata  # class=dead-symbol file=roshera-backend/session-manager/src/command_processor.rs:29 date=2026-08-10
 session-manager::get_security_events  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:1156 date=2026-08-10
-session-manager::get_session_users  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:584 date=2026-08-10
-session-manager::grant_permission  # class=dead-symbol file=roshera-backend/session-manager/src/permissions.rs:385 date=2026-08-10
 session-manager::hit_ratio  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:82 date=2026-08-10
 session-manager::is_locked_out  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:1034 date=2026-08-10
 session-manager::object_created  # class=dead-symbol file=roshera-backend/session-manager/src/broadcast.rs:108 date=2026-08-10
@@ -463,9 +444,7 @@ session-manager::ObjectPermissions  # class=dead-symbol file=roshera-backend/ses
 session-manager::ot_engine  # class=dead-symbol file=roshera-backend/session-manager/src/manager.rs:561 date=2026-08-10
 session-manager::overall_hit_ratio  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:551 date=2026-08-10
 session-manager::PasswordRequirements  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:271 date=2026-08-10
-session-manager::permission_manager  # class=dead-symbol file=roshera-backend/session-manager/src/manager.rs:80 date=2026-08-10
 session-manager::PersistenceManager  # class=dead-symbol file=roshera-backend/session-manager/src/persistence.rs:10 date=2026-08-10
-session-manager::PostgresDatabase  # class=dead-symbol file=roshera-backend/session-manager/src/database.rs:367 date=2026-08-10
 session-manager::RateLimit  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:115 date=2026-08-10
 session-manager::record_login_attempt  # class=dead-symbol file=roshera-backend/session-manager/src/auth.rs:988 date=2026-08-10
 session-manager::register_rule  # class=dead-symbol file=roshera-backend/session-manager/src/conflict_resolution.rs:263 date=2026-08-10
@@ -513,7 +492,6 @@ shared-types::CursorTarget  # class=dead-symbol file=roshera-backend/shared-type
 shared-types::CurveParameters  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:577 date=2026-08-10
 shared-types::DisplaySettings  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:307 date=2026-08-10
 shared-types::EnvironmentContext  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:256 date=2026-08-10
-shared-types::ErrorResponse  # class=dead-symbol file=roshera-backend/shared-types/src/api.rs:153 date=2026-08-10
 shared-types::expand_to_include  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:471 date=2026-08-10
 shared-types::GeometryRepresentation  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:200 date=2026-08-10
 shared-types::GeometryStats  # class=dead-symbol file=roshera-backend/shared-types/src/vision.rs:196 date=2026-08-10
@@ -527,7 +505,6 @@ shared-types::get_sketch_plane_mut  # class=dead-symbol file=roshera-backend/sha
 shared-types::GridInfo  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:281 date=2026-08-10
 shared-types::has_valid_mesh_cache  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:237 date=2026-08-10
 shared-types::HealthMetrics  # class=dead-symbol file=roshera-backend/shared-types/src/api.rs:181 date=2026-08-10
-shared-types::HealthResponse  # class=dead-symbol file=roshera-backend/shared-types/src/api.rs:166 date=2026-08-10
 shared-types::invalidate_mesh_cache  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:398 date=2026-08-10
 shared-types::is_analytical  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:359 date=2026-08-10
 shared-types::is_retryable  # class=dead-symbol file=roshera-backend/shared-types/src/error.rs:327 date=2026-08-10
@@ -555,14 +532,12 @@ shared-types::SubElementType  # class=dead-symbol file=roshera-backend/shared-ty
 shared-types::SystemCapabilities  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:225 date=2026-08-10
 shared-types::SystemStatus  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:333 date=2026-08-10
 shared-types::ThermalProperties  # class=dead-symbol file=roshera-backend/shared-types/src/materials.rs:87 date=2026-08-10
-shared-types::to_mm  # class=dead-symbol file=roshera-backend/shared-types/src/session.rs:478 date=2026-08-10
 shared-types::update_activity  # class=dead-symbol file=roshera-backend/shared-types/src/session.rs:425 date=2026-08-10
 shared-types::update_cached_mesh  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:259 date=2026-08-10
 shared-types::UserDisconnection  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:97 date=2026-08-10
 shared-types::UserStatus  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:84 date=2026-08-10
 shared-types::ViewportInfo  # class=dead-symbol file=roshera-backend/shared-types/src/vision.rs:225 date=2026-08-10
 shared-types::VisualProperties  # class=dead-symbol file=roshera-backend/shared-types/src/materials.rs:64 date=2026-08-10
-shared-types::with_request_id  # class=dead-symbol file=roshera-backend/shared-types/src/api.rs:269 date=2026-08-10
 shared-types::with_time  # class=dead-symbol file=roshera-backend/shared-types/src/commands.rs:365 date=2026-08-10
 shared-types::WorkflowContext  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:108 date=2026-08-10
 shared-types::WorkflowHistoryEntry  # class=dead-symbol file=roshera-backend/shared-types/src/system_context.rs:150 date=2026-08-10
@@ -606,8 +581,6 @@ timeline-engine::geometry_id_to_entity_id  # class=dead-symbol file=roshera-back
 timeline-engine::get_active_branches  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:229 date=2026-08-10
 timeline-engine::get_ai_branches  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:245 date=2026-08-10
 timeline-engine::get_all_entities  # class=dead-symbol file=roshera-backend/timeline-engine/src/execution/context.rs:271 date=2026-08-10
-timeline-engine::get_branch_events_map  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline.rs:1737 date=2026-08-10
-timeline-engine::get_branch_head  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline.rs:828 date=2026-08-10
 timeline-engine::get_child_branches  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:237 date=2026-08-10
 timeline-engine::get_current_state  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline_impl.rs:467 date=2026-08-10
 timeline-engine::get_dependencies  # class=dead-symbol file=roshera-backend/timeline-engine/src/dependency_graph.rs:128 date=2026-08-10
@@ -625,14 +598,11 @@ timeline-engine::mark_event_active  # class=dead-symbol file=roshera-backend/tim
 timeline-engine::mark_event_undone  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline_impl.rs:285 date=2026-08-10
 timeline-engine::matrix4_to_array  # class=dead-symbol file=roshera-backend/timeline-engine/src/operations/common.rs:139 date=2026-08-10
 timeline-engine::ModificationType  # class=dead-symbol file=roshera-backend/timeline-engine/src/types.rs:720 date=2026-08-10
-timeline-engine::new_with_sink  # class=dead-symbol file=roshera-backend/timeline-engine/src/recorder_bridge.rs:322 date=2026-08-10
-timeline-engine::next_sequence_number  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline.rs:190 date=2026-08-10
 timeline-engine::operation_cache  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/mod.rs:128 date=2026-08-10
 timeline-engine::operation_key  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/mod.rs:226 date=2026-08-10
 timeline-engine::override_floor  # class=dead-symbol file=roshera-backend/timeline-engine/src/incremental.rs:253 date=2026-08-10
 timeline-engine::parse_ref  # class=dead-symbol file=roshera-backend/timeline-engine/src/kernel_ref.rs:314 date=2026-08-10
 timeline-engine::ParsedRef  # class=dead-symbol file=roshera-backend/timeline-engine/src/kernel_ref.rs:92 date=2026-08-10
-timeline-engine::provenance_path  # class=dead-symbol file=roshera-backend/timeline-engine/src/lineage.rs:409 date=2026-08-10
 timeline-engine::prune_old_branches  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:399 date=2026-08-10
 timeline-engine::put_entity_deps  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/dependency_cache.rs:65 date=2026-08-10
 timeline-engine::RECORDER_CHANNEL_CAPACITY  # class=dead-symbol file=roshera-backend/timeline-engine/src/recorder_bridge.rs:71 date=2026-08-10
@@ -651,21 +621,43 @@ timeline-engine::SolidCertChecks  # class=dead-symbol file=roshera-backend/timel
 timeline-engine::state_at  # class=dead-symbol file=roshera-backend/timeline-engine/src/lineage.rs:392 date=2026-08-10
 timeline-engine::StorageEngine  # class=dead-symbol file=roshera-backend/timeline-engine/src/storage/mod.rs:20 date=2026-08-10
 timeline-engine::StorageStats  # class=dead-symbol file=roshera-backend/timeline-engine/src/storage/mod.rs:250 date=2026-08-10
-timeline-engine::tessellation_key  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/mod.rs:240 date=2026-08-10
 timeline-engine::TimelineStats  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline.rs:2463 date=2026-08-10
 timeline-engine::total_memory_usage  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/mod.rs:180 date=2026-08-10
 timeline-engine::UndoRedoState  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline_impl.rs:18 date=2026-08-10
 timeline-engine::update_metrics  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:253 date=2026-08-10
 timeline-engine::update_quality_score  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:276 date=2026-08-10
 timeline-engine::update_success_rate  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/strategy.rs:310 date=2026-08-10
-timeline-engine::validation_error  # class=dead-symbol file=roshera-backend/timeline-engine/src/error.rs:129 date=2026-08-10
-timeline-engine::value_for  # class=dead-symbol file=roshera-backend/timeline-engine/src/mould.rs:281 date=2026-08-10
 timeline-engine::with_ai_service  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/conflict.rs:40 date=2026-08-10
 timeline-engine::with_capacity_and_sink  # class=dead-symbol file=roshera-backend/timeline-engine/src/recorder_bridge.rs:353 date=2026-08-10
 timeline-engine::with_params  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/strategy.rs:119 date=2026-08-10
+timeline-engine::DimensionDriver  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:71 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::DimensionEditPlan  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:141 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::DrawingRebuild  # class=dead-symbol file=roshera-backend/timeline-engine/src/drawing_history.rs:34 date=2026-12-06 diag: return type of the pub rebuild_drawings(), which api-server drawing_mgr.rs calls (lines ~97, ~2564, ~3320) and reads by field without naming the type. A crate-private type cannot be returned from a pub fn, so it stays pub; connected in substance (wiring through inference, not a dead symbol)
+timeline-engine::DriveStats  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:665 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::FeatureEdge  # class=dead-symbol file=roshera-backend/timeline-engine/src/feature_graph.rs:29 date=2026-12-06 diag: WIP (feature graph, timeline-engine/src/feature_graph.rs): element type of the pub feature_edges() result that api-server handlers/timeline.rs serializes without naming it; named only by timeline-engine/tests/feature_graph.rs. Must stay pub while feature_edges returns it
+timeline-engine::FrameStats  # class=dead-symbol file=roshera-backend/timeline-engine/src/frames.rs:84 date=2026-12-06 diag: part of what the pub FrameCache::replay returns, read through inference by its callers; must stay pub while replay is pub
+timeline-engine::LinkedParameter  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:93 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::ProbeFailure  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:102 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::RebuildStats  # class=dead-symbol file=roshera-backend/timeline-engine/src/drawing_history.rs:45 date=2026-12-06 diag: type of DrawingRebuild.stats (see DrawingRebuild): reached through rebuild_drawings() by field access, never named outside its file
+timeline-engine::is_break  # class=dead-symbol file=roshera-backend/timeline-engine/src/rebuild_certificate.rs:95 date=2026-12-06 diag: method of the pub FeatureStatus (rebuild certificate), called in its own file and by timeline-engine/tests/drawing_history.rs (an integration test cannot see pub(crate))
+timeline-engine::measure_dimension  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:163 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::plan_dimension_edit_with  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:526 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::resolve_dimension_driver  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:328 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
+timeline-engine::resolve_dimension_driver_measured  # class=dead-symbol file=roshera-backend/timeline-engine/src/dimension_drive.rs:333 date=2026-12-06 diag: WIP (dimension-driven edit, timeline-engine/src/dimension_drive.rs): the dimension-drive planner exercised by timeline-engine/tests/dimension_drive.rs and examples/drive_probe.rs; its REST route (api-server handlers/timeline.rs get_editable_parameters) consumes only editable_parameters so far. Kept pub for the integration tests; wire the plan/resolve path to a route or delete it
 verdict-harness::AuthorityResolver  # class=dead-symbol file=roshera-backend/verdict-harness/src/resolver.rs:218 date=2026-08-10
 verdict-harness::DeterministicResolver  # class=dead-symbol file=roshera-backend/verdict-harness/src/resolver.rs:93 date=2026-08-10
 verdict-harness::pending_len  # class=dead-symbol file=roshera-backend/verdict-harness/src/room.rs:222 date=2026-08-10
 verdict-harness::QuorumResolver  # class=dead-symbol file=roshera-backend/verdict-harness/src/resolver.rs:107 date=2026-08-10
 verdict-harness::VerdictRecord  # class=dead-symbol file=roshera-backend/verdict-harness/src/room.rs:44 date=2026-08-10
 verdict-harness::VetoResolver  # class=dead-symbol file=roshera-backend/verdict-harness/src/resolver.rs:174 date=2026-08-10
+ai-integration::get_context  # class=dead-symbol file=roshera-backend/ai-integration/src/knowledge/roshera_knowledge.rs:8 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down
+ai-integration::voice_to_ai_command  # class=dead-symbol file=roshera-backend/ai-integration/src/translator.rs:13 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down
+session-manager::cache_computed_geometry  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:448 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down
+session-manager::get_computed_geometry  # class=dead-symbol file=roshera-backend/session-manager/src/cache.rs:437 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down
+shared-types::box_params  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:808 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); still used by tests/examples, so kept pub; delete or re-wire in a burn-down
+shared-types::cone_params  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:832 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); still used by tests/examples, so kept pub; delete or re-wire in a burn-down
+shared-types::cylinder_params  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:824 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); still used by tests/examples, so kept pub; delete or re-wire in a burn-down
+shared-types::new_mesh_object  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:305 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down
+shared-types::sphere_params  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:817 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); still used by tests/examples, so kept pub; delete or re-wire in a burn-down
+shared-types::torus_params  # class=dead-symbol file=roshera-backend/shared-types/src/geometry.rs:840 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); still used by tests/examples, so kept pub; delete or re-wire in a burn-down
+timeline-engine::create_ai_branch  # class=dead-symbol file=roshera-backend/timeline-engine/src/branch/mod.rs:183 date=2026-12-06 diag: its only production consumer was the AI command executor retired 2026-12-06 (A5: /api/ai/command, AIProcessor, CommandExecutor, SessionAwareAIProcessor, FullIntegrationExecutor, TimelineAwareExecutor); dead since, kept only for its own tests; delete in a burn-down

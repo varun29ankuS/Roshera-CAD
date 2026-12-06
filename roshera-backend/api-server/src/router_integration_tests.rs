@@ -27,13 +27,7 @@ use crate::{
     sketch, transactions, viewport_bridge, AppState,
 };
 
-use ai_integration::{
-    executor::CommandExecutor,
-    full_integration_executor::{FullIntegrationConfig, FullIntegrationExecutor},
-    processor::AIProcessor,
-    providers::ProviderManager,
-    session_aware_processor::{SessionAwareAIProcessor, SessionAwareConfig},
-};
+use ai_integration::providers::ProviderManager;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request, StatusCode};
@@ -141,21 +135,9 @@ pub(crate) async fn make_test_state_with_database(
     let cache_manager = Arc::new(CacheManager::new(cache_config));
     let hierarchy_manager = Arc::new(HierarchyManager::new());
 
-    // No LLM provider registered. /api/ai/* will return 503
-    // ai_not_configured for any test that hits it, but the fillet
-    // surface does not gate on `ai_configured`.
+    // No LLM provider registered: `GET /api/ai/status` reports
+    // not_configured, and nothing the geometry surface does gates on it.
     let provider_manager = Arc::new(Mutex::new(ProviderManager::new()));
-    let command_executor = Arc::new(Mutex::new(CommandExecutor::with_model(model.clone())));
-    let ai_processor = Arc::new(Mutex::new(AIProcessor::new(
-        provider_manager.clone(),
-        command_executor.clone(),
-    )));
-    let session_aware_ai = Arc::new(SessionAwareAIProcessor::new(
-        provider_manager.clone(),
-        command_executor.clone(),
-        session_manager.clone(),
-        SessionAwareConfig::default(),
-    ));
 
     let timeline = Arc::new(RwLock::new(Timeline::new(TimelineConfig::default())));
 
@@ -190,14 +172,6 @@ pub(crate) async fn make_test_state_with_database(
         ai_provider_state_path,
     ));
 
-    let full_integration_executor = Arc::new(FullIntegrationExecutor::new(
-        model.clone(),
-        export_engine.clone(),
-        session_manager.clone(),
-        timeline.clone(),
-        FullIntegrationConfig::default(),
-    ));
-
     let audit_log = Arc::new(crate::audit_log::AuditLog::new(
         database.clone(),
         &active_document.read().await.clone(),
@@ -215,10 +189,6 @@ pub(crate) async fn make_test_state_with_database(
         solid_profiles: Arc::new(DashMap::new()),
         sim_sessions: Arc::new(DashMap::new()),
         lens: crate::lens_routes::LensStore::default(),
-        ai_processor,
-        session_aware_ai,
-        full_integration_executor,
-        command_executor,
         provider_manager,
         ai_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ai_provider_manager,
@@ -15408,4 +15378,150 @@ async fn slot_and_rounded_rectangle_routes_build_sound_tangent_outlines() {
         .await;
         assert_eq!(perception["sound"], true, "{route}: {perception}");
     }
+}
+
+/// A5 (2026-12-06): the REST AI command routes are retired. They cached
+/// successes by command text, invented intent and confidence values, and
+/// ran a third boolean path past every gate; no client called them. A
+/// request to either must find no route — before the removal the router
+/// answered it (503 `ai_not_configured` here, with no provider).
+#[tokio::test]
+async fn retired_ai_command_routes_are_not_served() {
+    let state = make_test_state().await;
+    for uri in ["/api/ai/command", "/api/ai/command/stream"] {
+        let (status, body) = dispatch(
+            &state,
+            json_post(uri, json!({ "command": "create a box 10 10 10" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{uri} must not be routed; body = {body}"
+        );
+    }
+}
+
+/// Speed round (2026-12-06): `GET /api/parts/resolve` answers an id lookup
+/// from the id maps — both directions, `alive` after a boolean consumed the
+/// tool, 404 for a uuid this model does not hold, 400 without exactly one id.
+#[tokio::test]
+async fn parts_resolve_answers_both_directions_without_the_scene() {
+    let state = make_test_state().await;
+    let (_, block) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/box",
+            json!({ "width": 10.0, "depth": 10.0, "height": 10.0, "name": "block" }),
+        ),
+    )
+    .await;
+    let block_uuid = block["object"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let block_id = block["solid_id"].as_u64().unwrap_or(u64::MAX);
+    let (_, tool) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/cylinder",
+            json!({ "center": [0.0, 0.0, -5.0], "radius": 2.0, "height": 20.0 }),
+        ),
+    )
+    .await;
+    let tool_uuid = tool["object"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let tool_id = tool["solid_id"].as_u64().unwrap_or(u64::MAX);
+
+    let (status, by_id) = dispatch(
+        &state,
+        json_get(&format!("/api/parts/resolve?part_id={block_id}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_id}");
+    assert_eq!(by_id["object_uuid"], block_uuid.as_str(), "{by_id}");
+    assert_eq!(by_id["alive"], true, "{by_id}");
+    assert_eq!(by_id["name"], "block", "{by_id}");
+    let (status, by_uuid) = dispatch(
+        &state,
+        json_get(&format!("/api/parts/resolve?object_uuid={tool_uuid}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_uuid}");
+    assert_eq!(by_uuid["part_id"].as_u64(), Some(tool_id), "{by_uuid}");
+
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/boolean",
+            json!({ "operation": "difference", "object_a": block_uuid, "object_b": tool_uuid }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "boolean: {body}");
+    let (_, consumed) = dispatch(
+        &state,
+        json_get(&format!("/api/parts/resolve?part_id={tool_id}")),
+    )
+    .await;
+    assert_eq!(consumed["alive"], false, "the consumed tool: {consumed}");
+    let (status, gone) = dispatch(
+        &state,
+        json_get(&format!("/api/parts/resolve?object_uuid={tool_uuid}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+    let (status, _) = dispatch(&state, json_get("/api/parts/resolve")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A8 (2026-12-06): a non-numeric coordinate is refused by name, never read
+/// as 0. Before, `"center": ["10", 0, 0]` built a cylinder at the origin and
+/// `"translation": [null, 0, 5]` moved a part by (0, 0, 5), each with a 200.
+#[tokio::test]
+async fn non_numeric_coordinates_are_refused_by_name() {
+    let state = make_test_state().await;
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/cylinder",
+            json!({ "center": ["10", 0.0, 0.0], "radius": 2.0, "height": 5.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "cylinder: {body}");
+    assert_eq!(body["error_code"], "invalid_parameter", "cylinder: {body}");
+    assert_eq!(
+        body["details"]["parameter"], "center[0]",
+        "cylinder: {body}"
+    );
+
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/box",
+            json!({ "width": 10.0, "depth": 10.0, "height": 10.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "box: {body}");
+    let object = body["object"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/transform",
+            json!({ "object": object, "translation": [null, 0.0, 5.0] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "transform: {body}");
+    assert_eq!(
+        body["details"]["parameter"], "translation[0]",
+        "transform: {body}"
+    );
 }

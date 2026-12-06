@@ -533,6 +533,7 @@ struct Finding {
 /// panics on a surfaced kernel defect — that's the whole point: collect, don't
 /// abort, so one report sees the full defect spectrum.
 fn audit_seed(seed: u64) -> Vec<Finding> {
+    let audit_t0 = std::time::Instant::now();
     let mut findings = Vec::new();
     let mut rng = SplitMix64::new(seed);
     let mut m = BRepModel::new();
@@ -566,12 +567,18 @@ fn audit_seed(seed: u64) -> Vec<Finding> {
                 //     volume band (HARNESS-1000: tessellation dominates cost).
                 let trace = std::env::var("GAP_FINDER_TRACE").is_ok();
                 if trace {
-                    eprintln!("    [seed {seed} op#{op_index}] checks: brep…");
+                    eprintln!(
+                        "    [seed {seed} op#{op_index}] checks: brep… (t={:?})",
+                        audit_t0.elapsed()
+                    );
                     let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
                 let brep_clean = brep_integrity(&m, cur, 1e-6).is_clean();
                 if trace {
-                    eprintln!("    [seed {seed} op#{op_index}] checks: watertight…");
+                    eprintln!(
+                        "    [seed {seed} op#{op_index}] checks: watertight… (t={:?})",
+                        audit_t0.elapsed()
+                    );
                     let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
                 let vol_watertight = is_watertight(&mut m, cur, 0.3, 0.06);
@@ -591,6 +598,16 @@ fn audit_seed(seed: u64) -> Vec<Finding> {
                     });
                 }
                 // (2) PILLAR-1 self-certified soundness (incl construction consistency).
+                // Traced separately: on seed 14 op#2 THIS is the 270 s step
+                // (the certificate's self-intersection settle), which the
+                // trace used to fold into the "watertight" line above it.
+                if trace {
+                    eprintln!(
+                        "    [seed {seed} op#{op_index}] checks: ground_truth… (t={:?})",
+                        audit_t0.elapsed()
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                }
                 if let Some(gt) = m.ground_truth(cur) {
                     if !gt.certificate.is_sound() {
                         findings.push(Finding {
@@ -603,7 +620,10 @@ fn audit_seed(seed: u64) -> Vec<Finding> {
                 }
                 // (3) NEW: mass-properties physical sanity.
                 if trace {
-                    eprintln!("    [seed {seed} op#{op_index}] checks: massprop…");
+                    eprintln!(
+                        "    [seed {seed} op#{op_index}] checks: massprop… (t={:?})",
+                        audit_t0.elapsed()
+                    );
                     let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
                 let mpv = mass_prop_sanity(&mut m, cur);
@@ -1236,5 +1256,101 @@ fn generator_is_seed_deterministic() {
         SplitMix64::new(42).next_u64(),
         c.next_u64(),
         "different seeds must diverge"
+    );
+}
+
+/// N2 probe (2026-12-06). Hypothesis tested: seed 14's op#2 mesh check is
+/// slow inside `audit_seed` because op#0's checks leave state behind.
+/// Rebuild the chain with ONE kind of check (GAP_N2_CHECKS =
+/// brep|watertight|truth|mass|all|none) after each op before the last, then
+/// time `is_watertight` on the final solid (and, with GAP_N2_FINAL_TRUTH,
+/// `ground_truth`). Measured (debug, loaded machine): `is_watertight` takes
+/// 1.9-3.8 s whichever checks ran before — NOT state-dependent. The audit's
+/// minutes are `ground_truth` on that solid (270 s in its certificate's
+/// self-intersection settle, with or without earlier checks); the old trace
+/// folded that step into its "watertight" line.
+#[test]
+#[ignore = "diagnostic: N2 state-dependent mesh cost (GAP_N2_SEED, GAP_N2_OPS, GAP_N2_CHECKS)"]
+fn diag_n2_state_dependent_mesh_cost() {
+    let seed: u64 = std::env::var("GAP_N2_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(14);
+    let ops: usize = std::env::var("GAP_N2_OPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let checks = std::env::var("GAP_N2_CHECKS").unwrap_or_else(|_| "all".into());
+    let mut rng = SplitMix64::new(seed);
+    let mut m = BRepModel::new();
+    let base = match rng.range(0, 4) {
+        0 => Prim::Box,
+        1 => Prim::Cylinder,
+        2 => Prim::Sphere,
+        _ => Prim::Cone,
+    };
+    let Some(mut cur) = make_primitive(&mut m, &mut rng, base) else {
+        eprintln!("base primitive rejected");
+        return;
+    };
+    let _len = rng.range(3, 13);
+    let mut applied = 0usize;
+    while applied < ops {
+        if let Some(ns) = apply_random_op(&mut m, &mut rng, cur) {
+            cur = ns;
+            if applied + 1 < ops {
+                let t = std::time::Instant::now();
+                if checks == "brep" || checks == "all" {
+                    let _ = brep_integrity(&m, cur, 1e-6).is_clean();
+                }
+                if checks == "watertight" || checks == "all" {
+                    let _ = is_watertight(&mut m, cur, 0.3, 0.06);
+                }
+                if checks == "truth" || checks == "all" {
+                    let _ = m.ground_truth(cur);
+                }
+                if checks == "mass" || checks == "all" {
+                    let _ = mass_prop_sanity(&mut m, cur);
+                }
+                eprintln!(
+                    "N2 seed {seed} op#{applied} checks={checks}: {:?}",
+                    t.elapsed()
+                );
+            }
+        }
+        applied += 1;
+    }
+    let t = std::time::Instant::now();
+    let ok = is_watertight(&mut m, cur, 0.3, 0.06);
+    eprintln!(
+        "N2 seed {seed} final solid {cur} (after {ops} ops, checks={checks}): \
+         is_watertight={ok} in {:?}",
+        t.elapsed()
+    );
+    if std::env::var("GAP_N2_FINAL_TRUTH").is_ok() {
+        let t = std::time::Instant::now();
+        let sound = m.ground_truth(cur).map(|g| g.certificate.is_sound());
+        eprintln!(
+            "N2 seed {seed} final solid {cur}: ground_truth sound={sound:?} in {:?}",
+            t.elapsed()
+        );
+    }
+}
+
+/// N2 probe, whole audit: time `audit_seed(GAP_N2_SEED)` end to end (run
+/// with GAP_FINDER_TRACE=1 to see which check of which op the time goes to).
+#[test]
+#[ignore = "diagnostic: N2 whole-audit timing (GAP_N2_SEED, GAP_FINDER_TRACE)"]
+fn diag_n2_audit_seed_timing() {
+    let seed: u64 = std::env::var("GAP_N2_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(14);
+    let t = std::time::Instant::now();
+    let findings = audit_seed(seed);
+    eprintln!(
+        "N2 audit_seed({seed}) took {:?} with {} findings",
+        t.elapsed(),
+        findings.len()
     );
 }

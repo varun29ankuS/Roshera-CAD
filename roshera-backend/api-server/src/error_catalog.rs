@@ -1335,6 +1335,52 @@ impl ApiError {
         }))
     }
 
+    /// **Unsound-RESULT gate** — the result-side twin of [`Self::unsound_base`].
+    /// A bounded op ran on a throwaway clone and the kernel's full
+    /// certificate of the solid it produced is NOT sound, so the clone was
+    /// discarded instead of swapped in: the live model is unchanged and no
+    /// timeline event was recorded. `ResultInvalid` (422, non-retryable —
+    /// the same inputs produce the same result), with `details.check` the
+    /// first failing conjunct (the field `ResultInvalid` documents),
+    /// `details.failing_checks` every failing conjunct, and
+    /// `details.certificate` the full per-check breakdown. The documented
+    /// escape is the same token the base gate takes: re-issue the call with
+    /// `acknowledge_unsound: true` to keep the unsound result deliberately
+    /// (a repair flow that must pass through an unsound intermediate).
+    pub fn unsound_result(
+        operation: &str,
+        solid_id: u32,
+        failing_checks: &[&'static str],
+        certificate: Value,
+    ) -> Self {
+        let check = failing_checks.first().copied().unwrap_or("sound");
+        Self::new(
+            ErrorCode::ResultInvalid,
+            format!(
+                "REFUSED: '{operation}' produced solid {solid_id}, and the kernel's full \
+                 certificate of it is NOT sound (failing: {}). The result was computed on a \
+                 copy and discarded — the model is unchanged and nothing was recorded.",
+                failing_checks.join(", ")
+            ),
+        )
+        .with_hint(
+            "Read details.failing_checks and details.certificate for what failed, then change \
+             the operands -- the same inputs produce the same result. If keeping an unsound \
+             intermediate is deliberate (a repair flow), re-issue this exact call with \
+             acknowledge_unsound: true."
+                .to_string(),
+        )
+        .with_details(serde_json::json!({
+            "gate": "unsound_result",
+            "check": check,
+            "failing_checks": failing_checks,
+            "solid_id": solid_id,
+            "operation": operation,
+            "certificate": certificate,
+            "escape": "acknowledge_unsound",
+        }))
+    }
+
     /// **Sheet-export gate — certificate unreadable.** Mirrors
     /// `roshera-mcp/src/gates.ts::sheetExportGate`'s `cert === null`
     /// branch. See [`ErrorCode::SheetUncertified`] for the fail-CLOSED
@@ -1763,9 +1809,8 @@ impl ApiError {
     }
 
     /// AI surface refused: no LLM API key was configured at server
-    /// start. Returned as 503 from `/api/ai/command`,
-    /// `/api/ai/command/stream`, and `/api/ai/status` until the
-    /// operator sets a provider key and restarts the server. Never
+    /// start. Reported by `/api/ai/status` until the operator connects
+    /// a provider (`PUT /api/ai/provider`) or sets a key and restarts. Never
     /// served as a transient error — agents that hit this should stop
     /// retrying and surface the misconfiguration to a human.
     pub fn ai_not_configured() -> Self {

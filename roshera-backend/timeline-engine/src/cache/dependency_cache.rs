@@ -187,7 +187,7 @@ impl DependencyCache {
     }
 
     /// Invalidate entity from cache
-    pub fn invalidate_entity(&self, entity_id: EntityId) {
+    fn invalidate_entity(&self, entity_id: EntityId) {
         if let Some((_, deps)) = self.entity_deps.remove(&entity_id) {
             let size = estimate_deps_size(&deps);
 

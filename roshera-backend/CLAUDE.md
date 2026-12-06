@@ -365,8 +365,12 @@ silent when no recorder is attached. See memory entry
 
 ### Tests vs. production
 
-A file's first `#[cfg(test)]` line is the boundary. Everything below it
-is test code. Files under `*_tests.rs`, `primitive_tests/`,
+Every inline `#[cfg(test)] mod name { ... }` block is test code (the
+source-scanning gates cut each such block, brace-matched, and keep the
+production code around it). A `#[cfg(test)]` on a single statement or item,
+or on a `mod name;` file declaration, does not start test code — the older
+"first `#[cfg(test)]` line" rule hid most of `main.rs` and
+`handlers/timeline.rs` from the gates (2026-12-06). Files under `*_tests.rs`, `primitive_tests/`,
 `test_math/` directories, and `[dev-dependencies]` consumers are test
 code by definition.
 

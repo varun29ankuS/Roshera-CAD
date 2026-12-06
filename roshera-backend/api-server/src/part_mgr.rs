@@ -153,6 +153,15 @@ impl PartManager {
         self.uuid_owner.insert(object, part);
     }
 
+    /// The registered part that minted `object`, if any (`None` for a
+    /// legacy-model uuid, or one whose part was deleted).
+    pub fn owner_of(&self, object: &Uuid) -> Option<Uuid> {
+        self.uuid_owner
+            .get(object)
+            .map(|part| *part.value())
+            .filter(|part| self.parts.contains_key(part))
+    }
+
     /// True when `object` was minted by a part that is still registered.
     /// A uuid of a deleted part is no longer owned: nothing can address
     /// that part's model again.
@@ -521,6 +530,81 @@ pub async fn create_part(
             .with_output_refs([format!("part:{}", id)]),
     );
     Ok(Json(CreatePartResponse { id }))
+}
+
+/// Query of [`resolve_part_ref`]: exactly one of the two ids.
+#[derive(Debug, Deserialize)]
+pub struct ResolvePartQuery {
+    /// The kernel solid id (`part_id` in the agent tools).
+    pub part_id: Option<u32>,
+    /// The public object uuid.
+    pub object_uuid: Option<String>,
+}
+
+/// `GET /api/parts/resolve?part_id=N` or `?object_uuid=U` — the light id
+/// lookup (speed round, 2026-12-06): `{part_id, object_uuid, name, alive}`
+/// for one solid of the model this request addresses (`X-Roshera-Part-Id`),
+/// read from the id maps and the solid store, without building the scene
+/// snapshot (which tessellates and certifies every part) the agent client
+/// used to fetch for one id.
+///
+/// `alive` is whether the kernel solid exists in this model now. A uuid
+/// that is mapped but belongs to another part's model, or is not mapped at
+/// all, is a 404 `part_not_found`; a `part_id` with no solid answers
+/// `alive: false` (a consumed boolean operand keeps its number, not its
+/// geometry).
+pub async fn resolve_part_ref(
+    State(state): State<AppState>,
+    ActiveModel(model): ActiveModel,
+    axum::extract::Query(q): axum::extract::Query<ResolvePartQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let this_part = state.parts.part_of_model(&model);
+    // A uuid belongs to this model when its owner is this model's part
+    // (`None` = the legacy model).
+    let in_this_model = |u: &Uuid| state.parts.owner_of(u) == this_part;
+    let (solid_id, object_uuid) = match (q.part_id, q.object_uuid.as_deref()) {
+        (Some(id), None) => {
+            let uuid = state
+                .uuid_to_local
+                .iter()
+                .filter(|e| *e.value() == id && in_this_model(e.key()))
+                .map(|e| *e.key())
+                .min();
+            (id, uuid)
+        }
+        (None, Some(raw)) => {
+            let uuid = Uuid::parse_str(raw.trim()).map_err(|_| {
+                ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("object_uuid is not a UUID: {raw}"),
+                )
+            })?;
+            let id = state
+                .get_local_id(&uuid)
+                .filter(|_| in_this_model(&uuid))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::PartNotFound,
+                        format!("no part with object_uuid {uuid} in this model"),
+                    )
+                })?;
+            (id, Some(uuid))
+        }
+        _ => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                "give exactly one of part_id or object_uuid".to_string(),
+            ))
+        }
+    };
+    let guard = model.read().await;
+    let solid = guard.solids.get(solid_id);
+    Ok(Json(serde_json::json!({
+        "part_id": solid_id,
+        "object_uuid": object_uuid.map(|u| u.to_string()),
+        "name": solid.and_then(|s| s.name.clone()),
+        "alive": solid.is_some(),
+    })))
 }
 
 /// `GET /api/parts` — list every open part as a summary.

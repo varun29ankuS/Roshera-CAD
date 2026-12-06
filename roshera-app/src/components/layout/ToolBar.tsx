@@ -181,9 +181,8 @@ async function sendDirectBoolean(
 
 /**
  * Hollow the currently-selected solid via the existing direct REST
- * endpoint. Bypasses the NLP pipeline so a missing `ANTHROPIC_API_KEY`
- * — which 5xxs every `/api/ai/command` request — can't block this
- * deterministic op. Same swap-UUID semantics as the boolean handler:
+ * endpoint — a deterministic op that needs no AI provider at all.
+ * Same swap-UUID semantics as the boolean handler:
  * the kernel registers a fresh UUID for the hollow solid and the
  * frontend's WS bridge reconciles the scene store.
  */

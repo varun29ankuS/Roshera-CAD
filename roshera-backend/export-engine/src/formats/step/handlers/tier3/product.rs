@@ -46,18 +46,18 @@ enum Kind {
 }
 
 /// One handler per entity family; `Kind` selects the field layout.
-pub struct ProductStructureHandler {
+struct ProductStructureHandler {
     names: &'static [&'static str],
     kind: Kind,
 }
 
 /// Reads `PRODUCT` names.
-pub static PRODUCT_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static PRODUCT_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &["PRODUCT"],
     kind: Kind::Product,
 };
 /// Reads `PRODUCT_DEFINITION_FORMATION` → `PRODUCT` links.
-pub static FORMATION_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static FORMATION_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &[
         "PRODUCT_DEFINITION_FORMATION",
         "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE",
@@ -65,7 +65,7 @@ pub static FORMATION_HANDLER: ProductStructureHandler = ProductStructureHandler 
     kind: Kind::Formation,
 };
 /// Reads `PRODUCT_DEFINITION` → formation links.
-pub static DEFINITION_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static DEFINITION_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &[
         "PRODUCT_DEFINITION",
         "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS",
@@ -73,28 +73,27 @@ pub static DEFINITION_HANDLER: ProductStructureHandler = ProductStructureHandler
     kind: Kind::Definition,
 };
 /// Reads `PRODUCT_DEFINITION_SHAPE` → definition links.
-pub static DEFINITION_SHAPE_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static DEFINITION_SHAPE_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &["PRODUCT_DEFINITION_SHAPE"],
     kind: Kind::DefinitionShape,
 };
 /// Reads `SHAPE_DEFINITION_REPRESENTATION` (shape → representation).
-pub static SHAPE_DEFINITION_REPRESENTATION_HANDLER: ProductStructureHandler =
-    ProductStructureHandler {
-        names: &["SHAPE_DEFINITION_REPRESENTATION"],
-        kind: Kind::ShapeDefinitionRepresentation,
-    };
+static SHAPE_DEFINITION_REPRESENTATION_HANDLER: ProductStructureHandler = ProductStructureHandler {
+    names: &["SHAPE_DEFINITION_REPRESENTATION"],
+    kind: Kind::ShapeDefinitionRepresentation,
+};
 /// Reads `NEXT_ASSEMBLY_USAGE_OCCURRENCE` (one use of a component).
-pub static OCCURRENCE_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static OCCURRENCE_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &["NEXT_ASSEMBLY_USAGE_OCCURRENCE"],
     kind: Kind::Occurrence,
 };
 /// Reads `ITEM_DEFINED_TRANSFORMATION` frame pairs.
-pub static ITEM_DEFINED_TRANSFORMATION_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static ITEM_DEFINED_TRANSFORMATION_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &["ITEM_DEFINED_TRANSFORMATION"],
     kind: Kind::ItemDefinedTransformation,
 };
 /// Reads `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` (an occurrence's placement).
-pub static CONTEXT_DEPENDENT_SHAPE_REPRESENTATION_HANDLER: ProductStructureHandler =
+static CONTEXT_DEPENDENT_SHAPE_REPRESENTATION_HANDLER: ProductStructureHandler =
     ProductStructureHandler {
         names: &["CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"],
         kind: Kind::ContextDependentShapeRepresentation,
@@ -104,7 +103,7 @@ pub static CONTEXT_DEPENDENT_SHAPE_REPRESENTATION_HANDLER: ProductStructureHandl
 /// links (two representations of one shape). The complex form carrying
 /// `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION` is an occurrence's
 /// placement instead; the placement pass reads it whole from the registry.
-pub static REPRESENTATION_RELATIONSHIP_HANDLER: ProductStructureHandler = ProductStructureHandler {
+static REPRESENTATION_RELATIONSHIP_HANDLER: ProductStructureHandler = ProductStructureHandler {
     names: &[
         "SHAPE_REPRESENTATION_RELATIONSHIP",
         "REPRESENTATION_RELATIONSHIP",

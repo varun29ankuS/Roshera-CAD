@@ -1034,7 +1034,7 @@ pub const EDGE_GAP_ACCEPT_CEILING: f64 = 0.05;
 /// intersection of its two faces (mm). The file's curve is the evidence of
 /// WHICH intersection branch the edge is: an edge that would have to move
 /// farther is not an approximation of that intersection, and is left alone.
-pub const EDGE_REBUILD_CAP: f64 = 0.1;
+const EDGE_REBUILD_CAP: f64 = 0.1;
 
 /// Samples per rebuilt edge to start with; the fitted cubic interpolates
 /// them all, and they double until the edge lies on both faces to

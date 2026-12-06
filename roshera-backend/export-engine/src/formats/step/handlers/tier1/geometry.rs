@@ -581,9 +581,9 @@ impl EntityHandler for CircleHandler {
 /// a template at `caches.step_ellipses`; each EDGE_CURVE that references it
 /// trims its own kernel `Ellipse` to its vertices. An oblique cut through a
 /// cylinder (an angled hole, a chamfered pin) produces these edges.
-pub struct EllipseHandler;
+struct EllipseHandler;
 /// Static binding consumed by [`register`].
-pub static ELLIPSE_HANDLER: EllipseHandler = EllipseHandler;
+static ELLIPSE_HANDLER: EllipseHandler = EllipseHandler;
 
 impl EntityHandler for EllipseHandler {
     fn names(&self) -> &'static [&'static str] {
@@ -682,9 +682,9 @@ impl EntityHandler for EllipseHandler {
 /// parallel to its axis (or to a generator) makes these edges. Stored as
 /// templates at `caches.step_open_conics`; each EDGE_CURVE builds the exact
 /// rational quadratic arc between its vertices.
-pub struct OpenConicHandler;
+struct OpenConicHandler;
 /// Static binding consumed by [`register`].
-pub static OPEN_CONIC_HANDLER: OpenConicHandler = OpenConicHandler;
+static OPEN_CONIC_HANDLER: OpenConicHandler = OpenConicHandler;
 
 impl EntityHandler for OpenConicHandler {
     fn names(&self) -> &'static [&'static str] {

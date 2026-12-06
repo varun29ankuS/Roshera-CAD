@@ -2,9 +2,7 @@
 //!
 //! Defines the data structures for HTTP API communication.
 
-use crate::{
-    BooleanOp, CADObject, CommandResult, ExportFormat, ExportOptions, ObjectId, PrimitiveType,
-};
+use crate::{CADObject, CommandResult, ExportFormat, ExportOptions, ObjectId, PrimitiveType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -33,30 +31,6 @@ pub struct GeometryResponse {
     pub execution_time_ms: u64,
     /// Additional message
     pub message: String,
-}
-
-/// Request for boolean operation
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BooleanRequest {
-    /// Type of operation
-    pub operation: BooleanOp,
-    /// Object IDs to operate on
-    pub objects: Vec<ObjectId>,
-    /// Keep original objects
-    pub keep_originals: bool,
-}
-
-/// Response for boolean operation
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BooleanResponse {
-    /// Resulting object
-    pub result_object: CADObject,
-    /// Success flag
-    pub success: bool,
-    /// Execution time
-    pub execution_time_ms: u64,
-    /// Input objects used
-    pub input_objects: Vec<ObjectId>,
 }
 
 /// Request for natural language command

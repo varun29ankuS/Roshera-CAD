@@ -110,9 +110,10 @@ const ENTITY_LIMIT: usize = 4096;
 
 /// `GET /api/kernel/state` — kernel introspection handler.
 pub async fn kernel_state(
-    State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
 ) -> Result<Json<KernelState>, (StatusCode, Json<Value>)> {
-    let model = state.model.read().await;
+    // The part-scoped model (`X-Roshera-Part-Id`), A4 (2026-12-06).
+    let model = model_handle.read().await;
     let snapshot = build_snapshot(&model);
     Ok(Json(snapshot))
 }
@@ -304,6 +305,7 @@ pub struct PropertiesResponse {
 /// integration pass).
 pub async fn solid_properties(
     State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
     Path(id): Path<String>,
 ) -> Result<Json<PropertiesResponse>, (StatusCode, Json<Value>)> {
     // Resolve UUID → local SolidId, falling back to a direct numeric parse.
@@ -334,7 +336,8 @@ pub async fn solid_properties(
         },
     };
 
-    let mut model = state.model.write().await;
+    // The part-scoped model (`X-Roshera-Part-Id`), A4 (2026-12-06).
+    let mut model = model_handle.write().await;
 
     // Disjoint-field-borrow the stores so the kernel signature is satisfied.
     // `compute_mass_properties` mutates only the Solid's cache + the shell-

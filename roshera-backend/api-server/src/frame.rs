@@ -54,10 +54,9 @@
 #![allow(clippy::indexing_slicing)] // Framebuffer + zbuffer access is bounds-checked by (w*h) allocation.
 
 use crate::error_catalog::{ApiError, ErrorCode};
-use crate::AppState;
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::Query,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -208,7 +207,7 @@ struct WorldTri {
 /// `GET /api/frame` handler. See the module docs for the full
 /// parameter contract.
 pub async fn get_frame(
-    State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
     Query(q): Query<FrameQuery>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let width = clamp_dim(q.width.unwrap_or(512))?;
@@ -225,7 +224,8 @@ pub async fn get_frame(
     let quality = parse_quality(q.quality.as_deref())?;
     let tess_params: TessellationParams = quality.into();
 
-    let model = state.model.read().await;
+    // The part-scoped model (`X-Roshera-Part-Id`), A4 (2026-12-06).
+    let model = model_handle.read().await;
     let bounds = compute_bounds(&model, &tess_params);
     let camera = resolve_camera(&q, &bounds, width, height, fov_deg);
     let aspect = width as f64 / height as f64;

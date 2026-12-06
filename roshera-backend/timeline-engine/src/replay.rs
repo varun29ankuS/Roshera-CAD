@@ -501,11 +501,11 @@ pub fn with_followed_solid(
 }
 
 /// Command recorded when a sheet's projection is switched after creation.
-pub const DRAWING_SET_PROJECTION_KIND: &str = "drawing.set_projection";
+const DRAWING_SET_PROJECTION_KIND: &str = "drawing.set_projection";
 
 /// The latest projection switch recorded for each drawing in `events`
 /// (keyed by the drawing's `drawing:<uuid>` output), in sequence order.
-pub fn projection_switches(
+fn projection_switches(
     events: &[TimelineEvent],
 ) -> HashMap<uuid::Uuid, geometry_engine::drawing::ProjectionAngle> {
     let mut ordered: Vec<&TimelineEvent> = events.iter().collect();
@@ -3317,7 +3317,7 @@ pub fn raw_topology_references(event: &TimelineEvent) -> Vec<String> {
 /// structural drift gate `raw_reference_mirrors_match_the_dispatch_arms`
 /// compares this list with the arms of `dispatch_generic` that cast a
 /// remapped id `as FaceId` / `as EdgeId`.
-pub const RAW_FACE_EDGE_ARMS: &[&str] = &[
+const RAW_FACE_EDGE_ARMS: &[&str] = &[
     "extrude_face",
     "revolve_face",
     "transform_faces",
@@ -3334,7 +3334,7 @@ pub const RAW_FACE_EDGE_ARMS: &[&str] = &[
 /// [`rederive_part_drawing`]) read a recorded SOLID id. The structural drift
 /// gate checks every `num_field(inner, "<key>", kind)? as u64` read in an arm
 /// that casts `as SolidId` against this list (plus `face_id`, a face).
-pub const SOLID_PARAM_KEYS: &[&str] = &["solid_a", "solid_b", "solid_id", "source_solid_id"];
+const SOLID_PARAM_KEYS: &[&str] = &["solid_a", "solid_b", "solid_id", "source_solid_id"];
 
 /// The recorded solid ids an event's replay takes as INPUT: every
 /// [`SOLID_PARAM_KEYS`] value in its `params`, and every `solid:<id>` in its

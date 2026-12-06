@@ -4,7 +4,8 @@
  * Drives the Blackboard's real presentation seams (`agentAttention`,
  * `streamingLineId`, `setLineText`, `editLine` — all in
  * `stores/blackboard-store.ts`) from a live `AcpClient` (`acp-client.ts`)
- * instead of the legacy `/api/ai/command/stream` SSE path. Nothing here
+ * (the legacy `/api/ai/command/stream` SSE path is gone from the
+ * server since 2026-12-06). Nothing here
  * invents a new persistence path: every `addLine`/`editLine`/`setLineText`
  * call goes through the same store reducers the legacy path used, so the
  * installed adapter (`blackboard-api.ts`) auto-persists exactly as before.

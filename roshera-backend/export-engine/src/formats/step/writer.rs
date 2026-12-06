@@ -1821,7 +1821,7 @@ pub async fn export_brep_to_step(model: &BRepModel, path: &Path) -> Result<(), E
 /// [`export_brep_to_step`] writes to its file, for a caller that is not
 /// async or does not want a file (the simulation crate hands it to a
 /// mesher).
-pub fn write_brep_step<W: Write>(model: &BRepModel, out: W) -> Result<(), ExportError> {
+fn write_brep_step<W: Write>(model: &BRepModel, out: W) -> Result<(), ExportError> {
     let snapshot = BRepSnapshot::from_model(model)?;
     write_snapshot_step(model, &snapshot, out)
 }

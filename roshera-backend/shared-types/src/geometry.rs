@@ -156,15 +156,6 @@ pub struct AnalyticalProperties {
     pub mass_properties: Option<MassProperties>,
 }
 
-/// Result of geometry operations containing both analytical and tessellated data
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GeometryResult {
-    /// Tessellated mesh for visualization
-    pub mesh: Mesh,
-    /// Analytical properties computed from exact B-Rep
-    pub properties: AnalyticalProperties,
-}
-
 /// Mass properties for engineering analysis
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MassProperties {

@@ -3,13 +3,10 @@
 //! Converts analytical B-Rep models to triangle meshes for visualization and export.
 
 pub mod adaptive;
-pub mod cache;
 pub mod curve;
 pub(crate) mod curved_cdt;
 pub mod edge_cache;
 pub mod mesh;
-pub mod parallel;
-pub mod simple_box;
 pub mod surface;
 pub(crate) mod trim_index;
 

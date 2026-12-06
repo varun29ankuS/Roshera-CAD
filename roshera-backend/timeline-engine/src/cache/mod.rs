@@ -7,19 +7,14 @@ use std::sync::Arc;
 
 mod dependency_cache;
 mod operation_cache;
-mod tessellation_cache;
 
 pub use dependency_cache::DependencyCache;
 pub use operation_cache::OperationCache;
-pub use tessellation_cache::TessellationCache;
 
 /// Main cache manager for the timeline system
 pub struct CacheManager {
     /// Operation result cache
     operation_cache: Arc<OperationCache>,
-
-    /// Tessellation cache for display meshes
-    tessellation_cache: Arc<TessellationCache>,
 
     /// Dependency relationship cache
     dependency_cache: Arc<DependencyCache>,
@@ -108,16 +103,10 @@ impl CacheManager {
             config.ttl_seconds,
         ));
 
-        let tessellation_cache = Arc::new(TessellationCache::new(
-            config.max_items_per_cache / 10, // Tessellations are larger
-            config.ttl_seconds,
-        ));
-
         let dependency_cache = Arc::new(DependencyCache::new(config.max_items_per_cache));
 
         Self {
             operation_cache,
-            tessellation_cache,
             dependency_cache,
             config,
             stats: Arc::new(DashMap::new()),
@@ -129,11 +118,6 @@ impl CacheManager {
         &self.operation_cache
     }
 
-    /// Get tessellation cache
-    pub fn tessellation_cache(&self) -> &Arc<TessellationCache> {
-        &self.tessellation_cache
-    }
-
     /// Get dependency cache
     pub fn dependency_cache(&self) -> &Arc<DependencyCache> {
         &self.dependency_cache
@@ -142,7 +126,6 @@ impl CacheManager {
     /// Clear all caches
     pub fn clear_all(&self) {
         self.operation_cache.clear();
-        self.tessellation_cache.clear();
         self.dependency_cache.clear();
         self.stats.clear();
     }
@@ -150,7 +133,6 @@ impl CacheManager {
     /// Clear caches for a specific branch
     pub fn clear_branch(&self, branch_id: BranchId) {
         self.operation_cache.clear_branch(branch_id);
-        self.tessellation_cache.clear_branch(branch_id);
         // Dependencies are global, not branch-specific
     }
 
@@ -164,11 +146,6 @@ impl CacheManager {
         );
 
         stats.insert(
-            "tessellation_cache".to_string(),
-            self.tessellation_cache.get_stats(),
-        );
-
-        stats.insert(
             "dependency_cache".to_string(),
             self.dependency_cache.get_stats(),
         );
@@ -178,9 +155,7 @@ impl CacheManager {
 
     /// Get total memory usage
     pub fn total_memory_usage(&self) -> usize {
-        self.operation_cache.memory_usage()
-            + self.tessellation_cache.memory_usage()
-            + self.dependency_cache.memory_usage()
+        self.operation_cache.memory_usage() + self.dependency_cache.memory_usage()
     }
 
     /// Check if memory limit is exceeded
@@ -194,7 +169,6 @@ impl CacheManager {
             // Evict from largest cache first
             let mut caches: Vec<(&str, usize)> = vec![
                 ("operation", self.operation_cache.memory_usage()),
-                ("tessellation", self.tessellation_cache.memory_usage()),
                 ("dependency", self.dependency_cache.memory_usage()),
             ];
 
@@ -204,7 +178,6 @@ impl CacheManager {
             for (cache_name, _) in caches {
                 match cache_name {
                     "operation" => self.operation_cache.evict_oldest(),
-                    "tessellation" => self.tessellation_cache.evict_oldest(),
                     "dependency" => self.dependency_cache.evict_oldest(),
                     _ => {}
                 }
@@ -234,11 +207,6 @@ pub mod cache_key {
         hasher.update(inputs.to_string().as_bytes());
 
         format!("{:x}", hasher.finalize())
-    }
-
-    /// Generate cache key for tessellation
-    pub fn tessellation_key(entity_id: EntityId, quality: f64, format: &str) -> String {
-        format!("{}_{}_{}", entity_id, quality, format)
     }
 
     /// Generate cache key for dependencies
