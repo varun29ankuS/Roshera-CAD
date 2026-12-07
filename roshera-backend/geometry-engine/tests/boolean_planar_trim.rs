@@ -711,3 +711,75 @@ fn a_cylinder_cut_by_an_oblique_plane_keeps_exactly_half() {
         o.volume
     );
 }
+
+// ── A wall fragment's height range reaches past its vertices (finding #6) ──
+//
+// After a boolean, each cylinder wall fragment records the axial range it
+// spans (`height_limits`), and later booleans prune face pairs on it. The
+// range was measured from the fragment's VERTICES only. An ellipse-bounded
+// fragment dips below every vertex, so its range came out too SHORT and a
+// later cut in the blind band was pruned away.
+
+/// S = cylinder r 5, z 0..20, INTERSECT the 30-degree tilted cube: the part
+/// above the plane z = 10 + y tan 30. Its wall bottoms out at z = 7.113
+/// (y = -5); its ellipse vertices sit near z = 8.56, 10 and 12.89.
+fn upper_tilted_part(m: &mut BRepModel) -> SolidId {
+    let cyl = create_cylinder(m, 5.0, 20.0, [0.0, 0.0, 0.0]);
+    let cutter = create_box(m, 30.0, 30.0, 30.0, [0.0, 0.0, 10.0]);
+    let tilt = Matrix4::rotation_axis(Point3::new(0.0, 0.0, 10.0), Vector3::X, PI / 6.0)
+        .expect("tilt about x through the axis point");
+    transform_solid(m, cutter, tilt, TransformOptions::default()).expect("tilt the cutter");
+    boolean(m, cyl, cutter, BooleanOp::Intersection).expect("cylinder ∩ tilted box")
+}
+
+/// Every wall fragment's recorded range covers the wall's true axial extent:
+/// the lowest point of the S wall is z = 10 - 5 tan 30 = 7.1132.
+///
+/// Mutation: measure from vertices only -> the bottom reads ~8.56 -> RED.
+#[test]
+fn a_wall_fragment_height_range_reaches_its_lowest_ellipse_point() {
+    use geometry_engine::primitives::surface::Cylinder;
+    let mut m = BRepModel::new();
+    let s = upper_tilted_part(&mut m);
+    let lowest = 10.0 - 5.0 * (PI / 6.0).tan();
+    let shell = m.solids.get(s).expect("solid").outer_shell;
+    let mut walls = 0;
+    for &f in &m.shells.get(shell).expect("shell").faces {
+        let face = m.faces.get(f).expect("face");
+        let Some(cyl) = m
+            .surfaces
+            .get(face.surface_id)
+            .and_then(|sf| sf.as_any().downcast_ref::<Cylinder>())
+        else {
+            continue;
+        };
+        walls += 1;
+        let [a, b] = cyl
+            .height_limits
+            .expect("a trimmed wall has a height range");
+        let bottom = cyl.origin.z + a.min(b) * cyl.axis.z.signum();
+        let top = cyl.origin.z + a.max(b) * cyl.axis.z.signum();
+        let (lo, hi) = (bottom.min(top), bottom.max(top));
+        eprintln!("wall height range: z {lo:.6} .. {hi:.6} (true bottom {lowest:.6})");
+        assert!(
+            lo <= lowest + 1e-9,
+            "the wall's recorded range starts at z {lo:.6}, above its lowest point {lowest:.6}"
+        );
+    }
+    assert!(walls > 0, "S has a cylinder wall");
+}
+
+/// The pipeline consequence: a small box in the blind band (x -1..1,
+/// y -5.5..-4.5, z 7.5..8.2) overlaps S's wall. S ∩ box2, by hand:
+/// 0.7 * (integral over x in [-1, 1] of sqrt(25 - x^2) - 4.5)
+/// = 0.7 * (sqrt 24 + 25 asin 0.2 - 9) = 0.653056.
+#[test]
+fn a_box_in_the_wall_blind_band_is_intersected() {
+    let mut m = BRepModel::new();
+    let s = upper_tilted_part(&mut m);
+    let probe = create_box(&mut m, 2.0, 1.0, 0.7, [0.0, -5.0, 7.5]);
+    let out = boolean(&mut m, s, probe, BooleanOp::Intersection)
+        .expect("the box in the blind band overlaps S");
+    let expected = 0.7 * (24f64.sqrt() + 25.0 * 0.2f64.asin() - 9.0);
+    assert_sound_with_volume(&mut m, out, expected, "S ∩ blind-band box");
+}

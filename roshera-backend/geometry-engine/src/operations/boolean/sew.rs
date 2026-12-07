@@ -622,8 +622,12 @@ fn retrimmed_cylinder_surface(model: &mut BRepModel, split_face: &SplitFace) -> 
     let origin = new_cyl.origin;
     let axis = new_cyl.axis;
 
-    // Measure this fragment's axial span from every vertex on its own loops
-    // (outer boundary + any inner holes), projected onto the cylinder axis.
+    // Measure this fragment's axial span from every EDGE CURVE on its own
+    // loops (outer boundary + any inner holes), projected onto the cylinder
+    // axis. Vertices alone are not enough: a bounding curve that is not an
+    // iso-v line -- an oblique-plane ellipse, a QSIC oval, a marched NURBS --
+    // reaches axially past every vertex, and a too-SHORT range makes the broad
+    // phase prune real face pairs (module review finding #6).
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
     for &(edge_id, _) in split_face
@@ -631,14 +635,9 @@ fn retrimmed_cylinder_surface(model: &mut BRepModel, split_face: &SplitFace) -> 
         .iter()
         .chain(split_face.inner_loops.iter().flatten())
     {
-        if let Some(edge) = model.edges.get(edge_id) {
-            for vid in [edge.start_vertex, edge.end_vertex] {
-                if let Some(p) = model.vertices.get_position(vid) {
-                    let v = (Point3::new(p[0], p[1], p[2]) - origin).dot(&axis);
-                    v_min = v_min.min(v);
-                    v_max = v_max.max(v);
-                }
-            }
+        if let Some((lo, hi)) = edge_axial_extent(model, edge_id, origin, axis) {
+            v_min = v_min.min(lo);
+            v_max = v_max.max(hi);
         }
     }
 
@@ -652,6 +651,85 @@ fn retrimmed_cylinder_surface(model: &mut BRepModel, split_face: &SplitFace) -> 
     new_cyl.height_limits = Some([v_min, v_max]);
     model.surfaces.add(Box::new(new_cyl))
 }
+
+/// The exact axial extent `(min, max)` of an edge's curve over the edge's own
+/// parameter range, measured along `axis` from `origin`.
+///
+/// The curve is sampled at [`AXIAL_EXTENT_SAMPLES`] points (ends included),
+/// then the lowest and highest samples are each refined by a golden-section
+/// search over their neighbouring sample intervals, so a smooth curve's
+/// interior extremum (an ellipse's lowest point between two vertices) is
+/// found to round-off. Falls back to the edge's vertices when its curve is
+/// missing. `None` when nothing can be measured.
+fn edge_axial_extent(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    origin: Point3,
+    axis: Vector3,
+) -> Option<(f64, f64)> {
+    let edge = model.edges.get(edge_id)?;
+    let along = |p: Point3| (p - origin).dot(&axis);
+    let Some(curve) = model.curves.get(edge.curve_id) else {
+        let mut ends = [edge.start_vertex, edge.end_vertex]
+            .into_iter()
+            .filter_map(|vid| model.vertices.get_position(vid))
+            .map(|p| along(Point3::new(p[0], p[1], p[2])));
+        let first = ends.next()?;
+        return Some(ends.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))));
+    };
+    let (t0, t1) = (edge.param_range.start, edge.param_range.end);
+    let at = |t: f64| curve.point_at(t).ok().map(along);
+    let n = AXIAL_EXTENT_SAMPLES;
+    let ts: Vec<f64> = (0..=n)
+        .map(|k| t0 + (t1 - t0) * k as f64 / n as f64)
+        .collect();
+    let vs: Vec<Option<f64>> = ts.iter().map(|&t| at(t)).collect();
+
+    // Refine an extremum around sample k: golden-section search on
+    // [t(k-1), t(k+1)] for the minimum of `sign * v(t)`.
+    let refine = |k: usize, sign: f64| -> Option<f64> {
+        let (mut a, mut b) = (ts[k.saturating_sub(1)], ts[(k + 1).min(n)]);
+        let g = (5f64.sqrt() - 1.0) / 2.0;
+        let mut c = b - g * (b - a);
+        let mut d = a + g * (b - a);
+        for _ in 0..AXIAL_EXTENT_REFINE_STEPS {
+            if sign * at(c)? < sign * at(d)? {
+                b = d;
+            } else {
+                a = c;
+            }
+            c = b - g * (b - a);
+            d = a + g * (b - a);
+        }
+        at(0.5 * (a + b))
+    };
+
+    let mut lo: Option<(usize, f64)> = None;
+    let mut hi: Option<(usize, f64)> = None;
+    for (k, v) in vs.iter().enumerate() {
+        let Some(v) = *v else { continue };
+        if lo.map_or(true, |(_, m)| v < m) {
+            lo = Some((k, v));
+        }
+        if hi.map_or(true, |(_, m)| v > m) {
+            hi = Some((k, v));
+        }
+    }
+    let (k_lo, v_lo) = lo?;
+    let (k_hi, v_hi) = hi?;
+    // The refined value can only improve on the sample; keep the better.
+    let v_lo = refine(k_lo, 1.0).map_or(v_lo, |r| r.min(v_lo));
+    let v_hi = refine(k_hi, -1.0).map_or(v_hi, |r| r.max(v_hi));
+    Some((v_lo, v_hi))
+}
+
+/// Samples per edge for [`edge_axial_extent`]: dense enough that a smooth
+/// bounding curve's extremum is bracketed by its neighbouring samples.
+const AXIAL_EXTENT_SAMPLES: usize = 32;
+
+/// Golden-section iterations per refined extremum: 0.618^60 of a sample
+/// interval is far below round-off.
+const AXIAL_EXTENT_REFINE_STEPS: usize = 60;
 
 /// Centroid of a face's outer-loop vertices (a stable-ordering anchor).
 fn boolean_face_centroid(model: &BRepModel, face_id: FaceId) -> [f64; 3] {
