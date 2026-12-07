@@ -62,8 +62,9 @@ pub(super) fn split_face_by_curves(
         }
         for &cid in curves {
             if let Some(c) = model.curves.get(cid) {
-                let s = c.evaluate(0.0).ok().map(|p| p.position);
-                let e = c.evaluate(1.0).ok().map(|p| p.position);
+                let range = c.parameter_range();
+                let s = c.evaluate(range.start).ok().map(|p| p.position);
+                let e = c.evaluate(range.end).ok().map(|p| p.position);
                 eprintln!("[bool]     cut curve={:?} start={:?} end={:?}", cid, s, e);
             }
         }
@@ -314,7 +315,14 @@ pub(super) fn split_face_by_curves(
         // boundary is already caught by the boundary-coincidence guard.
         let lies_in_preexisting_hole = match (&holed_boundary, model.curves.get(curve_id)) {
             (Some(boundary), Some(curve)) => {
-                cut_lies_in_a_hole(boundary, curve, 0.0, 1.0, &options.common.tolerance)
+                let range = curve.parameter_range();
+                cut_lies_in_a_hole(
+                    boundary,
+                    curve,
+                    range.start,
+                    range.end,
+                    &options.common.tolerance,
+                )
             }
             _ => false,
         };

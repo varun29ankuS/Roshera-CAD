@@ -448,15 +448,22 @@ pub(super) fn find_curve_curve_intersections(
 ) -> OperationResult<Vec<(f64, f64, f64)>> {
     const N: usize = 24;
 
+    // The search runs in NORMALISED parameters s in [0, 1] on each curve and
+    // returns each curve's OWN parameters. A Line, Arc or NURBS is natively
+    // [0, 1], but an Ellipse runs over [0, 2pi] in radians (review finding
+    // #1); the split loop maps a hit through the edge's native param_range.
+    let na = NormalisedCurve::new(curve_a);
+    let nb = NormalisedCurve::new(curve_b);
+
     // Pre-evaluate curve points at every parameter on the grid axes so
     // the (N+1)² distance grid is a single subtract+magnitude per cell.
     let mut pts_a: Vec<Point3> = Vec::with_capacity(N + 1);
     for i in 0..=N {
-        pts_a.push(curve_a.point_at(i as f64 / N as f64)?);
+        pts_a.push(na.point_at(i as f64 / N as f64)?);
     }
     let mut pts_b: Vec<Point3> = Vec::with_capacity(N + 1);
     for j in 0..=N {
-        pts_b.push(curve_b.point_at(j as f64 / N as f64)?);
+        pts_b.push(nb.point_at(j as f64 / N as f64)?);
     }
 
     let mut grid = vec![vec![0.0_f64; N + 1]; N + 1];
@@ -529,8 +536,8 @@ pub(super) fn find_curve_curve_intersections(
             ] {
                 let t_a = (best_t_a + dt_a).clamp(0.0, 1.0);
                 let t_b = (best_t_b + dt_b).clamp(0.0, 1.0);
-                let pt_a = curve_a.point_at(t_a)?;
-                let pt_b = curve_b.point_at(t_b)?;
+                let pt_a = na.point_at(t_a)?;
+                let pt_b = nb.point_at(t_b)?;
                 let dist = (pt_a - pt_b).magnitude();
                 if dist < best_dist {
                     best_dist = dist;
@@ -587,8 +594,8 @@ pub(super) fn find_curve_curve_intersections(
             None
         };
         if let Some(t_snap) = snap_a {
-            if let Ok(p) = curve_a.point_at(t_snap) {
-                if let Some((t_o, dist)) = curve_b
+            if let Ok(p) = na.point_at(t_snap) {
+                if let Some((t_o, dist)) = nb
                     .project_point(&p, *tolerance)
                     .into_iter()
                     .map(|(t, q)| (t, (q - p).magnitude()))
@@ -610,8 +617,8 @@ pub(super) fn find_curve_curve_intersections(
             None
         };
         if let Some(t_snap) = snap_b {
-            if let Ok(p) = curve_b.point_at(t_snap) {
-                if let Some((t_o, dist)) = curve_a
+            if let Ok(p) = nb.point_at(t_snap) {
+                if let Some((t_o, dist)) = na
                     .project_point(&p, *tolerance)
                     .into_iter()
                     .map(|(t, q)| (t, (q - p).magnitude()))
@@ -643,16 +650,8 @@ pub(super) fn find_curve_curve_intersections(
     // period. Without this, a line crossing near a circle's seam
     // produces two minima — one at t_b ≈ 0 and one at t_b ≈ 1 —
     // that name the same point and survive a naive abs() dedup.
-    let curve_a_period = if curve_a.is_periodic() {
-        curve_a.period()
-    } else {
-        None
-    };
-    let curve_b_period = if curve_b.is_periodic() {
-        curve_b.period()
-    } else {
-        None
-    };
+    let curve_a_period = na.period();
+    let curve_b_period = nb.period();
     let param_dist = |t1: f64, t2: f64, period: Option<f64>| -> f64 {
         let raw = (t1 - t2).abs();
         match period {
@@ -676,7 +675,66 @@ pub(super) fn find_curve_curve_intersections(
     // ascending parameter and would otherwise re-sort downstream.
     deduped.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    Ok(deduped)
+    Ok(deduped
+        .into_iter()
+        .map(|(sa, sb, d)| (na.native(sa), nb.native(sb), d))
+        .collect())
+}
+
+/// A curve read through NORMALISED parameters `s` in `[0, 1]` over its own
+/// `parameter_range()`. The crossing search's grid, step and terminal snapping
+/// are written in `[0, 1]`, which is a Line's, Arc's or NURBS's own domain but
+/// only the first radian of an Ellipse's `[0, 2pi]`.
+struct NormalisedCurve<'c> {
+    curve: &'c dyn Curve,
+    start: f64,
+    span: f64,
+}
+
+impl<'c> NormalisedCurve<'c> {
+    fn new(curve: &'c dyn Curve) -> Self {
+        let range = curve.parameter_range();
+        Self {
+            curve,
+            start: range.start,
+            span: range.end - range.start,
+        }
+    }
+
+    /// The curve's own parameter at normalised `s`.
+    fn native(&self, s: f64) -> f64 {
+        self.start + s * self.span
+    }
+
+    /// Normalised `s` of the curve's own parameter `t`.
+    fn normalised(&self, t: f64) -> f64 {
+        if self.span.abs() > 0.0 {
+            (t - self.start) / self.span
+        } else {
+            0.0
+        }
+    }
+
+    fn point_at(&self, s: f64) -> crate::math::MathResult<Point3> {
+        self.curve.point_at(self.native(s))
+    }
+
+    /// `Curve::project_point`, its parameters normalised.
+    fn project_point(&self, p: &Point3, tolerance: Tolerance) -> Vec<(f64, Point3)> {
+        self.curve
+            .project_point(p, tolerance)
+            .into_iter()
+            .map(|(t, q)| (self.normalised(t), q))
+            .collect()
+    }
+
+    /// The period in normalised units, for a periodic curve.
+    fn period(&self) -> Option<f64> {
+        if !self.curve.is_periodic() || self.span.abs() <= 0.0 {
+            return None;
+        }
+        self.curve.period().map(|p| p / self.span.abs())
+    }
 }
 
 /// Find existing vertex near a point or create a real vertex in the model

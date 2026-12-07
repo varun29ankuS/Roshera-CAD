@@ -20,7 +20,8 @@ pub(super) fn drop_pair_curves_in_preexisting_holes(
             let Some(curve) = model.curves.get(ic.curve_id) else {
                 return true;
             };
-            let in_hole = cut_lies_in_a_hole(&boundary, curve, 0.0, 1.0, tolerance);
+            let range = curve.parameter_range();
+            let in_hole = cut_lies_in_a_hole(&boundary, curve, range.start, range.end, tolerance);
             if in_hole && pipeline_trace_enabled() {
                 eprintln!(
                     "[bool]   pair-void filter: curve={:?} lies inside a pre-existing hole of face={:?} — dropped for BOTH operands",

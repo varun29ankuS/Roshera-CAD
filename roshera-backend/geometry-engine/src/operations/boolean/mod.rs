@@ -1120,9 +1120,13 @@ pub(super) fn create_edge_from_curve(
             received: format!("{:?}", curve_id),
         })?;
 
-    // Evaluate curve endpoints
-    let start_point = curve.evaluate(0.0)?.position;
-    let end_point = curve.evaluate(1.0)?.position;
+    // The edge spans the curve's OWN parameter range: [0, 1] for a Line, Arc,
+    // Circle or NURBS, but [0, 2pi] (radians) for an Ellipse. Stamping [0, 1]
+    // on an oblique plane x cylinder ellipse minted a 1-radian sliver instead
+    // of the closed section (module review finding #1).
+    let range = curve.parameter_range();
+    let start_point = curve.evaluate(range.start)?.position;
+    let end_point = curve.evaluate(range.end)?.position;
 
     // Create or find vertices. Slice 5 (tolerance authority): the weld ball
     // is τ_weld — the same source scale every other identity site derives
@@ -1146,7 +1150,7 @@ pub(super) fn create_edge_from_curve(
         end_vertex,
         curve_id,
         crate::primitives::edge::EdgeOrientation::Forward,
-        crate::primitives::curve::ParameterRange::new(0.0, 1.0),
+        crate::primitives::curve::ParameterRange::new(range.start, range.end),
         crate::math::Tolerance::default().distance(),
     );
 

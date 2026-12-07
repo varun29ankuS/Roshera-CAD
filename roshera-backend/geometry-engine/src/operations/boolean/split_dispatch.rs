@@ -60,7 +60,9 @@ fn build_shared_corner_endpoints(
         let Some(curve) = model.curves.get(*cid) else {
             continue;
         };
-        let (Ok(sp), Ok(ep)) = (curve.evaluate(0.0), curve.evaluate(1.0)) else {
+        // The curve's own ends (an Ellipse runs over [0, 2pi], not [0, 1]).
+        let range = curve.parameter_range();
+        let (Ok(sp), Ok(ep)) = (curve.evaluate(range.start), curve.evaluate(range.end)) else {
             continue;
         };
         endpoints.push((*cid, 0, sp.position));

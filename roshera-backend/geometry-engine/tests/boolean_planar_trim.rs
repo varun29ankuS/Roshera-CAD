@@ -634,3 +634,80 @@ fn a_box_sunk_into_the_top_still_cuts_its_pocket() {
         "the 6 x 6 x 2 pocket is cut: {o:?}"
     );
 }
+
+// ── An oblique plane cuts a cylinder in a full ellipse (review finding #1) ──
+//
+// A plane that is neither perpendicular nor parallel to a cylinder's axis
+// meets its lateral in an ELLIPSE, whose parameter runs over [0, 2pi]. The cut
+// edge was minted over [0, 1] -- 57 degrees of the 360 -- so the lateral was
+// split by a sliver, not the section.
+
+/// Cylinder r = 5, z 0..20, minus a 30-cube whose bottom face is the plane
+/// through (0, 0, 10) tilted 30 degrees about x. The plane passes through the
+/// axis at mid-height, so it leaves exactly the lower half of the cylinder by
+/// symmetry: pi * 25 * 10 = 785.398.
+#[test]
+fn a_cylinder_cut_by_an_oblique_plane_keeps_exactly_half() {
+    let mut m = BRepModel::new();
+    let cyl = create_cylinder(&mut m, 5.0, 20.0, [0.0, 0.0, 0.0]);
+    let cutter = create_box(&mut m, 30.0, 30.0, 30.0, [0.0, 0.0, 10.0]);
+    let tilt = Matrix4::rotation_axis(Point3::new(0.0, 0.0, 10.0), Vector3::X, PI / 6.0)
+        .expect("tilt about x through the axis point");
+    transform_solid(&mut m, cutter, tilt, TransformOptions::default()).expect("tilt the cutter");
+    let out = diff(&mut m, cyl, cutter, "cylinder - tilted box");
+
+    // The SHAPE, exactly: sound, three faces (bottom disc, wall, tilted cap),
+    // and the tilted cap bounded by the WHOLE ellipse -- its edges are exact
+    // ellipse arcs whose parameter spans sum to 2pi, every sample on both the
+    // cylinder and the tilted plane. A closed sound solid bounded so is the
+    // lower half.
+    let o = outcome(&mut m, out);
+    eprintln!("cylinder - tilted box: {o:?}");
+    assert!(o.sound, "must be SOUND: {o:?}");
+    assert_eq!(o.open_edges, 0, "{o:?}");
+    assert_eq!(
+        o.faces, 3,
+        "bottom disc, wall and the tilted elliptical cap: {o:?}"
+    );
+    let (sin30, cos30) = ((PI / 6.0).sin(), (PI / 6.0).cos());
+    let shell = m.solids.get(out).expect("solid").outer_shell;
+    let mut span = 0.0;
+    for &f in &m.shells.get(shell).expect("shell").faces {
+        let face = m.faces.get(f).expect("face");
+        for &e in &m.loops.get(face.outer_loop).expect("loop").edges {
+            let edge = m.edges.get(e).expect("edge");
+            let curve = m.curves.get(edge.curve_id).expect("curve");
+            if curve.type_name() != "Ellipse" {
+                continue;
+            }
+            span += (edge.param_range.end - edge.param_range.start).abs();
+            for k in 0..=8 {
+                let t = edge.param_range.start
+                    + (edge.param_range.end - edge.param_range.start) * k as f64 / 8.0;
+                let p = curve.point_at(t).expect("ellipse point");
+                let off_wall = ((p.x * p.x + p.y * p.y).sqrt() - 5.0).abs();
+                // The tilted plane through (0, 0, 10), normal (0, -sin30, cos30)
+                // up to sign.
+                let off_plane = (-p.y * sin30 + (p.z - 10.0) * cos30).abs();
+                assert!(
+                    off_wall < 1e-9 && off_plane < 1e-9,
+                    "ellipse sample off the section: wall {off_wall:e}, plane {off_plane:e}"
+                );
+            }
+        }
+    }
+    // Each ellipse edge is listed by the two faces that share it.
+    assert!(
+        (span - 2.0 * 2.0 * PI).abs() < 1e-9,
+        "the cut must be the whole ellipse on both faces it bounds: total span {span}"
+    );
+    // The volume as a sanity check only. The exact value is 785.398; the
+    // measurement reads 0.015% low on an ellipse-trimmed cylinder wall (its
+    // trimmed-area integral masks (u, v) cells, and this trim is not an
+    // iso-line), a separate defect in the mass-properties path.
+    assert!(
+        (o.volume - PI * 25.0 * 10.0).abs() <= 1e-3 * PI * 25.0 * 10.0,
+        "volume {} far from the exact 785.398",
+        o.volume
+    );
+}

@@ -11,12 +11,10 @@ use super::*;
 /// split:
 ///
 ///   1. The ellipse is a *periodic* curve whose native parameter range is
-///      `[0, 2π]` (radians), but `create_edge_from_curve` stamps every cut
-///      edge with a `[0,1]` range. For a `Circle` (period 1, normalised) that
-///      is the whole loop; for an `Ellipse` (parametrised in radians) it is a
-///      ~1-radian sliver with distinct endpoints — NOT a closed self-loop. So
-///      `presplit_closed_loop_edges` never sees it, and the sliver would only
-///      cut a tiny arc of the wall. We DISCARD that edge and emit the four
+///      `[0, 2π]` (radians); `create_edge_from_curve` mints the whole loop as
+///      one closed self-loop edge over that range. Its split points must be the
+///      two SHARED crossings, which `presplit_closed_loop_edges`' generic
+///      1/3 + 2/3 cut would not hit. We DISCARD that edge and emit the four
 ///      full-ellipse arcs directly, referencing the same whole-`Ellipse`
 ///      `curve_id` over `param_range` sub-intervals (spec §3.3: keep the exact
 ///      analytic curve; never down-convert).
