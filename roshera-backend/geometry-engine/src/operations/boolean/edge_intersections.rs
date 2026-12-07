@@ -79,31 +79,18 @@ pub(in crate::operations) fn compute_edge_intersections(
             // returns every local minimum below tolerance, so the split-op
             // loop below produces one T-junction per crossing per edge.
             let hits = find_curve_curve_intersections(curve_a, curve_b, tolerance)?;
+            let hit_params_b: Vec<f64> = hits.iter().map(|&(_, t_b, _)| t_b).collect();
             for (t_a, t_b, dist) in hits {
                 // Skip TANGENTIAL contacts. Where two curves touch but do not
-                // cross, their tangents are parallel; such a point does not
-                // separate the face into distinct cells, so splitting there only
-                // manufactures a degenerate arrangement vertex (two edges sharing
-                // one tangent line) that fractures the cell walk. The canonical
-                // case is a cut circle whose radius exactly equals a host edge's
-                // half-extent — tangent to all four box edges (#86): splitting at
-                // the four touch points shatters the clean interior-loop
-                // arrangement that a radius a hair smaller handles correctly,
-                // leaving a non-watertight cap. Only TRANSVERSAL crossings, whose
-                // unit tangents are non-parallel, genuinely subdivide a face.
-                if let (Ok(ta), Ok(tb)) = (curve_a.tangent_at(t_a), curve_b.tangent_at(t_b)) {
-                    let (na, nb) = (ta.magnitude(), tb.magnitude());
-                    if na > 1e-12 && nb > 1e-12 {
-                        // |sin θ| between the unit tangents. Below ~0.57° the
-                        // contact is a tangency, not a crossing. The threshold is
-                        // tight enough that even a shallow genuine crossing (a
-                        // circle just past tangent, radius ≳ 1.0001× the edge
-                        // half-extent) clears it and still splits.
-                        let sin_theta = ta.cross(&tb).magnitude() / (na * nb);
-                        if sin_theta < 1e-2 {
-                            continue;
-                        }
-                    }
+                // cross, such a point does not separate the face into distinct
+                // cells, so splitting there only manufactures a degenerate
+                // arrangement vertex (two edges sharing one tangent line) that
+                // fractures the cell walk. The canonical case is a cut circle
+                // whose radius exactly equals a host edge's half-extent —
+                // tangent to all four box edges (#86). A SHALLOW crossing is
+                // still a crossing and must split (review finding #7).
+                if is_tangential_touch(curve_a, curve_b, t_a, t_b, &hit_params_b, tolerance) {
+                    continue;
                 }
                 let point = curve_a.point_at(t_a)?;
                 new_intersections.push((eid_a, eid_b, point, t_a, t_b, dist));
@@ -634,6 +621,32 @@ pub(super) fn find_curve_curve_intersections(
         }
     }
 
+    // Shallow crossings (review finding #7). Two curves meeting at a shallow
+    // angle cross in a CLOSE PAIR (a circle just past tangent to a line),
+    // usually inside one grid cell, and the pattern search crawls along the
+    // long narrow valley between them: it finds one of them, or stalls just
+    // above tolerance and finds neither. Around every shallow close approach
+    // -- found or not -- scan curve B for changes of side relative to curve A
+    // and add each crossing found. A tangent touch or a near miss never
+    // changes side, so it gains nothing.
+    let shallow: Vec<(f64, f64)> = refined
+        .iter()
+        .filter(|&&(sa, sb, _)| {
+            let (Ok(ta), Ok(tb)) = (
+                curve_a.tangent_at(na.native(sa)),
+                curve_b.tangent_at(nb.native(sb)),
+            ) else {
+                return false;
+            };
+            let (ma, mb) = (ta.magnitude(), tb.magnitude());
+            ma > 1e-12 && mb > 1e-12 && ta.cross(&tb).magnitude() / (ma * mb) < SHALLOW_SIN
+        })
+        .map(|&(sa, sb, _)| (sa, sb))
+        .collect();
+    for (_, sb) in shallow {
+        refined.extend(side_change_crossings(&na, &nb, sb, 2.0 * cell, tolerance));
+    }
+
     // Tolerance gate: only true crossings survive. Sub-tolerance local
     // minima that aren't actually crossings (e.g. nearest-approach pairs
     // of skew lines that miss by 1 µm with a 1 nm tolerance) drop out.
@@ -680,6 +693,171 @@ pub(super) fn find_curve_curve_intersections(
         .map(|(sa, sb, d)| (na.native(sa), nb.native(sb), d))
         .collect())
 }
+
+/// Whether a hit between `curve_a` (at `t_a`) and `curve_b` (at `t_b`) is a
+/// tangential TOUCH -- `curve_b` meets `curve_a` and returns to the same
+/// side -- rather than a crossing.
+///
+/// Tangents meeting at [`SHALLOW_SIN`] or more are a crossing outright. Below
+/// that, the angle alone cannot tell: a circle of radius 10.0004 crosses the
+/// line y = 10 at 0.51 degrees yet runs 4e-4 past it, 400x the tolerance
+/// (review finding #7), while a circle of radius exactly 10 touches it (#86).
+/// So `curve_b` is sampled just before and just after the hit -- half the
+/// parameter gap to its nearest other hit on `curve_a`, so a neighbouring
+/// crossing is never stepped over, and at most [`SIDE_PROBE_FRACTION`] of its
+/// range -- and each sample's offset from its closest point on `curve_a` is
+/// compared: offsets on OPPOSITE sides mean `curve_b` crosses. Offsets on the
+/// same side, offsets both within tolerance (the curves run together), or a
+/// side that cannot be sampled (the hit is at an end of a non-periodic curve)
+/// read as a touch, as the angular test did.
+fn is_tangential_touch(
+    curve_a: &dyn Curve,
+    curve_b: &dyn Curve,
+    t_a: f64,
+    t_b: f64,
+    hit_params_b: &[f64],
+    tolerance: &Tolerance,
+) -> bool {
+    let (Ok(ta), Ok(tb)) = (curve_a.tangent_at(t_a), curve_b.tangent_at(t_b)) else {
+        return false;
+    };
+    let (na, nb) = (ta.magnitude(), tb.magnitude());
+    if na <= 1e-12 || nb <= 1e-12 {
+        return false;
+    }
+    if ta.cross(&tb).magnitude() / (na * nb) >= SHALLOW_SIN {
+        return false;
+    }
+
+    let range = curve_b.parameter_range();
+    let span = (range.end - range.start).abs();
+    let mut step = SIDE_PROBE_FRACTION * span;
+    for &other in hit_params_b {
+        let gap = (other - t_b).abs();
+        if gap > span * 1e-12 {
+            step = step.min(0.5 * gap);
+        }
+    }
+    let periodic = curve_b.is_periodic();
+    let (lo, hi) = (range.start.min(range.end), range.start.max(range.end));
+    let offset = |t: f64| -> Option<Vector3> {
+        if !periodic && !(lo..=hi).contains(&t) {
+            return None;
+        }
+        let q = curve_b.point_at(t).ok()?;
+        let (_, foot) = curve_a.closest_point(&q, *tolerance).ok()?;
+        Some(q - foot)
+    };
+    let (Some(after), Some(before)) = (offset(t_b + step), offset(t_b - step)) else {
+        return true;
+    };
+    let tol = tolerance.distance();
+    if after.magnitude() <= tol && before.magnitude() <= tol {
+        return true;
+    }
+    after.dot(&before) >= 0.0
+}
+
+/// Crossings of curve B over curve A within `half_window` (normalised) of
+/// `s_b`, as `(s_a, s_b, distance)` in normalised parameters.
+///
+/// Curve B is sampled at [`SIDE_SCAN_SAMPLES`] points across the window; each
+/// sample's offset from its closest point on curve A is signed against the
+/// largest offset in the window (the side curve B bulges to). Every change of
+/// sign between neighbouring samples brackets a crossing, which bisection
+/// pins down. Only crossings within tolerance are returned.
+fn side_change_crossings(
+    na: &NormalisedCurve<'_>,
+    nb: &NormalisedCurve<'_>,
+    s_b: f64,
+    half_window: f64,
+    tolerance: &Tolerance,
+) -> Vec<(f64, f64, f64)> {
+    let lo = (s_b - half_window).max(0.0);
+    let hi = (s_b + half_window).min(1.0);
+    if hi <= lo {
+        return Vec::new();
+    }
+    // Offset of curve B at `s` from its closest point on curve A, with that
+    // point's normalised parameter on A.
+    let offset = |s: f64| -> Option<(Vector3, f64)> {
+        let q = nb.point_at(s).ok()?;
+        let (s_a, foot) = na
+            .project_point(&q, *tolerance)
+            .into_iter()
+            .min_by(|x, y| {
+                (x.1 - q)
+                    .magnitude()
+                    .partial_cmp(&(y.1 - q).magnitude())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?;
+        Some((q - foot, s_a))
+    };
+    let n = SIDE_SCAN_SAMPLES;
+    let samples: Vec<(f64, Option<(Vector3, f64)>)> = (0..=n)
+        .map(|k| {
+            let s = lo + (hi - lo) * k as f64 / n as f64;
+            (s, offset(s))
+        })
+        .collect();
+    let Some(reference) = samples
+        .iter()
+        .filter_map(|(_, o)| o.map(|(d, _)| d))
+        .max_by(|x, y| {
+            x.magnitude()
+                .partial_cmp(&y.magnitude())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    else {
+        return Vec::new();
+    };
+    if reference.magnitude() <= tolerance.distance() {
+        return Vec::new();
+    }
+    let side = |d: Vector3| d.dot(&reference);
+
+    let mut found = Vec::new();
+    for pair in samples.windows(2) {
+        let ((s0, Some((d0, _))), (s1, Some((d1, _)))) = (pair[0], pair[1]) else {
+            continue;
+        };
+        if side(d0) * side(d1) >= 0.0 {
+            continue;
+        }
+        let (mut a, mut b, mut ga) = (s0, s1, side(d0));
+        for _ in 0..SIDE_BISECT_STEPS {
+            let m = 0.5 * (a + b);
+            let Some((dm, _)) = offset(m) else { break };
+            let gm = side(dm);
+            if ga * gm <= 0.0 {
+                b = m;
+            } else {
+                a = m;
+                ga = gm;
+            }
+        }
+        let s = 0.5 * (a + b);
+        if let Some((d, s_a)) = offset(s) {
+            if d.magnitude() < tolerance.distance() {
+                found.push((s_a, s, d.magnitude()));
+            }
+        }
+    }
+    found
+}
+
+/// Samples across a shallow hit's window in [`side_change_crossings`].
+const SIDE_SCAN_SAMPLES: usize = 64;
+
+/// Bisection steps per bracketed crossing: 2^-60 of a sample interval.
+const SIDE_BISECT_STEPS: usize = 60;
+
+/// Tangents meeting at |sin| of this or more (about 0.57 degrees) cross
+/// outright; below it the side test in [`is_tangential_touch`] decides.
+const SHALLOW_SIN: f64 = 1e-2;
+
+/// The largest side-probe step, as a fraction of the curve's parameter range.
+const SIDE_PROBE_FRACTION: f64 = 1e-2;
 
 /// A curve read through NORMALISED parameters `s` in `[0, 1]` over its own
 /// `parameter_range()`. The crossing search's grid, step and terminal snapping

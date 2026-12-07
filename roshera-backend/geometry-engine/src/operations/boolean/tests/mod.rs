@@ -22,6 +22,7 @@ mod planar_boundary;
 mod proptests;
 mod recording;
 mod selection;
+mod shallow_crossing;
 mod skew_bores_35;
 mod smoke;
 mod ssi_arms;
