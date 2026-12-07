@@ -36,15 +36,13 @@
 //! | cylinder  | radius, height                          | tessellation extents about the axis    |
 //! | box       | width, depth, height                    | tessellation extents along u, v, u×v   |
 //! | revolve   | meridian max radius, meridian extent    | tessellation extents about the axis    |
-//! | loft      | end-cap cross-section areas             | tessellated cap triangles (see below)  |
+//! | loft      | end-cap cross-section areas             | the cap face's exact trimmed integral  |
 //!
-//! The loft row is deliberately NOT the trimmed face-area integral
-//! `queries::measure` uses for ordinary planar faces. That was the first
-//! choice and was MEASURED not to work on this shape — a `nurbs_loft` cap's
-//! outer loop is one closed periodic-NURBS edge, so the integral refuses —
-//! and [`mesh_cross_section_area`] carries the observation in full, pinned by
-//! `loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path`. A
-//! header that named the integral here would be this module's own kind of lie.
+//! The loft row uses the same trimmed face-area integral `queries::measure`
+//! uses for ordinary planar faces (pinned by
+//! `loft_cap_area_is_the_exact_trimmed_integral`). Only when that integral
+//! cannot measure a cap does the reading fall back to the cap's tessellation
+//! triangles, and the reported method names which one was used.
 //!
 //! Extremal statistics (max radial distance, projected span) are used for the
 //! swept/extruded classes rather than means: a tessellation vertex lies ON the
@@ -385,39 +383,81 @@ pub fn planar_faces_in_plane(
     out
 }
 
-/// Area of the built cross-section lying in the given plane, read off the
-/// tessellation the operation already produced.
+/// How a cross-section area was read. Named in the report, because the two
+/// readings carry different error: the integral is exact, the mesh carries its
+/// chord error.
+const TRIMMED_INTEGRAL_METHOD: &str =
+    "exact trimmed area integral of the built solid's planar cap face in the requested \
+     section's own plane";
+const MESH_FALLBACK_METHOD: &str =
+    "summed area of the tessellation triangles belonging to the built solid's planar cap face \
+     in the requested section's own plane (the face's trimmed area integral could not measure it)";
+
+/// Area of the built cross-section lying in the given plane, with the method
+/// that measured it.
 ///
-/// The cap IS a face of the solid, and `TriangleMesh::face_map` says which
-/// triangles came from it, so summing those triangles' areas measures the
-/// cross-section the kernel actually built. The face's own trimmed area
-/// integral ([`crate::primitives::face::Face::area`]) was the first choice and
-/// was MEASURED not to work here: a `nurbs_loft` cap's outer loop is ONE closed
-/// periodic-NURBS edge — a single self-closing edge, so the loop walk sees one
-/// distinct vertex and the integral refuses with
-/// `InvalidParameter("Loop has fewer than 3 vertices")`. The cap face itself is
-/// found without trouble; only the integral declines
-/// (`loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path` pins
-/// both halves of that observation). The tessellated reading is
-/// chord-controlled, so its own discretization error is orders of magnitude
-/// below the fidelity band it feeds: a 64-point loft ring measured 0.0949%
-/// against its requested area, where the same ring at the historical 8-vertex
-/// density measured 10.86%.
+/// The cap IS a face of the solid, so its own exact trimmed area integral
+/// ([`crate::primitives::face::Face::area`], the path `queries::measure` uses
+/// for every ordinary planar face) is the reading. A `nurbs_loft` cap's outer
+/// loop is ONE closed periodic-NURBS edge, which the integral once refused
+/// ("Loop has fewer than 3 vertices"); it measures that loop since 2026-11
+/// (`loft_cap_area_is_the_exact_trimmed_integral`). Only when the integral
+/// fails on a face does the reading fall back to summing the cap's tessellation
+/// triangles, and the method string says so. The mesh reading is
+/// chord-controlled, far below the fidelity band it feeds.
 ///
-/// `None` when no face lies in that plane or no triangle came from one — the
-/// caller states that as a gap rather than reporting a fabricated 0.
-pub fn mesh_cross_section_area(
-    model: &BRepModel,
+/// The integral runs on a CLONE of each face: `Face::area` caches its stats on
+/// the face, and a measurement must not mutate the model it reads. The loop
+/// store is borrowed mutably only for the per-loop stats cache.
+///
+/// `None` when no face lies in that plane, or the integral failed and no
+/// triangle came from one -- the caller states that as a gap rather than
+/// reporting a fabricated 0.
+fn cross_section_area(
+    model: &mut BRepModel,
     mesh: &TriangleMesh,
     solid_id: SolidId,
     origin: Point3,
     normal: Vector3,
     distance_tol: f64,
-) -> Option<f64> {
+) -> Option<(f64, &'static str)> {
     let faces = planar_faces_in_plane(model, solid_id, origin, normal, distance_tol);
     if faces.is_empty() {
         return None;
     }
+    if let Some(area) = trimmed_integral_area(model, &faces) {
+        return Some((area, TRIMMED_INTEGRAL_METHOD));
+    }
+    mesh_area_of_faces(mesh, &faces).map(|area| (area, MESH_FALLBACK_METHOD))
+}
+
+/// Sum of the faces' exact trimmed area integrals; `None` if any face's
+/// integral fails or is not a finite positive area.
+fn trimmed_integral_area(model: &mut BRepModel, faces: &[u32]) -> Option<f64> {
+    let mut total = 0.0;
+    for &face_id in faces {
+        let mut face = model.faces.get(face_id)?.clone();
+        let tolerance = crate::math::Tolerance::from_distance(face.tolerance);
+        let area = face
+            .area(
+                &mut model.loops,
+                &model.vertices,
+                &model.edges,
+                &model.curves,
+                &model.surfaces,
+                tolerance,
+            )
+            .ok()?;
+        if !(area.is_finite() && area > 0.0) {
+            return None;
+        }
+        total += area;
+    }
+    Some(total)
+}
+
+/// Summed area of the tessellation triangles that came from `faces`.
+fn mesh_area_of_faces(mesh: &TriangleMesh, faces: &[u32]) -> Option<f64> {
     let mut total = 0.0;
     let mut counted = 0usize;
     for (index, tri) in mesh.triangles.iter().enumerate() {
@@ -609,8 +649,8 @@ pub fn revolve_fidelity(
 ///   direction is a PERIODIC CUBIC interpolated through the ring points, so a
 ///   coarsely-sampled ring is rounded out into the smooth curve it was sampling
 ///   from. Measured on this path, a ring is essentially the circle at BOTH
-///   densities (r=7 → built 153.84 at 64 points, 153.65 at 8, against the true
-///   circle's 153.94); the 10.86% at 8 points comes from the REQUESTED octagon
+///   densities (r=7 → built 153.94 at 64 points, 153.75 at 8, against the true
+///   circle's 153.94); the 10.94% at 8 points comes from the REQUESTED octagon
 ///   shrinking, not from the kernel deviating. That is still a real fidelity
 ///   fact — the caller asked for an octagonal section and got a round one — but
 ///   it is a sampling report, not a kernel defect, and the sign is what says so.
@@ -620,7 +660,7 @@ pub fn revolve_fidelity(
 /// ≈4.7%. Rings that coarse ARE materially not the shape they name, and the
 /// block says so with the number and the direction attached.
 pub fn loft_fidelity(
-    model: &BRepModel,
+    model: &mut BRepModel,
     mesh: &TriangleMesh,
     solid_id: SolidId,
     sections: &[Vec<Point3>],
@@ -649,7 +689,7 @@ pub fn loft_fidelity(
             );
             continue;
         };
-        match mesh_cross_section_area(
+        match cross_section_area(
             model,
             mesh,
             solid_id,
@@ -657,18 +697,12 @@ pub fn loft_fidelity(
             ring.normal,
             distance_tol,
         ) {
-            Some(area) => report.measured(
-                &name,
-                ring.area,
-                area,
-                "summed area of the tessellation triangles belonging to the built solid's \
-                 planar cap face in the requested section's own plane",
-            ),
+            Some((area, method)) => report.measured(&name, ring.area, area, method),
             None => report.gap(
                 &name,
                 "no planar face of the built solid lies in this section's plane (the cap was \
-                 not built there, or its trimmed area integral failed) — nothing measurable to \
-                 compare, so no number is reported",
+                 not built there), or neither its trimmed area integral nor its tessellation \
+                 measured it — nothing measurable to compare, so no number is reported",
             ),
         }
     }

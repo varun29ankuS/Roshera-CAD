@@ -825,11 +825,10 @@ fn radial_heuristic_disagreements(
 /// so the radial test flagged them opposite to every other quad in the same
 /// band, and a band whose faces disagree about which way is out cannot mint.
 ///
-/// The section is listed CLOCKWISE, and that is load-bearing: the
-/// counter-clockwise listing of the same L builds the same correctly oriented
-/// B-Rep and then TEARS in the tessellator non-convex planar cap, which is a
-/// different defect in a different subsystem. It has its own test immediately
-/// below, so this one can measure band orientation without also standing on it.
+/// The section is listed CLOCKWISE. The counter-clockwise listing of the same L
+/// once tore in the tessellator non-convex planar cap (a different subsystem);
+/// it has its own test immediately below, so this one measures band orientation
+/// without also standing on the cap.
 #[test]
 fn loft_l_section_to_a_congruent_l_section_builds_the_exact_prism() {
     const HEIGHT: f64 = 12.0;
@@ -869,30 +868,26 @@ fn loft_l_section_to_a_congruent_l_section_builds_the_exact_prism() {
 }
 
 /// The same L-prism, its sections listed COUNTER-CLOCKWISE: every lateral flag
-/// is still right, the mesh still cannot be oriented, and the loft REFUSES.
+/// is right AND the validated loft builds the same exact prism.
 ///
 /// A section authored direction is a statement about the edge list, not about
 /// the solid (`loft_opposite_winding_squares_builds_the_same_exact_box` pins
 /// that for a square), so this input asks for the same 864-unit prism as the
-/// case above. It does not get it -- and the reason is not the band. This test
-/// measures both halves of that sentence:
+/// case above. This test measures both halves:
 ///
 /// * built with `validate_result` off, EVERY lateral face oriented outward
 ///   normal agrees with its own boundary-traversal normal, which is the property
 ///   the band-orientation fix is for. The notch faces included.
-/// * built normally, the operation returns a typed error naming the mesh
-///   orientation. The tessellator tears this L-shaped cap -- the last measured
-///   symptom was 6 boundary edges and 2 inconsistently-directed edges, every one
-///   of them on the cap face, while its 8 vertices and its B-Rep loop are intact
-///   -- and a solid whose mesh cannot be oriented is exactly what the post-check
-///   exists to keep from minting. Refusing is the honest answer; the alternative
-///   is a certificate that reads `oriented=false` on a body the kernel handed
-///   out anyway.
+/// * built normally, the solid is closed, oriented and sound, with the exact
+///   prism volume.
 ///
-/// When the cap tessellation is fixed, this test goes red by BUILDING, and its
-/// replacement is the same assertions as the case above.
+/// History: until 2026-11 this listing was REFUSED, because the tessellator tore
+/// the non-convex L cap (6 boundary edges, 2 inconsistently directed, all on the
+/// cap) and the post-check would not mint a mesh it could not orient. The cap
+/// now tessellates cleanly, so the refusal was replaced by the assertions of
+/// the clockwise case. If the cap tears again, this test goes red by refusing.
 #[test]
-fn loft_l_section_whose_cap_the_mesh_cannot_orient_is_refused_not_minted() {
+fn loft_l_section_listed_counter_clockwise_builds_the_exact_prism() {
     const HEIGHT: f64 = 12.0;
 
     // Half one: the band flags are right.
@@ -942,18 +937,25 @@ fn loft_l_section_whose_cap_the_mesh_cannot_orient_is_refused_not_minted() {
         "L->L counter-clockwise: all {total} lateral flags agree with the radial heuristic, so this fixture proves nothing"
     );
 
-    // Half two: the validated loft refuses rather than minting it.
+    // Half two: the validated loft builds the same exact prism as the clockwise
+    // listing -- closed, oriented, sound, volume `area * height`.
     let mut m2 = BRepModel::new();
     let q0 = polygon_profile(&mut m2, &l_corners(0.0));
     let q1 = polygon_profile(&mut m2, &l_corners(HEIGHT));
-    let err = loft_profiles(&mut m2, vec![q0, q1], loft_solid_opts())
-        .expect_err("a loft whose mesh cannot be oriented must not mint");
-    let msg = format!("{err}");
+    let solid2 = loft_profiles(&mut m2, vec![q0, q1], loft_solid_opts())
+        .expect("the counter-clockwise L-section loft must build the L-prism");
+
+    let v = oracle(&mut m2, solid2);
+    assert_closed_oriented_and_sound(&v, "L->L counter-clockwise");
+
+    let expected = l_area() * HEIGHT;
+    let rel = (v.volume - expected).abs() / expected;
     assert!(
-        msg.contains("not a consistently oriented mesh"),
-        "the refusal must name the mesh orientation, got: {msg}"
+        rel < 1e-3,
+        "L->L counter-clockwise: volume {:.6} is {:.4}% off the exact prism {expected:.6}",
+        v.volume,
+        rel * 100.0
     );
-    assert!(!msg.contains("  "), "refusal has a double space: {msg}");
 }
 
 /// A thin L-section lofted to the rectangle that bounds it.

@@ -162,3 +162,35 @@ Whether the minted solid is right is NOT yet known: it may be an improvement
 requires measuring it: closed, oriented, volume equal to the analytic L-prism
 volume; if so, the test is re-pinned to "builds the right solid"; if not, the
 refusal is restored.
+
+## 2026-12-07: both resolved
+
+### `loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path` -> `loft_cap_area_is_the_exact_trimmed_integral`
+
+The tripwire's instruction was carried out. `queries::fidelity` now reads a
+loft cap's area from the face's exact trimmed integral (`Face::area` on a
+clone of the face; `loft_fidelity` takes `&mut BRepModel` for the loop-stats
+cache, and the api-server takes the write lock). The tessellation reading
+stays only as the stated fallback when the integral cannot measure a face,
+and the reported method names which one was used. The private helper
+`mesh_cross_section_area` was replaced by `cross_section_area`.
+
+RED before: the new test failed with method = "summed area of the
+tessellation ...", reported 113.022843 against the integral 113.096892.
+GREEN after: reported = integral = 113.096891674304 (pi * 36 = 113.097336).
+The 64-point fidelity ring now reads 153.937564 (true circle 153.938040)
+where the mesh read 153.836733: deviation 0.1605% against the requested
+64-gon (was 0.0949%, which mixed in the mesh's own chord deficit). The 8-point
+ring reads 10.9360% (was 10.8635%).
+
+### `loft_l_section_whose_cap_the_mesh_cannot_orient_is_refused_not_minted` -> `loft_l_section_listed_counter_clockwise_builds_the_exact_prism`
+
+MEASURED: an improvement, not a wrong solid. The validated loft of the
+counter-clockwise L now builds a solid that passes the same oracle as the
+clockwise case: zero boundary edges, zero non-manifold edges, oriented,
+B-Rep valid, sound, and volume within 1e-3 of `l_area() * HEIGHT` (the exact
+prism). The test's own instruction ("its replacement is the same assertions
+as the case above") was followed; the band-orientation half is unchanged. If
+the cap tears again, the test goes red by refusing.
+
+Both lines removed from KNOWN_REDS.md; the file is empty.

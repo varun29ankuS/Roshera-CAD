@@ -38,7 +38,7 @@
 # against the one before it, so a section pair whose loops start at different
 # places no longer lofts through a twisted band. See
 # geometry-engine/docs/burndown-diag-loft-family.md for the diagnosis and the
-# closing measurement. This file is empty of entries again; any new one requires
-# a diagnosis doc per the ratchet rule above.
-fidelity_requested_vs_measured::loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path  # diag: docs/burndown-diag-loft-family.md#2026-11-18-two-loft-reds-found-by-the-drawing-rewrites-full-gate
-loft_orientation::loft_l_section_whose_cap_the_mesh_cannot_orient_is_refused_not_minted  # diag: docs/burndown-diag-loft-family.md#2026-11-18-two-loft-reds-found-by-the-drawing-rewrites-full-gate
+# closing measurement.
+# Two loft entries were added 2026-11-18 and REMOVED 2026-12-07, both fixed (see
+# the same doc, section "2026-12-07: both resolved"). This file is empty of
+# entries again; any new one requires a diagnosis doc per the ratchet rule above.

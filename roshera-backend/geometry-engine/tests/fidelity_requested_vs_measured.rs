@@ -122,10 +122,10 @@ fn cylinder_fidelity_is_exact_the_calibration_case() {
 fn well_sampled_loft_rings_stay_inside_the_fidelity_band() {
     let sections = vec![circle_ring(64, 7.0, 0.0), circle_ring(64, 4.5, 26.0)];
     let requested = sections.clone();
-    let (model, sid) = lofted(sections);
+    let (mut model, sid) = lofted(sections);
     let mesh = mesh_of(&model, sid);
 
-    let report = loft_fidelity(&model, &mesh, sid, &requested, 1e-6);
+    let report = loft_fidelity(&mut model, &mesh, sid, &requested, 1e-6);
     for q in &report.quantities {
         eprintln!(
             "[fidelity loft 64-pt] {} requested={:.6} measured={:.6} deviation={:.4}%",
@@ -183,7 +183,7 @@ fn coarse_loft_rings_are_sound_but_not_the_geometry_that_was_asked_for() {
     let sound = cert.is_sound();
     let mesh = mesh_of(&model, sid);
 
-    let report = loft_fidelity(&model, &mesh, sid, &requested, 1e-6);
+    let report = loft_fidelity(&mut model, &mesh, sid, &requested, 1e-6);
     for q in &report.quantities {
         eprintln!(
             "[fidelity loft 8-pt] {} requested={:.6} measured={:.6} deviation={:.4}% \
@@ -223,24 +223,25 @@ fn coarse_loft_rings_are_sound_but_not_the_geometry_that_was_asked_for() {
     );
 }
 
-/// PINS THE MEASUREMENT CHOICE. The cap face IS found by plane coincidence —
-/// the loft measurement does not fail for want of a face — but the face's own
-/// trimmed area integral (`Face::area`, the path `queries::measure` uses for
-/// every ordinary planar face) does not produce a usable area for a cap whose
-/// outer loop is ONE closed periodic-NURBS edge. That is why
-/// `mesh_cross_section_area` reads the tessellation instead, and this case is
-/// the evidence rather than an assertion in a comment. If the integral ever
-/// learns this loop shape, this test goes red and the cheaper, exact path
-/// becomes available.
+/// PINS THE MEASUREMENT CHOICE. A loft cap's area is read from the face's own
+/// exact trimmed area integral (`Face::area`, the path `queries::measure` uses
+/// for every ordinary planar face), not from the tessellation.
+///
+/// History: a `nurbs_loft` cap's outer loop is ONE closed periodic-NURBS edge,
+/// and the integral used to refuse it ("Loop has fewer than 3 vertices"), so
+/// the fidelity reading summed cap triangles instead. The integral learned the
+/// loop shape in 2026-11 (it reads the r = 6 cap within 4e-6 of pi * 36), and
+/// the reading switched to it. Two independent checks here: the method the
+/// report names, and the number equal to `Face::area` computed directly on the
+/// cap -- a mesh reading differs from it by its chord error and fails both.
 #[test]
-fn loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path() {
+fn loft_cap_area_is_the_exact_trimmed_integral() {
     let sections = vec![circle_ring(48, 6.0, 0.0), circle_ring(48, 6.0, 10.0)];
     let requested = sections.clone();
     let (mut model, sid) = lofted(sections);
 
     let bottom = ring_plane(requested.first().expect("bottom ring")).expect("bottom ring plane");
     let faces = planar_faces_in_plane(&model, sid, bottom.centroid, bottom.normal, 1e-6);
-    eprintln!("[fidelity loft caps] plane-coincident faces at the bottom ring: {faces:?}");
     assert_eq!(
         faces.len(),
         1,
@@ -254,28 +255,42 @@ fn loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path() {
         .map(|f| geometry_engine::math::Tolerance::from_distance(f.tolerance))
         .expect("cap face tolerance");
     let mut face_clone = model.faces.get(face_id).expect("cap face").clone();
-    let integral = face_clone.area(
-        &mut model.loops,
-        &model.vertices,
-        &model.edges,
-        &model.curves,
-        &model.surfaces,
-        tol,
-    );
-    let expected = std::f64::consts::PI * 36.0;
-    eprintln!(
-        "[fidelity loft caps] Face::area on the cap = {integral:?} (a circle of r=6 encloses \
-         {expected:.4})"
-    );
-    let usable = integral
-        .as_ref()
-        .ok()
-        .is_some_and(|a| a.is_finite() && (a - expected).abs() / expected <= 0.02);
+    let integral = face_clone
+        .area(
+            &mut model.loops,
+            &model.vertices,
+            &model.edges,
+            &model.curves,
+            &model.surfaces,
+            tol,
+        )
+        .expect("the trimmed integral measures a single-closed-NURBS-edge cap");
+    let circle = std::f64::consts::PI * 36.0;
     assert!(
-        !usable,
-        "Face::area now measures a single-closed-NURBS-edge cap loop correctly \
-         ({integral:?}) — switch mesh_cross_section_area back to the exact trimmed \
-         integral and delete this case"
+        (integral - circle).abs() / circle < 1e-4,
+        "the cap integral {integral} must be the r = 6 circle {circle}"
+    );
+
+    let mesh = mesh_of(&model, sid);
+    let report = loft_fidelity(&mut model, &mesh, sid, &requested, 1e-6);
+    let cap = report
+        .quantities
+        .iter()
+        .find(|q| q.name == "cap_area_bottom")
+        .expect("the bottom cap is measured");
+    eprintln!(
+        "[fidelity loft caps] integral={integral:.12} reported={:.12} method={}",
+        cap.measured, cap.method
+    );
+    assert!(
+        cap.method.starts_with("exact trimmed area integral"),
+        "the cap must be measured by the exact integral, got: {}",
+        cap.method
+    );
+    assert!(
+        (cap.measured - integral).abs() <= 1e-9 * integral,
+        "the reported cap area {} must be the exact integral {integral}",
+        cap.measured
     );
 }
 
@@ -285,12 +300,12 @@ fn loft_cap_faces_are_found_but_the_trimmed_integral_is_not_the_path() {
 #[test]
 fn an_unmeasurable_loft_reports_a_gap_never_a_zero() {
     let sections = vec![circle_ring(48, 5.0, 0.0), circle_ring(48, 5.0, 12.0)];
-    let (model, sid) = lofted(sections);
+    let (mut model, sid) = lofted(sections);
     let mesh = mesh_of(&model, sid);
 
     // One section only — the request no longer describes a loft, so there is
     // nothing to compare.
-    let report = loft_fidelity(&model, &mesh, sid, &[circle_ring(48, 5.0, 0.0)], 1e-6);
+    let report = loft_fidelity(&mut model, &mesh, sid, &[circle_ring(48, 5.0, 0.0)], 1e-6);
     assert!(
         report.quantities.is_empty(),
         "a gap must never mint a quantity"

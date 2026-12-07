@@ -6690,12 +6690,14 @@ async fn create_nurbs_loft_primitive(
     // the certificate could not see it. The two end caps ARE faces of the built
     // solid, so their cross-section area is a direct reading of what the kernel
     // produced against the rings the caller supplied. Measured on this path: a
-    // 64-point ring reads 0.0949%; the same ring at the historical 8-vertex
-    // density reads 10.86% and this block says so while `sound` stays true.
+    // 64-point ring reads 0.16%; the same ring at the historical 8-vertex
+    // density reads 10.94% and this block says so while `sound` stays true.
     let fidelity_report = {
-        let model = model_handle.read().await;
+        // Write lock: the cap's exact trimmed area integral caches per-loop
+        // stats in the loop store (the face itself is measured on a clone).
+        let mut model = model_handle.write().await;
         geometry_engine::queries::fidelity::loft_fidelity(
-            &model,
+            &mut model,
             &tri_mesh,
             result_solid_id,
             &requested_sections,
