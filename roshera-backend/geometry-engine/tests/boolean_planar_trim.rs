@@ -566,3 +566,71 @@ fn r1c_r4_99_slot_end_is_sound_and_exact() {
 fn r1k_blind_r8_slot_end_is_recorded() {
     record("R1k r8 blind", 3000.0, 8.0, 11.0, 10.0);
 }
+
+// ── Touching operands under Difference (module review finding #3) ────────
+//
+// A box B that only RESTS on A (anti-domain contact: B's material is on the
+// far side of the shared plane) removes nothing, so A - B is A. The coincident
+// patch of A's face must be KEPT: the material behind it survives. Until
+// 2026-12-07 Difference dropped every OnBoundary fragment, so A came back with
+// a square hole in its top.
+
+/// A: 10 x 10 x 10, z 0..10. The tool sits on it as given.
+fn touching_difference(tool_w: f64, tool_d: f64, tool_h: f64, base: [f64; 3]) -> Outcome {
+    let mut m = BRepModel::new();
+    let a = create_box(&mut m, 10.0, 10.0, 10.0, [0.0, 0.0, 0.0]);
+    let b = create_box(&mut m, tool_w, tool_d, tool_h, base);
+    let out = diff(&mut m, a, b, "A - B");
+    outcome(&mut m, out)
+}
+
+/// Mutation: restore "Difference drops every OnBoundary fragment" -> A's top
+/// loses the 6 x 6 patch -> open edges / volume -> RED.
+#[test]
+fn a_box_resting_on_top_removes_nothing() {
+    let o = touching_difference(6.0, 6.0, 5.0, [0.0, 0.0, 10.0]);
+    eprintln!("box resting on top: {o:?}");
+    assert!(o.sound, "A - (box resting on A) must be SOUND: {o:?}");
+    assert_eq!(o.open_edges, 0, "{o:?}");
+    assert_eq!(o.non_manifold_edges, 0, "{o:?}");
+    assert!(
+        (o.volume - 1000.0).abs() <= 1e-6 * 1000.0,
+        "A is unchanged: {o:?}"
+    );
+    assert_eq!(
+        o.faces, 6,
+        "A is unchanged, so its six faces carry no footprint seam: {o:?}"
+    );
+}
+
+#[test]
+fn a_box_touching_a_side_face_removes_nothing() {
+    // B spans x 5..11: its -x face lies on A's +x face.
+    let o = touching_difference(6.0, 6.0, 6.0, [8.0, 0.0, 2.0]);
+    eprintln!("box touching a side: {o:?}");
+    assert!(o.sound, "A - (box touching A's side) must be SOUND: {o:?}");
+    assert_eq!(o.open_edges, 0, "{o:?}");
+    assert_eq!(o.non_manifold_edges, 0, "{o:?}");
+    assert!(
+        (o.volume - 1000.0).abs() <= 1e-6 * 1000.0,
+        "A is unchanged: {o:?}"
+    );
+    assert_eq!(
+        o.faces, 6,
+        "A is unchanged, so its six faces carry no footprint seam: {o:?}"
+    );
+}
+
+/// Guard: the same tool sunk 2 into A overlaps (same-domain region), so the
+/// pocket 6 x 6 x 2 IS removed. The fix must not keep material it should cut.
+#[test]
+fn a_box_sunk_into_the_top_still_cuts_its_pocket() {
+    let o = touching_difference(6.0, 6.0, 5.0, [0.0, 0.0, 8.0]);
+    eprintln!("box sunk 2 into the top: {o:?}");
+    assert!(o.sound, "{o:?}");
+    assert_eq!(o.open_edges, 0, "{o:?}");
+    assert!(
+        (o.volume - (1000.0 - 6.0 * 6.0 * 2.0)).abs() <= 1e-6 * 1000.0,
+        "the 6 x 6 x 2 pocket is cut: {o:?}"
+    );
+}

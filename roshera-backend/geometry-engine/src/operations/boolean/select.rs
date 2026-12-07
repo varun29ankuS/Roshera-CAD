@@ -545,75 +545,110 @@ pub(super) fn cull_internal_coincident_faces(
     solid_b: SolidId,
     tolerance: &Tolerance,
 ) -> Vec<SplitFace> {
-    // Slice 5 (tolerance authority): ε derives from the authority.
-    const EPS: f64 = crate::math::tolerance::authority::EPS_PROBE;
     faces
         .into_iter()
         .filter(|face| {
             if !matches!(face.classification, FaceClassification::OnBoundary) {
                 return true;
             }
-            let Ok(p) = get_face_interior_point(model, face) else {
-                return true;
-            };
-            let Some(surface) = model.surfaces.get(face.surface) else {
-                return true;
-            };
-            let Ok((u, v)) = surface.closest_point(&p, *tolerance) else {
-                return true;
-            };
-            let Ok(sp) = surface.evaluate_full(u, v) else {
-                return true;
-            };
-            let Ok(n) = sp.normal.normalize() else {
-                return true;
-            };
-            let probe = Point3::new(p.x + n.x * EPS, p.y + n.y * EPS, p.z + n.z * EPS);
-            let cls_a = classify_point_relative_to_solid(model, probe, solid_a, tolerance);
-            let cls_b = classify_point_relative_to_solid(model, probe, solid_b, tolerance);
-            // Slice 5 probe honesty: an `OnBoundary` (or failed) probe verdict
-            // means the probe sits within the classifier's coincidence band of
-            // some face — a feature THINNER than the band (a 1e-5 sliver wall
-            // standing on this very seam) is invisible to it, so the boolean
-            // in_a==in_b compare would read blindness as "void" and keep an
-            // internal interface (or vice versa). Fall back to SYMBOLIC
-            // evidence: the coincident partner face's own outward facing (no
-            // probe at all — spec §3.4's same-domain pairing direction).
-            match (cls_a, cls_b) {
-                (Ok(a_cls), Ok(b_cls))
-                    if !matches!(a_cls, FaceClassification::OnBoundary)
-                        && !matches!(b_cls, FaceClassification::OnBoundary) =>
-                {
-                    let in_a = matches!(a_cls, FaceClassification::Inside);
-                    let in_b = matches!(b_cls, FaceClassification::Inside);
-                    // Anti-domain (opposite sides) ⇒ internal ⇒ drop.
-                    // Same-domain ⇒ keep.
-                    in_a == in_b
-                }
-                (cls_a, cls_b) => {
-                    match coincident_partner_same_facing(
-                        model, face, solid_a, solid_b, &p, tolerance,
-                    ) {
-                        // Symbolic evidence found: a PARALLEL coincident
-                        // partner face on the other operand. Same facing ⇒
-                        // same-domain seam ⇒ keep; anti ⇒ mating interface ⇒
-                        // internal ⇒ drop.
-                        Some(same_facing) => same_facing,
-                        // No coincident parallel partner: the OnBoundary came
-                        // from unrelated nearby geometry — fall back to the
-                        // legacy compare (OnBoundary counts as not-inside),
-                        // preserving pre-Slice-5 behaviour for every case the
-                        // probe blindness cannot actually corrupt.
-                        None => {
-                            let in_a = matches!(cls_a, Ok(FaceClassification::Inside));
-                            let in_b = matches!(cls_b, Ok(FaceClassification::Inside));
-                            in_a == in_b
-                        }
-                    }
-                }
-            }
+            // Anti-domain ⇒ internal ⇒ drop. Same-domain, or no evidence
+            // (a geometric query failed) ⇒ keep.
+            coincident_is_same_domain(model, face, solid_a, solid_b, tolerance).unwrap_or(true)
         })
         .collect()
+}
+
+/// Difference contact (module review finding #3): an A fragment that is
+/// coincident with a B face whose material lies on the FAR side (B only rests
+/// on A: anti-domain contact) bounds material that survives `A − B` -- A's
+/// material on one side, B's (removed, so void) on the other. It is a boundary
+/// of the result exactly as an `Outside` face is, and is reclassified
+/// `Outside` so selection, the same-origin merge and the cull all keep it. Its
+/// B partner is reclassified `Outside` too, which Difference drops (an `Outside`
+/// face of B is not part of `A − B`).
+///
+/// Same-domain coincident fragments (both solids on the same side: the
+/// material behind A's face is inside B and is removed) and fragments with no
+/// evidence keep `OnBoundary`, which Difference drops, as before.
+///
+/// Before this, Difference dropped every `OnBoundary` fragment and the cull
+/// dropped anti-domain ones for every operation, so a box resting on A cut a
+/// hole the shape of its footprint into A's face.
+pub(super) fn resolve_difference_contacts(
+    model: &BRepModel,
+    faces: Vec<SplitFace>,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    tolerance: &Tolerance,
+) -> Vec<SplitFace> {
+    faces
+        .into_iter()
+        .map(|mut face| {
+            if matches!(face.classification, FaceClassification::OnBoundary)
+                && coincident_is_same_domain(model, &face, solid_a, solid_b, tolerance)
+                    == Some(false)
+            {
+                face.classification = FaceClassification::Outside;
+            }
+            face
+        })
+        .collect()
+}
+
+/// Whether a coincident (`OnBoundary`) fragment sits on a SAME-domain seam
+/// (both solids' material on the same side of it, or both void there) rather
+/// than an ANTI-domain interface (the solids on opposite sides).
+///
+/// Discriminator (orientation-independent): probe one side of the fragment,
+/// `p + ε·n`, and classify it against BOTH solids; same-domain iff
+/// `inside(A) == inside(B)`. `None` when a geometric query needed for the
+/// probe fails.
+fn coincident_is_same_domain(
+    model: &BRepModel,
+    face: &SplitFace,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    tolerance: &Tolerance,
+) -> Option<bool> {
+    // Slice 5 (tolerance authority): ε derives from the authority.
+    const EPS: f64 = crate::math::tolerance::authority::EPS_PROBE;
+    let p = get_face_interior_point(model, face).ok()?;
+    let surface = model.surfaces.get(face.surface)?;
+    let (u, v) = surface.closest_point(&p, *tolerance).ok()?;
+    let n = surface.evaluate_full(u, v).ok()?.normal.normalize().ok()?;
+    let probe = Point3::new(p.x + n.x * EPS, p.y + n.y * EPS, p.z + n.z * EPS);
+    let cls_a = classify_point_relative_to_solid(model, probe, solid_a, tolerance);
+    let cls_b = classify_point_relative_to_solid(model, probe, solid_b, tolerance);
+    // Slice 5 probe honesty: an `OnBoundary` (or failed) probe verdict means
+    // the probe sits within the classifier's coincidence band of some face — a
+    // feature THINNER than the band (a 1e-5 sliver wall standing on this very
+    // seam) is invisible to it, so the in_a == in_b compare would read
+    // blindness as "void". Fall back to SYMBOLIC evidence: the coincident
+    // partner face's own outward facing (no probe at all — spec §3.4's
+    // same-domain pairing direction).
+    Some(match (cls_a, cls_b) {
+        (Ok(a_cls), Ok(b_cls))
+            if !matches!(a_cls, FaceClassification::OnBoundary)
+                && !matches!(b_cls, FaceClassification::OnBoundary) =>
+        {
+            matches!(a_cls, FaceClassification::Inside)
+                == matches!(b_cls, FaceClassification::Inside)
+        }
+        (cls_a, cls_b) => {
+            match coincident_partner_same_facing(model, face, solid_a, solid_b, &p, tolerance) {
+                // A PARALLEL coincident partner face on the other operand:
+                // same facing ⇒ same-domain seam; anti ⇒ mating interface.
+                Some(same_facing) => same_facing,
+                // No coincident parallel partner: the OnBoundary came from
+                // unrelated nearby geometry — the legacy compare (OnBoundary
+                // counts as not-inside), pre-Slice-5 behaviour.
+                None => {
+                    matches!(cls_a, Ok(FaceClassification::Inside))
+                        == matches!(cls_b, Ok(FaceClassification::Inside))
+                }
+            }
+        }
+    })
 }
 
 /// Symbolic same-domain evidence for a coincident (`OnBoundary`) fragment when

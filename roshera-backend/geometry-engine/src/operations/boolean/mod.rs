@@ -582,6 +582,20 @@ pub fn boolean_operation(
         // preserving for cases where no nesting fires; Slice 3 wires
         // selection + topology reconstruction to consume the new
         // structure.
+        // Difference contacts (review finding #3): an A face that B only rests
+        // on (anti-domain) bounds surviving material; reclassify it before the
+        // merge, the cull and selection so all three keep it.
+        let classified_faces = if operation == BooleanOp::Difference {
+            resolve_difference_contacts(
+                model,
+                classified_faces,
+                solid_a,
+                solid_b,
+                &options.common.tolerance,
+            )
+        } else {
+            classified_faces
+        };
         let mut merged_faces = merge_same_origin_fragments(
             model,
             classified_faces,
