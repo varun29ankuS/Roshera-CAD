@@ -180,6 +180,13 @@ fn point_inside_cylinder_solid(
     }
     // Identify the (single) finite cylinder shared by every lateral face and
     // confirm every other face is a planar cap perpendicular to its axis.
+    //
+    // Every lateral must also span the SAME axial range. A boolean re-trims
+    // each lateral fragment to its own `height_limits`, so a cylinder cut into
+    // coaxial lumps (perpendicular caps only) has laterals with different
+    // ranges; taking the first one's range classified every point of the other
+    // lumps Outside (module review finding #5). Such a solid is not one finite
+    // cylinder, and falls through to the general classifier.
     let mut params: Option<(Point3, Vector3, f64, f64, f64)> = None;
     for &fid in &faces {
         let surf = model
@@ -191,10 +198,12 @@ fn point_inside_cylinder_solid(
             let (h0, h1) = (a0.min(a1), a0.max(a1));
             match params {
                 None => params = Some((cyl.origin, cyl.axis, cyl.radius, h0, h1)),
-                Some((o, a, r, _, _)) => {
+                Some((o, a, r, p0, p1)) => {
                     if (cyl.origin - o).magnitude() > tolerance.distance()
                         || cyl.axis.dot(&a).abs() < 1.0 - 1.0e-6
                         || (cyl.radius - r).abs() > tolerance.distance()
+                        || (h0 - p0).abs() > tolerance.distance()
+                        || (h1 - p1).abs() > tolerance.distance()
                     {
                         return None;
                     }

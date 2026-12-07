@@ -15,6 +15,7 @@ mod curve_crossings;
 mod cut_filtering;
 mod face_loops;
 mod intersection_vertex;
+mod lone_cylinder;
 mod membership_ray;
 mod merge_pass;
 mod planar_boundary;
