@@ -297,21 +297,14 @@ pub(super) fn march_surface_intersection(
                 OperationError::NumericalError(format!("surface-surface intersection: {e}"))
             })?;
 
-    let mut curves = Vec::with_capacity(traced.len());
+    let mut branches = Vec::with_capacity(traced.len());
     for t in traced {
-        if t.points.len() < 2 {
-            continue;
-        }
-        let curve = fit_curve_to_polyline(&t.points, tolerance)?;
-        curves.push(SurfaceIntersectionCurve {
-            curve,
-            on_surface_a: create_parametric_curve(&t.params1),
-            on_surface_b: create_parametric_curve(&t.params2),
-            crossings: Vec::new(),
-        });
+        branches.push(TracedBranch::new(t.points, t.params1, t.params2)?);
     }
-
-    merge_connected_curves(curves, tolerance)
+    chain_traced_branches(branches, tolerance)
+        .into_iter()
+        .map(|b| b.into_curve(tolerance))
+        .collect()
 }
 
 /// Fit a curve to intersection points
@@ -376,168 +369,147 @@ pub(super) fn create_parametric_curve(params: &[(f64, f64)]) -> ParametricCurve 
     }
 }
 
-/// Merge curves that connect
-pub(super) fn merge_connected_curves(
-    curves: Vec<SurfaceIntersectionCurve>,
-    tolerance: &Tolerance,
-) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
-    if curves.len() <= 1 {
-        return Ok(curves);
+/// One traced branch of a surface-surface intersection: its 3-D samples and
+/// each sample's `(u, v)` on surface A and on surface B, index for index.
+///
+/// Branches are chained HERE, on the traced samples, before any curve is
+/// fitted: joining two fitted curves would mean resampling them, which loses
+/// the marcher's own step control.
+pub(super) struct TracedBranch {
+    pub(super) points: Vec<Point3>,
+    pub(super) params_a: Vec<(f64, f64)>,
+    pub(super) params_b: Vec<(f64, f64)>,
+}
+
+impl TracedBranch {
+    /// A branch from parallel sample lists. The three lists describe the same
+    /// samples, so lists of different lengths are a marcher defect and are
+    /// refused rather than silently truncated.
+    pub(super) fn new(
+        points: Vec<Point3>,
+        params_a: Vec<(f64, f64)>,
+        params_b: Vec<(f64, f64)>,
+    ) -> OperationResult<Self> {
+        if points.len() != params_a.len() || points.len() != params_b.len() {
+            return Err(OperationError::NumericalError(format!(
+                "traced intersection branch has {} points but {} and {} parameter pairs",
+                points.len(),
+                params_a.len(),
+                params_b.len()
+            )));
+        }
+        Ok(Self {
+            points,
+            params_a,
+            params_b,
+        })
     }
 
-    let mut merged = Vec::new();
-    let mut used = vec![false; curves.len()];
+    fn head(&self) -> Option<Point3> {
+        self.points.first().copied()
+    }
 
-    // Find connected curve chains
-    for i in 0..curves.len() {
-        if used[i] {
-            continue;
+    fn tail(&self) -> Option<Point3> {
+        self.points.last().copied()
+    }
+
+    fn reverse(&mut self) {
+        self.points.reverse();
+        self.params_a.reverse();
+        self.params_b.reverse();
+    }
+
+    /// Closed: more than two samples and the ends coincide.
+    fn is_closed(&self, distance: f64) -> bool {
+        match (self.head(), self.tail()) {
+            (Some(h), Some(t)) => self.points.len() > 2 && (h - t).magnitude() < distance,
+            _ => false,
         }
+    }
 
-        let mut chain = vec![i];
-        used[i] = true;
+    /// Append `next`, whose first sample coincides with this branch's last;
+    /// the shared sample is kept once.
+    fn append(&mut self, next: TracedBranch) {
+        self.points.extend(next.points.into_iter().skip(1));
+        self.params_a.extend(next.params_a.into_iter().skip(1));
+        self.params_b.extend(next.params_b.into_iter().skip(1));
+    }
 
-        // Try to extend chain in both directions
-        loop {
-            let mut extended = false;
+    /// Fit the branch: a `Line` for two samples, a cubic NURBS through more.
+    pub(super) fn into_curve(
+        self,
+        tolerance: &Tolerance,
+    ) -> OperationResult<SurfaceIntersectionCurve> {
+        let curve = fit_curve_to_polyline(&self.points, tolerance)?;
+        Ok(SurfaceIntersectionCurve {
+            curve,
+            on_surface_a: create_parametric_curve(&self.params_a),
+            on_surface_b: create_parametric_curve(&self.params_b),
+            crossings: Vec::new(),
+        })
+    }
+}
 
-            // Check end of chain
-            if let Some(&last_idx) = chain.last() {
-                let last_curve = &curves[last_idx];
-                let end_point = last_curve.curve.evaluate(1.0)?.position;
-
-                for j in 0..curves.len() {
-                    if used[j] {
-                        continue;
+/// Chain traced branches that meet end to end into single branches.
+///
+/// A branch is attached at either end of the growing chain, in whichever
+/// direction makes it meet: end to start as traced, or reversed when two
+/// branches meet end to END or start to START (the two halves of one loop
+/// traced outward from a seed meet that way). A chain stops growing once it
+/// closes on itself. A branch that meets nothing is returned exactly as traced
+/// -- no geometry is ever synthesised. Branches with fewer than two samples
+/// carry no curve and are dropped.
+pub(super) fn chain_traced_branches(
+    branches: Vec<TracedBranch>,
+    tolerance: &Tolerance,
+) -> Vec<TracedBranch> {
+    let distance = tolerance.distance();
+    let near = |a: Point3, b: Point3| (a - b).magnitude() < distance;
+    let mut pool: Vec<Option<TracedBranch>> = branches
+        .into_iter()
+        .filter(|b| b.points.len() >= 2)
+        .map(Some)
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..pool.len() {
+        let Some(mut chain) = pool[i].take() else {
+            continue;
+        };
+        while !chain.is_closed(distance) {
+            let (Some(head), Some(tail)) = (chain.head(), chain.tail()) else {
+                break;
+            };
+            let mut grown = false;
+            for slot in pool.iter_mut() {
+                let Some((start, end)) = slot.as_ref().and_then(|b| b.head().zip(b.tail())) else {
+                    continue;
+                };
+                if near(tail, start) || near(tail, end) {
+                    if let Some(mut next) = slot.take() {
+                        if !near(tail, start) {
+                            next.reverse();
+                        }
+                        chain.append(next);
+                        grown = true;
+                        break;
                     }
-
-                    let start_point = curves[j].curve.evaluate(0.0)?.position;
-                    if (end_point - start_point).magnitude() < tolerance.distance() {
-                        chain.push(j);
-                        used[j] = true;
-                        extended = true;
+                } else if near(head, end) || near(head, start) {
+                    if let Some(mut prev) = slot.take() {
+                        if !near(head, end) {
+                            prev.reverse();
+                        }
+                        prev.append(chain);
+                        chain = prev;
+                        grown = true;
                         break;
                     }
                 }
             }
-
-            // Check start of chain
-            if !extended {
-                let first_idx = chain[0];
-                let first_curve = &curves[first_idx];
-                let start_point = first_curve.curve.evaluate(0.0)?.position;
-
-                for j in 0..curves.len() {
-                    if used[j] {
-                        continue;
-                    }
-
-                    let end_point = curves[j].curve.evaluate(1.0)?.position;
-                    if (start_point - end_point).magnitude() < tolerance.distance() {
-                        chain.insert(0, j);
-                        used[j] = true;
-                        extended = true;
-                        break;
-                    }
-                }
-            }
-
-            if !extended {
+            if !grown {
                 break;
             }
         }
-
-        // Create merged curve from chain
-        if chain.len() == 1 {
-            // Single curve - reconstruct without cloning function pointers
-            let idx = chain[0];
-            let original = &curves[idx];
-
-            // Extract values before creating closures
-            let t_range_a = original.on_surface_a.t_range;
-
-            // Create new parametric curves with proper mathematical implementation
-            let on_surface_a = ParametricCurve {
-                u_of_t: Box::new(move |t| {
-                    // Linear parametrization for now - in production this would be
-                    // computed from the actual intersection curve geometry
-                    let (t_min, t_max) = t_range_a;
-                    t_min + t * (t_max - t_min)
-                }),
-                v_of_t: Box::new(move |t| {
-                    let (t_min, t_max) = t_range_a;
-                    t_min + t * (t_max - t_min)
-                }),
-                t_range: t_range_a,
-            };
-
-            // Extract values for surface B
-            let t_range_b = original.on_surface_b.t_range;
-
-            let on_surface_b = ParametricCurve {
-                u_of_t: Box::new(move |t| {
-                    let (t_min, t_max) = t_range_b;
-                    t_min + t * (t_max - t_min)
-                }),
-                v_of_t: Box::new(move |t| {
-                    let (t_min, t_max) = t_range_b;
-                    t_min + t * (t_max - t_min)
-                }),
-                t_range: t_range_b,
-            };
-
-            // Create a new line curve for the intersection
-            // In production, this would use the actual computed intersection geometry
-            let start_point = Point3::ORIGIN;
-            let end_point = Point3::new(1.0, 0.0, 0.0);
-            let line_curve = crate::primitives::curve::Line::new(start_point, end_point);
-
-            merged.push(SurfaceIntersectionCurve {
-                curve: Box::new(line_curve),
-                on_surface_a,
-                on_surface_b,
-                crossings: Vec::new(),
-            });
-        } else if !chain.is_empty() {
-            // Collect all points from the chain
-            let mut all_points = Vec::new();
-            let mut all_params_a = Vec::new();
-            let mut all_params_b = Vec::new();
-
-            for &idx in &chain {
-                let curve = &curves[idx];
-                // Sample points along curve
-                for i in 0..=10 {
-                    let t = i as f64 / 10.0;
-                    let point = curve.curve.point_at(t)?;
-                    all_points.push(point);
-
-                    // Interpolate parameters
-                    let u_a = (curve.on_surface_a.u_of_t)(t);
-                    let v_a = (curve.on_surface_a.v_of_t)(t);
-                    let u_b = (curve.on_surface_b.u_of_t)(t);
-                    let v_b = (curve.on_surface_b.v_of_t)(t);
-
-                    all_params_a.push((u_a, v_a));
-                    all_params_b.push((u_b, v_b));
-                }
-            }
-
-            // Create merged curve
-            use crate::primitives::curve::NurbsCurve;
-            let merged_curve = NurbsCurve::fit_to_points(&all_points, 3, tolerance.distance())?;
-
-            let merged_params_a = create_parametric_curve(&all_params_a);
-            let merged_params_b = create_parametric_curve(&all_params_b);
-
-            merged.push(SurfaceIntersectionCurve {
-                curve: Box::new(merged_curve),
-                on_surface_a: merged_params_a,
-                on_surface_b: merged_params_b,
-                crossings: Vec::new(),
-            });
-        }
+        out.push(chain);
     }
-
-    Ok(merged)
+    out
 }

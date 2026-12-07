@@ -550,23 +550,19 @@ fn march_cylinder_intersection_curves(
     cyl_b: &crate::primitives::surface::Cylinder,
     tolerance: &Tolerance,
 ) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
-    // Use the general marching algorithm with cylinder-specific optimizations
-    let mut curves = Vec::new();
-
-    // Find initial points by sampling along characteristic curves
     let initial_points = find_cylinder_intersection_seeds(cyl_a, cyl_b, tolerance)?;
 
-    // March from each seed point
+    let mut branches = Vec::new();
     for seed in initial_points {
-        if let Some(curve) = march_from_point_cylinders(cyl_a, cyl_b, seed, tolerance)? {
-            curves.push(curve);
+        if let Some(branch) = march_from_point_cylinders(cyl_a, cyl_b, seed, tolerance)? {
+            branches.push(branch);
         }
     }
 
-    // Merge connected curves
-    let merged = merge_connected_curves(curves, tolerance)?;
-
-    Ok(merged)
+    chain_traced_branches(branches, tolerance)
+        .into_iter()
+        .map(|b| b.into_curve(tolerance))
+        .collect()
 }
 
 /// Find seed points for cylinder intersection marching
@@ -636,7 +632,7 @@ fn march_from_point_cylinders(
     cyl_b: &crate::primitives::surface::Cylinder,
     start: IntersectionPoint,
     tolerance: &Tolerance,
-) -> OperationResult<Option<SurfaceIntersectionCurve>> {
+) -> OperationResult<Option<TracedBranch>> {
     // Use the general marching but with cylinder-specific tangent computation
     let mut points = vec![start.clone()];
     let mut params_a = vec![start.params_a];
@@ -698,15 +694,8 @@ fn march_from_point_cylinders(
         return Ok(None);
     }
 
-    // Create curve from points
-    let curve = fit_curve_to_points(&points, tolerance)?;
-
-    Ok(Some(SurfaceIntersectionCurve {
-        curve,
-        on_surface_a: create_parametric_curve(&params_a),
-        on_surface_b: create_parametric_curve(&params_b),
-        crossings: Vec::new(),
-    }))
+    let positions = points.into_iter().map(|p| p.position).collect();
+    Ok(Some(TracedBranch::new(positions, params_a, params_b)?))
 }
 
 /// Compute tangent for cylinder intersection

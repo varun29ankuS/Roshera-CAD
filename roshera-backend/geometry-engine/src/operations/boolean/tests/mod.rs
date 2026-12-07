@@ -24,6 +24,7 @@ mod selection;
 mod skew_bores_35;
 mod smoke;
 mod ssi_arms;
+mod ssi_chaining;
 mod unequal_bores_35;
 
 /// Unwrap a `GeometryId::Solid`, panicking with context on the unit-test

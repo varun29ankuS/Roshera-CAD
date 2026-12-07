@@ -393,14 +393,36 @@ fn seed_grid(
             return Ok((n_u, n_v, (du * du + dv * dv).sqrt()));
         }
     }
+    // Any other surface: the historical 20 x 20 grid, with the cell size
+    // MEASURED on the grid itself -- the largest step between neighbouring
+    // samples along u and along v, combined into a diagonal. The historical
+    // rule (corner-to-corner distance / 20) reads ZERO on a doubly periodic
+    // surface, whose (u_lo, v_lo) and (u_hi, v_hi) corners are the same point:
+    // on a torus the pre-filter collapsed to its floor and every sample was
+    // rejected, so a torus intersected nothing (a rod through a torus tube
+    // returned no curves at all).
     let grid = 20usize;
-    let corner_ll = surface1.evaluate_full(u_lo, v_lo)?.position;
-    let corner_ur = surface1.evaluate_full(u_hi, v_hi)?.position;
-    Ok((
-        grid,
-        grid,
-        (corner_ur - corner_ll).magnitude() / grid as f64,
-    ))
+    let mut samples = Vec::with_capacity(grid * grid);
+    for i in 0..grid {
+        let u = u_lo + (u_hi - u_lo) * i as f64 / (grid - 1) as f64;
+        for j in 0..grid {
+            let v = v_lo + (v_hi - v_lo) * j as f64 / (grid - 1) as f64;
+            samples.push(surface1.evaluate_full(u, v)?.position);
+        }
+    }
+    let (mut du, mut dv) = (0.0_f64, 0.0_f64);
+    for i in 0..grid {
+        for j in 0..grid {
+            let p = samples[i * grid + j];
+            if i + 1 < grid {
+                du = du.max((samples[(i + 1) * grid + j] - p).magnitude());
+            }
+            if j + 1 < grid {
+                dv = dv.max((samples[i * grid + j + 1] - p).magnitude());
+            }
+        }
+    }
+    Ok((grid, grid, (du * du + dv * dv).sqrt()))
 }
 
 /// Grid-sample surface 1 and project each sample onto surface 2; retain
