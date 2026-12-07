@@ -17,6 +17,7 @@ mod face_loops;
 mod intersection_vertex;
 mod membership_ray;
 mod merge_pass;
+mod planar_boundary;
 mod proptests;
 mod recording;
 mod selection;

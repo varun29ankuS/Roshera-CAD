@@ -165,7 +165,7 @@ fn create_line_intersection_curve(
     // `(-∞, +∞)` — a literal infinity. Capping at MAX_LINE_EXTENT keeps the
     // resulting `Line` finite so downstream samplers (e.g.
     // `find_curve_curve_closest_point`) get useful sample density. The
-    // authoritative fix for planar faces is `clip_line_to_planar_face` in
+    // authoritative fix for planar faces is `trim_line_to_planar_face` in
     // `intersect_faces`; this cap is the fallback for non-planar faces or
     // non-Line cutting curves that that clipper does not yet handle.
     const MAX_LINE_EXTENT: f64 = 1.0e6;

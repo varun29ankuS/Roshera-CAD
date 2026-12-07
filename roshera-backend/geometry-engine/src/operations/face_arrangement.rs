@@ -309,9 +309,39 @@ pub(super) fn extract_regions(
     model: &BRepModel,
     surface: &dyn Surface,
 ) -> Vec<Vec<(EdgeId, bool)>> {
+    extract_cycles(arr, model, surface)
+        .into_iter()
+        .filter(|c| c.counter_clockwise)
+        .map(|c| c.edges)
+        .collect()
+}
+
+/// One boundary cycle of the arrangement: a bounded region's boundary
+/// (counter-clockwise under the surface normal) or the outer boundary of one
+/// connected piece of the arrangement (clockwise).
+#[derive(Debug, Clone)]
+pub(super) struct ArrangementCycle {
+    /// `(underlying edge id, forward)` in walk order.
+    pub(super) edges: Vec<(EdgeId, bool)>,
+    /// Counter-clockwise: a region. Clockwise: the outer boundary of a
+    /// connected component, which is a HOLE of whatever region of another
+    /// component encloses it.
+    pub(super) counter_clockwise: bool,
+}
+
+/// Every cycle of the arrangement, regions and component outer boundaries
+/// alike, with the same stripping, sign and sliver rules as
+/// [`extract_regions`] (which keeps only the regions). A face's holes are
+/// the clockwise cycles: the nesting pass needs them, `extract_regions`
+/// discards them.
+pub(super) fn extract_cycles(
+    arr: &Arrangement,
+    model: &BRepModel,
+    surface: &dyn Surface,
+) -> Vec<ArrangementCycle> {
     let tol = Tolerance::default();
     let mut visited = vec![false; arr.len()];
-    let mut regions: Vec<Vec<(EdgeId, bool)>> = Vec::new();
+    let mut regions: Vec<ArrangementCycle> = Vec::new();
 
     for start in 0..arr.len() {
         if visited[start] {
@@ -390,7 +420,7 @@ pub(super) fn extract_regions(
         //      by sign, zero epsilons.
         //   2. Regime T — "is this a sliver below modeling significance?" is
         //      the named REGION_SLIVER_AREA gate on the f64 area magnitude.
-        let poly_2d = if is_lune {
+        let poly_2d = if is_lune || planar_cycle_has_curved_edge(&trimmed, arr, model, surface) {
             densified_cycle_polygon(&trimmed, arr, model, surface, tol)
         } else {
             cycle_polygon_2d(&trimmed, arr, model, surface, tol)
@@ -405,10 +435,12 @@ pub(super) fn extract_regions(
             trimmed.len(),
             signed
         );
-        if polygon_orientation_2d(&poly_2d) != Orientation::CounterClockwise {
-            continue; // outer face (CW) or exactly-zero cycle — exact sign
-        }
-        if signed <= region_sliver_area_gate(tol) {
+        let counter_clockwise = match polygon_orientation_2d(&poly_2d) {
+            Orientation::CounterClockwise => true,
+            Orientation::Clockwise => false,
+            Orientation::Collinear => continue, // exactly-zero cycle — exact sign
+        };
+        if signed.abs() <= region_sliver_area_gate(tol) {
             continue; // Regime-T sliver gate (named, separate from the sign)
         }
 
@@ -437,7 +469,10 @@ pub(super) fn extract_regions(
             continue;
         }
 
-        regions.push(edges);
+        regions.push(ArrangementCycle {
+            edges,
+            counter_clockwise,
+        });
     }
 
     regions
@@ -620,6 +655,30 @@ fn shoelace_area_f64(poly: &[(f64, f64)]) -> f64 {
         area2 += ax * by - bx * ay;
     }
     0.5 * area2
+}
+
+/// True when `surface` is a plane and some edge of `cycle` is not a straight
+/// line. Such a cycle's corner polygon can wind the opposite way to the
+/// region it bounds: the lobe a cylinder rim cuts off the end of a straight
+/// slot (arc + three slot edges) has corners that run CLOCKWISE while the
+/// region runs counter-clockwise round the arc's bulge, so the corner sign
+/// discarded it as the outer face (R1g, boolean rebuild slice 1). Its sign
+/// must come from the densified boundary.
+fn planar_cycle_has_curved_edge(
+    cycle: &[HalfEdgeId],
+    arr: &Arrangement,
+    model: &BRepModel,
+    surface: &dyn Surface,
+) -> bool {
+    use crate::primitives::curve::Line;
+    surface.surface_type() == SurfaceType::Plane
+        && cycle.iter().any(|&h| {
+            model
+                .edges
+                .get(arr.get(h).edge_id)
+                .and_then(|e| model.curves.get(e.curve_id))
+                .is_some_and(|c| c.as_any().downcast_ref::<Line>().is_none())
+        })
 }
 
 /// 2D projection of a cycle whose edges may be CURVED, computed by sampling
@@ -1253,5 +1312,106 @@ mod tests {
              triangles exactly (p2={p2:?}, p3={p3:?}); a cyclically wrong ring \
              order at O wires `next` across the triangles"
         );
+    }
+
+    /// Boolean rebuild slice 1 (R1g): a planar region bounded by a bulging
+    /// arc and three straight edges whose CORNER polygon runs clockwise
+    /// while the region itself runs counter-clockwise. It is the lobe a
+    /// cylinder rim (r8 at the origin) cuts off the end of a straight slot:
+    /// corners A(−√39, −5), D(−√39, 5), C(0, 5), B(0, −5), the arc running
+    /// A → D the long way round through (8, 0).
+    ///
+    /// MUTATION PROOF: with the corner polygon deciding the sign (the
+    /// former rule for ≥3-edge cycles), the region reads clockwise, is
+    /// discarded as an outer face, and this test finds no region.
+    #[test]
+    fn a_bulging_arc_region_with_clockwise_corners_is_a_region() {
+        use crate::math::Point3;
+        use crate::primitives::curve::{Arc, Curve, Line, ParameterRange};
+        use crate::primitives::edge::{Edge, EdgeOrientation};
+        use crate::primitives::surface::Plane;
+
+        let mut m = BRepModel::new();
+        let sid = m.surfaces.add(Box::new(
+            Plane::new(Point3::new(0.0, 0.0, 0.0), Vector3::Z, Vector3::X).expect("plane"),
+        ));
+        let half = (5.0_f64 / 8.0).asin();
+        let arc = Arc::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::Z,
+            8.0,
+            std::f64::consts::PI + half,
+            std::f64::consts::TAU - 2.0 * half,
+        )
+        .expect("arc");
+        let a = arc.point_at(0.0).expect("arc start");
+        let d = arc.point_at(1.0).expect("arc end");
+        assert!(
+            (a.x + 39.0_f64.sqrt()).abs() < 1e-9 && (a.y + 5.0).abs() < 1e-9,
+            "{a:?}"
+        );
+        assert!(
+            (d.x + 39.0_f64.sqrt()).abs() < 1e-9 && (d.y - 5.0).abs() < 1e-9,
+            "{d:?}"
+        );
+        let c = Point3::new(0.0, 5.0, 0.0);
+        let b = Point3::new(0.0, -5.0, 0.0);
+        let va = m.vertices.add(a.x, a.y, a.z);
+        let vd = m.vertices.add(d.x, d.y, d.z);
+        let vc = m.vertices.add(c.x, c.y, c.z);
+        let vb = m.vertices.add(b.x, b.y, b.z);
+        let arc_curve = m.curves.add(Box::new(arc));
+        let e_arc = m.edges.add(Edge::new(
+            0,
+            va,
+            vd,
+            arc_curve,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ));
+        let line =
+            |m: &mut BRepModel, (v0, p0): (VertexId, Point3), (v1, p1): (VertexId, Point3)| {
+                let cid = m.curves.add(Box::new(Line::new(p0, p1)));
+                m.edges.add(Edge::new(
+                    0,
+                    v0,
+                    v1,
+                    cid,
+                    EdgeOrientation::Forward,
+                    ParameterRange::new(0.0, 1.0),
+                ))
+            };
+        let e_dc = line(&mut m, (vd, d), (vc, c));
+        let e_cb = line(&mut m, (vc, c), (vb, b));
+        let e_ba = line(&mut m, (vb, b), (va, a));
+
+        let mut graph = IntersectionGraph::new();
+        for &eid in &[e_arc, e_dc, e_cb, e_ba] {
+            graph.add_edge(eid, super::super::boolean::EdgeType::Boundary);
+        }
+        graph.resolve_vertices(&m);
+        let arr = build_arrangement(&graph, &m, sid).expect("arrangement builds");
+        let surface = m.surfaces.get(sid).expect("surface stored");
+        let regions = extract_regions(&arr, &m, surface);
+        let sets: Vec<std::collections::BTreeSet<EdgeId>> = regions
+            .iter()
+            .map(|r| r.iter().map(|(e, _)| *e).collect())
+            .collect();
+        let want: std::collections::BTreeSet<EdgeId> =
+            [e_arc, e_dc, e_cb, e_ba].into_iter().collect();
+        assert_eq!(sets, vec![want], "the lobe is one region");
+        // It is the REGION, walked counter-clockwise: the arc runs A → D,
+        // its own direction. (The clockwise outer cycle has the same edges
+        // and walks the arc D → A; its corners run counter-clockwise, so the
+        // corner-polygon sign would keep it in the region's place.)
+        assert!(
+            regions[0].contains(&(e_arc, true)),
+            "the region walks the arc forward: {:?}",
+            regions[0]
+        );
+
+        // And the walk reports its outer boundary as the one clockwise cycle.
+        let cycles = extract_cycles(&arr, &m, surface);
+        assert_eq!(cycles.iter().filter(|c| !c.counter_clockwise).count(), 1);
     }
 }

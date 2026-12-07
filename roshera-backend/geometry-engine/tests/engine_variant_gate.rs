@@ -337,9 +337,10 @@ fn g2_kill_wall_fold_through() {
     }
 }
 
-/// Kill 3 — rim-grazing holes (ring_frac ≈ 1): the ring pushes the bores off the
-/// plate rim → sliver / open boundary. Assert a GENUINE failure (refused OR
-/// unsound) and record the actual class.
+/// Former kill 3 — rim-grazing holes (ring_frac ≈ 1): the ring pushes the bores
+/// across the plate rim. This used to certify UNSOUND; since boolean rebuild
+/// slice 1 the notches build cleanly, so the test now asserts the honest
+/// outcome: a SOUND plate or a typed refusal, never an unsound one.
 #[test]
 fn g2_kill_rim_grazing_holes() {
     let p = EngineParams {
@@ -367,15 +368,23 @@ fn g2_kill_rim_grazing_holes() {
         out.failed
     );
 
+    // Boolean rebuild slice 1 (2026-12-06): bores that cross the plate's rim
+    // are ordinary notches, and the kernel now builds them -- a SOUND,
+    // scalloped plate whose volume equals the hand value (pinned exactly in
+    // `boolean_planar_trim::rim_grazing_bores_scallop_a_disc_sound_and_exact`:
+    // 8924.13 against (π·22² − 8·lens(22, 1.5, 21.78))·6 = 8924.37). Until
+    // then each drill's rim circle met a cap already carrying earlier notches
+    // and the result certified UNSOUND, which this kill recorded. The honest
+    // outcome is now a sound part, or a typed refusal -- never an unsound one.
     if let Some(reason) = &out.refusal {
         eprintln!("[G2 rim] outcome=REFUSED reason={reason}");
     } else {
         assert_eq!(
             out.sound,
-            Some(false),
-            "[G2 rim] rim-grazing holes should NOT certify sound (failed={:?})",
+            Some(true),
+            "[G2 rim] rim-crossing bores must build a SOUND scalloped plate (failed={:?})",
             out.failed
         );
-        eprintln!("[G2 rim] outcome=CERT-KILLED dims={:?}", out.failed);
+        eprintln!("[G2 rim] outcome=SOUND");
     }
 }

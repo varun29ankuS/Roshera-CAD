@@ -1,10 +1,20 @@
 use super::*;
 
-/// Trim a plane-plane `SurfaceIntersectionCurve` to the overlap of both
-/// faces' trim regions. Returns `Ok(Some(trimmed))` when the line lies in
-/// both faces, `Ok(None)` when it misses either face (drop the pair), or
-/// the original unchanged when clipping is not applicable (non-planar
-/// face or non-line boundary).
+/// Trim a surface-surface intersection curve to the part of it that lies
+/// on BOTH faces, returning one trimmed curve per piece (none when it
+/// misses either face).
+///
+/// - A `Line` (plane × plane, plane × cylinder generators) is trimmed by
+///   each planar face through [`trim_line_to_planar_face`]: every loop of
+///   the face, outer and inner, in closed form.
+/// - A `Circle` (plane × cylinder/sphere/cone/torus, coaxial curved pairs)
+///   is trimmed by [`trim_circle_to_faces`].
+/// - Any other curve on a (planar × non-analytic) pair is trimmed by face
+///   membership; on other pairs it passes through unchanged.
+///
+/// A face that cannot trim the curve exactly (not planar, an approximate
+/// boundary) leaves it unconstrained, so the curve passes through for that
+/// face as it always has; the splitter's own per-face clip then applies.
 pub(super) fn clip_surface_intersection_curve_to_faces(
     curve: SurfaceIntersectionCurve,
     face_a: FaceId,
@@ -14,118 +24,283 @@ pub(super) fn clip_surface_intersection_curve_to_faces(
 ) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
     use crate::primitives::curve::{Circle, Line};
 
-    // Circle cutting curves arise from perpendicular plane-cylinder and
-    // plane-sphere intersections. They lie in one of the two faces'
-    // planes by construction, so we trim them analytically before
-    // handing them to the DCEL face-splitting code.
     if let Some(circle_ref) = curve.curve.as_any().downcast_ref::<Circle>() {
         let circle = circle_ref.clone();
-        return Ok(
-            apply_circle_clip_to_faces(curve, &circle, face_a, face_b, model, tolerance)?
-                .into_iter()
-                .collect(),
-        );
+        return trim_circle_to_faces(curve, &circle, face_a, face_b, model, tolerance);
     }
+    if let Some(line_ref) = curve.curve.as_any().downcast_ref::<Line>() {
+        let line = line_ref.clone();
+        return Ok(trim_line_to_faces(
+            curve, &line, face_a, face_b, model, tolerance,
+        ));
+    }
+    // GENERAL-CURVE membership clip (task #17): a marching-squares
+    // intersection curve between a BOUNDED planar face (e.g. a box side
+    // wall) and a NON-ANALYTIC surface (a NURBS lateral) is computed from
+    // the planar face's UNBOUNDED carrier plane, so the raw curve runs the
+    // full extent of the freeform surface -- far beyond the small finite
+    // box face (the W01 cut ran z=0..6 instead of the pocket's z=2..4).
+    // Trim it to the sub-intervals whose points lie inside BOTH faces.
+    // Gated to a (planar × non-analytic) pair so analytic booleans never
+    // reach this path.
+    clip_general_curve_by_face_membership(curve, face_a, face_b, model, tolerance)
+}
 
-    // Clipping only applies to straight cutting lines (the plane-plane
-    // pathway produces these). Ellipse / NURBS / marching cutting curves
-    // pass through unchanged; downstream DCEL-based splitting handles
-    // them via the existing arrangement code.
-    let line = match curve.curve.as_any().downcast_ref::<Line>() {
-        Some(l) => l.clone(),
-        None => {
-            // GENERAL-CURVE membership clip (task #17): a marching-squares
-            // intersection curve between a BOUNDED planar face (e.g. a box
-            // side wall) and a NON-ANALYTIC surface (a NURBS lateral) is
-            // computed from the planar face's UNBOUNDED carrier plane, so the
-            // raw curve runs the full extent of the freeform surface — far
-            // beyond the small finite box face. The Line/Circle arms clip
-            // analytically; the general arm previously passed the whole curve
-            // through, which imprinted a cut spanning the entire barrel
-            // (the W01 cut ran z=0..6 instead of the pocket's z=2..4) and
-            // shredded the freeform face into self-touching fragments.
-            //
-            // Trim the general curve to the maximal contiguous parameter
-            // sub-interval whose 3D points lie inside BOTH faces. Gated to a
-            // (planar × non-analytic) pair so analytic booleans — whose cut
-            // curves are exact Lines/Circles handled above — never reach
-            // this path.
-            return clip_general_curve_by_face_membership(curve, face_a, face_b, model, tolerance);
+/// The pieces of a cutting line on both faces: each planar face trims it
+/// by all its loops, the pieces are intersected, and each surviving piece
+/// becomes its own trimmed `Line`.
+fn trim_line_to_faces(
+    curve: SurfaceIntersectionCurve,
+    line: &crate::primitives::curve::Line,
+    face_a: FaceId,
+    face_b: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> Vec<SurfaceIntersectionCurve> {
+    use crate::primitives::curve::Line;
+
+    let as_intervals = |trim: PlanarTrim| -> Option<Vec<(f64, f64)>> {
+        match trim {
+            PlanarTrim::NotApplicable => None,
+            PlanarTrim::Whole => Some(vec![(0.0, 1.0)]),
+            PlanarTrim::Pieces(p) => Some(p),
         }
     };
-
-    let clip_a = clip_line_to_planar_face(&line, face_a, model, tolerance)?;
-    let clip_b = clip_line_to_planar_face(&line, face_b, model, tolerance)?;
-
-    // Combine clip outcomes.
-    let (t_a_lo, t_a_hi) = match clip_a {
-        ClipOutcome::Trimmed(lo, hi) => (lo, hi),
-        ClipOutcome::Misses => return Ok(Vec::new()),
-        ClipOutcome::NotApplicable => (0.0, 1.0),
+    let on_a = as_intervals(trim_line_to_planar_face(line, face_a, model, tolerance));
+    let on_b = as_intervals(trim_line_to_planar_face(line, face_b, model, tolerance));
+    let pieces = match (on_a, on_b) {
+        // Neither face trims it: pass it through unchanged.
+        (None, None) => return vec![curve],
+        // One face trims it, the other (a curved wall) cannot. The cut is
+        // imprinted on BOTH, and the curved face's splitters expect each
+        // generator as one unbroken span: a generator broken where the
+        // planar face has a gap (a wall standing on a base plate) leaves the
+        // cylinder lateral a region they cannot walk. So the curved partner
+        // gets the span from the first piece to the last; the planar face's
+        // own splitter drops the part over its gap (clip-to-face, then the
+        // nesting's void test).
+        (Some(p), None) | (None, Some(p)) => match (p.first(), p.last()) {
+            (Some(&(lo, _)), Some(&(_, hi))) => vec![(lo, hi)],
+            _ => Vec::new(),
+        },
+        (Some(p), Some(q)) => intersect_intervals(&p, &q),
     };
-    let (t_b_lo, t_b_hi) = match clip_b {
-        ClipOutcome::Trimmed(lo, hi) => (lo, hi),
-        ClipOutcome::Misses => return Ok(Vec::new()),
-        ClipOutcome::NotApplicable => (0.0, 1.0),
-    };
+    if pipeline_trace_enabled() {
+        eprintln!(
+            "[bool]     trim_line_to_faces: faces ({face_a},{face_b}) pieces={pieces:?} \
+             line=[{:?} -> {:?}]",
+            line.start, line.end
+        );
+    }
+    // A piece shorter than the distance tolerance is a graze, not a cut.
+    let min_span = tolerance.distance() / line.length().max(1.0);
+    let point_at = |t: f64| line.start + (line.end - line.start) * t;
+    pieces
+        .into_iter()
+        .filter(|(t0, t1)| t1 - t0 > min_span)
+        .map(|(t0, t1)| {
+            let (t0, t1) = (t0.max(0.0), t1.min(1.0));
+            // For plane-plane the on-surface uv maps linearly along the 3D
+            // line, so the endpoint uv samples characterize each piece.
+            let uv = |p: &ParametricCurve, t: f64| ((p.u_of_t)(t), (p.v_of_t)(t));
+            SurfaceIntersectionCurve {
+                curve: Box::new(Line::new(point_at(t0), point_at(t1))),
+                on_surface_a: create_parametric_curve(&[
+                    uv(&curve.on_surface_a, t0),
+                    uv(&curve.on_surface_a, t1),
+                ]),
+                on_surface_b: create_parametric_curve(&[
+                    uv(&curve.on_surface_b, t0),
+                    uv(&curve.on_surface_b, t1),
+                ]),
+                crossings: Vec::new(),
+            }
+        })
+        .collect()
+}
 
-    // If both faces are NotApplicable, return the curve unchanged.
-    if matches!(clip_a, ClipOutcome::NotApplicable) && matches!(clip_b, ClipOutcome::NotApplicable)
-    {
+/// The common part of two sorted, disjoint interval lists.
+fn intersect_intervals(p: &[(f64, f64)], q: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for &(a0, a1) in p {
+        for &(b0, b1) in q {
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            if hi > lo {
+                out.push((lo, hi));
+            }
+        }
+    }
+    out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// Which arcs of a cutting circle a face admits.
+#[derive(Debug, Clone, PartialEq)]
+enum CircleExtent {
+    /// The face does not constrain the circle (it cannot be read exactly).
+    Unconstrained,
+    /// The whole circle lies on the face.
+    Whole,
+    /// These arcs `(start, sweep)`, in the circle's intrinsic frame; empty
+    /// when the circle misses the face.
+    Arcs(Vec<(f64, f64)>),
+}
+
+/// The arcs of `circle` on `face_id`: a planar face trims it by all its
+/// loops; a cylindrical or spherical face by its extent.
+fn circle_extent_on_face(
+    circle: &crate::primitives::curve::Circle,
+    face_id: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> OperationResult<CircleExtent> {
+    match trim_circle_to_planar_face(circle, face_id, model, tolerance) {
+        PlanarTrim::Whole => return Ok(CircleExtent::Whole),
+        PlanarTrim::Pieces(arcs) => return Ok(CircleExtent::Arcs(arcs)),
+        PlanarTrim::NotApplicable => {}
+    }
+    let mut outcome = clip_circle_to_cylindrical_face(circle, face_id, model, tolerance)?;
+    if matches!(outcome, CircleClipOutcome::NotApplicable) {
+        outcome = clip_circle_to_spherical_face(circle, face_id, model, tolerance)?;
+    }
+    Ok(match outcome {
+        CircleClipOutcome::NotApplicable => CircleExtent::Unconstrained,
+        CircleClipOutcome::Full => CircleExtent::Whole,
+        CircleClipOutcome::Misses => CircleExtent::Arcs(Vec::new()),
+        CircleClipOutcome::Arc {
+            start_angle,
+            sweep_angle,
+        } => CircleExtent::Arcs(vec![(start_angle, sweep_angle)]),
+    })
+}
+
+/// The pieces of a cutting circle on both faces, each its own `Arc` (or
+/// the circle itself when it lies whole on both).
+///
+/// The trimmed curve is imprinted on BOTH faces, and a curved partner (a
+/// cylinder wall) never sees the planar face's boundary, so the trim
+/// happens here, once, for the pair: each face's admitted arcs are
+/// intersected, and every overlap -- there may be several, as when a rim
+/// circle crosses a slot -- is a cut.
+pub(super) fn trim_circle_to_faces(
+    curve: SurfaceIntersectionCurve,
+    circle: &crate::primitives::curve::Circle,
+    face_a: FaceId,
+    face_b: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
+    use crate::primitives::curve::Arc as ArcCurve;
+    use std::sync::Arc as Shared;
+    let tau = std::f64::consts::TAU;
+    let eps = tolerance.distance() / circle.radius().max(tolerance.distance());
+
+    let mut on_a = circle_extent_on_face(circle, face_a, model, tolerance)?;
+    let mut on_b = circle_extent_on_face(circle, face_b, model, tolerance)?;
+    // A sphere, cone or torus face is split by its own arrangement of the
+    // WHOLE section circles that cross it (`split_sphere_face_by_circles`
+    // and kin): several arcs of one circle are not a shape those splitters
+    // walk. When the planar face keeps several arcs, the curved partner gets
+    // the whole circle, and the planar face's own splitter drops the arcs
+    // off its material (clip-to-face, the hole filter, the nesting's void
+    // test). A cylinder's splitters take the arcs as they are.
+    let whole_for_partner = |on_planar: &CircleExtent, partner: FaceId| -> bool {
+        matches!(on_planar, CircleExtent::Arcs(arcs) if arcs.len() > 1)
+            && model
+                .faces
+                .get(partner)
+                .and_then(|f| model.surfaces.get(f.surface_id))
+                .is_some_and(|s| {
+                    matches!(
+                        s.surface_type(),
+                        SurfaceType::Sphere | SurfaceType::Cone | SurfaceType::Torus
+                    )
+                })
+    };
+    // Compatibility rule `cut_ends_on_cylinder_seam` (removed by the
+    // cylinder slice): a trimmed piece ending on a full cylinder lateral's
+    // seam reaches that lateral as the whole circle.
+    let seam_whole = |on_planar: &CircleExtent, partner: FaceId| -> bool {
+        matches!(on_planar, CircleExtent::Arcs(arcs)
+            if cut_ends_on_cylinder_seam(circle, arcs, partner, model, tolerance))
+    };
+    if whole_for_partner(&on_a, face_b) || seam_whole(&on_a, face_b) {
+        on_a = CircleExtent::Whole;
+    }
+    if whole_for_partner(&on_b, face_a) || seam_whole(&on_b, face_a) {
+        on_b = CircleExtent::Whole;
+    }
+    if pipeline_trace_enabled() {
+        eprintln!(
+            "[bool]     trim_circle_to_faces: faces ({face_a},{face_b}) c={:?} r={} → a={on_a:?} b={on_b:?}",
+            circle.center(),
+            circle.radius()
+        );
+    }
+    let mut arcs = match (on_a, on_b) {
+        (CircleExtent::Unconstrained | CircleExtent::Whole, CircleExtent::Unconstrained)
+        | (CircleExtent::Unconstrained, CircleExtent::Whole)
+        | (CircleExtent::Whole, CircleExtent::Whole) => return Ok(vec![curve]),
+        (CircleExtent::Arcs(p), CircleExtent::Unconstrained | CircleExtent::Whole)
+        | (CircleExtent::Unconstrained | CircleExtent::Whole, CircleExtent::Arcs(p)) => p,
+        (CircleExtent::Arcs(p), CircleExtent::Arcs(q)) => p
+            .iter()
+            .flat_map(|&a| q.iter().flat_map(move |&b| circle_arc_overlaps(a, b, eps)))
+            .collect(),
+    };
+    arcs.retain(|&(_, sweep)| sweep > eps);
+    if arcs.iter().any(|&(_, sweep)| sweep >= tau - eps) {
         return Ok(vec![curve]);
     }
+    arcs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    let t_min_core = t_a_lo.max(t_b_lo);
-    let t_max_core = t_a_hi.min(t_b_hi);
-    // Use a tiny relative epsilon to reject zero-width intervals produced
-    // by lines that only graze one face.
-    if t_max_core - t_min_core <= tolerance.distance() / line.length().max(1.0) {
-        return Ok(Vec::new());
-    }
-
-    // Use the tight interior interval. Endpoints falling on shared
-    // face-boundary vertices are handled downstream by
-    // `model.vertices.add_or_find(..., tolerance)` which merges them into
-    // shared vertices; `compute_edge_intersections` then skips same-vertex
-    // pairs correctly.
-    let t_min = t_min_core.max(0.0);
-    let t_max = t_max_core.min(1.0);
-
-    // Build the trimmed line. Since `Line::evaluate(t)` maps t ∈ [0,1]
-    // linearly from `start` to `end`, `point_at(t) = start + t * (end - start)`.
-    let new_start = line.start + (line.end - line.start) * t_min;
-    let new_end = line.start + (line.end - line.start) * t_max;
-    let trimmed_line = Line::new(new_start, new_end);
-
-    // Rewrap parametric curves. For plane-plane the on-surface uv maps
-    // linearly along the 3D line, so the endpoint uv samples fully
-    // characterize the trimmed segment.
-    let (ua0, va0) = (
-        (curve.on_surface_a.u_of_t)(t_min),
-        (curve.on_surface_a.v_of_t)(t_min),
-    );
-    let (ua1, va1) = (
-        (curve.on_surface_a.u_of_t)(t_max),
-        (curve.on_surface_a.v_of_t)(t_max),
-    );
-    let (ub0, vb0) = (
-        (curve.on_surface_b.u_of_t)(t_min),
-        (curve.on_surface_b.v_of_t)(t_min),
-    );
-    let (ub1, vb1) = (
-        (curve.on_surface_b.u_of_t)(t_max),
-        (curve.on_surface_b.v_of_t)(t_max),
-    );
-
-    let on_surface_a = create_parametric_curve(&[(ua0, va0), (ua1, va1)]);
-    let on_surface_b = create_parametric_curve(&[(ub0, vb0), (ub1, vb1)]);
-
-    Ok(vec![SurfaceIntersectionCurve {
-        curve: Box::new(trimmed_line),
+    // The original on-surface maps take the full-circle parameter
+    // `t ∈ [0, 1]` (angle `2π·t`); a piece's `t' ∈ [0, 1]` is the angle
+    // `start + sweep·t'`. Shared so every piece can remap through them.
+    let SurfaceIntersectionCurve {
         on_surface_a,
         on_surface_b,
-        crossings: Vec::new(),
-    }])
+        ..
+    } = curve;
+    type Map = Shared<dyn Fn(f64) -> f64 + Send + Sync>;
+    let (u_a, v_a): (Map, Map) = (
+        Shared::from(on_surface_a.u_of_t),
+        Shared::from(on_surface_a.v_of_t),
+    );
+    let (u_b, v_b): (Map, Map) = (
+        Shared::from(on_surface_b.u_of_t),
+        Shared::from(on_surface_b.v_of_t),
+    );
+    let remap = move |f: &Map, start: f64, sweep: f64| -> Box<dyn Fn(f64) -> f64 + Send + Sync> {
+        let f = Shared::clone(f);
+        Box::new(move |t: f64| f((start + sweep * t).rem_euclid(tau) / tau))
+    };
+    let mut out = Vec::with_capacity(arcs.len());
+    for (start, sweep) in arcs {
+        let arc = ArcCurve::new(
+            circle.center(),
+            circle.normal(),
+            circle.radius(),
+            start,
+            sweep,
+        )
+        .map_err(|e| OperationError::NumericalError(format!("{e:?}")))?;
+        out.push(SurfaceIntersectionCurve {
+            curve: Box::new(arc),
+            on_surface_a: ParametricCurve {
+                u_of_t: remap(&u_a, start, sweep),
+                v_of_t: remap(&v_a, start, sweep),
+                t_range: (0.0, 1.0),
+            },
+            on_surface_b: ParametricCurve {
+                u_of_t: remap(&u_b, start, sweep),
+                v_of_t: remap(&v_b, start, sweep),
+                t_range: (0.0, 1.0),
+            },
+            crossings: Vec::new(),
+        });
+    }
+    Ok(out)
 }
 
 /// Trim a GENERAL (non-Line, non-Circle) surface-surface intersection curve to

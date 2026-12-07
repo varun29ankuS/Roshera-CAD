@@ -59,11 +59,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::debug;
 
 mod classify;
-mod clip_circle_apply;
 mod clip_circle_curved;
-mod clip_circle_planar;
 mod clip_curve;
-mod clip_line;
 mod coplanar;
 mod coplanar_exact;
 mod coplanar_imprint;
@@ -74,6 +71,8 @@ mod holes;
 mod interior_points;
 mod membership;
 mod pairs;
+mod planar_boundary;
+mod planar_nesting;
 mod presplit;
 mod presplit_sphere;
 mod ray;
@@ -103,11 +102,8 @@ mod tangency;
 mod weld;
 
 use self::classify::*;
-use self::clip_circle_apply::*;
 use self::clip_circle_curved::*;
-use self::clip_circle_planar::*;
 use self::clip_curve::*;
-use self::clip_line::*;
 use self::coplanar::*;
 use self::coplanar_exact::*;
 use self::coplanar_imprint::*;
@@ -117,6 +113,8 @@ use self::holes::*;
 use self::interior_points::*;
 use self::membership::*;
 use self::pairs::*;
+use self::planar_boundary::*;
+use self::planar_nesting::*;
 use self::presplit::*;
 use self::presplit_sphere::*;
 use self::ray::*;
@@ -623,55 +621,6 @@ pub fn boolean_operation(
             "stage=cull_internal_coincident fragments={}",
             merged_faces.len()
         ));
-
-        // #46 origin-hole void filter: a fragment whose interior point lies
-        // inside a PRE-EXISTING hole of its own origin face covers a region
-        // where that face never had material. The straddling bore rim is the
-        // canonical producer: crossing the plate-top annulus's r15 hole rim,
-        // the arrangement walks the composite cell bounded by the rim's long
-        // arcs + the material rim arc — the annulus's true inner boundary —
-        // as a STANDALONE region too. Whether that cell survives selection
-        // then depends on where its interior lands relative to the cutter
-        // (offset 10: inside the bore → culled by luck; offset 14: outside →
-        // kept as a phantom face re-using the annulus's inner-loop edges a
-        // third time, nm=300). Dropping is gated on the two-sided material
-        // probe so a legitimate fragment that genuinely COVERS the origin
-        // hole — the union cap-merge survivor whose coincident tile filled
-        // it — is preserved: a real boundary face has material on exactly ONE
-        // side, while the phantom is buried (material both sides: plate below,
-        // boss above) or pure void (neither side).
-        let merged_faces: Vec<SplitFace> = {
-            let mut hole_cache: HashMap<
-                FaceId,
-                Option<(Point3, Vector3, Vector3, Vec<Vec<(f64, f64)>>)>,
-            > = HashMap::new();
-            merged_faces
-                .into_iter()
-                .filter(|f| {
-                    let filter = hole_cache
-                        .entry(f.original_face)
-                        .or_insert_with(|| planar_face_hole_polygons(model, f.original_face));
-                    let void = fragment_is_origin_hole_void(
-                        model,
-                        f,
-                        filter,
-                        solid_a,
-                        solid_b,
-                        &options.common.tolerance,
-                    );
-                    if void {
-                        pipeline_trace(format_args!(
-                            "  dropping origin-hole void fragment origin={} solid={} edges={} class={:?}",
-                            f.original_face,
-                            f.from_solid,
-                            f.boundary_edges.len(),
-                            f.classification,
-                        ));
-                    }
-                    !void
-                })
-                .collect()
-        };
 
         // Step 4: Select faces based on boolean operation
         let selected_faces = select_faces_for_operation(&merged_faces, operation, solid_a, solid_b);

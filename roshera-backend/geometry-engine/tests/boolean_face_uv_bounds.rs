@@ -804,9 +804,15 @@ fn obliquely_cut_sphere_cap_refuses_rather_than_measuring_its_rim() {
 
 // ─── planar fragments, and the anchor that must lie on the face ─────────────
 
-/// The mean of a face's own boundary vertices, and the bounding box those
-/// vertices span. Computed from the loop, independently of anything the face
-/// says about its parametric domain.
+/// The mean of a face's own boundary vertices, and the bounding box its
+/// boundary EDGES span. Computed from the loop, independently of anything the
+/// face says about its parametric domain.
+///
+/// The box follows each edge's curve, not only its end vertices: a cap cut by
+/// a slot keeps its rim as ONE arc from (9.54, 3) round to (9.54, −3), whose
+/// vertices alone span x ∈ [0, 9.54] while the face reaches x = −10. (The
+/// box was vertex-only, and passed for that cap only while the boolean split
+/// its rim into three arcs whose extra vertices happened to reach x = −5.)
 fn boundary_stats(model: &BRepModel, fid: u32) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let face = model.faces.get(fid).expect("face");
     let mut lo = [f64::INFINITY; 3];
@@ -827,6 +833,17 @@ fn boundary_stats(model: &BRepModel, fid: u32) -> ([f64; 3], [f64; 3], [f64; 3])
                     sum[k] += p[k];
                 }
                 n += 1.0;
+            }
+            let curve = model.curves.get(e.curve_id).expect("curve");
+            let (a, b) = (e.param_range.start, e.param_range.end);
+            for s in 1..64 {
+                let p = curve
+                    .point_at(a + (b - a) * s as f64 / 64.0)
+                    .expect("edge sample");
+                for (k, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    lo[k] = lo[k].min(c);
+                    hi[k] = hi[k].max(c);
+                }
             }
         }
     }

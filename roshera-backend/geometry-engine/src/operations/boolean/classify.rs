@@ -274,9 +274,12 @@ pub(super) fn classify_point_relative_to_solid(
     // `t > tolerance.distance()` guard, and the resulting parity flips into
     // either Inside or Outside depending on surrounding faces — producing
     // mis-selection in `select_faces_for_operation` and a bbox violation in
-    // the final result. Must run before the ray-cast loop.
+    // the final result. Must run before the ray-cast loop. A planar face is
+    // read by all its loops: a point in a holed face's hole is not on it
+    // (module review #4: a box standing clear inside a plate's bore read its
+    // caps as coincident with the plate's and dropped them).
     for face_id in get_solid_faces(model, solid)? {
-        if is_point_in_face(model, face_id, &test_point, tolerance)? {
+        if point_on_face(model, face_id, &test_point, tolerance)? {
             return Ok(FaceClassification::OnBoundary);
         }
     }

@@ -296,13 +296,20 @@ fn tangent_post_union_refusal_names_the_tangency() {
         msg.contains("doubled"),
         "refusal must name the doubled intersection curve: {msg}"
     );
+    // The certificate bit that decides it. Until boolean rebuild slice 1 the
+    // shell built from this contact was non-manifold and self-intersecting
+    // (`manifold=false`, `self_intersection_free=false`); with the planar
+    // faces trimmed and nested exactly it closes as a manifold, and what
+    // still fails is the Betti count -- the pinch along the tangent line is
+    // a genus the mesh and the B-Rep read differently. The refusal must name
+    // exactly that, and nothing that passed.
     assert!(
-        msg.contains("manifold=false"),
+        msg.contains("topology.consistent=inconsistent"),
         "refusal must quote the certificate bit that decided it: {msg}"
     );
     assert!(
-        msg.contains("self_intersection_free=false"),
-        "refusal must name the fixture's hidden fifth failure: {msg}"
+        !msg.contains("no is_sound conjunct failed"),
+        "an UNSOUND refusal must name a failed conjunct: {msg}"
     );
     assert!(
         msg.contains("allow_non_manifold=true"),

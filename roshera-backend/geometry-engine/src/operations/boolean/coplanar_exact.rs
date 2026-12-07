@@ -21,7 +21,7 @@ pub(super) enum ExactEdge2d {
 }
 
 impl ExactEdge2d {
-    fn at(&self, t: f64) -> (f64, f64) {
+    pub(super) fn at(&self, t: f64) -> (f64, f64) {
         match *self {
             ExactEdge2d::Seg { a, b } => (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t),
             ExactEdge2d::Arc {
@@ -36,7 +36,7 @@ impl ExactEdge2d {
         }
     }
 
-    fn length(&self) -> f64 {
+    pub(super) fn length(&self) -> f64 {
         match *self {
             ExactEdge2d::Seg { a, b } => (b.0 - a.0).hypot(b.1 - a.1),
             ExactEdge2d::Arc { radius, sweep, .. } => radius * sweep.abs(),
@@ -46,7 +46,7 @@ impl ExactEdge2d {
     /// Parameter of `q` (assumed on the carrier) along this edge, unclamped
     /// for a segment; for an arc in `[0, 1]` when `q` is within the sweep,
     /// otherwise a value outside it.
-    fn param_of(&self, q: (f64, f64)) -> f64 {
+    pub(super) fn param_of(&self, q: (f64, f64)) -> f64 {
         match *self {
             ExactEdge2d::Seg { a, b } => {
                 let d = (b.0 - a.0, b.1 - a.1);
@@ -70,7 +70,7 @@ impl ExactEdge2d {
     }
 
     /// Distance from `p` to this edge's point set.
-    fn distance(&self, p: (f64, f64)) -> f64 {
+    pub(super) fn distance(&self, p: (f64, f64)) -> f64 {
         match *self {
             ExactEdge2d::Seg { a, b } => {
                 let t = self.param_of(p).clamp(0.0, 1.0);
@@ -92,7 +92,7 @@ impl ExactEdge2d {
     }
 
     /// Signed angle this edge subtends at `p` (winding-number term).
-    fn winding_angle(&self, p: (f64, f64)) -> f64 {
+    pub(super) fn winding_angle(&self, p: (f64, f64)) -> f64 {
         let (s, e) = (self.at(0.0), self.at(1.0));
         let (u, v) = ((s.0 - p.0, s.1 - p.1), (e.0 - p.0, e.1 - p.1));
         let chord = (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1);
@@ -140,10 +140,36 @@ pub(super) fn exact_face_boundary_2d(
     face_id: FaceId,
     project: &impl Fn(Point3) -> (f64, f64),
 ) -> Option<Vec<ExactEdge2d>> {
+    exact_loop_boundary_2d(model, model.faces.get(face_id)?.outer_loop, project)
+}
+
+/// The exact boundary of every INNER loop (hole) of `face_id`, one edge list
+/// per hole, in the `project`ed frame; `None` when any hole has an edge that
+/// is neither a line nor a circular arc.
+pub(super) fn exact_hole_boundaries_2d(
+    model: &BRepModel,
+    face_id: FaceId,
+    project: &impl Fn(Point3) -> (f64, f64),
+) -> Option<Vec<Vec<ExactEdge2d>>> {
+    model
+        .faces
+        .get(face_id)?
+        .inner_loops
+        .iter()
+        .map(|&lp| exact_loop_boundary_2d(model, lp, project))
+        .collect()
+}
+
+/// One loop as exact lines and circular arcs in the `project`ed frame, in
+/// loop-walk order (see [`exact_face_boundary_2d`]).
+fn exact_loop_boundary_2d(
+    model: &BRepModel,
+    loop_id: crate::primitives::r#loop::LoopId,
+    project: &impl Fn(Point3) -> (f64, f64),
+) -> Option<Vec<ExactEdge2d>> {
     use crate::primitives::curve::{Arc, Circle, Line};
     use std::f64::consts::TAU;
-    let face = model.faces.get(face_id)?;
-    let lp = model.loops.get(face.outer_loop)?;
+    let lp = model.loops.get(loop_id)?;
     let mut out = Vec::with_capacity(lp.edges.len());
     for (i, &eid) in lp.edges.iter().enumerate() {
         let fwd = lp.orientations.get(i).copied().unwrap_or(true);

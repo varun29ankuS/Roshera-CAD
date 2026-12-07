@@ -86,6 +86,16 @@ pub(super) fn merge_same_origin_fragments(
             continue;
         }
 
+        // A planar face with a readable boundary was nested exactly when it
+        // was split (`nest_planar_regions`): each fragment already carries
+        // its holes, and an inner fragment sits in its outer's hole, not on
+        // its material. Attaching it again would give the outer a second,
+        // overlapping hole.
+        let original_face = faces[indices[0]].original_face;
+        if PlanarBoundary::of_face(model, original_face, tolerance).is_some() {
+            continue;
+        }
+
         // All fragments in a group share the source face's surface (the
         // split pipeline never reassigns surface ids).
         let surface_id = faces[indices[0]].surface;

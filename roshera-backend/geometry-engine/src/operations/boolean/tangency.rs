@@ -107,10 +107,12 @@ pub(super) fn curves_geometrically_coincident(
 /// The `is_sound()` conjuncts this certificate FAILS, each named as it is
 /// written on the certificate (Task 47).
 ///
-/// `ValidityCertificate::is_sound` is a conjunction of NINE terms; every one of
+/// `ValidityCertificate::is_sound` is a conjunction of ELEVEN terms; every one of
 /// them is reachable, so a refusal that quotes a hardcoded subset can print
-/// `true`s beside the word UNSOUND and leave the real failure unnamed. This
-/// walks all nine and reports only what actually failed. `euler_characteristic`
+/// `true`s beside the word UNSOUND and leave the real failure unnamed (it
+/// walked nine and missed `shells_outward` and `topology.consistent`, so a
+/// tangent post refused on its Betti numbers read "no is_sound conjunct
+/// failed"). This walks all eleven and reports only what actually failed. `euler_characteristic`
 /// is deliberately absent: it is a readout, not a conjunct, and a caller reading
 /// it in a failure list would take it for one. Never empty at a call site
 /// guarded by `!is_sound()`, but a defensive marker covers the impossible case
@@ -130,6 +132,9 @@ fn unsound_dimensions(
     }
     if !certificate.oriented {
         failed.push("oriented=false".to_string());
+    }
+    if !certificate.shells_outward {
+        failed.push("shells_outward=false".to_string());
     }
     if !certificate.self_intersection_free {
         failed.push("self_intersection_free=false".to_string());
@@ -151,6 +156,12 @@ fn unsound_dimensions(
     }
     if !certificate.mesh_quality.clean {
         failed.push("mesh_quality.clean=false".to_string());
+    }
+    if !certificate.topology.consistent.is_sound() {
+        failed.push(format!(
+            "topology.consistent={}",
+            certificate.topology.consistent.label()
+        ));
     }
     if failed.is_empty() {
         failed.push("no is_sound conjunct failed".to_string());

@@ -113,7 +113,7 @@ pub(super) fn clip_circle_to_cylindrical_face(
     // surface's `angle_limits`: a boolean that trims a full cylinder (a
     // cylinder ∩ box "D-plate", K1 of the CADGenBench 101 run) leaves
     // partial faces on a surface whose `angle_limits` is still `None`.
-    match cylinder_face_angular_extent(model, face_id, cyl) {
+    match cylinder_face_angular_extent(model, face_id, cyl, tolerance) {
         FaceAngularExtent::Full => Ok(CircleClipOutcome::Full),
         FaceAngularExtent::Arc { start, span } => Ok(partial_cylinder_circle_arc(
             circle,
@@ -128,6 +128,59 @@ pub(super) fn clip_circle_to_cylindrical_face(
             Some([a0, a1]) => Ok(partial_cylinder_circle_arc(circle, cyl, a0, a1, tolerance)),
         },
     }
+}
+
+/// COMPATIBILITY RULE `cut_ends_on_cylinder_seam` (boolean rebuild slice 1;
+/// to be removed by the cylinder slice of the rebuild).
+///
+/// True when `face_id` is a FULL-revolution cylinder lateral and some end of
+/// one of `arcs` (pieces of `circle`, `(start, sweep)` in its intrinsic
+/// frame) lies on that lateral's seam generator, within the distance
+/// tolerance.
+///
+/// Why it exists: the lateral's chart walk cannot node a cut that ends ON
+/// its seam. An arc imprinted from a planar face that ends on the seam
+/// (f2 of `boolean_bracket_robustness`: a boss whose axis lies in the base's
+/// top plane, so that plane meets the lateral along the seam) leaves a
+/// region that walks the seam edge twice, and the union comes out open. The
+/// retired planar circle clipper passed such circles through WHOLE (by a
+/// miscount of its crossings), and a whole ring bands the lateral cleanly.
+/// Until the cylinder splitters node seam-ending cuts, the caller passes
+/// the whole circle in exactly this case; every other cylinder partner keeps
+/// the exact arcs.
+pub(super) fn cut_ends_on_cylinder_seam(
+    circle: &crate::primitives::curve::Circle,
+    arcs: &[(f64, f64)],
+    face_id: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> bool {
+    use crate::primitives::surface::Cylinder;
+    let Some(cyl) = model
+        .faces
+        .get(face_id)
+        .and_then(|f| model.surfaces.get(f.surface_id))
+        .and_then(|s| s.as_any().downcast_ref::<Cylinder>())
+    else {
+        return false;
+    };
+    if cylinder_face_angular_extent(model, face_id, cyl, tolerance) != FaceAngularExtent::Full {
+        return false;
+    }
+    let tau = std::f64::consts::TAU;
+    let y_dir = cyl.axis.cross(&cyl.ref_dir);
+    let on_seam = |p: Point3| -> bool {
+        let d = p - cyl.origin;
+        let angle = d.dot(&y_dir).atan2(d.dot(&cyl.ref_dir)).rem_euclid(tau);
+        angle.min(tau - angle) * cyl.radius <= tolerance.distance()
+    };
+    arcs.iter().any(|&(start, sweep)| {
+        [start, start + sweep].into_iter().any(|angle| {
+            circle
+                .evaluate((angle / tau).rem_euclid(1.0))
+                .is_ok_and(|cp| on_seam(cp.position))
+        })
+    })
 }
 
 /// The angular extent of a cylindrical face about its surface's axis.
@@ -154,6 +207,7 @@ fn cylinder_face_angular_extent(
     model: &BRepModel,
     face_id: FaceId,
     cyl: &crate::primitives::surface::Cylinder,
+    tolerance: &Tolerance,
 ) -> FaceAngularExtent {
     const STEPS: usize = 64;
     let tau = std::f64::consts::TAU;
@@ -203,7 +257,14 @@ fn cylinder_face_angular_extent(
     // Union on the circle: sort by start, merge overlaps, then join the
     // last arc to the first across 2π.
     covered.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
-    let join = 1e-9;
+    // Two covered arcs whose ends lie within the distance tolerance on this
+    // radius are one arc. A boolean's vertices sit up to the weld distance
+    // off the exact geometry, so an arc edge's end and the generator line
+    // that meets it can read a few 1e-9 rad apart. Joining only at 1e-9 rad
+    // split such a face into three arcs, the extent fell back to `Full`, and
+    // the whole rim circle was imprinted on the planar partner (K5-C: a
+    // D-plate minus a cavity notched by an r18 cylinder, 192 open edges).
+    let join = tolerance.distance() / cyl.radius.max(tolerance.distance());
     let mut merged: Vec<(f64, f64)> = Vec::new();
     for (s, len) in covered {
         if let Some(last) = merged.last_mut() {
@@ -226,7 +287,7 @@ fn cylinder_face_angular_extent(
         }
     }
     match merged.as_slice() {
-        [(_, span)] if *span >= tau - 1e-9 => FaceAngularExtent::Full,
+        [(_, span)] if *span >= tau - join => FaceAngularExtent::Full,
         [(start, span)] => FaceAngularExtent::Arc {
             start: *start,
             span: *span,
@@ -295,40 +356,27 @@ fn partial_cylinder_circle_arc(
     }
 }
 
-/// How two arcs of one circle overlap.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum ArcOverlap {
-    /// They do not overlap (beyond the angular tolerance).
-    Disjoint,
-    /// One overlapping arc, `(start, sweep)`.
-    One(f64, f64),
-    /// Two disjoint overlapping arcs — not representable as one trimmed
-    /// cutting curve.
-    Two,
-}
-
-/// Intersection of two arcs of one circle, each `(start, sweep)` in the
-/// circle's intrinsic frame with `0 < sweep < 2π`.
-pub(super) fn intersect_circle_arcs(a: (f64, f64), b: (f64, f64), eps: f64) -> ArcOverlap {
+/// Every overlap of two arcs of one circle, each `(start, sweep)` in the
+/// circle's intrinsic frame with `0 < sweep ≤ 2π`, as arcs
+/// `(start, sweep)`. Overlaps no longer than `eps` radians are dropped.
+/// Two arcs can overlap in two separate pieces (each reaching round into
+/// the other's far end); both are returned.
+pub(super) fn circle_arc_overlaps(a: (f64, f64), b: (f64, f64), eps: f64) -> Vec<(f64, f64)> {
     let tau = std::f64::consts::TAU;
-    let (sa, wa) = (a.0.rem_euclid(tau), a.1);
-    // B in A-local angles: A = [0, wa]; B starts at d and may wrap, so test
-    // both copies [d, d + wb] and [d − 2π, d + wb − 2π].
+    let (sa, wa) = (a.0.rem_euclid(tau), a.1.min(tau));
+    // B in A-local angles: A = [0, wa]; B starts at d and may wrap, so
+    // intersect both copies [d, d + wb] and [d − 2π, d + wb − 2π].
     let d = (b.0 - sa).rem_euclid(tau);
-    let wb = b.1;
-    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    let wb = b.1.min(tau);
+    let mut pieces = Vec::new();
     for shift in [0.0, -tau] {
         let lo = (d + shift).max(0.0);
         let hi = (d + shift + wb).min(wa);
         if hi - lo > eps {
-            pieces.push((lo, hi));
+            pieces.push(((sa + lo).rem_euclid(tau), hi - lo));
         }
     }
-    match pieces.as_slice() {
-        [] => ArcOverlap::Disjoint,
-        [(lo, hi)] => ArcOverlap::One(sa + lo, hi - lo),
-        _ => ArcOverlap::Two,
-    }
+    pieces
 }
 
 /// Clip a Circle cutting curve against a Sphere face's parametric extent.

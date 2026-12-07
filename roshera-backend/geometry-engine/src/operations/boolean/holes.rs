@@ -1,28 +1,26 @@
 use super::*;
 
-pub(super) fn drop_pair_curves_in_preexisting_holes(model: &BRepModel, fi: &mut FaceIntersection) {
+/// Drop from a face pair's intersection every cut that lies entirely inside
+/// a pre-existing hole of either PLANAR face: it bounds void on that face,
+/// so it is a cut of neither (the pair-level member of the void-cut
+/// filters; the hole test is `PlanarBoundary`'s exact one).
+pub(super) fn drop_pair_curves_in_preexisting_holes(
+    model: &BRepModel,
+    fi: &mut FaceIntersection,
+    tolerance: &Tolerance,
+) {
     if fi.curves.is_empty() {
         return;
     }
     for face_id in [fi.face_a_id, fi.face_b_id] {
-        let Some((origin, e1, e2, hole_polys)) = planar_face_hole_polygons(model, face_id) else {
+        let Some(boundary) = PlanarBoundary::of_holed_plane_face(model, face_id, tolerance) else {
             continue;
         };
         fi.curves.retain(|ic| {
             let Some(curve) = model.curves.get(ic.curve_id) else {
                 return true;
             };
-            const SAMPLES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
-            let in_hole = hole_polys.iter().any(|poly| {
-                SAMPLES.iter().all(|&t| match curve.evaluate(t) {
-                    Ok(cp) => {
-                        let p = cp.position;
-                        let d = Vector3::new(p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                        point_in_polygon_2d(d.dot(&e1), d.dot(&e2), poly)
-                    }
-                    Err(_) => false,
-                })
-            });
+            let in_hole = cut_lies_in_a_hole(&boundary, curve, 0.0, 1.0, tolerance);
             if in_hole && pipeline_trace_enabled() {
                 eprintln!(
                     "[bool]   pair-void filter: curve={:?} lies inside a pre-existing hole of face={:?} — dropped for BOTH operands",
@@ -36,188 +34,6 @@ pub(super) fn drop_pair_curves_in_preexisting_holes(model: &BRepModel, fi: &mut 
         }
     }
 }
-
-/// Identify arrangement fragments that bound a pre-existing hole's VOID rather
-/// than material — the void slivers produced when a coplanar imprint outline
-/// crosses a pre-existing inner loop (#35 overlapping-loop superset).
-///
-/// Returns a `Vec<bool>` aligned with `loops`; `true` marks a fragment to drop.
-/// A fragment is a void sliver when it lies ENTIRELY within one of `face_id`'s
-/// pre-existing inner loops on this planar surface (every boundary-edge midpoint
-/// projects inside the hole — its rim arcs sit on the hole boundary, its imprint
-/// chords cut across the hole's interior).
-///
-/// Scoped to PLANAR source faces carrying pre-existing inner loops. For any
-/// other face (no holes, or a curved analytic surface — which never reaches
-/// this code path anyway) the result is all-`false`: a no-op. The hole polygons
-/// are densified (arc-following) so a few-arc circular bore rim is matched
-/// faithfully (same #35/#85b lineage as the merge/partition containment tests).
-pub(super) fn void_fragments_in_preexisting_holes(
-    loops: &[Vec<(EdgeId, bool)>],
-    model: &BRepModel,
-    face_id: FaceId,
-) -> Vec<bool> {
-    let n = loops.len();
-    let none = vec![false; n];
-    if n == 0 {
-        return none;
-    }
-
-    // Planar gate + tangent frame + densified (arc-following) hole polygons —
-    // shared helper with the #27 cut-level filter and the pair-level curve
-    // filter. `None` ⇒ not planar / no pre-existing holes / lookup failure ⇒
-    // nothing to drop.
-    let Some((origin, e1, e2, hole_polys)) = planar_face_hole_polygons(model, face_id) else {
-        return none;
-    };
-    let project = |p: &Point3| -> (f64, f64) {
-        let d = Vector3::new(p.x - origin.x, p.y - origin.y, p.z - origin.z);
-        (d.dot(&e1), d.dot(&e2))
-    };
-
-    // A fragment is a void sliver when it lies ENTIRELY within a pre-existing
-    // hole — its outer boundary is composed only of the hole's rim arcs and of
-    // imprint chords that cut across the hole's interior. Test that EVERY
-    // boundary-edge midpoint of the fragment projects inside-or-on a single
-    // hole. (Just the centroid is unreliable for a thin non-convex sliver: its
-    // area-centroid can fall outside the sliver, and the classifier's
-    // boundary-midpoint centroid can drift onto an imprint chord that grazes the
-    // rim.) The rim arcs sit ON the hole boundary and the cross chords sit
-    // strictly inside, so an all-midpoints-inside test cleanly separates a void
-    // sliver from a genuine material fragment (which has at least one midpoint
-    // well outside every hole).
-    //
-    // The hole polygon is densified to follow the rim arc; an arc midpoint then
-    // lies marginally inside its own (inscribed) sampled polygon — but a coarse
-    // few-arc rim could place it marginally OUTSIDE. Test each midpoint against
-    // a hole polygon expanded outward by a hair about its centroid so rim-arc
-    // midpoints reliably count as inside; a genuine material midpoint is far
-    // outside and unaffected by the tiny expansion.
-    let mut drop = vec![false; n];
-    for (idx, cycle) in loops.iter().enumerate() {
-        if cycle.is_empty() {
-            continue;
-        }
-        // Per-fragment boundary-edge midpoints (projected).
-        let mut mids: Vec<(f64, f64)> = Vec::with_capacity(cycle.len());
-        for &(eid, _) in cycle {
-            let Some(edge) = model.edges.get(eid) else {
-                continue;
-            };
-            let Some(curve) = model.curves.get(edge.curve_id) else {
-                continue;
-            };
-            let t_mid = 0.5 * (edge.param_range.start + edge.param_range.end);
-            if let Ok(p) = curve.point_at(t_mid) {
-                mids.push(project(&p));
-            }
-        }
-        if mids.is_empty() {
-            continue;
-        }
-        for poly in &hole_polys {
-            // Expand the hole polygon outward by a hair about its centroid so a
-            // rim-arc midpoint (on the inscribed sampled boundary) counts inside.
-            let (mut cx, mut cy) = (0.0f64, 0.0f64);
-            for &(x, y) in poly {
-                cx += x;
-                cy += y;
-            }
-            let m = poly.len() as f64;
-            let (cx, cy) = (cx / m, cy / m);
-            const EXPAND: f64 = 1.0 + 1.0e-6;
-            let grown: Vec<(f64, f64)> = poly
-                .iter()
-                .map(|&(x, y)| (cx + (x - cx) * EXPAND, cy + (y - cy) * EXPAND))
-                .collect();
-            if mids.iter().all(|&(u, v)| point_in_polygon_2d(u, v, &grown)) {
-                drop[idx] = true;
-                break;
-            }
-        }
-    }
-
-    // Safety: never drop EVERY fragment. If the whole-face arrangement collapsed
-    // to void slivers something upstream is wrong; the unsplit face is safer
-    // than emitting nothing (which would open the solid).
-    if drop.iter().all(|&d| d) {
-        return none;
-    }
-    drop
-}
-
-/// #46 selection-level origin-hole void test (see the call site ahead of
-/// `select_faces_for_operation` for the full mechanism narrative).
-///
-/// `true` ⇔ the fragment's representative interior point lies inside one of
-/// its ORIGIN face's pre-existing hole polygons (`hole_filter`, the shared
-/// `planar_face_hole_polygons` output) AND the two-sided material probe at
-/// that point is NOT a clean boundary signature. A face of the result must
-/// have union-material on exactly one side; a fragment in its origin's hole
-/// with material on BOTH sides is buried interior surface, with material on
-/// NEITHER side it is pure void — both are phantoms no boolean result may
-/// keep. The one-sided case is preserved because it is exactly the
-/// coincident-coplanar cap-merge survivor: the origin face's hole was TILED
-/// by the other operand's coincident cap, the seam vanished, and the merged
-/// fragment legitimately covers the (former) hole. The probe mirrors
-/// `coincident_coplanar_cap_merge`'s `signature` (same ε, same
-/// classify-both-operands disjunction). Every lookup failure returns `false`
-/// — conservative keep, the pre-#46 behaviour.
-pub(super) fn fragment_is_origin_hole_void(
-    model: &BRepModel,
-    frag: &SplitFace,
-    hole_filter: &Option<(Point3, Vector3, Vector3, Vec<Vec<(f64, f64)>>)>,
-    solid_a: SolidId,
-    solid_b: SolidId,
-    tolerance: &Tolerance,
-) -> bool {
-    let Some((origin, e1, e2, hole_polys)) = hole_filter else {
-        return false;
-    };
-    let Ok(ip) = get_face_interior_point(model, frag) else {
-        return false;
-    };
-    let d = Vector3::new(ip.x - origin.x, ip.y - origin.y, ip.z - origin.z);
-    let (u, v) = (d.dot(e1), d.dot(e2));
-    if !hole_polys
-        .iter()
-        .any(|poly| point_in_polygon_2d(u, v, poly))
-    {
-        return false;
-    }
-    // Two-sided material probe (mirrors `coincident_coplanar_cap_merge`).
-    let Some(s) = model.surfaces.get(frag.surface) else {
-        return false;
-    };
-    let Ok((su, sv)) = s.closest_point(&ip, *tolerance) else {
-        return false;
-    };
-    let Ok(sp) = s.evaluate_full(su, sv) else {
-        return false;
-    };
-    let Ok(n) = sp.normal.normalize() else {
-        return false;
-    };
-    // Slice 5 (tolerance authority): ε derives from the authority.
-    const EPS: f64 = crate::math::tolerance::authority::EPS_PROBE;
-    let material = |signed: f64| -> bool {
-        let q = Point3::new(
-            ip.x + n.x * signed,
-            ip.y + n.y * signed,
-            ip.z + n.z * signed,
-        );
-        matches!(
-            classify_point_relative_to_solid(model, q, solid_a, tolerance),
-            Ok(FaceClassification::Inside)
-        ) || matches!(
-            classify_point_relative_to_solid(model, q, solid_b, tolerance),
-            Ok(FaceClassification::Inside)
-        )
-    };
-    // Equal signatures = buried (both) or pure void (neither) → phantom.
-    material(EPS) == material(-EPS)
-}
-
 /// Remove any inner loop (hole) strictly contained within ANOTHER inner
 /// loop of the same face. A face's holes must be pairwise disjoint — a hole
 /// nested inside another hole is never valid B-Rep. This arises in a
@@ -828,155 +644,6 @@ pub(super) fn recover_cone_apex_cap(
     let interior = apex + axis * v + e1 * (v * cone.half_angle.tan());
     Some((cap, interior))
 }
-
-/// PLANAR island-in-island nesting: attach an island cycle (all edges are
-/// cuts, wholly inside the face) that lies inside ANOTHER island to that
-/// island as an inner loop — the smallest island strictly larger than it that
-/// contains a point ON its boundary. A plane through a torus imprints two
-/// concentric circles; the arrangement walks the large and small disks as
-/// overlapping hole-free cycles, and without this the ANNULUS between them
-/// (large disk minus small disk) never exists. Islands directly in the face
-/// body are left to the established runtime hole-attachment. Containment is
-/// tested with a boundary point, never the centroid — the large circle's
-/// centre lies inside the small circle.
-///
-/// Returns, per loop, whether it gained a hole here. Gated to planar host
-/// faces that the freeform pass does not already handle.
-pub(super) fn attach_nested_planar_island_loops(
-    loops: &[Vec<(EdgeId, bool)>],
-    attached_holes: &mut [Vec<Vec<(EdgeId, bool)>>],
-    model: &BRepModel,
-    surface_id: SurfaceId,
-    face_id: FaceId,
-    graph: &IntersectionGraph,
-) -> Vec<bool> {
-    let n = loops.len();
-    let mut gained = vec![false; n];
-    if n < 2 || face_is_nonanalytic(model, face_id) {
-        return gained;
-    }
-    let Some(surface) = model.surfaces.get(surface_id) else {
-        return gained;
-    };
-    let tol = Tolerance::default();
-    if !surface.is_planar(tol) {
-        return gained;
-    }
-    let is_island: Vec<bool> = loops
-        .iter()
-        .map(|cycle| {
-            !cycle.is_empty()
-                && cycle.iter().all(|&(eid, _)| {
-                    graph
-                        .edges
-                        .get(&eid)
-                        .map(|ge| ge.edge_type == EdgeType::Splitting)
-                        .unwrap_or(false)
-                })
-        })
-        .collect();
-    if !is_island.iter().any(|&b| b) {
-        return gained;
-    }
-    let Ok(frame) = surface.evaluate_full(0.0, 0.0) else {
-        return gained;
-    };
-    let origin = frame.position;
-    let normal = frame.normal;
-    let seed = if normal.x.abs() < 0.9 {
-        Vector3::new(1.0, 0.0, 0.0)
-    } else {
-        Vector3::new(0.0, 1.0, 0.0)
-    };
-    let Ok(e1) = normal.cross(&seed).normalize() else {
-        return gained;
-    };
-    let e2 = normal.cross(&e1);
-    let project = |p: Point3| {
-        let d = p - origin;
-        (d.dot(&e1), d.dot(&e2))
-    };
-    let densify = |cycle: &[(EdgeId, bool)]| -> Vec<(f64, f64)> {
-        const SAMPLES: usize = 8;
-        let mut poly = Vec::with_capacity(cycle.len() * SAMPLES);
-        for &(eid, fwd) in cycle {
-            let Some(edge) = model.edges.get(eid) else {
-                continue;
-            };
-            let Some(curve) = model.curves.get(edge.curve_id) else {
-                continue;
-            };
-            let (a, b) = (edge.param_range.start, edge.param_range.end);
-            for k in 0..SAMPLES {
-                let f = k as f64 / SAMPLES as f64;
-                let t = if fwd {
-                    a + (b - a) * f
-                } else {
-                    b - (b - a) * f
-                };
-                if let Ok(p) = curve.point_at(t) {
-                    poly.push(project(p));
-                }
-            }
-        }
-        poly
-    };
-    let polys: Vec<Vec<(f64, f64)>> = loops.iter().map(|c| densify(c)).collect();
-    let area = |poly: &[(f64, f64)]| -> f64 {
-        let mut a2 = 0.0;
-        for i in 0..poly.len() {
-            let (ax, ay) = poly[i];
-            let (bx, by) = poly[(i + 1) % poly.len()];
-            a2 += ax * by - bx * ay;
-        }
-        0.5 * a2.abs()
-    };
-    let areas: Vec<f64> = polys.iter().map(|p| area(p)).collect();
-
-    for h in 0..n {
-        if !is_island[h] || polys[h].len() < 3 {
-            continue;
-        }
-        let probe = polys[h][0];
-        let mut chosen: Option<usize> = None;
-        for o in 0..n {
-            // Only an island INSIDE ANOTHER ISLAND: an island directly in the
-            // face body is attached later by the established runtime
-            // hole-attachment (`merge_same_origin_fragments`); attaching it
-            // here too double-attaches it (measured: coaxial boss/bore unions
-            // in boolean_straddling_rim / boolean_bracket_robustness went
-            // unsound).
-            if o == h || !is_island[o] || polys[o].len() < 3 || areas[o] <= areas[h] {
-                continue;
-            }
-            if !point_in_polygon_2d(probe.0, probe.1, &polys[o]) {
-                continue;
-            }
-            if chosen.is_none_or(|c| areas[o] < areas[c]) {
-                chosen = Some(o);
-            }
-        }
-        let Some(o) = chosen else {
-            continue;
-        };
-        let reversed: Vec<(EdgeId, bool)> =
-            loops[h].iter().rev().map(|(e, fwd)| (*e, !*fwd)).collect();
-        let ids: HashSet<EdgeId> = reversed.iter().map(|&(e, _)| e).collect();
-        let dup = attached_holes.get(o).is_some_and(|hs| {
-            hs.iter().any(|existing| {
-                existing.len() == reversed.len() && existing.iter().all(|&(e, _)| ids.contains(&e))
-            })
-        });
-        if !dup {
-            if let Some(slot) = attached_holes.get_mut(o) {
-                slot.push(reversed);
-                gained[o] = true;
-            }
-        }
-    }
-    gained
-}
-
 /// Attach NEW interior island cut-loops to their containing fragment as inner
 /// loops (task #17 blind pocket on a freeform face).
 ///

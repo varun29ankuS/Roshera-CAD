@@ -610,7 +610,135 @@ fn plate_and_boss_bored_off_axis() -> (BRepModel, SolidId) {
         BooleanOptions::default(),
     )
     .expect("difference");
+    write_the_hole_as_two_loops(&mut m, bored);
     (m, bored)
+}
+
+/// The plate's top face (z = 10) carries ONE hole: the boss's foot circle
+/// together with the crescent of the bore outside it.
+///
+/// Since boolean rebuild slice 1 the boolean writes that hole as ONE inner
+/// loop -- its true boundary, the foot arc outside the bore and the bore arc
+/// outside the foot -- because planar faces are nested exactly. (It used to
+/// write two loops, the whole foot circle and the crescent, sharing the foot
+/// arc inside the bore.) The two-loop writing is still legal B-Rep and is
+/// what this file's count must read, so it is built here from the one loop:
+/// the foot arc inside the bore is added back as two edges with the vertex
+/// (15, 0, 10) between them, walked once by each loop, one each way.
+fn write_the_hole_as_two_loops(m: &mut BRepModel, solid: SolidId) {
+    use geometry_engine::primitives::curve::{Arc, Curve};
+    let shell = m
+        .shells
+        .get(m.solids.get(solid).unwrap().outer_shell)
+        .unwrap();
+    let top = *shell
+        .faces
+        .iter()
+        .find(|&&f| {
+            let face = m.faces.get(f).unwrap();
+            m.surfaces
+                .get(face.surface_id)
+                .and_then(|s| s.as_any().downcast_ref::<Plane>())
+                .is_some_and(|p| p.normal.z.abs() > 0.999 && (p.origin.z - 10.0).abs() < 1e-6)
+                && !face.inner_loops.is_empty()
+        })
+        .expect("the plate's top face, with its hole");
+    let face = m.faces.get(top).unwrap();
+    assert_eq!(
+        face.inner_loops.len(),
+        1,
+        "the boolean writes the top face's hole as ONE loop"
+    );
+    let hole = m.loops.get(face.inner_loops[0]).unwrap();
+    let walk: Vec<(u32, bool)> = hole
+        .edges
+        .iter()
+        .copied()
+        .zip(hole.orientations.iter().copied())
+        .collect();
+    let on_foot = |e: u32| {
+        let edge = m.edges.get(e).unwrap();
+        let curve = m.curves.get(edge.curve_id).unwrap();
+        let t = 0.5 * (edge.param_range.start + edge.param_range.end);
+        let p = curve.point_at(t).unwrap();
+        (p.x.hypot(p.y) - 15.0).abs() < 1e-6
+    };
+    // Rotate the walk to start at the first foot edge after a bore edge.
+    let n = walk.len();
+    let first = (0..n)
+        .find(|&i| on_foot(walk[i].0) && !on_foot(walk[(i + n - 1) % n].0))
+        .expect("the hole alternates foot and bore arcs");
+    let walk: Vec<(u32, bool)> = (0..n).map(|k| walk[(first + k) % n]).collect();
+    let foot_len = walk.iter().take_while(|w| on_foot(w.0)).count();
+    let (foot, bore) = walk.split_at(foot_len);
+    assert!(
+        bore.iter().all(|w| !on_foot(w.0)),
+        "one foot run, one bore run"
+    );
+    let walk_start = |(e, fwd): (u32, bool)| {
+        let edge = m.edges.get(e).unwrap();
+        if fwd {
+            edge.start_vertex
+        } else {
+            edge.end_vertex
+        }
+    };
+    let p = walk_start(foot[0]);
+    let q = walk_start(bore[0]);
+
+    // The foot arc inside the bore, from Q through (15, 0, 10) to P.
+    let mid = m.vertices.add(15.0, 0.0, 10.0);
+    let position = |m: &BRepModel, v: u32| {
+        let a = m.vertices.get(v).unwrap().position;
+        Point3::new(a[0], a[1], a[2])
+    };
+    let half = |m: &mut BRepModel, a: u32, b: u32| -> u32 {
+        let (pa, pb) = (position(m, a), position(m, b));
+        let (ta, tb) = (pa.y.atan2(pa.x), pb.y.atan2(pb.x));
+        // The short arc, counter-clockwise from the lower angle.
+        let (s, e, t0, t1) = if ta < tb {
+            (a, b, ta, tb)
+        } else {
+            (b, a, tb, ta)
+        };
+        let arc = Arc::new(Point3::new(0.0, 0.0, 10.0), Vector3::Z, 15.0, t0, t1 - t0).unwrap();
+        let ends = (arc.point_at(0.0).unwrap(), arc.point_at(1.0).unwrap());
+        assert!(
+            (ends.0 - position(m, s)).magnitude() < 1e-6
+                && (ends.1 - position(m, e)).magnitude() < 1e-6,
+            "the added arc runs between its vertices"
+        );
+        let curve = m.curves.add(Box::new(arc));
+        m.edges.add(Edge::new(
+            0,
+            s,
+            e,
+            curve,
+            EdgeOrientation::Forward,
+            ParameterRange::new(0.0, 1.0),
+        ))
+    };
+    let q_mid = half(m, q, mid);
+    let mid_p = half(m, mid, p);
+    let from = |m: &BRepModel, e: u32, v: u32| m.edges.get(e).unwrap().start_vertex == v;
+
+    // The foot circle: foot run P → Q, then Q → mid → P.
+    let mut circle = Loop::new(0, LoopType::Inner);
+    for &(e, fwd) in foot {
+        circle.add_edge(e, fwd);
+    }
+    circle.add_edge(q_mid, from(m, q_mid, q));
+    circle.add_edge(mid_p, from(m, mid_p, mid));
+    // The crescent: bore run Q → P, then P → mid → Q.
+    let mut crescent = Loop::new(0, LoopType::Inner);
+    for &(e, fwd) in bore {
+        crescent.add_edge(e, fwd);
+    }
+    crescent.add_edge(mid_p, from(m, mid_p, p));
+    crescent.add_edge(q_mid, from(m, q_mid, mid));
+    let circle = m.loops.add(circle);
+    let crescent = m.loops.add(crescent);
+    m.faces.get_mut(top).unwrap().inner_loops = vec![circle, crescent];
 }
 
 /// The first face of `solid` that has void edges: (face, its loop walks of

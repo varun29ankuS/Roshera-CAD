@@ -259,7 +259,11 @@ pub(super) fn compute_face_intersections(
             // material — it must not split either operand's face. Filtering
             // here (rather than one-sided in `split_face_by_curves`) keeps
             // the cutter from being partitioned along phantom plane events.
-            drop_pair_curves_in_preexisting_holes(model, &mut intersection);
+            drop_pair_curves_in_preexisting_holes(
+                model,
+                &mut intersection,
+                &options.common.tolerance,
+            );
             if intersection.curves.is_empty()
                 && intersection.coplanar_curves_a.is_empty()
                 && intersection.coplanar_curves_b.is_empty()

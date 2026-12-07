@@ -88,7 +88,7 @@ pub fn clone_vertices(
 /// produces a topologically-valid but geometrically-broken solid where
 /// vertex positions sit at `A+offset` while curve carriers still live
 /// at A's original location — which causes downstream operations such
-/// as `clip_line_to_planar_face` to project line crossings into the
+/// as `trim_line_to_planar_face` to project line crossings into the
 /// wrong plane basis.
 pub fn clone_curves(
     model: &mut BRepModel,

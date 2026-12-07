@@ -266,7 +266,7 @@ pub(super) fn split_faces_along_curves(
     // carries no tangency meaning.
     //
     // Pairs whose tangent locus falls outside either trimmed face never reach
-    // here: the doubled generator is clipped away by `clip_line_to_planar_face`
+    // here: the doubled generator is clipped away by `trim_line_to_planar_face`
     // upstream and the pair arrives with zero or one curve, so a cylinder
     // merely tangent to a wall's INFINITE plane, away from the face, produces
     // no witness. Skipped entirely under `allow_non_manifold`, exactly as the

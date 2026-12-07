@@ -51,7 +51,7 @@ pub(super) fn imprint_merge_coplanar_overlap(
     // 1. Resolve `face_a`'s plane frame (origin + u_dir + v_dir). Accept
     //    any geometrically planar surface, not just `Plane` — after a
     //    boolean cut the reconstructed cap face may be a RuledSurface
-    //    that is planar by construction (matches `clip_line_to_planar_face`
+    //    that is planar by construction (matches `PlaneFrame::of_surface`
     //    at lines 3277-3302). The immutable borrow is dropped before any
     //    `model.curves.add` call.
     let (origin, u_dir, v_dir) = {
@@ -137,11 +137,29 @@ pub(super) fn imprint_merge_coplanar_overlap(
         // sampled path below keeps its established handling of those --
         // the exact path only takes the cases where an outline CROSSES or
         // NESTS in the other, which is where the sampled cuts were wrong.
+        // A face's HOLES bound it too: the rim of a bore in one face that lies
+        // on the other face is a cut of that other face. (A boss standing flush
+        // under a bored plate: the bore's rim splits the boss's top disc into
+        // the part facing the bore, which stays, and the ring against the
+        // plate, which goes. Read from the outer loops only, the disc stayed
+        // whole and the bore's rim had no face across from its wall.) A hole
+        // with an edge that is neither a line nor an arc leaves holes out, as
+        // before.
+        let holes_a = exact_hole_boundaries_2d(model, face_a, &project).unwrap_or_default();
+        let holes_b = exact_hole_boundaries_2d(model, face_b, &project).unwrap_or_default();
+        let pieces_inside =
+            |of: &[ExactEdge2d], holes: &[Vec<ExactEdge2d>], region: &[ExactEdge2d]| {
+                let mut out = exact_pieces_inside(of, region, tol);
+                for hole in holes {
+                    out.extend(exact_pieces_inside(hole, region, tol));
+                }
+                out
+            };
         let exact_pieces = (curved(&exact_a) || curved(&exact_b))
             .then(|| {
                 (
-                    exact_pieces_inside(&exact_b, &exact_a, tol),
-                    exact_pieces_inside(&exact_a, &exact_b, tol),
+                    pieces_inside(&exact_b, &holes_b, &exact_a),
+                    pieces_inside(&exact_a, &holes_a, &exact_b),
                 )
             })
             .filter(|(b_in_a, a_in_b)| !b_in_a.is_empty() || !a_in_b.is_empty());

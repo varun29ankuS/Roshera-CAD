@@ -173,14 +173,12 @@ pub(super) fn split_face_by_curves(
     // route through the sphere/cone/cylinder/torus splitters below, which
     // must see every cut.
     //
-    // The hole polygons are DENSIFIED (arc-following, shared helper with the
-    // #35 fragment-level filter and the pair-level curve filter): a hole
-    // bounded by a few circular arcs must be followed along the arcs, not
-    // reduced to its inscribed chord polygon — the chord polygon's incircle
-    // can be half the hole radius, so an in-hole cut wrongly classified as
-    // crossing material (the D-2 overlapping-boss phantom split plane).
-    let preexisting_hole_filter: Option<(Point3, Vector3, Vector3, Vec<Vec<(f64, f64)>>)> =
-        planar_face_hole_polygons(model, face_id);
+    // The holes are read EXACTLY (`PlanarBoundary`: every loop as lines and
+    // true arcs), so a hole bounded by a few circular arcs is followed along
+    // the arcs, never reduced to its inscribed chord polygon (whose incircle
+    // can be half the hole radius: the D-2 overlapping-boss phantom split).
+    let holed_boundary =
+        PlanarBoundary::of_holed_plane_face(model, face_id, &options.common.tolerance);
 
     // Add splitting curves to graph
     let mut active_cut_count = 0usize;
@@ -314,21 +312,9 @@ pub(super) fn split_face_by_curves(
         // before the loop). A cut that crosses the hole boundary has samples
         // outside the hole and is retained; a cut retracing the hole
         // boundary is already caught by the boundary-coincidence guard.
-        let lies_in_preexisting_hole = match (&preexisting_hole_filter, model.curves.get(curve_id))
-        {
-            (Some((h_origin, h_e1, h_e2, hole_polys)), Some(curve)) => {
-                const SAMPLES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
-                hole_polys.iter().any(|poly| {
-                    SAMPLES.iter().all(|&t| match curve.evaluate(t) {
-                        Ok(cp) => {
-                            let p = cp.position;
-                            let d =
-                                Vector3::new(p.x - h_origin.x, p.y - h_origin.y, p.z - h_origin.z);
-                            point_in_polygon_2d(d.dot(h_e1), d.dot(h_e2), poly)
-                        }
-                        Err(_) => false,
-                    })
-                })
+        let lies_in_preexisting_hole = match (&holed_boundary, model.curves.get(curve_id)) {
+            (Some(boundary), Some(curve)) => {
+                cut_lies_in_a_hole(boundary, curve, 0.0, 1.0, &options.common.tolerance)
             }
             _ => false,
         };
@@ -783,30 +769,11 @@ pub(super) fn split_face_by_curves(
             // as the #27 whole-curve void-cut filter, applied at ARC level now
             // that the crossings have been materialised as edge endpoints. A
             // sub-arc that still straddles the rim keeps samples outside and
-            // is retained. The hole polygons are the face's ORIGINAL
-            // (pre-split) inner loops, densified arc-following
-            // (`planar_face_hole_polygons`), so the criterion is geometrically
-            // faithful for arc-bounded holes.
-            if let Some((h_origin, h_e1, h_e2, hole_polys)) = &preexisting_hole_filter {
-                const SAMPLES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+            // is retained. The holes are the face's ORIGINAL (pre-split) inner
+            // loops, read exactly (`PlanarBoundary`).
+            if let Some(boundary) = &holed_boundary {
                 let (a, b) = (edge.param_range.start, edge.param_range.end);
-                let in_hole = hole_polys.iter().any(|poly| {
-                    SAMPLES
-                        .iter()
-                        .all(|&s| match curve.evaluate(a + (b - a) * s) {
-                            Ok(cp) => {
-                                let p = cp.position;
-                                let d = Vector3::new(
-                                    p.x - h_origin.x,
-                                    p.y - h_origin.y,
-                                    p.z - h_origin.z,
-                                );
-                                point_in_polygon_2d(d.dot(h_e1), d.dot(h_e2), poly)
-                            }
-                            Err(_) => false,
-                        })
-                });
-                if in_hole {
+                if cut_lies_in_a_hole(boundary, curve, a, b, &options.common.tolerance) {
                     to_drop.push(eid);
                 }
             }
@@ -832,7 +799,7 @@ pub(super) fn split_face_by_curves(
     // exactly as long as `extract_regions` runs, so that `model` is free
     // for the split-face creation loop below.
     let arrangement = super::face_arrangement::build_arrangement(&graph, model, surface_id)?;
-    let mut loops = {
+    let cycles = {
         let surface =
             model
                 .surfaces
@@ -842,8 +809,42 @@ pub(super) fn split_face_by_curves(
                     expected: "valid surface ID".to_string(),
                     received: format!("{surface_id:?}"),
                 })?;
-        super::face_arrangement::extract_regions(&arrangement, model, surface)
+        super::face_arrangement::extract_cycles(&arrangement, model, surface)
     };
+
+    // A PLANAR face is nested exactly: every clockwise cycle becomes a hole
+    // of the region that encloses it, and regions in the original face's
+    // void are dropped by `PlanarBoundary::side` over all its loops. The
+    // pre-existing-hole, island and void repair passes below remain for the
+    // faces this does not cover (curved faces reaching the general path).
+    if let Some(regions) = nest_planar_regions(model, face_id, &cycles, &options.common.tolerance) {
+        let mut split_faces = Vec::with_capacity(regions.len());
+        for region in regions {
+            let mut split_face =
+                create_split_face(surface_id, region.boundary, face_id, origin_solid)?;
+            split_face.inner_loops = region.holes;
+            split_face.interior_point = region.interior_point;
+            split_faces.push(split_face);
+        }
+        return Ok(split_faces);
+    }
+    if pipeline_trace_enabled()
+        && model
+            .surfaces
+            .get(surface_id)
+            .is_some_and(|s| s.surface_type() == SurfaceType::Plane)
+    {
+        eprintln!(
+            "[bool]     nest: face={face_id:?} PLANAR face not nested -- falling back to the \
+             hole/island/void repair passes"
+        );
+    }
+
+    let mut loops: Vec<Vec<(EdgeId, bool)>> = cycles
+        .into_iter()
+        .filter(|c| c.counter_clockwise)
+        .map(|c| c.edges)
+        .collect();
     if pipeline_trace_enabled() {
         eprintln!(
             "[bool]     post-arrangement face={:?} loops_extracted={}",
@@ -960,20 +961,6 @@ pub(super) fn split_face_by_curves(
         face_id,
         &graph,
     );
-    // The PLANAR counterpart, which also nests islands inside islands (a
-    // plane through a torus cuts two concentric circles: the annulus between
-    // them is the large disk with the small one as its hole). A fragment that
-    // gains a hole here drops its precomputed interior point so the hole-aware
-    // `face_with_hole_interior_point` picks one in its material.
-    let gained_planar_holes = attach_nested_planar_island_loops(
-        &loops,
-        &mut attached_holes,
-        model,
-        surface_id,
-        face_id,
-        &graph,
-    );
-
     // Detect cycle nesting and compute corrected interior points for any
     // "annular" faces whose naive centroid would land inside an enclosed
     // sibling cycle. For simply-connected faces (no nested siblings) the
@@ -988,52 +975,11 @@ pub(super) fn split_face_by_curves(
         }
     }
 
-    // Void-fragment drop (#35 overlapping-loop superset). When a coplanar
-    // imprint outline from the OTHER operand CROSSES a pre-existing inner loop
-    // (a bore hole from a prior boolean) on this planar face, the DCEL
-    // arrangement walks the slice of the hole's VOID that the imprint bounds
-    // into its own region. Example (plate-with-bore ∪ corner-pad): the pad
-    // footprint edges enter the Ø8 bore at two points, so the bit of the bore
-    // disc between those crossings is extracted as a fragment whose interior
-    // point lies INSIDE the hole. That fragment bounds void, not material — yet
-    // it classifies `Outside` (it is genuinely outside the pad solid) and is
-    // kept, re-using the bore-rim arcs a THIRD time (the kept main cap loop and
-    // the bore wall already use them) → 8 edges shared by 3 faces → euler=-4,
-    // non-manifold.
-    //
-    // The existing `lies_in_preexisting_hole` cut-level filter (#27) only drops
-    // a cut whose every sample lies in a hole; a cut that CROSSES the hole rim
-    // has samples on both sides and is correctly retained — so the void slice it
-    // bounds must be removed here at the FRAGMENT level instead. This is the
-    // planar-arrangement analogue of that filter: drop any surviving fragment
-    // whose representative interior point lies strictly inside one of the source
-    // face's pre-existing holes. A pristine hole cycle was already routed into
-    // `attached_holes` by `partition_outer_and_pre_existing_hole_cycles`, so it
-    // never reaches here; only the crossed-hole void slivers do.
-    //
-    // Scoped to planar faces with pre-existing inner loops. Curved analytic
-    // faces (sphere/cone/cylinder/torus) return early via their dedicated
-    // splitters above and never reach this code, so the closed-surface guard is
-    // preserved — no periodic face is ever coalesced or dropped by this pass.
-    let void_fragment = void_fragments_in_preexisting_holes(&loops, model, face_id);
-
     // Create split faces from loops
     let mut split_faces = Vec::new();
     for (idx, loop_edges) in loops.into_iter().enumerate() {
-        if void_fragment.get(idx).copied().unwrap_or(false) {
-            if pipeline_trace_enabled() {
-                eprintln!(
-                    "[bool]     dropping void fragment idx={idx} on face={face_id:?} (lies inside a pre-existing hole)"
-                );
-            }
-            continue;
-        }
         let mut split_face = create_split_face(surface_id, loop_edges, face_id, origin_solid)?;
-        split_face.interior_point = if gained_planar_holes.get(idx).copied().unwrap_or(false) {
-            None
-        } else {
-            interior_points.get(idx).copied().flatten()
-        };
+        split_face.interior_point = interior_points.get(idx).copied().flatten();
         if let Some(holes) = attached_holes.get(idx) {
             split_face.inner_loops.extend(holes.iter().cloned());
         }
@@ -1042,132 +988,6 @@ pub(super) fn split_face_by_curves(
     }
 
     Ok(split_faces)
-}
-
-/// Densified (arc-following) PRE-EXISTING-HOLE polygons of a PLANAR face,
-/// projected into the face plane's tangent frame.
-///
-/// Shared foundation of the three void filters (pair-level curve filter,
-/// #27 cut-level filter, #35 fragment-level filter): each edge of every
-/// pre-existing inner loop is sampled at several interior parameters in walk
-/// order — not just the shared endpoints — so an arc-bounded hole (e.g. a
-/// circular bore rim split into 3 arcs) is followed faithfully instead of
-/// being reduced to its inscribed chord polygon. The chord polygon of a
-/// 3-arc circle is the inscribed triangle whose incircle is HALF the hole
-/// radius, so containment against it wrongly reports an in-hole curve as
-/// crossing material (the D-2 overlapping-boss phantom split plane).
-///
-/// Returns `(origin, e1, e2, polygons)` — the projection frame plus one 2D
-/// polygon per hole — or `None` when the face is not planar, carries no
-/// pre-existing inner loops, or any topology/geometry lookup fails, so every
-/// caller falls back safely to "no filter".
-// NOTE (review D-2 finding 1): the per-edge sampling loop (k in 0..SAMPLES)
-// intentionally skips each edge's terminal parameter — consecutive edges
-// share it — but the hole's LAST edge therefore contributes no terminal
-// vertex (24 pts for a 3-arc rim, not 25). Functionally safe at SAMPLES=8;
-// fold into the banked adaptive-densifier ticket if tightened.
-pub(super) fn planar_face_hole_polygons(
-    model: &BRepModel,
-    face_id: FaceId,
-) -> Option<(Point3, Vector3, Vector3, Vec<Vec<(f64, f64)>>)> {
-    let face = model.faces.get(face_id)?;
-    let surface = model.surfaces.get(face.surface_id)?;
-    if !matches!(
-        surface.surface_type(),
-        crate::primitives::surface::SurfaceType::Plane
-    ) {
-        return None;
-    }
-    // Edge lists WITH walk orientations. Sampling every edge forward-param
-    // regardless of its loop orientation scrambles a multi-arc hole rim into a
-    // self-crossing polygon (the walk jumps across the hole between arcs), and
-    // even-odd containment then misreports interior sub-regions as OUTSIDE —
-    // e.g. the r15 rim stored as three all-reversed arcs [34, 33, 32] tests
-    // (0, −4.55) with TWO crossings (one genuine arc + one jump chord), so the
-    // origin-hole void filter never fires and the straddling-rim phantom face
-    // survives (f7 offset 14). This is the exact orientation pitfall
-    // `clip_circle_to_planar_face` documents. Walk each edge in loop order.
-    let inner_edge_lists: Vec<Vec<(EdgeId, bool)>> = face
-        .inner_loops
-        .iter()
-        .filter_map(|&lid| {
-            model.loops.get(lid).map(|l| {
-                l.edges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &eid)| (eid, l.orientations.get(i).copied().unwrap_or(true)))
-                    .collect()
-            })
-        })
-        .collect();
-    if inner_edge_lists.is_empty() {
-        return None;
-    }
-
-    // Tangent frame at the hole-vertex centroid (planar → the frame is
-    // constant over the face, so the anchor is immaterial; same construction
-    // as `partition_outer_and_pre_existing_hole_cycles`).
-    let inner_verts_3d: Vec<Vec<Point3>> = inner_edge_lists
-        .iter()
-        .map(|edges| {
-            let eids: Vec<EdgeId> = edges.iter().map(|&(e, _)| e).collect();
-            extract_cycle_vertices_3d(&eids, model)
-        })
-        .collect();
-    let (mut sx, mut sy, mut sz, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
-    for v in inner_verts_3d.iter().flatten() {
-        sx += v.x;
-        sy += v.y;
-        sz += v.z;
-        cnt += 1;
-    }
-    if cnt == 0 {
-        return None;
-    }
-    let anchor = Point3::new(sx / cnt as f64, sy / cnt as f64, sz / cnt as f64);
-    let (u0, v0) = surface.closest_point(&anchor, Tolerance::default()).ok()?;
-    let sp = surface.evaluate_full(u0, v0).ok()?;
-    let e1 = sp.du.normalize().ok()?;
-    let dv_perp = sp.dv - e1 * sp.dv.dot(&e1);
-    let e2 = dv_perp.normalize().ok()?;
-    let origin = sp.position;
-
-    // Densified (arc-following) hole polygons, each edge swept in its LOOP
-    // orientation so consecutive samples trace the rim continuously.
-    const SAMPLES: usize = 8;
-    let hole_polys: Vec<Vec<(f64, f64)>> = inner_edge_lists
-        .iter()
-        .map(|edges| {
-            let mut poly: Vec<(f64, f64)> = Vec::with_capacity(edges.len() * SAMPLES);
-            for &(eid, fwd) in edges {
-                let Some(edge) = model.edges.get(eid) else {
-                    continue;
-                };
-                let Some(curve) = model.curves.get(edge.curve_id) else {
-                    continue;
-                };
-                let (a, b) = (edge.param_range.start, edge.param_range.end);
-                for k in 0..SAMPLES {
-                    let f = k as f64 / SAMPLES as f64;
-                    let t = if fwd {
-                        a + (b - a) * f
-                    } else {
-                        b - (b - a) * f
-                    };
-                    if let Ok(p) = curve.point_at(t) {
-                        let d = Vector3::new(p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                        poly.push((d.dot(&e1), d.dot(&e2)));
-                    }
-                }
-            }
-            poly
-        })
-        .filter(|poly| poly.len() >= 3)
-        .collect();
-    if hole_polys.is_empty() {
-        return None;
-    }
-    Some((origin, e1, e2, hole_polys))
 }
 
 /// Create split face from edges. `origin_solid` is stamped directly on the
