@@ -12381,19 +12381,29 @@ pub(crate) struct FaceMembership<'a> {
 /// its outer loop's `(u, v)` polygon rather than its interior.
 ///
 /// On a closed surface one loop bounds two regions, and the winding test
-/// alone always reads the polygon's interior. The loop's direction is the
-/// B-Rep's record of which one is the face: an outer loop runs anticlockwise
-/// about the SURFACE normal around the region it bounds. So the face is the
-/// polygon's interior when the polygon's signed area, read in a chart oriented
-/// like the surface normal, is positive -- and its complement when it is
-/// negative. Box 20^3 UNION a sphere on its corner leaves the sphere less
-/// the octant inside the box, bounded by three quarter great circles; the
-/// winding test read the face as that octant and the point query called a
-/// point deep in the box outside (boolean SDF sweep 2026-12-07, Q1).
+/// alone always reads the polygon's interior. Box 20^3 UNION a sphere on its
+/// corner leaves the sphere less the octant inside the box, bounded by three
+/// quarter great circles; the winding test read the face as that octant and
+/// the point query called a point deep in the box outside (boolean SDF sweep
+/// 2026-12-07, Q1).
 ///
-/// `false` (read the interior, as before) on every other surface type, and
-/// wherever the chart's orientation cannot be read.
-fn outer_loop_bounds_complement(surface: &dyn Surface, outer: &LoopMembership) -> bool {
+/// The loop's DIRECTION cannot decide it: this kernel's producers wind loops
+/// differently (the boolean winds about the surface normal, the blend
+/// builders about the face's own normal; `check_face_orientations` treats the
+/// loop sense as a construction artifact, not an orientation encoding --
+/// measured 2026-12-07: a reversed boolean sphere face and a reversed fillet
+/// torus wind opposite ways round their interiors). The authority is the
+/// face's recorded interior point, `BRepModel::cap_apex_hint`, which the
+/// boolean records for every face it mints and which the tessellator already
+/// fans the sphere cap from: the face is the complement exactly when that
+/// point lies OUTSIDE the polygon (in every periodic image). A face with no
+/// recorded point keeps the polygon's interior, as before.
+fn outer_loop_bounds_complement(
+    face: &Face,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    outer: &LoopMembership,
+) -> bool {
     use crate::primitives::surface::SurfaceType;
     if !matches!(
         surface.surface_type(),
@@ -12404,30 +12414,25 @@ fn outer_loop_bounds_complement(surface: &dyn Surface, outer: &LoopMembership) -
     let LoopMembership::Polygon(polygon) = outer else {
         return false;
     };
-    let area = polygon_signed_area_uv(polygon);
-    // The chart's orientation against the face's outward normal, read where
-    // the chart is regular (not at a sphere's pole, where du x dv vanishes).
-    let n = polygon.len() as f64;
-    let centroid = polygon
-        .iter()
-        .fold((0.0, 0.0), |(a, b), &(u, v)| (a + u / n, b + v / n));
-    // Loops wind about the SURFACE normal, not the face's: a reversed face
-    // (the octant pocket of box − corner sphere) keeps its loop anticlockwise
-    // about the surface normal around the region it bounds, so the face's
-    // orientation flag does not enter (measured on both the union and the
-    // difference of the corner-sphere case).
-    let chart_sign = std::iter::once(centroid)
-        .chain(polygon.iter().copied())
-        .find_map(|(u, v)| {
-            let sp = surface.evaluate_full(u, v).ok()?;
-            let normal = surface.normal_at(u, v).ok()?;
-            let s = sp.du.cross(&sp.dv).dot(&normal);
-            (s.abs() > 1e-12).then_some(s.signum())
-        });
-    match chart_sign {
-        Some(sign) => area * sign < 0.0,
-        None => false,
-    }
+    let Some(interior) = model.cap_apex_hint.get(&face.id).map(|h| *h.value()) else {
+        return false;
+    };
+    let Ok((u, v)) = surface.closest_point(&interior, model.tolerance()) else {
+        return false;
+    };
+    let (pu, pv) = (surface.period_u(), surface.period_v());
+    let images = |period: Option<f64>| -> Vec<f64> {
+        match period {
+            Some(p) if p.is_finite() && p > 0.0 => vec![0.0, p, -p],
+            _ => vec![0.0],
+        }
+    };
+    let (iu, iv) = (images(pu), images(pv));
+    let inside = iu.iter().any(|&du| {
+        iv.iter()
+            .any(|&dv| winding_membership_periodic(u + du, v + dv, polygon, pu, pv))
+    });
+    !inside
 }
 
 /// One loop of a [`FaceMembership`].
@@ -12559,7 +12564,8 @@ impl<'a> FaceMembership<'a> {
     pub(crate) fn new(face: &'a Face, model: &'a BRepModel) -> Self {
         let surface = model.surfaces.get(face.surface_id);
         let outer = LoopMembership::build(face.outer_loop, model, surface);
-        let outer_complement = surface.is_some_and(|s| outer_loop_bounds_complement(s, &outer));
+        let outer_complement =
+            surface.is_some_and(|s| outer_loop_bounds_complement(face, model, s, &outer));
         Self {
             face,
             model,
