@@ -198,6 +198,21 @@ impl<'m> BoundaryIndex<'m> {
                 Err(_) => continue,
             };
             let d = (p - sp).magnitude();
+            // `closest_point` on a bounded surface CLAMPS to its parameter
+            // limits: a finite cylinder returns its RIM for a point past its
+            // end. A clamped point is a boundary point, which the edge pass
+            // below finds with the right feature; taken as a face point it
+            // carried the wall's normal alone, and a point 4.7 past a tilted
+            // cylinder's cap, 0.02 inside its radius, read INSIDE (boolean SDF
+            // sweep 2026-12-07, Q3). `exact_uv` is the same projection
+            // without the clamp, so the two disagreeing means it clamped.
+            if let Ok((eu, ev)) = face.surface.exact_uv(&p) {
+                if let Ok(unclamped) = face.surface.point_at(eu, ev) {
+                    if (unclamped - sp).magnitude() > model.tolerance().distance() {
+                        continue;
+                    }
+                }
+            }
             if best.map(|b| d < b.distance).unwrap_or(true) {
                 best = Some(NearestBoundary {
                     face: face.id,
@@ -630,6 +645,15 @@ mod undetermined_tests {
     //! A7 (kernel round 2): where no side can be decided, the answer is
     //! `Undetermined` -- never a ray-parity guess.
     use super::*;
+    use crate::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+    use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    fn sid(g: GeometryId) -> SolidId {
+        match g {
+            GeometryId::Solid(s) => s,
+            o => panic!("expected solid, got {o:?}"),
+        }
+    }
 
     #[test]
     fn a_point_with_no_reachable_boundary_is_undetermined_not_outside() {
@@ -639,6 +663,142 @@ mod undetermined_tests {
         assert_eq!(
             classify_point(&model, 7, Point3::new(1.0, 2.0, 3.0), 1e-6),
             PointClass::Undetermined
+        );
+    }
+
+    /// Box 20^3 (centred at the origin) UNION a sphere r 6 centred on its
+    /// (10, 10, 10) corner: the box plus 7/8 of the sphere. The sphere face is
+    /// the sphere less the octant inside the box, bounded by three quarter
+    /// great circles (sdf sweep 2026-12-07, query defect Q1).
+    fn box_with_corner_sphere(m: &mut BRepModel) -> SolidId {
+        let b = sid(TopologyBuilder::new(m)
+            .create_box_3d(20.0, 20.0, 20.0)
+            .expect("box"));
+        let s = sid(TopologyBuilder::new(m)
+            .create_sphere_3d(Point3::new(10.0, 10.0, 10.0), 6.0)
+            .expect("sphere"));
+        boolean_operation(m, b, s, BooleanOp::Union, BooleanOptions::default())
+            .expect("box ∪ corner sphere")
+    }
+
+    /// A point deep inside the box read OUTSIDE: its nearest point on the
+    /// sphere surface lies in the octant the union removed, and the sphere
+    /// face's trim admitted it (sdf sweep, Q1).
+    ///
+    /// Mutation: let the sphere face admit its removed octant again -> RED.
+    #[test]
+    fn a_point_inside_a_box_with_a_corner_sphere_reads_inside() {
+        let mut m = BRepModel::new();
+        let u = box_with_corner_sphere(&mut m);
+        for (p, want) in [
+            (Point3::new(2.2, 2.2, 2.2), PointClass::Inside),
+            (Point3::new(6.0, 6.0, 6.0), PointClass::Inside),
+            (Point3::new(13.0, 13.0, 13.0), PointClass::Inside),
+            (Point3::new(15.0, 15.0, 15.0), PointClass::Outside),
+            (Point3::new(0.0, 0.0, 25.0), PointClass::Outside),
+        ] {
+            assert_eq!(classify_point(&m, u, p, 1e-6), want, "at {p:?}");
+        }
+    }
+
+    /// A cylinder r 4, length 40, tilted 30 degrees from z (base
+    /// (0, -10, -17.32), axis (0, 0.5, 0.866)). The point (-3.69, 11.07,
+    /// 22.15) lies 4.7 PAST its top cap, radially within r: outside (sdf
+    /// sweep 2026-12-07, Q3).
+    #[test]
+    fn a_point_past_the_cap_of_a_tilted_cylinder_reads_outside() {
+        use crate::math::Vector3;
+        let mut m = BRepModel::new();
+        let axis = Vector3::new(0.0, 0.5, 3f64.sqrt() / 2.0);
+        let c = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(0.0, -10.0, -17.320508), axis, 4.0, 40.0)
+            .expect("tilted cylinder"));
+        // The sweep printed the point to 2 decimals: probe a block around it,
+        // every point of which is over 4 past the cap.
+        for i in -4..=4 {
+            for j in -4..=4 {
+                for k in -4..=4 {
+                    let p = Point3::new(
+                        -3.69 + 0.004 * i as f64,
+                        11.07 + 0.004 * j as f64,
+                        22.15 + 0.004 * k as f64,
+                    );
+                    let got = classify_point(&m, c, p, 1e-6);
+                    if got != PointClass::Outside {
+                        let nb = nearest_boundary(&m, c, p);
+                        panic!(
+                            "{p:?} read {got:?}; nearest {:?}",
+                            nb.map(|b| (b.face, b.feature, b.point, b.distance))
+                        );
+                    }
+                }
+            }
+        }
+        // The sweep's exact configuration: the box built first in the same
+        // model, the cylinder's axis as given, and the exact grid point.
+        let mut m2 = BRepModel::new();
+        let _box = sid(TopologyBuilder::new(&mut m2)
+            .create_box_3d(40.0, 40.0, 10.0)
+            .expect("box"));
+        let c2 = sid(TopologyBuilder::new(&mut m2)
+            .create_cylinder_3d(
+                Point3::new(0.0, -10.0, -17.32),
+                Vector3::new(0.0, 0.5, 0.866025).normalize().expect("axis"),
+                4.0,
+                40.0,
+            )
+            .expect("tilted cylinder"));
+        let q = Point3::new(-3.6887, 11.0660, 22.1501);
+        let got = classify_point(&m2, c2, q, 1e-4);
+        let nb = nearest_boundary(&m2, c2, q);
+        assert_eq!(
+            got,
+            PointClass::Outside,
+            "nearest {:?}",
+            nb.map(|b| (b.face, b.feature, b.point, b.distance))
+        );
+        // Controls: on the axis just inside the top cap, and just past it.
+        let top = Point3::new(0.0, -10.0, -17.320508) + axis * 40.0;
+        assert_eq!(
+            classify_point(&m, c, top - axis * 1.0, 1e-6),
+            PointClass::Inside
+        );
+        assert_eq!(
+            classify_point(&m, c, top + axis * 1.0, 1e-6),
+            PointClass::Outside
+        );
+    }
+
+    /// Cylinder r 10 along x UNION cylinder r 5 along y, axes crossing at the
+    /// origin (the smaller fully pierces the larger). The point
+    /// (-9.1667, 30.5556, -10.8333) is outside both, so outside the union
+    /// (sdf sweep 2026-12-07, Q2).
+    #[test]
+    fn a_point_outside_both_unequal_crossing_cylinders_reads_outside_their_union() {
+        use crate::math::Vector3;
+        let mut m = BRepModel::new();
+        let a = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(-40.0, 0.0, 0.0), Vector3::X, 10.0, 80.0)
+            .expect("A"));
+        let b = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(0.0, -40.0, 0.0), Vector3::Y, 5.0, 80.0)
+            .expect("B"));
+        let u = boolean_operation(&mut m, a, b, BooleanOp::Union, BooleanOptions::default())
+            .expect("union");
+        let p = Point3::new(-9.1667, 30.5556, -10.8333);
+        let nb = nearest_boundary(&m, u, p);
+        let detail = nb.map(|b| {
+            let kind = m
+                .faces
+                .get(b.face)
+                .and_then(|f| m.surfaces.get(f.surface_id))
+                .map(|s| format!("{:?}", s.surface_type()));
+            (b.face, kind, b.feature, b.point, b.distance)
+        });
+        assert_eq!(
+            classify_point(&m, u, p, 1e-4),
+            PointClass::Outside,
+            "nearest {detail:?}"
         );
     }
 }

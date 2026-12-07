@@ -12371,7 +12371,63 @@ pub(crate) struct FaceMembership<'a> {
     period_u: Option<f64>,
     period_v: Option<f64>,
     outer: LoopMembership,
+    /// The face is the COMPLEMENT of its outer loop's polygon (see
+    /// [`outer_loop_bounds_complement`]).
+    outer_complement: bool,
     holes: Vec<LoopMembership>,
+}
+
+/// Whether a face on a CLOSED surface (sphere, torus) is the complement of
+/// its outer loop's `(u, v)` polygon rather than its interior.
+///
+/// On a closed surface one loop bounds two regions, and the winding test
+/// alone always reads the polygon's interior. The loop's direction is the
+/// B-Rep's record of which one is the face: an outer loop runs anticlockwise
+/// about the SURFACE normal around the region it bounds. So the face is the
+/// polygon's interior when the polygon's signed area, read in a chart oriented
+/// like the surface normal, is positive -- and its complement when it is
+/// negative. Box 20^3 UNION a sphere on its corner leaves the sphere less
+/// the octant inside the box, bounded by three quarter great circles; the
+/// winding test read the face as that octant and the point query called a
+/// point deep in the box outside (boolean SDF sweep 2026-12-07, Q1).
+///
+/// `false` (read the interior, as before) on every other surface type, and
+/// wherever the chart's orientation cannot be read.
+fn outer_loop_bounds_complement(surface: &dyn Surface, outer: &LoopMembership) -> bool {
+    use crate::primitives::surface::SurfaceType;
+    if !matches!(
+        surface.surface_type(),
+        SurfaceType::Sphere | SurfaceType::Torus
+    ) {
+        return false;
+    }
+    let LoopMembership::Polygon(polygon) = outer else {
+        return false;
+    };
+    let area = polygon_signed_area_uv(polygon);
+    // The chart's orientation against the face's outward normal, read where
+    // the chart is regular (not at a sphere's pole, where du x dv vanishes).
+    let n = polygon.len() as f64;
+    let centroid = polygon
+        .iter()
+        .fold((0.0, 0.0), |(a, b), &(u, v)| (a + u / n, b + v / n));
+    // Loops wind about the SURFACE normal, not the face's: a reversed face
+    // (the octant pocket of box − corner sphere) keeps its loop anticlockwise
+    // about the surface normal around the region it bounds, so the face's
+    // orientation flag does not enter (measured on both the union and the
+    // difference of the corner-sphere case).
+    let chart_sign = std::iter::once(centroid)
+        .chain(polygon.iter().copied())
+        .find_map(|(u, v)| {
+            let sp = surface.evaluate_full(u, v).ok()?;
+            let normal = surface.normal_at(u, v).ok()?;
+            let s = sp.du.cross(&sp.dv).dot(&normal);
+            (s.abs() > 1e-12).then_some(s.signum())
+        });
+    match chart_sign {
+        Some(sign) => area * sign < 0.0,
+        None => false,
+    }
 }
 
 /// One loop of a [`FaceMembership`].
@@ -12384,6 +12440,64 @@ enum LoopMembership {
     Fixed(bool),
     /// The loop's polygon in the surface's universal cover.
     Polygon(Vec<(f64, f64)>),
+    /// A loop that goes once around a CYLINDER (its `u` advances by a whole
+    /// period): a rim, or a cut curve running all the way round. Such a loop
+    /// encloses nothing by itself in `(u, v)`; a face bounded by two of them
+    /// is the band between, decided by [`wrapping_parity`].
+    Wrapping {
+        polygon: Vec<(f64, f64)>,
+        period: f64,
+    },
+}
+
+/// Inside a face bounded by loops that go around a cylinder: an ODD number of
+/// those loops lie above `(u, v)` along the cylinder's axis direction.
+///
+/// A band between two rims, or between a rim and a cut curve running all the
+/// way round, is exactly the set of points with one of its two loops above
+/// them. The winding test cannot see this -- each such loop alone encloses no
+/// `(u, v)` area -- so the band of cylinder r 5 ∪ cylinder r 10 above their
+/// joint (outer loop: the joint curve, inner: the rim) read EMPTY, and the
+/// point query snapped to the rim and misread whole regions (boolean SDF
+/// sweep 2026-12-07, Q2).
+fn wrapping_parity(u: f64, v: f64, loops: &[&LoopMembership]) -> bool {
+    let mut above = 0usize;
+    for lp in loops {
+        let LoopMembership::Wrapping { polygon, period } = lp else {
+            continue;
+        };
+        let n = polygon.len();
+        let (lo, hi) = polygon
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &(pu, _)| {
+                (a.min(pu), b.max(pu))
+            });
+        if !(hi > lo) || n < 2 {
+            continue;
+        }
+        // `u` in the loop's own period window.
+        let uq = lo + (u - lo).rem_euclid(*period);
+        // The closing segment rejoins the first sample one period on.
+        let shift = if polygon[n - 1].0 > polygon[0].0 {
+            *period
+        } else {
+            -*period
+        };
+        let closing = (polygon[0].0 + shift, polygon[0].1);
+        for k in 0..n {
+            let a = polygon[k];
+            let b = if k + 1 < n { polygon[k + 1] } else { closing };
+            let crosses = (a.0 <= uq && uq < b.0) || (b.0 <= uq && uq < a.0);
+            if !crosses {
+                continue;
+            }
+            let t = (uq - a.0) / (b.0 - a.0);
+            if a.1 + t * (b.1 - a.1) > v {
+                above += 1;
+            }
+        }
+    }
+    above % 2 == 1
 }
 
 impl LoopMembership {
@@ -12396,6 +12510,20 @@ impl LoopMembership {
             return Self::Fixed(false);
         };
         let polygon = get_loop_polygon_2d(loop_data, model, surface);
+        // A loop that goes once around a cylinder: its unwrapped trace ends a
+        // whole period from where it starts.
+        if matches!(
+            surface.surface_type(),
+            crate::primitives::surface::SurfaceType::Cylinder
+        ) {
+            if let (Some(period), Some(first), Some(last)) =
+                (surface.period_u(), polygon.first(), polygon.last())
+            {
+                if period.is_finite() && period > 0.0 && (last.0 - first.0).abs() > 0.5 * period {
+                    return Self::Wrapping { polygon, period };
+                }
+            }
+        }
         // Well below any realistic face area in radians^2 (a 1-arc-second
         // square loop has area ~2.3e-11) yet above the f64 round-off of the
         // `closest_point` projections (~2e-14).
@@ -12420,6 +12548,9 @@ impl LoopMembership {
             Self::Polygon(polygon) => {
                 winding_membership_periodic(u, v, polygon, period_u, period_v)
             }
+            // A wrapping loop alone encloses nothing; the face decides by
+            // parity over all of them (`wrapping_parity`).
+            Self::Wrapping { .. } => false,
         }
     }
 }
@@ -12427,13 +12558,16 @@ impl LoopMembership {
 impl<'a> FaceMembership<'a> {
     pub(crate) fn new(face: &'a Face, model: &'a BRepModel) -> Self {
         let surface = model.surfaces.get(face.surface_id);
+        let outer = LoopMembership::build(face.outer_loop, model, surface);
+        let outer_complement = surface.is_some_and(|s| outer_loop_bounds_complement(s, &outer));
         Self {
             face,
             model,
             surface,
             period_u: surface.and_then(|s| s.period_u()),
             period_v: surface.and_then(|s| s.period_v()),
-            outer: LoopMembership::build(face.outer_loop, model, surface),
+            outer,
+            outer_complement,
             holes: face
                 .inner_loops
                 .iter()
@@ -12464,6 +12598,49 @@ impl<'a> FaceMembership<'a> {
             }
         }
         let (pu, pv) = (self.period_u, self.period_v);
+        // A face bounded by loops that go around a cylinder (a band): the
+        // parity of those loops above the point decides, and any contractible
+        // inner loop is still a hole. (A contractible OUTER loop with
+        // wrapping holes bounds no band; it keeps the winding path below.)
+        let wrapping: Vec<&LoopMembership> = std::iter::once(&self.outer)
+            .chain(self.holes.iter())
+            .filter(|lp| matches!(lp, LoopMembership::Wrapping { .. }))
+            .collect();
+        if !wrapping.is_empty() && !matches!(self.outer, LoopMembership::Polygon(_)) {
+            if !wrapping_parity(u, v, &wrapping) {
+                return false;
+            }
+            let images = |period: Option<f64>| -> Vec<f64> {
+                match period {
+                    Some(p) if p.is_finite() && p > 0.0 => vec![0.0, p, -p],
+                    _ => vec![0.0],
+                }
+            };
+            let (iu, iv) = (images(pu), images(pv));
+            return !self.holes.iter().any(|h| {
+                matches!(h, LoopMembership::Polygon(_))
+                    && iu
+                        .iter()
+                        .any(|&du| iv.iter().any(|&dv| h.contains(u + du, v + dv, pu, pv)))
+            });
+        }
+        if self.outer_complement {
+            // The face is everything OUTSIDE the outer loop's polygon (and
+            // outside every hole): no periodic image of `(u, v)` may lie in
+            // either.
+            let images = |period: Option<f64>| -> Vec<f64> {
+                match period {
+                    Some(p) if p.is_finite() && p > 0.0 => vec![0.0, p, -p],
+                    _ => vec![0.0],
+                }
+            };
+            let (iu, iv) = (images(pu), images(pv));
+            let in_any_image = |m: &LoopMembership| {
+                iu.iter()
+                    .any(|&du| iv.iter().any(|&dv| m.contains(u + du, v + dv, pu, pv)))
+            };
+            return !in_any_image(&self.outer) && !self.holes.iter().any(in_any_image);
+        }
         // Inside the outer loop and outside every hole.
         let inside_at = |u: f64, v: f64| {
             self.outer.contains(u, v, pu, pv)
