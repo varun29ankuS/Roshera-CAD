@@ -19,6 +19,7 @@ pub mod labels;
 pub mod lens;
 pub mod math;
 pub mod operations;
+pub mod part_graph;
 pub mod perception;
 pub mod performance;
 pub mod primitives;
