@@ -206,6 +206,28 @@ function partHeaders(): Record<string, string> {
  * 2026-11-04. Raw fetch is still right where a refusal BODY is the answer —
  * it just takes its headers from here.
  */
+/**
+ * The part-graph node this session builds (part_node_begin), sent as
+ * `X-Roshera-Node` on every call until part_node_complete clears it. The
+ * server refuses a node the approved target does not have, and refuses an
+ * untagged geometry call on a part whose target is approved.
+ */
+let activeNode: string | null = null;
+
+/** Set (or clear, with null) the node every call is made for. */
+export function setActiveNode(node: string | null): void {
+  activeNode = node !== null && node.trim().length > 0 ? node.trim() : null;
+}
+
+/** The node every call is made for, if one is begun. */
+export function getActiveNode(): string | null {
+  return activeNode;
+}
+
+function nodeHeaders(): Record<string, string> {
+  return activeNode === null ? {} : { "X-Roshera-Node": activeNode };
+}
+
 export function scopeHeaders(): Record<string, string> {
   return {
     // Timeline attribution: the backend's agent_author_layer records
@@ -226,6 +248,9 @@ export function scopeHeaders(): Record<string, string> {
     // Session→part binding: the part document whose BRepModel this
     // process owns, when pinned. Absent → the backend's legacy model.
     ...partHeaders(),
+    // The target node this session is building (part_node_begin), until
+    // part_node_complete ends it: every geometry event is tagged with it.
+    ...nodeHeaders(),
     // Credential (empty object when ROSHERA_API_KEY is unset).
     ...AUTH_HEADERS,
   };
@@ -590,6 +615,11 @@ function perceptionFromBody(r: any): { perception: any; certified: boolean } | u
     // Passed through verbatim; `baseline: false` means the model's first
     // report, with nothing to compare against -- not "nothing changed".
     changes: r.changes ?? r.perception?.changes ?? undefined,
+    // THE PART GRAPH's delta, on a part with a target: the nodes whose
+    // status changed with their measured checks, progress, what is ready
+    // next, unplanned geometry. Passed through verbatim; absent on a part
+    // with no target.
+    part_graph: r.part_graph ?? r.perception?.part_graph ?? undefined,
     verdict: certified
       ? ((r.verdict ?? r.perception?.verdict) ??
         (sound ? "SOUND — full kernel certificate clean" : "UNSOUND — see verify_part"))
@@ -1433,6 +1463,62 @@ async function ambientRender(partId: number): Promise<any | undefined> {
  * compute (`null`) are reported as unverified, never fabricated.
  */
 export function compactVerdict(p: any): string {
+  const lines = [compactVerdictLine(p), partGraphLine(p?.part_graph), changesLine(p?.changes)];
+  return lines.filter((l): l is string => typeof l === "string" && l.length > 0).join("\n");
+}
+
+/**
+ * The part graph's one line: "part graph: 3/7 verified · T4 Bolt hole
+ * deviates: diameter 8.2 vs 8 · next: T5, T6". Absent block → no line.
+ */
+export function partGraphLine(g: any): string | undefined {
+  if (!g || typeof g !== "object" || !g.progress) return undefined;
+  const parts = [`part graph: ${g.progress.verified ?? 0}/${g.progress.total ?? 0} verified`];
+  if (typeof g.alert === "string" && g.alert.length > 0) parts.push(`⚠ ${g.alert}`);
+  if (Array.isArray(g.unplanned) && g.unplanned.length > 0 && !g.alert) {
+    parts.push(`unplanned: ${g.unplanned.join("; ")}`);
+  }
+  if (Array.isArray(g.todo) && g.todo.length > 0) parts.push(`to do: ${g.todo.join("; ")}`);
+  if (Array.isArray(g.ready) && g.ready.length > 0) parts.push(`next: ${g.ready.join(", ")}`);
+  if (g.complete === true) parts.push("complete ✓");
+  return parts.join(" · ");
+}
+
+/** Persistent ids shown on the changed line before the rest are counted. */
+const CHANGED_IDS_SHOWN = 6;
+
+/**
+ * What the call changed, from the backend's change ledger, in one bounded
+ * line: counts per kind, then at most six persistent ids and "+n more".
+ * `baseline: false` is the model's first report, said as such -- never "no
+ * change". No `changes` key → no line.
+ */
+export function changesLine(c: any): string | undefined {
+  if (!c || typeof c !== "object") return undefined;
+  if (c.baseline === false) return "changed: first report, nothing to compare";
+  const n = (k: string) => (Array.isArray(c[k]) ? c[k].length : 0);
+  const word = (count: number, one: string) => `${count} ${count === 1 ? one : `${one}s`}`;
+  const counts = [
+    `+${word(n("faces_created"), "face")}`,
+    `~${word(n("faces_modified"), "face")}`,
+    `−${word(n("faces_deleted"), "face")}`,
+    `+${word(n("solids_created"), "solid")}`,
+    `~${word(n("solids_modified"), "solid")}`,
+    `−${word(n("solids_deleted"), "solid")}`,
+  ];
+  const ids: string[] = [];
+  for (const k of ["faces_created", "faces_modified", "solids_created", "solids_modified"]) {
+    for (const x of Array.isArray(c[k]) ? c[k] : []) {
+      if (typeof x?.pid === "string") ids.push(x.pid);
+    }
+  }
+  const shown = ids.slice(0, CHANGED_IDS_SHOWN);
+  const more = ids.length > shown.length ? ` +${ids.length - shown.length} more` : "";
+  const idText = shown.length ? ` · ${shown.join(", ")}${more}` : "";
+  return `changed: ${counts.join(", ")}${idText}`;
+}
+
+function compactVerdictLine(p: any): string {
   // Kick off a lazy unit fetch (no await — best-effort, won't affect this call
   // but primes the cache for the NEXT verdict so it converges quickly).
   void fetchDocumentUnitOnce();

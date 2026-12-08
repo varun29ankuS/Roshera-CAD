@@ -307,6 +307,7 @@ const READ_ONLY = new Set<string>([
   "drawing_suppressed_dimensions",
   // The rulebook's reading of a part or sheet: GETs that change nothing.
   "guidance_status",
+  "part_graph",
   "guidance_review",
   // Found by test/tool_annotations.test.mjs (2026-11-24), which checks this
   // list against the tools' MCP read-only annotations: all four only read --
