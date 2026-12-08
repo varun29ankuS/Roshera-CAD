@@ -28,8 +28,11 @@
 //! State is kept per agent session: `X-Roshera-Agent-Session` (one id per
 //! `roshera-mcp` process), falling back to the agent's own name when a client
 //! sends no session id. One agent's unchecked work never blocks another's
-//! checkpoint. Requests without `X-Roshera-Agent` are people using the app
-//! and are never asked.
+//! checkpoint. Who is an agent is the policy's one definition
+//! ([`acting_agent`], audit C7): an agent's credential, with or without the
+//! `X-Roshera-Agent` header, or any request carrying the header. People are
+//! never asked; when a person clears the history or deletes every part, the
+//! work is gone and every session's tally is settled.
 
 use std::sync::Arc;
 
@@ -40,7 +43,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
 
+use crate::auth_middleware::AuthInfo;
 use crate::error_catalog::ApiError;
+use crate::policy::Principal;
 
 /// Largest request/response body this layer will buffer to read a checkpoint
 /// or claim. Both are small JSON documents; anything larger is passed through
@@ -79,6 +84,15 @@ impl VerificationLedger {
         self.by_session.remove(key);
     }
 
+    /// A person wiped the work itself (cleared the history, deleted every
+    /// part): no session has anything left to verify. The ledger keys work
+    /// by session, not by branch, so a person's clear of ANY branch settles
+    /// every session -- the one imprecision this keeps: work an agent built
+    /// on another branch than the one cleared is settled too.
+    pub fn settle_all(&self) {
+        self.by_session.clear();
+    }
+
     fn pending(&self, key: &str) -> Option<Unverified> {
         self.by_session
             .get(key)
@@ -87,13 +101,27 @@ impl VerificationLedger {
     }
 }
 
-/// The agent session a request belongs to, or `None` for a person.
-pub fn agent_session_key(headers: &HeaderMap) -> Option<String> {
-    let agent = headers
+/// The agent a request comes from, or `None` for a person -- by the ONE
+/// definition of an agent the policy uses ([`Principal::of_request`], audit
+/// C7): an agent credential is an agent with or without the
+/// `X-Roshera-Agent` header, and the header makes any caller one. A request
+/// with neither a verified credential nor the header (a public path the auth
+/// layer exempts) is nobody's session.
+pub fn acting_agent(auth: Option<&AuthInfo>, headers: &HeaderMap) -> Option<Principal> {
+    let has_header = headers
         .get("x-roshera-agent")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .is_some_and(|s| !s.trim().is_empty());
+    if auth.is_none() && !has_header {
+        return None;
+    }
+    Some(Principal::of_request(auth, headers)).filter(Principal::is_agent)
+}
+
+/// The agent session a request belongs to, or `None` for a person.
+pub fn agent_session_key(auth: Option<&AuthInfo>, headers: &HeaderMap) -> Option<String> {
+    let agent = acting_agent(auth, headers)?;
+    let name = agent.agent.unwrap_or(agent.user_id);
     let session = headers
         .get("x-roshera-agent-session")
         .and_then(|v| v.to_str().ok())
@@ -101,7 +129,7 @@ pub fn agent_session_key(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty());
     Some(match session {
         Some(s) => format!("session:{s}"),
-        None => format!("agent:{agent}"),
+        None => format!("agent:{name}"),
     })
 }
 
@@ -163,14 +191,26 @@ pub async fn verification_scope_layer(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(key) = agent_session_key(request.headers()) else {
-        return next.run(request).await;
-    };
     let kind = classify(
         request.method(),
         request.uri().path(),
         request.uri().query(),
     );
+    let Some(key) = agent_session_key(request.extensions().get::<AuthInfo>(), request.headers())
+    else {
+        // A person. Only a person may clear the history
+        // (`part_graph.history_rewrite_needs_person`); when one clears it,
+        // or deletes every part, the work it held is gone, and so is every
+        // agent's debt to verify it.
+        if matches!(kind, Kind::Wipe) {
+            let response = next.run(request).await;
+            if response.status().is_success() {
+                ledger.settle_all();
+            }
+            return response;
+        }
+        return next.run(request).await;
+    };
     match kind {
         Kind::Other => next.run(request).await,
         Kind::FullCertificateRead | Kind::Wipe => {
@@ -254,13 +294,47 @@ mod unit_tests {
         assert!(!is_full(None));
     }
 
+    fn credential(principal: session_manager::PrincipalKind) -> AuthInfo {
+        AuthInfo {
+            user_id: "user_x".to_string(),
+            session_id: None,
+            permissions: Vec::new(),
+            roles: Vec::new(),
+            is_api_key: true,
+            principal,
+        }
+    }
+
     #[test]
     fn session_key_prefers_the_session_header_and_ignores_people() {
         let mut h = HeaderMap::new();
-        assert_eq!(agent_session_key(&h), None, "no agent header = a person");
+        assert_eq!(
+            agent_session_key(None, &h),
+            None,
+            "no agent header = a person"
+        );
+        let person = credential(session_manager::PrincipalKind::Human);
+        assert_eq!(agent_session_key(Some(&person), &h), None, "a person's key");
         h.insert("x-roshera-agent", "model-a".parse().expect("header"));
-        assert_eq!(agent_session_key(&h).as_deref(), Some("agent:model-a"));
+        assert_eq!(
+            agent_session_key(None, &h).as_deref(),
+            Some("agent:model-a")
+        );
         h.insert("x-roshera-agent-session", "abc".parse().expect("header"));
-        assert_eq!(agent_session_key(&h).as_deref(), Some("session:abc"));
+        assert_eq!(agent_session_key(None, &h).as_deref(), Some("session:abc"));
+    }
+
+    /// Audit C7: an agent's credential is an agent's session without the
+    /// header too -- the policy's one definition. RED before: the ledger
+    /// read the header only.
+    #[test]
+    fn an_agent_credential_is_an_agent_session_without_the_header() {
+        let agent = credential(session_manager::PrincipalKind::Agent {
+            model: "goose".to_string(),
+        });
+        assert_eq!(
+            agent_session_key(Some(&agent), &HeaderMap::new()).as_deref(),
+            Some("agent:goose")
+        );
     }
 }

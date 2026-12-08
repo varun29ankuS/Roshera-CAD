@@ -252,7 +252,8 @@ fn bad_tolerances_are_refused_with_their_reason() {
             &DimensionEdit {
                 suppressed: Some(Waiver {
                     by: "  ".to_string(),
-                    reason: String::new()
+                    reason: String::new(),
+                    awaiting_person: false,
                 }),
                 ..DimensionEdit::default()
             },

@@ -50,6 +50,19 @@ forbid (
 when { context.changes_value }
 unless { context.human_confirmed };
 
+// A PERSON changes a part's value only from a login session. A credential
+// minted for a person but used as an API key is a script (rules audit B4,
+// 2026-12-08): without this, any key minted Human -- and the dev bypass
+// credential every header-less caller gets -- passed as a person.
+@id("authority.person_value_needs_login")
+forbid (
+    principal is Roshera::Human,
+    action in [Roshera::Action::"set_dimension", Roshera::Action::"mould"],
+    resource
+)
+when { context.changes_value }
+unless { context.logged_in };
+
 // Resketching or deleting a feature changes the part: a person's act. (No
 // approval request opens for these yet; the agent asks the person in its
 // own words.)
@@ -60,6 +73,15 @@ forbid (
     resource
 );
 
+// ...and a person's act from a login session, never from a script.
+@id("authority.person_part_edit_needs_login")
+forbid (
+    principal is Roshera::Human,
+    action in [Roshera::Action::"resketch", Roshera::Action::"suppress_feature"],
+    resource
+)
+unless { context.logged_in };
+
 // An agent's suppression carries its reason.
 @id("authority.agent_suppression_needs_reason")
 forbid (
@@ -69,14 +91,26 @@ forbid (
 )
 when { context.suppresses && !context.reason_given };
 
-// Approving a sheet is a person's act.
-@id("authority.agent_cannot_approve")
+// Approving a sheet (or withdrawing its approval) is a person's act. The
+// approver written is the login's, never text a caller sends (rules audit
+// B5, 2026-12-08: `approved_by` was free text, so an agent forbidden to
+// approve could still have a person's name written by someone else's call).
+@id("authority.sheet_approval_is_human")
 forbid (
     principal is Roshera::Agent,
-    action == Roshera::Action::"set_title_block",
+    action == Roshera::Action::"approve_sheet",
+    resource
+);
+
+// ...and a person's act at a login session: not an API key, not the dev
+// bypass credential.
+@id("authority.sheet_approval_needs_login")
+forbid (
+    principal,
+    action == Roshera::Action::"approve_sheet",
     resource
 )
-when { context.sets_approval };
+unless { context.logged_in };
 
 // Only a person confirms a change: approving one, or approving or declining
 // an agent's request for one.
@@ -99,14 +133,25 @@ forbid (
 unless { context.interactive };
 
 // Four-eyes (an installation's option, off by default: ROSHERA_FOUR_EYES):
-// the person deciding a request is not the user under whom it was made.
+// the person deciding a request is not the user under whom it was made; and
+// an approval is not used by the user who decided it (rules audit B7: a
+// person's DIRECT approval, presented by their own agent, was one person's
+// change). Read at use, from the approval record's decider.
 @id("authority.four_eyes")
 forbid (
     principal,
-    action == Roshera::Action::"decide_approval",
+    action in [
+        Roshera::Action::"decide_approval",
+        Roshera::Action::"set_dimension",
+        Roshera::Action::"mould"
+    ],
     resource
 )
-when { context.four_eyes && context.decider_is_requester };
+when {
+    context.four_eyes &&
+    ((context has decider_is_requester && context.decider_is_requester) ||
+     (context has approver_is_user && context.approver_is_user))
+};
 
 // Nobody commits a change that makes a sound sheet unsound. Not waivable.
 // Adding a view is not judged by it: a view adds no stated fact, so it can

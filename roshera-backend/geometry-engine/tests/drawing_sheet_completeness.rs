@@ -251,6 +251,7 @@ fn a_suppressed_dimension_is_a_waived_omission_naming_who_suppressed_it() {
                 suppressed: Some(Waiver {
                     by: "varun".to_string(),
                     reason: "stock thickness, see material note".to_string(),
+                    awaiting_person: false,
                 }),
                 ..DimensionEdit::default()
             },
@@ -298,12 +299,81 @@ fn a_suppressed_dimension_is_a_waived_omission_naming_who_suppressed_it() {
             suppressed: Some(Waiver {
                 by: String::new(),
                 reason: String::new(),
+                awaiting_person: false,
             }),
             ..DimensionEdit::default()
         },
         false,
     );
     assert!(unsigned.is_err(), "nobody suppressed it: refused");
+}
+
+/// Rules audit B5 (2026-12-08): an AGENT's suppression is not a waiver. The
+/// dimension leaves the ink as a person's does, but the certificate lists it
+/// as not dimensioned, "awaiting a person", and the sheet is not complete
+/// until a person signs. Mutation: read a proposed suppression as signed in
+/// `sheet_certificate.rs` (drop the `!w.is_signed()` arm) -> the sheet reads
+/// complete -> RED.
+#[test]
+fn an_agents_suppression_awaits_a_person_and_the_sheet_is_not_complete() {
+    let (m, s) = block(120.0, 60.0, 20.0);
+    let mut d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
+    let id = d
+        .views
+        .iter()
+        .flat_map(|v| v.dimensions.iter())
+        .find(|x| x.label == "20")
+        .expect("the 20 mm size is dimensioned")
+        .id
+        .clone();
+    let key = d
+        .set_dimension_edit(
+            &id,
+            DimensionEdit {
+                suppressed: Some(Waiver::proposed(
+                    "Claude (agent)",
+                    "stock thickness, see material note",
+                )),
+                ..DimensionEdit::default()
+            },
+            false,
+        )
+        .expect("suppress");
+    assert!(
+        !render_drawing_svg(&d).contains(">20<"),
+        "the proposed suppression still takes it off the ink"
+    );
+    let cert = certify_drawing(&m, &d);
+    assert_eq!(cert.counts.waived, 0, "an agent signs for nothing");
+    assert_eq!(cert.counts.not_dimensioned, 1, "{:?}", cert.omissions);
+    assert!(!cert.complete, "the gap waits for a person");
+    assert!(cert.sound, "nothing stated is untrue");
+    let fact = cert
+        .facts
+        .iter()
+        .find(|f| f.live.verdict == SheetVerdict::NotDimensioned)
+        .expect("the gap is a fact");
+    assert!(
+        fact.label.contains("awaiting a person") && fact.label.contains("Claude (agent)"),
+        "{}",
+        fact.label
+    );
+    assert!(!cert.omission_summary.is_empty(), "the gap is summarised");
+    assert!(!cert.omissions[0].is_waived());
+
+    // A person signs it: the same gap is now waived and the sheet complete.
+    d.set_dimension_edit(
+        &key,
+        DimensionEdit {
+            suppressed: Some(Waiver::signed("varun", "stock thickness")),
+            ..DimensionEdit::default()
+        },
+        true,
+    )
+    .expect("sign");
+    let cert = certify_drawing(&m, &d);
+    assert_eq!(cert.counts.waived, 1);
+    assert!(cert.complete);
 }
 
 /// A dimension that is already off the sheet can be waived by its key, and
@@ -327,6 +397,7 @@ fn an_omitted_dimension_can_be_waived_by_its_key() {
             suppressed: Some(Waiver {
                 by: "checker".to_string(),
                 reason: String::new(),
+                awaiting_person: false,
             }),
             ..DimensionEdit::default()
         },

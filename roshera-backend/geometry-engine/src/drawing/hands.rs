@@ -1552,17 +1552,17 @@ pub fn remove_view(d: &Drawing, view: &str) -> Result<Plan, HandsRefusal> {
 /// signed suppression. [`certificate_gate`] refuses it unless the sheet still
 /// states the value elsewhere: a suppression the sheet needs is a person's
 /// waiver (`drawing_dimension_properties`), not a layout move.
-pub fn remove_dimension(
-    d: &Drawing,
-    dim: &str,
-    by: &str,
-    reason: &str,
-) -> Result<Plan, HandsRefusal> {
+///
+/// `waiver` names who removed it, as the caller's principal signs
+/// ([`Waiver::signed`] for a person signed in, [`Waiver::proposed`] for
+/// anyone else); its text is trimmed.
+pub fn remove_dimension(d: &Drawing, dim: &str, waiver: Waiver) -> Result<Plan, HandsRefusal> {
     let (id, key, label) = resolve_dimension(d, dim)?;
     let mut edit = d.dimension_edits.get(&key).cloned().unwrap_or_default();
     edit.suppressed = Some(Waiver {
-        by: by.trim().to_string(),
-        reason: reason.trim().to_string(),
+        by: waiver.by.trim().to_string(),
+        reason: waiver.reason.trim().to_string(),
+        awaiting_person: waiver.awaiting_person,
     });
     let mut cand = d.clone();
     cand.set_dimension_edit(&key, edit.clone(), false)
@@ -1574,7 +1574,7 @@ pub fn remove_dimension(
             ..LayoutEdit::default()
         },
         touched: vec![Subject::Dimension(id)],
-        done: format!("removed '{label}' (suppressed by {})", by.trim()),
+        done: format!("removed '{label}' (suppressed by {})", waiver.by.trim()),
     })
 }
 

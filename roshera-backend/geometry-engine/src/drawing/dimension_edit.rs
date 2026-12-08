@@ -134,13 +134,53 @@ impl DimTolerance {
 }
 
 /// Who took a dimension off the sheet, and why.
+///
+/// The signer is written by the server from the request's principal, never
+/// taken from the request (rules audit B5, 2026-12-08). A person signed in
+/// signs a waiver: the dimension is left off on their word. Anyone else -- an
+/// agent, a script holding a person's key -- only PROPOSES it
+/// (`awaiting_person`): the dimension is still left off the sheet, but the
+/// certificate counts it as not dimensioned, so the sheet is not complete
+/// until a person signs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiver {
-    /// The person or agent who suppressed it. Never empty.
+    /// Who suppressed it: a person's user id, or an agent's name with its
+    /// kind (`Claude (agent)`). Never empty.
     pub by: String,
     /// Their reason, as written. May be empty.
     #[serde(default)]
     pub reason: String,
+    /// Suppressed by someone who cannot sign for it, awaiting a person.
+    /// Absent (false) on every waiver recorded before signers were stamped
+    /// by the server: those were taken as signed then, and replay must read
+    /// them as they were read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_person: bool,
+}
+
+impl Waiver {
+    /// A person's signed waiver.
+    pub fn signed(by: impl Into<String>, reason: impl Into<String>) -> Self {
+        Waiver {
+            by: by.into(),
+            reason: reason.into(),
+            awaiting_person: false,
+        }
+    }
+
+    /// A suppression proposed by someone who cannot sign for it.
+    pub fn proposed(by: impl Into<String>, reason: impl Into<String>) -> Self {
+        Waiver {
+            by: by.into(),
+            reason: reason.into(),
+            awaiting_person: true,
+        }
+    }
+
+    /// Whether a person signed it (the omission is waived).
+    pub fn is_signed(&self) -> bool {
+        !self.awaiting_person
+    }
 }
 
 /// Everything authored on one dimension. The whole record is stored and

@@ -1257,6 +1257,7 @@ fn a_suppressed_dimension_is_listed_and_restored() {
             suppressed: Some(Waiver {
                 by: "agent".to_string(),
                 reason: "stated by the note".to_string(),
+                awaiting_person: false,
             }),
             ..DimensionEdit::default()
         },
@@ -1484,6 +1485,7 @@ fn a_reference_dimension_states_nothing_to_the_station_graph() {
             suppressed: Some(Waiver {
                 by: "agent".to_string(),
                 reason: "test".to_string(),
+                awaiting_person: false,
             }),
             ..DimensionEdit::default()
         },
@@ -2776,6 +2778,7 @@ fn suppress(d: &mut Drawing, id: &str) {
     e.suppressed = Some(Waiver {
         by: "V. Sharma".to_string(),
         reason: "a test".to_string(),
+        awaiting_person: false,
     });
     d.apply_dimension_edit(&key, e);
 }

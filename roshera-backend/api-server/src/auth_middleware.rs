@@ -87,14 +87,17 @@ pub struct AuthInfo {
 /// AND on stderr (whatever `RUST_LOG` filters). It names the drawing
 /// policy's consequence: the dev credential is minted for a person, so a
 /// caller without `X-Roshera-Agent` is a PERSON to the policy
-/// (`policy::Principal::of_request`) and may change part values and approve
-/// agents' requests.
+/// (`policy::Principal::of_request`) and may approve agents' requests; a
+/// person's signature (a value change, a waiver, a sheet or target approval)
+/// needs a real login (`policy::logged_in`), which the bypass never is.
 pub const INSECURE_DEV_WARNING: &str = "ROSHERA_DEV_INSECURE is set — authentication is \
      DISABLED. Every request is granted full permissions without a credential, and the \
      drawing policy treats every caller that sends no X-Roshera-Agent header as a PERSON: \
-     it may change part values and approve agents' approval requests with no one signed \
-     in. This is a local-development convenience and MUST NOT be set in any deployment \
-     that fronts real users, runs a pilot, or is reachable from a network.";
+     it may approve agents' approval requests with no one signed in. A person's signature \
+     still needs a real login and is refused here (changing a part's value, waiving, \
+     approving a sheet or a part's target, confirming GD&T). This is a local-development \
+     convenience and MUST NOT be set in any deployment that fronts real users, runs a \
+     pilot, or is reachable from a network.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPosture {

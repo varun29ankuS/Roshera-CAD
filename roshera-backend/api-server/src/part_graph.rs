@@ -1496,6 +1496,7 @@ pub(crate) async fn decide_history_rewrite(
         &Resource::History(branch.to_string()),
         &HistoryFacts {
             drops_target_events: dropped,
+            on_main: *branch == BranchId::main(),
         },
     )
     .map(|_| ())
@@ -1535,6 +1536,7 @@ pub(crate) async fn undone_target_guard(
         &Resource::History(branch.to_string()),
         &HistoryFacts {
             drops_target_events: true,
+            on_main: branch == BranchId::main(),
         },
     )
     .map(|_| ())

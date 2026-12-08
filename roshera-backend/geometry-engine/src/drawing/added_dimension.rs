@@ -3232,9 +3232,14 @@ pub struct SuppressedDimension {
     pub label: Option<String>,
     pub by: String,
     pub reason: String,
+    /// Suppressed by someone who cannot sign for it (an agent): still owed
+    /// by the sheet until a person signs (rules audit B5).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_person: bool,
 }
 
-/// Every dimension taken off the sheet by a signed suppression (C10).
+/// Every dimension taken off the sheet by a suppression (C10): a person's
+/// signed waiver, or one awaiting a person.
 pub fn suppressed_dimensions(drawing: &Drawing) -> Vec<SuppressedDimension> {
     drawing
         .dimension_edits
@@ -3255,6 +3260,7 @@ pub fn suppressed_dimensions(drawing: &Drawing) -> Vec<SuppressedDimension> {
                 label: found.as_ref().map(|(_, d)| d.label.clone()),
                 by: w.by.clone(),
                 reason: w.reason.clone(),
+                awaiting_person: w.awaiting_person,
             })
         })
         .collect()

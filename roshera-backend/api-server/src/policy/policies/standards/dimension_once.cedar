@@ -17,9 +17,10 @@
 // parentheses, tolerance kind "reference") or suppressed is not a second
 // statement, for a person or an agent alike.
 //
-// A PERSON may proceed despite this rule with a stated reason (the request's
-// `waiver_reason`; the waiver is recorded on the timeline as
-// `policy.waived`, with the reason and this id). An agent may not. Its clause is the one the
+// A PERSON at a login session may proceed despite this rule with a stated
+// reason (the request's `waiver_reason`; the waiver is recorded in the audit
+// log as `policy.waived`, with the reason and this id). An agent may not, nor
+// a person's API key (a script). Its clause is the one the
 // kernel's own dedup pass cites (drawing/dimensioning.rs, "Each feature
 // dimensioned exactly once ... (ISO 129-1 §5.1)"); the standard's text was
 // not re-read for this rule.
@@ -46,4 +47,6 @@ forbid (
     resource
 )
 when { context.redundant_after > context.redundant_before }
-unless { principal is Roshera::Human && context.waiver_given };
+unless {
+    principal is Roshera::Human && context.waiver_given && context.logged_in
+};

@@ -465,6 +465,9 @@ fn default_sheet_size() -> SheetSize {
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateDrawingResponse {
     pub id: Uuid,
+    /// The decision that let it through (audit S5).
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    pub policy: serde_json::Value,
 }
 
 /// Response for the one-call part drawing: the new drawing id plus its
@@ -733,7 +736,10 @@ pub async fn create_drawing(
             ),
         );
     });
-    Ok(Json(CreateDrawingResponse { id }))
+    Ok(Json(CreateDrawingResponse {
+        id,
+        policy: decision.facet(),
+    }))
 }
 
 /// `GET /api/drawings` — every registered drawing, id AND owner, NEVER
@@ -828,16 +834,26 @@ pub async fn rename_drawing(
     // The name is printed in the title block: what that did to the sheet.
     let certificates =
         crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
-    let mut answer = serde_json::json!({ "success": true, "id": id, "name": new_name });
+    let mut answer = serde_json::json!({
+        "success": true,
+        "id": id,
+        "name": new_name,
+        "policy": decision.facet(),
+    });
     crate::drawing_composition::report_change(&state, id, before, after, certificates)
         .await
         .attach(&mut answer);
     Ok(Json(answer))
 }
 
-/// `PATCH /api/drawings/{id}/title-block`. The drawing policy decides on the
-/// candidate title block: approving a sheet (writing `approved_by`) is a
-/// person's act (`authority.agent_cannot_approve`).
+/// `PATCH /api/drawings/{id}/title-block`. The drawing policy decides the
+/// change (`set_title_block`); approving the sheet is its own act
+/// (`approve_sheet`): `approved_by` asks to approve (any text) or to
+/// withdraw the approval (empty), the approver written is the principal's
+/// login -- never the text sent -- and only a person at a login session may
+/// (`authority.sheet_approval_is_human`,
+/// `authority.sheet_approval_needs_login`). The approval is in the audit log
+/// (`sheet.approved`, `sheet.approval_withdrawn`).
 ///
 /// Answers the title block as set, with the change's `delta` and `warning`
 /// beside its fields (`drawing_composition::change_report`).
@@ -898,8 +914,20 @@ pub async fn update_title_block(
         if let Some(v) = req.document_type {
             tb.document_type = v;
         }
-        if let Some(v) = req.approved_by {
-            tb.approved_by = v;
+        // The approver is the person logged in, never the text sent (rules
+        // audit B5): `approved_by` asks to approve (any text) or to withdraw
+        // the approval (empty), and the server writes the signer. Sending
+        // back the approver the sheet already names (a form saving its other
+        // fields) is no act: it never re-signs the approval as the sender.
+        let approval = req
+            .approved_by
+            .as_ref()
+            .filter(|v| v.trim() != approved_before.trim())
+            .map(|v| !v.trim().is_empty());
+        match approval {
+            Some(true) => tb.approved_by = principal.signature(),
+            Some(false) => tb.approved_by = String::new(),
+            None => {}
         }
         if let Some(v) = req.sheet_index {
             tb.sheet_index = v;
@@ -912,19 +940,71 @@ pub async fn update_title_block(
         if tb.sheet_count < tb.sheet_index {
             tb.sheet_count = tb.sheet_index;
         }
-        // The fact is read off the candidate: does it change who approved?
         let decision = crate::policy::authorize(
             &state,
             &principal,
             crate::policy::DrawingAction::SetTitleBlock,
             &crate::policy::Resource::Sheet(id),
-            &crate::policy::TitleBlockFacts {
-                sets_approval: candidate.approved_by != approved_before,
-            },
+            &crate::policy::NoFacts {},
         )?;
+        // Approving the sheet (or withdrawing its approval) is its own act,
+        // decided on its own: a person's, at a login session
+        // (`authority.sheet_approval_is_human`,
+        // `authority.sheet_approval_needs_login`).
+        // Decided when it changes who approved: an empty `approved_by` on a
+        // sheet nobody approved (a form saving its other fields) is no act.
+        let approval_decision = match approval {
+            Some(approves) if candidate.approved_by != approved_before => {
+                let d = crate::policy::authorize(
+                    &state,
+                    &principal,
+                    crate::policy::DrawingAction::ApproveSheet,
+                    &crate::policy::Resource::Sheet(id),
+                    &crate::policy::SheetApprovalFacts {
+                        logged_in: principal.logged_in,
+                    },
+                )?;
+                // A person's approval is a person's act: in the audit log
+                // before the sheet changes; one the log cannot hold is
+                // refused, nothing changed (audit S5).
+                state
+                    .audit_log
+                    .append(
+                        if approves {
+                            SHEET_APPROVED_ENTRY
+                        } else {
+                            SHEET_APPROVAL_WITHDRAWN_ENTRY
+                        },
+                        serde_json::json!({
+                            "drawing_id": id,
+                            "by": principal.signature(),
+                            "previous": approved_before,
+                            "principal": d.principal,
+                            "policies": d.policies,
+                            "bundle_digest": d.bundle_digest,
+                        }),
+                    )
+                    .map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::RecordingFailed,
+                            format!(
+                                "the sheet approval could not be recorded, so nothing was changed: {e}"
+                            ),
+                        )
+                    })?;
+                Some(d)
+            }
+            _ => None,
+        };
         guard.title_block = candidate.clone();
-        (candidate, decision, before, guard.clone())
+        (
+            candidate,
+            (decision, approval_decision),
+            before,
+            guard.clone(),
+        )
     };
+    let (decision, approval_decision) = decision;
 
     state.drawings.record_event(
         decision.stamp(
@@ -941,11 +1021,23 @@ pub async fn update_title_block(
         crate::drawing_composition::certificates_of(&state, id, &before, &after).await;
     let mut answer = serde_json::to_value(&updated)
         .map_err(|e| ApiError::new(ErrorCode::KernelError, e.to_string()))?;
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("policy".to_string(), decision.facet());
+        if let Some(d) = &approval_decision {
+            map.insert("approval_policy".to_string(), d.facet());
+        }
+    }
     crate::drawing_composition::report_change(&state, id, before, after, certificates)
         .await
         .attach(&mut answer);
     Ok(Json(answer))
 }
+
+/// The audit-log entry of a person's approval of a sheet (its title block's
+/// `approved_by`, written from their login).
+pub const SHEET_APPROVED_ENTRY: &str = "sheet.approved";
+/// The audit-log entry of a sheet's approval withdrawn.
+pub const SHEET_APPROVAL_WITHDRAWN_ENTRY: &str = "sheet.approval_withdrawn";
 
 /// `DELETE /api/drawings/{id}`. The drawing policy decides
 /// (`delete_drawing`) before the sheet leaves the registry; the decision is
@@ -975,7 +1067,11 @@ pub async fn delete_drawing(
                 .with_input_drawing(id),
         ),
     );
-    Ok(Json(serde_json::json!({ "success": true, "id": id })))
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "id": id,
+        "policy": decision.facet(),
+    })))
 }
 
 /// `POST /api/drawings/{id}/views` -- add a view of the drawing's part.
@@ -1589,8 +1685,12 @@ async fn fetch_owned_drawing_for_export(
 pub async fn export_svg(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let artifact = format!("drawing/{id}");
     let (model_handle, handle, owner) = fetch_owned_drawing_for_export(&state, id).await?;
     let (snapshot, measured) = sheet_brought_up_to_date(&state, id, &model_handle, &handle).await?;
 
@@ -1599,13 +1699,23 @@ pub async fn export_svg(
     // know; `drawing_solid_ids` reads every view's solid off the ALREADY-
     // fetched snapshot, the same one `refuse_unsound_sheet` below
     // re-certifies.
-    refuse_unsound_solid(
+    // The ONE export gate (rules audit C6): an unverified solid is refused
+    // here as on the mesh export, and the escape is a person's (B8).
+    let shipper = crate::handlers::export::Shipper {
+        state: &state,
+        principal: &principal,
+        artifact: &artifact,
+    };
+    if let Some(refused) = sheet_export_gate(
         &model_handle,
-        "drawing_export",
         &drawing_solid_ids(&snapshot),
         q.acknowledge_unsound,
+        shipper,
     )
-    .await?;
+    .await
+    {
+        return Ok(refused);
+    }
 
     refuse_unsound_sheet_with(
         model_handle.clone(),
@@ -1613,6 +1723,7 @@ pub async fn export_svg(
         snapshot.clone(),
         q.acknowledge_layout_issues,
         measured,
+        shipper,
     )
     .await?;
 
@@ -1790,9 +1901,12 @@ pub async fn part_drawing_svg(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<SolidId>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PartDrawingQuery>,
 ) -> Result<Response, ApiError> {
-    drawing_svg_for_solid(state, model_handle, id, Uuid::nil(), q).await
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    drawing_svg_for_solid(state, &principal, model_handle, id, Uuid::nil(), q).await
 }
 
 /// `GET /api/parts/uuid/{uuid}/drawing.svg` — UUID-keyed wrapper (the frontend
@@ -1801,12 +1915,15 @@ pub async fn part_drawing_svg_by_uuid(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(uuid): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PartDrawingQuery>,
 ) -> Result<Response, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
     let solid_id = state
         .get_local_id(&uuid)
         .ok_or_else(|| ApiError::part_not_found(uuid))?;
-    drawing_svg_for_solid(state, model_handle, solid_id, uuid, q).await
+    drawing_svg_for_solid(state, &principal, model_handle, solid_id, uuid, q).await
 }
 
 /// Build the standard sheet OFF the model lock and OFF the async workers.
@@ -1997,6 +2114,7 @@ impl SheetBuildError {
 
 async fn drawing_svg_for_solid(
     state: AppState,
+    principal: &crate::policy::Principal,
     model_handle: std::sync::Arc<RwLock<BRepModel>>,
     solid_id: SolidId,
     part_uuid: Uuid,
@@ -2007,13 +2125,17 @@ async fn drawing_svg_for_solid(
     // runs, so a doomed request fails fast rather than after paying for a
     // sheet that is about to be refused. See `refuse_unsound_solid`'s own
     // doc for exactly what this does and does not know.
-    refuse_unsound_solid(
-        &model_handle,
-        "drawing_svg",
-        &[solid_id],
-        q.acknowledge_unsound,
-    )
-    .await?;
+    let artifact = format!("drawing/solid-{solid_id}");
+    let shipper = crate::handlers::export::Shipper {
+        state: &state,
+        principal,
+        artifact: &artifact,
+    };
+    if let Some(refused) =
+        sheet_export_gate(&model_handle, &[solid_id], q.acknowledge_unsound, shipper).await
+    {
+        return Ok(refused);
+    }
 
     // `model_handle` is cloned here because `refuse_unsound_sheet` below
     // needs its OWN live read of the model (a second, independent
@@ -2063,6 +2185,7 @@ async fn drawing_svg_for_solid(
         SheetSubject::Solid(solid_id),
         drawing.clone(),
         q.acknowledge_layout_issues,
+        shipper,
     )
     .await?;
 
@@ -3202,6 +3325,7 @@ async fn refuse_unsound_sheet(
     subject: SheetSubject,
     drawing: Drawing,
     acknowledge_layout_issues: bool,
+    shipper: crate::handlers::export::Shipper<'_>,
 ) -> Result<(), ApiError> {
     refuse_unsound_sheet_with(
         model_handle,
@@ -3209,8 +3333,32 @@ async fn refuse_unsound_sheet(
         drawing,
         acknowledge_layout_issues,
         None,
+        shipper,
     )
     .await
+}
+
+/// The one export gate ([`crate::handlers::export::export_soundness_gate`],
+/// rules audit C6) over a sheet's solids, read under the model's read lock:
+/// `None` to go on, or the refusal to answer -- the very response the mesh
+/// export answers for the same solid (an unverified solid: 422; unsound
+/// without the escape: 409 `unsound_base`; the escape refused to this
+/// principal: 403 naming the rule).
+async fn sheet_export_gate(
+    model_handle: &Arc<RwLock<BRepModel>>,
+    solid_ids: &[SolidId],
+    acknowledge_unsound: bool,
+    shipper: crate::handlers::export::Shipper<'_>,
+) -> Option<Response> {
+    let model = model_handle.read().await;
+    crate::handlers::export::export_soundness_gate(
+        &model,
+        solid_ids,
+        acknowledge_unsound,
+        Some(shipper),
+    )
+    .err()
+    .map(crate::handlers::export::ExportRefusal::into_rest_response)
 }
 
 /// [`refuse_unsound_sheet`], reusing a certificate already measured for
@@ -3222,6 +3370,7 @@ async fn refuse_unsound_sheet_with(
     drawing: Drawing,
     acknowledge_layout_issues: bool,
     precomputed: Option<SheetReadbackCertificate>,
+    shipper: crate::handlers::export::Shipper<'_>,
 ) -> Result<(), ApiError> {
     let cert = match precomputed {
         Some(cert) => cert,
@@ -3262,13 +3411,24 @@ async fn refuse_unsound_sheet_with(
         });
     }
 
-    if !cert.quality.passed && !acknowledge_layout_issues {
-        return Err(match subject {
-            SheetSubject::Drawing(id) => ApiError::sheet_quality(id, cert.quality.error_count()),
-            SheetSubject::Solid(solid_id) => {
-                ApiError::sheet_quality_for_solid(solid_id, cert.quality.error_count())
-            }
-        });
+    if !cert.quality.passed {
+        if !acknowledge_layout_issues {
+            return Err(match subject {
+                SheetSubject::Drawing(id) => {
+                    ApiError::sheet_quality(id, cert.quality.error_count())
+                }
+                SheetSubject::Solid(solid_id) => {
+                    ApiError::sheet_quality_for_solid(solid_id, cert.quality.error_count())
+                }
+            });
+        }
+        // The escape is needed (the layout check fails) and asked for:
+        // shipping a sheet a checker would reject is a release decision,
+        // the policy's (rules audit B8, `ship_known_defect`).
+        shipper.decide(crate::policy::KnownDefectFacts {
+            unsound: false,
+            layout_failed: true,
+        })?;
     }
 
     Ok(())
@@ -3650,19 +3810,33 @@ fn content_disposition(name: &str, drawing_id: Uuid, extension: &str) -> String 
 pub async fn export_pdf(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let artifact = format!("drawing/{id}");
     let (model_handle, handle, owner) = fetch_owned_drawing_for_export(&state, id).await?;
     let (snapshot, measured) = sheet_brought_up_to_date(&state, id, &model_handle, &handle).await?;
 
     // Concern A (2026-08-15 closeout) — see `export_svg`'s identical block.
-    refuse_unsound_solid(
+    // The ONE export gate (rules audit C6): an unverified solid is refused
+    // here as on the mesh export, and the escape is a person's (B8).
+    let shipper = crate::handlers::export::Shipper {
+        state: &state,
+        principal: &principal,
+        artifact: &artifact,
+    };
+    if let Some(refused) = sheet_export_gate(
         &model_handle,
-        "drawing_export",
         &drawing_solid_ids(&snapshot),
         q.acknowledge_unsound,
+        shipper,
     )
-    .await?;
+    .await
+    {
+        return Ok(refused);
+    }
 
     refuse_unsound_sheet_with(
         model_handle.clone(),
@@ -3670,6 +3844,7 @@ pub async fn export_pdf(
         snapshot.clone(),
         q.acknowledge_layout_issues,
         measured,
+        shipper,
     )
     .await?;
 
@@ -3728,19 +3903,33 @@ pub async fn export_pdf(
 pub async fn export_dxf(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let artifact = format!("drawing/{id}");
     let (model_handle, handle, owner) = fetch_owned_drawing_for_export(&state, id).await?;
     let (snapshot, measured) = sheet_brought_up_to_date(&state, id, &model_handle, &handle).await?;
 
     // Concern A (2026-08-15 closeout) — see `export_svg`'s identical block.
-    refuse_unsound_solid(
+    // The ONE export gate (rules audit C6): an unverified solid is refused
+    // here as on the mesh export, and the escape is a person's (B8).
+    let shipper = crate::handlers::export::Shipper {
+        state: &state,
+        principal: &principal,
+        artifact: &artifact,
+    };
+    if let Some(refused) = sheet_export_gate(
         &model_handle,
-        "drawing_export",
         &drawing_solid_ids(&snapshot),
         q.acknowledge_unsound,
+        shipper,
     )
-    .await?;
+    .await
+    {
+        return Ok(refused);
+    }
 
     refuse_unsound_sheet_with(
         model_handle.clone(),
@@ -3748,6 +3937,7 @@ pub async fn export_dxf(
         snapshot.clone(),
         q.acknowledge_layout_issues,
         measured,
+        shipper,
     )
     .await?;
 
@@ -4488,7 +4678,10 @@ mod tests {
 
     #[test]
     fn create_response_serializes_uuid() {
-        let resp = CreateDrawingResponse { id: Uuid::nil() };
+        let resp = CreateDrawingResponse {
+            id: Uuid::nil(),
+            policy: serde_json::Value::Null,
+        };
         let v = serde_json::to_value(resp).unwrap();
         assert_eq!(v["id"], serde_json::Value::String(Uuid::nil().to_string()));
     }

@@ -819,6 +819,13 @@ async fn prepare_branch_replay(
             | timeline_engine::frames::StepVerdict::Stale(_) => None,
         })
         .collect();
+    // The rebuilt solids are certified as they are rebuilt (rules audit C6):
+    // every export refuses a solid with no current soundness answer, and a
+    // replay (an undo, a redo, a mould's reconcile) is the kernel rebuilding
+    // the part -- the rebuilt B-Rep is measured now, off the model lock,
+    // rather than a person's export meeting a solid nobody verified.
+    let rebuilt: Vec<_> = model.solids.iter().map(|(id, _)| id).collect();
+    let _ = model.certify_solids(&rebuilt);
     let recorder: Arc<dyn OperationRecorder> = state.timeline_recorder.clone();
     model.attach_recorder(Some(recorder));
     Ok(PreparedReplay {
@@ -2930,6 +2937,51 @@ pub async fn mould_route(
     let mut grant = None;
     if let Some((sequence, event_id, parameter, current, command)) = mould_target(&events, &request)
     {
+        // The linked set is the SERVER's (rules audit B1): the members of
+        // the same feature, as the dimension drive groups them. A caller's
+        // `linked` that names anything else is refused -- one approval of one
+        // parameter never moves a parameter it did not name.
+        let derived =
+            timeline_engine::dimension_drive::linked_parameters(&events, sequence, &parameter);
+        let as_set = |v: &mut Vec<(String, String)>| {
+            v.sort();
+            v.dedup();
+        };
+        let mut asked: Vec<(String, String)> = request
+            .linked
+            .iter()
+            .map(|l| (l.target_event_id.trim().to_lowercase(), l.parameter.clone()))
+            .collect();
+        let mut feature: Vec<(String, String)> = derived
+            .iter()
+            .map(|l| (l.target_event_id.to_string(), l.parameter.clone()))
+            .collect();
+        as_set(&mut asked);
+        as_set(&mut feature);
+        if !asked.is_empty() && asked != feature {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "MouldRejected",
+                    "kind": "LinkedSetMismatch",
+                    "reason": "the parameters that move with this one are the feature's, as the \
+                               server derives them; the request named others, so nothing was \
+                               changed",
+                    "asked": asked,
+                    "feature": derived,
+                })),
+            )
+                .into_response();
+        }
+        request.linked = derived
+            .iter()
+            .map(|l| LinkedMould {
+                target_event_id: l.target_event_id.to_string(),
+                parameter: l.parameter.clone(),
+            })
+            .collect();
+        let moves = |now: f64| (request.value - now).abs() > 1e-9 * now.abs().max(1.0);
+        let changes_value = moves(current) || derived.iter().any(|l| moves(l.value));
         let branch = if branch_id == BranchId::main() {
             "main".to_string()
         } else {
@@ -2948,10 +3000,16 @@ pub async fn mould_route(
                     parameter: parameter.clone(),
                 },
                 value: request.value,
-                changes_value: (request.value - current).abs() > 1e-9 * current.abs().max(1.0),
-                summary: format!(
-                    "{command} {parameter} from {from} to {to} (history step {sequence})"
-                ),
+                changes_value,
+                summary: if derived.is_empty() {
+                    format!("{command} {parameter} from {from} to {to} (history step {sequence})")
+                } else {
+                    format!(
+                        "{command} {parameter} from {from} to {to} (history step {sequence}), \
+                         with the {} parameter(s) of the same feature",
+                        derived.len()
+                    )
+                },
                 change: Some(crate::policy::approvals::Change {
                     from,
                     to,
@@ -2970,7 +3028,11 @@ pub async fn mould_route(
         grant = Some(g);
     }
     match mould_parameter(State(state.clone()), Json(request)).await {
-        Ok((status, Json(body))) => {
+        Ok((status, Json(mut body))) => {
+            if let (Some(g), Some(map)) = (&grant, body.as_object_mut()) {
+                // The decision that let it through (audit S5).
+                map.insert("policy".to_string(), g.decision.facet());
+            }
             if status == StatusCode::OK {
                 if let Some(g) = grant {
                     g.used(&state, serde_json::json!({ "override_event_id": body["override_event_id"].clone() }));
@@ -3073,9 +3135,14 @@ pub async fn mould_parameter(
             })),
         ));
     };
+    // THE resolver (rules audit B2): a size an edit may change is exactly a
+    // size the policy can see -- never a direction component, an id, a GD&T
+    // zone or a target's requirement. One rule, so a target the policy
+    // cannot resolve is refused here, never committed undecided.
     let params_ok = mouldable_parameters(&target.operation)
         .map(|p| params_have_numeric(p, &parameter))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && timeline_engine::dimension_drive::is_editable(&events, target_sequence, &parameter);
     if !params_ok {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3140,7 +3207,12 @@ pub async fn mould_parameter(
         };
         let numeric = mouldable_parameters(&link_event.operation)
             .map(|p| params_have_numeric(p, &link.parameter))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && timeline_engine::dimension_drive::is_editable(
+                &events,
+                link_event.sequence_number,
+                &link.parameter,
+            );
         if !numeric {
             return Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -3505,18 +3577,22 @@ pub async fn suppress_route(
             .unwrap_or_else(|| "main".to_string()),
         steps,
     };
-    if let Err(refusal) = crate::policy::authorize(
+    let decision = match crate::policy::authorize(
         &state,
         &principal,
         crate::policy::DrawingAction::SuppressFeature,
         &resource,
-        &crate::policy::NoFacts {},
+        &crate::policy::PartEditFacts {
+            logged_in: principal.logged_in,
+        },
     ) {
-        return refusal.into_response();
-    }
-    suppress_feature(State(state), Json(request))
-        .await
-        .into_response()
+        Ok(d) => d,
+        Err(refusal) => return refusal.into_response(),
+    };
+    with_policy(
+        suppress_feature(State(state), Json(request)).await,
+        &decision,
+    )
 }
 
 /// `POST /api/timeline/suppress` -- DELETE a feature (Varun 2026-11-14:
@@ -4002,18 +4078,41 @@ pub async fn resketch_route(
             .unwrap_or_else(|| "main".to_string()),
         steps: request.target_sequence.to_string(),
     };
-    if let Err(refusal) = crate::policy::authorize(
+    let decision = match crate::policy::authorize(
         &state,
         &principal,
         crate::policy::DrawingAction::Resketch,
         &resource,
-        &crate::policy::NoFacts {},
+        &crate::policy::PartEditFacts {
+            logged_in: principal.logged_in,
+        },
     ) {
-        return refusal.into_response();
+        Ok(d) => d,
+        Err(refusal) => return refusal.into_response(),
+    };
+    with_policy(
+        resketch_feature(State(state), Json(request)).await,
+        &decision,
+    )
+}
+
+/// A history route's answer with the decision that let it through beside
+/// its own fields (`policy`, audit S5): the caller is told what was checked
+/// and by which rules, not only that it went through.
+fn with_policy(
+    answer: Result<(StatusCode, Json<serde_json::Value>), StatusCode>,
+    decision: &crate::policy::PolicyDecision,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match answer {
+        Ok((status, Json(mut body))) => {
+            if let Some(map) = body.as_object_mut() {
+                map.insert("policy".to_string(), decision.facet());
+            }
+            (status, Json(body)).into_response()
+        }
+        Err(status) => status.into_response(),
     }
-    resketch_feature(State(state), Json(request))
-        .await
-        .into_response()
 }
 
 /// `POST /api/timeline/resketch` -- apply an edited sketch to its feature:

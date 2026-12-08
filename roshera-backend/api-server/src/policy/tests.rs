@@ -14,6 +14,7 @@ fn human() -> Principal {
         user_id: "user_varun".to_string(),
         agent: None,
         basis: "credential_human",
+        logged_in: true,
     }
 }
 
@@ -23,11 +24,31 @@ fn agent() -> Principal {
         user_id: "dev-insecure".to_string(),
         agent: Some("Claude".to_string()),
         basis: "agent_header",
+        logged_in: false,
+    }
+}
+
+/// A value change with no approval presented, four-eyes off, at a login.
+fn no_approval() -> ValueFacts {
+    ValueFacts {
+        changes_value: true,
+        human_confirmed: false,
+        logged_in: true,
+        four_eyes: false,
+        approver_is_user: false,
     }
 }
 
 fn dim() -> Resource {
     Resource::Dimension(Uuid::nil(), "d3".to_string())
+}
+
+fn param() -> Resource {
+    Resource::Parameter {
+        branch: "main".to_string(),
+        event: Uuid::nil(),
+        parameter: "radius".to_string(),
+    }
 }
 
 fn sheet() -> Resource {
@@ -47,6 +68,7 @@ fn quiet() -> SheetFacts {
         suppresses: false,
         reason_given: false,
         waiver_given: false,
+        logged_in: true,
     }
 }
 
@@ -67,7 +89,10 @@ fn the_shipped_policies_load_and_validate_strictly() {
         "authority.agent_may_arrange",
         "authority.agent_value_needs_human",
         "authority.agent_suppression_needs_reason",
-        "authority.agent_cannot_approve",
+        "authority.sheet_approval_is_human",
+        "authority.sheet_approval_needs_login",
+        "authority.person_value_needs_login",
+        "authority.person_part_edit_needs_login",
         "authority.approval_is_human",
         "authority.no_unsound_commit",
         "std.iso129_1.dimension_once",
@@ -87,6 +112,7 @@ fn an_agent_changes_a_value_only_with_a_persons_confirmation() {
     let unconfirmed = ValueFacts {
         changes_value: true,
         human_confirmed: false,
+        ..no_approval()
     };
     let d = decide(&agent(), DrawingAction::SetDimension, &dim(), &unconfirmed);
     assert!(!d.allowed());
@@ -102,6 +128,7 @@ fn an_agent_changes_a_value_only_with_a_persons_confirmation() {
     let confirmed = ValueFacts {
         changes_value: true,
         human_confirmed: true,
+        ..no_approval()
     };
     assert!(decide(&agent(), DrawingAction::SetDimension, &dim(), &confirmed).allowed());
     assert!(decide(&human(), DrawingAction::SetDimension, &dim(), &unconfirmed).allowed());
@@ -109,6 +136,7 @@ fn an_agent_changes_a_value_only_with_a_persons_confirmation() {
     let still = ValueFacts {
         changes_value: false,
         human_confirmed: false,
+        ..no_approval()
     };
     assert!(decide(&agent(), DrawingAction::SetDimension, &dim(), &still).allowed());
 }
@@ -173,19 +201,28 @@ fn an_agents_suppression_carries_its_reason() {
     assert!(decide(&human(), DrawingAction::AnnotateDimension, &dim(), &silent).allowed());
 }
 
-/// authority.agent_cannot_approve and authority.approval_is_human.
+/// authority.sheet_approval_is_human, authority.sheet_approval_needs_login
+/// and authority.approval_is_human. Mutation: delete either sheet-approval
+/// forbid -> the agent's / the script's approval is permitted -> RED.
 #[test]
 fn approving_and_confirming_are_a_persons_acts() {
-    let approves = TitleBlockFacts {
-        sets_approval: true,
-    };
-    let d = decide(&agent(), DrawingAction::SetTitleBlock, &sheet(), &approves);
-    assert_eq!(d.policies, vec!["authority.agent_cannot_approve"]);
-    assert!(decide(&human(), DrawingAction::SetTitleBlock, &sheet(), &approves).allowed());
-    let fills = TitleBlockFacts {
-        sets_approval: false,
-    };
-    assert!(decide(&agent(), DrawingAction::SetTitleBlock, &sheet(), &fills).allowed());
+    let at_login = SheetApprovalFacts { logged_in: true };
+    let d = decide(&agent(), DrawingAction::ApproveSheet, &sheet(), &at_login);
+    assert!(!d.allowed());
+    assert_eq!(d.policies, vec!["authority.sheet_approval_is_human"]);
+    assert!(decide(&human(), DrawingAction::ApproveSheet, &sheet(), &at_login).allowed());
+    let scripted = SheetApprovalFacts { logged_in: false };
+    let d = decide(&human(), DrawingAction::ApproveSheet, &sheet(), &scripted);
+    assert!(!d.allowed());
+    assert_eq!(d.policies, vec!["authority.sheet_approval_needs_login"]);
+    // Filling the title block's other fields is anyone's.
+    assert!(decide(
+        &agent(),
+        DrawingAction::SetTitleBlock,
+        &sheet(),
+        &NoFacts {}
+    )
+    .allowed());
 
     let d = decide(
         &agent(),
@@ -415,6 +452,224 @@ fn the_principal_is_derived_from_the_credential_and_the_agent_header() {
     );
     let none = Principal::of_request(None, &headers(None));
     assert_eq!(none.kind, PrincipalType::Agent);
+}
+
+/// Rules audit B4: a person's value change, part edit and standards waiver
+/// are a person's acts at a login session; the same person's API key is a
+/// script. Mutation: delete `authority.person_value_needs_login`,
+/// `authority.person_part_edit_needs_login` or the `context.logged_in` of
+/// the std waiver -> the scripted case is permitted -> RED.
+#[test]
+fn a_persons_api_key_is_a_script() {
+    let script = Principal {
+        logged_in: false,
+        basis: "credential_human",
+        ..human()
+    };
+    let value = ValueFacts {
+        logged_in: false,
+        ..no_approval()
+    };
+    let d = decide(&script, DrawingAction::Mould, &param(), &value);
+    assert_eq!(d.policies, vec!["authority.person_value_needs_login"]);
+    assert!(decide(&human(), DrawingAction::Mould, &param(), &no_approval()).allowed());
+    // A value the plan leaves where it is changes nothing.
+    let still = ValueFacts {
+        changes_value: false,
+        logged_in: false,
+        ..no_approval()
+    };
+    assert!(decide(&script, DrawingAction::SetDimension, &dim(), &still).allowed());
+
+    let feature = Resource::Feature {
+        branch: "main".to_string(),
+        steps: "3".to_string(),
+    };
+    for a in [DrawingAction::Resketch, DrawingAction::SuppressFeature] {
+        let d = decide(&script, a, &feature, &PartEditFacts { logged_in: false });
+        assert_eq!(d.policies, vec!["authority.person_part_edit_needs_login"]);
+        assert!(decide(&human(), a, &feature, &PartEditFacts { logged_in: true }).allowed());
+    }
+
+    let waived_by_script = SheetFacts {
+        redundant_after: 1,
+        waiver_given: true,
+        logged_in: false,
+        ..quiet()
+    };
+    let d = decide(&script, DrawingAction::Layout, &sheet(), &waived_by_script);
+    assert_eq!(d.policies, vec!["std.iso129_1.dimension_once"]);
+}
+
+/// Rules audit B7: with four-eyes on, an approval is not used by the user
+/// who decided it -- a direct approval included. Mutation: drop the
+/// `approver_is_user` disjunct from `authority.four_eyes` -> RED.
+#[test]
+fn four_eyes_holds_an_approval_at_use() {
+    let own = ValueFacts {
+        human_confirmed: true,
+        four_eyes: true,
+        approver_is_user: true,
+        ..no_approval()
+    };
+    for (a, r) in [
+        (DrawingAction::SetDimension, dim()),
+        (DrawingAction::Mould, param()),
+    ] {
+        let d = decide(&agent(), a, &r, &own);
+        assert_eq!(d.policies, vec!["authority.four_eyes"], "{a:?}");
+        let other = ValueFacts {
+            approver_is_user: false,
+            ..own
+        };
+        assert!(decide(&agent(), a, &r, &other).allowed(), "{a:?}");
+        let off = ValueFacts {
+            four_eyes: false,
+            ..own
+        };
+        assert!(decide(&agent(), a, &r, &off).allowed(), "{a:?}");
+    }
+}
+
+/// Rules audit B8 and B3: shipping a known defect and rewriting a branch
+/// other than main are not an agent's in the shipped bundle (Cedar's default
+/// deny), and an installation opens them with a permit of its own -- which
+/// can never open main, nor drop a target (the forbids still win). RED
+/// before: `part_graph.history_rewrite_needs_person` forbade agents on every
+/// branch, so no installation permit could open an Explore branch; and the
+/// export escape was no decision at all. Mutation: drop
+/// `when { context.on_main }` from that forbid -> the tuned off-main rewrite
+/// is refused -> RED.
+#[test]
+fn installation_permits_open_drafts_and_explore_branches_never_main() {
+    const INSTALLATION: &str = r#"
+@id("installation.agent_may_ship_draft")
+permit (principal is Roshera::Agent, action == Roshera::Action::"ship_known_defect", resource);
+
+@id("installation.explore_mode_rewrite")
+permit (
+    principal is Roshera::Agent,
+    action in [Roshera::Action::"truncate_history", Roshera::Action::"clear_history"],
+    resource
+)
+when { !context.on_main };
+"#;
+    let shipped = engine().expect("policy loads");
+    let mut files: Vec<(&'static str, &'static str)> = POLICY_FILES.to_vec();
+    files.push(("installation.cedar", INSTALLATION));
+    let tuned = load_from(SCHEMA_SRC, &files).expect("the tuned bundle loads");
+
+    let artifact = Resource::Artifact("mesh/STL".to_string());
+    let defect = KnownDefectFacts {
+        unsound: true,
+        layout_failed: false,
+    };
+    let d = ask(
+        shipped,
+        &agent(),
+        DrawingAction::ShipKnownDefect,
+        &artifact,
+        &defect,
+    );
+    assert_eq!(d.policies, vec!["default_deny"]);
+    assert!(ask(
+        shipped,
+        &human(),
+        DrawingAction::ShipKnownDefect,
+        &artifact,
+        &defect
+    )
+    .allowed());
+    assert!(ask(
+        &tuned,
+        &agent(),
+        DrawingAction::ShipKnownDefect,
+        &artifact,
+        &defect
+    )
+    .allowed());
+
+    let side = Resource::History("explore-1".to_string());
+    let off_main = HistoryFacts {
+        drops_target_events: false,
+        on_main: false,
+    };
+    for a in [DrawingAction::TruncateHistory, DrawingAction::ClearHistory] {
+        let d = ask(shipped, &agent(), a, &side, &off_main);
+        assert_eq!(d.policies, vec!["default_deny"], "{a:?}");
+        assert!(
+            ask(&tuned, &agent(), a, &side, &off_main).allowed(),
+            "{a:?}"
+        );
+        let main = HistoryFacts {
+            on_main: true,
+            ..off_main
+        };
+        let d = ask(
+            &tuned,
+            &agent(),
+            a,
+            &Resource::History("main".to_string()),
+            &main,
+        );
+        assert_eq!(
+            d.policies,
+            vec!["part_graph.history_rewrite_needs_person"],
+            "{a:?}"
+        );
+        let drops = HistoryFacts {
+            drops_target_events: true,
+            ..off_main
+        };
+        let d = ask(&tuned, &agent(), a, &side, &drops);
+        assert_eq!(d.policies, vec!["part_graph.history_keeps_target"], "{a:?}");
+        // A person rewrites main.
+        assert!(ask(
+            shipped,
+            &human(),
+            a,
+            &Resource::History("main".to_string()),
+            &main
+        )
+        .allowed());
+    }
+}
+
+/// One decision by `e` (the shipped or a tuned bundle).
+fn ask<F: Serialize>(
+    e: &PolicyEngine,
+    p: &Principal,
+    a: DrawingAction,
+    r: &Resource,
+    f: &F,
+) -> PolicyDecision {
+    e.authorize(p, a, r, f)
+        .expect("a well-formed request is decided")
+}
+
+/// Rules audit B10: anyone authors GD&T; confirming it is a person's act at
+/// a login session. Mutation: delete `gdt.confirmation_is_human` or
+/// `gdt.confirmation_needs_login` -> RED.
+#[test]
+fn gdt_is_proposed_by_anyone_and_confirmed_by_a_person() {
+    let item = Resource::GdtItem("document/0/datum/A".to_string());
+    let at_login = GdtFacts { logged_in: true };
+    for a in [
+        DrawingAction::DesignateDatum,
+        DrawingAction::AuthorFcf,
+        DrawingAction::SetTolerance,
+    ] {
+        assert!(decide(&agent(), a, &item, &at_login).allowed(), "{a:?}");
+        assert!(decide(&human(), a, &item, &at_login).allowed(), "{a:?}");
+    }
+    let d = decide(&agent(), DrawingAction::ConfirmGdt, &item, &at_login);
+    assert!(!d.allowed());
+    assert_eq!(d.policies, vec!["gdt.confirmation_is_human"]);
+    let scripted = GdtFacts { logged_in: false };
+    let d = decide(&human(), DrawingAction::ConfirmGdt, &item, &scripted);
+    assert!(!d.allowed());
+    assert_eq!(d.policies, vec!["gdt.confirmation_needs_login"]);
+    assert!(decide(&human(), DrawingAction::ConfirmGdt, &item, &at_login).allowed());
 }
 
 /// The sheet feedback says loudly when completeness is lost.

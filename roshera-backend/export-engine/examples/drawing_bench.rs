@@ -439,7 +439,7 @@ fn main() {
     summary["certificate"] = match &certified {
         Ok(cert) => {
             let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-            for o in cert.omissions.iter().filter(|o| o.waiver.is_none()) {
+            for o in cert.omissions.iter().filter(|o| !o.is_waived()) {
                 *reasons.entry(format!("{:?}", o.reason)).or_default() += 1;
             }
             json!({

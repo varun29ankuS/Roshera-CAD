@@ -1971,6 +1971,24 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     stage("dimension_omissions");
     for o in &omissions {
         let (verdict, label, detail) = match &o.waiver {
+            // Suppressed by an agent (or a script): left off the sheet, but
+            // not signed -- the sheet still owes it until a person signs.
+            Some(w) if !w.is_signed() => (
+                SheetVerdict::NotDimensioned,
+                format!(
+                    "{} not dimensioned on {}: suppressed by {}, awaiting a person",
+                    o.label, o.view, w.by
+                ),
+                Some(if w.reason.trim().is_empty() {
+                    format!("suppressed by {}, awaiting a person to sign", w.by)
+                } else {
+                    format!(
+                        "suppressed by {}, awaiting a person to sign: {}",
+                        w.by,
+                        w.reason.trim()
+                    )
+                }),
+            ),
             Some(w) => (
                 SheetVerdict::Waived,
                 format!(

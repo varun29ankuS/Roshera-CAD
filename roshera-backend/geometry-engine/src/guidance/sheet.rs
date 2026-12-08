@@ -51,7 +51,7 @@ pub fn certificate_facts(drawing: &Drawing, cert: &SheetReadbackCertificate) -> 
         .omissions
         .iter()
         .filter_map(|o| {
-            let w = o.waiver.as_ref()?;
+            let w = o.waiver.as_ref().filter(|w| w.is_signed())?;
             let reason = if w.reason.trim().is_empty() {
                 "no reason given".to_string()
             } else {

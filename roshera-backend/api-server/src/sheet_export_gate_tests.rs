@@ -155,7 +155,7 @@ async fn sound_passing_drawing(state: &AppState) -> Uuid {
 /// the standard sheet carried no PID-bearing dimension (the fixture's own
 /// precondition — the standard box sheet is expected to dimension the
 /// box's X/Y/Z extents, each carrying a PID via `extent_dim_pid`).
-async fn make_a_dimension_stale(state: &AppState, drawing_id: Uuid) {
+pub(crate) async fn make_a_dimension_stale(state: &AppState, drawing_id: Uuid) {
     // The sheet must disagree with the live part in a way regenerating it
     // CANNOT repair. Since 2026-11-12 an export brings a stale sheet up to
     // date from the document's history first, so tampering the stored sheet
@@ -190,13 +190,29 @@ async fn make_a_dimension_stale(state: &AppState, drawing_id: Uuid) {
     )
     .expect("scale the part outside its history");
     let _ = model.attach_recorder(recorder);
+    drop(model);
+    // Verified again, so the solid itself is not the answer: every export
+    // route refuses an UNVERIFIED solid first (rules audit C6), and this
+    // fixture is about the SHEET disagreeing with a verified part.
+    verify(state, solid).await;
+}
+
+/// Re-certify `solid` (the full perception read `verify_part` makes), so
+/// its soundness reading is current.
+async fn verify(state: &AppState, solid: u32) {
+    let (status, body) = dispatch(
+        state,
+        get(&format!("/api/agent/parts/{solid}/perception?full=1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify must 200; body = {body}");
 }
 
 /// Register an EMPTY drawing (zero views) — `verify_drawing` reports
 /// `NoViews` (Error severity), so `quality.passed == false`, while
 /// `certify_drawing` reports zero facts, so `sound == true`. Isolates the
 /// quality-only branch of the gate.
-async fn quality_failing_drawing(state: &AppState) -> Uuid {
+pub(crate) async fn quality_failing_drawing(state: &AppState) -> Uuid {
     let (status, body) = dispatch(
         state,
         post("/api/drawings", json!({ "name": "Blank Sheet" })),
@@ -1027,6 +1043,10 @@ async fn bored_part_drawing(state: &AppState) -> (Uuid, u32) {
         model.set_event_key(None);
         part
     };
+    // Built straight in the kernel, never certified: verified here, so the
+    // export answers about the SHEET (every export refuses an unverified
+    // solid first, rules audit C6).
+    verify(state, solid_id).await;
 
     let (status, body) = dispatch(
         state,

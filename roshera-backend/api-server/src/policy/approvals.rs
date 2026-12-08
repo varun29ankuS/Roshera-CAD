@@ -416,6 +416,9 @@ impl ApprovalRecord {
             "resource": self.binding.resource().label(),
             "target": self.binding,
             "model_state": self.model_state,
+            // An agent's request a person decided, or a person's approval
+            // made directly, without one (audit S6).
+            "origin": if self.requested { "request" } else { "direct" },
         })
     }
 }
@@ -643,7 +646,11 @@ pub fn record_denial(state: &AppState, decision: &PolicyDecision) {
 /// the person, the action, the resource, the waived policy ids and their
 /// clauses, the stated reason, the facts and the bundle digest. The change
 /// it let through records the same decision on its own event.
-pub fn record_waiver(state: &AppState, decision: &PolicyDecision) {
+///
+/// Fails closed (audit S5): a waiver that cannot be written to the audit log
+/// is `Err`, and the change it would have let through is refused -- like an
+/// approval that cannot be recorded ([`record`]).
+pub fn record_waiver(state: &AppState, decision: &PolicyDecision) -> Result<(), ApiError> {
     let waiver = decision.waiver.clone().unwrap_or(Value::Null);
     let params = json!({
         "principal": principal_json(&decision.principal),
@@ -657,9 +664,7 @@ pub fn record_waiver(state: &AppState, decision: &PolicyDecision) {
         "bundle_digest": decision.bundle_digest,
         "at": now_rfc3339(),
     });
-    if let Err(e) = record(state, WAIVED_EVENT, params) {
-        tracing::warn!(target: "policy", error = %e.error, "policy.waived not recorded");
-    }
+    record(state, WAIVED_EVENT, params)
 }
 
 // ── Using an approval: reserve, then record ────────────────────────────
@@ -920,6 +925,13 @@ pub async fn decide_value_change(
             }
         }
     };
+    // Four-eyes at use (audit B7): who decided the approval presented, read
+    // from its record, against the user making the change.
+    let approver_is_user = approval.as_ref().is_some_and(|(rec, _)| {
+        rec.decided
+            .as_ref()
+            .is_some_and(|d| d.by == principal.user_id)
+    });
     let mut decision = engine()?.authorize(
         principal,
         change.action,
@@ -927,6 +939,9 @@ pub async fn decide_value_change(
         &ValueFacts {
             changes_value: change.changes_value,
             human_confirmed: approval.is_some(),
+            logged_in: principal.logged_in,
+            four_eyes: state.four_eyes,
+            approver_is_user,
         },
     )?;
     decision.approval = match &approval {
@@ -1011,9 +1026,11 @@ pub async fn create_approval(
         &principal,
         DrawingAction::CreateApproval,
         &resource,
+        // A direct approval has no requester to compare; four-eyes holds it
+        // at USE instead (`approver_is_user`, `decide_value_change`).
         &ApprovalActFacts {
             interactive: interactive(auth.as_deref()),
-            four_eyes: false,
+            four_eyes: state.four_eyes,
             decider_is_requester: false,
         },
     )?;
@@ -1118,9 +1135,11 @@ fn unknown_request(id: Uuid) -> ApiError {
     .with_details(json!({ "request_id": id }))
 }
 
-/// `GET /api/approvals/requests?state=` -- the agents' approval requests,
-/// newest first (`{"requests": [...]}`). A person's direct approvals are not
-/// requests and are not listed.
+/// `GET /api/approvals/requests?state=` -- the agents' approval requests and
+/// the approvals people made directly, newest first (`{"requests": [...]}`,
+/// each with its `origin`: `request` or `direct`). A direct approval is a
+/// standing grant a person made; it is listed so the person sees it (audit
+/// S6) -- it is never pending, so the app's pending view is unchanged.
 pub async fn list_requests(
     State(state): State<AppState>,
     Query(q): Query<ListQuery>,
@@ -1139,7 +1158,6 @@ pub async fn list_requests(
     let mut requests: Vec<ApprovalRecord> = records(&state)
         .await
         .into_values()
-        .filter(|r| r.requested)
         .filter(|r| wanted.is_none_or(|w| r.state(now) == w))
         .collect();
     requests.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
@@ -1258,8 +1276,12 @@ pub async fn decide_request(
     )?;
     let _ = state.timeline_recorder.settle().await;
     Ok(Json(match approval_id {
-        Some(a) => json!({ "state": RequestState::Approved, "approval_id": a }),
-        None => json!({ "state": RequestState::Declined }),
+        Some(a) => json!({
+            "state": RequestState::Approved,
+            "approval_id": a,
+            "policy": decision.facet(),
+        }),
+        None => json!({ "state": RequestState::Declined, "policy": decision.facet() }),
     }))
 }
 

@@ -942,6 +942,7 @@ fn a_dimension_annotation_survives_a_rebuild_and_is_undone_by_dropping_its_event
         suppressed: Some(Waiver {
             by: "varun".to_string(),
             reason: "see note 2".to_string(),
+            awaiting_person: false,
         }),
         ..DimensionEdit::default()
     };

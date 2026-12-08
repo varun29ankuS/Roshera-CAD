@@ -7248,7 +7248,7 @@ async fn mould_a_live_created_part_by_branch_end_to_end() {
 
     // Mould the drill radius 3 -> 8 addressing the live part BY BRANCH — no
     // `session_id`. Pre-#29 this was rejected (session_id was required).
-    let (ms, mbody) = dispatch(
+    let (ms, mbody) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/mould",
@@ -7336,7 +7336,7 @@ async fn mould_a_live_created_part_explicit_session_still_works() {
     let state = make_test_state().await;
     let drill_id = seed_bored_box_live(&state).await;
 
-    let (ms, mbody) = dispatch(
+    let (ms, mbody) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/mould",
@@ -11456,7 +11456,7 @@ async fn editing_a_drawing_dimension_changes_the_part() {
     let (dim_id, pid) = drawing_dimension(&sheet, "diameter", 6.0)
         .expect("the Ø6 bore is dimensioned on the sheet");
 
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -11546,7 +11546,7 @@ async fn editing_a_bore_cut_by_two_cutters_moves_both() {
     let (dim_id, _pid) = drawing_dimension(&sheet, "diameter", 6.0)
         .expect("the Ø6 bore is dimensioned on the sheet");
 
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -11748,7 +11748,7 @@ async fn an_edit_from_the_sheet_pushes_the_new_scene_to_the_viewport() {
     let (dim_id, _) = drawing_dimension(&sheet, "diameter", 6.0).expect("the Ø6 bore");
 
     let mut rx = crate::geometry_broadcaster().subscribe();
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -11795,7 +11795,9 @@ async fn a_dimension_edit_keeps_the_title_block() {
     )
     .await;
     let drawing_id = created["id"].as_str().expect("drawing id").to_string();
-    let (ts, tb) = dispatch(
+    // A person signed in approves (the approver is their login) and edits
+    // the part's value (rules audit B4/B5).
+    let (ts, tb) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         crate::durability_boot_tests::patch(
             &format!("/api/drawings/{drawing_id}/title-block"),
@@ -11806,7 +11808,7 @@ async fn a_dimension_edit_keeps_the_title_block() {
     assert_eq!(ts, StatusCode::OK, "{tb}");
     let (_, sheet) = dispatch(&state, json_get(&format!("/api/drawings/{drawing_id}"))).await;
     let (dim_id, _) = drawing_dimension(&sheet, "diameter", 6.0).expect("the Ø6 bore");
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -11821,7 +11823,7 @@ async fn a_dimension_edit_keeps_the_title_block() {
         "{}",
         after["title_block"]
     );
-    assert_eq!(after["title_block"]["approved_by"], "V. Sharma");
+    assert_eq!(after["title_block"]["approved_by"], "test-person");
 }
 
 /// Selecting a dimension finds what drives it (once, while the value is
@@ -11858,7 +11860,7 @@ async fn selecting_a_dimension_finds_its_driver_and_the_edit_reuses_it() {
         "the same history answers from the cache"
     );
 
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -12464,7 +12466,7 @@ async fn a_first_angle_switch_survives_editing_the_part_through_the_drawing() {
 
     let (dim_id, _pid) =
         drawing_dimension(&sheet, "diameter", 6.0).expect("the Ø6 bore is dimensioned");
-    let (es, edited) = dispatch(
+    let (es, edited) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             &format!("/api/drawings/{drawing_id}/dimensions/{dim_id}"),
@@ -13014,7 +13016,7 @@ async fn the_history_lists_each_steps_editable_sizes_with_their_current_values()
         );
     }
 
-    let (ms, mbody) = dispatch(
+    let (ms, mbody) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/mould",
@@ -13154,7 +13156,7 @@ async fn deleting_the_hole_feature_leaves_a_sound_plain_box() {
         .and_then(|cs| cs.iter().find(|c| c["kind"] == "hole"))
         .cloned()
         .expect("the drilled hole is a chapter");
-    let (s, body) = dispatch(
+    let (s, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/suppress",
@@ -13212,7 +13214,7 @@ async fn deleting_the_base_under_a_hole_is_refused() {
         .cloned()
         .expect("the box chapter");
     let before = chapters.len();
-    let (s, body) = dispatch(
+    let (s, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/suppress",
@@ -13273,7 +13275,7 @@ async fn deleting_a_target_event_is_refused_as_not_a_feature() {
     let state = make_test_state().await;
     seed_bored_box_live(&state).await;
     let declare = record_a_target_declare(&state).await;
-    let (s, body) = dispatch(
+    let (s, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/suppress",
@@ -13330,7 +13332,7 @@ async fn a_mould_or_name_aimed_at_a_target_size_is_refused() {
             .expect("the declare is on main")
     };
 
-    let (s, body) = dispatch(
+    let (s, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/mould",
@@ -13767,7 +13769,7 @@ async fn a_feature_s_sketch_reopens_and_its_edit_rebuilds_the_feature() {
     )
     .await;
     assert!(s.is_success(), "{b}");
-    let (s, applied) = dispatch(
+    let (s, applied) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         json_post(
             "/api/timeline/resketch",
@@ -14253,8 +14255,8 @@ async fn a_dimension_is_toleranced_annotated_suppressed_and_undone_through_the_r
             "za6 is not tabulated",
         ),
         (
-            json!({ "suppressed": { "by": "", "reason": "" } }),
-            "a suppression is signed",
+            json!({ "suppressed": { "signer": "varun", "reason": "" } }),
+            "a suppression names no signer: the server signs it from the login",
         ),
         (json!({}), "nothing to change"),
     ] {
@@ -14284,8 +14286,9 @@ async fn a_dimension_is_toleranced_annotated_suppressed_and_undone_through_the_r
         "a refused edit changes nothing"
     );
 
-    // A signed suppression: off the sheet, waived on that name.
-    let (ss, suppressed) = dispatch(
+    // A suppression signed by a person at a login: off the sheet, waived on
+    // their login's name -- never the name the body sends (rules audit B5).
+    let (ss, suppressed) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         patch(
             &other_id,
@@ -14302,7 +14305,7 @@ async fn a_dimension_is_toleranced_annotated_suppressed_and_undone_through_the_r
         .as_array()
         .expect("omissions")
         .iter()
-        .find(|o| o["waiver"]["by"] == "varun")
+        .find(|o| o["waiver"]["by"] == "test-person")
         .unwrap_or_else(|| panic!("the omission names who suppressed it: {suppressed}"));
     assert_eq!(waived["label"], other_label.as_str());
     assert_eq!(waived["reason"], "suppressed");

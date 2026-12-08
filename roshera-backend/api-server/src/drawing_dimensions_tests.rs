@@ -371,8 +371,9 @@ async fn a_dimension_stated_twice_is_refused_by_the_standard() {
         "nothing changed"
     );
 
-    // A person, with a reason, may.
-    let (s, waived) = call(
+    // A person signed in, with a reason, may (a waiver is a person's
+    // signature: the dev bypass is nobody's login, rules audit B4).
+    let (s, waived) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         request(
             Method::POST,

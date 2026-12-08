@@ -101,6 +101,37 @@ pub(crate) async fn dispatch(state: &AppState, request: Request<Body>) -> (Statu
     (status, body)
 }
 
+/// [`dispatch`] as a PERSON SIGNED IN: the request carries a login session's
+/// bearer token, and the server requires a credential for it -- so the
+/// policy sees a login, not the dev bypass credential (which is nobody's
+/// session: a person's value change, part edit and waiver need a login,
+/// rules audit B4). The state's shared parts (models, timeline, audit log)
+/// are the same; only this request's auth posture differs.
+pub(crate) async fn dispatch_signed_in(
+    state: &AppState,
+    mut request: Request<Body>,
+) -> (StatusCode, Value) {
+    let mut signed = state.clone();
+    signed.auth_posture = crate::auth_middleware::AuthPosture::Required;
+    let token = signed
+        .session_manager
+        .auth_manager()
+        .create_token(
+            "test-person",
+            None,
+            vec!["user".to_string()],
+            session_manager::PrincipalKind::Human,
+        )
+        .expect("a test login token mints");
+    request.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {}", token.token)
+            .parse()
+            .expect("a bearer header parses"),
+    );
+    dispatch(&signed, request).await
+}
+
 pub(crate) fn post(uri: &str, payload: Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
@@ -5674,7 +5705,8 @@ async fn a_drawing_and_its_edits_survive_restart() {
         .await;
         assert_eq!(s, StatusCode::OK, "drawing: {created}");
         let drawing_id = created["id"].as_str().expect("drawing id").to_string();
-        let (s, b) = dispatch(
+        // A person signed in approves: the approver is their login.
+        let (s, b) = dispatch_signed_in(
             &state,
             patch(
                 &format!("/api/drawings/{drawing_id}/title-block"),
@@ -5715,7 +5747,7 @@ async fn a_drawing_and_its_edits_survive_restart() {
         "{}",
         sheet["title_block"]
     );
-    assert_eq!(sheet["title_block"]["approved_by"], "V. Sharma");
+    assert_eq!(sheet["title_block"]["approved_by"], "test-person");
     assert!(
         sheet["views"]
             .as_array()
@@ -5782,7 +5814,8 @@ async fn a_dimension_edit_survives_restart() {
                     })
             })
             .expect("the Ø6 bore");
-        let (es, edited) = dispatch(
+        // A person signed in changes the part's value (rules audit B4).
+        let (es, edited) = dispatch_signed_in(
             &state,
             post(
                 &format!(

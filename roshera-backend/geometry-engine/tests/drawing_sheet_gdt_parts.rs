@@ -2020,11 +2020,16 @@ fn removing_a_view_keeps_every_index_and_every_value() {
 /// once lowered the sheet's empty-paper finding).
 #[test]
 fn verbs_that_lose_a_value_or_leave_the_paper_are_refused() {
+    use geometry_engine::drawing::dimension_edit::Waiver;
     use geometry_engine::drawing::hands::{move_dimension, remove_dimension};
     let (m, d) = sheet_with_model(en1092_weld_neck_with_gdt);
-    let gone = act(&m, &d, remove_dimension(&d, "d23", "agent", "test"))
-        .map(|_| ())
-        .unwrap_err();
+    let gone = act(
+        &m,
+        &d,
+        remove_dimension(&d, "d23", Waiver::proposed("agent", "test")),
+    )
+    .map(|_| ())
+    .unwrap_err();
     assert_eq!(gone.reason, "drops_value");
     assert!(gone.message.contains("Ø165"), "{}", gone.message);
     let off = act(&m, &d, move_dimension(&d, "d23", None, None, Some(-420.0)))
@@ -2032,7 +2037,7 @@ fn verbs_that_lose_a_value_or_leave_the_paper_are_refused() {
         .unwrap_err();
     assert_eq!(off.reason, "off_sheet");
     assert_eq!(
-        remove_dimension(&d, "d23", " ", "")
+        remove_dimension(&d, "d23", Waiver::signed(" ", ""))
             .map(|_| ())
             .unwrap_err()
             .reason,

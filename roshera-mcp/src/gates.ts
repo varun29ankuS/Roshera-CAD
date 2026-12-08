@@ -1237,9 +1237,10 @@ async function sheetExportGate(args: any): Promise<any | null> {
       layout_errors: errors,
       how_to_proceed:
         "Regenerate with make_drawing after fixing the cause where possible. " +
-        "If a human asked to see the defective layout itself (a draft for " +
-        "review, not a shop release), re-issue this exact call with " +
-        "acknowledge_layout_issues: true.",
+        "Exporting the defective layout itself (a draft for review, not a " +
+        "shop release) is a person's release: acknowledge_layout_issues: true " +
+        "is honoured for a person; the server refuses it to an agent unless " +
+        "the installation permits agent drafts.",
     });
   }
 

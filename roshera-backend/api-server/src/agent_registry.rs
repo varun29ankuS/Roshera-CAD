@@ -1895,16 +1895,15 @@ fn raw_tools() -> Vec<ToolSpec> {
             Drawing,
             Experimental,
             Curated,
-            "Take a dimension the sheet already states elsewhere off it, as a signed, recorded suppression; refused when the sheet would no longer state its value.",
+            "Take a dimension the sheet already states elsewhere off it, as a recorded suppression the server signs from the login; refused when the sheet would no longer state its value.",
             json!({
                 "type": "object",
                 "properties": {
                     "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
                     "dimension": {"type": "string", "description": "dimension id from drawing_dimensions"},
-                    "by": {"type": "string", "description": "who removes it"},
                     "reason": {"type": "string", "description": "why"}
                 },
-                "required": ["drawing_id", "dimension", "by"]
+                "required": ["drawing_id", "dimension"]
             }),
         ),
         t(
@@ -1926,8 +1925,7 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "prefix": {"type": "string", "maxLength": 40, "description": "text before the value, e.g. '4X'; '' clears"},
                     "suffix": {"type": "string", "maxLength": 40, "description": "text after the value, e.g. 'TYP' or 'M12x1.75-6H'; '' clears"},
                     "move_mm": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "move the text / dimension line [right, down] in sheet mm from its automatic place; [0,0] puts it back"},
-                    "suppress": {"type": "boolean", "description": "true takes it off the sheet (needs by); false puts it back"},
-                    "by": {"type": "string", "description": "who suppresses it (required with suppress=true)"},
+                    "suppress": {"type": "boolean", "description": "true takes it off the sheet, signed by the server from the login; false puts it back"},
                     "reason": {"type": "string", "description": "why it is suppressed"},
                     "decimals": {"type": ["integer", "null"], "description": "the measured value printed to this many places; null back to the sheet's style"},
                     "inspection": {"type": "boolean", "description": "an inspection dimension, its text in an oval"},
