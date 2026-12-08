@@ -38,6 +38,7 @@ pub mod kernel_ref;
 pub mod lineage;
 pub mod mould;
 pub mod operations;
+pub mod part_graph_projection;
 pub mod rebuild_certificate;
 pub mod recorder_bridge;
 pub mod replay;
@@ -68,6 +69,10 @@ pub use mould::{
     is_param_meta, mould_operation, name_binding_operation, params_have_numeric,
     resketch_operation, suppress_operation, NameBindings, OverrideSet, MOULD_COMMAND, NAME_COMMAND,
     RESKETCH_COMMAND, SUPPRESS_COMMAND,
+};
+pub use part_graph_projection::{
+    is_part_graph_kind, project_targets, TargetSet, NODE_COMPLETE, NODE_FACET, TARGET_AMEND,
+    TARGET_DECLARE,
 };
 pub use rebuild_certificate::{
     certify_rebuild, certify_rebuild_with_drawings, FeatureStatus, FeatureVerdict,

@@ -178,8 +178,9 @@ pub fn command_type_for_operation(operation: &Operation) -> CommandType {
 ///
 /// The match is an EXACT allowlist of kinds the production recorders emit
 /// today (kernel ops, `assembly.*`, `drawing.*`, `part.*`, `datum_*`,
-/// `param.*`). Anything not listed — including future kinds — maps to
-/// `Custom(0)`: an unclassified op is stated as unclassified, never
+/// `param.*`, the part graph's `target.*` and `node.complete`). Anything
+/// not listed — including future kinds — maps to `Custom(0)`: an
+/// unclassified op is stated as unclassified, never
 /// guessed into a plausible bucket by substring heuristics.
 pub fn command_type_for_kind(kind: &str) -> CommandType {
     match kind {
@@ -210,7 +211,10 @@ pub fn command_type_for_kind(kind: &str) -> CommandType {
         | "assembly.add_mate"
         | "assembly.mate_add"
         | "assembly.connector_add"
-        | "assembly.register_mate_reference" => CommandType::Create,
+        | "assembly.register_mate_reference"
+        // The part graph's target: declaring nodes brings requirements into
+        // existence; amending one or completing its build re-describes it.
+        | timeline_engine::TARGET_DECLARE => CommandType::Create,
 
         // Existing entities are reshaped or re-described. Booleans and
         // offset mint a fresh result solid but are destructive of their
@@ -235,7 +239,9 @@ pub fn command_type_for_kind(kind: &str) -> CommandType {
         | "assembly.mate_edit"
         | "assembly.patch_mate"
         | "param.mould"
-        | "param.name" => CommandType::Modify,
+        | "param.name"
+        | timeline_engine::TARGET_AMEND
+        | timeline_engine::NODE_COMPLETE => CommandType::Modify,
 
         // Rigid-motion / placement changes.
         "transform_solid"
@@ -320,5 +326,29 @@ fn model_id_for_author(author: &Author) -> [u8; 32] {
         // No model involved / not recorded: all-zero, the tracker's own
         // "unknown" convention.
         Author::User { .. } | Author::System => [0u8; 32],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The part graph's target events are classified, not left as
+    /// unclassified ops: a declare creates requirements, an amendment and a
+    /// completion re-describe one.
+    #[test]
+    fn part_graph_target_kinds_are_classified() {
+        assert_eq!(
+            command_type_for_kind(timeline_engine::TARGET_DECLARE),
+            CommandType::Create
+        );
+        assert_eq!(
+            command_type_for_kind(timeline_engine::TARGET_AMEND),
+            CommandType::Modify
+        );
+        assert_eq!(
+            command_type_for_kind(timeline_engine::NODE_COMPLETE),
+            CommandType::Modify
+        );
     }
 }

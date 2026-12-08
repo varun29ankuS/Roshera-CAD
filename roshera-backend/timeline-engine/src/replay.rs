@@ -687,8 +687,11 @@ pub fn rebuild_model_from_events(model: &mut BRepModel, events: &[TimelineEvent]
         // pre-pass above; they carry no geometry and must not be dispatched as
         // kernel operations. They are counted as applied — the override/binding
         // they carry took effect on the projection.
+        // So are the part graph's target events: requirements, no geometry.
         if let Operation::Generic { command_type, .. } = &event.operation {
-            if crate::mould::is_param_meta(command_type) {
+            if crate::mould::is_param_meta(command_type)
+                || crate::part_graph_projection::is_part_graph_kind(command_type)
+            {
                 outcome.events_applied += 1;
                 continue;
             }
@@ -2774,6 +2777,11 @@ fn dispatch_generic(
             }
             Ok(())
         }
+
+        // The part graph's target layer (`crate::part_graph_projection`): a
+        // requirement or a completion, no geometry. Applied as a no-op -- not
+        // a stale document record, not a skipped step.
+        "target.declare" | "target.amend" | "node.complete" => Ok(()),
 
         unknown => Err(fallback_error(unknown)),
     }

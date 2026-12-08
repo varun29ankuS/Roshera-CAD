@@ -290,7 +290,9 @@ fn replay_slice(
 ) {
     for event in events {
         if let Operation::Generic { command_type, .. } = &event.operation {
-            if is_param_meta(command_type) {
+            if is_param_meta(command_type)
+                || crate::part_graph_projection::is_part_graph_kind(command_type)
+            {
                 outcome.events_applied += 1;
                 continue;
             }
@@ -453,7 +455,10 @@ pub fn incremental_rebuild(
     let suffix_meta = suffix
         .iter()
         .filter(|e| match &e.operation {
-            Operation::Generic { command_type, .. } => is_param_meta(command_type),
+            Operation::Generic { command_type, .. } => {
+                is_param_meta(command_type)
+                    || crate::part_graph_projection::is_part_graph_kind(command_type)
+            }
             _ => false,
         })
         .count();

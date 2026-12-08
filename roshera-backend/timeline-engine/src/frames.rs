@@ -350,9 +350,13 @@ impl FrameCache {
         let saved_recorder = model.attach_recorder(None);
         for (i, event) in events.iter().enumerate().skip(from) {
             stats.events_reexecuted += 1;
+            // `param.*` overrides are folded; the part graph's target events
+            // are requirements with no geometry. Neither is a step verdict.
             let is_meta = matches!(
                 &event.operation,
-                Operation::Generic { command_type, .. } if is_param_meta(command_type)
+                Operation::Generic { command_type, .. }
+                    if is_param_meta(command_type)
+                        || crate::part_graph_projection::is_part_graph_kind(command_type)
             );
             if is_meta {
                 outcome.events_applied += 1;

@@ -226,7 +226,10 @@ fn numeric_parameters(events: &[TimelineEvent]) -> Vec<(u64, Uuid, String, Strin
         // An import step records the FILE (digest, byte length, name), not a
         // size: varying its `byte_len` made an imported part's dimension read
         // "could not tell what drives it" (2026-11-19).
+        // A part-graph target event states REQUIRED sizes: a requirement is
+        // changed by an amendment with its reason, never moulded.
         if is_param_meta(command_type)
+            || crate::part_graph_projection::is_part_graph_kind(command_type)
             || command_type.starts_with("drawing.")
             || is_audit_kind(command_type)
             || command_type.starts_with("gdt.")

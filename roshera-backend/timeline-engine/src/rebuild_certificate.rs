@@ -40,6 +40,7 @@
 
 use crate::dependency_projection::build_dependency_graph;
 use crate::mould::{is_param_meta, OverrideSet};
+use crate::part_graph_projection::is_part_graph_kind;
 use crate::replay::{
     apply_event, rederive_part_drawing, sheet_switches, AssemblyStore, DrawingRederive,
     DrawingStore, ReplayError, ReplayOutcome,
@@ -204,7 +205,7 @@ fn replay_with_report(
 
     for event in events {
         if let Operation::Generic { command_type, .. } = &event.operation {
-            if is_param_meta(command_type) {
+            if is_param_meta(command_type) || is_part_graph_kind(command_type) {
                 outcome.events_applied += 1;
                 continue;
             }
@@ -499,11 +500,14 @@ fn build_certificate(
     // Feature DAG projection — dirty set and Blocked propagation both read it.
     let graph = build_dependency_graph(events);
 
-    // Map sequence → event id for the non-metadata feature events.
+    // Map sequence → event id for the non-metadata feature events (a target
+    // event of the part graph is a requirement, not a feature).
     let feature_events: Vec<&TimelineEvent> = events
         .iter()
         .filter(|e| match &e.operation {
-            Operation::Generic { command_type, .. } => !is_param_meta(command_type),
+            Operation::Generic { command_type, .. } => {
+                !is_param_meta(command_type) && !is_part_graph_kind(command_type)
+            }
             _ => true,
         })
         .collect();

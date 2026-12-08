@@ -21,8 +21,9 @@
 //!   chapter whose instances are the features.
 //! * **What no rule claims stays its own row.**
 //!
-//! A chapter is a VIEW: every recorded step is in exactly one chapter, and
-//! grouping never changes history.
+//! A chapter is a VIEW: every recorded modelling step is in exactly one
+//! chapter (the part graph's target events, which model nothing, are in
+//! none), and grouping never changes history.
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
@@ -123,7 +124,9 @@ struct ToolFeature {
 
 /// Group a history into chapters, in order. A DELETED feature (every step
 /// of it named by a `param.suppress`) is left out -- it is no longer part of
-/// the part; the delete itself stays, as a step of the history.
+/// the part; the delete itself stays, as a step of the history. The part
+/// graph's target events are in no chapter: they state what the part must
+/// be, they do not model it.
 pub fn chapters(events: &[TimelineEvent]) -> Vec<Chapter> {
     let deleted = crate::mould::OverrideSet::collect(events);
     let gone =
@@ -304,7 +307,17 @@ fn fold_sketch_edits(events: &[TimelineEvent], chapters: Vec<Chapter>) -> Vec<Ch
 }
 
 fn all_chapters(events: &[TimelineEvent]) -> Vec<Chapter> {
-    let mut ordered: Vec<&TimelineEvent> = events.iter().collect();
+    // The part graph's target events (`target.*`, `node.complete`) are
+    // requirements about the part, not steps that model it: no chapter.
+    let mut ordered: Vec<&TimelineEvent> = events
+        .iter()
+        .filter(|e| match &e.operation {
+            Operation::Generic { command_type, .. } => {
+                !crate::part_graph_projection::is_part_graph_kind(command_type)
+            }
+            _ => true,
+        })
+        .collect();
     ordered.sort_by_key(|e| e.sequence_number);
     let null = Value::Null;
     let steps: Vec<Step> = ordered
