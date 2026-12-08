@@ -6129,6 +6129,18 @@ mod tests {
                     .map(|kind| vec![kind.to_string()])
                     .unwrap_or_default()
             }),
+            // `RecordedOperation::new(kind)` in the part graph's routes: the
+            // three part-graph kinds, each with its explicit no-op arm.
+            ("api-server/src/part_graph.rs", "kind", |_code| {
+                [
+                    crate::part_graph_projection::TARGET_DECLARE,
+                    crate::part_graph_projection::TARGET_AMEND,
+                    crate::part_graph_projection::NODE_COMPLETE,
+                ]
+                .iter()
+                .map(|k| k.to_string())
+                .collect()
+            }),
             // `RecordedOperation::new(LAYOUT_UPDATE_EVENT)` in the dimension
             // verbs (imported bare from `geometry_engine::drawing`): the SAME
             // dotted layout-update kind as the `hands` site above, replayed by

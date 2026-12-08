@@ -466,6 +466,17 @@ impl Timeline {
 
         let (inputs, outputs) = self.lineage_channels(&operation)?;
 
+        // A new operation discards the redo tail; a tail that holds a part's
+        // target (`target.*`, `node.complete`) is never discarded that way:
+        // a target changes by amendment, and another build is a branch (D2).
+        if self.redo_tail_holds_target(&branch_id)? {
+            return Err(TimelineError::InvalidOperation(format!(
+                "branch {branch_id} has undone steps that hold a part's target; a new step \
+                 would delete them for good: redo them, change the target by amendment, or \
+                 make the new step on a branch"
+            )));
+        }
+
         // ---- Mutation phase -------------------------------------------
         // A redo tail cannot outlive a new operation: drop it first, by the
         // same plan a truncate at the tail's first entry applies.
@@ -1333,6 +1344,30 @@ impl Timeline {
     /// no history references any more leaves the event table. `main`'s
     /// protection guards a caller-requested truncate; it does not keep an
     /// undone operation alive past a new one.
+    /// Whether `branch_id`'s redo tail (the steps undone and not redone)
+    /// holds a part-graph event (`target.*`, `node.complete`): a new step
+    /// would discard it, which the history refuses (see `append_internal`).
+    pub fn redo_tail_holds_target(&self, branch_id: &BranchId) -> TimelineResult<bool> {
+        let Some(count) = self.applied_head(branch_id) else {
+            return Ok(false);
+        };
+        let keys = self.branch_event_keys_sorted(branch_id)?;
+        let Some(events) = self.branch_events.get(branch_id) else {
+            return Ok(false);
+        };
+        Ok(keys.iter().skip(count as usize).any(|key| {
+            events
+                .get(key)
+                .and_then(|id| self.events.get(id.value()).map(|e| e.operation.clone()))
+                .is_some_and(|op| match op {
+                    Operation::Generic { command_type, .. } => {
+                        crate::part_graph_projection::is_part_graph_kind(&command_type)
+                    }
+                    _ => false,
+                })
+        }))
+    }
+
     fn discard_redo_tail(&self, branch_id: BranchId) -> TimelineResult<Option<RedoTailDiscard>> {
         let Some(count) = self.applied_head(&branch_id) else {
             return Ok(None);

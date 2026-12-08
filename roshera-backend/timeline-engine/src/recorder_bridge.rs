@@ -434,6 +434,22 @@ tokio::task_local! {
     pub static INTENT_OVERRIDE: IntentContext;
 }
 
+/// The target node a request builds for (part-graph spec §5 step 4): the
+/// graph and the node, stamped on every geometry event the request records as
+/// the `roshera.node` facet (`part_graph_projection::NODE_FACET`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeContext {
+    pub graph: geometry_engine::part_graph::GraphRef,
+    pub node: geometry_engine::part_graph::NodeId,
+}
+
+tokio::task_local! {
+    /// Per-task target node consulted by [`TimelineRecorder::record`]: the
+    /// same shape and reasoning as [`INTENT_OVERRIDE`] -- the node belongs to
+    /// the REQUEST, so it is a task-local, never a shared slot.
+    pub static NODE_OVERRIDE: NodeContext;
+}
+
 tokio::task_local! {
     /// Per-task channel override consulted by [`TimelineRecorder::record`].
     ///
@@ -1086,6 +1102,22 @@ impl OperationRecorder for TimelineRecorder {
         // untouched. No scope on this task → no facet: the op records
         // exactly as before, and the absence stays absent and legible —
         // never defaulted to a placeholder or back-filled from the op kind.
+        // The node this request builds for, stamped NOW for the same reason.
+        // A record that names its node already is left as it is, and the
+        // part-graph events themselves (declare, amend, complete) carry
+        // their graph in their own parameters, never a tag.
+        if !operation
+            .facets
+            .contains(crate::part_graph_projection::NODE_FACET)
+            && !crate::part_graph_projection::is_part_graph_kind(&operation.kind)
+        {
+            if let Ok(ctx) = NODE_OVERRIDE.try_with(Clone::clone) {
+                operation.facets.set_raw(
+                    crate::part_graph_projection::NODE_FACET,
+                    serde_json::json!({ "graph": ctx.graph, "node": ctx.node }),
+                );
+            }
+        }
         if operation.facets.intent().is_none() {
             if let Ok(ctx) = INTENT_OVERRIDE.try_with(Clone::clone) {
                 let facet = IntentFacet {
