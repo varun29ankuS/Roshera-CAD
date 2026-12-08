@@ -13,9 +13,15 @@
 //! (`timeline_engine::part_graph_projection`).
 
 pub mod certify;
+pub mod fingerprint;
+pub mod measure;
 pub mod target;
 
-pub use certify::{certify_target, depends_on, target_hash, TargetCertificate, TargetIssue};
+pub use certify::{
+    certify_target, depends_on, freedom_words, target_hash, Freedom, NodeFreedom,
+    TargetCertificate, TargetIssue,
+};
+pub use fingerprint::{same_geometry, solid_fingerprint, SolidFingerprint};
 pub use target::{
     required_parameters, BodyForm, CheckResult, EdgeSelector, FaceRole, FeatureKind, GraphKind,
     GraphRef, HoleForm, IntentSource, LengthOrAngle, NodeId, NodeIntent, NodeStatus, PatternLayout,

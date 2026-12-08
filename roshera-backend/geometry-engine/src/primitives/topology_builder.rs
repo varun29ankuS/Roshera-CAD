@@ -3465,12 +3465,22 @@ impl BRepModel {
                 }
             }
         }
+        // The live faces whose surface is a fillet BLEND (the reading the
+        // recogniser itself uses): a straight-edge fillet is a cylindrical
+        // blend that reports `Cylinder`, and only the blend fact tells it
+        // from an analytic hole wall.
+        let blend_faces: std::collections::HashSet<u32> = live_face_ids
+            .iter()
+            .copied()
+            .filter(|&f| crate::dfm::analyzers::features::fillet_cylinder(self, f).is_some())
+            .collect();
         let t = std::time::Instant::now();
         let features = crate::primitives::feature_recognition::recognize_features(solid_id, self);
         lap("feature recognition", t);
         let eyes_consistent = match crate::perception::reconcile::check_eyes_consistent(
             &live_face_ids,
             &face_surfaces,
+            &blend_faces,
             &features,
         ) {
             crate::perception::reconcile::EyesVerdict::Consistent => {

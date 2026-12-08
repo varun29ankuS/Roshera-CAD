@@ -392,12 +392,32 @@ fn cavity_walls(g: &AttributedAdjacencyGraph) -> Vec<Wall> {
             ),
             _ => continue,
         };
-        if let Some((w, _)) = walls
-            .iter_mut()
-            .find(|(_, geom)| same_surface(geom, &n.geometry))
-        {
+        // One wall = the faces of one surface whose stretches along the axis
+        // overlap or meet (a wall split at its seam). Two stretches of one
+        // cylinder with material between them -- two blind holes drilled
+        // towards each other on one axis -- are two walls.
+        let tol = match &kind {
+            WallKind::Cylinder { radius } => tol_for(*radius),
+            WallKind::Cone { .. } => tol_for(range[0].abs().max(range[1].abs())),
+        };
+        // A face's stations are measured from ITS surface's origin along ITS
+        // axis; two faces of one cylinder can have different origins (two
+        // tools on one axis), so the range is restated in the wall's frame
+        // before it is compared or merged.
+        let in_wall_frame = |w: &Wall| -> [f64; 2] {
+            let offset = dot(sub(o, w.o), w.k);
+            let sign = if dot(k, w.k) < 0.0 { -1.0 } else { 1.0 };
+            let a = offset + sign * range[0];
+            let b = offset + sign * range[1];
+            [a.min(b), a.max(b)]
+        };
+        if let Some((w, _)) = walls.iter_mut().find(|(w, geom)| {
+            let r = in_wall_frame(w);
+            same_surface(geom, &n.geometry) && r[0] <= w.range[1] + tol && r[1] >= w.range[0] - tol
+        }) {
+            let r = in_wall_frame(w);
             w.faces.push(n.face);
-            w.range = [w.range[0].min(range[0]), w.range[1].max(range[1])];
+            w.range = [w.range[0].min(r[0]), w.range[1].max(r[1])];
         } else {
             walls.push((
                 Wall {

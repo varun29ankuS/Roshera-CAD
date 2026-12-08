@@ -19,10 +19,74 @@ use super::target::{
 /// What the target certificate found.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetCertificate {
-    /// True only when `issues` is empty.
+    /// True only when `dof` is zero and `issues` is empty: exactly one
+    /// geometry is within tolerance (spec §11.2 rule 1).
     pub fully_defined: bool,
+    /// The degrees of freedom the target leaves, summed over its nodes (the
+    /// length of every [`NodeFreedom::free`]).
+    pub dof: usize,
+    /// Each node that leaves a freedom, in node order, with the freedoms.
+    pub freedoms: Vec<NodeFreedom>,
     /// Every missing or contradictory piece, node by node, in node order.
+    /// The freedoms appear here as the issues they mean (a free size is a
+    /// missing parameter, a free position an under-placement, a free
+    /// attachment a missing relation), so the count and the issues always
+    /// agree.
     pub issues: Vec<TargetIssue>,
+}
+
+/// The freedoms one node leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeFreedom {
+    pub node: NodeId,
+    pub free: Vec<Freedom>,
+}
+
+/// One degree of freedom a node leaves, the way the sketch solver counts
+/// them: where it is, what it is attached to, how big it is, how far it
+/// runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Freedom {
+    /// A position along this axis is not given.
+    Position(PlacementAxis),
+    /// What the node is attached to is not given (the face it sits on, the
+    /// edges it rounds, the hole it is cut in), in words.
+    Orientation(String),
+    /// A size is not given, by name.
+    Size(String),
+    /// How far the node runs (a blind depth, a boss's height) is not given.
+    Extent(String),
+}
+
+/// One freedom in the words a person reads: "T2 Bolt hole: its distance
+/// along Y is not given". `name` is the node's human name.
+pub fn freedom_words(freedom: &NodeFreedom, name: &str) -> Vec<String> {
+    freedom
+        .free
+        .iter()
+        .map(|f| {
+            let what = match f {
+                Freedom::Position(axis) => format!("its distance {}", along_words(axis)),
+                Freedom::Orientation(needs) => needs.clone(),
+                Freedom::Size(size) | Freedom::Extent(size) => {
+                    format!("its {}", size.replace('_', " "))
+                }
+            };
+            format!("{} {name}: {what} is not given", freedom.node)
+        })
+        .collect()
+}
+
+fn along_words(axis: &PlacementAxis) -> String {
+    match axis {
+        PlacementAxis::X => "along X".to_string(),
+        PlacementAxis::Y => "along Y".to_string(),
+        PlacementAxis::Z => "along Z".to_string(),
+        PlacementAxis::Radius => "from the axis (its radius)".to_string(),
+        PlacementAxis::Angle => "around the axis (its angle)".to_string(),
+        PlacementAxis::Along(what) => format!("along {what}"),
+    }
 }
 
 /// One reason a target is not fully defined.
@@ -54,6 +118,10 @@ pub enum TargetIssue {
     FreeformWithoutChecks(NodeId),
     /// Two entries of the target carry the same node id.
     DuplicateId(NodeId),
+    /// The node is fixed more ways than it has freedoms (three positions on a
+    /// face, two dimensions along one axis, polar and linear at once); `what`
+    /// says how, in words. The extra dimension can contradict the others.
+    Overconstrained { node: NodeId, what: String },
 }
 
 /// The relation a positioned feature (a hole, a boss, a pocket, ...) needs.
@@ -81,34 +149,165 @@ pub fn certify_target(
         }
     }
 
+    let mut freedoms = Vec::new();
     for node in nodes.values() {
-        certify_node(node, nodes, datums, &mut issues);
+        let free = certify_node(node, nodes, datums, &mut issues);
+        if !free.is_empty() {
+            freedoms.push(NodeFreedom {
+                node: node.id.clone(),
+                free,
+            });
+        }
     }
 
     for cycle in dependency_cycles(nodes) {
         issues.push(TargetIssue::DependencyCycle(cycle));
     }
 
+    let dof = freedoms.iter().map(|f| f.free.len()).sum();
     TargetCertificate {
-        fully_defined: issues.is_empty(),
+        fully_defined: dof == 0 && issues.is_empty(),
+        dof,
+        freedoms,
         issues,
     }
 }
 
+/// Whether a required parameter of `kind` is how far the node RUNS (a blind
+/// depth, a boss's or a rib's height) rather than a size of its section. A
+/// body's height is one of its three sizes.
+fn is_extent(kind: &FeatureKind, name: &str) -> bool {
+    !matches!(kind, FeatureKind::Body { .. }) && matches!(name, "depth" | "height")
+}
+
+/// The freedoms `node` leaves (spec §11.2 rule 1), and the over-constraints
+/// it carries. Per kind:
+///
+/// * Body: its sizes; position and orientation are the part frame's.
+/// * Hole, Boss, Pocket, Slot, Rib, Cut: two in-plane positions, the face it
+///   sits on (its orientation), its sizes, its extent (a through hole has
+///   none).
+/// * Fillet, Chamfer: its sizes, and the edges it takes (its location).
+/// * Thread: its sizes, and the hole or boss it is cut on.
+/// * Pattern: its count and pitch or angle; the seed is the node it repeats.
+/// * Shell: its thickness. Freeform: its checks, certified separately.
+fn node_freedoms(node: &TargetNode) -> (Vec<Freedom>, Vec<String>) {
+    let mut free = Vec::new();
+    let mut over = Vec::new();
+    for name in required_parameters(&node.kind) {
+        if !node.parameters.contains_key(*name) {
+            free.push(if is_extent(&node.kind, name) {
+                Freedom::Extent((*name).to_string())
+            } else {
+                Freedom::Size((*name).to_string())
+            });
+        }
+    }
+    match &node.kind {
+        FeatureKind::Hole { .. }
+        | FeatureKind::Boss
+        | FeatureKind::Pocket
+        | FeatureKind::Slot
+        | FeatureKind::Rib
+        | FeatureKind::Cut => {
+            let face = node.relations.iter().find_map(|r| match r {
+                Relation::OnFace { role, .. } => Some(*role),
+                _ => None,
+            });
+            if face.is_none() {
+                free.push(Freedom::Orientation(NEEDS_FACE.to_string()));
+            }
+            free.extend(free_in_plane(node, face).into_iter().map(Freedom::Position));
+            over.extend(over_placed(node, face));
+        }
+        FeatureKind::Fillet | FeatureKind::Chamfer => {
+            if !node
+                .relations
+                .iter()
+                .any(|r| matches!(r, Relation::Edges { .. }))
+            {
+                free.push(Freedom::Orientation(NEEDS_EDGES.to_string()));
+            }
+        }
+        FeatureKind::Thread => {
+            if !node
+                .relations
+                .iter()
+                .any(|r| matches!(r, Relation::Concentric(_) | Relation::Coaxial(_)))
+            {
+                free.push(Freedom::Orientation(NEEDS_HOST.to_string()));
+            }
+        }
+        FeatureKind::Body { .. }
+        | FeatureKind::Shell
+        | FeatureKind::Pattern { .. }
+        | FeatureKind::Freeform { .. } => {}
+    }
+    (free, over)
+}
+
+/// How a positioned node is fixed more ways than its two in-plane positions:
+/// polar and linear dimensions at once, two dimensions along one direction,
+/// or more than two in-plane directions.
+fn over_placed(node: &TargetNode, face: Option<FaceRole>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut per_axis: BTreeMap<&PlacementAxis, usize> = BTreeMap::new();
+    for d in &node.placement {
+        *per_axis.entry(&d.axis).or_default() += 1;
+    }
+    for (axis, n) in &per_axis {
+        if *n > 1 {
+            out.push(format!(
+                "{n} dimensions give its distance {}; one fixes it",
+                along_words(axis)
+            ));
+        }
+    }
+    let polar = per_axis.contains_key(&PlacementAxis::Radius)
+        || per_axis.contains_key(&PlacementAxis::Angle);
+    let linear = per_axis.keys().filter(|a| in_plane_linear(a, face)).count();
+    if polar && linear > 0 {
+        out.push("it is placed both by a radius and angle and by straight distances".to_string());
+    } else if linear > IN_PLANE_POSITIONS {
+        out.push(format!(
+            "it is placed by {linear} distances in the plane of its face; two fix it"
+        ));
+    }
+    out
+}
+
+/// Whether a linear `axis` lies in the plane of a feature's `face` (see
+/// [`free_in_plane`] for the rule).
+fn in_plane_linear(axis: &PlacementAxis, face: Option<FaceRole>) -> bool {
+    match axis {
+        PlacementAxis::Along(_) | PlacementAxis::X | PlacementAxis::Y => true,
+        PlacementAxis::Z => !matches!(
+            face,
+            Some(FaceRole::Top | FaceRole::Bottom | FaceRole::Floor | FaceRole::Rim)
+        ),
+        PlacementAxis::Radius | PlacementAxis::Angle => false,
+    }
+}
+
+/// Certify one node: push its issues, return the freedoms it leaves. The
+/// freedom-derived issues come from the freedoms themselves, so a count and
+/// its issues never disagree.
 fn certify_node(
     node: &TargetNode,
     nodes: &BTreeMap<NodeId, TargetNode>,
     datums: &BTreeSet<String>,
     issues: &mut Vec<TargetIssue>,
-) {
+) -> Vec<Freedom> {
     let id = &node.id;
+    let (free, over) = node_freedoms(node);
 
-    // Sizes: every required one stated, every stated one with a tolerance.
-    for name in required_parameters(&node.kind) {
-        if !node.parameters.contains_key(*name) {
+    // Sizes: every required one stated (a free size or extent is a missing
+    // parameter), every stated one with a tolerance.
+    for f in &free {
+        if let Freedom::Size(name) | Freedom::Extent(name) = f {
             issues.push(TargetIssue::MissingParameter {
                 node: id.clone(),
-                name: (*name).to_string(),
+                name: name.clone(),
             });
         }
     }
@@ -129,64 +328,39 @@ fn certify_node(
         }
     }
 
-    // Placement and the relations the kind needs.
-    match &node.kind {
-        FeatureKind::Hole { .. }
-        | FeatureKind::Boss
-        | FeatureKind::Pocket
-        | FeatureKind::Slot
-        | FeatureKind::Rib
-        | FeatureKind::Cut => {
-            let face = node.relations.iter().find_map(|r| match r {
-                Relation::OnFace { role, .. } => Some(*role),
-                _ => None,
+    // Attachment and placement: a free attachment is a missing relation, the
+    // free positions one under-placement; then what fixes it twice.
+    for f in &free {
+        if let Freedom::Orientation(needs) = f {
+            issues.push(TargetIssue::MissingRelation {
+                node: id.clone(),
+                needs: needs.clone(),
             });
-            if face.is_none() {
-                issues.push(TargetIssue::MissingRelation {
-                    node: id.clone(),
-                    needs: NEEDS_FACE.to_string(),
-                });
-            }
-            let free = free_in_plane(node, face);
-            if !free.is_empty() {
-                issues.push(TargetIssue::UnderPlaced {
-                    node: id.clone(),
-                    free,
-                });
-            }
         }
-        FeatureKind::Fillet | FeatureKind::Chamfer => {
-            if !node
-                .relations
-                .iter()
-                .any(|r| matches!(r, Relation::Edges { .. }))
-            {
-                issues.push(TargetIssue::MissingRelation {
-                    node: id.clone(),
-                    needs: NEEDS_EDGES.to_string(),
-                });
-            }
+    }
+    let positions: Vec<PlacementAxis> = free
+        .iter()
+        .filter_map(|f| match f {
+            Freedom::Position(axis) => Some(axis.clone()),
+            _ => None,
+        })
+        .collect();
+    if !positions.is_empty() {
+        issues.push(TargetIssue::UnderPlaced {
+            node: id.clone(),
+            free: positions,
+        });
+    }
+    for what in over {
+        issues.push(TargetIssue::Overconstrained {
+            node: id.clone(),
+            what,
+        });
+    }
+    if let FeatureKind::Freeform { checks, .. } = &node.kind {
+        if checks.iter().all(|c| c.trim().is_empty()) {
+            issues.push(TargetIssue::FreeformWithoutChecks(id.clone()));
         }
-        FeatureKind::Thread => {
-            if !node
-                .relations
-                .iter()
-                .any(|r| matches!(r, Relation::Concentric(_) | Relation::Coaxial(_)))
-            {
-                issues.push(TargetIssue::MissingRelation {
-                    node: id.clone(),
-                    needs: NEEDS_HOST.to_string(),
-                });
-            }
-        }
-        FeatureKind::Freeform { checks, .. } => {
-            if checks.iter().all(|c| c.trim().is_empty()) {
-                issues.push(TargetIssue::FreeformWithoutChecks(id.clone()));
-            }
-        }
-        // A body is placed by the part frame (or not at all); a shell by the
-        // body it hollows; a pattern by its layout's sizes, checked above.
-        FeatureKind::Body { .. } | FeatureKind::Shell | FeatureKind::Pattern { .. } => {}
     }
 
     // References: every node and datum named must be declared.
@@ -214,6 +388,7 @@ fn certify_node(
             label: label.to_string(),
         });
     }
+    free
 }
 
 /// A size has a tolerance a measurement can be judged against: its limits
@@ -773,6 +948,156 @@ mod tests {
         assert!(cert
             .issues
             .contains(&TargetIssue::DuplicateId(NodeId::from("T2"))));
+    }
+
+    // ── Degrees of freedom (spec §11.2 rule 1) ──────────────────────────
+
+    #[test]
+    fn a_fully_dimensioned_plate_has_zero_dof() {
+        let nodes = target(vec![
+            plate(),
+            hole("T2", 15.0, 20.0),
+            hole("T3", 45.0, 20.0),
+        ]);
+        let cert = certify_target(&nodes, &datums());
+        assert_eq!(cert.dof, 0, "{:?}", cert.freedoms);
+        assert!(cert.freedoms.is_empty(), "{:?}", cert.freedoms);
+        assert!(cert.fully_defined);
+    }
+
+    #[test]
+    fn a_hole_missing_its_y_position_has_one_dof() {
+        let mut h = hole("T2", 15.0, 20.0);
+        h.placement.truncate(1);
+        let cert = certify_target(&target(vec![plate(), h]), &datums());
+        assert_eq!(cert.dof, 1);
+        assert_eq!(
+            cert.freedoms,
+            vec![NodeFreedom {
+                node: NodeId::from("T2"),
+                free: vec![Freedom::Position(PlacementAxis::Y)],
+            }]
+        );
+        assert!(!cert.fully_defined);
+        assert_eq!(
+            freedom_words(&cert.freedoms[0], "Bolt hole"),
+            vec!["T2 Bolt hole: its distance along Y is not given".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_blind_hole_without_depth_has_one_dof() {
+        let mut h = hole("T2", 15.0, 20.0);
+        h.kind = FeatureKind::Hole {
+            form: HoleForm::Simple,
+            through: false,
+        };
+        let cert = certify_target(&target(vec![plate(), h.clone()]), &datums());
+        assert_eq!(cert.dof, 1, "{:?}", cert.freedoms);
+        assert_eq!(
+            cert.freedoms[0].free,
+            vec![Freedom::Extent("depth".to_string())]
+        );
+        assert_eq!(
+            cert.issues,
+            vec![TargetIssue::MissingParameter {
+                node: NodeId::from("T2"),
+                name: "depth".to_string(),
+            }]
+        );
+        // Its depth given, it is fixed; a through hole needs none.
+        h.parameters.insert("depth".to_string(), mm(6.0, 0.1));
+        assert_eq!(certify_target(&target(vec![plate(), h]), &datums()).dof, 0);
+    }
+
+    #[test]
+    fn a_hole_placed_three_ways_is_overconstrained() {
+        let mut h = hole("T2", 15.0, 20.0);
+        h.placement.push(PlacementDim {
+            reference: Reference::Datum("A".to_string()),
+            axis: PlacementAxis::Along("diagonal".to_string()),
+            value: mm(25.0, 0.1),
+        });
+        let cert = certify_target(&target(vec![plate(), h]), &datums());
+        assert!(!cert.fully_defined);
+        assert_eq!(cert.dof, 0);
+        assert!(
+            cert.issues.iter().any(|i| matches!(
+                i,
+                TargetIssue::Overconstrained { node, .. } if node == &NodeId::from("T2")
+            )),
+            "{:?}",
+            cert.issues
+        );
+        // Two dimensions along the same axis are one too many as well.
+        let mut twice = hole("T2", 15.0, 20.0);
+        twice.placement[1].axis = PlacementAxis::X;
+        let cert = certify_target(&target(vec![plate(), twice]), &datums());
+        assert!(cert
+            .issues
+            .iter()
+            .any(|i| matches!(i, TargetIssue::Overconstrained { .. })));
+        assert_eq!(cert.dof, 1, "Y is still free: {:?}", cert.freedoms);
+    }
+
+    /// Over every kind, stated with nothing: the count equals the issues the
+    /// freedoms derive (each missing size or extent, each free position, each
+    /// missing relation), and a node with every freedom fixed has none.
+    #[test]
+    fn dof_and_issues_agree() {
+        let t1 = NodeId::from("T1");
+        let kinds = vec![
+            FeatureKind::Body {
+                form: BodyForm::Prismatic,
+            },
+            FeatureKind::Body {
+                form: BodyForm::Turned,
+            },
+            FeatureKind::Hole {
+                form: HoleForm::Simple,
+                through: true,
+            },
+            FeatureKind::Hole {
+                form: HoleForm::Counterbore,
+                through: false,
+            },
+            FeatureKind::Boss,
+            FeatureKind::Fillet,
+            FeatureKind::Chamfer,
+            FeatureKind::Pocket,
+            FeatureKind::Slot,
+            FeatureKind::Rib,
+            FeatureKind::Cut,
+            FeatureKind::Shell,
+            FeatureKind::Thread,
+            FeatureKind::Pattern {
+                of: t1.clone(),
+                layout: crate::part_graph::target::PatternLayout::Linear {
+                    along: PlacementAxis::X,
+                },
+            },
+        ];
+        for kind in kinds {
+            let bare = node("T5", kind.clone());
+            let cert = certify_target(&target(vec![plate(), bare]), &datums());
+            let derived: usize = cert
+                .issues
+                .iter()
+                .map(|i| match i {
+                    TargetIssue::MissingParameter { .. } | TargetIssue::MissingRelation { .. } => 1,
+                    TargetIssue::UnderPlaced { free, .. } => free.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert!(cert.dof > 0, "{kind:?} stated with nothing is free");
+            assert_eq!(
+                cert.dof, derived,
+                "{kind:?}: {:?} vs {:?}",
+                cert.freedoms, cert.issues
+            );
+            let listed: usize = cert.freedoms.iter().map(|f| f.free.len()).sum();
+            assert_eq!(cert.dof, listed, "{kind:?}");
+        }
     }
 
     #[test]

@@ -1429,3 +1429,33 @@ fn a_feature_coaxial_with_a_tabled_hole_is_located_by_its_row() {
         .collect();
     assert!(located_nowhere.is_empty(), "{located_nowhere:?}");
 }
+
+/// Two blind holes on one axis, one drilled from each face, with material
+/// between them, are TWO holes. The wall grouping merged every face on the
+/// same cylinder into one wall whatever its extent, so the two walls read
+/// as one wall spanning the plate and neither hole was recognised (found by
+/// the part graph's measurement, 2026-12-08).
+#[test]
+fn two_coaxial_blind_holes_from_opposite_faces_are_two_stacks() {
+    use geometry_engine::drawing::hole_features::recognize_hole_stacks;
+    let mut m = BRepModel::new();
+    let s = plate(&mut m); // z in [-10, 10]
+    let top = cyl(&mut m, 10.0, 5.0, 4.0, 3.0, 10.0); // 6 deep from the top
+    let s = cut(&mut m, s, top);
+    let bottom = cyl(&mut m, 10.0, 5.0, -15.0, 3.0, 9.0); // 4 deep from the bottom
+    let s = cut(&mut m, s, bottom);
+    let stacks = recognize_hole_stacks(&m, s);
+    let mut depths: Vec<f64> = stacks.iter().filter_map(|h| h.depth).collect();
+    depths.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(stacks.len(), 2, "two holes: {stacks:?}");
+    assert!(
+        stacks
+            .iter()
+            .all(|h| !h.through && (h.diameter - 6.0).abs() < 1e-9),
+        "{stacks:?}"
+    );
+    assert!(
+        (depths[0] - 4.0).abs() < 1e-9 && (depths[1] - 6.0).abs() < 1e-9,
+        "{depths:?}"
+    );
+}

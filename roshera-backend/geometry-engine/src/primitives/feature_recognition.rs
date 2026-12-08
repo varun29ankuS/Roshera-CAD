@@ -3,9 +3,13 @@
 //! Detects common manufacturing features (holes, fillets, chamfers, pockets, bosses)
 //! by analyzing surface types, face adjacency, and topology patterns.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+/// Fillet faces whose radii round to the same hundredth of a millimetre are
+/// one fillet feature.
+const FILLET_GROUP_PER_MM: f64 = 100.0;
 
 use crate::primitives::surface::{Cylinder, Sphere, SurfaceType, Torus};
 use crate::primitives::topology_builder::BRepModel;
@@ -137,7 +141,9 @@ pub fn recognize_features(solid_id: u32, model: &BRepModel) -> Vec<RecognizedFea
     };
 
     let mut cylindrical_faces: Vec<(u32, f64, [f64; 3])> = Vec::new(); // (face_id, radius, axis)
-    let mut toroidal_faces: Vec<(u32, f64)> = Vec::new(); // (face_id, minor_radius)
+                                                                       // (face_id, exact blend radius): analytic tori (minor radius) and
+                                                                       // straight-edge fillet surfaces.
+    let mut fillet_faces: Vec<(u32, f64)> = Vec::new();
     let mut spherical_faces: Vec<(u32, f64)> = Vec::new(); // (face_id, radius)
 
     for &shell_id in &solid.all_shells() {
@@ -165,11 +171,18 @@ pub fn recognize_features(solid_id: u32, model: &BRepModel) -> Vec<RecognizedFea
                             cyl.radius,
                             [cyl.axis.x, cyl.axis.y, cyl.axis.z],
                         ));
+                    } else if let Some(fc) =
+                        crate::dfm::analyzers::features::fillet_cylinder(model, face_id)
+                    {
+                        // A constant-radius blend on a straight edge: it
+                        // reports a cylinder but is the fillet op's own
+                        // surface, read exactly (radius = the fillet's).
+                        fillet_faces.push((face_id, fc.radius));
                     }
                 }
                 SurfaceType::Torus => {
                     if let Some(tor) = surface.as_any().downcast_ref::<Torus>() {
-                        toroidal_faces.push((face_id, tor.minor_radius));
+                        fillet_faces.push((face_id, tor.minor_radius));
                     }
                 }
                 SurfaceType::Sphere => {
@@ -225,19 +238,23 @@ pub fn recognize_features(solid_id: u32, model: &BRepModel) -> Vec<RecognizedFea
         }
     }
 
-    // --- Detect fillets (toroidal faces) ---
-    // Group toroidal faces by similar minor radius
-    if !toroidal_faces.is_empty() {
-        let mut grouped: HashMap<i64, Vec<u32>> = HashMap::new();
-        for &(face_id, minor_r) in &toroidal_faces {
-            // Group by radius rounded to 0.01mm
-            let key = (minor_r * 100.0).round() as i64;
-            grouped.entry(key).or_default().push(face_id);
-        }
-        for (key, face_ids) in grouped {
-            let radius = key as f64 / 100.0;
-            features.push(RecognizedFeature::Fillet { radius, face_ids });
-        }
+    // --- Fillets: blend faces grouped by radius ---
+    // Grouped by the radius to 0.01 mm, in radius order, each group's faces
+    // in face order (a BTreeMap, never a HashMap: the same part must read
+    // the same way every time). The radius reported is the EXACT radius of
+    // the group's first face, never the rounded grouping key.
+    fillet_faces.sort_by_key(|&(face_id, _)| face_id);
+    let mut grouped: BTreeMap<i64, Vec<(u32, f64)>> = BTreeMap::new();
+    for &(face_id, radius) in &fillet_faces {
+        let key = (radius * FILLET_GROUP_PER_MM).round() as i64;
+        grouped.entry(key).or_default().push((face_id, radius));
+    }
+    for (_, members) in grouped {
+        let radius = members.first().map(|&(_, r)| r).unwrap_or_default();
+        features.push(RecognizedFeature::Fillet {
+            radius,
+            face_ids: members.into_iter().map(|(f, _)| f).collect(),
+        });
     }
 
     // --- Detect spherical features ---
@@ -434,6 +451,72 @@ mod material_side_tests {
                 assert!((depth - 4.0).abs() < 1e-9, "depth {depth}");
             }
             other => panic!("bore wall must be a blind hole, got {other:?}"),
+        }
+    }
+
+    /// A fillet on a straight edge is a `CylindricalFillet` surface (it
+    /// reports `SurfaceType::Cylinder` but is not the analytic `Cylinder`),
+    /// so the recogniser, which read only analytic tori, saw no fillet on a
+    /// filleted box at all (found by the part graph's measurement, 12-08).
+    #[test]
+    fn a_straight_edge_fillet_is_recognised_with_its_exact_radius() {
+        use crate::operations::fillet::{fillet_edges, FilletOptions, FilletType};
+        use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+        let mut model = BRepModel::new();
+        let solid_id = match TopologyBuilder::new(&mut model)
+            .create_box_3d(40.0, 30.0, 20.0)
+            .unwrap()
+        {
+            GeometryId::Solid(id) => id,
+            other => panic!("expected a solid, got {other:?}"),
+        };
+        let solid = model.solids.get(solid_id).unwrap();
+        let shell = model.shells.get(solid.outer_shell).unwrap();
+        let mut edge = None;
+        'find: for &f in &shell.faces {
+            for l in model.faces.get(f).unwrap().all_loops() {
+                for &e in &model.loops.get(l).unwrap().edges {
+                    let ed = model.edges.get(e).unwrap();
+                    let a = model.vertices.get_position(ed.start_vertex).unwrap();
+                    let b = model.vertices.get_position(ed.end_vertex).unwrap();
+                    if (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9 {
+                        edge = Some(e);
+                        break 'find;
+                    }
+                }
+            }
+        }
+        fillet_edges(
+            &mut model,
+            solid_id,
+            vec![edge.unwrap()],
+            FilletOptions {
+                fillet_type: FilletType::Constant(3.0),
+                radius: 3.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let features = recognize_features(solid_id, &model);
+        let fillets: Vec<_> = features
+            .iter()
+            .filter_map(|f| match f {
+                RecognizedFeature::Fillet { radius, face_ids } => Some((*radius, face_ids.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fillets.len(), 1, "one fillet: {features:?}");
+        assert!(
+            (fillets[0].0 - 3.0).abs() < 1e-12,
+            "exact radius: {fillets:?}"
+        );
+        assert_eq!(fillets[0].1.len(), 1, "{fillets:?}");
+        // The same part reads the same way every time.
+        for _ in 0..4 {
+            assert_eq!(
+                format!("{:?}", recognize_features(solid_id, &model)),
+                format!("{features:?}")
+            );
         }
     }
 

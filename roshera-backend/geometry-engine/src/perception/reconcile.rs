@@ -79,43 +79,49 @@ pub enum EyesVerdict {
     NotApplicable,
 }
 
-/// The surface type a feature's semantic label *implies* it must sit on. A
-/// recognized feature whose faces do not carry this surface type was
-/// mislabelled — a semantic↔surface mismatch. Exhaustive over all six
-/// `RecognizedFeature` variants (compiler-enforced; no catch-all), so adding a
-/// new feature kind forces a decision here rather than silently passing.
-fn expected_surface(feature: &RecognizedFeature) -> SurfaceType {
+/// Whether a face of surface type `actual` -- a fillet BLEND surface when
+/// `blend` -- can carry the feature `feature`'s semantic label. A label the
+/// face cannot carry is a semantic↔surface mismatch. Exhaustive over every
+/// `RecognizedFeature` variant (compiler-enforced; no catch-all), so a new
+/// feature kind forces a decision here rather than silently passing.
+///
+/// * A hole and a cylindrical boss are ANALYTIC cylinder walls -- never a
+///   blend surface, even one that reports `Cylinder`.
+/// * A constant-radius fillet is a blend: a torus (on a curved edge, or an
+///   analytic torus), or the fillet op's own blend surface (on a straight
+///   edge it is a cylindrical blend that reports `Cylinder`). An analytic
+///   cylinder that is not a blend is not a fillet.
+/// * A spherical feature is a sphere segment; a chamfer a flat bevel.
+fn surface_carries(feature: &RecognizedFeature, actual: SurfaceType, blend: bool) -> bool {
     match feature {
-        // A hole and a cylindrical boss are both cylindrical walls.
         RecognizedFeature::ThroughHole { .. }
         | RecognizedFeature::BlindHole { .. }
         | RecognizedFeature::Hole { .. }
-        | RecognizedFeature::CylindricalBoss { .. } => SurfaceType::Cylinder,
-        // A constant-radius fillet blend is toroidal.
-        RecognizedFeature::Fillet { .. } => SurfaceType::Torus,
-        // A spherical feature is a sphere segment.
-        RecognizedFeature::SphericalFeature { .. } => SurfaceType::Sphere,
-        // A chamfer is a flat bevel — a planar face.
-        RecognizedFeature::Chamfer { .. } => SurfaceType::Plane,
+        | RecognizedFeature::CylindricalBoss { .. } => actual == SurfaceType::Cylinder && !blend,
+        RecognizedFeature::Fillet { .. } => actual == SurfaceType::Torus || blend,
+        RecognizedFeature::SphericalFeature { .. } => actual == SurfaceType::Sphere,
+        RecognizedFeature::Chamfer { .. } => actual == SurfaceType::Plane,
     }
 }
 
 /// Render-free deterministic cross-check (Truth↔Semantic): every recognized
-/// feature must (a) reference a live face and (b) sit on the surface type its
-/// semantic label implies. `NotApplicable` when there is nothing to cross-check.
-/// This is the SOLE check that gates `is_sound`, so it fails CLOSED: a live face
-/// with no known surface type is `Inconsistent` (cannot verify), and any
-/// semantic↔surface mismatch is `Inconsistent`.
+/// feature must (a) reference a live face and (b) sit on a surface its
+/// semantic label can sit on ([`surface_carries`]). `blend_faces` are the
+/// live faces whose surface is a fillet blend (the kernel's own reading,
+/// `dfm::analyzers::features::fillet_cylinder`). `NotApplicable` when there is
+/// nothing to cross-check. This is the SOLE check that gates `is_sound`, so it
+/// fails CLOSED: a live face with no known surface type is `Inconsistent`
+/// (cannot verify), and any semantic↔surface mismatch is `Inconsistent`.
 pub fn check_eyes_consistent(
     live_face_ids: &HashSet<u32>,
     face_surfaces: &HashMap<u32, SurfaceType>,
+    blend_faces: &HashSet<u32>,
     features: &[RecognizedFeature],
 ) -> EyesVerdict {
     if features.is_empty() {
         return EyesVerdict::NotApplicable;
     }
     for feature in features {
-        let expected = expected_surface(feature);
         for fid in feature.face_ids() {
             // Stale/dead face reference — the feature points at a face that no
             // longer exists in the live topology.
@@ -127,14 +133,15 @@ pub fn check_eyes_consistent(
                 // certify a feature we cannot check.
                 None => return EyesVerdict::Inconsistent,
                 // Semantic label contradicts the actual surface geometry.
-                Some(actual) if *actual != expected => return EyesVerdict::Inconsistent,
+                Some(actual) if !surface_carries(feature, *actual, blend_faces.contains(&fid)) => {
+                    return EyesVerdict::Inconsistent
+                }
                 Some(_) => {}
             }
         }
     }
     EyesVerdict::Consistent
 }
-
 /// The DEEP advisory cross-eye reconcile. Renders are done by the api-server
 /// and passed in as `faceid_frames` (one FaceIds frame per viewpoint) and a
 /// single `diagnostic_frame`; this function is pure so the whole reconcile is
@@ -467,10 +474,19 @@ mod consistency_tests {
         pairs.iter().copied().collect()
     }
 
+    /// The check with no blend surfaces among the faces.
+    fn check(
+        live: &HashSet<u32>,
+        surfaces: &HashMap<u32, SurfaceType>,
+        features: &[RecognizedFeature],
+    ) -> EyesVerdict {
+        check_eyes_consistent(live, surfaces, &HashSet::new(), features)
+    }
+
     #[test]
     fn no_features_is_not_applicable() {
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 2]), &surfaces(&[]), &[]),
+            check(&live(&[1, 2]), &surfaces(&[]), &[]),
             EyesVerdict::NotApplicable
         );
     }
@@ -483,7 +499,7 @@ mod consistency_tests {
             face_id: 2,
         }];
         assert_eq!(
-            check_eyes_consistent(
+            check(
                 &live(&[1, 2, 3]),
                 &surfaces(&[(2, SurfaceType::Cylinder)]),
                 &f
@@ -500,7 +516,7 @@ mod consistency_tests {
             face_ids: vec![2, 99],
         }];
         assert_eq!(
-            check_eyes_consistent(
+            check(
                 &live(&[1, 2, 3]),
                 &surfaces(&[(2, SurfaceType::Torus), (99, SurfaceType::Torus)]),
                 &f
@@ -518,20 +534,21 @@ mod consistency_tests {
             face_id: 2,
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 2, 3]), &surfaces(&[(2, SurfaceType::Plane)]), &f),
+            check(&live(&[1, 2, 3]), &surfaces(&[(2, SurfaceType::Plane)]), &f),
             EyesVerdict::Inconsistent
         );
     }
 
     #[test]
     fn fillet_on_cylinder_is_inconsistent() {
-        // A fillet must sit on a Torus; a Cylinder surface is a mislabelled feature.
+        // A fillet sits on a torus or on a blend surface; an ANALYTIC cylinder
+        // (a hole wall, a boss -- not a blend) labelled a fillet is mislabelled.
         let f = vec![RecognizedFeature::Fillet {
             radius: 1.0,
             face_ids: vec![4],
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 4]), &surfaces(&[(4, SurfaceType::Cylinder)]), &f),
+            check(&live(&[1, 4]), &surfaces(&[(4, SurfaceType::Cylinder)]), &f),
             EyesVerdict::Inconsistent
         );
     }
@@ -544,7 +561,7 @@ mod consistency_tests {
             face_id: 5,
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 5]), &surfaces(&[(5, SurfaceType::Cone)]), &f),
+            check(&live(&[1, 5]), &surfaces(&[(5, SurfaceType::Cone)]), &f),
             EyesVerdict::Inconsistent
         );
     }
@@ -557,7 +574,7 @@ mod consistency_tests {
             face_ids: vec![6],
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 6]), &surfaces(&[(6, SurfaceType::Torus)]), &f),
+            check(&live(&[1, 6]), &surfaces(&[(6, SurfaceType::Torus)]), &f),
             EyesVerdict::Inconsistent
         );
     }
@@ -570,7 +587,7 @@ mod consistency_tests {
             face_id: 7,
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 7]), &surfaces(&[(7, SurfaceType::Cylinder)]), &f),
+            check(&live(&[1, 7]), &surfaces(&[(7, SurfaceType::Cylinder)]), &f),
             EyesVerdict::Consistent
         );
     }
@@ -584,7 +601,7 @@ mod consistency_tests {
             face_id: 8,
         }];
         assert_eq!(
-            check_eyes_consistent(&live(&[1, 8]), &surfaces(&[]), &f),
+            check(&live(&[1, 8]), &surfaces(&[]), &f),
             EyesVerdict::Inconsistent
         );
     }
@@ -592,7 +609,8 @@ mod consistency_tests {
     #[test]
     fn multi_feature_one_mismatch_is_inconsistent() {
         // First feature is correct (hole on cylinder); second is mislabelled
-        // (fillet on cylinder). One bad feature poisons the whole verdict.
+        // (fillet on an analytic cylinder, no blend). One bad feature poisons
+        // the whole verdict.
         let f = vec![
             RecognizedFeature::ThroughHole {
                 diameter: 2.0,
@@ -605,9 +623,49 @@ mod consistency_tests {
             },
         ];
         assert_eq!(
-            check_eyes_consistent(
+            check(
                 &live(&[1, 2, 4]),
                 &surfaces(&[(2, SurfaceType::Cylinder), (4, SurfaceType::Cylinder)]),
+                &f
+            ),
+            EyesVerdict::Inconsistent
+        );
+    }
+
+    /// A constant-radius fillet on a STRAIGHT edge is a cylindrical blend
+    /// surface (it reports `SurfaceType::Cylinder`): consistent, because the
+    /// face IS a blend.
+    #[test]
+    fn fillet_on_a_straight_edge_blend_is_consistent() {
+        let f = vec![RecognizedFeature::Fillet {
+            radius: 3.0,
+            face_ids: vec![4],
+        }];
+        assert_eq!(
+            check_eyes_consistent(
+                &live(&[1, 4]),
+                &surfaces(&[(4, SurfaceType::Cylinder)]),
+                &live(&[4]),
+                &f
+            ),
+            EyesVerdict::Consistent
+        );
+    }
+
+    /// A hole is an analytic cylinder wall; a hole recognised on a BLEND
+    /// surface is mislabelled.
+    #[test]
+    fn hole_on_a_blend_surface_is_inconsistent() {
+        let f = vec![RecognizedFeature::ThroughHole {
+            diameter: 6.0,
+            axis: [0.0, 0.0, 1.0],
+            face_id: 4,
+        }];
+        assert_eq!(
+            check_eyes_consistent(
+                &live(&[1, 4]),
+                &surfaces(&[(4, SurfaceType::Cylinder)]),
+                &live(&[4]),
                 &f
             ),
             EyesVerdict::Inconsistent
