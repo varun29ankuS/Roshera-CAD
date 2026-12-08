@@ -93,6 +93,7 @@ mod ontology;
 mod op_speed_gate_tests;
 #[cfg(test)]
 mod open_snapshot_tests;
+mod part_identity;
 mod part_mgr;
 mod policy;
 #[cfg(test)]
@@ -11706,6 +11707,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             "/api/timeline/rebuild-certificate/{branch_id}",
             get(crate::handlers::timeline::get_rebuild_certificate),
+        )
+        // The Map's "Rebuild & certify": the recipe replayed into a fresh
+        // model and measured part by part against the live model.
+        .route(
+            "/api/timeline/rebuild-check/{branch_id}",
+            post(crate::handlers::timeline::post_rebuild_check),
         )
         // The timeline's rows: the applied history grouped into engineering
         // features (chapters), each with its verdict, author and intent.

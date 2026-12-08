@@ -837,6 +837,7 @@ fn describe_operation(method: &Method, path: &str, body: Option<&Value>) -> Opti
         ["timeline", "dependency-graph", _] if get => "dependency-graph query",
         ["timeline", "material-change", _] if get => "material change query",
         ["timeline", "rebuild-certificate", _] if get => "rebuild certificate",
+        ["timeline", "rebuild-check", _] if post => "rebuild check",
         ["branches"] if post => "create branch",
         ["branches"] if get => "list branches",
         ["branches", "active"] if post => "switch active branch",

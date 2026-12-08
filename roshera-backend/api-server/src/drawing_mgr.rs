@@ -315,7 +315,7 @@ impl DrawingManager {
     }
 
     /// The solids the registered sheets draw (each sheet's first view's
-    /// part), each with its owner model's scope (`guidance::scope_of`):
+    /// part), each with its owner model's scope (`part_identity::scope_of`):
     /// whether a part has a sheet, for the guidance rulebook -- solid ids are
     /// per model, so a sheet of one model never stands for a part of
     /// another. The handles are collected first, so no map shard is held
@@ -329,7 +329,7 @@ impl DrawingManager {
         let mut out = std::collections::BTreeSet::new();
         for (owner, h) in handles {
             if let Some(s) = crate::guidance::solid_of_sheet(&*h.read().await) {
-                out.insert((crate::guidance::scope_of(&owner), s));
+                out.insert((crate::part_identity::scope_of(&owner), s));
             }
         }
         out

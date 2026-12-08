@@ -7,6 +7,7 @@ use axum::{
     response::Json,
 };
 use geometry_engine::operations::recorder::OperationRecorder;
+use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use serde::{Deserialize, Serialize};
 use session_manager::{BroadcastMessage, PrincipalKind};
@@ -2802,6 +2803,23 @@ fn generic_parameters(op: &Operation) -> Option<&serde_json::Value> {
     }
 }
 
+/// The parameters of `op` a mould or a name binding may aim at: a generic
+/// step's, except a part-graph target event's. A target's sizes are
+/// requirements -- changed by an amendment with its reason -- and replay
+/// applies target events as no-ops, so a mould of one would be recorded and
+/// answered "applied" while changing nothing. The same rule
+/// `timeline_engine::dimension_drive::editable_parameters` offers sizes by.
+fn mouldable_parameters(op: &Operation) -> Option<&serde_json::Value> {
+    match op {
+        Operation::Generic { command_type, .. }
+            if timeline_engine::is_part_graph_kind(command_type) =>
+        {
+            None
+        }
+        other => generic_parameters(other),
+    }
+}
+
 /// Tessellate the solids of a rebuilt model into compact summaries.
 fn summarize_solids(model: &BRepModel) -> Vec<MouldObjectSummary> {
     let tess = geometry_engine::tessellation::TessellationParams::default();
@@ -3055,7 +3073,7 @@ pub async fn mould_parameter(
             })),
         ));
     };
-    let params_ok = generic_parameters(&target.operation)
+    let params_ok = mouldable_parameters(&target.operation)
         .map(|p| params_have_numeric(p, &parameter))
         .unwrap_or(false);
     if !params_ok {
@@ -3120,7 +3138,7 @@ pub async fn mould_parameter(
                 })),
             ));
         };
-        let numeric = generic_parameters(&link_event.operation)
+        let numeric = mouldable_parameters(&link_event.operation)
             .map(|p| params_have_numeric(p, &link.parameter))
             .unwrap_or(false);
         if !numeric {
@@ -3554,6 +3572,17 @@ pub async fn suppress_feature(
                 return Ok(refuse(
                     "NotAFeature",
                     format!("step {seq} is an edit, not a feature step"),
+                ));
+            }
+            // A part-graph target event is a requirement: it changes only by
+            // an amendment with its reason, never by a delete.
+            if timeline_engine::is_part_graph_kind(command_type) {
+                return Ok(refuse(
+                    "NotAFeature",
+                    format!(
+                        "step {seq} states the part's target, not a feature step; \
+                         a target changes by an amendment with its reason"
+                    ),
                 ));
             }
         }
@@ -4110,6 +4139,347 @@ pub async fn get_rebuild_certificate(
     Ok(Json(cert))
 }
 
+/// Relative difference in volume or area beyond which the live part and its
+/// rebuild are said to differ.
+const REBUILD_CHECK_RELATIVE_TOLERANCE: f64 = 1e-9;
+/// Absolute difference (mm) in a bounding-box coordinate beyond which the live
+/// part and its rebuild are said to differ.
+const REBUILD_CHECK_ABSOLUTE_TOLERANCE_MM: f64 = 1e-9;
+
+/// One part measured for [`post_rebuild_check`]: exact volume and area, the
+/// world bounding box, its topology counts, and its soundness certificate's
+/// verdict. A value the kernel could not measure is `None`, never a guess.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PartMeasure {
+    pub volume: Option<f64>,
+    pub area: Option<f64>,
+    pub bbox_min: Option<[f64; 3]>,
+    pub bbox_max: Option<[f64; 3]>,
+    pub faces: usize,
+    pub edges: usize,
+    pub vertices: usize,
+    pub sound: bool,
+}
+
+/// One part of a [`RebuildCheck`]: the live part and its rebuild measured
+/// side by side, and every difference in words. `live` is `None` for a part
+/// only the rebuild has; `rebuilt` is `None` for a part the recipe does not
+/// rebuild.
+#[derive(Debug, Clone, Serialize)]
+pub struct PartRebuild {
+    pub name: String,
+    pub live: Option<PartMeasure>,
+    pub rebuilt: Option<PartMeasure>,
+    pub differences: Vec<String>,
+}
+
+/// `POST /api/timeline/rebuild-check/{branch}`: the answer to the Map's
+/// "can it be used to rebuild the part" (`roshera-app/src/lib/feature-graph.ts`
+/// `RebuildCheck`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RebuildCheck {
+    /// Every part matched and no step of the recipe failed to rebuild.
+    pub identical: bool,
+    pub parts: Vec<PartRebuild>,
+    /// Steps the replay rebuilt.
+    pub steps_replayed: u64,
+    /// Steps that did not take part: set aside when the document was opened
+    /// (durability quarantine), or failed to rebuild now.
+    pub steps_set_aside: u64,
+    pub elapsed_ms: u64,
+}
+
+/// `(steps_total, set_aside_at_open)` of a branch whose applied history has
+/// `applied` steps: the steps the durability boot set aside when it opened
+/// the document (only the main branch is served at boot) are counted in the
+/// total and as set aside. Shared by the Map's summary and the rebuild check,
+/// so the two never disagree.
+async fn steps_set_aside_at_open(
+    state: &AppState,
+    branch_id: BranchId,
+    applied: u64,
+) -> (u64, u64) {
+    match &*state.durability_status.read().await {
+        crate::durability::DurabilityStatus::Quarantined {
+            events_served,
+            events_total,
+            ..
+        } if branch_id == BranchId::main() => {
+            let total = (*events_total as u64).max(applied);
+            (total, total.saturating_sub(*events_served as u64))
+        }
+        _ => (applied, 0),
+    }
+}
+
+/// Measure `solid` of `model` for the rebuild check. Volume and area first
+/// (installing their cache clears a cached certificate), then the soundness
+/// certificate.
+fn measure_part(model: &mut BRepModel, solid: SolidId) -> PartMeasure {
+    let volume = model.calculate_solid_volume(solid);
+    let area = model.calculate_solid_surface_area(solid);
+    let bbox = model.solid_world_bbox(solid);
+    let tally = {
+        let shared: &BRepModel = model;
+        shared
+            .solids
+            .get(solid)
+            .map(|s| geometry_engine::primitives::validation::euler_tally(shared, s))
+            .unwrap_or_default()
+    };
+    let sound = model.certify_solid(solid).is_sound();
+    PartMeasure {
+        volume,
+        area,
+        bbox_min: bbox.map(|b| [b.min.x, b.min.y, b.min.z]),
+        bbox_max: bbox.map(|b| [b.max.x, b.max.y, b.max.z]),
+        faces: tally.faces,
+        edges: tally.edges,
+        vertices: tally.vertices,
+        sound,
+    }
+}
+
+/// Pair each live solid with the solid its recipe rebuilds. By PERSISTENT id
+/// first: a solid's persistent id is seeded from the event that created it
+/// and kept by a boolean, so it names the same part in the live model and in
+/// any replay of its history -- also after a restart, when the live model is
+/// itself a replay and its solid ids are no longer the recorded ones. A solid
+/// with no persistent id on either side is paired through the replay's
+/// recorded -> rebuilt id remap. What is left unpaired on either side is a
+/// part only that side has.
+fn pair_rebuilt_parts(
+    live: &BRepModel,
+    rebuilt: &BRepModel,
+    id_remap: &std::collections::HashMap<u64, u64>,
+) -> Vec<(Option<SolidId>, Option<SolidId>)> {
+    let mut live_ids: Vec<SolidId> = live.solids.iter().map(|(id, _)| id).collect();
+    live_ids.sort_unstable();
+    let mut taken: std::collections::HashSet<SolidId> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for l in live_ids {
+        let partner = match live.solid_pid(l) {
+            Some(pid) => rebuilt.solid_by_pid(pid),
+            None => {
+                let r = id_remap.get(&u64::from(l)).copied().unwrap_or(u64::from(l));
+                u32::try_from(r)
+                    .ok()
+                    .filter(|r| rebuilt.solids.get(*r).is_some() && rebuilt.solid_pid(*r).is_none())
+            }
+        }
+        .filter(|r| !taken.contains(r));
+        if let Some(r) = partner {
+            taken.insert(r);
+        }
+        pairs.push((Some(l), partner));
+    }
+    let mut leftover: Vec<SolidId> = rebuilt
+        .solids
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| !taken.contains(id))
+        .collect();
+    leftover.sort_unstable();
+    pairs.extend(leftover.into_iter().map(|r| (None, Some(r))));
+    pairs
+}
+
+/// A length or volume as a person reads it: up to four decimals, no
+/// trailing zeros past the first.
+fn rebuild_number(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0');
+    if s.ends_with('.') {
+        format!("{s}0")
+    } else {
+        s.to_string()
+    }
+}
+
+fn rebuild_point(p: [f64; 3]) -> String {
+    format!(
+        "({}, {}, {})",
+        rebuild_number(p[0]),
+        rebuild_number(p[1]),
+        rebuild_number(p[2])
+    )
+}
+
+/// Every way `rebuilt` differs from `live`, in words ("volume 1000.0 →
+/// 999.0"). Volume and area differ beyond
+/// [`REBUILD_CHECK_RELATIVE_TOLERANCE`], a box coordinate beyond
+/// [`REBUILD_CHECK_ABSOLUTE_TOLERANCE_MM`]; counts and soundness must match
+/// exactly.
+fn rebuild_differences(live: &PartMeasure, rebuilt: &PartMeasure) -> Vec<String> {
+    let mut out = Vec::new();
+    for (what, a, b) in [
+        ("volume", live.volume, rebuilt.volume),
+        ("area", live.area, rebuilt.area),
+    ] {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let scale = a.abs().max(b.abs());
+                if (a - b).abs() > REBUILD_CHECK_RELATIVE_TOLERANCE * scale {
+                    out.push(format!(
+                        "{what} {} → {}",
+                        rebuild_number(a),
+                        rebuild_number(b)
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                out.push(format!("{what} could not be measured on the rebuilt part"))
+            }
+            (None, Some(_)) => out.push(format!("{what} could not be measured on the live part")),
+            (None, None) => out.push(format!("{what} could not be measured on either part")),
+        }
+    }
+    for (what, a, b) in [
+        ("bounding box min", live.bbox_min, rebuilt.bbox_min),
+        ("bounding box max", live.bbox_max, rebuilt.bbox_max),
+    ] {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                if a.iter()
+                    .zip(&b)
+                    .any(|(x, y)| (x - y).abs() > REBUILD_CHECK_ABSOLUTE_TOLERANCE_MM)
+                {
+                    out.push(format!(
+                        "{what} {} → {}",
+                        rebuild_point(a),
+                        rebuild_point(b)
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => out.push(format!("{what} is known on one part only")),
+        }
+    }
+    for (what, a, b) in [
+        ("faces", live.faces, rebuilt.faces),
+        ("edges", live.edges, rebuilt.edges),
+        ("vertices", live.vertices, rebuilt.vertices),
+    ] {
+        if a != b {
+            out.push(format!("{what} {a} → {b}"));
+        }
+    }
+    if live.sound != rebuilt.sound {
+        let word = |s: bool| if s { "sound" } else { "unsound" };
+        out.push(format!("{} → {}", word(live.sound), word(rebuilt.sound)));
+    }
+    out
+}
+
+/// `POST /api/timeline/rebuild-check/{branch_id}` -- the Map's "Rebuild &
+/// certify" (spec P6; the app called this route before the server had it).
+///
+/// Replays the branch's applied history into a fresh model (through the frame
+/// cache, the same replay the rebuild certificate makes), measures every part
+/// of the live model and of the rebuild -- exact volume and area, bounding
+/// box, faces / edges / vertices, soundness -- pairs them by persistent id,
+/// and names every difference in words. `identical` only when every part
+/// matches and no step failed to rebuild. Mutates nothing.
+///
+/// The live model holds the RECORDING branch's part; another branch's
+/// history would be compared with a part it does not describe, so it is
+/// refused, typed (`branch_replay_refused`, 409).
+pub async fn post_rebuild_check(
+    State(state): State<AppState>,
+    Path(branch_id): Path<String>,
+) -> Result<Json<RebuildCheck>, ApiError> {
+    let started = std::time::Instant::now();
+    let _ = state.timeline_recorder.settle().await;
+    let reference = branch_id;
+    let branch_id = resolve_branch_ref_typed(&reference)?;
+    let recording = state.timeline_recorder.branch_id();
+    if branch_id != recording {
+        return Err(branch_replay_refused(
+            branch_id,
+            None,
+            "not_the_live_branch",
+            "the live model holds the recording branch's part, so this branch's rebuild has \
+             nothing to be compared with; switch to the branch first",
+            recording,
+        ));
+    }
+    let events = applied_events(&state, &branch_id)
+        .await
+        .map_err(|_| branch_has_no_history(&reference))?;
+    let applied = events.len() as u64;
+    let (_, quarantined) = steps_set_aside_at_open(&state, branch_id, applied).await;
+
+    // A copy of the live model, taken under the read lock and measured off
+    // it: measuring installs caches, which must not touch the live part.
+    let live = {
+        let guard = state.model.read().await;
+        let mut copy = BRepModel::new();
+        geometry_engine::primitives::snapshot::ModelSnapshot::take(&guard).restore(&mut copy);
+        copy
+    };
+    let frames = state.frames.clone();
+    let (parts, replayed, broken) = tokio::task::spawn_blocking(move || {
+        let mut live = live;
+        let (mut rebuilt, cert, id_remap) =
+            timeline_engine::rebuild_certificate::certify_rebuild_with_frames_and_remap(
+                &events, None, &frames,
+            );
+        let replayed = cert
+            .verdicts
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.status,
+                    timeline_engine::FeatureStatus::Rebuilt
+                        | timeline_engine::FeatureStatus::Unaffected
+                )
+            })
+            .count() as u64;
+        let broken = cert.verdicts.iter().filter(|v| v.status.is_break()).count() as u64;
+        let pairs = pair_rebuilt_parts(&live, &rebuilt, &id_remap);
+        let mut parts = Vec::with_capacity(pairs.len());
+        for (n, (l, r)) in pairs.into_iter().enumerate() {
+            let name = l
+                .and_then(|id| live.solids.get(id).and_then(|s| s.name.clone()))
+                .or_else(|| r.and_then(|id| rebuilt.solids.get(id).and_then(|s| s.name.clone())))
+                .unwrap_or_else(|| format!("Part {}", n + 1));
+            let live_measure = l.map(|id| measure_part(&mut live, id));
+            let rebuilt_measure = r.map(|id| measure_part(&mut rebuilt, id));
+            let differences = match (&live_measure, &rebuilt_measure) {
+                (Some(a), Some(b)) => rebuild_differences(a, b),
+                (Some(_), None) => vec!["the recipe does not rebuild this part".to_string()],
+                (None, Some(_)) => {
+                    vec!["the recipe rebuilds a part the live model does not have".to_string()]
+                }
+                (None, None) => Vec::new(),
+            };
+            parts.push(PartRebuild {
+                name,
+                live: live_measure,
+                rebuilt: rebuilt_measure,
+                differences,
+            });
+        }
+        (parts, replayed, broken)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("the rebuild check could not run: {e}"),
+        )
+    })?;
+
+    let identical = broken == 0 && parts.iter().all(|p| p.differences.is_empty());
+    Ok(Json(RebuildCheck {
+        identical,
+        parts,
+        steps_replayed: replayed,
+        steps_set_aside: quarantined + broken,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }))
+}
+
 /// `GET /api/timeline/chapters/{branch_id}` — the timeline's rows: the
 /// branch's APPLIED history (an undone tail is not part of the part) grouped
 /// into engineering features by [`timeline_engine::chapters::chapters`], the
@@ -4374,18 +4744,16 @@ pub async fn get_feature_graph(
             steps_sound += f["events"].as_array().map_or(0, |e| e.len() as u64);
         }
     }
-    let applied = events.len() as u64;
-    let (steps_total, set_aside) = match &*state.durability_status.read().await {
-        crate::durability::DurabilityStatus::Quarantined {
-            events_served,
-            events_total,
-            ..
-        } if branch_id == BranchId::main() => {
-            let total = (*events_total as u64).max(applied);
-            (total, total.saturating_sub(*events_served as u64))
-        }
-        _ => (applied, 0),
-    };
+    // Modelling steps only: a part-graph target event is in no chapter, so it
+    // is not a step the Map counts as rebuildable or not.
+    let applied = events
+        .iter()
+        .filter(|e| {
+            !matches!(&e.operation, Operation::Generic { command_type, .. }
+                if timeline_engine::is_part_graph_kind(command_type))
+        })
+        .count() as u64;
+    let (steps_total, set_aside) = steps_set_aside_at_open(&state, branch_id, applied).await;
     let served = serde_json::json!({
         "branch": branch_id.to_string(),
         "features": features,
@@ -5038,7 +5406,7 @@ pub async fn bind_parameter_name(
                 })),
             ));
         };
-        let ok = generic_parameters(&target.operation)
+        let ok = mouldable_parameters(&target.operation)
             .map(|p| params_have_numeric(p, &request.parameter))
             .unwrap_or(false);
         (target.sequence_number, ok)

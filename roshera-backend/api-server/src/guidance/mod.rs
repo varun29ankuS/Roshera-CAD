@@ -54,6 +54,7 @@ use geometry_engine::tessellation::TessellationParams;
 
 use crate::audit_log::{AuditEntry, AuditLog};
 use crate::error_catalog::{ApiError, ErrorCode};
+use crate::part_identity::{part_key, scope_of};
 use crate::part_mgr::ModelKey;
 use crate::AppState;
 
@@ -86,26 +87,6 @@ pub(crate) const PROCESS_TAGS: &[&str] = &[
     "fdm",
     "injection_molding",
 ];
-
-/// The scope of a model: its document (`doc:<id>`) or its part document
-/// (`part:<uuid>`). Two models never share a scope, so their solids never
-/// share a part key.
-pub(crate) fn scope_of(key: &ModelKey) -> String {
-    match key {
-        ModelKey::Part { id } => format!("part:{id}"),
-        ModelKey::Legacy { document_id } => format!("doc:{document_id}"),
-    }
-}
-
-/// The part key of `solid` in `model` (of scope `scope`): `<scope>/pid:<hex>`
-/// by the solid's persistent id, or `<scope>/solid:<id>` for a solid without
-/// one (not stable across a replay). See the module documentation.
-pub(crate) fn part_key(scope: &str, model: &BRepModel, solid: u32) -> String {
-    match model.solid_pid(solid) {
-        Some(pid) => format!("{scope}/pid:{:032x}", pid.0),
-        None => format!("{scope}/solid:{solid}"),
-    }
-}
 
 /// [`part_key`] of `solid` in the model `handle` (scope of `model_key`).
 pub(crate) async fn part_key_of(

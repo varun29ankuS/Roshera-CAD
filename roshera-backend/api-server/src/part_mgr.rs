@@ -485,7 +485,7 @@ impl axum::extract::FromRequestParts<AppState> for ActiveModel {
 /// The guidance routes and the looks (`render_part`, `part_section`,
 /// `scene_orbit`) use it for the same reason: a part's evidence is keyed by
 /// the model's scope with the solid's persistent id
-/// (`guidance::part_key`), so the scope must come from the resolution that
+/// (`part_identity::part_key`), so the scope must come from the resolution that
 /// gave the model.
 #[derive(Clone)]
 pub struct ActiveModelKeyed(pub Arc<RwLock<BRepModel>>, pub ModelKey);

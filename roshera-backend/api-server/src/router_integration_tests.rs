@@ -6955,6 +6955,184 @@ async fn material_change_between_two_steps_finds_the_drilled_hole() {
     }
 }
 
+/// A 20 x 20 x 10 block with a 6 mm through hole, built through the live
+/// geometry routes (recorded onto `main`).
+async fn seed_drilled_block_for_rebuild_check(state: &AppState) {
+    let (bs, bbody) = dispatch(
+        state,
+        json_post(
+            "/api/geometry/box",
+            json!({"width": 20.0, "depth": 20.0, "height": 10.0}),
+        ),
+    )
+    .await;
+    assert_eq!(bs, StatusCode::OK, "box create must 200; body = {bbody}");
+    let block = bbody["object"]["id"].as_str().expect("box id").to_string();
+    let (cs, cbody) = dispatch(
+        state,
+        json_post(
+            "/api/geometry/cylinder",
+            json!({"center": [0.0, 0.0, -6.0], "axis": [0.0, 0.0, 1.0], "radius": 3.0, "height": 22.0}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        cs,
+        StatusCode::OK,
+        "cylinder create must 200; body = {cbody}"
+    );
+    let drill = cbody["object"]["id"].as_str().expect("cyl id").to_string();
+    let (os, obody) = dispatch(
+        state,
+        json_post(
+            "/api/geometry/boolean",
+            json!({"operation": "difference", "object_a": block, "object_b": drill}),
+        ),
+    )
+    .await;
+    assert_eq!(os, StatusCode::OK, "boolean must 200; body = {obody}");
+}
+
+/// RED→GREEN (P6, 2026-12-08) — the Map's "Rebuild & certify" calls
+/// `POST /api/timeline/rebuild-check/{branch}`, which the server never
+/// mounted (the app got a 404). The recipe of a drilled block, replayed into
+/// a fresh model, measures the same as the live part: one part, no
+/// difference, the same exact volume.
+#[tokio::test]
+async fn rebuild_check_of_a_box_and_hole_is_identical() {
+    let state = make_test_state().await;
+    seed_drilled_block_for_rebuild_check(&state).await;
+    let _ = state.timeline_recorder.settle().await;
+    {
+        // The pairing this test exercises is the persistent-id one, which
+        // holds after a restart too (not the recorded-id remap).
+        let model = state.model.read().await;
+        let solids: Vec<u32> = model.solids.iter().map(|(id, _)| id).collect();
+        assert_eq!(solids.len(), 1, "one live solid after the cut");
+        assert!(
+            model.solid_pid(solids[0]).is_some(),
+            "the drilled block carries a persistent id"
+        );
+    }
+
+    let (s, body) = dispatch(
+        &state,
+        json_post("/api/timeline/rebuild-check/main", json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "rebuild-check must 200; body = {body}");
+    assert_eq!(body["identical"], json!(true), "body = {body}");
+    let parts = body["parts"].as_array().cloned().unwrap_or_default();
+    assert_eq!(parts.len(), 1, "one part; body = {body}");
+    assert_eq!(
+        parts[0]["differences"].as_array().map(Vec::len),
+        Some(0),
+        "no difference; body = {body}"
+    );
+    assert!(
+        body["steps_replayed"].as_u64().unwrap_or(0) >= 2,
+        "the box, the drill and the cut replayed; body = {body}"
+    );
+    let live = parts[0]["live"]["volume"].as_f64().expect("live volume");
+    let rebuilt = parts[0]["rebuilt"]["volume"]
+        .as_f64()
+        .expect("rebuilt volume");
+    assert!(
+        (live - rebuilt).abs() <= 1e-9 * live.abs(),
+        "live {live} vs rebuilt {rebuilt}; body = {body}"
+    );
+    // The hole really is in it: the block's volume less the drill's.
+    let block = 20.0 * 20.0 * 10.0;
+    assert!(
+        live < block - 200.0,
+        "the hole must be cut ({live}); body = {body}"
+    );
+    assert_eq!(parts[0]["live"]["sound"], json!(true), "body = {body}");
+}
+
+/// The live part moved by 1 mm with nothing recorded is no longer what its
+/// recipe rebuilds: the check says it differs and names the box.
+#[tokio::test]
+async fn rebuild_check_reports_a_difference() {
+    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
+    let state = make_test_state().await;
+    seed_drilled_block_for_rebuild_check(&state).await;
+    let _ = state.timeline_recorder.settle().await;
+    {
+        let mut model = state.model.write().await;
+        let solids: Vec<u32> = model.solids.iter().map(|(id, _)| id).collect();
+        assert_eq!(solids.len(), 1, "one live solid after the cut");
+        let recorder = model.attach_recorder(None);
+        transform_solid(
+            &mut model,
+            solids[0],
+            geometry_engine::math::Matrix4::from_translation(&Vector3::new(1.0, 0.0, 0.0)),
+            TransformOptions::default(),
+        )
+        .expect("an unrecorded 1 mm move must apply");
+        model.attach_recorder(recorder);
+    }
+
+    let (s, body) = dispatch(
+        &state,
+        json_post("/api/timeline/rebuild-check/main", json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "rebuild-check must 200; body = {body}");
+    assert_eq!(body["identical"], json!(false), "body = {body}");
+    let differences: Vec<String> = body["parts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|p| p["differences"].as_array().cloned().unwrap_or_default())
+        .filter_map(|d| d.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        differences.iter().any(|d| d.contains("box")),
+        "the bounding box must be named; differences = {differences:?}"
+    );
+    assert!(
+        !differences.iter().any(|d| d.contains("volume")),
+        "a move keeps the volume; differences = {differences:?}"
+    );
+}
+
+/// The live model is the RECORDING branch's part: a rebuild check of another
+/// branch would compare two different histories, so it is refused, typed.
+#[tokio::test]
+async fn rebuild_check_of_a_branch_the_live_model_is_not_on_is_refused() {
+    let state = make_test_state().await;
+    seed_drilled_block_for_rebuild_check(&state).await;
+    let _ = state.timeline_recorder.settle().await;
+    let (bs, bbody) = dispatch(
+        &state,
+        json_post("/api/branches", json!({"name": "rebuild-check-side"})),
+    )
+    .await;
+    assert_eq!(
+        bs,
+        StatusCode::OK,
+        "branch create must succeed; body = {bbody}"
+    );
+    let side = bbody["id"]
+        .as_str()
+        .expect("the new branch's id")
+        .to_string();
+
+    let (s, body) = dispatch(
+        &state,
+        json_post(&format!("/api/timeline/rebuild-check/{side}"), json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "body = {body}");
+    assert_eq!(
+        body["error_code"].as_str(),
+        Some("branch_replay_refused"),
+        "body = {body}"
+    );
+}
+
 /// RED→GREEN (2026-11-24) — the dependency graph covers the WHOLE branch. The
 /// handler read only the first 100 events (`Some(100)`), silently: on a longer
 /// history every later feature, and every edge into it, was missing, and a
@@ -13054,6 +13232,153 @@ async fn deleting_the_base_under_a_hole_is_refused() {
         after["chapters"].as_array().map(Vec::len),
         Some(before),
         "nothing appended"
+    );
+}
+
+/// Record a `target.declare` on the live branch, as the part-graph declare
+/// route records it, and return its sequence once it has landed.
+async fn record_a_target_declare(state: &AppState) -> u64 {
+    use geometry_engine::operations::recorder::{OperationRecorder as _, RecordedOperation};
+    state
+        .timeline_recorder
+        .record(
+            RecordedOperation::new(timeline_engine::TARGET_DECLARE).with_parameters(json!({
+                "graph": {"kind": "part", "key": "doc:test/pid:000000000000000000000000000000aa"},
+                "nodes": [],
+                "datums": ["A"],
+            })),
+        )
+        .expect("the declare must record");
+    let _ = state.timeline_recorder.settle().await;
+    let timeline = state.timeline.read().await;
+    timeline
+        .get_branch_events(&timeline_engine::BranchId::main(), None, None)
+        .expect("main has history")
+        .iter()
+        .find(|e| {
+            matches!(&e.operation, timeline_engine::Operation::Generic { command_type, .. }
+                if command_type == timeline_engine::TARGET_DECLARE)
+        })
+        .map(|e| e.sequence_number)
+        .expect("the declare is on main")
+}
+
+/// A part-graph target event states a requirement; it is not a step that
+/// models the part, so deleting it as a feature is refused: a requirement
+/// changes only by an amendment, with its reason (spec anti-goal: never move
+/// the goalposts).
+#[tokio::test]
+async fn deleting_a_target_event_is_refused_as_not_a_feature() {
+    let state = make_test_state().await;
+    seed_bored_box_live(&state).await;
+    let declare = record_a_target_declare(&state).await;
+    let (s, body) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/suppress",
+            json!({ "target_sequences": [declare] }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    assert_eq!(body["kind"], "NotAFeature", "{body}");
+}
+
+/// A target's sizes are requirements, not modelling parameters. A mould (or
+/// a name binding) aimed at a size inside a `target.declare` would be
+/// recorded and answered "applied" while replay -- which applies target
+/// events as no-ops -- and the target projection -- which reads the event as
+/// declared -- both ignore it: a success with no effect. It is refused, as
+/// any step without that dimension is.
+#[tokio::test]
+async fn a_mould_or_name_aimed_at_a_target_size_is_refused() {
+    let state = make_test_state().await;
+    seed_bored_box_live(&state).await;
+    use geometry_engine::operations::recorder::{OperationRecorder as _, RecordedOperation};
+    state
+        .timeline_recorder
+        .record(
+            RecordedOperation::new(timeline_engine::TARGET_DECLARE).with_parameters(json!({
+                "graph": {"kind": "part", "key": "doc:test/pid:000000000000000000000000000000aa"},
+                "nodes": [{
+                    "id": "T1", "name": "Base plate",
+                    "kind": {"kind": "body", "form": "prismatic"},
+                    "parameters": {"length": {
+                        "tol": {"nominal": 60.0, "bound": {"PlusMinus": {"plus": 0.1, "minus": 0.1}}},
+                        "unit": "millimetre"
+                    }},
+                    "placement": [], "relations": [], "requirements": [],
+                    "intent": {"text": "stock", "source": {"kind": "design_rationale"}}
+                }],
+                "datums": [],
+            })),
+        )
+        .expect("the declare must record");
+    let _ = state.timeline_recorder.settle().await;
+    let declare_id = {
+        let timeline = state.timeline.read().await;
+        timeline
+            .get_branch_events(&timeline_engine::BranchId::main(), None, None)
+            .expect("main has history")
+            .iter()
+            .find(|e| {
+                matches!(&e.operation, timeline_engine::Operation::Generic { command_type, .. }
+                    if command_type == timeline_engine::TARGET_DECLARE)
+            })
+            .map(|e| e.id.0.to_string())
+            .expect("the declare is on main")
+    };
+
+    let (s, body) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/mould",
+            json!({
+                "branch_id": "main",
+                "target_event_id": declare_id,
+                "parameter": "nominal",
+                "value": 80.0,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    assert_eq!(body["kind"], "UnknownParameter", "{body}");
+
+    let (s, body) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/parameter-name",
+            json!({
+                "branch_id": "main",
+                "target_event_id": declare_id,
+                "parameter": "nominal",
+                "name": "plate_length",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    assert_eq!(body["kind"], "UnknownParameter", "{body}");
+}
+
+/// The Map's "rebuilds ✓ N/M steps": a target event is no modelling step,
+/// so it is in neither count -- a part with a target still reads N/N.
+#[tokio::test]
+async fn the_map_counts_no_target_event_as_a_step() {
+    let state = make_test_state().await;
+    seed_bored_box_live(&state).await;
+    let _ = record_a_target_declare(&state).await;
+    let (s, body) = dispatch(&state, json_get("/api/timeline/feature-graph/main")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let summary = &body["summary"];
+    assert!(
+        summary["steps_rebuildable"].as_u64().unwrap_or(0) >= 3,
+        "{summary}"
+    );
+    assert_eq!(
+        summary["steps_rebuildable"], summary["steps_total"],
+        "every modelling step rebuilds: {summary}"
     );
 }
 
