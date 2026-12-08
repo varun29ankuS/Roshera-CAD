@@ -110,7 +110,12 @@
 {"type":"Tool","data":{"name":"part_coverage","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"part_distance","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"part_features","bench":"analysis","effects":"read"}}
+{"type":"Tool","data":{"name":"part_graph","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"part_node_begin","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"part_node_complete","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"part_rename","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"part_target_amend","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"part_target_declare","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"plane_from_face","bench":"sketch","effects":"read"}}
 {"type":"Tool","data":{"name":"point_query","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"propose_labels","bench":"labels","effects":"additive"}}

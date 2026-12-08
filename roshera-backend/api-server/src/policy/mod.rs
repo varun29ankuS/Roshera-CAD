@@ -87,6 +87,10 @@ const POLICY_FILES: &[(&str, &str)] = &[
         "policies/standards/dimension_once.cedar",
         include_str!("policies/standards/dimension_once.cedar"),
     ),
+    (
+        "policies/part_graph.cedar",
+        include_str!("policies/part_graph.cedar"),
+    ),
 ];
 
 /// The timeline facet a decision is recorded under.
@@ -343,6 +347,20 @@ pub enum DrawingAction {
     /// `POST /api/drawings/{id}/count` -- equal features counted or
     /// uncounted.
     CountDimensions,
+    /// `POST /api/part-graph/target/approve` -- a person approves a target.
+    ApproveTarget,
+    /// `POST /api/part-graph/target/waive` -- a person waives one node.
+    WaiveTargetNode,
+    /// A geometry call made for a node (`X-Roshera-Node`).
+    BuildTaggedNode,
+    /// `POST /api/part-graph/node/complete` -- a node's build ended.
+    CompleteTargetNode,
+    /// A geometry change made for no node (no `X-Roshera-Node`).
+    BuildUntaggedGeometry,
+    /// `POST /api/timeline/truncate`.
+    TruncateHistory,
+    /// `POST /api/timeline/clear`.
+    ClearHistory,
 }
 
 impl DrawingAction {
@@ -371,6 +389,13 @@ impl DrawingAction {
             DrawingAction::RestoreDimension => "restore_dimension",
             DrawingAction::RestyleDimensions => "restyle_dimensions",
             DrawingAction::CountDimensions => "count_dimensions",
+            DrawingAction::ApproveTarget => "approve_target",
+            DrawingAction::WaiveTargetNode => "waive_target_node",
+            DrawingAction::BuildTaggedNode => "build_tagged_node",
+            DrawingAction::CompleteTargetNode => "complete_target_node",
+            DrawingAction::BuildUntaggedGeometry => "build_untagged_geometry",
+            DrawingAction::TruncateHistory => "truncate_history",
+            DrawingAction::ClearHistory => "clear_history",
         }
     }
 
@@ -400,6 +425,13 @@ impl DrawingAction {
             DrawingAction::RestoreDimension,
             DrawingAction::RestyleDimensions,
             DrawingAction::CountDimensions,
+            DrawingAction::ApproveTarget,
+            DrawingAction::WaiveTargetNode,
+            DrawingAction::BuildTaggedNode,
+            DrawingAction::CompleteTargetNode,
+            DrawingAction::BuildUntaggedGeometry,
+            DrawingAction::TruncateHistory,
+            DrawingAction::ClearHistory,
         ]
         .into_iter()
         .find(|a| a.as_str() == name)
@@ -427,6 +459,10 @@ pub enum Resource {
         branch: String,
         steps: String,
     },
+    /// The target of one graph, as `<kind>/<key>` (`part/part:<uuid>`).
+    Target(String),
+    /// One branch's history, by its id.
+    History(String),
 }
 
 impl Resource {
@@ -441,6 +477,8 @@ impl Resource {
                 parameter,
             } => format!("Parameter::{branch}/{event}/{parameter}"),
             Resource::Feature { branch, steps } => format!("Feature::{branch}/{steps}"),
+            Resource::Target(graph) => format!("Target::{graph}"),
+            Resource::History(branch) => format!("History::{branch}"),
         }
     }
 
@@ -456,6 +494,8 @@ impl Resource {
             Resource::Feature { branch, steps } => {
                 entity_uid("Feature", &format!("{branch}/{steps}"))
             }
+            Resource::Target(graph) => entity_uid("Target", graph),
+            Resource::History(branch) => entity_uid("History", branch),
         }
     }
 }
@@ -508,6 +548,15 @@ pub struct ApprovalActFacts {
 /// for a person; no credential is no session.
 pub fn interactive(auth: Option<&AuthInfo>) -> bool {
     auth.is_some_and(|a| !a.is_api_key)
+}
+
+/// Whether a request comes from a person LOGGED IN: a verified login
+/// session's credential -- not an API key, and not the dev bypass credential
+/// every header-less caller gets under `ROSHERA_DEV_INSECURE`. The part
+/// graph's approvals and waivers need it (D7: login is on for them even when
+/// the rest of the server runs without it).
+pub fn logged_in(auth: Option<&AuthInfo>) -> bool {
+    auth.is_some_and(|a| !a.is_api_key && !crate::auth_middleware::is_dev_credential(a))
 }
 
 /// Whether four-eyes is on for this installation: `ROSHERA_FOUR_EYES` set
@@ -582,6 +631,27 @@ impl NewSheetFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TitleBlockFacts {
     pub sets_approval: bool,
+}
+
+/// The facts of a part-graph act (the schema's `PartGraphAct`): measured by
+/// the kernel (the target certificate), read from the event log (the target
+/// and its hash) and the audit log (the approval), never from the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PartGraphFacts {
+    /// A verified login session ([`logged_in`]).
+    pub logged_in: bool,
+    pub target_fully_defined: bool,
+    pub hash_is_current: bool,
+    pub target_approved_current: bool,
+    pub node_in_target: bool,
+    pub has_reason: bool,
+}
+
+/// The facts of a history rewrite (the schema's `HistoryRewrite`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HistoryFacts {
+    /// A `target.declare`, `target.amend` or `node.complete` would go.
+    pub drops_target_events: bool,
 }
 
 /// A rename or an approval: no facts beyond who and what.

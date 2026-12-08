@@ -6435,6 +6435,8 @@ pub enum TruncateModeDto {
 /// must obtain explicit user confirmation before issuing it.
 pub async fn truncate_history(
     State(state): State<AppState>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<TruncateHistoryRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
     let session_uuid = Uuid::parse_str(&request.session_id).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -6457,6 +6459,25 @@ pub async fn truncate_history(
         TruncateModeDto::FromHere => target_index,
         TruncateModeDto::AfterHere => target_index + 1,
     };
+
+    // Audit B3: a history rewrite is a person's act, and never drops a
+    // part's target (Cedar `part_graph.history_rewrite_needs_person`,
+    // `part_graph.history_keeps_target`). Decided before anything changes.
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    if let Err(refusal) = crate::part_graph::decide_history_rewrite(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::TruncateHistory,
+        &branch_id,
+        usize::try_from(cut_index).unwrap_or(usize::MAX),
+    )
+    .await
+    {
+        return Ok((
+            refusal.code.status(),
+            Json(serde_json::to_value(&refusal).unwrap_or_default()),
+        ));
+    }
 
     // Make sure the requesting session has a position planted before we
     // mutate the branch — otherwise the post-truncate replay step would
@@ -6595,6 +6616,8 @@ pub struct ClearHistoryRequest {
 /// irreversible — the frontend must confirm before issuing it.
 pub async fn clear_history(
     State(state): State<AppState>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ClearHistoryRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let session_uuid = Uuid::parse_str(&request.session_id).map_err(|_| {
@@ -6607,6 +6630,18 @@ pub async fn clear_history(
         Some(b) => resolve_branch_ref_typed(b)?,
         None => BranchId::main(),
     };
+
+    // Audit B3: as `truncate_history` -- a person's act that never drops a
+    // part's target.
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    crate::part_graph::decide_history_rewrite(
+        &state,
+        &principal,
+        crate::policy::DrawingAction::ClearHistory,
+        &branch_id,
+        0,
+    )
+    .await?;
 
     // Seed a session position before we mutate, so the post-clear replay
     // step doesn't 404 with `SessionNotFound`.

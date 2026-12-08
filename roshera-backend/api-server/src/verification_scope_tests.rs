@@ -353,8 +353,13 @@ async fn a_closed_intent_starts_the_next_one_clean() {
     .await;
 }
 
+/// An agent may not clear the history (Cedar
+/// `part_graph.history_rewrite_needs_person`, rules audit B3, 2026-12-08), so
+/// its clear wipes nothing and its unverified work is still owed. (An agent's
+/// own wipe -- deleting its parts -- still settles the tally; see the
+/// `DELETE /api/agent/parts` test.)
 #[tokio::test]
-async fn clearing_the_timeline_settles_the_tally() {
+async fn an_agents_clear_is_refused_and_the_tally_stands() {
     let state = make_test_state().await;
     agent_builds_box(&state, "s1").await;
     let (status, body) = dispatch(
@@ -369,14 +374,16 @@ async fn clearing_the_timeline_settles_the_tally() {
         ),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body = {body}");
     assert!(
-        status.is_success(),
-        "timeline clear must succeed; body = {body}"
+        body.to_string()
+            .contains("part_graph.history_rewrite_needs_person"),
+        "the refusal names its rule: {body}"
     );
-    assert_closes(
+    assert_refused(
         &state,
         as_agent(checkpoint("cover plate 40 x 30 x 3", false), "s1"),
-        "the work's ledger was wiped, so there is nothing left to verify",
+        "nothing was wiped, so the box is still unverified",
     )
     .await;
 }

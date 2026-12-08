@@ -1727,6 +1727,83 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "required": ["part_id", "topic", "value", "reason"]
             }),
         ),
+        // The part graph (part_graph.rs): the target a part must meet, node by
+        // node, and the graph measured against it. Approval and waiver are a
+        // person's, in the app -- never a tool (D7).
+        t(
+            "part_target_declare",
+            Core,
+            Experimental,
+            Curated,
+            "Declare what the part must be before building it: feature nodes with sizes, tolerances, placement, relations and intent; answers the target certificate and the hash a person approves.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "nodes": {"type": "array", "minItems": 1, "items": {"type": "object"}, "description": "the target nodes, ids T1, T2, ..."},
+                    "datums": {"type": "array", "items": {"type": "string"}, "description": "datum labels the nodes are placed from"},
+                    "solid_id": {"type": "integer", "description": "only outside a part document: the solid the target belongs to"}
+                },
+                "required": ["nodes"]
+            }),
+        ),
+        t(
+            "part_target_amend",
+            Core,
+            Experimental,
+            Curated,
+            "Amend one target node with the reason; it voids the approval until a person approves again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node": {"type": "object", "description": "the whole node, replacing (or adding) it"},
+                    "reason": {"type": "string", "minLength": 1, "description": "why the target changes"},
+                    "solid_id": {"type": "integer", "description": "only outside a part document"}
+                },
+                "required": ["node", "reason"]
+            }),
+        ),
+        t(
+            "part_node_begin",
+            Core,
+            Experimental,
+            Curated,
+            "Begin building a target node: every following call is made for it (X-Roshera-Node) until it is completed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node": {"type": "string", "minLength": 1, "description": "the node id, e.g. T2"}
+                },
+                "required": ["node"]
+            }),
+        ),
+        t(
+            "part_node_complete",
+            Core,
+            Experimental,
+            Curated,
+            "End a node's build: the kernel measures it against its target and answers the graph's delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node": {"type": "string", "minLength": 1, "description": "the node id"},
+                    "solid_id": {"type": "integer", "description": "only outside a part document"}
+                },
+                "required": ["node"]
+            }),
+        ),
+        t(
+            "part_graph",
+            Core,
+            Experimental,
+            Curated,
+            "The part graph: every target node with its status and measured checks, progress, what is ready, unplanned geometry, what is to do, and the graph hash.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "solid_id": {"type": "integer", "description": "only outside a part document"}
+                }
+            }),
+        ),
         // Agent hands (POST /api/drawings/{id}/layout, drawing_hands.rs): one
         // layout verb per tool, each recorded and undoable, refused when the
         // sheet would go unsound or stop stating a value, answered with the
@@ -2986,7 +3063,9 @@ mod tests {
         // 147 -> 150 (2026-12-04, agent guidance phase 1): guidance_status,
         // guidance_review, guidance_decide (GET /api/guidance/status,
         // /review, POST /api/guidance/decisions).
-        assert_eq!(tools.len(), 150, "expected 150 tools, got {}", tools.len());
+        // 150 -> 155 (2026-12-08, part graph): part_target_declare,
+        // part_target_amend, part_node_begin, part_node_complete, part_graph.
+        assert_eq!(tools.len(), 155, "expected 155 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3005,7 +3084,8 @@ mod tests {
             .unwrap_or_default();
         // 151 -> 159 (2026-12-03, drawing tools slice 2): 147 table rows.
         // 159 -> 162 (2026-12-04, agent guidance phase 1): 150 table rows.
-        assert_eq!(tools.len(), 162, "150 table rows + 12 assembly definitions");
+        // 162 -> 167 (2026-12-08, part graph): 155 table rows.
+        assert_eq!(tools.len(), 167, "155 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

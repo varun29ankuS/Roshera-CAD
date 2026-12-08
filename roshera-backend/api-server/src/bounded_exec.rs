@@ -81,8 +81,8 @@ use geometry_engine::primitives::snapshot::ModelSnapshot;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use timeline_engine::recorder_bridge::{
-    IntentContext, ACK_UNSOUND_OVERRIDE, AUTHOR_OVERRIDE, DOCUMENT_OVERRIDE, INTENT_OVERRIDE,
-    ORIGIN_OVERRIDE,
+    IntentContext, NodeContext, ACK_UNSOUND_OVERRIDE, AUTHOR_OVERRIDE, DOCUMENT_OVERRIDE,
+    INTENT_OVERRIDE, NODE_OVERRIDE, ORIGIN_OVERRIDE,
 };
 use timeline_engine::Author;
 use tokio::sync::RwLock;
@@ -123,6 +123,8 @@ struct RequestScopeOverrides {
     intent: Option<IntentContext>,
     origin: Option<Origin>,
     document: Option<String>,
+    /// The target node the request builds for (X-Roshera-Node).
+    node: Option<NodeContext>,
 }
 
 /// Snapshot the four provenance task-locals from whatever is live on the
@@ -137,6 +139,7 @@ fn snapshot_request_scope() -> RequestScopeOverrides {
         intent: INTENT_OVERRIDE.try_with(Clone::clone).ok(),
         origin: ORIGIN_OVERRIDE.try_with(|o| *o).ok(),
         document: DOCUMENT_OVERRIDE.try_with(Clone::clone).ok(),
+        node: NODE_OVERRIDE.try_with(Clone::clone).ok(),
     }
 }
 
@@ -176,11 +179,20 @@ fn with_request_scope<R>(overrides: RequestScopeOverrides, op: impl FnOnce() -> 
             None => with_origin(origin, document, op),
         }
     }
-    match overrides.author {
-        Some(a) => AUTHOR_OVERRIDE.sync_scope(a, || {
-            with_intent(overrides.intent, overrides.origin, overrides.document, op)
-        }),
-        None => with_intent(overrides.intent, overrides.origin, overrides.document, op),
+    let RequestScopeOverrides {
+        author,
+        intent,
+        origin,
+        document,
+        node,
+    } = overrides;
+    let with_author = move || match author {
+        Some(a) => AUTHOR_OVERRIDE.sync_scope(a, || with_intent(intent, origin, document, op)),
+        None => with_intent(intent, origin, document, op),
+    };
+    match node {
+        Some(n) => NODE_OVERRIDE.sync_scope(n, with_author),
+        None => with_author(),
     }
 }
 
@@ -812,6 +824,7 @@ mod tests {
                 intent: has_intent.then(|| test_intent.clone()),
                 origin: has_origin.then_some(test_origin),
                 document: has_document.then(|| test_document.clone()),
+                node: None,
             };
 
             with_request_scope(overrides, || {

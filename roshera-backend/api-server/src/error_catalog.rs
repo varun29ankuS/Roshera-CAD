@@ -548,6 +548,37 @@ pub enum ErrorCode {
     /// Non-retryable: the request does not become pending again.
     ApprovalRequestNotPending,
 
+    // ── Part graph ────────────────────────────────────────────────
+    /// A call made for a target node (`X-Roshera-Node`) on a target no
+    /// person has approved as it is now: never approved, or amended since
+    /// (the approval is bound to the target hash). Refused by the policy
+    /// `part_graph.build_needs_approved_target`; nothing was built. Mapped
+    /// to HTTP 409. Non-retryable until a person approves the target.
+    TargetNotApproved,
+    /// A call names a node the target does not have (`details.node`).
+    /// Refused by `part_graph.build_needs_known_node`; nothing was built or
+    /// recorded. Mapped to HTTP 404. Non-retryable.
+    UnknownTargetNode,
+    /// An approval of a target that is not fully defined: it leaves degrees
+    /// of freedom, or has issues (`details.freedoms`, `details.issues`, each
+    /// in words). Refused by `part_graph.approve_needs_fully_defined`.
+    /// Mapped to HTTP 422. Non-retryable: the target must be amended.
+    TargetUndefined,
+    /// An approval names a target hash that is not the target's hash now:
+    /// the target changed since the person looked (`details.current_hash`).
+    /// Refused by `part_graph.approve_needs_current_hash`. Mapped to HTTP
+    /// 409. Non-retryable with the same hash.
+    TargetChanged,
+    /// A target declare or amend the target's history cannot take: a node id
+    /// listed twice, an id the target already has (a change is an
+    /// amendment), or an amendment of a graph nothing declared. Nothing was
+    /// recorded. Mapped to HTTP 409. Non-retryable.
+    TargetDeclareRefused,
+    /// The request does not name one part a target can belong to: no part
+    /// document is pinned and no `solid_id` was given (`details.candidates`).
+    /// Mapped to HTTP 422. Non-retryable.
+    PartGraphScopeUnresolved,
+
     // ── Durability ────────────────────────────────────────────────
     /// A record whose whole purpose is to OUTLIVE the process — a named
     /// checkpoint, a branch — could not be written to durable storage,
@@ -638,7 +669,14 @@ impl ErrorCode {
             | ErrorCode::DrawingOwnerUnresolvable
             | ErrorCode::ViewPlacementRefused
             | ErrorCode::LayoutVerbRefused
-            | ErrorCode::ApprovalRequestNotPending => StatusCode::CONFLICT,
+            | ErrorCode::ApprovalRequestNotPending
+            | ErrorCode::TargetNotApproved
+            | ErrorCode::TargetChanged
+            | ErrorCode::TargetDeclareRefused => StatusCode::CONFLICT,
+            ErrorCode::TargetUndefined | ErrorCode::PartGraphScopeUnresolved => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            ErrorCode::UnknownTargetNode => StatusCode::NOT_FOUND,
             ErrorCode::IdempotencyBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
 
             // Well-formed request, semantically unacceptable value —
@@ -783,6 +821,14 @@ impl ErrorCode {
             // A request that does not exist, or is decided, stays so.
             | ErrorCode::ApprovalRequestNotFound
             | ErrorCode::ApprovalRequestNotPending
+            // The target, its approval and its nodes stay as they are until
+            // a person or an amendment changes them.
+            | ErrorCode::TargetNotApproved
+            | ErrorCode::UnknownTargetNode
+            | ErrorCode::TargetUndefined
+            | ErrorCode::TargetChanged
+            | ErrorCode::TargetDeclareRefused
+            | ErrorCode::PartGraphScopeUnresolved
             | ErrorCode::PermissionDenied
             | ErrorCode::MethodNotAllowed => false,
 
@@ -873,6 +919,12 @@ impl ErrorCode {
             ErrorCode::OntologyUnavailable => "ontology_unavailable",
             ErrorCode::ApprovalRequestNotFound => "approval_request_not_found",
             ErrorCode::ApprovalRequestNotPending => "approval_request_not_pending",
+            ErrorCode::TargetNotApproved => "target_not_approved",
+            ErrorCode::UnknownTargetNode => "unknown_target_node",
+            ErrorCode::TargetUndefined => "target_undefined",
+            ErrorCode::TargetChanged => "target_changed",
+            ErrorCode::TargetDeclareRefused => "target_declare_refused",
+            ErrorCode::PartGraphScopeUnresolved => "part_graph_scope_unresolved",
             ErrorCode::DurabilityPersistFailed => "durability_persist_failed",
             ErrorCode::RecordingFailed => "recording_failed",
             ErrorCode::Internal => "internal_error",
@@ -941,6 +993,12 @@ impl ErrorCode {
             ErrorCode::OntologyUnavailable,
             ErrorCode::ApprovalRequestNotFound,
             ErrorCode::ApprovalRequestNotPending,
+            ErrorCode::TargetNotApproved,
+            ErrorCode::UnknownTargetNode,
+            ErrorCode::TargetUndefined,
+            ErrorCode::TargetChanged,
+            ErrorCode::TargetDeclareRefused,
+            ErrorCode::PartGraphScopeUnresolved,
             ErrorCode::DurabilityPersistFailed,
             ErrorCode::RecordingFailed,
             ErrorCode::Internal,

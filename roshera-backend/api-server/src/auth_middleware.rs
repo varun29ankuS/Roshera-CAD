@@ -162,10 +162,23 @@ pub struct AuthLayerState {
 /// once at startup ([`AuthPosture::from_env`]). Full permissions —
 /// including `DeleteGeometry` — so a local dev frontend can exercise the
 /// whole surface without a credential.
+/// The user id of the `ROSHERA_DEV_INSECURE` credential ([`dev_auth_info`]).
+pub(crate) const DEV_INSECURE_USER_ID: &str = "dev-insecure";
+/// The session id of the `ROSHERA_DEV_INSECURE` credential.
+const DEV_INSECURE_SESSION_ID: &str = "dev-session";
+
+/// Whether `auth` is the `ROSHERA_DEV_INSECURE` bypass credential, which every
+/// header-less caller gets: a person's acts that need a real login (the part
+/// graph's approvals, `policy::logged_in`) refuse it.
+pub(crate) fn is_dev_credential(auth: &AuthInfo) -> bool {
+    auth.user_id == DEV_INSECURE_USER_ID
+        && auth.session_id.as_deref() == Some(DEV_INSECURE_SESSION_ID)
+}
+
 fn dev_auth_info() -> AuthInfo {
     AuthInfo {
-        user_id: "dev-insecure".to_string(),
-        session_id: Some("dev-session".to_string()),
+        user_id: DEV_INSECURE_USER_ID.to_string(),
+        session_id: Some(DEV_INSECURE_SESSION_ID.to_string()),
         permissions: vec![
             Permission::CreateGeometry,
             Permission::ModifyGeometry,

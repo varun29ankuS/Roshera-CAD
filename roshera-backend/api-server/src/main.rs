@@ -93,6 +93,9 @@ mod ontology;
 mod op_speed_gate_tests;
 #[cfg(test)]
 mod open_snapshot_tests;
+mod part_graph;
+#[cfg(test)]
+mod part_graph_route_tests;
 mod part_identity;
 mod part_mgr;
 mod policy;
@@ -308,6 +311,11 @@ pub struct AppState {
     /// `authority.four_eyes`). Read once at startup from `ROSHERA_FOUR_EYES`
     /// (`1`/`true`), like the postures above.
     pub four_eyes: bool,
+
+    /// The part graph each graph had at its previous delta (spec part-graph
+    /// Task 9): a rebuildable cache, so the next delta lists only what changed.
+    pub part_graph_prev:
+        Arc<dashmap::DashMap<geometry_engine::part_graph::GraphRef, part_graph::PartGraph>>,
 
     /// Gate 6 (2026-11-04): per-agent-session tally of geometry changes not
     /// yet verified — written by `require_declared_intent`, read and settled
@@ -1862,6 +1870,13 @@ fn certified_response_given(
                 tracing::error!(error = %e, "change set failed to serialize; omitted");
             }
         }
+    }
+
+    // The part graph's delta, on a part with a target (part_graph): the
+    // nodes whose status changed, measured on this result, progress, what is
+    // ready next and what is unplanned. Absent on a part with no target.
+    if let serde_json::Value::Object(map) = &mut base {
+        part_graph::attach_delta(state, model, solid_id, 0, map);
     }
 
     // Advisory dual-eye reconcile, OFF this write lock (fire-and-forget; skips
@@ -10099,6 +10114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_posture: auth_middleware::AuthPosture::from_env(),
         intent_posture: IntentPosture::from_env(),
         four_eyes: policy::four_eyes_from_env(),
+        part_graph_prev: Arc::new(dashmap::DashMap::new()),
         verification_ledger: Arc::new(verification_scope::VerificationLedger::new()),
         cache_manager,
         timeline,
@@ -11714,6 +11730,29 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/timeline/rebuild-check/{branch_id}",
             post(crate::handlers::timeline::post_rebuild_check),
         )
+        // The part graph: the target a part must meet, a person's approval and
+        // waivers, a node's completion, and the graph measured against it.
+        .route("/api/part-graph", get(crate::part_graph::get_graph))
+        .route(
+            "/api/part-graph/target/declare",
+            post(crate::part_graph::declare),
+        )
+        .route(
+            "/api/part-graph/target/amend",
+            post(crate::part_graph::amend),
+        )
+        .route(
+            "/api/part-graph/target/approve",
+            post(crate::part_graph::approve),
+        )
+        .route(
+            "/api/part-graph/target/waive",
+            post(crate::part_graph::waive),
+        )
+        .route(
+            "/api/part-graph/node/complete",
+            post(crate::part_graph::complete),
+        )
         // The timeline's rows: the applied history grouped into engineering
         // features (chapters), each with its verdict, author and intent.
         .route(
@@ -11883,6 +11922,8 @@ pub(crate) fn build_router(state: AppState) -> Router {
     // identity), then the rate limiter throttles admitted requests
     // keyed on that identity, then idempotency intercepts mutating
     // verbs, then the inner router dispatches to the handler.
+    // The part graph's tag layer reads the history and the audit log.
+    let part_graph_state = state.clone();
     let app = app.with_state(state);
 
     // Goose ACP surface (slice 1). Merged — not nested — because goose's
@@ -11929,56 +11970,63 @@ pub(crate) fn build_router(state: AppState) -> Router {
         None => app,
     };
 
-    app.layer(axum::middleware::from_fn(agent_author_layer))
-        // Intent provenance: the same attribution problem as
-        // `agent_author_layer`, for the *why* instead of the *who* — see
-        // that middleware's doc. Scoped per request task, never shared.
-        .layer(axum::middleware::from_fn(agent_intent_layer))
-        // Gate 6, server-side: an agent session that built geometry must
-        // verify it (or skip explicitly) before its next checkpoint closes
-        // the intent. See `verification_scope`.
-        .layer(axum::middleware::from_fn_with_state(
-            verification_ledger,
-            verification_scope::verification_scope_layer,
-        ))
-        // Origin provenance: which CHANNEL initiated the operation (mcp /
-        // rest / websocket / …), the `roshera.origin` counterpart of
-        // `agent_intent_layer`'s `roshera.intent`. Unlike intent, this
-        // layer NEVER passes through unscoped — every request, HTTP by
-        // definition, has SOME channel to report, even if only the honest
-        // `not_determined`. See `agent_origin_layer`'s doc for how `mcp`
-        // vs `rest` is decided.
-        .layer(axum::middleware::from_fn(agent_origin_layer))
-        // Document scope: WHICH DOCUMENT this request's recorded events,
-        // checkpoints and branches are persisted under. The fourth
-        // task-local in the same family, and the only one that governs
-        // where a row lands rather than how it is labelled — see
-        // `document_scope_layer`.
-        .layer(axum::middleware::from_fn(document_scope_layer))
-        // Observed-agent-activity recorder (`agent_activity`): for any
-        // request whose validated credential is a
-        // `PrincipalKind::Agent` API key, records what/when/outcome
-        // against the ACP session that key was minted for — after the
-        // response exists, never speculatively. Sits inside the auth
-        // layer (it needs the extensions auth inserts) alongside
-        // `agent_author_layer`, which solves the same attribution
-        // problem for the timeline.
-        .layer(axum::middleware::from_fn(
-            agent_activity::record_agent_operations,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            idempotency_store,
-            idempotency::idempotency_layer,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            rate_limit_layer_state,
-            auth_middleware::rate_limit_middleware,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            auth_layer_state,
-            auth_middleware::auth_middleware,
-        ))
-        .layer(build_cors_layer())
+    // Innermost: the part graph's node tag (X-Roshera-Node), decided by Cedar
+    // over the target the history projects; it needs the credential and the
+    // provenance scopes the layers below set up.
+    app.layer(axum::middleware::from_fn_with_state(
+        part_graph_state,
+        part_graph::node_tag_layer,
+    ))
+    .layer(axum::middleware::from_fn(agent_author_layer))
+    // Intent provenance: the same attribution problem as
+    // `agent_author_layer`, for the *why* instead of the *who* — see
+    // that middleware's doc. Scoped per request task, never shared.
+    .layer(axum::middleware::from_fn(agent_intent_layer))
+    // Gate 6, server-side: an agent session that built geometry must
+    // verify it (or skip explicitly) before its next checkpoint closes
+    // the intent. See `verification_scope`.
+    .layer(axum::middleware::from_fn_with_state(
+        verification_ledger,
+        verification_scope::verification_scope_layer,
+    ))
+    // Origin provenance: which CHANNEL initiated the operation (mcp /
+    // rest / websocket / …), the `roshera.origin` counterpart of
+    // `agent_intent_layer`'s `roshera.intent`. Unlike intent, this
+    // layer NEVER passes through unscoped — every request, HTTP by
+    // definition, has SOME channel to report, even if only the honest
+    // `not_determined`. See `agent_origin_layer`'s doc for how `mcp`
+    // vs `rest` is decided.
+    .layer(axum::middleware::from_fn(agent_origin_layer))
+    // Document scope: WHICH DOCUMENT this request's recorded events,
+    // checkpoints and branches are persisted under. The fourth
+    // task-local in the same family, and the only one that governs
+    // where a row lands rather than how it is labelled — see
+    // `document_scope_layer`.
+    .layer(axum::middleware::from_fn(document_scope_layer))
+    // Observed-agent-activity recorder (`agent_activity`): for any
+    // request whose validated credential is a
+    // `PrincipalKind::Agent` API key, records what/when/outcome
+    // against the ACP session that key was minted for — after the
+    // response exists, never speculatively. Sits inside the auth
+    // layer (it needs the extensions auth inserts) alongside
+    // `agent_author_layer`, which solves the same attribution
+    // problem for the timeline.
+    .layer(axum::middleware::from_fn(
+        agent_activity::record_agent_operations,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        idempotency_store,
+        idempotency::idempotency_layer,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        rate_limit_layer_state,
+        auth_middleware::rate_limit_middleware,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        auth_layer_state,
+        auth_middleware::auth_middleware,
+    ))
+    .layer(build_cors_layer())
 }
 
 /// Attribute kernel ops to the requesting agent on the timeline.

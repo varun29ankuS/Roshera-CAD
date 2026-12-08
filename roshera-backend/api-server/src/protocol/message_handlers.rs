@@ -725,7 +725,24 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                 request_id,
                             } => {
                                 require_ws_auth!(request_id);
-                                crate::broadcast_log(
+                                // Audit G5: this lane mutates the open document's model
+                                // with no part pin and no node; on a document whose part
+                                // has an approved target it is refused (the REST routes
+                                // carry the node).
+                                if let Some((error_code, message)) =
+                                    crate::part_graph::ws_geometry_refusal(&state).await
+                                {
+                                    let response = ServerMessage::Error {
+                                        error_code,
+                                        message,
+                                        details: None,
+                                        request_id,
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&response) {
+                                        let _ = sender.send(Message::Text(json.into())).await;
+                                    }
+                                    continue;
+                                }                                crate::broadcast_log(
                                     "INFO",
                                     &format!("Creating geometry: {:?}", command),
                                 );
@@ -1232,7 +1249,25 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                 request_id,
                             } => {
                                 require_ws_auth!(request_id);
-                                info!("Processing timeline command: {:?}", command);
+                                // Audit G5: this lane mutates the open document's model
+                                // with no part pin and no node; on a document whose part
+                                // has an approved target it is refused (the REST routes
+                                // carry the node).
+                                if let (super::protocol::TimelineWSCommand::ExecuteOperation { .. }, Some((error_code, message))) = (
+                                    &command,
+                                    crate::part_graph::ws_geometry_refusal(&state).await,
+                                ) {
+                                    let response = ServerMessage::Error {
+                                        error_code,
+                                        message,
+                                        details: None,
+                                        request_id,
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&response) {
+                                        let _ = sender.send(Message::Text(json.into())).await;
+                                    }
+                                    continue;
+                                }                                info!("Processing timeline command: {:?}", command);
 
                                 // Use the actual timeline engine
                                 let timeline = state.timeline.clone();

@@ -209,6 +209,7 @@ pub(crate) async fn make_test_state_with_database(
         // Four-eyes off, as an installation starts (tests that need it on
         // set it on their own state).
         four_eyes: false,
+        part_graph_prev: Arc::new(dashmap::DashMap::new()),
         verification_ledger: std::sync::Arc::new(
             crate::verification_scope::VerificationLedger::new(),
         ),

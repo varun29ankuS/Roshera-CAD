@@ -257,4 +257,86 @@ namespace Roshera {
         resource: [Sheet, Dimension, Parameter],
         context: ApprovalAct,
     };
+
+    // The target of one graph (a part's, first), as `<kind>/<key>`: what a
+    // part-graph approval, waiver, tagged build or completion acts on.
+    entity Target;
+
+    // The facts of a part-graph act, measured by the kernel and read from
+    // the event log and the audit log -- never taken from the caller. Every
+    // part-graph action carries all of them; each rule reads its own.
+    type PartGraphAct = {
+        // The credential is a verified login session: not an API key, not
+        // the dev bypass credential.
+        logged_in: Bool,
+        // The target certificate counts zero degrees of freedom and no issue.
+        target_fully_defined: Bool,
+        // The hash the request names is the target's hash now.
+        hash_is_current: Bool,
+        // A person's approval in the audit log is bound to the target's
+        // hash now (an amendment since voids it).
+        target_approved_current: Bool,
+        // The node the request names is a node of the target.
+        node_in_target: Bool,
+        // The request carries a non-empty reason.
+        has_reason: Bool,
+    };
+
+    // A person approves a target (POST /api/part-graph/target/approve).
+    action approve_target appliesTo {
+        principal: [Human, Agent],
+        resource: [Target],
+        context: PartGraphAct,
+    };
+
+    // A person waives one node of a target (POST /api/part-graph/target/waive).
+    action waive_target_node appliesTo {
+        principal: [Human, Agent],
+        resource: [Target],
+        context: PartGraphAct,
+    };
+
+    // A geometry call made for a node (the `X-Roshera-Node` header).
+    action build_tagged_node appliesTo {
+        principal: [Human, Agent],
+        resource: [Target],
+        context: PartGraphAct,
+    };
+
+    // A node's build ended (POST /api/part-graph/node/complete).
+    action complete_target_node appliesTo {
+        principal: [Human, Agent],
+        resource: [Target],
+        context: PartGraphAct,
+    };
+
+    // A geometry change made for NO node (no `X-Roshera-Node`).
+    action build_untagged_geometry appliesTo {
+        principal: [Human, Agent],
+        resource: [Target],
+        context: PartGraphAct,
+    };
+
+    // One branch's history, by its id: what a truncate or a clear cuts.
+    entity History;
+
+    // The facts of a history rewrite, read from the events it would drop.
+    type HistoryRewrite = {
+        // A target.declare, target.amend or node.complete would be dropped.
+        drops_target_events: Bool,
+    };
+
+    // POST /api/timeline/truncate: the history after a point dropped.
+    action truncate_history appliesTo {
+        principal: [Human, Agent],
+        resource: [History],
+        context: HistoryRewrite,
+    };
+
+    // POST /api/timeline/clear: the whole history dropped.
+    action clear_history appliesTo {
+        principal: [Human, Agent],
+        resource: [History],
+        context: HistoryRewrite,
+    };
 }
