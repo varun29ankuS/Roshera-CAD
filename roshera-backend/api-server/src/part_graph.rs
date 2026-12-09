@@ -52,7 +52,7 @@ use tokio::sync::RwLock;
 use crate::auth_middleware::AuthInfo;
 use crate::error_catalog::{ApiError, ErrorCode};
 use crate::part_identity::{part_key, scope_of};
-use crate::part_mgr::{ModelKey, PART_ID_HEADER};
+use crate::part_mgr::{ActiveModelKeyed, ModelKey};
 use crate::policy::{
     self, DrawingAction, HistoryFacts, PartGraphFacts, PolicyDecision, Principal, Resource,
 };
@@ -71,6 +71,23 @@ pub const DELTA_MAX_LINES: usize = 12;
 const MEASURE_BUDGET_MIN_MS: u128 = 100;
 /// The share of the operation's own time measurement may take.
 const MEASURE_BUDGET_SHARE: f64 = 0.25;
+
+/// How much measuring one graph build may do.
+///
+/// The time budget is the per-step delta's (spec "Speed": the delta stays
+/// within max(100 ms, 25 % of the op's time) and names what it deferred). A
+/// node's completion (D5: `node.complete` triggers measurement) and the
+/// whole-graph query (the graph "is fetched by query") are asked FOR the
+/// measurement: they measure every completed node, so their answer -- and the
+/// graph hash -- depends on the events alone, never on how busy the machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeasureBudget {
+    /// A geometry step's delta: stop measuring after this many milliseconds
+    /// and list the rest as deferred.
+    PerStep(u128),
+    /// Measure every completed node; nothing is deferred, whatever the time.
+    Full,
+}
 
 /// The non-GET routes that change geometry: a call to one of them on a part
 /// whose target is approved must name its node
@@ -323,22 +340,7 @@ async fn model_of(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(Arc<RwLock<BRepModel>>, String, bool), ApiError> {
-    let header = match headers.get(PART_ID_HEADER) {
-        None => None,
-        Some(v) => Some(v.to_str().map_err(|_| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("invalid {PART_ID_HEADER} header: non-ASCII bytes"),
-            )
-        })?),
-    };
-    let active_document = state.active_document.read().await.clone();
-    let (model, key) = crate::part_mgr::resolve_active_model_and_key(
-        &state.model,
-        &state.parts,
-        header,
-        &active_document,
-    )?;
+    let ActiveModelKeyed(model, key) = crate::part_mgr::resolve_keyed(state, headers).await?;
     let pinned = matches!(key, ModelKey::Part { .. });
     Ok((model, scope_of(&key), pinned))
 }
@@ -769,7 +771,7 @@ fn datum_labels(set: &TargetSet) -> BTreeSet<String> {
 }
 
 /// Assemble the graph of `ctx` on `model`, realised by `solid` (when one is
-/// built), measuring each completed node within `budget_ms`.
+/// built), measuring each completed node within `budget`.
 ///
 /// A completed node measured in `prev` is NOT measured again -- its status
 /// and checks are carried -- when nothing it depends on moved: the same
@@ -780,7 +782,7 @@ pub(crate) fn build_graph(
     ctx: &TargetContext,
     model: &BRepModel,
     solid: Option<u32>,
-    budget_ms: u128,
+    budget: MeasureBudget,
     prev: Option<&PartGraph>,
     fingerprint: Option<SolidFingerprint>,
 ) -> PartGraph {
@@ -836,7 +838,11 @@ pub(crate) fn build_graph(
                 continue;
             }
         }
-        if started.elapsed().as_millis() > budget_ms {
+        let over_budget = match budget {
+            MeasureBudget::PerStep(ms) => started.elapsed().as_millis() > ms,
+            MeasureBudget::Full => false,
+        };
+        if over_budget {
             deferred.push(id.clone());
             status.insert(id.clone(), (NodeStatus::Built, Vec::new()));
             continue;
@@ -1046,7 +1052,9 @@ pub(crate) fn attach_delta(
     // the stock and kept its identity in this result), this call's own
     // result, when it was made for a node.
     let solid = pick_as_built(&ctx, model).or(ctx.tagged_here.as_ref().map(|_| solid_id));
-    let budget = MEASURE_BUDGET_MIN_MS.max((op_ms as f64 * MEASURE_BUDGET_SHARE) as u128);
+    let budget = MeasureBudget::PerStep(
+        MEASURE_BUDGET_MIN_MS.max((op_ms as f64 * MEASURE_BUDGET_SHARE) as u128),
+    );
     let prev = state.part_graph_prev.get(&ctx.graph).map(|p| p.clone());
     let fingerprint = solid.map(|s| solid_fingerprint(model, s));
     let g = build_graph(&ctx, model, solid, budget, prev.as_ref(), fingerprint);
@@ -1284,7 +1292,7 @@ pub async fn complete(
             &ctx,
             &m,
             solid,
-            MEASURE_BUDGET_MIN_MS,
+            MeasureBudget::Full,
             prev.as_ref(),
             fingerprint,
         )
@@ -1324,7 +1332,7 @@ pub async fn get_graph(
             &ctx,
             &m,
             pick_as_built(&ctx, &m),
-            MEASURE_BUDGET_MIN_MS,
+            MeasureBudget::Full,
             None,
             None,
         )
