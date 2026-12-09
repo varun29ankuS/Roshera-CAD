@@ -12488,6 +12488,9 @@ async fn document_scope_layer(
 ///   `Idempotency-Key`. The first three are the standard set every
 ///   browser SPA needs; `Idempotency-Key` is the api-server's
 ///   custom mutation key (see `idempotency::IDEMPOTENCY_KEY_HEADER`).
+/// * **Exposed headers** — `X-Roshera-Dev-Insecure`
+///   (`auth_middleware::DEV_INSECURE_HEADER`), so the app can read on any
+///   response that the server runs in dev mode.
 /// * **Credentials** — allowed when origins are explicit, disabled
 ///   when origins are `*`. Required for cookie-based session auth
 ///   to survive a cross-origin request.
@@ -12517,9 +12520,15 @@ fn build_cors_layer() -> CorsLayer {
         HeaderName::from_static(idempotency::IDEMPOTENCY_KEY_HEADER),
     ];
 
+    // The app reads the dev-mode header (`X-Roshera-Dev-Insecure`) on every
+    // response to warn its user; it calls this server cross-origin, so a
+    // browser hides the header unless CORS exposes it.
     let base = CorsLayer::new()
         .allow_methods(methods)
-        .allow_headers(headers);
+        .allow_headers(headers)
+        .expose_headers([HeaderName::from_static(
+            auth_middleware::DEV_INSECURE_HEADER,
+        )]);
 
     let trimmed = raw.trim();
     if trimmed == "*" {

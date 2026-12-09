@@ -835,10 +835,20 @@ pub async fn provision_api_key_handler(
                 prefix: None,
                 name: None,
                 expires_at: None,
-                message: "Only a person signed in at the app may make a person's key: this \
-                          credential may make an agent's key (principal {\"kind\":\"agent\", \
-                          \"model\":...}) or one of unknown kind"
-                    .to_string(),
+                message: format!(
+                    "Only a person signed in at the app may make a person's key: this \
+                     credential may make an agent's key (principal {{\"kind\":\"agent\", \
+                     \"model\":...}}) or one of unknown kind{}",
+                    caller
+                        .rejected_credential
+                        .as_deref()
+                        .map(|r| format!(
+                            ". The credential this request sent ({r}) was rejected, so it \
+                             was treated as the anonymous dev user (ROSHERA_DEV_INSECURE), \
+                             who is not signed in"
+                        ))
+                        .unwrap_or_default()
+                ),
                 error: Some("KEY_KIND_ABOVE_CREDENTIAL".to_string()),
             }),
         );

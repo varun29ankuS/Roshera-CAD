@@ -47,15 +47,18 @@
 //! no agent header; the header can only ever make a caller an agent, never a
 //! person; an `Unspecified` credential kind is not a person
 //! (`session_manager::PrincipalKind`'s own rule) and gets an agent's rights.
-//! Under `ROSHERA_DEV_INSECURE` every request carries the dev credential,
-//! minted Human, so there the header is the only distinction -- the same
-//! self-declared claim the rest of the agent rules rest on.
+//! Under `ROSHERA_DEV_INSECURE` a request with a valid credential is that
+//! credential's principal; one with none, or with one the server rejected,
+//! carries the anonymous dev credential, minted Human, so for it the header
+//! is the only distinction -- the same self-declared claim the rest of the
+//! agent rules rest on.
 //!
 //! A person's SIGNATURE needs more than the kind: a verified login session
 //! ([`logged_in`], carried on [`Principal::logged_in`]). A person's value
-//! change, part edit, standards waiver and sheet approval read it (rules
-//! audit B4/B5, 2026-12-08): an API key -- even one minted for a person --
-//! is a script, and the dev bypass credential is nobody's login. And a
+//! change, part edit, standards waiver, sheet approval and approval of a
+//! change read it (rules audit B4/B5, 2026-12-08; decision (a), 2026-12-08):
+//! an API key -- even one minted for a person -- is a script, and the dev
+//! bypass credential is nobody's login. And a
 //! credential mints only its own kind or a narrower one
 //! (`handlers::auth::provision_api_key_handler`): only a person signed in
 //! makes a person's key.
@@ -255,6 +258,12 @@ pub struct Principal {
     /// API key (a script, even one minted for a person), not the dev bypass
     /// credential. A person's acts that sign or change the part need it.
     pub logged_in: bool,
+    /// Under `ROSHERA_DEV_INSECURE`: the credential the request sent that the
+    /// server rejected (scheme and why, never the secret), for which it is
+    /// the anonymous dev user ([`AuthInfo::rejected_credential`]). A refusal
+    /// says so, so a person whose login lapsed is not left guessing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_credential: Option<String>,
 }
 
 impl Principal {
@@ -263,6 +272,20 @@ impl Principal {
     /// a confirmation).
     pub fn is_signing_person(&self) -> bool {
         self.kind == PrincipalType::Human && self.logged_in
+    }
+
+    /// What a refusal adds when dev mode made this request the anonymous dev
+    /// user because the credential it sent was rejected -- or a person whose
+    /// login lapsed is refused a signature with no word of why. Every policy
+    /// refusal carries it (`PolicyDecision::into_result`, the part graph's).
+    pub fn rejected_credential_note(&self) -> Option<String> {
+        self.rejected_credential.as_deref().map(|rejected| {
+            format!(
+                ". The credential this request sent ({rejected}) was rejected, so it was \
+                 treated as the anonymous dev user (ROSHERA_DEV_INSECURE), who is not signed \
+                 in: sign in again and retry"
+            )
+        })
     }
 
     /// Whether this principal is an agent: the one definition every gate
@@ -290,6 +313,7 @@ impl Principal {
     /// See the module doc for the rule.
     pub fn of_request(auth: Option<&AuthInfo>, headers: &HeaderMap) -> Self {
         let logged_in = logged_in(auth);
+        let rejected_credential = auth.and_then(|a| a.rejected_credential.clone());
         let header_agent = headers
             .get("x-roshera-agent")
             .and_then(|v| v.to_str().ok())
@@ -307,6 +331,7 @@ impl Principal {
                 agent: Some(header.unwrap_or_else(|| model.clone())),
                 basis: "credential_agent",
                 logged_in,
+                rejected_credential,
             },
             (_, Some(name)) => Principal {
                 kind: PrincipalType::Agent,
@@ -314,6 +339,7 @@ impl Principal {
                 agent: Some(name),
                 basis: "agent_header",
                 logged_in,
+                rejected_credential,
             },
             (Some(PrincipalKind::Human), None) => Principal {
                 kind: PrincipalType::Human,
@@ -321,6 +347,7 @@ impl Principal {
                 agent: None,
                 basis: "credential_human",
                 logged_in,
+                rejected_credential,
             },
             (Some(PrincipalKind::Unspecified) | None, None) => Principal {
                 kind: PrincipalType::Agent,
@@ -328,6 +355,7 @@ impl Principal {
                 agent: None,
                 basis: "credential_kind_unknown",
                 logged_in,
+                rejected_credential,
             },
         }
     }
@@ -635,27 +663,23 @@ pub struct SheetFacts {
 /// The facts of a person's approval act (the schema's `ApprovalAct`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ApprovalActFacts {
-    /// The credential is an interactive person session, not an API key.
-    pub interactive: bool,
+    /// The credential is a verified login session ([`logged_in`]): not an
+    /// API key, not the dev bypass credential. Approving a change, or an
+    /// agent's request for one, is a person's signature (decision (a),
+    /// Varun 2026-12-08).
+    pub logged_in: bool,
     /// Four-eyes is on for this installation.
     pub four_eyes: bool,
     /// The decider is the user under whom the request was made.
     pub decider_is_requester: bool,
 }
 
-/// Whether a request's credential is an interactive person session: a
-/// verified credential that is not an API key (a login's bearer token, or
-/// the dev bypass's). An API key is a script or a service, even one minted
-/// for a person; no credential is no session.
-pub fn interactive(auth: Option<&AuthInfo>) -> bool {
-    auth.is_some_and(|a| !a.is_api_key)
-}
-
 /// Whether a request comes from a person LOGGED IN: a verified login
 /// session's credential -- not an API key, and not the dev bypass credential
-/// every header-less caller gets under `ROSHERA_DEV_INSECURE`. The part
-/// graph's approvals and waivers need it (D7: login is on for them even when
-/// the rest of the server runs without it).
+/// a caller with no valid credential gets under `ROSHERA_DEV_INSECURE`. Every
+/// person's signature needs it: the part graph's approvals and waivers (D7:
+/// login is on for them even when the rest of the server runs without it),
+/// a value change, a waiver, a sheet's approval, an approval of a change.
 pub fn logged_in(auth: Option<&AuthInfo>) -> bool {
     auth.is_some_and(|a| !a.is_api_key && !crate::auth_middleware::is_dev_credential(a))
 }
@@ -777,14 +801,19 @@ pub struct HistoryFacts {
 
 /// The facts of shipping a known defect (the schema's `KnownDefect`),
 /// measured by the kernel: the solid's soundness reading and the sheet's
-/// layout check. The escape a caller asked for is used only when one is
-/// true.
+/// layout check -- and who asks. The escape a caller asked for is used only
+/// when one is true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct KnownDefectFacts {
     /// A solid the artifact carries was verified unsound.
     pub unsound: bool,
     /// The sheet's layout check has errors.
     pub layout_failed: bool,
+    /// The request comes from a verified login session
+    /// ([`Principal::logged_in`]): shipping a known defect is a person's
+    /// signature. Set by `handlers::export::Shipper::decide` from the
+    /// principal, never from a route's own claim.
+    pub logged_in: bool,
 }
 
 /// The facts of a GD&T act (the schema's `GdtAct`).
@@ -871,11 +900,14 @@ impl PolicyDecision {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let message = format!(
+        let mut message = format!(
             "{} by {who} on {} is refused by policy {cited}; nothing was changed",
             self.action.as_str(),
             self.resource
         );
+        if let Some(note) = self.principal.rejected_credential_note() {
+            message.push_str(&note);
+        }
         let waiting = self
             .approval_request
             .as_ref()
@@ -1019,6 +1051,17 @@ pub(crate) fn hint_for(policies: &[String], action: DrawingAction) -> Option<Str
         "authority.approval_is_human" => {
             "Only a person approves or declines a change: ask the engineer to decide it in \
              the app."
+        }
+        "release.known_defect_needs_login" => {
+            "Shipping what the kernel knows is defective is a person's signature, made signed \
+             in at the app: an API key -- even one made for a person -- cannot give it, and \
+             neither can a server running without login. Fix the defect (verify_part names \
+             it), or sign in and export the draft there."
+        }
+        "authority.approval_needs_interactive_session" => {
+            "Approving or declining a change is a person's signature, made signed in at the \
+             app: an API key -- even one made for a person -- cannot give it, and neither can \
+             a server running without login. Sign in and decide it there."
         }
         "authority.no_unsound_commit" => {
             "The change would make the sheet state something untrue of the part; \

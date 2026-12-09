@@ -43,7 +43,7 @@
 
 #![cfg(test)]
 
-use crate::durability_boot_tests::{dispatch, get, post};
+use crate::durability_boot_tests::{dispatch, dispatch_signed_in, get, post};
 use crate::router_integration_tests::{make_test_state, seed_box_with_drifted_construction};
 use crate::AppState;
 
@@ -286,7 +286,9 @@ async fn acknowledge_unsound_true_lets_the_one_call_svg_proceed() {
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    // Shipping a known defect is a person's signature: signed in
+    // (`release.known_defect_needs_login`).
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"
@@ -358,7 +360,7 @@ async fn acknowledge_unsound_true_lets_the_registered_export_proceed() {
                 .expect("drawing id must parse")
         };
 
-        let (status, body) = dispatch(
+        let (status, body) = dispatch_signed_in(
             &state,
             get(&format!(
                 "/api/drawings/{drawing_id}/{kind}?acknowledge_unsound=true"
@@ -549,7 +551,7 @@ async fn a_registered_export_using_only_acknowledge_unsound_records_only_that_fl
             .expect("drawing id must parse")
     };
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/drawings/{drawing_id}/pdf?acknowledge_unsound=true"
@@ -590,7 +592,7 @@ async fn the_one_call_svg_export_using_only_acknowledge_unsound_records_only_tha
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"
@@ -893,7 +895,7 @@ async fn the_one_call_svg_export_using_acknowledge_unsound_also_stamps_the_canon
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"

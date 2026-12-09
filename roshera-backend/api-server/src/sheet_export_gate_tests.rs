@@ -391,14 +391,15 @@ async fn a_quality_failing_sheet_is_refused_without_acknowledgement() {
 
 /// `acknowledge_layout_issues=true` DOES let a quality-failing (but sound)
 /// sheet export — the documented draft-for-human-review escape, on every
-/// route.
+/// route — for a person signed in (shipping a known defect is a person's
+/// signature: `release.known_defect_needs_login`).
 #[tokio::test]
 async fn acknowledge_layout_issues_true_lets_the_draft_export_proceed() {
     for kind in ["pdf", "dxf", "svg"] {
         let state = make_test_state().await;
         let drawing_id = quality_failing_drawing(&state).await;
 
-        let (status, body) = dispatch(
+        let (status, body) = crate::durability_boot_tests::dispatch_signed_in(
             &state,
             get(&format!(
                 "/api/drawings/{drawing_id}/{kind}?acknowledge_layout_issues=true"

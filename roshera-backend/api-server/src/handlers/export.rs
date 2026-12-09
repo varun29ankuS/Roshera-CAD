@@ -209,10 +209,7 @@ pub(crate) fn export_soundness_gate(
     }
     match (known_defect, shipper) {
         (Some(_), Some(shipper)) => shipper
-            .decide(crate::policy::KnownDefectFacts {
-                unsound: true,
-                layout_failed: false,
-            })
+            .decide(true, false)
             .map(Some)
             .map_err(|e| ExportRefusal::Denied(Box::new(e))),
         _ => Ok(None),
@@ -231,19 +228,26 @@ pub(crate) struct Shipper<'a> {
 }
 
 impl Shipper<'_> {
-    /// Decide `ship_known_defect` on the kernel's `facts`: `Ok` with the
-    /// decision when this principal may ship it; the typed refusal (recorded
-    /// `policy.denied`) when not.
+    /// Decide `ship_known_defect` on the kernel's facts (`unsound`: a solid
+    /// verified unsound; `layout_failed`: the sheet's layout check fails) and
+    /// on who asks (`logged_in`, from the principal: shipping a known defect
+    /// is a person's signature): `Ok` with the decision when this principal
+    /// may ship it; the typed refusal (recorded `policy.denied`) when not.
     pub(crate) fn decide(
         &self,
-        facts: crate::policy::KnownDefectFacts,
+        unsound: bool,
+        layout_failed: bool,
     ) -> Result<crate::policy::PolicyDecision, ApiError> {
         crate::policy::authorize(
             self.state,
             self.principal,
             crate::policy::DrawingAction::ShipKnownDefect,
             &crate::policy::Resource::Artifact(self.artifact.to_string()),
-            &facts,
+            &crate::policy::KnownDefectFacts {
+                unsound,
+                layout_failed,
+                logged_in: self.principal.logged_in,
+            },
         )
     }
 }

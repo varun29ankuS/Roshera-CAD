@@ -429,6 +429,118 @@ async fn a_logged_in_persons_suppression_is_their_waiver() {
     );
 }
 
+/// B5 across a restart: an agent's suppression is still awaiting a person
+/// after the server restarts, and the sheet is still not complete -- the
+/// flag travels in the recorded edit (`drawing.dimension.update`), which
+/// boot replays; it is not only in the live kernel `Waiver`, where the
+/// "legacy waiver reads as signed" default would make it a person's
+/// signature after a restart. Beside it, a person's signed waiver is still
+/// their waiver after the restart (legitimate use).
+#[tokio::test]
+async fn an_agents_suppression_still_awaits_a_person_after_a_restart() {
+    use crate::durability_boot_tests::{
+        build_state, dispatch, dispatch_signed_in, get, open_db, patch, post, settle, temp_db_path,
+    };
+    /// The id of the dimension of `value` mm on the sheet.
+    fn dimension_of(sheet: &Value, value: f64) -> String {
+        sheet["views"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|v| v["dimensions"].as_array().into_iter().flatten())
+            .find(|d| (d["value"].as_f64().unwrap_or(f64::NAN) - value).abs() < 1e-6)
+            .and_then(|d| d["id"].as_str())
+            .unwrap_or_else(|| panic!("a {value} mm dimension is on the sheet: {sheet}"))
+            .to_string()
+    }
+    let path = temp_db_path();
+    let drawing_id = {
+        let state = build_state(open_db(&path).await, true).await;
+        let (s, b) = dispatch(
+            &state,
+            post(
+                "/api/geometry/box",
+                json!({ "width": 120.0, "depth": 60.0, "height": 20.0 }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let plate = b["object"]["id"].as_str().expect("plate").to_string();
+        let (s, d) = dispatch(
+            &state,
+            post(&format!("/api/parts/uuid/{plate}/drawing"), json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        let drawing_id = d["id"].as_str().expect("drawing id").to_string();
+        let (_, sheet) = dispatch(&state, get(&format!("/api/drawings/{drawing_id}"))).await;
+        // The agent takes the 20 mm thickness off; a person signed in takes
+        // the 120 mm length off.
+        let mut agents = patch(
+            &format!(
+                "/api/drawings/{drawing_id}/dimensions/{}",
+                dimension_of(&sheet, 20.0)
+            ),
+            json!({ "suppressed": { "reason": "stated in the note" } }),
+        );
+        agents
+            .headers_mut()
+            .insert("x-roshera-agent", AGENT_NAME.parse().expect("agent header"));
+        let (s, b) = dispatch(&state, agents).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(
+            b["dimension"]["edit"]["suppressed"]["awaiting_person"],
+            json!(true),
+            "{b}"
+        );
+        let (s, b) = dispatch_signed_in(
+            &state,
+            patch(
+                &format!(
+                    "/api/drawings/{drawing_id}/dimensions/{}",
+                    dimension_of(&sheet, 120.0)
+                ),
+                json!({ "suppressed": { "reason": "on the stock list" } }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        settle(&state).await;
+        drawing_id
+    };
+
+    // Restart: a fresh server on the same store; boot replays the history.
+    let state = build_state(open_db(&path).await, true).await;
+    let (s, cert) = dispatch(
+        &state,
+        get(&format!("/api/drawings/{drawing_id}/certificate")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{cert}");
+    let waivers: Vec<&Value> = cert["omissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("waiver").filter(|w| !w.is_null()))
+        .collect();
+    assert!(
+        waivers
+            .iter()
+            .any(|w| w["by"] == json!("Claude (agent)") && w["awaiting_person"] == json!(true)),
+        "the agent's suppression still awaits a person after the restart: {cert}"
+    );
+    assert!(
+        waivers.iter().any(|w| w["by"] == json!("test-person")
+            && w.get("awaiting_person").is_none_or(|a| a == &json!(false))),
+        "the person's waiver is still theirs after the restart: {cert}"
+    );
+    assert_eq!(
+        cert["complete"],
+        json!(false),
+        "the agent's gap is still owed after the restart: {cert}"
+    );
+}
+
 /// The title block's approver is the person logged in, never the text sent;
 /// an agent and a person's API key cannot approve
 /// (`authority.sheet_approval_is_human`,
@@ -499,12 +611,15 @@ async fn the_sheet_approver_is_the_login_not_the_text() {
 async fn four_eyes_holds_when_a_direct_approval_is_used() {
     let mut state = make_test_state().await;
     state.four_eyes = true;
+    // One person, signed in, approves directly; their own agent (working
+    // under their login) presents it.
+    let person = bearer(&state, "user_varun");
     let (drawing_id, dim) = bored_box_sheet(&state, &[]).await;
     let (s, approval) = call(
         &state,
         Method::POST,
         "/api/approvals",
-        &[],
+        &[("Authorization", &person)],
         Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
     )
     .await;
@@ -513,7 +628,7 @@ async fn four_eyes_holds_when_a_direct_approval_is_used() {
         &state,
         Method::POST,
         &format!("/api/drawings/{drawing_id}/dimensions/{dim}"),
-        &[("X-Roshera-Agent", AGENT_NAME)],
+        &[("Authorization", &person), ("X-Roshera-Agent", AGENT_NAME)],
         Some(json!({ "value": 8.0, "approval_id": approval["approval_id"] })),
     )
     .await;
@@ -561,12 +676,13 @@ async fn four_eyes_lets_another_persons_approval_through() {
 #[tokio::test]
 async fn a_direct_approval_is_listed() {
     let state = make_test_state().await;
+    let person = bearer(&state, "user_varun");
     let (drawing_id, dim) = bored_box_sheet(&state, &[]).await;
     let (s, approval) = call(
         &state,
         Method::POST,
         "/api/approvals",
-        &[],
+        &[("Authorization", &person)],
         Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
     )
     .await;
@@ -672,11 +788,12 @@ async fn an_agent_mould_cannot_move_an_unapproved_linked_parameter() {
         .as_str()
         .expect("a request opens")
         .to_string();
+    let person = bearer(&state, "user_varun");
     let (s, d) = call(
         &state,
         Method::POST,
         &format!("/api/approvals/requests/{request}/decision"),
-        &[],
+        &[("Authorization", &person)],
         Some(json!({ "decision": "approve" })),
     )
     .await;
@@ -830,8 +947,16 @@ async fn an_agent_cannot_use_acknowledge_unsound_on_export() {
             .is_some_and(|h| h.contains("policies/release.cedar")),
         "{b}"
     );
-    // A person (legitimate use: a known-unsound draft for review).
-    let (s, b) = call(&state, Method::POST, "/api/export", &[], Some(body)).await;
+    // A person signed in (legitimate use: a known-unsound draft for review).
+    let person = bearer(&state, "user_varun");
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        "/api/export",
+        &[("Authorization", &person)],
+        Some(body),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     // A stray flag on a sound part is no escape and is not refused.
     let (sound, _) = crate::export_unsound_gate_tests::sound_verified_box(&state).await;
@@ -915,8 +1040,71 @@ async fn an_agent_cannot_use_acknowledge_layout_issues_on_export() {
         json!(true),
         "{b}"
     );
-    let (s, _) = call(&state, Method::GET, &uri, &[], None).await;
-    assert_eq!(s, StatusCode::OK, "a person's draft-for-review export");
+    let person = bearer(&state, "user_varun");
+    let (s, _) = call(
+        &state,
+        Method::GET,
+        &uri,
+        &[("Authorization", &person)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "a signed-in person's draft-for-review export"
+    );
+}
+
+/// Shipping a known defect is a person's SIGNATURE (tier 1: only a person
+/// signed in signs): the anonymous dev user and a person's API key are
+/// refused by `release.known_defect_needs_login`, on the mesh export's
+/// `acknowledge_unsound` and the sheet's `acknowledge_layout_issues` alike;
+/// the same person signed in ships the draft. RED before: both were 200
+/// (`authority.human_may_edit` and `release.person_may_ship_known_defect`
+/// permitted any Human, signed in or not).
+#[tokio::test]
+async fn only_a_signed_in_person_ships_a_known_defect() {
+    let state = make_test_state().await;
+    let (uuid, _) = crate::export_unsound_gate_tests::unsound_verified_box(&state).await;
+    let body =
+        json!({ "format": "STL", "objects": [uuid.to_string()], "acknowledge_unsound": true });
+    let person = bearer(&state, "user_varun");
+    let key = api_key(&state, &person, json!({ "kind": "human" })).await;
+    let id = crate::sheet_export_gate_tests::quality_failing_drawing(&state).await;
+    let sheet = format!("/api/drawings/{id}/pdf?acknowledge_layout_issues=true");
+    for (who, headers) in [
+        ("the anonymous dev user", vec![]),
+        ("a person's API key", vec![("Authorization", key.as_str())]),
+    ] {
+        let (s, b) = call(
+            &state,
+            Method::POST,
+            "/api/export",
+            &headers,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}, mesh: {b}");
+        assert_eq!(
+            refused_by(&b),
+            vec!["release.known_defect_needs_login"],
+            "{who}, mesh: {b}"
+        );
+        let (s, b) = call(&state, Method::GET, &sheet, &headers, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}, sheet: {b}");
+        assert_eq!(
+            refused_by(&b),
+            vec!["release.known_defect_needs_login"],
+            "{who}, sheet: {b}"
+        );
+    }
+    // Legitimate use: the person signed in ships the known-defective drafts.
+    let signed_in = [("Authorization", person.as_str())];
+    let (s, b) = call(&state, Method::POST, "/api/export", &signed_in, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, _) = call(&state, Method::GET, &sheet, &signed_in, None).await;
+    assert_eq!(s, StatusCode::OK, "the signed-in person's draft sheet");
 }
 
 /// Legitimate use beside C6: the ordinary person's flow -- build, edit a
@@ -1198,4 +1386,256 @@ async fn an_agent_credential_without_the_header_is_an_agent_to_every_gate() {
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error_code"], json!("verification_required"), "{b}");
+}
+
+// ── Decision (a), Varun 2026-12-08: dev mode honours a real login ─────────
+//
+// Under ROSHERA_DEV_INSECURE (`make_test_state`), a request carrying a VALID
+// credential is that principal, and a valid login is signed in; a request
+// with none, or with one the server rejects, is the anonymous dev user, who
+// is not signed in. Every response says dev mode is on.
+
+/// One request, with the response's headers.
+async fn call_with_headers(
+    state: &AppState,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap) {
+    let mut b = Request::builder().method(Method::GET).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let response = build_router(state.clone())
+        .oneshot(b.body(Body::empty()).expect("request builds"))
+        .await
+        .expect("the router answers");
+    (response.status(), response.headers().clone())
+}
+
+/// An agent's mould of the box's width that waits on a person: the id of the
+/// approval request it opened.
+async fn agents_pending_request(state: &AppState) -> String {
+    make_box(state, &[], 20.0, 20.0, 20.0).await;
+    let (event, _) = parameter(state, &[], "box", "width").await;
+    let (s, b) = call(
+        state,
+        Method::POST,
+        "/api/timeline/mould",
+        &[("X-Roshera-Agent", AGENT_NAME)],
+        Some(json!({ "target_event_id": event, "parameter": "width", "value": 30.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    b["details"]["approval_request"]["id"]
+        .as_str()
+        .expect("a request opens")
+        .to_string()
+}
+
+/// A person signed in at the app, against a dev-mode server, is signed in:
+/// their value change goes through as theirs. RED before: the bearer was
+/// ignored, the request was the dev user, and the change was refused
+/// (`authority.person_value_needs_login`).
+#[tokio::test]
+async fn in_dev_mode_a_valid_login_is_signed_in_and_changes_a_value() {
+    let state = make_test_state().await;
+    let person = bearer(&state, "user_varun");
+    let auth = [("Authorization", person.as_str())];
+    make_box(&state, &auth, 20.0, 20.0, 20.0).await;
+    let (event, _) = parameter(&state, &auth, "box", "width").await;
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        "/api/timeline/mould",
+        &auth,
+        Some(json!({ "target_event_id": event, "parameter": "width", "value": 30.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["policy"]["principal"]["user_id"],
+        json!("user_varun"),
+        "{b}"
+    );
+    assert_eq!(b["policy"]["principal"]["logged_in"], json!(true), "{b}");
+}
+
+/// A valid API key against a dev-mode server is the principal it was minted
+/// for: an agent's key is an agent (its value change waits on a person),
+/// under the user who minted it. RED before: the key was ignored and the
+/// request was the dev user, a person to the policy.
+#[tokio::test]
+async fn in_dev_mode_a_valid_api_key_is_that_principal() {
+    let state = make_test_state().await;
+    let person = bearer(&state, "user_varun");
+    let key = api_key(
+        &state,
+        &person,
+        json!({ "kind": "agent", "model": "goose" }),
+    )
+    .await;
+    make_box(&state, &[], 20.0, 20.0, 20.0).await;
+    let (event, _) = parameter(&state, &[], "box", "width").await;
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        "/api/timeline/mould",
+        &[("Authorization", &key)],
+        Some(json!({ "target_event_id": event, "parameter": "width", "value": 30.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(refused_by(&b), vec!["authority.agent_value_needs_human"]);
+    let principal = &b["details"]["decision"]["principal"];
+    assert_eq!(principal["kind"], json!("agent"), "{b}");
+    assert_eq!(principal["user_id"], json!("user_varun"), "{b}");
+}
+
+/// No credential against a dev-mode server is the anonymous dev user: it
+/// reads and builds, and it is refused a person's signature -- a value
+/// change, a sheet's approval -- because it is nobody signed in.
+#[tokio::test]
+async fn in_dev_mode_no_credential_is_the_dev_user_and_is_refused_a_signature() {
+    let state = make_test_state().await;
+    make_box(&state, &[], 20.0, 20.0, 20.0).await;
+    let (event, _) = parameter(&state, &[], "box", "width").await;
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        "/api/timeline/mould",
+        &[],
+        Some(json!({ "target_event_id": event, "parameter": "width", "value": 30.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(refused_by(&b), vec!["authority.person_value_needs_login"]);
+    let principal = &b["details"]["decision"]["principal"];
+    assert_eq!(principal["user_id"], json!("dev-insecure"), "{b}");
+    assert_eq!(principal["logged_in"], json!(false), "{b}");
+    assert!(
+        principal.get("rejected_credential").is_none(),
+        "no credential was sent, none was rejected: {b}"
+    );
+}
+
+/// An INVALID credential against a dev-mode server is not a 401 -- the
+/// MCP's stale key and the app's old token keep working -- it is the
+/// anonymous dev user, and when that is refused a signature the refusal says
+/// the credential it sent was rejected. RED before: the refusal said nothing
+/// of the credential (it was ignored unread).
+#[tokio::test]
+async fn in_dev_mode_an_invalid_credential_is_the_dev_user_and_its_refusal_names_it() {
+    let state = make_test_state().await;
+    make_box(&state, &[], 20.0, 20.0, 20.0).await;
+    let (event, _) = parameter(&state, &[], "box", "width").await;
+    for (credential, scheme) in [
+        ("Bearer not-a-token-anyone-minted", "Bearer"),
+        ("ApiKey not-a-key-anyone-minted", "ApiKey"),
+    ] {
+        let auth = [("Authorization", credential)];
+        let (s, b) = call(&state, Method::GET, "/api/kernel/state", &auth, None).await;
+        assert_eq!(s, StatusCode::OK, "{scheme}: not refused at the door: {b}");
+        let (s, b) = call(
+            &state,
+            Method::POST,
+            "/api/timeline/mould",
+            &auth,
+            Some(json!({ "target_event_id": event, "parameter": "width", "value": 30.0 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{scheme}: {b}");
+        assert_eq!(refused_by(&b), vec!["authority.person_value_needs_login"]);
+        let message = b["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(scheme)
+                && message.contains("rejected")
+                && message.contains("anonymous dev user"),
+            "{scheme}: the refusal names the rejected credential: {b}"
+        );
+        assert!(
+            !message.contains("not-a-"),
+            "the refusal never repeats the secret: {message}"
+        );
+        assert_eq!(
+            b["details"]["decision"]["principal"]["user_id"],
+            json!("dev-insecure"),
+            "{b}"
+        );
+    }
+}
+
+/// Dev mode says so on every response (`X-Roshera-Dev-Insecure: 1`), the
+/// public probe and a refusal included, and CORS lets the app (:5173) read
+/// it; a server requiring a credential sends no such header.
+#[tokio::test]
+async fn dev_mode_says_so_on_every_response_and_the_app_can_read_it() {
+    let app = [("Origin", "http://localhost:5173")];
+    let dev = make_test_state().await;
+    for uri in ["/health", "/api/kernel/state", "/api/drawings/not-a-uuid"] {
+        let (_, h) = call_with_headers(&dev, uri, &app).await;
+        assert_eq!(
+            h.get("x-roshera-dev-insecure")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "{uri}: {h:?}"
+        );
+        let exposed = h
+            .get("access-control-expose-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            exposed.contains("x-roshera-dev-insecure"),
+            "{uri}: a cross-origin app can read it only if CORS exposes it: {h:?}"
+        );
+    }
+    let required = login_state().await;
+    for uri in ["/health", "/api/kernel/state"] {
+        let (_, h) = call_with_headers(&required, uri, &app).await;
+        assert!(
+            h.get("x-roshera-dev-insecure").is_none(),
+            "{uri}: not in dev mode: {h:?}"
+        );
+    }
+}
+
+/// Approving an agent's approval request is a person's signature: the
+/// anonymous dev user cannot give it (`authority.approval_needs_interactive_session`,
+/// now read as signed in). RED before: the dev user approved it.
+#[tokio::test]
+async fn in_dev_mode_the_anonymous_dev_user_cannot_approve_an_agents_request() {
+    let state = make_test_state().await;
+    let request = agents_pending_request(&state).await;
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &format!("/api/approvals/requests/{request}/decision"),
+        &[],
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(
+        refused_by(&b),
+        vec!["authority.approval_needs_interactive_session"]
+    );
+}
+
+/// Legitimate use: a person signed in, against a dev-mode server, approves
+/// the agent's request, and the approval is theirs.
+#[tokio::test]
+async fn in_dev_mode_a_logged_in_person_approves_an_agents_request() {
+    let state = make_test_state().await;
+    let request = agents_pending_request(&state).await;
+    let person = bearer(&state, "user_varun");
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &format!("/api/approvals/requests/{request}/decision"),
+        &[("Authorization", &person)],
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], json!("approved"), "{b}");
 }

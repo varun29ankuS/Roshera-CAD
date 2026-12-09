@@ -302,6 +302,7 @@ mod unit_tests {
             roles: Vec::new(),
             is_api_key: true,
             principal,
+            rejected_credential: None,
         }
     }
 

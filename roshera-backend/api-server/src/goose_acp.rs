@@ -2598,6 +2598,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         });
 
         let response = router
@@ -2672,6 +2673,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         };
 
         let (_raw_key, api_key) = mint_agent_session_key(&auth_manager, &auth_info)
@@ -2713,6 +2715,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         };
 
         let (_raw_key, api_key) = mint_agent_session_key(&auth_manager, &auth_info)
@@ -2751,6 +2754,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         };
 
         let (_raw_key, api_key) = mint_agent_session_key(&auth_manager, &auth_info)
@@ -2798,6 +2802,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         };
 
         let (raw_key, _api_key) = mint_agent_session_key(&auth_manager, &auth_info)
@@ -3059,6 +3064,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         });
         router
             .clone()

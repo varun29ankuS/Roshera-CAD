@@ -15,6 +15,7 @@ fn human() -> Principal {
         agent: None,
         basis: "credential_human",
         logged_in: true,
+        rejected_credential: None,
     }
 }
 
@@ -25,6 +26,7 @@ fn agent() -> Principal {
         agent: Some("Claude".to_string()),
         basis: "agent_header",
         logged_in: false,
+        rejected_credential: None,
     }
 }
 
@@ -265,19 +267,20 @@ fn a_change_that_states_a_dimension_twice_is_refused_citing_iso_129() {
 /// A person at the app, deciding a request someone else made, four-eyes off.
 fn at_the_app() -> ApprovalActFacts {
     ApprovalActFacts {
-        interactive: true,
+        logged_in: true,
         four_eyes: false,
         decider_is_requester: false,
     }
 }
 
-/// authority.approval_needs_interactive_session: an API key cannot approve
-/// or decide, even one minted for a person. Mutation: delete the forbid ->
-/// RED.
+/// authority.approval_needs_interactive_session: only a person signed in
+/// approves or decides -- not an API key, even one minted for a person, and
+/// not the dev bypass credential (decision (a), Varun 2026-12-08: approving
+/// is a person's signature). Mutation: delete the forbid -> RED.
 #[test]
 fn approvals_come_only_from_an_interactive_person_session() {
     let scripted = ApprovalActFacts {
-        interactive: false,
+        logged_in: false,
         ..at_the_app()
     };
     for a in [DrawingAction::CreateApproval, DrawingAction::DecideApproval] {
@@ -292,14 +295,21 @@ fn approvals_come_only_from_an_interactive_person_session() {
             "{a:?}"
         );
     }
-    // The fact: an API key is not a session, whatever its principal kind.
+    // The fact: an API key is not a login, whatever its principal kind; nor
+    // is the dev bypass credential; nor no credential.
     let key = AuthInfo {
         is_api_key: true,
         ..auth(PrincipalKind::Human)
     };
-    assert!(!interactive(Some(&key)));
-    assert!(interactive(Some(&auth(PrincipalKind::Human))));
-    assert!(!interactive(None));
+    assert!(!logged_in(Some(&key)));
+    assert!(logged_in(Some(&auth(PrincipalKind::Human))));
+    assert!(!logged_in(None));
+    let dev = AuthInfo {
+        user_id: crate::auth_middleware::DEV_INSECURE_USER_ID.to_string(),
+        session_id: Some("dev-session".to_string()),
+        ..auth(PrincipalKind::Human)
+    };
+    assert!(!logged_in(Some(&dev)));
 }
 
 /// authority.four_eyes: with four-eyes on, the requester's own user may not
@@ -416,6 +426,7 @@ fn auth(principal: PrincipalKind) -> AuthInfo {
         roles: Vec::new(),
         is_api_key: false,
         principal,
+        rejected_credential: None,
     }
 }
 
@@ -563,7 +574,39 @@ when { !context.on_main };
     let defect = KnownDefectFacts {
         unsound: true,
         layout_failed: false,
+        logged_in: true,
     };
+    // A person ships a known defect only signed in (tier 1): their API key,
+    // or the dev bypass, is refused by the one rule, and `human_may_edit`
+    // no longer permits it beside `release.person_may_ship_known_defect`.
+    let scripted = Principal {
+        logged_in: false,
+        ..human()
+    };
+    let unsigned = KnownDefectFacts {
+        logged_in: false,
+        ..defect
+    };
+    let d = ask(
+        shipped,
+        &scripted,
+        DrawingAction::ShipKnownDefect,
+        &artifact,
+        &unsigned,
+    );
+    assert_eq!(d.policies, vec!["release.known_defect_needs_login"]);
+    let allowed = ask(
+        shipped,
+        &human(),
+        DrawingAction::ShipKnownDefect,
+        &artifact,
+        &defect,
+    );
+    assert_eq!(
+        allowed.policies,
+        vec!["release.person_may_ship_known_defect"],
+        "one rule permits it"
+    );
     let d = ask(
         shipped,
         &agent(),

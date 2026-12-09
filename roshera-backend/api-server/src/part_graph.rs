@@ -477,7 +477,9 @@ fn refusal_of(policies: &[String]) -> (ErrorCode, &'static str) {
             "part_graph.targeted_part_needs_tag",
             ErrorCode::PolicyDenied,
             "this part has an approved target: say which node the change builds \
-             (X-Roshera-Node), or amend the target to add one",
+             (X-Roshera-Node), or amend the target to add one. It is a core rule -- geometry \
+             no node accounts for breaks the graph's progress -- and no installation rule \
+             lifts it",
         ),
         (
             "part_graph.history_rewrite_needs_person",
@@ -516,9 +518,10 @@ fn decide<F: Serialize>(
     Err(ApiError::new(
         code,
         format!(
-            "{} is refused by policy {}: {words}; nothing was changed",
+            "{} is refused by policy {}: {words}; nothing was changed{}",
             action.as_str(),
-            decision.policies.join(", ")
+            decision.policies.join(", "),
+            principal.rejected_credential_note().unwrap_or_default()
         ),
     )
     .with_details(json!({ "gate": "part_graph", "decision": decision })))

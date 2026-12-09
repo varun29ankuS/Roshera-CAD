@@ -574,6 +574,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: session_manager::PrincipalKind::Human,
+            rejected_credential: None,
         });
         req
     }

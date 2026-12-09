@@ -20,6 +20,30 @@ use crate::{build_router, AppState};
 const AGENT: Option<&str> = Some("Claude");
 const PERSON: Option<&str> = None;
 
+/// `req` sent SIGNED IN, as the person `test-person` at the app: approving a
+/// change or an agent's request is a person's signature, which the dev
+/// bypass credential (no credential, `ROSHERA_DEV_INSECURE`) cannot give
+/// (decision (a), Varun 2026-12-08). Dev mode honours the login.
+fn signed_in(state: &AppState, mut req: Request<Body>) -> Request<Body> {
+    let token = state
+        .session_manager
+        .auth_manager()
+        .create_token(
+            "test-person",
+            None,
+            vec!["user".to_string()],
+            session_manager::PrincipalKind::Human,
+        )
+        .expect("a test login token mints");
+    req.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {}", token.token)
+            .parse()
+            .expect("a bearer header parses"),
+    );
+    req
+}
+
 fn request(method: Method, uri: &str, agent: Option<&str>, body: Option<Value>) -> Request<Body> {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(a) = agent {
@@ -227,28 +251,34 @@ async fn a_persons_approval_lets_the_agent_make_exactly_that_change_once() {
     let state = make_test_state().await;
     let (drawing_id, dim) = bored_box_sheet(&state).await;
 
-    // The agent cannot confirm its own change.
+    // The agent cannot confirm its own change, even working under a login.
     let (s, body) = call(
         &state,
-        request(
-            Method::POST,
-            "/api/approvals",
-            AGENT,
-            Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+        signed_in(
+            &state,
+            request(
+                Method::POST,
+                "/api/approvals",
+                AGENT,
+                Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+            ),
         ),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(refused_by(&body), vec!["authority.approval_is_human"]);
 
-    // The person does.
+    // The person does, signed in.
     let (s, approval) = call(
         &state,
-        request(
-            Method::POST,
-            "/api/approvals",
-            PERSON,
-            Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+        signed_in(
+            &state,
+            request(
+                Method::POST,
+                "/api/approvals",
+                PERSON,
+                Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+            ),
         ),
     )
     .await;
@@ -518,16 +548,17 @@ async fn decide(
     who: Option<&str>,
     decision: &str,
 ) -> (StatusCode, Value) {
-    call(
-        state,
-        request(
-            Method::POST,
-            &format!("/api/approvals/requests/{request_id}/decision"),
-            who,
-            Some(json!({ "decision": decision })),
-        ),
-    )
-    .await
+    let req = request(
+        Method::POST,
+        &format!("/api/approvals/requests/{request_id}/decision"),
+        who,
+        Some(json!({ "decision": decision })),
+    );
+    // A person's decision is a signature: made signed in (decision (a)). An
+    // agent decides under the same login, so the one rule refusing it is
+    // that it is an agent (`authority.approval_is_human`), not that nobody
+    // is signed in.
+    call(state, signed_in(state, req)).await
 }
 
 async fn get_request(state: &AppState, request_id: &str) -> Value {
@@ -1493,13 +1524,18 @@ async fn four_eyes_on_refuses_the_requesters_own_decision_and_off_allows_it() {
         let mut state = make_test_state().await;
         state.four_eyes = on;
         let (drawing_id, dim) = bored_box_sheet(&state).await;
+        // The agent works under the person's own login: the agent and the
+        // person deciding are one user.
         let (_, refused) = call(
             &state,
-            request(
-                Method::POST,
-                &format!("/api/drawings/{drawing_id}/dimensions/{dim}"),
-                AGENT,
-                Some(json!({ "value": 8.0 })),
+            signed_in(
+                &state,
+                request(
+                    Method::POST,
+                    &format!("/api/drawings/{drawing_id}/dimensions/{dim}"),
+                    AGENT,
+                    Some(json!({ "value": 8.0 })),
+                ),
             ),
         )
         .await;
@@ -1507,7 +1543,6 @@ async fn four_eyes_on_refuses_the_requesters_own_decision_and_off_allows_it() {
             .as_str()
             .expect("request")
             .to_string();
-        // Under the dev credential the agent and the person are one user.
         let (s, body) = decide(&state, &request_id, PERSON, "approve").await;
         if on {
             assert_eq!(s, StatusCode::FORBIDDEN, "{body}");

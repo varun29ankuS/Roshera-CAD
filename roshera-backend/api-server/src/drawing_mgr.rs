@@ -3425,10 +3425,7 @@ async fn refuse_unsound_sheet_with(
         // The escape is needed (the layout check fails) and asked for:
         // shipping a sheet a checker would reject is a release decision,
         // the policy's (rules audit B8, `ship_known_defect`).
-        shipper.decide(crate::policy::KnownDefectFacts {
-            unsound: false,
-            layout_failed: true,
-        })?;
+        shipper.decide(false, true)?;
     }
 
     Ok(())

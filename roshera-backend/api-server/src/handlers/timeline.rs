@@ -9071,6 +9071,7 @@ mod author_from_auth_info_tests {
             roles: vec![],
             is_api_key,
             principal,
+            rejected_credential: None,
         }
     }
 

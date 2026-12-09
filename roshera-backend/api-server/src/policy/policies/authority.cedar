@@ -7,9 +7,11 @@
 // Every refusal is a `forbid` with an `@id`, so a refusal can always name the
 // rule that made it (a default deny names none).
 
-// A person may do any drawing action.
+// A person may do any drawing action -- except ship a known defect, which
+// one rule decides, in policies/release.cedar (so two permits cannot drift).
 @id("authority.human_may_edit")
-permit (principal is Roshera::Human, action, resource);
+permit (principal is Roshera::Human, action, resource)
+unless { action == Roshera::Action::"ship_known_defect" };
 
 // An agent may use every drawing action; the forbids below narrow it.
 @id("authority.agent_may_arrange")
@@ -121,16 +123,18 @@ forbid (
     resource
 );
 
-// Approvals come only from an interactive person session: a credential that
-// is an API key (a script, a service) cannot approve, even one minted for a
-// person.
+// Approvals come only from a person SIGNED IN: approving a change, or an
+// agent's request for one, is a person's signature. Neither an API key (a
+// script, a service, even one minted for a person) nor the dev bypass
+// credential (ROSHERA_DEV_INSECURE with no valid credential) gives it
+// (decision (a), Varun 2026-12-08). Tier 1: no installation permit lifts it.
 @id("authority.approval_needs_interactive_session")
 forbid (
     principal,
     action in [Roshera::Action::"create_approval", Roshera::Action::"decide_approval"],
     resource
 )
-unless { context.interactive };
+unless { context.logged_in };
 
 // Four-eyes (an installation's option, off by default: ROSHERA_FOUR_EYES):
 // the person deciding a request is not the user under whom it was made; and

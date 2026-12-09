@@ -59,10 +59,10 @@ namespace Roshera {
 
     // The facts of a person's approval act.
     type ApprovalAct = {
-        // The credential is an interactive person session (a login, or the
-        // dev bypass), not an API key: approvals come only from a person at
-        // the app.
-        interactive: Bool,
+        // The credential is a verified login session -- not an API key, not
+        // the dev bypass credential: approving is a person's signature, made
+        // signed in at the app.
+        logged_in: Bool,
         // Four-eyes is on for this installation (`ROSHERA_FOUR_EYES`).
         four_eyes: Bool,
         // The person deciding is the user under whom the request was made.
@@ -381,6 +381,9 @@ namespace Roshera {
         unsound: Bool,
         // The sheet's layout check has errors.
         layout_failed: Bool,
+        // The credential is a verified login session: shipping a known
+        // defect is a person's signature.
+        logged_in: Bool,
     };
 
     // An export that ships what the kernel knows is defective, on the

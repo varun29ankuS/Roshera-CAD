@@ -28,9 +28,10 @@
 //! request records the part's history head (`model_state`, the last event of
 //! the branch that is not an audit, drawing, GD&T, label or export record),
 //! and using it after the part has changed is refused ("the approval was for
-//! an earlier state of the part; ask again"). Approving and deciding are acts
-//! of an interactive person session (an API key cannot approve,
-//! `authority.approval_needs_interactive_session`); with four-eyes on
+//! an earlier state of the part; ask again"). Approving and deciding are a
+//! person's signature, made signed in (an API key cannot approve, nor the dev
+//! bypass credential: `authority.approval_needs_interactive_session` reads
+//! `logged_in`); with four-eyes on
 //! (`ROSHERA_FOUR_EYES=1`) the person deciding is not the user the request
 //! was made under (`authority.four_eyes`).
 //!
@@ -76,7 +77,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{authorize, engine, interactive, ApprovalActFacts, DrawingAction, PolicyDecision};
+use super::{authorize, engine, logged_in, ApprovalActFacts, DrawingAction, PolicyDecision};
 use super::{Principal, PrincipalType, Resource, ValueFacts};
 use crate::auth_middleware::AuthInfo;
 use crate::error_catalog::{ApiError, ErrorCode};
@@ -1029,7 +1030,7 @@ pub async fn create_approval(
         // A direct approval has no requester to compare; four-eyes holds it
         // at USE instead (`approver_is_user`, `decide_value_change`).
         &ApprovalActFacts {
-            interactive: interactive(auth.as_deref()),
+            logged_in: logged_in(auth.as_deref()),
             four_eyes: state.four_eyes,
             decider_is_requester: false,
         },
@@ -1195,8 +1196,9 @@ static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync
 /// `POST /api/approvals/requests/{id}/decision` -- a person approves or
 /// declines a pending request: `{"state": "approved", "approval_id"}` or
 /// `{"state": "declined"}`. An agent is refused
-/// (`authority.approval_is_human`), so is an API key
-/// (`authority.approval_needs_interactive_session`) and, with four-eyes on
+/// (`authority.approval_is_human`), so is anyone not signed in -- an API
+/// key, the dev bypass credential (`authority.approval_needs_interactive_session`)
+/// -- and, with four-eyes on
 /// for this installation, the user the request was made under
 /// (`authority.four_eyes`); a request no longer pending is refused with its
 /// state.
@@ -1236,7 +1238,7 @@ pub async fn decide_request(
         DrawingAction::DecideApproval,
         &rec.binding.resource(),
         &ApprovalActFacts {
-            interactive: interactive(auth.as_deref()),
+            logged_in: logged_in(auth.as_deref()),
             four_eyes: state.four_eyes,
             decider_is_requester: principal.user_id == rec.requested_by.user_id,
         },

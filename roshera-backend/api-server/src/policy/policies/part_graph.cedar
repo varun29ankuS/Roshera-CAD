@@ -105,7 +105,9 @@ unless { context.has_reason };
 
 // On a part whose target a person has approved, every geometry change is
 // made for a node of it: an untagged change is geometry no node accounts for
-// (unplanned, D4). An installation may relax this rule.
+// (unplanned, D4), and it breaks the graph's progress. A core rule (tier 1):
+// a `forbid`, so no installation permit lifts it -- a part that needs an
+// untargeted change amends its target or takes the change to a branch.
 @id("part_graph.targeted_part_needs_tag")
 forbid (
     principal,
