@@ -24,11 +24,11 @@
 ---
 
 <p align="center">
-  <img src="assets/Roshera_demo.gif" alt="Roshera demo — an agent builds a rocket thrust chamber and a keyed gear pair, each verified watertight and sound" width="100%" />
+  <img src="assets/roshera-demo-2026-12.gif" alt="Roshera demo: a supplier's STEP file is imported and certified sound, then drawn on an A3 sheet with ISO 286 fits, datums and position tolerances; frames that measure out of spec are caught and undone on the timeline" width="100%" />
 </p>
 
 <p align="center">
-  <em>An agent drives the kernel over the bridge to build real mechanical parts — a revolved rocket thrust chamber and a pair of keyed involute gears — and the kernel certifies each one as a closed, watertight, physically-sound solid.</em>
+  <em>A supplier's STEP file to a production drawing (shown at 2× speed). The import is certified sound. Asked for H7 on a Ø20 bore the part does not have, it asks instead of guessing. Fits come from ISO 286. When three position frames come out wrong, the kernel measures them out of spec, and the edit is undone on the timeline.</em>
 </p>
 
 ---
@@ -57,9 +57,9 @@ The benchmark is reproducible (`geometry-engine/tests/injected_defect_benchmark.
 
 The same certificate acts as the referee for autonomous design. A certified exploration harness (`geometry-engine/examples/certified_exploration.rs`) samples rocket-engine variants deterministically from a seed, lets the certificate kill every unsound one, and ranks the sound survivors by wall-material volume at a fixed internal-volume target — so the winner is provably the most material-efficient *sound* design in the sweep, not merely one that renders well. An optimizer without the certificate happily picks corpses; ours can't.
 
-| Dark Mode | Light Mode |
+| Imported STEP, certified, drawn | Drawing with fits, and what is still open |
 |-----------|------------|
-| ![Dark Mode](roshera-app/docs/screenshots/dark-mode.png) | ![Light Mode](roshera-app/docs/screenshots/light-mode.png) |
+| ![A heatsink imported from STEP: the soundness certificate beside its A3 drawing](assets/screenshots/heatsink-certified-drawing.png) | ![A linkage bracket drawing with an H7 hole table; the assistant lists what is not yet dimensioned or confirmed](assets/screenshots/linkage-bracket-drawing.png) |
 
 ## Soundness is not fidelity
 
