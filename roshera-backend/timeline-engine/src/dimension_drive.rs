@@ -208,6 +208,57 @@ pub fn editable_parameters(events: &[TimelineEvent]) -> Vec<EditableParameter> {
         .collect()
 }
 
+/// Whether `key` of the step at `sequence` is a size an edit may change in
+/// `events`: THE resolver every edit uses (the mould route's policy, the
+/// mould itself, the drawing's dimension drive) -- one rule, so a target the
+/// policy cannot see is a target the mould refuses (rules audit B2).
+pub fn is_editable(events: &[TimelineEvent], sequence: u64, key: &str) -> bool {
+    numeric_parameters(events)
+        .iter()
+        .any(|(s, _, _, k, _)| *s == sequence && k == key)
+}
+
+/// The parameters that move together with `key` of the step at `sequence`
+/// -- the other members of the same feature, by the rule the dimension
+/// drive groups them ([`probe_units`]: equal coaxial cutters) -- each with
+/// its value now. Empty for a parameter that moves alone. The server derives
+/// a mould's linked set from this, never from the caller (rules audit B1).
+pub fn linked_parameters(
+    events: &[TimelineEvent],
+    sequence: u64,
+    key: &str,
+) -> Vec<LinkedParameter> {
+    let overrides = OverrideSet::collect(events);
+    let params: Vec<(u64, Uuid, String, String, f64)> = numeric_parameters(events)
+        .into_iter()
+        .map(|(seq, id, command, k, recorded)| {
+            let value = overrides.value_for(seq, &k).unwrap_or(recorded);
+            (seq, id, command, k, value)
+        })
+        .collect();
+    let Some(me) = params.iter().position(|p| p.0 == sequence && p.3 == key) else {
+        return Vec::new();
+    };
+    probe_units(events, &overrides, &params)
+        .into_iter()
+        .find(|unit| unit.contains(&me))
+        .map(|unit| {
+            unit.into_iter()
+                .filter(|&k| k != me)
+                .map(|k| {
+                    let (s, id, _, key, v) = &params[k];
+                    LinkedParameter {
+                        target_sequence: *s,
+                        target_event_id: *id,
+                        parameter: key.clone(),
+                        value: *v,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Every `(sequence, event id, command, key, recorded value)` a mould could
 /// edit on a geometry event.
 fn numeric_parameters(events: &[TimelineEvent]) -> Vec<(u64, Uuid, String, String, f64)> {

@@ -51,6 +51,10 @@ use crate::AppState;
 /// The history event one dimension annotation is recorded as.
 pub const DIMENSION_UPDATE_EVENT: &str = "drawing.dimension.update";
 
+/// The audit-log entry of a person's signed waiver of a dimension (a
+/// suppression signed at a login session).
+pub const DIMENSION_WAIVED_ENTRY: &str = "dimension.waived";
+
 fn drawing_not_found(id: Uuid) -> ApiError {
     ApiError::new(ErrorCode::SolidNotFound, format!("drawing {id} not found"))
 }
@@ -121,11 +125,13 @@ pub struct AnnotateDimensionRequest {
     /// layout puts it: sheet millimetres `[right, down]`. `null` puts it back.
     #[serde(default, deserialize_with = "present")]
     pub text_shift_mm: Option<Option<[f64; 2]>>,
-    /// `{"by":"<name>","reason":"..."}` takes the dimension off the sheet
-    /// (the certificate lists it as a waived omission naming `by`); `null`
-    /// puts it back.
+    /// `{"reason":"..."}` takes the dimension off the sheet; `null` puts it
+    /// back. The signer is the request's principal, written by the server
+    /// (rules audit B5): a person signed in signs a waiver (the certificate
+    /// lists a waived omission naming them); anyone else's suppression is
+    /// recorded as awaiting a person, and the sheet stays incomplete.
     #[serde(default, deserialize_with = "present")]
-    pub suppressed: Option<Option<Waiver>>,
+    pub suppressed: Option<Option<SuppressionRequest>>,
     /// The value printed to this many decimal places (the measured value,
     /// rounded); `null` back to the sheet's own style.
     #[serde(default, deserialize_with = "present")]
@@ -153,9 +159,38 @@ pub struct AnnotateDimensionRequest {
     pub text_flipped: Option<bool>,
 }
 
+/// A suppression as a request asks for it: its reason. The signer is never
+/// read from a request (rules audit B5, 2026-12-08: the signer was the
+/// body's free text, so an agent could sign as a person).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuppressionRequest {
+    /// Accepted for the clients that still send it, and ignored: the
+    /// server writes the signer from the request's principal.
+    #[serde(default)]
+    pub by: Option<String>,
+    /// Why it is taken off the sheet.
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl SuppressionRequest {
+    /// The waiver this suppression records, signed by `principal`: a
+    /// person's signed waiver at a login session, otherwise a suppression
+    /// awaiting a person.
+    pub fn waiver(&self, principal: &Principal) -> Waiver {
+        if principal.is_signing_person() {
+            Waiver::signed(principal.signature(), self.reason.trim())
+        } else {
+            Waiver::proposed(principal.signature(), self.reason.trim())
+        }
+    }
+}
+
 impl AnnotateDimensionRequest {
-    /// `current` with this request's fields applied.
-    fn applied_to(&self, current: Option<&DimensionEdit>) -> DimensionEdit {
+    /// `current` with this request's fields applied, any suppression signed
+    /// by `signer`.
+    fn applied_to(&self, current: Option<&DimensionEdit>, signer: &Principal) -> DimensionEdit {
         let mut edit = current.cloned().unwrap_or_default();
         if let Some(t) = &self.tolerance {
             edit.tolerance = t.clone();
@@ -195,7 +230,7 @@ impl AnnotateDimensionRequest {
             edit.text_shift_mm = shift.filter(|s| s[0].abs() > 1e-9 || s[1].abs() > 1e-9);
         }
         if let Some(w) = &self.suppressed {
-            edit.suppressed = w.clone();
+            edit.suppressed = w.as_ref().map(|s| s.waiver(signer));
         }
         edit
     }
@@ -410,7 +445,7 @@ pub async fn annotate_dimension(
     // The candidate: the edit made on a copy.
     let before_drawing = snapshot.clone();
     let mut candidate = snapshot;
-    let edit = req.applied_to(candidate.dimension_edit(&dim));
+    let edit = req.applied_to(candidate.dimension_edit(&dim), &principal);
     let key = candidate
         .set_dimension_edit(&dim, edit.clone(), known_omitted_key)
         .map_err(|e| edit_refusal(id, &dim, e))?;
@@ -484,6 +519,34 @@ pub async fn annotate_dimension(
     } else {
         serde_json::json!({ "key": key, "placed": false, "edit": edit })
     };
+    // A person's signed waiver is a person's act: it goes in the audit log
+    // before the sheet changes, and a waiver the log cannot hold is no
+    // waiver -- refused, nothing changed (audit S5).
+    if let Some(w) = edit.suppressed.as_ref().filter(|w| w.is_signed()) {
+        if suppresses {
+            state
+                .audit_log
+                .append(
+                    DIMENSION_WAIVED_ENTRY,
+                    serde_json::json!({
+                        "drawing_id": id,
+                        "dimension": dim,
+                        "key": key,
+                        "by": w.by,
+                        "reason": w.reason,
+                        "principal": decision.principal,
+                        "policies": decision.policies,
+                        "bundle_digest": decision.bundle_digest,
+                    }),
+                )
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::RecordingFailed,
+                        format!("the waiver could not be recorded, so nothing was changed: {e}"),
+                    )
+                })?;
+        }
+    }
     let after_drawing = candidate.clone();
     *sheet = candidate;
 

@@ -109,6 +109,8 @@ mod request_values;
 #[cfg(test)]
 mod router_integration_tests;
 #[cfg(test)]
+mod rules_audit_tests;
+#[cfg(test)]
 mod sheet_export_gate_tests;
 #[cfg(test)]
 mod sheet_orientation_tests;
@@ -11515,6 +11517,11 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/agent/parts/{id}/gdt",
             get(handlers::gdt::get_gdt_handler),
         )
+        // A person confirms GD&T an agent proposed (rules audit B10).
+        .route(
+            "/api/agent/parts/{id}/gdt/confirm",
+            post(handlers::gdt::confirm_gdt_handler),
+        )
         .route(
             "/api/agent/pointer",
             get(handlers::agent::get_pointer).post(handlers::agent::set_pointer),
@@ -12046,11 +12053,17 @@ async fn agent_author_layer(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let agent = request
-        .headers()
-        .get("x-roshera-agent")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    // The policy's one definition of an agent (audit C7): an agent's
+    // credential is attributed as the agent it was minted for, with or
+    // without the header. A credential of UNKNOWN kind gets an agent's
+    // rights from the policy but is not recorded as an agent's work: its
+    // authorship stays the minimal `Author::User` with its verified id
+    // (AUTHORSHIP-A2) -- a record never names an agent it cannot name.
+    let agent = verification_scope::acting_agent(
+        request.extensions().get::<auth_middleware::AuthInfo>(),
+        request.headers(),
+    )
+    .and_then(|p| p.agent);
     match agent {
         Some(name) if !name.is_empty() => {
             timeline_engine::recorder_bridge::AUTHOR_OVERRIDE
@@ -12269,7 +12282,10 @@ async fn check_declared_intent(
     next: axum::middleware::Next,
     ledger: &verification_scope::VerificationLedger,
 ) -> axum::response::Response {
-    let session = verification_scope::agent_session_key(request.headers());
+    let session = verification_scope::agent_session_key(
+        request.extensions().get::<auth_middleware::AuthInfo>(),
+        request.headers(),
+    );
     let builds = !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -12301,11 +12317,13 @@ async fn gate_on_declared_intent(
     let applies = match posture {
         IntentPosture::Optional => false,
         IntentPosture::Required => true,
-        IntentPosture::AgentRequests => request
-            .headers()
-            .get("x-roshera-agent")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| !v.trim().is_empty()),
+        // The policy's one definition of an agent (audit C7): an agent's
+        // credential is asked for its intent with or without the header.
+        IntentPosture::AgentRequests => verification_scope::acting_agent(
+            request.extensions().get::<auth_middleware::AuthInfo>(),
+            request.headers(),
+        )
+        .is_some(),
     };
     if !applies {
         return next.run(request).await;
@@ -12470,6 +12488,9 @@ async fn document_scope_layer(
 ///   `Idempotency-Key`. The first three are the standard set every
 ///   browser SPA needs; `Idempotency-Key` is the api-server's
 ///   custom mutation key (see `idempotency::IDEMPOTENCY_KEY_HEADER`).
+/// * **Exposed headers** — `X-Roshera-Dev-Insecure`
+///   (`auth_middleware::DEV_INSECURE_HEADER`), so the app can read on any
+///   response that the server runs in dev mode.
 /// * **Credentials** — allowed when origins are explicit, disabled
 ///   when origins are `*`. Required for cookie-based session auth
 ///   to survive a cross-origin request.
@@ -12499,9 +12520,15 @@ fn build_cors_layer() -> CorsLayer {
         HeaderName::from_static(idempotency::IDEMPOTENCY_KEY_HEADER),
     ];
 
+    // The app reads the dev-mode header (`X-Roshera-Dev-Insecure`) on every
+    // response to warn its user; it calls this server cross-origin, so a
+    // browser hides the header unless CORS exposes it.
     let base = CorsLayer::new()
         .allow_methods(methods)
-        .allow_headers(headers);
+        .allow_headers(headers)
+        .expose_headers([HeaderName::from_static(
+            auth_middleware::DEV_INSECURE_HEADER,
+        )]);
 
     let trimmed = raw.trim();
     if trimmed == "*" {

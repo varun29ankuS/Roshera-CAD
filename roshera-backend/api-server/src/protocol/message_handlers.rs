@@ -2561,7 +2561,7 @@ pub(crate) async fn ws_export_stl_message(
     // `acknowledge_unsound` field, so this transport refuses without an
     // escape; the REST route takes the flag for repair flows.
     if let Err(refusal) =
-        crate::handlers::export::export_soundness_gate(model, &solids_to_export, false)
+        crate::handlers::export::export_soundness_gate(model, &solids_to_export, false, None)
     {
         return refusal.into_ws_error(request_id);
     }
@@ -2622,7 +2622,7 @@ pub(crate) async fn ws_export_obj_message(
     // shared gate; a gate wired into one transport's STL arm and not its
     // OBJ arm is the same hole in a smaller room.
     if let Err(refusal) =
-        crate::handlers::export::export_soundness_gate(model, &solids_to_export, false)
+        crate::handlers::export::export_soundness_gate(model, &solids_to_export, false, None)
     {
         return refusal.into_ws_error(request_id);
     }

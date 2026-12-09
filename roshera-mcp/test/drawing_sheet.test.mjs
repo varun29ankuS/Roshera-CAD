@@ -309,7 +309,7 @@ const CHANGES = {
   drawing_move_view: { drawing_id: D, view: "TOP", to: [140, 90] },
   drawing_reattach_leader: { drawing_id: D, dimension: "d27" },
   drawing_remove_view: { drawing_id: D, view: "RIGHT" },
-  drawing_remove_dimension: { drawing_id: D, dimension: "d19", by: "agent", reason: "stated twice" },
+  drawing_remove_dimension: { drawing_id: D, dimension: "d19", reason: "stated twice" },
   drawing_add_view: { drawing_id: D, name: "LEFT", projection: "left", like_view: FRONT_ID },
   drawing_rename: { drawing_id: D, name: "BRACKET 2" },
   // The dimensioning tools (slice 2).

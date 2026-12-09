@@ -410,6 +410,37 @@ async fn under_dev_insecure_a_headerless_caller_cannot_approve_a_target() {
     );
 }
 
+/// Decision (a), Varun 2026-12-08: under ROSHERA_DEV_INSECURE a login the
+/// server rejects (a token from before a restart) makes the caller the
+/// anonymous dev user, and the refusal of its approval says the credential
+/// was rejected -- never a silent "not logged in". A valid login against the
+/// same dev-mode server approves.
+#[tokio::test]
+async fn under_dev_insecure_a_rejected_login_is_told_and_a_valid_one_approves() {
+    let state = make_test_state().await;
+    let part = new_part(&state, &Who::Nobody).await;
+    let (s, d) = declare(&state, &Who::Nobody, &part, plate_and_hole(8.0)).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let hash = d["target_hash"].as_str().unwrap().to_string();
+    let stale = Who::Person("Bearer not-a-token-anyone-minted".to_string());
+    let (s, b) = approve(&state, &stale, &part, &hash).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(
+        refused_by(&b),
+        vec!["part_graph.approval_needs_interactive_session"]
+    );
+    let message = b["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Bearer")
+            && message.contains("rejected")
+            && message.contains("anonymous dev user"),
+        "the refusal names the rejected login: {b}"
+    );
+    let person = Who::Person(bearer(&state, "user_varun"));
+    let (s, b) = approve(&state, &person, &part, &hash).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
 #[tokio::test]
 async fn a_logged_in_person_approves() {
     let state = login_state().await;
@@ -595,6 +626,35 @@ async fn an_untagged_call_on_a_targeted_part_is_refused() {
     let (s, b) = create_box(&state, &agent, &part, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(refused_by(&b), vec!["part_graph.targeted_part_needs_tag"]);
+    // It is a core rule (a `forbid`: an untagged build breaks the graph's
+    // progress), and both its refusal and its rule text say so -- neither
+    // promises a relaxation no installation can make (Cedar's forbid beats
+    // every permit). RED before: the rule's text said "An installation may
+    // relax this rule" and the refusal did not say it is fixed.
+    let message = b["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("no installation rule lifts it"),
+        "the refusal says the rule is fixed: {message}"
+    );
+    let cedar = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/policy/policies/part_graph.cedar"),
+    )
+    .unwrap_or_default()
+    .replace("\r\n", "\n");
+    let rule_text = cedar
+        .split("@id(\"part_graph.targeted_part_needs_tag\")")
+        .next()
+        .and_then(|before| before.rsplit("\n\n").next())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(!rule_text.is_empty(), "the rule has its comment");
+    for promise in ["relax", "may permit", "may lift"] {
+        assert!(
+            !message.to_ascii_lowercase().contains(promise) && !rule_text.contains(promise),
+            "nothing promises '{promise}': refusal {message}; rule text {rule_text}"
+        );
+    }
 }
 
 #[tokio::test]

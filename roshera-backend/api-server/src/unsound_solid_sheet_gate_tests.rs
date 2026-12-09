@@ -43,7 +43,7 @@
 
 #![cfg(test)]
 
-use crate::durability_boot_tests::{dispatch, get, post};
+use crate::durability_boot_tests::{dispatch, dispatch_signed_in, get, post};
 use crate::router_integration_tests::{make_test_state, seed_box_with_drifted_construction};
 use crate::AppState;
 
@@ -150,40 +150,10 @@ async fn register_drawing_for(state: &AppState, solid_id: u32) -> Uuid {
 /// the same technique `sheet_export_gate_tests::make_a_dimension_stale`
 /// uses (duplicated: that helper is private to its module).
 async fn make_a_dimension_stale(state: &AppState, drawing_id: Uuid) {
-    // The sheet must disagree with the live part in a way regenerating it
-    // CANNOT repair. Since 2026-11-12 an export brings a stale sheet up to
-    // date from the document's history first, so tampering the stored sheet
-    // (what this helper used to do) is simply repaired. What regenerating
-    // cannot fix is a live model that has moved away from its own history:
-    // scale the part in the live model with the history recorder detached,
-    // so the sheet rebuilt from history still shows the old size.
-    use geometry_engine::drawing::types::ViewSource;
-    use geometry_engine::math::Matrix4;
-    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
-    let handle = state
-        .drawings
-        .get(&drawing_id)
-        .expect("drawing must be registered before its part can drift");
-    let solid = handle
-        .read()
-        .await
-        .views
-        .iter()
-        .map(|v| match v.source {
-            ViewSource::Part { solid_id, .. } => solid_id,
-        })
-        .next()
-        .expect("fixture precondition: the sheet has a view of its part");
-    let mut model = state.model.write().await;
-    let recorder = model.attach_recorder(None);
-    transform_solid(
-        &mut model,
-        solid,
-        Matrix4::scale(1.5, 1.0, 1.0),
-        TransformOptions::default(),
-    )
-    .expect("scale the part outside its history");
-    let _ = model.attach_recorder(recorder);
+    // The one fixture (`sheet_export_gate_tests`): the live part moved away
+    // from its history, then verified again, so the export answers about the
+    // SHEET rather than refusing the unverified solid first (audit C6).
+    crate::sheet_export_gate_tests::make_a_dimension_stale(state, drawing_id).await;
 }
 
 fn assert_unsound_base_refusal(status: StatusCode, body: &serde_json::Value, solid_id: u32) {
@@ -316,7 +286,9 @@ async fn acknowledge_unsound_true_lets_the_one_call_svg_proceed() {
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    // Shipping a known defect is a person's signature: signed in
+    // (`release.known_defect_needs_login`).
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"
@@ -388,7 +360,7 @@ async fn acknowledge_unsound_true_lets_the_registered_export_proceed() {
                 .expect("drawing id must parse")
         };
 
-        let (status, body) = dispatch(
+        let (status, body) = dispatch_signed_in(
             &state,
             get(&format!(
                 "/api/drawings/{drawing_id}/{kind}?acknowledge_unsound=true"
@@ -579,7 +551,7 @@ async fn a_registered_export_using_only_acknowledge_unsound_records_only_that_fl
             .expect("drawing id must parse")
     };
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/drawings/{drawing_id}/pdf?acknowledge_unsound=true"
@@ -620,7 +592,7 @@ async fn the_one_call_svg_export_using_only_acknowledge_unsound_records_only_tha
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"
@@ -923,7 +895,7 @@ async fn the_one_call_svg_export_using_acknowledge_unsound_also_stamps_the_canon
     let state = make_test_state().await;
     let (_uuid, solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    let (status, body) = dispatch_signed_in(
         &state,
         get(&format!(
             "/api/parts/{solid_id}/drawing.svg?acknowledge_unsound=true"

@@ -214,10 +214,10 @@ export function registerDrawingHandsTools(server: ToolHost): void {
     {
       drawing_id: drawingId,
       dimension: z.string().describe("dimension id from drawing_dimensions"),
-      by: z.string().describe("who removes it"),
       reason: z.string().optional().describe("why (an agent must say)"),
     },
-    async ({ drawing_id, dimension, by, reason }) =>
-      hand(drawing_id, { verb: "remove_dimension", dimension, by, reason: reason ?? "" }),
+    // The signer is the server's, from the login (rules audit B5).
+    async ({ drawing_id, dimension, reason }) =>
+      hand(drawing_id, { verb: "remove_dimension", dimension, reason: reason ?? "" }),
   );
 }

@@ -106,8 +106,17 @@ pub struct DimensionOmission {
     /// Durable dimension id, when it has one.
     pub pid: Option<String>,
     pub reason: OmissionReason,
-    /// Who waived it, when someone did.
+    /// Who suppressed it, when someone did: a person's signed waiver, or a
+    /// suppression awaiting a person ([`Waiver::awaiting_person`]).
     pub waiver: Option<Waiver>,
+}
+
+impl DimensionOmission {
+    /// A person signed for leaving it off: the sheet owes it no longer. A
+    /// suppression awaiting a person is still owed.
+    pub fn is_waived(&self) -> bool {
+        self.waiver.as_ref().is_some_and(Waiver::is_signed)
+    }
 }
 
 /// The three principal directions a part is dimensioned from. A dimension is
@@ -500,10 +509,11 @@ fn chain_covers(c: &Dimension2d, chained: &[Dimension2d]) -> bool {
 }
 
 /// One line per (view, kind) for a person: `"3 angles not dimensioned on
-/// FRONT"`. Waived omissions are not counted here.
+/// FRONT"`. Waived omissions are not counted here; a suppression awaiting a
+/// person is not waived, and is.
 pub fn omission_summary(omissions: &[DimensionOmission]) -> Vec<String> {
     let mut groups: Vec<((&str, &str), usize)> = Vec::new();
-    for o in omissions.iter().filter(|o| o.waiver.is_none()) {
+    for o in omissions.iter().filter(|o| !o.is_waived()) {
         let key = (o.view.as_str(), o.kind.as_str());
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, n)) => *n += 1,

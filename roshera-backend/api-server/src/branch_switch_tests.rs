@@ -847,7 +847,7 @@ async fn a_mould_whose_rebuild_would_be_refused_appends_nothing() {
     let history_before = branch_history(&state, b).await;
     let volumes_before = live_volumes(&state).await;
 
-    let (s, body) = dispatch(
+    let (s, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         post(
             "/api/timeline/mould",

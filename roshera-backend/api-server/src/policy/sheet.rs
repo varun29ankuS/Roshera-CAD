@@ -32,7 +32,8 @@ pub struct SheetReading {
     pub sound: bool,
     pub complete: bool,
     pub redundant: i64,
-    /// Un-waived omissions: model dimensions no view states.
+    /// Un-waived omissions: model dimensions no view states that no person
+    /// signed for (a suppression awaiting a person is one).
     pub omitted: Vec<DimensionOmission>,
 }
 
@@ -60,7 +61,7 @@ impl SheetReading {
             omitted: cert
                 .omissions
                 .iter()
-                .filter(|o| o.waiver.is_none())
+                .filter(|o| !o.is_waived())
                 .cloned()
                 .collect(),
         }
@@ -93,6 +94,8 @@ pub fn change_facts(
         suppresses,
         reason_given,
         waiver_given: false,
+        // The principal's, set by `authorize_sheet`.
+        logged_in: false,
     }
 }
 

@@ -749,6 +749,7 @@ pub struct RevokeKeyResponse {
 pub async fn provision_api_key_handler(
     State(state): State<AppState>,
     Extension(auth_info): Extension<AuthInfo>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<ProvisionKeyRequest>,
 ) -> (StatusCode, Json<ProvisionKeyResponse>) {
     let name = payload.name.trim();
@@ -811,6 +812,47 @@ pub async fn provision_api_key_handler(
     // Who provisions a credential simply does not determine whose
     // credential it is. Unknown-until-declared is the only honest default.
     let principal = payload.principal.clone().unwrap_or_default();
+    // ...but it bounds what may be declared (rules audit B4, 2026-12-08): a
+    // credential mints only its own kind or a narrower one. A person at a
+    // verified login session may mint any kind -- that is how a person makes
+    // a key for their agent. Any other caller -- an agent's credential, any
+    // API key (a script, even one minted for a person), the dev bypass
+    // credential, a login sending the agent header -- mints only an agent's
+    // key or one of unknown kind, never a person's: an agent must not be
+    // able to make itself a person to the policy.
+    let caller = crate::policy::Principal::of_request(Some(&auth_info), &headers);
+    if !caller.is_signing_person() && matches!(principal, session_manager::PrincipalKind::Human) {
+        warn!(
+            "API-key provisioning refused for {} — a {} credential may not mint a person's key",
+            auth_info.user_id, caller.basis
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ProvisionKeyResponse {
+                success: false,
+                id: None,
+                key: None,
+                prefix: None,
+                name: None,
+                expires_at: None,
+                message: format!(
+                    "Only a person signed in at the app may make a person's key: this \
+                     credential may make an agent's key (principal {{\"kind\":\"agent\", \
+                     \"model\":...}}) or one of unknown kind{}",
+                    caller
+                        .rejected_credential
+                        .as_deref()
+                        .map(|r| format!(
+                            ". The credential this request sent ({r}) was rejected, so it \
+                             was treated as the anonymous dev user (ROSHERA_DEV_INSECURE), \
+                             who is not signed in"
+                        ))
+                        .unwrap_or_default()
+                ),
+                error: Some("KEY_KIND_ABOVE_CREDENTIAL".to_string()),
+            }),
+        );
+    }
     match auth_manager
         .provision_api_key(
             &auth_info.user_id,

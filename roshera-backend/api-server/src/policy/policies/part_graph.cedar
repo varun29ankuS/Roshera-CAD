@@ -105,7 +105,9 @@ unless { context.has_reason };
 
 // On a part whose target a person has approved, every geometry change is
 // made for a node of it: an untagged change is geometry no node accounts for
-// (unplanned, D4). An installation may relax this rule.
+// (unplanned, D4), and it breaks the graph's progress. A core rule (tier 1):
+// a `forbid`, so no installation permit lifts it -- a part that needs an
+// untargeted change amends its target or takes the change to a branch.
 @id("part_graph.targeted_part_needs_tag")
 forbid (
     principal,
@@ -114,13 +116,22 @@ forbid (
 )
 when { context.target_approved_current };
 
-// Rewriting history (truncating or clearing it) is a person's act.
+// Rewriting the main history (truncating or clearing it) is a person's act,
+// never an agent's: no installation rule can lift this. Off main, no shipped
+// rule permits an agent either (Cedar's default deny); an installation with
+// an Explore mode may add its own permit for branches other than main, e.g.
+//     permit (principal is Roshera::Agent,
+//             action in [Roshera::Action::"truncate_history",
+//                        Roshera::Action::"clear_history"], resource)
+//     when { !context.on_main };
+// which this forbid still overrides on main.
 @id("part_graph.history_rewrite_needs_person")
 forbid (
     principal is Roshera::Agent,
     action in [Roshera::Action::"truncate_history", Roshera::Action::"clear_history"],
     resource
-);
+)
+when { context.on_main };
 
 // History that holds a target is never cut: a target changes by amendment,
 // and a different build is a branch (D2).

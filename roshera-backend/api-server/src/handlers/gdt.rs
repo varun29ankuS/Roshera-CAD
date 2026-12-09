@@ -40,12 +40,14 @@
 //! /api/agent/parts/{id}/select-face`). Selector resolution reuses the
 //! `resolve_selector` machinery from the label handler (same function).
 
+use crate::auth_middleware::AuthInfo;
 use crate::error_catalog::ApiError;
 use crate::part_mgr::ActiveModel;
+use crate::policy::{DrawingAction, GdtFacts, PolicyDecision, Principal, Resource};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use geometry_engine::gdt::model::{
@@ -91,6 +93,10 @@ pub struct DatumWire {
     /// Resolution at query time: either `{ "status": "live", "origin": ...,
     /// "direction": ... }` or `{ "status": "dangling" }`.
     pub resolution: DatumResolutionWire,
+    /// Who decided it: `confirmed` (a person), `proposed` (an agent's,
+    /// awaiting a person) or `unrecorded` (made before GD&T was decided).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<&'static str>,
 }
 
 /// Serialisable representation of [`DatumResolution`].
@@ -243,6 +249,10 @@ pub struct AnnotationWire {
     /// `None` when the feature is dangling (PID no longer resolves to a
     /// face) — the viewport must not attempt a tint in that case.
     pub target_face_id: Option<u32>,
+    /// Who decided it: `confirmed`, `proposed` or `unrecorded` (as a
+    /// datum's `review`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<&'static str>,
     /// A world-space point ON the toleranced feature, used to anchor the
     /// FCF badge near the actual geometry rather than at the first datum's
     /// origin.
@@ -574,6 +584,7 @@ fn datums_to_wire(
                 },
                 persistent_id: format!("{:032x}", d.feature.as_u128()),
                 resolution,
+                review: None,
             }
         })
         .collect()
@@ -588,6 +599,253 @@ fn datums_to_wire(
 pub(crate) const PERSISTENCE: &str = "timeline";
 
 type Refusal = (StatusCode, Json<serde_json::Value>);
+
+// ── Who decided it (rules audit B10, 2026-12-08) ────────────────────────────
+//
+// Every GD&T edit passes the Cedar policy (`policies/gdt.cedar`): anyone may
+// author GD&T, and what an edit makes is recorded by WHO decided it -- an
+// item made by a principal who may confirm GD&T (a person at a login
+// session) is `confirmed`; anyone else's (an agent's, a script's) is
+// `proposed` until a person confirms it (`POST .../gdt/confirm`). The record
+// is the document's audit log (`gdt.proposed` / `gdt.confirmed`), which undo
+// and truncate never reach: a person's confirmation is not taken back by an
+// agent's undo.
+
+/// The audit-log entry of a GD&T item someone who cannot confirm it made.
+pub(crate) const GDT_PROPOSED_ENTRY: &str = "gdt.proposed";
+/// The audit-log entry of a GD&T item a person confirmed (or made).
+pub(crate) const GDT_CONFIRMED_ENTRY: &str = "gdt.confirmed";
+
+/// One GD&T item's key: the part (`X-Roshera-Part-Id`, else the document's
+/// own model), the solid, the kind and its label or annotation id.
+fn gdt_item(headers: &HeaderMap, id: u32, kind: &str, key: &str) -> String {
+    let part = headers
+        .get("x-roshera-part-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    format!("{part}/{id}/{kind}/{key}")
+}
+
+/// A typed refusal in this module's wire shape.
+fn api_refusal(e: ApiError) -> Refusal {
+    (
+        e.code.status(),
+        Json(serde_json::to_value(&e).unwrap_or_default()),
+    )
+}
+
+/// A GD&T edit the policy permitted: its decision, what the item will be
+/// recorded as, and the item -- recorded by [`GdtGrant::record`] only once
+/// the kernel has made the edit, so a refused edit never re-labels the item
+/// it was refused on.
+struct GdtGrant {
+    decision: PolicyDecision,
+    review: &'static str,
+    item: String,
+}
+
+impl GdtGrant {
+    /// The edit is in: record who decided the item (under the model's
+    /// write lock, so no other edit of it lands between). A record the audit
+    /// log cannot hold is a typed refusal that says so -- the edit stands,
+    /// its review is unrecorded (the item then reads its previous review,
+    /// or `unrecorded`).
+    fn record(&self, state: &AppState, principal: &Principal) -> Result<(), Refusal> {
+        record_review(
+            state,
+            if self.review == "confirmed" {
+                GDT_CONFIRMED_ENTRY
+            } else {
+                GDT_PROPOSED_ENTRY
+            },
+            &self.item,
+            principal,
+            &self.decision,
+        )
+        .map_err(|_| {
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "review_unrecorded",
+                format!(
+                    "the GD&T edit of {} is made, but who decided it could not be recorded",
+                    self.item
+                ),
+            )
+        })
+    }
+}
+
+/// Decide a GD&T edit (`designate_datum`, `author_fcf`, `set_tolerance`) and
+/// what the item will be recorded as: `confirmed` when this principal may
+/// confirm GD&T, `proposed` otherwise.
+fn decide_gdt_edit(
+    state: &AppState,
+    principal: &Principal,
+    action: DrawingAction,
+    item: &str,
+) -> Result<GdtGrant, Refusal> {
+    let facts = GdtFacts {
+        logged_in: principal.logged_in,
+    };
+    let resource = Resource::GdtItem(item.to_string());
+    let decision = crate::policy::authorize(state, principal, action, &resource, &facts)
+        .map_err(api_refusal)?;
+    // The same rule decides who confirms: the editor's item is confirmed when
+    // the editor may confirm it.
+    let may_confirm = crate::policy::engine()
+        .and_then(|e| e.authorize(principal, DrawingAction::ConfirmGdt, &resource, &facts))
+        .map_err(api_refusal)?
+        .allowed();
+    Ok(GdtGrant {
+        decision,
+        review: if may_confirm { "confirmed" } else { "proposed" },
+        item: item.to_string(),
+    })
+}
+
+fn record_review(
+    state: &AppState,
+    entry: &str,
+    item: &str,
+    principal: &Principal,
+    decision: &PolicyDecision,
+) -> Result<(), Refusal> {
+    state
+        .audit_log
+        .append(
+            entry,
+            serde_json::json!({
+                "item": item,
+                "by": principal.signature(),
+                "principal": principal,
+                "action": decision.action.as_str(),
+                "policies": decision.policies,
+                "bundle_digest": decision.bundle_digest,
+            }),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recording_failed",
+                format!("who decided this GD&T could not be recorded, so nothing was changed: {e}"),
+            )
+        })
+}
+
+/// What a GD&T item is now, from the latest record of it: `confirmed`,
+/// `proposed`, or `unrecorded` (made before GD&T was decided, 2026-12-08).
+fn review_of(state: &AppState, item: &str) -> &'static str {
+    state
+        .audit_log
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| {
+            (e.kind == GDT_PROPOSED_ENTRY || e.kind == GDT_CONFIRMED_ENTRY)
+                && e.params["item"].as_str() == Some(item)
+        })
+        .map(|e| {
+            if e.kind == GDT_CONFIRMED_ENTRY {
+                "confirmed"
+            } else {
+                "proposed"
+            }
+        })
+        .unwrap_or("unrecorded")
+}
+
+/// Body of `POST /api/agent/parts/{id}/gdt/confirm`: exactly one of a datum
+/// label or an annotation id.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmGdtRequest {
+    #[serde(default)]
+    pub datum: Option<String>,
+    #[serde(default)]
+    pub annotation_id: Option<String>,
+}
+
+/// `POST /api/agent/parts/{id}/gdt/confirm` -- a person confirms a datum or
+/// an annotation (a frame, a size tolerance) an agent proposed. Only a
+/// person at a login session (`gdt.confirmation_is_human`,
+/// `gdt.confirmation_needs_login`). Recorded `gdt.confirmed` in the audit
+/// log.
+///
+/// - 200: `{item, review: "confirmed", policy}`.
+/// - 403: refused, naming the rule.
+/// - 404: no such part, datum or annotation on this part.
+/// - 422: neither or both of `datum` / `annotation_id`.
+pub async fn confirm_gdt_handler(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Path(id): Path<u32>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
+    Json(req): Json<ConfirmGdtRequest>,
+) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
+    let solid = id as SolidId;
+    let item = {
+        let model = model_handle.read().await;
+        if model.solids.get(solid).is_none() {
+            return Err(solid_not_found(id));
+        }
+        match (&req.datum, &req.annotation_id) {
+            (Some(label), None) => {
+                if drf_for_solid(&model, solid).datum_by_label(label).is_none() {
+                    return Err(refusal(
+                        StatusCode::NOT_FOUND,
+                        "datum_not_found",
+                        format!("part {id} has no datum {label}"),
+                    ));
+                }
+                gdt_item(&headers, id, "datum", label)
+            }
+            (None, Some(annotation_id)) => {
+                match model.gdt.identified(annotation_id) {
+                    Some((home, _)) if home.solid == solid => {}
+                    _ => {
+                        return Err(refusal(
+                            StatusCode::NOT_FOUND,
+                            "annotation_not_found",
+                            format!("part {id} has no annotation {annotation_id}"),
+                        ))
+                    }
+                }
+                gdt_item(&headers, id, "annotation", annotation_id)
+            }
+            _ => {
+                return Err(refusal(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "one_item",
+                    "name exactly one of datum or annotation_id".to_string(),
+                ))
+            }
+        }
+    };
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        DrawingAction::ConfirmGdt,
+        &Resource::GdtItem(item.clone()),
+        &GdtFacts {
+            logged_in: principal.logged_in,
+        },
+    )
+    .map_err(api_refusal)?;
+    record_review(&state, GDT_CONFIRMED_ENTRY, &item, &principal, &decision)?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "part_id": id,
+        "item": item,
+        "review": "confirmed",
+        "by": principal.signature(),
+        "policy": decision.facet(),
+    })))
+}
 
 fn refusal(status: StatusCode, code: &str, message: String) -> Refusal {
     (
@@ -804,21 +1062,77 @@ fn datum_response(
 ///   no PersistentId, face not in solid, selector not found/ambiguous, empty
 ///   label, or missing target.
 pub async fn designate_datum_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<u32>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<DesignateDatumRequest>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
     let mut model = model_handle.write().await;
     if model.solids.get(solid).is_none() {
         return Err(solid_not_found(id));
     }
     let face_id = resolve_target_face(&mut model, solid, req.face_id, req.selector.as_ref())?;
+    let grant = decide_gdt_edit(
+        &state,
+        &principal,
+        DrawingAction::DesignateDatum,
+        &gdt_item(&headers, id, "datum", req.label.trim()),
+    )?;
     let datum = model
         .gdt_designate_datum(solid, &req.label, FeatureTarget::Face(face_id))
         .map_err(datum_refusal)?;
-    Ok(Json(datum_response(id, &datum, Some(face_id))))
+    // The edit is in: now record who decided the item.
+    grant.record(&state, &principal)?;
+    Ok(Json(reviewed(
+        datum_response(id, &datum, Some(face_id)),
+        grant.review,
+        &grant.decision,
+    )))
+}
+
+/// A GD&T answer with who decided it (`review`) and the decision.
+fn reviewed(
+    answer: serde_json::Value,
+    review: &str,
+    decision: &PolicyDecision,
+) -> serde_json::Value {
+    let mut answer = with_decision(answer, decision);
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("review".to_string(), serde_json::json!(review));
+    }
+    answer
+}
+
+/// A GD&T answer with the decision that let it through (`policy`).
+fn with_decision(mut answer: serde_json::Value, decision: &PolicyDecision) -> serde_json::Value {
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("policy".to_string(), decision.facet());
+    }
+    answer
+}
+
+/// Decide a GD&T deletion: the same action as its authoring, nothing to
+/// record about who decided an item that is going.
+fn decide_gdt_delete(
+    state: &AppState,
+    principal: &Principal,
+    action: DrawingAction,
+    item: &str,
+) -> Result<PolicyDecision, Refusal> {
+    crate::policy::authorize(
+        state,
+        principal,
+        action,
+        &Resource::GdtItem(item.to_string()),
+        &GdtFacts {
+            logged_in: principal.logged_in,
+        },
+    )
+    .map_err(api_refusal)
 }
 
 /// Request body for `PATCH /api/agent/parts/{id}/datums/{label}`: re-letter
@@ -842,16 +1156,26 @@ pub struct UpdateDatumRequest {
 ///   reference this datum (`datum_on_own_frame`, naming the frames: a datum
 ///   feature cannot be located relative to itself).
 pub async fn update_datum_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path((id, label)): Path<(u32, String)>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<UpdateDatumRequest>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
     let mut model = model_handle.write().await;
     if model.solids.get(solid).is_none() {
         return Err(solid_not_found(id));
     }
+    let new_label = req.label.as_deref().unwrap_or(&label).trim().to_string();
+    let grant = decide_gdt_edit(
+        &state,
+        &principal,
+        DrawingAction::DesignateDatum,
+        &gdt_item(&headers, id, "datum", &new_label),
+    )?;
     let target = if req.face_id.is_some() || req.selector.is_some() {
         Some(FeatureTarget::Face(resolve_target_face(
             &mut model,
@@ -866,7 +1190,13 @@ pub async fn update_datum_handler(
         .gdt_update_datum(solid, &label, req.label.as_deref(), target)
         .map_err(datum_refusal)?;
     let face = model.face_by_pid(datum.feature);
-    Ok(Json(datum_response(id, &datum, face)))
+    // The edit is in: now record who decided the item.
+    grant.record(&state, &principal)?;
+    Ok(Json(reviewed(
+        datum_response(id, &datum, face),
+        grant.review,
+        &grant.decision,
+    )))
 }
 
 /// `DELETE /api/agent/parts/{id}/datums/{label}` — delete a datum feature.
@@ -877,15 +1207,28 @@ pub async fn update_datum_handler(
 /// - 409 `datum_referenced`: a frame references the datum (named in
 ///   `annotations`); edit or delete those frames first.
 pub async fn delete_datum_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path((id, label)): Path<(u32, String)>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
     let mut model = model_handle.write().await;
     if model.solids.get(solid).is_none() {
         return Err(solid_not_found(id));
     }
+    let decision = crate::policy::authorize(
+        &state,
+        &principal,
+        DrawingAction::DesignateDatum,
+        &Resource::GdtItem(gdt_item(&headers, id, "datum", &label)),
+        &GdtFacts {
+            logged_in: principal.logged_in,
+        },
+    )
+    .map_err(api_refusal)?;
     let datum = model
         .gdt_delete_datum(solid, &label)
         .map_err(datum_refusal)?;
@@ -894,6 +1237,7 @@ pub async fn delete_datum_handler(
         "part_id": id,
         "label": datum.label,
         "persistence": PERSISTENCE,
+        "policy": decision.facet(),
     })))
 }
 
@@ -903,9 +1247,10 @@ pub async fn delete_datum_handler(
 /// Resolution is live: a datum whose source face was consumed by a later
 /// boolean reports `"status": "dangling"` — never a stale geometry snapshot.
 pub async fn list_datums_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<u32>,
+    headers: HeaderMap,
 ) -> Result<Json<DatumListResponse>, StatusCode> {
     let solid = id as SolidId;
     let model = model_handle.read().await;
@@ -915,7 +1260,13 @@ pub async fn list_datums_handler(
     }
 
     let drf = drf_for_solid(&model, solid);
-    let datums = datums_to_wire(&model, solid, &drf);
+    let mut datums = datums_to_wire(&model, solid, &drf);
+    for d in &mut datums {
+        d.review = Some(review_of(
+            &state,
+            &gdt_item(&headers, id, "datum", &d.label),
+        ));
+    }
 
     Ok(Json(DatumListResponse {
         part_id: id,
@@ -1011,11 +1362,14 @@ fn dangling_verdict(
 ///   `datum_label_not_in_drf`, `non_finite_basic`), face has no PID, selector
 ///   not found.
 pub async fn author_fcf_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<u32>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<FcfRequest>,
-) -> Result<Json<FcfResponse>, Refusal> {
+) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
     let characteristic = parse_characteristic(&req.characteristic)
         .ok_or_else(|| unknown_characteristic(&req.characteristic))?;
@@ -1043,6 +1397,12 @@ pub async fn author_fcf_handler(
         basic: req.basic,
     };
     let annotation_id = uuid::Uuid::new_v4().to_string();
+    let grant = decide_gdt_edit(
+        &state,
+        &principal,
+        DrawingAction::AuthorFcf,
+        &gdt_item(&headers, id, "annotation", &annotation_id),
+    )?;
     let annotation = Annotation::Geometric(fcf);
     let pid = model
         .gdt_create_annotation(
@@ -1054,14 +1414,21 @@ pub async fn author_fcf_handler(
         .map_err(edit_refusal)?;
     let verdict = verdict_now(&model, solid, pid, &annotation);
 
-    Ok(Json(FcfResponse {
-        part_id: id,
-        annotation_id,
-        annotation_pid: format!("{:032x}", pid.as_u128()),
-        modifier: modifier_wire(modifier),
-        verdict,
-        persistence: PERSISTENCE,
-    }))
+    // The edit is in: now record who decided the item.
+    grant.record(&state, &principal)?;
+    Ok(Json(reviewed(
+        serde_json::to_value(FcfResponse {
+            part_id: id,
+            annotation_id,
+            annotation_pid: format!("{:032x}", pid.as_u128()),
+            modifier: modifier_wire(modifier),
+            verdict,
+            persistence: PERSISTENCE,
+        })
+        .unwrap_or_default(),
+        grant.review,
+        &grant.decision,
+    )))
 }
 
 /// Request body for `PATCH /api/agent/parts/{id}/fcf/{annotation_id}`. Every
@@ -1094,11 +1461,14 @@ pub struct FcfPatchRequest {
 ///   annotation is a size tolerance (`annotation_kind_mismatch`), unknown
 ///   characteristic / modifier, or the new face cannot be resolved.
 pub async fn update_fcf_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path((id, annotation_id)): Path<(u32, String)>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<FcfPatchRequest>,
-) -> Result<Json<FcfResponse>, Refusal> {
+) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
     let characteristic = match req.characteristic.as_deref() {
         None => None,
@@ -1164,20 +1534,33 @@ pub async fn update_fcf_handler(
         fcf.basic = Some(b);
     }
     let modifier_now = fcf.modifier;
+    let grant = decide_gdt_edit(
+        &state,
+        &principal,
+        DrawingAction::AuthorFcf,
+        &gdt_item(&headers, id, "annotation", &annotation_id),
+    )?;
     let annotation = Annotation::Geometric(fcf);
     let pid = model
         .gdt_update_annotation(solid, &annotation_id, target, annotation.clone())
         .map_err(edit_refusal)?;
     let verdict = verdict_now(&model, solid, pid, &annotation);
 
-    Ok(Json(FcfResponse {
-        part_id: id,
-        annotation_id,
-        annotation_pid: format!("{:032x}", pid.as_u128()),
-        modifier: modifier_wire(modifier_now),
-        verdict,
-        persistence: PERSISTENCE,
-    }))
+    // The edit is in: now record who decided the item.
+    grant.record(&state, &principal)?;
+    Ok(Json(reviewed(
+        serde_json::to_value(FcfResponse {
+            part_id: id,
+            annotation_id,
+            annotation_pid: format!("{:032x}", pid.as_u128()),
+            modifier: modifier_wire(modifier_now),
+            verdict,
+            persistence: PERSISTENCE,
+        })
+        .unwrap_or_default(),
+        grant.review,
+        &grant.decision,
+    )))
 }
 
 /// Delete identified annotation `annotation_id` of `kind` from part `id`.
@@ -1226,11 +1609,22 @@ async fn delete_annotation_of_kind(
 /// - 422 `annotation_kind_mismatch`: the id names a size tolerance (use
 ///   `DELETE /size-tolerance/{annotation_id}`).
 pub async fn delete_fcf_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path((id, annotation_id)): Path<(u32, String)>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Refusal> {
-    delete_annotation_of_kind(&model_handle, id, annotation_id, "geometric").await
+    let principal = Principal::of_request(auth.as_deref(), &headers);
+    let decision = decide_gdt_delete(
+        &state,
+        &principal,
+        DrawingAction::AuthorFcf,
+        &gdt_item(&headers, id, "annotation", &annotation_id),
+    )?;
+    delete_annotation_of_kind(&model_handle, id, annotation_id, "geometric")
+        .await
+        .map(|Json(answer)| Json(with_decision(answer, &decision)))
 }
 
 /// Request body for `POST /api/agent/parts/{id}/size-tolerance`.
@@ -1290,11 +1684,14 @@ pub struct SizeToleranceResponse {
 /// - 422: no bound specified, non-finite / inverted bounds
 ///   (`invalid_size_tolerance`), face has no PID, or selector not found.
 pub async fn author_size_tolerance_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<u32>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
     Json(req): Json<SizeToleranceRequest>,
-) -> Result<Json<SizeToleranceResponse>, Refusal> {
+) -> Result<Json<serde_json::Value>, Refusal> {
+    let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
 
     // Build the tolerance bound from whichever fields were supplied.
@@ -1330,6 +1727,12 @@ pub async fn author_size_tolerance_handler(
     let face_id = resolve_target_face(&mut model, solid, req.face_id, req.selector.as_ref())?;
     let limits = tol.limit_range().map(|(lo, hi)| [lo, hi]);
     let annotation_id = uuid::Uuid::new_v4().to_string();
+    let grant = decide_gdt_edit(
+        &state,
+        &principal,
+        DrawingAction::SetTolerance,
+        &gdt_item(&headers, id, "annotation", &annotation_id),
+    )?;
     let pid = model
         .gdt_create_annotation(
             solid,
@@ -1339,14 +1742,21 @@ pub async fn author_size_tolerance_handler(
         )
         .map_err(edit_refusal)?;
 
-    Ok(Json(SizeToleranceResponse {
-        part_id: id,
-        annotation_id,
-        annotation_pid: format!("{:032x}", pid.as_u128()),
-        kind: kind.to_string(),
-        limits,
-        persistence: PERSISTENCE,
-    }))
+    // The edit is in: now record who decided the item.
+    grant.record(&state, &principal)?;
+    Ok(Json(reviewed(
+        serde_json::to_value(SizeToleranceResponse {
+            part_id: id,
+            annotation_id,
+            annotation_pid: format!("{:032x}", pid.as_u128()),
+            kind: kind.to_string(),
+            limits,
+            persistence: PERSISTENCE,
+        })
+        .unwrap_or_default(),
+        grant.review,
+        &grant.decision,
+    )))
 }
 
 /// `DELETE /api/agent/parts/{id}/size-tolerance/{annotation_id}` — delete a
@@ -1354,11 +1764,22 @@ pub async fn author_size_tolerance_handler(
 /// `DELETE /fcf/{annotation_id}` (an FCF id here is
 /// `annotation_kind_mismatch`).
 pub async fn delete_size_tolerance_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path((id, annotation_id)): Path<(u32, String)>,
+    auth: Option<axum::Extension<AuthInfo>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Refusal> {
-    delete_annotation_of_kind(&model_handle, id, annotation_id, "dimensional").await
+    let principal = Principal::of_request(auth.as_deref(), &headers);
+    let decision = decide_gdt_delete(
+        &state,
+        &principal,
+        DrawingAction::SetTolerance,
+        &gdt_item(&headers, id, "annotation", &annotation_id),
+    )?;
+    delete_annotation_of_kind(&model_handle, id, annotation_id, "dimensional")
+        .await
+        .map(|Json(answer)| Json(with_decision(answer, &decision)))
 }
 
 /// `GET /api/agent/parts/{id}/gdt` — all datums + annotations, re-evaluated
@@ -1380,9 +1801,10 @@ pub async fn delete_size_tolerance_handler(
 /// Dangling datums are reported honestly (`"status": "dangling"`). Annotations
 /// on dangling-datum faces evaluate as `"not_evaluable"`.
 pub async fn get_gdt_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
     Path(id): Path<u32>,
+    headers: HeaderMap,
 ) -> Result<Json<GdtResponse>, ApiError> {
     let solid = id as SolidId;
     let model = model_handle.read().await;
@@ -1394,7 +1816,13 @@ pub async fn get_gdt_handler(
     }
 
     let drf = drf_for_solid(&model, solid);
-    let datums = datums_to_wire(&model, solid, &drf);
+    let mut datums = datums_to_wire(&model, solid, &drf);
+    for d in &mut datums {
+        d.review = Some(review_of(
+            &state,
+            &gdt_item(&headers, id, "datum", &d.label),
+        ));
+    }
     let doc_unit = model.document_unit();
 
     let this_solid_faces = solid_face_ids(&model, solid);
@@ -1432,6 +1860,8 @@ pub async fn get_gdt_handler(
                 },
                 verdict: verdict_to_wire(verdict_raw, doc_unit),
                 target_face_id,
+                review: annotation_id
+                    .map(|aid| review_of(&state, &gdt_item(&headers, id, "annotation", aid))),
                 anchor_mm,
             });
         }
@@ -2088,6 +2518,7 @@ mod tests {
                 frame: None,
             },
             target_face_id: None,
+            review: None,
             anchor_mm: None,
         };
         let _ = LengthUnit::Millimetre; // ensure units crate is linked

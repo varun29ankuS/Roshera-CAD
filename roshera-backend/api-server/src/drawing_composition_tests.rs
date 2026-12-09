@@ -310,7 +310,7 @@ async fn every_mutating_drawing_route_answers_its_delta() {
     // A value changed from the sheet (a person's edit: the part rebuilds).
     let (_, sheet) = dispatch(&state, get(&format!("/api/drawings/{id}"))).await;
     let (bore, _) = drawing_dimension(&sheet, "diameter", 6.0).expect("the Ø6 bore");
-    let (s, b) = dispatch(
+    let (s, b) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         post(
             &format!("/api/drawings/{id}/dimensions/{bore}"),

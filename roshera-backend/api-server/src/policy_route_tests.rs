@@ -20,6 +20,30 @@ use crate::{build_router, AppState};
 const AGENT: Option<&str> = Some("Claude");
 const PERSON: Option<&str> = None;
 
+/// `req` sent SIGNED IN, as the person `test-person` at the app: approving a
+/// change or an agent's request is a person's signature, which the dev
+/// bypass credential (no credential, `ROSHERA_DEV_INSECURE`) cannot give
+/// (decision (a), Varun 2026-12-08). Dev mode honours the login.
+fn signed_in(state: &AppState, mut req: Request<Body>) -> Request<Body> {
+    let token = state
+        .session_manager
+        .auth_manager()
+        .create_token(
+            "test-person",
+            None,
+            vec!["user".to_string()],
+            session_manager::PrincipalKind::Human,
+        )
+        .expect("a test login token mints");
+    req.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {}", token.token)
+            .parse()
+            .expect("a bearer header parses"),
+    );
+    req
+}
+
 fn request(method: Method, uri: &str, agent: Option<&str>, body: Option<Value>) -> Request<Body> {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(a) = agent {
@@ -227,28 +251,34 @@ async fn a_persons_approval_lets_the_agent_make_exactly_that_change_once() {
     let state = make_test_state().await;
     let (drawing_id, dim) = bored_box_sheet(&state).await;
 
-    // The agent cannot confirm its own change.
+    // The agent cannot confirm its own change, even working under a login.
     let (s, body) = call(
         &state,
-        request(
-            Method::POST,
-            "/api/approvals",
-            AGENT,
-            Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+        signed_in(
+            &state,
+            request(
+                Method::POST,
+                "/api/approvals",
+                AGENT,
+                Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+            ),
         ),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(refused_by(&body), vec!["authority.approval_is_human"]);
 
-    // The person does.
+    // The person does, signed in.
     let (s, approval) = call(
         &state,
-        request(
-            Method::POST,
-            "/api/approvals",
-            PERSON,
-            Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+        signed_in(
+            &state,
+            request(
+                Method::POST,
+                "/api/approvals",
+                PERSON,
+                Some(json!({ "action": "set_dimension", "drawing_id": drawing_id, "dimension_id": dim, "value": 8.0 })),
+            ),
         ),
     )
     .await;
@@ -426,8 +456,14 @@ async fn set_sheet_answers_its_certificate_change_and_records_its_decision() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(refused_by(&body), vec!["authority.agent_cannot_approve"]);
-    let (s, _) = call(
+    assert!(
+        refused_by(&body).contains(&"authority.sheet_approval_is_human".to_string()),
+        "{body}"
+    );
+    // The dev bypass is nobody's login: a sheet is approved by a person
+    // signed in (rules audit B5; the logged-in approval is
+    // `rules_audit_tests::the_sheet_approver_is_the_login_not_the_text`).
+    let (s, body) = call(
         &state,
         request(
             Method::PATCH,
@@ -437,7 +473,11 @@ async fn set_sheet_answers_its_certificate_change_and_records_its_decision() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        refused_by(&body),
+        vec!["authority.sheet_approval_needs_login"]
+    );
 }
 
 /// The ontology routes are mounted and answer from the sidecar or refuse
@@ -508,16 +548,17 @@ async fn decide(
     who: Option<&str>,
     decision: &str,
 ) -> (StatusCode, Value) {
-    call(
-        state,
-        request(
-            Method::POST,
-            &format!("/api/approvals/requests/{request_id}/decision"),
-            who,
-            Some(json!({ "decision": decision })),
-        ),
-    )
-    .await
+    let req = request(
+        Method::POST,
+        &format!("/api/approvals/requests/{request_id}/decision"),
+        who,
+        Some(json!({ "decision": decision })),
+    );
+    // A person's decision is a signature: made signed in (decision (a)). An
+    // agent decides under the same login, so the one rule refusing it is
+    // that it is an agent (`authority.approval_is_human`), not that nobody
+    // is signed in.
+    call(state, signed_in(state, req)).await
 }
 
 async fn get_request(state: &AppState, request_id: &str) -> Value {
@@ -849,9 +890,13 @@ async fn an_agents_mould_waits_for_a_persons_approval() {
     let (s, again) = call(&state, mould(radius + 1.0, Some(&request_id), AGENT)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{again}");
 
-    // A person's mould needs no approval.
+    // A person's mould needs no approval -- but a person's login (rules
+    // audit B4): the dev bypass is nobody's session, so its header-less
+    // caller is refused. A person signed in moulds with none
+    // (`rules_audit_tests::a_persons_api_key_changes_no_value_and_no_feature`).
     let (s, own) = call(&state, mould(radius + 1.0, None, PERSON)).await;
-    assert_eq!(s, StatusCode::OK, "{own}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "{own}");
+    assert_eq!(refused_by(&own), vec!["authority.person_value_needs_login"]);
 }
 
 /// Two retries with one approval at the same moment: it is spent once.
@@ -1112,6 +1157,7 @@ async fn a_reference_duplicate_is_permitted_and_a_plain_one_refused() {
                 suppressed: Some(Waiver {
                     by: "V. Sharma".to_string(),
                     reason: "stated on the other view".to_string(),
+                    awaiting_person: false,
                 }),
                 ..DimensionEdit::default()
             },
@@ -1317,6 +1363,7 @@ async fn sheet_with_a_suppressed_duplicate(state: &AppState) -> String {
             suppressed: Some(Waiver {
                 by: "V. Sharma".to_string(),
                 reason: "stated on the other view".to_string(),
+                awaiting_person: false,
             }),
             ..DimensionEdit::default()
         },
@@ -1331,34 +1378,62 @@ async fn sheet_with_a_suppressed_duplicate(state: &AppState) -> String {
 /// Mutation: drop the `unless` from dimension_once.cedar -> RED.
 #[tokio::test]
 async fn a_persons_stated_reason_waives_a_standard_and_an_agents_does_not() {
-    let state = make_test_state().await;
+    let mut state = make_test_state().await;
     let drawing_id = sheet_with_a_suppressed_duplicate(&state).await;
     let uri = format!("/api/drawings/{drawing_id}/dimensions/dup-bore");
+    let waive = format!("{uri}?waiver_reason=customer%20asked%20for%20it%20on%20both%20views");
 
+    // Under the dev bypass nobody is signed in: the header-less caller's
+    // waiver is refused (rules audit B4 -- a waiver is a person's signature).
     let (s, body) = call(
         &state,
         request(
             Method::PATCH,
-            &format!("{uri}?waiver_reason=customer%20asked%20for%20it%20on%20both%20views"),
-            AGENT,
-            Some(json!({ "suppressed": null })),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "an agent's waiver: {body}");
-    assert_eq!(refused_by(&body), vec!["std.iso129_1.dimension_once"]);
-
-    let (s, body) = call(
-        &state,
-        request(
-            Method::PATCH,
-            &format!("{uri}?waiver_reason=customer%20asked%20for%20it%20on%20both%20views"),
+            &waive,
             PERSON,
             Some(json!({ "suppressed": null })),
         ),
     )
     .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no login, no waiver: {body}");
+    assert_eq!(refused_by(&body), vec!["std.iso129_1.dimension_once"]);
+
+    // From here a credential is required, so a login is told apart.
+    let dev = state.auth_posture;
+    state.auth_posture = crate::auth_middleware::AuthPosture::Required;
+    let login = format!(
+        "Bearer {}",
+        state
+            .session_manager
+            .auth_manager()
+            .create_token(
+                "user_varun",
+                None,
+                vec!["user".to_string()],
+                session_manager::PrincipalKind::Human,
+            )
+            .expect("token")
+            .token
+    );
+    let signed = |agent: Option<&str>| {
+        let mut r = request(
+            Method::PATCH,
+            &waive,
+            agent,
+            Some(json!({ "suppressed": null })),
+        );
+        r.headers_mut()
+            .insert("authorization", login.parse().expect("header"));
+        r
+    };
+
+    let (s, body) = call(&state, signed(AGENT)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an agent's waiver: {body}");
+    assert_eq!(refused_by(&body), vec!["std.iso129_1.dimension_once"]);
+
+    let (s, body) = call(&state, signed(PERSON)).await;
     assert_eq!(s, StatusCode::OK, "a person's waiver: {body}");
+    state.auth_posture = dev;
     assert_eq!(
         body["policy"]["waiver"]["policies"],
         json!(["std.iso129_1.dimension_once"]),
@@ -1449,13 +1524,18 @@ async fn four_eyes_on_refuses_the_requesters_own_decision_and_off_allows_it() {
         let mut state = make_test_state().await;
         state.four_eyes = on;
         let (drawing_id, dim) = bored_box_sheet(&state).await;
+        // The agent works under the person's own login: the agent and the
+        // person deciding are one user.
         let (_, refused) = call(
             &state,
-            request(
-                Method::POST,
-                &format!("/api/drawings/{drawing_id}/dimensions/{dim}"),
-                AGENT,
-                Some(json!({ "value": 8.0 })),
+            signed_in(
+                &state,
+                request(
+                    Method::POST,
+                    &format!("/api/drawings/{drawing_id}/dimensions/{dim}"),
+                    AGENT,
+                    Some(json!({ "value": 8.0 })),
+                ),
             ),
         )
         .await;
@@ -1463,7 +1543,6 @@ async fn four_eyes_on_refuses_the_requesters_own_decision_and_off_allows_it() {
             .as_str()
             .expect("request")
             .to_string();
-        // Under the dev credential the agent and the person are one user.
         let (s, body) = decide(&state, &request_id, PERSON, "approve").await;
         if on {
             assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
@@ -1612,7 +1691,9 @@ async fn an_agent_cannot_resketch_or_delete_a_feature() {
         .count();
     assert_eq!(denied, 2, "both refusals are recorded");
 
-    // A person is not refused by the policy (the kernel may still refuse).
+    // A person signed in is not refused by the policy (the kernel may still
+    // refuse). The dev bypass is nobody's login (rules audit B4), so its
+    // header-less caller is: `authority.person_part_edit_needs_login`.
     let (s, body) = call(
         &state,
         request(
@@ -1623,6 +1704,37 @@ async fn an_agent_cannot_resketch_or_delete_a_feature() {
         ),
     )
     .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        refused_by(&body),
+        vec!["authority.person_part_edit_needs_login"]
+    );
+    let mut state = state;
+    state.auth_posture = crate::auth_middleware::AuthPosture::Required;
+    let login = format!(
+        "Bearer {}",
+        state
+            .session_manager
+            .auth_manager()
+            .create_token(
+                "user_varun",
+                None,
+                vec!["user".to_string()],
+                session_manager::PrincipalKind::Human,
+            )
+            .expect("token")
+            .token
+    );
+    let mut signed = request(
+        Method::POST,
+        "/api/timeline/suppress",
+        PERSON,
+        Some(json!({ "target_sequences": [cutter] })),
+    );
+    signed
+        .headers_mut()
+        .insert("authorization", login.parse().expect("header"));
+    let (s, body) = call(&state, signed).await;
     assert_ne!(s, StatusCode::FORBIDDEN, "{body}");
 }
 

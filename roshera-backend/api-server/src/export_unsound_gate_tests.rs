@@ -216,7 +216,9 @@ async fn acknowledge_unsound_true_lets_the_export_proceed() {
     let state = make_test_state().await;
     let (uuid, _solid_id) = unsound_verified_box(&state).await;
 
-    let (status, body) = dispatch(
+    // Shipping a known defect is a person's signature: made signed in
+    // (`release.known_defect_needs_login`).
+    let (status, body) = crate::durability_boot_tests::dispatch_signed_in(
         &state,
         post(
             "/api/export",
@@ -231,7 +233,7 @@ async fn acknowledge_unsound_true_lets_the_export_proceed() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "acknowledge_unsound:true must let the export proceed; body = {body}"
+        "acknowledge_unsound:true lets a signed-in person's export proceed; body = {body}"
     );
     assert_eq!(body["success"].as_bool(), Some(true), "body = {body}");
 }

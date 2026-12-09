@@ -379,8 +379,10 @@ export function registerDrawingTools(server: ToolHost): void {
         .length(2)
         .optional()
         .describe("move the text / dimension line [right, down] in sheet mm from its automatic place; [0,0] puts it back"),
-      suppress: z.boolean().optional().describe("true takes it off the sheet (needs by); false puts it back"),
-      by: z.string().optional().describe("who suppresses it (required with suppress=true)"),
+      suppress: z
+        .boolean()
+        .optional()
+        .describe("true takes it off the sheet, signed by the server from the login (yours awaits a person); false puts it back"),
       reason: z.string().optional().describe("why it is suppressed (an agent must say: refused by policy without one)"),
       decimals: z
         .number()
@@ -431,7 +433,8 @@ export function registerDrawingTools(server: ToolHost): void {
         if (a.suffix !== undefined) body.suffix = a.suffix;
         if (a.move_mm !== undefined) body.text_shift_mm = a.move_mm;
         if (a.suppress !== undefined) {
-          body.suppressed = a.suppress ? { by: a.by ?? "", reason: a.reason ?? "" } : null;
+          // The signer is the server's, from the login (rules audit B5).
+          body.suppressed = a.suppress ? { reason: a.reason ?? "" } : null;
         }
         const { result: r, sheet_effect, warning, delta } = await withSheetEffect(a.drawing_id, () =>
           api(

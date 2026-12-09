@@ -50,6 +50,10 @@ pub(crate) enum ExportRefusal {
     /// exported "successfully" is an 84-byte STL header presented as a
     /// part — the emptiest possible approximation labelled as exact.
     EmptyTessellation,
+    /// The escape was asked for, and the policy refused this principal the
+    /// release decision it is (`ship_known_defect`): the typed refusal,
+    /// naming the rule.
+    Denied(Box<ApiError>),
 }
 
 impl ExportRefusal {
@@ -64,7 +68,7 @@ impl ExportRefusal {
                 let err = ExportError::UnverifiedSolid { solid_id };
                 (StatusCode::UNPROCESSABLE_ENTITY, err.to_string()).into_response()
             }
-            ExportRefusal::Unsound(err) => err.into_response(),
+            ExportRefusal::Unsound(err) | ExportRefusal::Denied(err) => err.into_response(),
             ExportRefusal::EmptyTessellation => (
                 StatusCode::NOT_FOUND,
                 "export: every selected solid tessellated to zero triangles".to_string(),
@@ -99,7 +103,7 @@ impl ExportRefusal {
                     request_id,
                 }
             }
-            ExportRefusal::Unsound(err) => ServerMessage::Error {
+            ExportRefusal::Unsound(err) | ExportRefusal::Denied(err) => ServerMessage::Error {
                 error_code: err.code.as_str().to_string(),
                 message: err.error.clone(),
                 details: err.details.clone(),
@@ -160,18 +164,33 @@ impl ExportRefusal {
 /// deliberate refusal-without-escape, not an oversight: an agent that
 /// needs the repair-flow escape has the REST route, which takes the flag
 /// explicitly.
+///
+/// **Every export route calls it** (rules audit C6, 2026-12-08): the mesh,
+/// STEP and ROS export, the WebSocket export arms, AND the drawing exports
+/// (SVG, PDF, DXF, the one-call SVG). Before, the drawing exports read the
+/// same fact through a different rule and passed a STALE solid; one fact,
+/// one rule, one answer now.
+///
+/// **Who may use the escape** is the policy's (rules audit B8): when the
+/// escape is actually needed -- a solid verified unsound, and
+/// `acknowledge_unsound` set -- the Cedar action `ship_known_defect` decides
+/// on the kernel's fact (`policies/release.cedar`: a person may; an agent
+/// may not unless an installation permits it). `shipper` is who asks; a
+/// transport with no escape passes `None` and the escape stays shut.
 pub(crate) fn export_soundness_gate(
     model: &BRepModel,
     solids_to_export: &[u32],
     acknowledge_unsound: bool,
-) -> Result<(), ExportRefusal> {
+    shipper: Option<Shipper<'_>>,
+) -> Result<Option<crate::policy::PolicyDecision>, ExportRefusal> {
+    let mut known_defect: Option<u32> = None;
     for &solid_id in solids_to_export {
         match model.soundness_reading(solid_id) {
             Some(reading) if reading.is_stale() => {
                 tracing::warn!(solid_id, "export refused: solid is stale (unverified)");
                 return Err(ExportRefusal::Unverified { solid_id });
             }
-            Some(SoundnessReading::Unsound(_)) if !acknowledge_unsound => {
+            Some(SoundnessReading::Unsound(_)) if !acknowledge_unsound || shipper.is_none() => {
                 tracing::warn!(
                     solid_id,
                     "export refused: solid is unsound (no acknowledge_unsound)"
@@ -182,10 +201,55 @@ pub(crate) fn export_soundness_gate(
                     crate::VERDICT_UNSOUND,
                 ))));
             }
+            Some(SoundnessReading::Unsound(_)) => {
+                known_defect.get_or_insert(solid_id);
+            }
             _ => {}
         }
     }
-    Ok(())
+    match (known_defect, shipper) {
+        (Some(_), Some(shipper)) => shipper
+            .decide(true, false)
+            .map(Some)
+            .map_err(|e| ExportRefusal::Denied(Box::new(e))),
+        _ => Ok(None),
+    }
+}
+
+/// Who asks to ship an artifact, for the one escape decision
+/// ([`export_soundness_gate`], the sheet layout gate): the principal, the
+/// state the decision is recorded in, and the artifact's name
+/// (`mesh/STL`, `drawing/<uuid>`).
+#[derive(Clone, Copy)]
+pub(crate) struct Shipper<'a> {
+    pub state: &'a AppState,
+    pub principal: &'a crate::policy::Principal,
+    pub artifact: &'a str,
+}
+
+impl Shipper<'_> {
+    /// Decide `ship_known_defect` on the kernel's facts (`unsound`: a solid
+    /// verified unsound; `layout_failed`: the sheet's layout check fails) and
+    /// on who asks (`logged_in`, from the principal: shipping a known defect
+    /// is a person's signature): `Ok` with the decision when this principal
+    /// may ship it; the typed refusal (recorded `policy.denied`) when not.
+    pub(crate) fn decide(
+        &self,
+        unsound: bool,
+        layout_failed: bool,
+    ) -> Result<crate::policy::PolicyDecision, ApiError> {
+        crate::policy::authorize(
+            self.state,
+            self.principal,
+            crate::policy::DrawingAction::ShipKnownDefect,
+            &crate::policy::Resource::Artifact(self.artifact.to_string()),
+            &crate::policy::KnownDefectFacts {
+                unsound,
+                layout_failed,
+                logged_in: self.principal.logged_in,
+            },
+        )
+    }
 }
 
 /// The gate's second half: a mesh with no triangles is never a successful
@@ -211,9 +275,13 @@ pub(crate) fn refuse_empty_tessellation(index_count: usize) -> Result<(), Export
 pub async fn export_mesh(
     State(state): State<AppState>,
     crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
+    auth: Option<axum::Extension<crate::auth_middleware::AuthInfo>>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ExportRequest>,
 ) -> Result<Json<ExportResponse>, Response> {
     let start = Instant::now();
+    let principal = crate::policy::Principal::of_request(auth.as_deref(), &headers);
+    let artifact = format!("mesh/{:?}", request.format);
 
     // .ros v3.1 declares HIST (timeline) as a MANDATORY chunk: a ROS
     // export must carry the live timeline, not an empty manifest. The
@@ -315,8 +383,17 @@ pub async fn export_mesh(
     // and the reasoning behind each live on `export_soundness_gate` above;
     // the WebSocket export arms call that same function, so REST and WS
     // cannot diverge on what an exportable solid is (audit 2026-09-03).
-    export_soundness_gate(&model, &solids_to_export, request.acknowledge_unsound)
-        .map_err(ExportRefusal::into_rest_response)?;
+    export_soundness_gate(
+        &model,
+        &solids_to_export,
+        request.acknowledge_unsound,
+        Some(Shipper {
+            state: &state,
+            principal: &principal,
+            artifact: &artifact,
+        }),
+    )
+    .map_err(ExportRefusal::into_rest_response)?;
 
     // Tessellate every selected solid and merge into a single
     // `shared_types::Mesh`. We can't use `Mesh::merge_multiple` here —

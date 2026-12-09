@@ -387,3 +387,34 @@ async fn an_agents_clear_is_refused_and_the_tally_stands() {
     )
     .await;
 }
+
+/// The other half of the case above: only a PERSON may clear the history,
+/// and when one does, the work it held is gone -- so the agent's tally is
+/// settled, and its next intent closes without a verification there is
+/// nothing left to make. RED before the layer settled on a person's clear:
+/// the layer passed every header-less request straight through, so the
+/// agent's checkpoint stayed refused over a box that no longer existed.
+#[tokio::test]
+async fn a_persons_clear_of_the_history_settles_the_agents_tally() {
+    let state = make_test_state().await;
+    agent_builds_box(&state, "s1").await;
+    let (status, body) = dispatch(
+        &state,
+        request(
+            Method::POST,
+            "/api/timeline/clear",
+            Some(json!({ "session_id": uuid::Uuid::new_v4().to_string() })),
+        ),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a person's clear must succeed; status {status}, body = {body}"
+    );
+    assert_closes(
+        &state,
+        as_agent(checkpoint("cover plate 40 x 30 x 3", false), "s1"),
+        "the person cleared the history the box lived in: nothing is left to verify",
+    )
+    .await;
+}

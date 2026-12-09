@@ -125,7 +125,8 @@ const TOOLS = [
   ["drawing_reattach_leader", { dimension: "fcf:2", target: "nearest" }, { verb: "reattach_leader", dimension: "fcf:2", target: "nearest" }],
   ["drawing_reattach_leader", { dimension: "d27", side: "left" }, { verb: "reattach_leader", dimension: "d27", side: "left" }],
   ["drawing_remove_view", { view: "RIGHT" }, { verb: "remove_view", view: "RIGHT" }],
-  ["drawing_remove_dimension", { dimension: "d19", by: "agent", reason: "stated in the section" }, { verb: "remove_dimension", dimension: "d19", by: "agent", reason: "stated in the section" }],
+  // No `by`: the server signs a suppression from the login (rules audit B5).
+  ["drawing_remove_dimension", { dimension: "d19", reason: "stated in the section" }, { verb: "remove_dimension", dimension: "d19", reason: "stated in the section" }],
 ];
 
 await check("(h1) every tool reaches the layout route with its verb, and the agent header", async () => {

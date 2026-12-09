@@ -54,6 +54,7 @@ use geometry_engine::operations::recorder::RecordedOperation;
 use crate::agent_show::{self, SheetMove, SheetRect, SheetScore, ShowAction};
 use crate::drawing_mgr::{certify_off_lock, resolve_owner_model, RecordedOperationDrawingExt};
 use crate::error_catalog::{ApiError, ErrorCode};
+use crate::policy::Principal;
 use crate::AppState;
 
 /// Body of `POST /api/drawings/{id}/layout`: one verb.
@@ -92,7 +93,10 @@ pub enum LayoutVerb {
     },
     RemoveDimension {
         dimension: String,
-        by: String,
+        /// Accepted and ignored: the server signs the suppression with the
+        /// request's principal (rules audit B5).
+        #[serde(default)]
+        by: Option<String>,
         #[serde(default)]
         reason: String,
     },
@@ -111,8 +115,10 @@ impl LayoutVerb {
         }
     }
 
-    /// The kernel's plan of this verb on `d`.
-    pub fn plan(&self, d: &Drawing) -> Result<Plan, HandsRefusal> {
+    /// The kernel's plan of this verb on `d`, a removal signed by
+    /// `principal` (a person signed in signs a waiver; anyone else's awaits a
+    /// person).
+    pub fn plan(&self, d: &Drawing, principal: &Principal) -> Result<Plan, HandsRefusal> {
         match self {
             LayoutVerb::MoveDimension {
                 dimension,
@@ -133,10 +139,16 @@ impl LayoutVerb {
             } => hands::reattach_leader(d, dimension, *side, *target),
             LayoutVerb::RemoveView { view } => hands::remove_view(d, view),
             LayoutVerb::RemoveDimension {
+                dimension, reason, ..
+            } => hands::remove_dimension(
+                d,
                 dimension,
-                by,
-                reason,
-            } => hands::remove_dimension(d, dimension, by, reason),
+                crate::drawing_annotate::SuppressionRequest {
+                    by: None,
+                    reason: reason.clone(),
+                }
+                .waiver(principal),
+            ),
         }
     }
 }
@@ -228,8 +240,9 @@ pub async fn layout_verb(
     let planned = {
         let verb = verb.clone();
         let before = before.clone();
+        let signer = principal.clone();
         tokio::task::spawn_blocking(move || {
-            let plan = verb.plan(&before)?;
+            let plan = verb.plan(&before, &signer)?;
             hands::assess(&before, plan)
         })
         .await
@@ -345,7 +358,7 @@ pub async fn layout_verb(
 
     // An agent's hands are shown: act, then judge (an act with nothing to
     // move -- none today -- is not sent).
-    let agent = headers.contains_key("x-roshera-agent");
+    let agent = principal.is_agent();
     let shown_to = if agent {
         let has_moves = matches!(&act, ShowAction::SheetAct { moves, .. } if !moves.is_empty());
         let acted = if has_moves {

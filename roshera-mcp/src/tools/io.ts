@@ -94,8 +94,8 @@ export function registerIoTools(server: ToolHost) {
       "call verify_part first. ALSO ENFORCED (409): refused for any part " +
       "whose live kernel verdict is unsound, even if fully verified — an " +
       "exported file carries no certificate, so shipping a known defect as a " +
-      "file is the same hole gate 4 closed for drawings (acknowledge_unsound " +
-      "for a deliberate export of the defect). An unverified OR unsound " +
+      "file is the same hole gate 4 closed for drawings (acknowledge_unsound: " +
+      "a person's release, refused to an agent). An unverified OR unsound " +
       "solid cannot become a file.",
     {
       format: z.enum(["STEP", "STL", "OBJ"]).default("STEP").describe("output file format"),
@@ -227,10 +227,10 @@ export function registerIoTools(server: ToolHost) {
       "semantic data (not a file) use drawing_read_semantics instead. " +
       "ENFORCED: refused while the sheet's live certificate carries stale/" +
       "dangling facts (regenerate with make_drawing — no override), on " +
-      "Error-severity layout findings (acknowledge_layout_issues for a " +
-      "draft-for-review export), or when the SOLID the sheet depicts has been " +
-      "verified UNSOUND (acknowledge_unsound for a deliberate inspection " +
-      "sheet — a separate statement from the layout one, and it does not " +
+      "Error-severity layout findings (acknowledge_layout_issues: a person's " +
+      "draft-for-review export), when the SOLID is unverified (verify_part " +
+      "first), or verified UNSOUND (acknowledge_unsound: a person's release " +
+      "-- a separate statement from the layout one, and it does not " +
       "open a stale sheet). An uncertified sheet cannot become a file.",
     {
       drawing_id: z.string().uuid().describe("drawing_id from make_drawing"),

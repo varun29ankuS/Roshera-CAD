@@ -48,6 +48,12 @@ pub struct AuthInfo {
     /// is the identity fact `author_from_auth_info`
     /// (`handlers/timeline.rs`) derives `Author::AIAgent` from.
     pub principal: PrincipalKind,
+    /// Under `ROSHERA_DEV_INSECURE` only: the credential this request sent
+    /// that the server rejected -- its scheme and why, never the secret --
+    /// for which it was made the anonymous dev user. `None` for every
+    /// credential the server accepted, and always under
+    /// [`AuthPosture::Required`] (which answers a rejected credential 401).
+    pub rejected_credential: Option<String>,
 }
 
 /// The api-server's authentication posture, resolved once at startup
@@ -84,17 +90,32 @@ pub struct AuthInfo {
 /// auth posture. Overloading a convenience flag with an auth bypass is
 /// exactly how a bypass gets shipped by accident.
 /// What every boot under [`AuthPosture::InsecureDevBypass`] says, in the log
-/// AND on stderr (whatever `RUST_LOG` filters). It names the drawing
-/// policy's consequence: the dev credential is minted for a person, so a
-/// caller without `X-Roshera-Agent` is a PERSON to the policy
-/// (`policy::Principal::of_request`) and may change part values and approve
-/// agents' requests.
+/// AND on stderr (whatever `RUST_LOG` filters). Dev mode honours a real
+/// login (Varun, 2026-12-08): a request with a VALID credential is that
+/// principal, and a valid login is signed in (`policy::logged_in`). A request
+/// with no credential, or one the server rejects, is the anonymous dev user:
+/// minted for a person, so without `X-Roshera-Agent` it is a PERSON to the
+/// policy (`policy::Principal::of_request`), and NOT signed in, so it signs
+/// nothing a person signs. Every response says dev mode is on
+/// ([`DEV_INSECURE_HEADER`]).
 pub const INSECURE_DEV_WARNING: &str = "ROSHERA_DEV_INSECURE is set — authentication is \
-     DISABLED. Every request is granted full permissions without a credential, and the \
-     drawing policy treats every caller that sends no X-Roshera-Agent header as a PERSON: \
-     it may change part values and approve agents' approval requests with no one signed \
-     in. This is a local-development convenience and MUST NOT be set in any deployment \
-     that fronts real users, runs a pilot, or is reachable from a network.";
+     NOT REQUIRED. A request that sends a valid credential (a login's bearer token or an \
+     API key) is that principal, and a valid login is signed in. A request with no \
+     credential, or with one the server rejects (logged, by its scheme), is the anonymous \
+     dev user: it is granted full permissions, the drawing policy treats it as a PERSON \
+     unless it sends an X-Roshera-Agent header, and it is NOT signed in, so it cannot sign \
+     what a person signs (approve an agent's approval request or a change, change a part's \
+     value, waive, approve a sheet or a part's target, confirm GD&T). Every response \
+     carries X-Roshera-Dev-Insecure: 1. This is a local-development convenience and MUST \
+     NOT be set in any deployment that fronts real users, runs a pilot, or is reachable \
+     from a network.";
+
+/// The response header every answer carries while [`AuthPosture::InsecureDevBypass`]
+/// is on (`1`), so a client -- the app's banner, a script -- can tell a dev
+/// server from a real one on any response. Absent under
+/// [`AuthPosture::Required`]. CORS exposes it (`build_cors_layer`): the app
+/// calls the server cross-origin and could not read it otherwise.
+pub(crate) const DEV_INSECURE_HEADER: &str = "x-roshera-dev-insecure";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPosture {
@@ -159,17 +180,17 @@ pub struct AuthLayerState {
 ///
 /// This is reached only when the resolved [`AuthPosture`] is
 /// [`AuthPosture::InsecureDevBypass`], which itself logs a loud warning
-/// once at startup ([`AuthPosture::from_env`]). Full permissions —
-/// including `DeleteGeometry` — so a local dev frontend can exercise the
-/// whole surface without a credential.
+/// once at startup ([`AuthPosture::from_env`]), for a request that sends no
+/// valid credential. Full permissions — including `DeleteGeometry` — so a
+/// local dev frontend can exercise the whole surface without a credential.
 /// The user id of the `ROSHERA_DEV_INSECURE` credential ([`dev_auth_info`]).
 pub(crate) const DEV_INSECURE_USER_ID: &str = "dev-insecure";
 /// The session id of the `ROSHERA_DEV_INSECURE` credential.
 const DEV_INSECURE_SESSION_ID: &str = "dev-session";
 
-/// Whether `auth` is the `ROSHERA_DEV_INSECURE` bypass credential, which every
-/// header-less caller gets: a person's acts that need a real login (the part
-/// graph's approvals, `policy::logged_in`) refuse it.
+/// Whether `auth` is the `ROSHERA_DEV_INSECURE` bypass credential, which a
+/// caller with no valid credential gets: a person's acts that need a real
+/// login (every signature, `policy::logged_in`) refuse it.
 pub(crate) fn is_dev_credential(auth: &AuthInfo) -> bool {
     auth.user_id == DEV_INSECURE_USER_ID
         && auth.session_id.as_deref() == Some(DEV_INSECURE_SESSION_ID)
@@ -191,6 +212,7 @@ fn dev_auth_info() -> AuthInfo {
         roles: vec!["dev".to_string()],
         is_api_key: false,
         principal: PrincipalKind::Human,
+        rejected_credential: None,
     }
 }
 
@@ -242,18 +264,31 @@ pub(crate) fn path_is_exempt(path: &str) -> bool {
 /// * [`AuthPosture::Required`] (default) — a missing, malformed, or
 ///   invalid `Authorization` header returns 401 immediately. There is
 ///   no anonymous pass-through: the previous soft mode is gone.
-/// * [`AuthPosture::InsecureDevBypass`] (`ROSHERA_DEV_INSECURE=1`) —
-///   inject a permissive dev `AuthInfo` and skip credential validation.
-///   The posture logs a loud warning once at startup.
+/// * [`AuthPosture::InsecureDevBypass`] (`ROSHERA_DEV_INSECURE=1`) — a
+///   valid credential is validated and honoured exactly as above (a login
+///   is signed in; an API key is its principal); no credential, or one the
+///   server rejects, is the permissive anonymous dev identity, never a 401
+///   (a stale MCP key, an app token from before a restart). A rejection is
+///   logged by its scheme and carried on the identity
+///   ([`AuthInfo::rejected_credential`]) so a refusal can say so. Every
+///   response carries [`DEV_INSECURE_HEADER`]; the posture also logs a loud
+///   warning once at startup.
 pub async fn auth_middleware(
     State(layer): State<AuthLayerState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    match auth_middleware_inner(&layer, &mut request).await {
+    let mut response = match auth_middleware_inner(&layer, &mut request).await {
         Ok(()) => next.run(request).await,
         Err(e) => e.into_response(),
+    };
+    if layer.posture == AuthPosture::InsecureDevBypass {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(DEV_INSECURE_HEADER),
+            axum::http::HeaderValue::from_static("1"),
+        );
     }
+    response
 }
 
 /// Internal helper that performs the credential check and mutates the
@@ -274,23 +309,93 @@ async fn auth_middleware_inner(
         return Ok(());
     }
 
+    let auth_header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .map(|h| h.to_str().map(str::to_string));
+
     if layer.posture == AuthPosture::InsecureDevBypass {
-        request.extensions_mut().insert(dev_auth_info());
+        // Dev mode honours a real login (Varun, 2026-12-08): a valid
+        // credential is that principal. No credential is the anonymous dev
+        // user, and so is a rejected one -- never a 401 here, so the MCP's
+        // stale key and the app's token from before a restart keep working --
+        // but the rejection is logged and carried, never silent.
+        let rejection = match auth_header {
+            None => {
+                insert_dev_identity(request, None);
+                return Ok(());
+            }
+            Some(Err(_)) => AuthError {
+                error: "the Authorization header is not text".to_string(),
+                code: "AUTH_INVALID_FORMAT".to_string(),
+                status: 401,
+            },
+            Some(Ok(header)) => match apply_credential(layer, request, &header).await {
+                Ok(()) => return Ok(()),
+                // A valid API key over its own budget is that key, not a
+                // stranger: it is answered 429 as in the required posture,
+                // never quietly re-made as somebody else.
+                Err(e) if e.code == "API_KEY_RATE_LIMITED" => return Err(e),
+                Err(e) => e,
+            },
+        };
+        let scheme = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .map(credential_scheme)
+            .unwrap_or("Authorization header");
+        warn!(
+            target: "api_server.auth.insecure",
+            scheme,
+            reason = %rejection.error,
+            "ROSHERA_DEV_INSECURE: the {scheme} credential this request sent was rejected ({}); \
+             the request is the anonymous dev user, who is not signed in",
+            rejection.error
+        );
+        insert_dev_identity(request, Some(format!("{scheme} ({})", rejection.error)));
         return Ok(());
     }
 
     // AuthPosture::Required — a valid credential is mandatory.
-    let auth_header = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
-        .ok_or_else(|| AuthError {
-            error: "Missing authorization header".to_string(),
-            code: "AUTH_MISSING".to_string(),
-            status: 401,
-        })?;
+    let auth_header = auth_header.and_then(Result::ok).ok_or_else(|| AuthError {
+        error: "Missing authorization header".to_string(),
+        code: "AUTH_MISSING".to_string(),
+        status: 401,
+    })?;
+    apply_credential(layer, request, &auth_header).await
+}
 
+/// The anonymous dev identity onto `request`, with the rejected credential
+/// that made it so, when one was sent.
+fn insert_dev_identity(request: &mut Request, rejected_credential: Option<String>) {
+    request.extensions_mut().insert(AuthInfo {
+        rejected_credential,
+        ..dev_auth_info()
+    });
+}
+
+/// The scheme an `Authorization` value names -- `Bearer`, `ApiKey`, or the
+/// header itself when it names neither -- for a log line and a refusal.
+/// Never any of the secret.
+fn credential_scheme(header: &str) -> &'static str {
+    if header.starts_with("Bearer ") {
+        "Bearer"
+    } else if header.starts_with("ApiKey ") {
+        "ApiKey"
+    } else {
+        "Authorization header"
+    }
+}
+
+/// Validate one `Authorization` value (a login's bearer token or an API key)
+/// and, when it is valid, put the identity it names on `request`. The one
+/// validation both postures use.
+async fn apply_credential(
+    layer: &AuthLayerState,
+    request: &mut Request,
+    auth_header: &str,
+) -> Result<(), AuthError> {
     let auth_info = if let Some(token) = auth_header.strip_prefix("Bearer ") {
         validate_jwt(layer.auth_manager.as_ref(), token).await?
     } else if let Some(api_key) = auth_header.strip_prefix("ApiKey ") {
@@ -509,6 +614,7 @@ async fn validate_jwt(auth_manager: &AuthManager, token: &str) -> Result<AuthInf
                 roles: vec!["user".to_string()], // Default role
                 is_api_key: false,
                 principal: claims.principal.clone(),
+                rejected_credential: None,
             })
         }
         Err(e) => {
@@ -560,6 +666,7 @@ async fn validate_api_key(
                     roles: vec!["api_user".to_string()], // API key role
                     is_api_key: true,
                     principal: key_info.principal,
+                    rejected_credential: None,
                 },
                 crate::agent_activity::ApiKeyIdentity(key_info.id),
             ))
@@ -1115,6 +1222,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: PrincipalKind::Human,
+            rejected_credential: None,
         };
         let anon = AuthInfo {
             user_id: "anonymous".into(),
@@ -1123,6 +1231,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: PrincipalKind::Human,
+            rejected_credential: None,
         };
 
         // Holding the required scope permits.
@@ -1208,6 +1317,9 @@ mod tests {
             "PERSON",
             "approve",
             "pilot",
+            "valid credential",
+            "NOT signed in",
+            "X-Roshera-Dev-Insecure",
         ] {
             assert!(
                 INSECURE_DEV_WARNING.contains(words),
@@ -1295,6 +1407,7 @@ mod tests {
             roles: vec![],
             is_api_key: false,
             principal: PrincipalKind::Human,
+            rejected_credential: None,
         }
     }
 

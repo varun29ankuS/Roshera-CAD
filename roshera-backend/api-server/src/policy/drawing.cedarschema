@@ -52,14 +52,17 @@ namespace Roshera {
         // waiver lifts a `std.*` rule; never an agent's, never
         // `authority.no_unsound_commit`.
         waiver_given: Bool,
+        // The credential is a verified login session (not an API key, not
+        // the dev bypass credential): a waiver is a person's signature.
+        logged_in: Bool,
     };
 
     // The facts of a person's approval act.
     type ApprovalAct = {
-        // The credential is an interactive person session (a login, or the
-        // dev bypass), not an API key: approvals come only from a person at
-        // the app.
-        interactive: Bool,
+        // The credential is a verified login session -- not an API key, not
+        // the dev bypass credential: approving is a person's signature, made
+        // signed in at the app.
+        logged_in: Bool,
         // Four-eyes is on for this installation (`ROSHERA_FOUR_EYES`).
         four_eyes: Bool,
         // The person deciding is the user under whom the request was made.
@@ -75,6 +78,20 @@ namespace Roshera {
         // An approval of exactly this change -- same action, resource and
         // value, approved, unused, not lapsed -- was presented.
         human_confirmed: Bool,
+        // The credential is a verified login session: a person's value
+        // change is made at the app, never by a script holding their key.
+        logged_in: Bool,
+        // Four-eyes is on for this installation.
+        four_eyes: Bool,
+        // The approval presented was decided by the user making this
+        // change (false when none was presented).
+        approver_is_user: Bool,
+    };
+
+    // The facts of a feature's resketch or deletion.
+    type PartEdit = {
+        // The credential is a verified login session.
+        logged_in: Bool,
     };
 
     // The facts of a new sheet, read from its certificate and layout check.
@@ -102,14 +119,14 @@ namespace Roshera {
     action resketch appliesTo {
         principal: [Human, Agent],
         resource: [Feature],
-        context: {},
+        context: PartEdit,
     };
 
     // A feature deleted (POST /api/timeline/suppress).
     action suppress_feature appliesTo {
         principal: [Human, Agent],
         resource: [Feature],
-        context: {},
+        context: PartEdit,
     };
 
     // A new sheet: the standard sheet of a part, or an empty one.
@@ -233,14 +250,27 @@ namespace Roshera {
         context: {},
     };
 
-    // The ISO 7200 title block fields.
+    // The ISO 7200 title block fields (its approval is `approve_sheet`).
     action set_title_block appliesTo {
         principal: [Human, Agent],
         resource: [Sheet],
-        context: {
-            // The change writes the approval field.
-            sets_approval: Bool,
-        },
+        context: {},
+    };
+
+    // The facts of a sheet's approval.
+    type SheetApproval = {
+        // The credential is a verified login session: an approval is a
+        // person's signature, never a script's.
+        logged_in: Bool,
+    };
+
+    // A person approves a sheet, or withdraws its approval: the title
+    // block's `approved_by`, written from the login, never from the text
+    // sent (PATCH /api/drawings/{id}/title-block).
+    action approve_sheet appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetApproval,
     };
 
     // Record a person's approval of one change (POST /api/approvals).
@@ -324,6 +354,8 @@ namespace Roshera {
     type HistoryRewrite = {
         // A target.declare, target.amend or node.complete would be dropped.
         drops_target_events: Bool,
+        // The history is the protected `main` trunk's.
+        on_main: Bool,
     };
 
     // POST /api/timeline/truncate: the history after a point dropped.
@@ -338,5 +370,66 @@ namespace Roshera {
         principal: [Human, Agent],
         resource: [History],
         context: HistoryRewrite,
+    };
+
+    // An exported artifact, as `<kind>/<id>` (`mesh/STL`, `drawing/<uuid>`).
+    entity Artifact;
+
+    // The facts of shipping a known defect, measured by the kernel.
+    type KnownDefect = {
+        // A solid the artifact carries was verified unsound.
+        unsound: Bool,
+        // The sheet's layout check has errors.
+        layout_failed: Bool,
+        // The credential is a verified login session: shipping a known
+        // defect is a person's signature.
+        logged_in: Bool,
+    };
+
+    // An export that ships what the kernel knows is defective, on the
+    // caller's `acknowledge_unsound` / `acknowledge_layout_issues`.
+    action ship_known_defect appliesTo {
+        principal: [Human, Agent],
+        resource: [Artifact],
+        context: KnownDefect,
+    };
+
+    // One GD&T item of a part: `<part>/datum/<label>` or
+    // `<part>/annotation/<id>`.
+    entity GdtItem;
+
+    // The facts of a GD&T act.
+    type GdtAct = {
+        // The credential is a verified login session.
+        logged_in: Bool,
+    };
+
+    // POST/PATCH/DELETE /api/agent/parts/{id}/datums.
+    action designate_datum appliesTo {
+        principal: [Human, Agent],
+        resource: [GdtItem],
+        context: GdtAct,
+    };
+
+    // POST/PATCH/DELETE /api/agent/parts/{id}/fcf.
+    action author_fcf appliesTo {
+        principal: [Human, Agent],
+        resource: [GdtItem],
+        context: GdtAct,
+    };
+
+    // POST/DELETE /api/agent/parts/{id}/size-tolerance.
+    action set_tolerance appliesTo {
+        principal: [Human, Agent],
+        resource: [GdtItem],
+        context: GdtAct,
+    };
+
+    // POST /api/agent/parts/{id}/gdt/confirm: a person confirms a datum or
+    // an annotation an agent proposed.
+    action confirm_gdt appliesTo {
+        principal: [Human, Agent],
+        resource: [GdtItem],
+        context: GdtAct,
     };
 }

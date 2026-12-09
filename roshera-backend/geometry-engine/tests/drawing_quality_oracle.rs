@@ -4088,6 +4088,7 @@ fn a_reference_or_suppressed_duplicate_is_not_stated_twice() {
         suppressed: Some(Waiver {
             by: "V. Sharma".to_string(),
             reason: "stated in TOP".to_string(),
+            awaiting_person: false,
         }),
         ..DimensionEdit::default()
     };

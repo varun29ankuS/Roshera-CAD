@@ -72,12 +72,13 @@ The statistic is calibrated against known cases, which is how you know a given n
 ## Architecture
 
 ```
-roshera-backend/       Rust workspace (10 crates)
+roshera-backend/       Rust workspace (11 crates)
   geometry-engine/     B-Rep kernel: exact predicates, NURBS math, primitives, topology, operations, tessellation, 2D drawings
   ai-integration/      LLM providers (Claude, OpenAI) + vision pipeline
   timeline-engine/     Event-sourced design history with branching
   session-manager/     Multi-user RBAC + Argon2 auth + durable API keys
   assembly-engine/     Instances, mates, SE(3) solve, DOF, certified interference
+  sim-engine/          Simulation set-up checks; meshing and solving through external engines (in progress)
   export-engine/       STL, OBJ, STEP (AP242 export + import, round-trip tested), encrypted .ros (AES-256-GCM)
   ros-format/          Native .ros serialization
   verdict-harness/     Multi-agent verdict/consensus harness
@@ -135,7 +136,7 @@ What is live-verified against a running backend: 8 concurrent episodes, each in 
 
 ## Status
 
-What follows is honest about what's tested versus what's implemented but rough. Measured perf numbers are in [Performance](#performance). The kernel carries a red-test ratchet (`geometry-engine/KNOWN_REDS.md`); its allowlist holds two loft tests added 2026-11-18, each with a diagnosis in `geometry-engine/docs/burndown-diag-loft-family.md`.
+What follows is honest about what's tested versus what's implemented but rough. Measured perf numbers are in [Performance](#performance). The kernel carries a red-test ratchet (`geometry-engine/KNOWN_REDS.md`); its allowlist is empty since 2026-12-07, when the last two loft reds were fixed (diagnosis in `geometry-engine/docs/burndown-diag-loft-family.md`), so a red gate must show zero failures.
 
 | Layer | Component | Status |
 |-------|-----------|--------|
@@ -157,6 +158,9 @@ What follows is honest about what's tested versus what's implemented but rough. 
 | | Fidelity (requested vs measured) | Reported beside the certificate — never folded into `sound` — for the ops with a measurable request: cylinder, box, revolve, loft. Signed deviation per named quantity; unmeasurable quantities stated absent with a reason, never as 0 |
 | | Sketch — DOF, conflict witnesses | Minimal conflicting constraint sets via QuickXplain; honest `minimal: false` rather than a fabricated core |
 | | Rebuild (timeline mould) | Per-feature verdicts; global soundness re-measured from the resulting B-Rep |
+| | Intent + spatial digest (SDF) | **Building now.** After every geometry-changing call, the exact signed-distance field reports whether the result is what the operation meant (a mismatch makes the solid unsound), what was added or removed and where, overlaps between solids and calls that changed nothing; a fixed, geometry-derived sample set so the same model gives the same digest |
+| **Part graph** | Targets a person approves, measured back | A part's target (body, holes, bosses, fillets, with sizes, tolerances and placement) is declared and gets a definedness certificate (DOF 0, no issues) before a signed-in person can approve it. Every build call is tagged to a target node; completing a node measures it from the exact B-Rep (verified / deviates with the measured value / not measured with the reason), and every geometry result carries a bounded progress delta. Target events are event-sourced and cannot be dropped by undo, truncate or clear. Today it measures bodies, holes, bosses and fillets (`api-server/src/part_graph.rs`, `geometry-engine/src/part_graph/`) |
+| **Policy** | Who may proceed | Every permission and release gate is a Cedar rule with an id (`api-server/src/policy/policies/`), and a refusal names it. Two tiers: core rules are `forbid`s no installation can lift (only a signed-in person approves a target, a sheet, a waiver, a value change, a datum, an agent's approval request, or the release of a known defect; history never drops a target), tunable rules are installation `permit`s over default deny. Agents' and API keys' signatures are refused; approvals and waivers go to the audit log; an optional second-person (four-eyes) rule |
 | **Sketch 2D** | Constraint solver (Newton-Raphson) + DR-plan | Works; per-entity constrainment exposed as queryable kernel facts. Parametric sketch (`psketch_*`) drives the same solver over the agent surface |
 | **Drawings** | Certified 2D sheets | Multi-view layout, SECTION A-A, DETAIL views, ISO 286 fits, hole tables, GD&T feature-control frames resolved against disclosed datum reference frames, and `drawing_export_sheet` to PDF/DXF/SVG — all derived from the live B-Rep |
 | **DFM** | Manufacturability packs | Read-only, exact-or-refuse rule packs: CNC 3-axis, CNC turning, sheet metal, casting (8be09cc1), FDM, molding (`geometry-engine/src/dfm/packs/`); every verdict names faces, measured value and limit, and an undecidable check reports Inconclusive, never pass |
@@ -166,14 +170,14 @@ What follows is honest about what's tested versus what's implemented but rough. 
 | **Agent surface** | MCP minimal surface + meta-tool funnel | Works; 31 default tools (18 core verbs + the 10-tool `psketch_*` sketching family + `find_tool`/`describe_tool`/`invoke`), the ~90-tool long tail reachable via `invoke` at fixed cost with identical schema validation. Six typed dispatch gates at the one choke point every call path crosses (see [The constraint layer](#the-constraint-layer)). `blackboard_add_entry` (agent→human notebook) is in the default surface |
 | **Assembly** | Instances, mates, SE(3) solve, interference | Gauss-Newton SE(3) solver with an analytic Jacobian, DOF/mobility analysis, interactive drag, and a dozen-plus mate/joint kinds (Cam/Path/Symmetric are typed but not numerically enforced). Certified interference: static overlap (EPA-backed, enclosure-aware) plus continuous nonlinear time-of-impact swept clearance via Parry — `min_clearance = raw_min_clearance − ε`, a conservative lower bound, with a typed refusal when a pair's distance is unsupported |
 | **Export** | STL, OBJ, encrypted .ros | Works |
-| | STEP (AP242) | Export and import implemented (tiered writer + parser); primitive and blended-flange round-trips assert topology, validity, and soundness are preserved. On third-party files, single parts import and draw; assembly placement (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` transforms) is read since a9478f97 (`export-engine/src/formats/step/assembly_placement.rs`) |
+| | STEP (AP242) | Export and import implemented (tiered writer + parser); primitive and blended-flange round-trips assert topology, validity, and soundness are preserved. On third-party files, single parts import and draw; assembly placement (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` transforms) is read since a9478f97 (`export-engine/src/formats/step/assembly_placement.rs`). On a public set of 81 third-party STEP parts (another team's CADGenBench submission, OCCT AP214), 77 import and certify fully sound and all 81 are watertight, measured 2026-11-30 at 7ab6140a (`export-engine/examples/corpus_probe.rs`); the other 4 are reported unsound with their reasons |
 | **AI** | Claude + OpenAI providers | Works. The agent surface also connects through OpenRouter, xAI, Mistral, GLM, Kimi, DeepSeek and Sarvam (API keys only — no local models) |
 | | Vision pipeline | Implemented |
 | | Natural language command parsing | Works for common commands |
 | **Infrastructure** | Timeline (event-sourced history) | Works. `EventCertificate` projection is defined and honestly reported (per-op-class-honest), but no producer records it on the timeline yet — the evidence-pack reports it as absent rather than inventing one |
 | | Session manager (multi-user, RBAC) | Works |
 | | Blackboard (agent↔human notebook) | REST + MCP + live frontend panel |
-| | Auth posture | Secure by default (auth enforced on an empty environment; bypass requires the explicit, loudly-logged `ROSHERA_DEV_INSECURE=1`). Argon2 password auth; API keys persist across restart with a full provision/list/revoke lifecycle (revoked stays revoked). Residual: timeline authorship is taken from the request body, so an authenticated caller can mislabel who authored an event |
+| | Auth posture | Secure by default (auth enforced on an empty environment; bypass requires the explicit, loudly-logged `ROSHERA_DEV_INSECURE=1`). Under the bypass a valid login or API key is still that principal; a request with none, or with a rejected one, is an anonymous dev user who cannot sign anything, and every response carries `X-Roshera-Dev-Insecure: 1`. Argon2 password auth; API keys persist across restart with a full provision/list/revoke lifecycle (revoked stays revoked). Residual: timeline authorship is taken from the request body, so an authenticated caller can mislabel who authored an event |
 | **Frontend** | React + R3F viewport, toolbar, chat | Works; rough around the edges |
 
 For a capability map maintained against the source tree rather than intent — including the four

@@ -47,9 +47,21 @@
 //! no agent header; the header can only ever make a caller an agent, never a
 //! person; an `Unspecified` credential kind is not a person
 //! (`session_manager::PrincipalKind`'s own rule) and gets an agent's rights.
-//! Under `ROSHERA_DEV_INSECURE` every request carries the dev credential,
-//! minted Human, so there the header is the only distinction -- the same
-//! self-declared claim the rest of the agent rules rest on.
+//! Under `ROSHERA_DEV_INSECURE` a request with a valid credential is that
+//! credential's principal; one with none, or with one the server rejected,
+//! carries the anonymous dev credential, minted Human, so for it the header
+//! is the only distinction -- the same self-declared claim the rest of the
+//! agent rules rest on.
+//!
+//! A person's SIGNATURE needs more than the kind: a verified login session
+//! ([`logged_in`], carried on [`Principal::logged_in`]). A person's value
+//! change, part edit, standards waiver, sheet approval and approval of a
+//! change read it (rules audit B4/B5, 2026-12-08; decision (a), 2026-12-08):
+//! an API key -- even one minted for a person -- is a script, and the dev
+//! bypass credential is nobody's login. And a
+//! credential mints only its own kind or a narrower one
+//! (`handlers::auth::provision_api_key_handler`): only a person signed in
+//! makes a person's key.
 
 pub mod approvals;
 pub mod sheet;
@@ -91,6 +103,11 @@ const POLICY_FILES: &[(&str, &str)] = &[
         "policies/part_graph.cedar",
         include_str!("policies/part_graph.cedar"),
     ),
+    (
+        "policies/release.cedar",
+        include_str!("policies/release.cedar"),
+    ),
+    ("policies/gdt.cedar", include_str!("policies/gdt.cedar")),
 ];
 
 /// The timeline facet a decision is recorded under.
@@ -142,14 +159,25 @@ pub fn bundle_digest(schema: &str, files: &[(&str, &str)]) -> String {
 /// Parse and validate the shipped files. `Err` names what is wrong; it is
 /// never papered over with a partial policy.
 fn load() -> Result<PolicyEngine, String> {
-    let (schema, warnings) = Schema::from_cedarschema_str(SCHEMA_SRC)
+    load_from(SCHEMA_SRC, POLICY_FILES)
+}
+
+/// Parse and validate `files` against `schema_src`: the shipped bundle, or
+/// the shipped bundle with an installation's rules beside it (the seam the
+/// installation options -- a draft-export permit, an Explore-mode history
+/// permit -- are proven through).
+fn load_from(
+    schema_src: &str,
+    files: &[(&'static str, &'static str)],
+) -> Result<PolicyEngine, String> {
+    let (schema, warnings) = Schema::from_cedarschema_str(schema_src)
         .map_err(|e| format!("drawing.cedarschema does not parse: {e}"))?;
     for w in warnings {
         tracing::warn!(target: "policy", "drawing.cedarschema: {w}");
     }
     let mut policies = PolicySet::new();
     let mut rules = BTreeMap::new();
-    for (file, src) in POLICY_FILES {
+    for (file, src) in files {
         let parsed = PolicySet::from_str(src).map_err(|e| format!("{file} does not parse: {e}"))?;
         for policy in parsed.policies() {
             let id = policy
@@ -184,7 +212,7 @@ fn load() -> Result<PolicyEngine, String> {
         schema,
         policies,
         rules,
-        digest: bundle_digest(SCHEMA_SRC, POLICY_FILES),
+        digest: bundle_digest(schema_src, files),
     })
 }
 
@@ -226,13 +254,66 @@ pub struct Principal {
     /// Why this kind: `credential_human`, `credential_agent`,
     /// `agent_header` or `credential_kind_unknown`.
     pub basis: &'static str,
+    /// The credential is a verified login session ([`logged_in`]): not an
+    /// API key (a script, even one minted for a person), not the dev bypass
+    /// credential. A person's acts that sign or change the part need it.
+    pub logged_in: bool,
+    /// Under `ROSHERA_DEV_INSECURE`: the credential the request sent that the
+    /// server rejected (scheme and why, never the secret), for which it is
+    /// the anonymous dev user ([`AuthInfo::rejected_credential`]). A refusal
+    /// says so, so a person whose login lapsed is not left guessing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_credential: Option<String>,
 }
 
 impl Principal {
+    /// Whether this principal is a person at a login session: the one
+    /// principal whose act is a person's signature (a waiver, an approval,
+    /// a confirmation).
+    pub fn is_signing_person(&self) -> bool {
+        self.kind == PrincipalType::Human && self.logged_in
+    }
+
+    /// What a refusal adds when dev mode made this request the anonymous dev
+    /// user because the credential it sent was rejected -- or a person whose
+    /// login lapsed is refused a signature with no word of why. Every policy
+    /// refusal carries it (`PolicyDecision::into_result`, the part graph's).
+    pub fn rejected_credential_note(&self) -> Option<String> {
+        self.rejected_credential.as_deref().map(|rejected| {
+            format!(
+                ". The credential this request sent ({rejected}) was rejected, so it was \
+                 treated as the anonymous dev user (ROSHERA_DEV_INSECURE), who is not signed \
+                 in: sign in again and retry"
+            )
+        })
+    }
+
+    /// Whether this principal is an agent: the one definition every gate
+    /// that treats agents differently reads (audit C7) -- the intent gate,
+    /// the gate-6 verification ledger, the timeline author, the GD&T and
+    /// export escapes. An agent credential is an agent with or without the
+    /// `X-Roshera-Agent` header; the header makes any caller an agent.
+    pub fn is_agent(&self) -> bool {
+        self.kind == PrincipalType::Agent
+    }
+
+    /// The name a record signs this principal with: a person by their user
+    /// id; an agent by its name and its kind (`Claude (agent)`), so a
+    /// record never passes an agent off as a person.
+    pub fn signature(&self) -> String {
+        match (self.kind, &self.agent) {
+            (PrincipalType::Human, _) => self.user_id.clone(),
+            (PrincipalType::Agent, Some(name)) => format!("{name} (agent)"),
+            (PrincipalType::Agent, None) => format!("{} (agent)", self.user_id),
+        }
+    }
+
     /// Derive the principal from the identity the server already has: the
     /// verified credential's minted kind and the `X-Roshera-Agent` header.
     /// See the module doc for the rule.
     pub fn of_request(auth: Option<&AuthInfo>, headers: &HeaderMap) -> Self {
+        let logged_in = logged_in(auth);
+        let rejected_credential = auth.and_then(|a| a.rejected_credential.clone());
         let header_agent = headers
             .get("x-roshera-agent")
             .and_then(|v| v.to_str().ok())
@@ -249,24 +330,32 @@ impl Principal {
                 user_id,
                 agent: Some(header.unwrap_or_else(|| model.clone())),
                 basis: "credential_agent",
+                logged_in,
+                rejected_credential,
             },
             (_, Some(name)) => Principal {
                 kind: PrincipalType::Agent,
                 user_id,
                 agent: Some(name),
                 basis: "agent_header",
+                logged_in,
+                rejected_credential,
             },
             (Some(PrincipalKind::Human), None) => Principal {
                 kind: PrincipalType::Human,
                 user_id,
                 agent: None,
                 basis: "credential_human",
+                logged_in,
+                rejected_credential,
             },
             (Some(PrincipalKind::Unspecified) | None, None) => Principal {
                 kind: PrincipalType::Agent,
                 user_id,
                 agent: None,
                 basis: "credential_kind_unknown",
+                logged_in,
+                rejected_credential,
             },
         }
     }
@@ -361,6 +450,21 @@ pub enum DrawingAction {
     TruncateHistory,
     /// `POST /api/timeline/clear`.
     ClearHistory,
+    /// `PATCH /api/drawings/{id}/title-block` writing `approved_by`: a
+    /// person approves the sheet (or withdraws its approval).
+    ApproveSheet,
+    /// An export that ships an artifact the kernel knows is defective: a
+    /// solid verified unsound (`acknowledge_unsound`) or a sheet whose
+    /// layout check fails (`acknowledge_layout_issues`). A release decision.
+    ShipKnownDefect,
+    /// `POST/PATCH/DELETE /api/agent/parts/{id}/datums`.
+    DesignateDatum,
+    /// `POST/PATCH/DELETE /api/agent/parts/{id}/fcf`.
+    AuthorFcf,
+    /// `POST/DELETE /api/agent/parts/{id}/size-tolerance`.
+    SetTolerance,
+    /// `POST /api/agent/parts/{id}/gdt/confirm`: a person confirms GD&T.
+    ConfirmGdt,
 }
 
 impl DrawingAction {
@@ -396,6 +500,12 @@ impl DrawingAction {
             DrawingAction::BuildUntaggedGeometry => "build_untagged_geometry",
             DrawingAction::TruncateHistory => "truncate_history",
             DrawingAction::ClearHistory => "clear_history",
+            DrawingAction::ApproveSheet => "approve_sheet",
+            DrawingAction::ShipKnownDefect => "ship_known_defect",
+            DrawingAction::DesignateDatum => "designate_datum",
+            DrawingAction::AuthorFcf => "author_fcf",
+            DrawingAction::SetTolerance => "set_tolerance",
+            DrawingAction::ConfirmGdt => "confirm_gdt",
         }
     }
 
@@ -432,6 +542,12 @@ impl DrawingAction {
             DrawingAction::BuildUntaggedGeometry,
             DrawingAction::TruncateHistory,
             DrawingAction::ClearHistory,
+            DrawingAction::ApproveSheet,
+            DrawingAction::ShipKnownDefect,
+            DrawingAction::DesignateDatum,
+            DrawingAction::AuthorFcf,
+            DrawingAction::SetTolerance,
+            DrawingAction::ConfirmGdt,
         ]
         .into_iter()
         .find(|a| a.as_str() == name)
@@ -463,6 +579,10 @@ pub enum Resource {
     Target(String),
     /// One branch's history, by its id.
     History(String),
+    /// An exported artifact, as `<kind>/<id>` (`mesh/STL`, `drawing/<uuid>`).
+    Artifact(String),
+    /// One GD&T item of a part (`<part>/datum/<label>`).
+    GdtItem(String),
 }
 
 impl Resource {
@@ -479,6 +599,8 @@ impl Resource {
             Resource::Feature { branch, steps } => format!("Feature::{branch}/{steps}"),
             Resource::Target(graph) => format!("Target::{graph}"),
             Resource::History(branch) => format!("History::{branch}"),
+            Resource::Artifact(a) => format!("Artifact::{a}"),
+            Resource::GdtItem(g) => format!("GdtItem::{g}"),
         }
     }
 
@@ -496,6 +618,8 @@ impl Resource {
             }
             Resource::Target(graph) => entity_uid("Target", graph),
             Resource::History(branch) => entity_uid("History", branch),
+            Resource::Artifact(a) => entity_uid("Artifact", a),
+            Resource::GdtItem(g) => entity_uid("GdtItem", g),
         }
     }
 }
@@ -529,32 +653,33 @@ pub struct SheetFacts {
     /// came with the request. Set by [`authorize_sheet`] only, on its second
     /// reading, never from a route's own claim.
     pub waiver_given: bool,
+    /// The request comes from a verified login session
+    /// ([`Principal::logged_in`]): a waiver is a person's signature, and a
+    /// person's API key is a script. Set by [`authorize_sheet`] from the
+    /// principal, never from a route's own claim.
+    pub logged_in: bool,
 }
 
 /// The facts of a person's approval act (the schema's `ApprovalAct`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ApprovalActFacts {
-    /// The credential is an interactive person session, not an API key.
-    pub interactive: bool,
+    /// The credential is a verified login session ([`logged_in`]): not an
+    /// API key, not the dev bypass credential. Approving a change, or an
+    /// agent's request for one, is a person's signature (decision (a),
+    /// Varun 2026-12-08).
+    pub logged_in: bool,
     /// Four-eyes is on for this installation.
     pub four_eyes: bool,
     /// The decider is the user under whom the request was made.
     pub decider_is_requester: bool,
 }
 
-/// Whether a request's credential is an interactive person session: a
-/// verified credential that is not an API key (a login's bearer token, or
-/// the dev bypass's). An API key is a script or a service, even one minted
-/// for a person; no credential is no session.
-pub fn interactive(auth: Option<&AuthInfo>) -> bool {
-    auth.is_some_and(|a| !a.is_api_key)
-}
-
 /// Whether a request comes from a person LOGGED IN: a verified login
 /// session's credential -- not an API key, and not the dev bypass credential
-/// every header-less caller gets under `ROSHERA_DEV_INSECURE`. The part
-/// graph's approvals and waivers need it (D7: login is on for them even when
-/// the rest of the server runs without it).
+/// a caller with no valid credential gets under `ROSHERA_DEV_INSECURE`. Every
+/// person's signature needs it: the part graph's approvals and waivers (D7:
+/// login is on for them even when the rest of the server runs without it),
+/// a value change, a waiver, a sheet's approval, an approval of a change.
 pub fn logged_in(auth: Option<&AuthInfo>) -> bool {
     auth.is_some_and(|a| !a.is_api_key && !crate::auth_middleware::is_dev_credential(a))
 }
@@ -605,6 +730,22 @@ impl WaiverQuery {
 pub struct ValueFacts {
     pub changes_value: bool,
     pub human_confirmed: bool,
+    /// The request comes from a verified login session
+    /// ([`Principal::logged_in`]).
+    pub logged_in: bool,
+    /// Four-eyes is on for this installation (`AppState::four_eyes`).
+    pub four_eyes: bool,
+    /// The approval presented was decided by the user making the change
+    /// (read at use: the approval record's decider against this request's
+    /// user). False when no approval was presented.
+    pub approver_is_user: bool,
+}
+
+/// The facts of a feature's resketch or deletion (the schema's `PartEdit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PartEditFacts {
+    /// The request comes from a verified login session.
+    pub logged_in: bool,
 }
 
 /// The facts of a new sheet (the schema's `NewSheet`), read from its
@@ -627,10 +768,12 @@ impl NewSheetFacts {
     }
 }
 
-/// The facts of a title-block change.
+/// The facts of a sheet's approval (the schema's `SheetApproval`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct TitleBlockFacts {
-    pub sets_approval: bool,
+pub struct SheetApprovalFacts {
+    /// The credential is a verified login session: an approval is a
+    /// person's signature.
+    pub logged_in: bool,
 }
 
 /// The facts of a part-graph act (the schema's `PartGraphAct`): measured by
@@ -652,6 +795,32 @@ pub struct PartGraphFacts {
 pub struct HistoryFacts {
     /// A `target.declare`, `target.amend` or `node.complete` would go.
     pub drops_target_events: bool,
+    /// The history is the protected `main` trunk's.
+    pub on_main: bool,
+}
+
+/// The facts of shipping a known defect (the schema's `KnownDefect`),
+/// measured by the kernel: the solid's soundness reading and the sheet's
+/// layout check -- and who asks. The escape a caller asked for is used only
+/// when one is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KnownDefectFacts {
+    /// A solid the artifact carries was verified unsound.
+    pub unsound: bool,
+    /// The sheet's layout check has errors.
+    pub layout_failed: bool,
+    /// The request comes from a verified login session
+    /// ([`Principal::logged_in`]): shipping a known defect is a person's
+    /// signature. Set by `handlers::export::Shipper::decide` from the
+    /// principal, never from a route's own claim.
+    pub logged_in: bool,
+}
+
+/// The facts of a GD&T act (the schema's `GdtAct`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GdtFacts {
+    /// The credential is a verified login session.
+    pub logged_in: bool,
 }
 
 /// A rename or an approval: no facts beyond who and what.
@@ -731,11 +900,14 @@ impl PolicyDecision {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let message = format!(
+        let mut message = format!(
             "{} by {who} on {} is refused by policy {cited}; nothing was changed",
             self.action.as_str(),
             self.resource
         );
+        if let Some(note) = self.principal.rejected_credential_note() {
+            message.push_str(&note);
+        }
         let waiting = self
             .approval_request
             .as_ref()
@@ -832,6 +1004,20 @@ pub(crate) fn hint_for(policies: &[String], action: DrawingAction) -> Option<Str
             "The change would make the sheet state something untrue of the part; read \
              drawing_certificate for the fact it breaks and choose another change.",
         ),
+        // No rule permits it (Cedar's default deny): the shipped bundle
+        // leaves these to an installation's own permit, never to a flag.
+        ("default_deny", DrawingAction::ShipKnownDefect) => Some(
+            "The kernel knows this artifact is defective (a solid verified unsound, or a sheet \
+             whose layout check fails); shipping it anyway is a release decision, a person's. \
+             Fix the defect (verify_part names it), or ask the person to export it. An \
+             installation may permit agents to export such DRAFTS with its own rule beside \
+             policies/release.cedar.",
+        ),
+        ("default_deny", DrawingAction::TruncateHistory | DrawingAction::ClearHistory) => Some(
+            "Rewriting history is a person's act. An installation may permit agents to rewrite \
+             a branch other than main (an Explore mode) with its own rule beside \
+             policies/part_graph.cedar; main is never an agent's to rewrite.",
+        ),
         _ => None,
     };
     if let Some(h) = dimension_hint {
@@ -847,23 +1033,44 @@ pub(crate) fn hint_for(policies: &[String], action: DrawingAction) -> Option<Str
             "Resketching or deleting a feature changes the part: ask the person to make \
              that change in the app."
         }
+        "authority.person_value_needs_login" | "authority.person_part_edit_needs_login" => {
+            "A person changes the part at the app, signed in: an API key -- even one made for \
+             a person -- is a script, and so is a server running without login. Sign in and \
+             make the change there."
+        }
         "authority.agent_suppression_needs_reason" => {
             "Give the reason the dimension is taken off the sheet."
         }
-        "authority.agent_cannot_approve" => {
-            "Approval is a person's act: leave approved_by to the app."
+        "authority.sheet_approval_is_human" => {
+            "Approving a sheet is a person's act: leave approved_by to the person, in the app."
+        }
+        "authority.sheet_approval_needs_login" => {
+            "A sheet is approved by a person signed in at the app; the approver written is \
+             their login. An API key -- even one made for a person -- cannot approve."
         }
         "authority.approval_is_human" => {
             "Only a person approves or declines a change: ask the engineer to decide it in \
              the app."
+        }
+        "release.known_defect_needs_login" => {
+            "Shipping what the kernel knows is defective is a person's signature, made signed \
+             in at the app: an API key -- even one made for a person -- cannot give it, and \
+             neither can a server running without login. Fix the defect (verify_part names \
+             it), or sign in and export the draft there."
+        }
+        "authority.approval_needs_interactive_session" => {
+            "Approving or declining a change is a person's signature, made signed in at the \
+             app: an API key -- even one made for a person -- cannot give it, and neither can \
+             a server running without login. Sign in and decide it there."
         }
         "authority.no_unsound_commit" => {
             "The change would make the sheet state something untrue of the part; \
              choose another change."
         }
         id if id.starts_with("std.") => {
-            "The change breaks the cited drafting standard. A person may proceed anyway with \
-             a stated reason (?waiver_reason=...); an agent may not."
+            "The change breaks the cited drafting standard. A person signed in at the app may \
+             proceed anyway with a stated reason (?waiver_reason=...); an agent may not, nor an \
+             API key."
         }
         _ => return None,
     };
@@ -986,6 +1193,7 @@ pub fn authorize_sheet(
 ) -> Result<PolicyDecision, ApiError> {
     let engine = engine()?;
     facts.waiver_given = false;
+    facts.logged_in = principal.logged_in;
     let first = engine.authorize(principal, action, resource, &facts)?;
     if first.allowed() {
         return first.into_result();
@@ -1002,7 +1210,9 @@ pub fn authorize_sheet(
                 "clauses": first.clauses,
                 "reason": reason,
             }));
-            approvals::record_waiver(state, &waived);
+            // A waiver the audit log cannot hold is no waiver: the change
+            // is refused, nothing changed (audit S5).
+            approvals::record_waiver(state, &waived)?;
             return waived.into_result();
         }
     }
