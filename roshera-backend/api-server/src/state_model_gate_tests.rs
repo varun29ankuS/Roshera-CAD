@@ -54,10 +54,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "handlers/timeline.rs",
-        3,
-        "undo/redo replay and the evidence pack: the recorded timeline is the legacy \
-         document's history, and replay rebuilds that model (per-part timelines are not \
-         built — see the N3 report)",
+        4,
+        "undo/redo replay, the evidence pack and the rebuild check (`post_rebuild_check` \
+         compares the replay of the recorded history with the live model it describes): the \
+         recorded timeline is the legacy document's history, and replay rebuilds that model \
+         (per-part timelines are not built — see the N3 report)",
     ),
     (
         "guidance/mod.rs",

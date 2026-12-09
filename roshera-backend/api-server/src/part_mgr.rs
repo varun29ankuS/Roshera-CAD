@@ -440,11 +440,11 @@ pub fn resolve_active_model_and_key(
     }
 }
 
-/// Extract and validate the `X-Roshera-Part-Id` header from raw request
-/// parts. Shared by the [`ActiveModel`] and [`ActiveModelKeyed`] extractor
-/// impls so the non-ASCII rejection can never drift between the two.
-fn header_str(parts: &axum::http::request::Parts) -> Result<Option<&str>, ApiError> {
-    match parts.headers.get(PART_ID_HEADER) {
+/// Extract and validate the `X-Roshera-Part-Id` header from request
+/// headers. Shared by the [`ActiveModel`] extractor and
+/// [`resolve_keyed`] so the non-ASCII rejection can never drift between them.
+fn header_str(headers: &axum::http::HeaderMap) -> Result<Option<&str>, ApiError> {
+    match headers.get(PART_ID_HEADER) {
         None => Ok(None),
         // `HeaderValue::to_str` rejects non-ASCII bytes — surface
         // that as InvalidParameter rather than letting a kernel
@@ -465,7 +465,7 @@ impl axum::extract::FromRequestParts<AppState> for ActiveModel {
         parts: &mut axum::http::request::Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header_value = header_str(parts)?;
+        let header_value = header_str(&parts.headers)?;
         resolve_active_model(&state.model, &state.parts, header_value).map(ActiveModel)
     }
 }
@@ -497,16 +497,23 @@ impl axum::extract::FromRequestParts<AppState> for ActiveModelKeyed {
         parts: &mut axum::http::request::Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header_value = header_str(parts)?;
-        let active_document = state.active_document.read().await.clone();
-        let (model, key) = resolve_active_model_and_key(
-            &state.model,
-            &state.parts,
-            header_value,
-            &active_document,
-        )?;
-        Ok(ActiveModelKeyed(model, key))
+        resolve_keyed(state, &parts.headers).await
     }
+}
+
+/// The ONE resolution behind [`ActiveModelKeyed`], for a handler that holds
+/// the request's `HeaderMap` rather than taking the extractor (the part-graph
+/// routes read other headers too). Both paths call this, so they can never
+/// disagree about which model, and which scope, a request names.
+pub async fn resolve_keyed(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<ActiveModelKeyed, ApiError> {
+    let header_value = header_str(headers)?;
+    let active_document = state.active_document.read().await.clone();
+    let (model, key) =
+        resolve_active_model_and_key(&state.model, &state.parts, header_value, &active_document)?;
+    Ok(ActiveModelKeyed(model, key))
 }
 
 // ── Route handlers ──────────────────────────────────────────────────

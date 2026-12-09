@@ -52,7 +52,7 @@ use tokio::sync::RwLock;
 use crate::auth_middleware::AuthInfo;
 use crate::error_catalog::{ApiError, ErrorCode};
 use crate::part_identity::{part_key, scope_of};
-use crate::part_mgr::{ModelKey, PART_ID_HEADER};
+use crate::part_mgr::{ActiveModelKeyed, ModelKey};
 use crate::policy::{
     self, DrawingAction, HistoryFacts, PartGraphFacts, PolicyDecision, Principal, Resource,
 };
@@ -323,22 +323,7 @@ async fn model_of(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(Arc<RwLock<BRepModel>>, String, bool), ApiError> {
-    let header = match headers.get(PART_ID_HEADER) {
-        None => None,
-        Some(v) => Some(v.to_str().map_err(|_| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("invalid {PART_ID_HEADER} header: non-ASCII bytes"),
-            )
-        })?),
-    };
-    let active_document = state.active_document.read().await.clone();
-    let (model, key) = crate::part_mgr::resolve_active_model_and_key(
-        &state.model,
-        &state.parts,
-        header,
-        &active_document,
-    )?;
+    let ActiveModelKeyed(model, key) = crate::part_mgr::resolve_keyed(state, headers).await?;
     let pinned = matches!(key, ModelKey::Part { .. });
     Ok((model, scope_of(&key), pinned))
 }
