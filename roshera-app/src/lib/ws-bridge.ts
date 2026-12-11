@@ -21,8 +21,10 @@ import type {
 } from './protocol'
 import { serverErrorText, type ServerMessage } from './ws-schemas'
 import { mergeObjectCreated } from './object-upsert'
+import { sceneSyncBatch } from './scene-sync'
 import { isSignInProblem } from './first-run'
 import { latestOnly } from './latest-only'
+import { useBranchStore } from '@/stores/branch-store'
 import { Quaternion, Euler } from 'three'
 
 // ─── Type conversion: backend → frontend ────────────────────────────
@@ -419,17 +421,25 @@ function handleServerMessage(msg: ServerMessage) {
       void useAgentShowStore.getState().receive(msg.payload)
       break
     }
-        case 'SceneSync': {
-      // Full scene sync — replace all objects. This is an authoritative
-      // snapshot, so any still-pending churn from the batching queue
-      // above is superseded; drop it rather than let a stale queued
-      // delete/upsert race the sync on the next flush.
+    case 'SceneSync': {
+      // The live model rebuilt from the history (undo, redo, a size edit, a
+      // deleted step): authoritative for which parts exist and their
+      // geometry, so any still-pending churn from the batching queue above is
+      // superseded -- drop it rather than let a stale queued delete/upsert
+      // race the sync on the next flush. Applied IN PLACE: what the person
+      // did to surviving parts (hidden, locked, coloured, selected, dimensions
+      // shown) stays; parts the rebuild no longer has are deleted. Sketches
+      // are not in the frame, and the rebuild may have added or removed
+      // some, so their list is fetched again.
       pendingOps.clear()
-      scene.clearScene()
-      scene.applyObjectBatch({
-        upserts: msg.payload.objects.map(convertCADObject),
-        deletes: [],
-      })
+      scene.applyObjectBatch(
+        sceneSyncBatch(scene.objects, msg.payload.objects.map(convertCADObject)),
+      )
+      // A rebuild may be a branch switch (this client's, another's, an
+      // agent's): the model is now on the server's recording branch.
+      void useBranchStore.getState().syncFromServer()
+      sketchesHydrated = false
+      hydrateSketchesOnce()
       break
     }
 

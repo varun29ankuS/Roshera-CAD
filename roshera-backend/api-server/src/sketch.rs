@@ -2137,7 +2137,7 @@ pub async fn extrude_sketch(
                 serde_json::json!({ "outer": outer, "holes": holes })
             })
             .collect();
-        let record = geometry_engine::operations::recorder::RecordedOperation::new(
+        let mut record = geometry_engine::operations::recorder::RecordedOperation::new(
             "sketch_extrude",
         )
         .with_parameters(serde_json::json!({
@@ -2152,6 +2152,7 @@ pub async fn extrude_sketch(
             "direction": [direction.x, direction.y, direction.z],
         }))
         .with_output_solids([result_solid_id as u64]);
+        crate::stamp_with_model(&model_handle, &mut record).await;
         if let Err(e) = state.timeline_recorder.record(record) {
             tracing::warn!("sketch_extrude event not recorded: {e}");
         }

@@ -1764,6 +1764,24 @@ pub struct FaceStoreStats {
 }
 
 impl FaceStore {
+    /// The id the next face added will get (document-stable ids: the
+    /// store's allocation cursor).
+    pub fn allocation_next_id(&self) -> FaceId {
+        self.next_id
+    }
+
+    /// Raise the allocation cursor to `to`; never lowers it, so an id once
+    /// handed out is never handed out again. Ids are positions in this
+    /// store, so the gap is filled with dead slots -- exactly what a removal
+    /// leaves -- and the next add lands at `to`.
+    pub fn raise_allocation_next_id(&mut self, to: FaceId) {
+        while self.faces.len() < to as usize {
+            self.faces
+                .push(Face::new(INVALID_FACE_ID, 0, 0, FaceOrientation::Forward));
+        }
+        self.next_id = self.next_id.max(to);
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(0)
     }

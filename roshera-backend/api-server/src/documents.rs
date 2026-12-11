@@ -647,6 +647,9 @@ pub async fn activate(state: &AppState, document_id: &str) -> durability::Durabi
         );
         model.attach_recorder(Some(recorder));
     }
+    // Kernel ids are stable within ONE document: the uuids remembered for
+    // the previous document's solids must not reach this one's.
+    state.solid_uuid_memory.clear();
 
     // 2. Reset the live timeline. `Timeline::rehydrate_events` (also inside
     //    `boot_replay`) appends onto the existing branch/event maps rather

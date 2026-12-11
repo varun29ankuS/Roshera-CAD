@@ -141,7 +141,7 @@ pub struct BranchView {
 ///
 /// Switches which branch the kernel's `OperationRecorder` writes subsequent
 /// operations to ([`switch_live_branch`]). The live `BRepModel` is NOT
-/// rebuilt from that branch's history (see [`LIVE_MODEL_NOT_REBUILT`]).
+/// rebuilt from that branch's history (see [`LIVE_MODEL_REBUILT`]).
 /// The active branch is process-global — there is exactly one "current
 /// branch" at any moment, matching the single live `BRepModel` the kernel
 /// holds.
@@ -154,15 +154,15 @@ pub struct SetActiveBranchBody {
 
 /// `POST /api/branches/active` response — echoes the now-active branch id
 /// so the client can confirm the swap landed, and states what the switch
-/// did NOT do to the live model.
+/// did to the live model.
 #[derive(Debug, Serialize)]
 pub struct ActiveBranchView {
     /// The branch recording now targets.
     pub branch_id: String,
     /// The branch recording targeted before the switch.
     pub previous_branch_id: String,
-    /// Always [`LIVE_MODEL_NOT_REBUILT`]: the live model still holds what it
-    /// held before the switch.
+    /// Always [`LIVE_MODEL_REBUILT`]: the live model holds the branch's
+    /// history.
     pub live_model: &'static str,
 }
 
@@ -262,6 +262,16 @@ pub struct MergeView {
     /// no more events, so recording moves to the merge target and this
     /// says so; otherwise it is wherever recording already was.
     pub recording_branch: String,
+    /// What the merge did to the live model: `"rebuilt"` when it folded
+    /// steps into the branch the model is on (the model now shows the merged
+    /// design), `"unchanged"` when the model's branch did not change,
+    /// `"not_rebuilt"` when the rebuild was refused (see
+    /// `live_model_refusal`): the merge stands, the model is as it was.
+    pub live_model: &'static str,
+    /// The typed refusal of the rebuild, when `live_model` is
+    /// `"not_rebuilt"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_model_refusal: Option<serde_json::Value>,
 }
 
 /// `DELETE /api/branches/{id}` response.
@@ -878,17 +888,20 @@ fn branch_keys(
         .unwrap_or_default()
 }
 
-/// The `live_model` value every branch switch reports: the switch moved
-/// RECORDING only. The live model is not rebuilt from the target branch's
-/// history, so it still holds whatever it held before — ops run after the
-/// switch run against that model and are recorded on the target branch.
-///
-/// Rebuilding on switch is Task 100b, which needs Task 79's document-stable
-/// solid ids first: every
-/// rebuild allocates kernel solid ids from zero, so two branches would
-/// record different solids under the same id, and a three-way merge of
-/// such branches reports false conflicts and leaves a history whose replay
-/// binds the wrong solid.
+/// The `live_model` value every branch switch reports: the live model was
+/// rebuilt from the target branch's history (to its applied head), so it
+/// holds exactly what that branch describes. Rebuilding on switch (Task
+/// 100b) needs document-stable kernel ids (Task 79): every rebuilt model's
+/// counters are raised to the document's high-water mark, so two branches
+/// never hand one id to two different parts and a three-way merge of them
+/// is keyed on real identity (spec `2026-12-11-document-stable-ids.md`).
+pub const LIVE_MODEL_REBUILT: &str = "rebuilt";
+
+/// A merge's `live_model` when the live model's branch did not change.
+pub const LIVE_MODEL_UNCHANGED: &str = "unchanged";
+
+/// A merge's `live_model` when the rebuild of the merged branch was refused:
+/// the merge stands, the live model is as it was.
 pub const LIVE_MODEL_NOT_REBUILT: &str = "not_rebuilt";
 
 /// What a completed [`switch_live_branch`] did.
@@ -940,20 +953,21 @@ fn switchable(
     })))
 }
 
-/// Move the recording branch to `target` — the ONE switch every route
-/// performs (`POST /api/branches/active`,
+/// Switch the live model and recording to `target` — the ONE switch every
+/// route performs (`POST /api/branches/active`,
 /// `POST /api/timeline/branch/switch/{id}`, the WS `SwitchBranch`).
 ///
 /// Drains the recorder (an op lost earlier is reported and the switch is
-/// not made over it), then — under one timeline read guard, so a merge
-/// (which takes the write lock) cannot retire the branch in between —
-/// refuses a missing or non-Active target, typed, and retargets the
-/// recorder. Ops recorded before the swap keep the branch they were
-/// recorded on; ops recorded after it land on the new one.
-///
-/// It does NOT rebuild the live model from `target`'s history
-/// ([`LIVE_MODEL_NOT_REBUILT`]; Task 100b, after Task 79); every route says so in its
-/// response.
+/// not made over it), refuses a missing or non-Active target, typed, then
+/// rebuilds `target`'s history (to its applied head) off to the side and,
+/// under the model write guard, re-checks the target, swaps the rebuild in
+/// and retargets the recorder
+/// ([`crate::handlers::timeline::rebuild_live_model_for_branch`]). Ops
+/// recorded before the switch keep the branch they were recorded on; ops
+/// after it run against the target's model and land on it. A history whose
+/// replay would not rebuild the model it describes is refused, typed
+/// (`branch_replay_refused`), with the model and recording unchanged.
+/// Every route reports `live_model: "rebuilt"` ([`LIVE_MODEL_REBUILT`]).
 pub async fn switch_live_branch(
     state: &AppState,
     target: BranchId,
@@ -961,25 +975,49 @@ pub async fn switch_live_branch(
     // Land everything recorded on the outgoing branch first; an op lost
     // earlier is reported here and the switch is not made over it.
     drain_before_retarget(state, "branch switch").await?;
-    let from = {
+    let from = state.timeline_recorder.branch_id();
+    {
         let timeline = state.timeline.read().await;
-        let from = state.timeline_recorder.branch_id();
         switchable(&timeline, target, from)?;
-        state.timeline_recorder.set_branch_id(target);
-        from
-    };
+    }
+    // Rebuild the target's model and move recording under one model guard;
+    // the Active check is made again there, so a merge that retired the
+    // branch while it was being rebuilt is refused, typed, with nothing moved.
+    let outcome =
+        crate::handlers::timeline::rebuild_live_model_for_branch(state, target, from, |timeline| {
+            switchable(timeline, target, from)
+        })
+        .await?;
     tracing::info!(
         target: "branches",
         from = %from,
         to = %target,
-        live_model = LIVE_MODEL_NOT_REBUILT,
-        "active recording branch switched"
+        live_model = LIVE_MODEL_REBUILT,
+        events_applied = outcome.events_applied,
+        "active recording branch switched; live model rebuilt"
     );
     Ok(BranchSwitch { from, to: target })
 }
 
+/// `GET /api/branches/active` response: the branch the live model holds
+/// and new operations are recorded on.
+#[derive(Debug, Serialize)]
+pub struct RecordingBranchView {
+    /// The recording branch: the nil uuid for `main`, else the branch's UUID.
+    pub branch_id: String,
+}
+
+/// `GET /api/branches/active` -- which branch records, so a client that
+/// reloads, or a second client, shows the branch the model is on rather
+/// than assuming `main`.
+pub async fn get_active_branch(State(state): State<AppState>) -> Json<RecordingBranchView> {
+    Json(RecordingBranchView {
+        branch_id: state.timeline_recorder.branch_id().to_string(),
+    })
+}
+
 /// `POST /api/branches/active` — set the kernel's recording branch
-/// ([`switch_live_branch`]); the live model is not rebuilt.
+/// ([`switch_live_branch`]); the live model is rebuilt from its history.
 pub async fn set_active_branch(
     State(state): State<AppState>,
     Json(body): Json<SetActiveBranchBody>,
@@ -989,7 +1027,7 @@ pub async fn set_active_branch(
     Ok(Json(ActiveBranchView {
         branch_id: switched.to.to_string(),
         previous_branch_id: switched.from.to_string(),
-        live_model: LIVE_MODEL_NOT_REBUILT,
+        live_model: LIVE_MODEL_REBUILT,
     }))
 }
 
@@ -1219,6 +1257,32 @@ pub async fn perform_merge(
         }
     }
 
+    // The live model holds the recording branch's history. A merge that
+    // changed that history -- new steps folded into the branch being
+    // recorded, or recording moved onto the target from the merged source --
+    // rebuilds it, so the model shows the merged design. The merge itself
+    // is durable either way; a rebuild that is refused leaves the model as
+    // it was and SAYS so (`live_model: "not_rebuilt"` + the typed refusal).
+    let recording = state.timeline_recorder.branch_id();
+    let mut live_model = LIVE_MODEL_UNCHANGED;
+    let mut live_model_refusal = None;
+    if result.success && recording == target && !inserted.is_empty() {
+        match crate::handlers::timeline::rebuild_live_model_for_branch(
+            state,
+            target,
+            recording,
+            |_| Ok(()),
+        )
+        .await
+        {
+            Ok(_) => live_model = LIVE_MODEL_REBUILT,
+            Err(refusal) => {
+                live_model = LIVE_MODEL_NOT_REBUILT;
+                live_model_refusal = serde_json::to_value(&refusal).ok();
+            }
+        }
+    }
+
     // Conflicts are reported through `MergeView.success` / `.conflicts`,
     // NOT as an `Err` — this is the REST endpoint's existing, deliberate
     // contract (see the module doc comment on `merge_branch`: "the HTTP
@@ -1241,6 +1305,8 @@ pub async fn perform_merge(
             duration_ms: result.statistics.duration_ms,
         },
         recording_branch: state.timeline_recorder.branch_id().to_string(),
+        live_model,
+        live_model_refusal,
     })
 }
 

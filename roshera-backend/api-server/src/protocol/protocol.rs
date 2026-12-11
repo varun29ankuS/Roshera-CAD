@@ -454,9 +454,8 @@ pub enum TimelineUpdate {
         from: String,
         to: String,
         /// What the switch did to the live model — always
-        /// `crate::branches::LIVE_MODEL_NOT_REBUILT` (`"not_rebuilt"`):
-        /// recording moved, the live model was not rebuilt from `to`'s
-        /// history (Task 100b, after Task 79).
+        /// `crate::branches::LIVE_MODEL_REBUILT` (`"rebuilt"`): the live
+        /// model was rebuilt from `to`'s history and recording moved.
         live_model: String,
     },
 }

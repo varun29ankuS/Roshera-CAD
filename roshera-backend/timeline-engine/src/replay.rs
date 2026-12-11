@@ -86,6 +86,7 @@ use geometry_engine::operations::{
     transform::{mirror, transform_edges, transform_faces, transform_solid, TransformOptions},
     OperationError,
 };
+use geometry_engine::primitives::allocation::AllocationFacet;
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::face::FaceId;
 use geometry_engine::primitives::solid::SolidId;
@@ -793,6 +794,32 @@ pub fn apply_event(
     // two replays of the same timeline assign the same PIDs, and a moulded event
     // keeps its key (only its parameters change) → references survive.
     model.set_event_key(Some(format!("evt:{}", event.sequence_number)));
+    // Document-stable ids (spec 2026-12-11): a step that addresses a face,
+    // edge or vertex by an id an earlier step could not re-allocate exactly
+    // would bind whatever now carries that number -- refused as dangling.
+    if let Some(entity) = reference_into_divergence(model, event) {
+        model.set_event_key(None);
+        return Err(ReplayError::DanglingReference {
+            kind: event_kind(event),
+            entity: format!(
+                "{entity} (an earlier step allocated different ids on replay than when it was recorded)"
+            ),
+        });
+    }
+    // Restore the cursor the op started at, so it allocates exactly the ids
+    // it recorded -- also when this history is a subset of what the
+    // recording model ran (one branch of several).
+    // Only a cursor in this model's numbering is restored or checked: a
+    // pinned part's step counts the part's own ids.
+    let allocation =
+        recorded_allocation(event).filter(|facet| facet.space == model.allocation_space);
+    let restored = match &allocation {
+        Some(facet) if model.allocation_cursor().at_or_below(&facet.start) => {
+            model.raise_allocation_cursor(facet.start);
+            true
+        }
+        _ => false,
+    };
     let result = match &event.operation {
         Operation::Generic {
             command_type,
@@ -810,7 +837,69 @@ pub fn apply_event(
         ))),
     };
     model.set_event_key(None);
+    if let Some(facet) = allocation {
+        // Re-allocated exactly: started at the recorded start and ended at
+        // the recorded end. Otherwise its recorded ranges may name other
+        // entities in this model (a failed op's orphans moved the live start,
+        // or the replay was already past it): noted, so a later raw reference
+        // into them is refused rather than bound.
+        if result.is_ok() && (!restored || model.allocation_cursor() != facet.end) {
+            tracing::warn!(
+                target: "timeline.replay",
+                sequence = event.sequence_number,
+                recorded = ?facet,
+                replayed = ?model.allocation_cursor(),
+                "replay allocated different ids than the step recorded"
+            );
+            model.allocation_divergences.push(facet);
+        }
+        // The next step starts from the recorded end, as it did live.
+        if model.allocation_cursor().at_or_below(&facet.end) {
+            model.raise_allocation_cursor(facet.end);
+        }
+    }
     result
+}
+
+/// The [`AllocationFacet`] a step recorded, if it carries one (every step
+/// recorded since document-stable ids; older steps do not, and replay as
+/// they always did).
+pub fn recorded_allocation(event: &TimelineEvent) -> Option<AllocationFacet> {
+    let Operation::Generic { parameters, .. } = &event.operation else {
+        return None;
+    };
+    let raw = parameters.get("facets")?.get(AllocationFacet::NAME)?;
+    serde_json::from_value(raw.clone()).ok()
+}
+
+/// The first raw face / edge / vertex reference of `event` that falls in the
+/// recorded range of a step this model could not re-allocate exactly.
+fn reference_into_divergence(model: &BRepModel, event: &TimelineEvent) -> Option<String> {
+    if model.allocation_divergences.is_empty() {
+        return None;
+    }
+    raw_topology_references(event).into_iter().find(|entity| {
+        let Some((kind, id)) = entity.split_once(':') else {
+            return false;
+        };
+        let Ok(id) = id.parse::<u32>() else {
+            return false;
+        };
+        model.allocation_divergences.iter().any(|facet| {
+            facet
+                .start
+                .range_to(&facet.end, kind)
+                .is_some_and(|range| range.contains(&id))
+        })
+    })
+}
+
+/// The event's kind for a typed replay error.
+fn event_kind(event: &TimelineEvent) -> String {
+    match &event.operation {
+        Operation::Generic { command_type, .. } => command_type.clone(),
+        _ => "operation".to_string(),
+    }
 }
 
 /// Dispatch an `assembly.*` event into the [`AssemblyStore`] (kinematic-
@@ -3409,6 +3498,32 @@ pub struct ReplayBoundary {
     pub reason: String,
 }
 
+/// Record kinds whose replay touches no kernel id counter: a sketch op
+/// (`csketch_*`, replayed with nil model effect), a display name or colour
+/// bound to an existing solid. Their handlers record them directly, without
+/// the model's allocation cursor.
+const ALLOCATES_NOTHING: &[&str] = &["set_name", "set_color"];
+
+/// Whether `event` is a geometry step recorded without an allocation cursor
+/// (a step from before document-stable ids). Document-level records
+/// (dotted kinds: drawings, labels, assemblies), `param.*` metadata and the
+/// part graph's targets allocate no kernel ids, so they shift nothing.
+fn allocates_unstamped(event: &TimelineEvent) -> bool {
+    let Operation::Generic { command_type, .. } = &event.operation else {
+        return false;
+    };
+    !command_type.contains('.')
+        && !crate::mould::is_param_meta(command_type)
+        && !crate::part_graph_projection::is_part_graph_kind(command_type)
+        && !ALLOCATES_NOTHING.contains(&command_type.as_str())
+        && !command_type.starts_with("csketch_")
+        // A cursor in a pinned part's numbering restores nothing in the
+        // document's model this guard is about.
+        && recorded_allocation(event)
+            .filter(|facet| facet.space.is_none())
+            .is_none()
+}
+
 /// Where the first event of a subset replay sits that its history alone
 /// cannot reproduce — or `None` when every event of `history` binds only
 /// what `history` itself produced.
@@ -3442,12 +3557,20 @@ where
     F: Fn(u64, u64) -> Option<(u64, crate::types::BranchId)>,
 {
     let interleave_break = first_foreign.and_then(|(foreign_seq, foreign_branch)| {
+        // A step that carries its allocation cursor replays onto exactly the
+        // ids it recorded, whatever ran in between (document-stable ids): the
+        // foreign events shift nothing while every geometry step since them
+        // is stamped. The first UNSTAMPED geometry step after them (a legacy
+        // record) re-allocates from a shifted counter, and from there on a
+        // raw reference cannot be reproduced.
+        let mut shifted = false;
         history
             .iter()
             .filter(|e| e.sequence_number > foreign_seq)
             .find_map(|e| {
+                shifted |= allocates_unstamped(e);
                 let refs = raw_topology_references(e);
-                (!refs.is_empty()).then(|| ReplayBoundary {
+                (shifted && !refs.is_empty()).then(|| ReplayBoundary {
                     sequence: e.sequence_number,
                     kind: INTERLEAVED_FOREIGN_HISTORY.to_string(),
                     reason: format!(

@@ -49,6 +49,45 @@ pub(crate) fn temp_db_path() -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// Copy the document a test seeded at `path` into a fresh database with every
+/// step's allocation cursor (the `alloc` facet) removed: the document exactly
+/// as a server from before document-stable ids recorded it (spec
+/// `2026-12-11-document-stable-ids.md`). Documents, branch records and every
+/// event are copied; the copy's path is returned. A seed run today records
+/// stamped steps, which replay onto their recorded ids; this is how the
+/// legacy guards (a raw reference after another branch ran in the same
+/// model) keep a real document to refuse.
+pub(crate) async fn as_legacy_document(path: &str) -> String {
+    let src = open_db(path).await;
+    let legacy_path = temp_db_path();
+    let dst = open_db(&legacy_path).await;
+    let mut documents: Vec<String> = vec![durability::DURABILITY_SESSION_ID.to_string()];
+    for document in src.load_documents().await.expect("documents load") {
+        documents.push(document.id.clone());
+        dst.save_document(&document).await.expect("document copies");
+    }
+    documents.sort();
+    documents.dedup();
+    for document in &documents {
+        for branch in src.load_branches(document).await.expect("branches load") {
+            dst.save_branch(&branch).await.expect("branch copies");
+        }
+        for mut row in src
+            .load_all_timeline_events(document)
+            .await
+            .expect("events load")
+        {
+            if let Some(facets) = row.data["operation"]["parameters"]["facets"].as_object_mut() {
+                facets.remove("alloc");
+            }
+            dst.save_timeline_event(document, &row)
+                .await
+                .expect("event copies");
+        }
+    }
+    legacy_path
+}
+
 /// Open (creating if absent) a file-backed SQLite database and run migrations.
 pub(crate) async fn open_db(path: &str) -> Db {
     let cfg = DatabaseConfig {
@@ -4007,17 +4046,19 @@ async fn seed_face_pull(path: &str, with_side_branch: bool) -> u64 {
         .expect("main holds the extrude")
 }
 
-/// C1 — the reviewer's probe, permanent. Runtime kernel ids are allocated
-/// across the WHOLE interleaved log (every branch runs in one live model), so
-/// replaying main alone shifts them, and an extrude that names its face by the
-/// raw recorded id would pull a DIFFERENT face of the 4-cube (measured: a
-/// volume of 80.0 served as `active`). After a restart the document must NOT
-/// serve that: the extrude is a typed quarantine boundary naming the id-space
-/// shift, and the clean prefix (the two cubes) is served.
+/// C1 — the reviewer's probe, permanent, on a LEGACY document (recorded
+/// before document-stable ids: no allocation cursor on its steps). Its kernel
+/// ids were allocated across the WHOLE interleaved log (every branch ran in
+/// one live model), so replaying main alone shifts them, and an extrude that
+/// names its face by the raw recorded id would pull a DIFFERENT face of the
+/// 4-cube (measured: a volume of 80.0 served as `active`). After a restart the
+/// document must NOT serve that: the extrude is a typed quarantine boundary
+/// naming the id-space shift, and the clean prefix (the two cubes) is served.
 #[tokio::test]
 async fn interleaved_side_branch_makes_a_raw_face_reference_a_typed_quarantine() {
-    let path = temp_db_path();
-    let extrude_seq = seed_face_pull(&path, true).await;
+    let seeded = temp_db_path();
+    let extrude_seq = seed_face_pull(&seeded, true).await;
+    let path = as_legacy_document(&seeded).await;
 
     let state2 = build_state(open_db(&path).await, true).await;
     let volumes = live_volumes(&state2).await;
@@ -4050,6 +4091,28 @@ async fn interleaved_side_branch_makes_a_raw_face_reference_a_typed_quarantine()
             && (volumes[0] - 64.0).abs() < 1e-6
             && (volumes[1] - 1000.0).abs() < 1e-6,
         "the clean prefix — both cubes, unpulled — is what is served; got {volumes:?}"
+    );
+}
+
+/// C1 today: the same interleaved script recorded NOW carries each step's
+/// allocation cursor, so main's history replayed alone allocates exactly the
+/// ids it recorded -- the extrude pulls the 4-cube's own top face (112) and
+/// the document boots whole (spec `2026-12-11-document-stable-ids.md`).
+#[tokio::test]
+async fn an_interleaved_face_pull_recorded_today_replays_exactly_after_a_restart() {
+    let path = temp_db_path();
+    let _ = seed_face_pull(&path, true).await;
+
+    let state2 = build_state(open_db(&path).await, true).await;
+    let (s, body) = dispatch(&state2, get("/api/durability/status")).await;
+    assert_eq!(s, StatusCode::OK, "status 200; body = {body}");
+    assert_eq!(body["status"]["state"], "active", "body = {body}");
+    let volumes = live_volumes(&state2).await;
+    assert!(
+        volumes.len() == 2
+            && (volumes[0] - 112.0).abs() < 1e-6
+            && (volumes[1] - 1000.0).abs() < 1e-6,
+        "the pulled 4-cube (112) and the 10-cube (1000), main's own history; got {volumes:?}"
     );
 }
 
@@ -4096,10 +4159,18 @@ async fn seed_cross_branch_boolean(path: &str, cylinder_on_side_branch: bool) ->
     .await;
     let cylinder_payload = json!({ "center": [0.0, 0.0, -5.0], "axis": [0.0, 0.0, 1.0], "radius": 2.0, "height": 20.0 });
     let cylinder = if cylinder_on_side_branch {
+        // A LEGACY history: recording moves without rebuilding the model (the
+        // switch before Task 100b), so main's boolean can name the side
+        // branch's cylinder. A switch today rebuilds main's model, where the
+        // cylinder does not exist, and the boolean is refused live.
         let side = fork_from_main(&state, "side-cylinder").await;
-        activate_branch(&state, &side.to_string()).await;
+        settle(&state).await;
+        state.timeline_recorder.set_branch_id(side);
         let c = create_part(&state, "/api/geometry/cylinder", cylinder_payload).await;
-        activate_branch(&state, "main").await;
+        settle(&state).await;
+        state
+            .timeline_recorder
+            .set_branch_id(timeline_engine::BranchId::main());
         c
     } else {
         create_part(&state, "/api/geometry/cylinder", cylinder_payload).await

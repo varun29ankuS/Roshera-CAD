@@ -1377,7 +1377,14 @@ async fn boot_replay_inner(state: &AppState) -> DurabilityStatus {
     }
     // `!is_sound` alone is NOT a boundary — a log of only 2D/sketch ops
     // legitimately produces no solids yet is not corrupt.
-    let boundary = [duplicate_break, replay_break, hole_break, subset_break]
+    //
+    // On a tie the typed subset boundary outranks the replay's own failure:
+    // it says WHY the step cannot be reproduced (a solid produced on another
+    // branch, a raw id after another branch's steps). With document-stable
+    // ids the replay no longer binds a different solid under a foreign
+    // number -- it fails at the same step ("solid 1 not found") -- and the
+    // explanation must not be lost behind the symptom.
+    let boundary = [duplicate_break, subset_break, replay_break, hole_break]
         .into_iter()
         .flatten()
         .min_by_key(|b| b.0);
@@ -1599,6 +1606,10 @@ async fn boot_replay_inner(state: &AppState) -> DurabilityStatus {
         let recorder = model.attach_recorder(None);
         *model = rebuilt;
         model.attach_recorder(recorder);
+        // Document-stable ids: the counters start past every id any branch
+        // of this document recorded, not just the served history's.
+        let high_water = state.timeline.read().await.allocation_high_water();
+        model.raise_allocation_cursor(high_water);
         tracing::info!(
             target: "durability",
             events = served.len(),

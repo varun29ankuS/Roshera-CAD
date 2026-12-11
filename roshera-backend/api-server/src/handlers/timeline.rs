@@ -887,6 +887,23 @@ async fn commit_prepared_replay(
         map
     };
 
+    // Remember the uuid of every solid the replaced model held: ids are
+    // document-stable, so one that comes back (a switch back, a redo) is the
+    // same solid and gets the same uuid.
+    for (&kid, &uuid) in &pre_replay_kernel_to_uuid {
+        state.solid_uuid_memory.insert(kid, uuid);
+    }
+
+    // The counters never go back (document-stable ids): whatever the rebuilt
+    // history allocated, the next live op takes ids no event of this
+    // document -- on any branch -- and no model before this one has used.
+    let high_water = {
+        let timeline = state.timeline.read().await;
+        timeline.allocation_high_water()
+    }
+    .max(model_guard.allocation_cursor());
+    let mut model = model;
+    model.raise_allocation_cursor(high_water);
     *model_guard = model;
 
     // Assemblies are event-sourced too: the replayed `assembly.*` events
@@ -906,11 +923,31 @@ async fn commit_prepared_replay(
         }
     }
     let mut post_replay_kernel_to_uuid: HashMap<u32, Uuid> = HashMap::new();
+    // A remembered uuid is a fallback only: one a surviving solid keeps, or
+    // one a rolled-past event's tombstone hands back, wins, and no uuid is
+    // ever given to two solids (a boolean result keeps its base's uuid, so
+    // two ids can remember the same one).
+    let mut taken: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for (solid_id, _solid) in model_guard.solids.iter() {
+        if let Some(uuid) = pre_replay_kernel_to_uuid
+            .get(&solid_id)
+            .or_else(|| resurrection_table.get(&solid_id))
+        {
+            taken.insert(*uuid);
+        }
+    }
     for (solid_id, _solid) in model_guard.solids.iter() {
         let uuid = pre_replay_kernel_to_uuid
             .get(&solid_id)
             .copied()
             .or_else(|| resurrection_table.get(&solid_id).copied())
+            .or_else(|| {
+                state
+                    .solid_uuid_memory
+                    .get(&solid_id)
+                    .map(|e| *e.value())
+                    .filter(|remembered| taken.insert(*remembered))
+            })
             .unwrap_or_else(Uuid::new_v4);
         post_replay_kernel_to_uuid.insert(solid_id, uuid);
     }
@@ -1036,6 +1073,79 @@ async fn replay_session_to_model(
         let timeline = state.timeline.read().await;
         let mut all = timeline
             .get_branch_events(&branch_id, None, None)
+            .unwrap_or_default();
+        all.sort_by_key(|e| e.sequence_number);
+        all.truncate(limit);
+        all
+    };
+    crate::drawing_mgr::rebuild_sheets_from_history(state, events).await;
+    Ok(outcome)
+}
+
+/// Make the live model `branch`'s model: rebuild its history up to its
+/// applied head off to the side, swap it in, and -- under the same model
+/// write guard, so no operation can run in between -- move recording to
+/// `branch` (Task 100b; spec `2026-12-11-document-stable-ids.md`).
+///
+/// `before_swap` runs under that guard, after the history-moved check and
+/// before the swap: the switch re-checks there that the branch can still take
+/// events (a merge may have retired it while the rebuild ran). An `Err` from
+/// it, a replay refusal, a rebuild that skipped geometry, or a ledger that
+/// moved meanwhile all leave the live model, the registry and recording
+/// exactly as they were. `recording` names the branch recording is on, for
+/// the typed refusal.
+pub(crate) async fn rebuild_live_model_for_branch<F>(
+    state: &AppState,
+    branch: BranchId,
+    recording: BranchId,
+    before_swap: F,
+) -> Result<ReplayOutcome, ApiError>
+where
+    F: FnOnce(&timeline_engine::Timeline) -> Result<(), ApiError>,
+{
+    let _ = state.timeline_recorder.settle().await;
+    let limit = {
+        let timeline = state.timeline.read().await;
+        timeline.applied_count(&branch).map_err(|e| {
+            ReplayRefusal::Unavailable(format!("the branch's applied steps: {e}"))
+                .to_api_error(recording)
+        })? as usize
+    };
+    let prepared = prepare_branch_replay(state, branch, limit)
+        .await
+        .map_err(|r| r.to_api_error(recording))?;
+    // A switch never makes a model that lacks work its history records.
+    if let Some((sequence, reason)) = prepared.geometry_skips.first() {
+        return Err(ReplayRefusal::EventsSkipped {
+            branch,
+            skipped: prepared.geometry_skips.len(),
+            first: Some((*sequence, reason.clone())),
+        }
+        .to_api_error(recording));
+    }
+    let mut model_guard = state.model.write().await;
+    let _ = state.timeline_recorder.settle().await;
+    {
+        let timeline = state.timeline.read().await;
+        let now = timeline.next_sequence_number();
+        if now != prepared.read_at {
+            return Err(ReplayRefusal::HistoryMoved {
+                branch,
+                read_at: prepared.read_at,
+                now,
+            }
+            .to_api_error(recording));
+        }
+        before_swap(&timeline)?;
+        state.timeline_recorder.set_branch_id(branch);
+    }
+    let outcome = commit_prepared_replay(state, &mut model_guard, prepared).await;
+    drop(model_guard);
+    crate::broadcast_scene_sync(state).await;
+    let events = {
+        let timeline = state.timeline.read().await;
+        let mut all = timeline
+            .get_branch_events(&branch, None, None)
             .unwrap_or_default();
         all.sort_by_key(|e| e.sequence_number);
         all.truncate(limit);
@@ -1400,9 +1510,8 @@ pub async fn create_branch(
 /// `POST /api/branches/active` and the WS `SwitchBranch` perform: recording
 /// moves to the branch, or the switch is refused, typed (`branch_not_found`,
 /// `branch_not_active`), with nothing moved. `branch_id` is `main` or a
-/// branch UUID. The live model is NOT rebuilt from the branch's history
-/// (`live_model: "not_rebuilt"`, see
-/// [`crate::branches::LIVE_MODEL_NOT_REBUILT`]; Task 100b, after Task 79).
+/// branch UUID. The live model is rebuilt from the branch's history
+/// (`live_model: "rebuilt"`, see [`crate::branches::LIVE_MODEL_REBUILT`]).
 pub async fn switch_branch(
     State(state): State<AppState>,
     Path(branch_id): Path<String>,
@@ -1413,7 +1522,7 @@ pub async fn switch_branch(
         "success": true,
         "branch_id": branch_id,
         "previous_branch_id": switched.from.to_string(),
-        "live_model": crate::branches::LIVE_MODEL_NOT_REBUILT,
+        "live_model": crate::branches::LIVE_MODEL_REBUILT,
     })))
 }
 
@@ -1489,6 +1598,13 @@ pub struct HistoryQuery {
     /// Maximum events to return (default 100).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// The branch's NEWEST `tail` events instead of a page from `start`
+    /// (`start` and `limit` are then ignored). The answer is wrapped --
+    /// `{"events": [...], "earlier": <events before them>}` -- so a reader
+    /// knows what it was not shown. The history strip reads this: the
+    /// default first page never showed a long history's latest work.
+    #[serde(default)]
+    pub tail: Option<usize>,
 }
 
 /// Get timeline history.
@@ -1527,12 +1643,26 @@ pub async fn get_history(
     let reference = branch_id;
     let branch_id = resolve_branch_ref_typed(&reference)?;
 
+    // `?tail=N`: the newest N, from the branch's own ordered indices, and the
+    // count of the events before them.
+    let (start, limit, earlier) = match page.tail {
+        Some(tail) => {
+            let mut indices: Vec<u64> = timeline
+                .get_branch_events_map(&branch_id)
+                .map(|map| map.iter().map(|entry| *entry.key()).collect())
+                .ok_or_else(|| branch_has_no_history(&reference))?;
+            indices.sort_unstable();
+            let earlier = indices.len().saturating_sub(tail);
+            (
+                indices.get(earlier).copied().unwrap_or(0),
+                tail,
+                Some(earlier),
+            )
+        }
+        None => (page.start.unwrap_or(0), page.limit.unwrap_or(100), None),
+    };
     let events = timeline
-        .get_branch_events(
-            &branch_id,
-            Some(page.start.unwrap_or(0)),
-            Some(page.limit.unwrap_or(100)),
-        )
+        .get_branch_events(&branch_id, Some(start), Some(limit))
         .map_err(|_| branch_has_no_history(&reference))?;
 
     let summaries: Vec<EventSummary> = events
@@ -1566,6 +1696,16 @@ pub async fn get_history(
             serde_json::json!({ "events": events, "durability": durability })
         }
         None => serde_json::to_value(&summaries).map_err(|_| not_serialisable("the history"))?,
+    };
+    // A tail read is always wrapped and says how many events came before it
+    // (a durability disclosure, when there is one, is kept beside it).
+    let payload = match (earlier, payload) {
+        (Some(earlier), serde_json::Value::Object(mut wrapped)) => {
+            wrapped.insert("earlier".to_string(), serde_json::json!(earlier));
+            serde_json::Value::Object(wrapped)
+        }
+        (Some(earlier), events) => serde_json::json!({ "events": events, "earlier": earlier }),
+        (None, payload) => payload,
     };
 
     Ok(Json(payload))
@@ -6599,12 +6739,30 @@ pub async fn truncate_history(
         timeline.get_branch(&branch_id).is_some_and(|b| b.protected)
     };
     if protected {
-        tracing::error!(
+        // A refusal, not a fault: well-formed, forbidden by the branch's
+        // state. It was a bare 500 with no body, so the app's "Delete from
+        // here" on main failed with nothing on screen (2026-12-11).
+        tracing::info!(
             target: "timeline.truncate",
             branch = %branch_id,
-            "branch is protected; truncate requires force"
+            "branch is protected; truncate refused"
         );
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        let refusal = ApiError::new(
+            ErrorCode::BranchInvalidState,
+            format!("branch {branch_id} is protected: its steps are not deleted from a point on"),
+        )
+        .with_hint(concat!(
+            "To work from an earlier step, make a branch there and continue on it; ",
+            "to start the design over, clear the history (POST /api/timeline/clear)."
+        ))
+        .with_details(serde_json::json!({
+            "branch_id": branch_id.to_string(),
+            "protected": true,
+        }));
+        return Ok((
+            refusal.code.status(),
+            Json(serde_json::to_value(&refusal).unwrap_or_default()),
+        ));
     }
 
     // A truncate cannot be undone. Refuse it — nothing changed — when the

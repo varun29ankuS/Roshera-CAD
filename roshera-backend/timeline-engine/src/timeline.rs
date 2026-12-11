@@ -235,6 +235,23 @@ impl Timeline {
         self.event_counter.load(Ordering::SeqCst)
     }
 
+    /// The document's allocation high-water mark: the cursor past every
+    /// kernel id any recorded step of any branch allocated
+    /// (the max of every step's recorded `alloc` end). A rebuilt live model is
+    /// raised to it before it becomes live (document-stable ids, spec
+    /// `2026-12-11-document-stable-ids.md`).
+    pub fn allocation_high_water(
+        &self,
+    ) -> geometry_engine::primitives::allocation::AllocationCursor {
+        self.events
+            .iter()
+            .filter_map(|e| crate::replay::recorded_allocation(e.value()))
+            // The document model's numbering only: a pinned part's model
+            // counts its own ids.
+            .filter(|facet| facet.space.is_none())
+            .fold(Default::default(), |hw, facet| hw.max(facet.end))
+    }
+
     /// Append a new operation event to a branch.
     ///
     /// # Validation (all performed *before* any state mutation)

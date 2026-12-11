@@ -192,7 +192,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   const agentAttention = useBlackboardStore((s) => s.agentAttention)
   const streamingLineId = useBlackboardStore((s) => s.streamingLineId)
   // Starter prompts from the part's own history (lib/suggestions).
-  const { chapters: history, documents: historyDocs } = useChapters('main')
+  const { chapters: history, documents: historyDocs } = useChapters()
   const starters = useMemo(() => suggestPrompts(history, historyDocs), [history, historyDocs])
 
   // Live ACP session stats (Feature B) — display-only, driven by

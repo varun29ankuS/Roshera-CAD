@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useBranchStore } from '@/stores/branch-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { partWorkspaceParked } from '@/lib/workspaces'
@@ -54,7 +55,7 @@ type Outcome = { key: string; kind: 'busy' } | { key: string; kind: 'refused'; r
 const SKETCH_FEATURES = new Set(['extrude', 'cut', 'boss', 'revolve'])
 
 export function FeatureEditPanel({
-  branch = 'main',
+  branch: branchOverride,
   placement = 'column',
 }: {
   branch?: string
@@ -65,6 +66,8 @@ export function FeatureEditPanel({
   const located = useFeatureLocationStore((s) => s.located)
   const selected = useHistoryView((s) => s.selectedChapter)
   const select = useHistoryView((s) => s.selectChapter)
+  const activeBranch = useBranchStore((s) => s.activeBranchId)
+  const branch = branchOverride ?? activeBranch
   const { chapters } = useChapters(branch)
   const chapter = findChapter(chapters, selected)
 

@@ -5,6 +5,7 @@
  * kernel's own reason). A pattern opens to its instances. Rows are chapters
  * grouped by the kernel from its recorded steps (GET /api/timeline/chapters).
  */
+import { useBranchStore } from '@/stores/branch-store'
 import { useEffect, useMemo, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { chapterIconKey, chapterTitle, groupByPart, inFeatureTree, partLabel, sketchOwners, type Chapter, type TreePart } from '@/lib/chapters-api'
@@ -325,7 +326,7 @@ function PartRow({
  * in (kernel chapters, `part`); features in no standing part follow.
  */
 export function ChapterList({
-  branch = 'main',
+  branch: branchOverride,
   onPartContextMenu,
   onSketchContextMenu,
 }: {
@@ -335,6 +336,8 @@ export function ChapterList({
   /** Right-click on a sketch row (edit sketch ...). */
   onSketchContextMenu?: (e: React.MouseEvent, sketch: TreeSketch) => void
 }) {
+  const activeBranch = useBranchStore((s) => s.activeBranchId)
+  const branch = branchOverride ?? activeBranch
   const { chapters: all, loading, error } = useChapters(branch)
   // Features only: a size edit is history (it stays on the slider), not a
   // row -- the edited feature shows its new size itself.

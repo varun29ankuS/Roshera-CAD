@@ -3118,23 +3118,26 @@ pub async fn extrude_csketch(
     // analytic typed edges.
     use geometry_engine::operations::recorder::OperationRecorder as _;
     let regions_json = regions_json(&regions);
-    let record = geometry_engine::operations::recorder::RecordedOperation::new("sketch_extrude")
-        .with_parameters(serde_json::json!({
-            "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
-            "u_axis": [u_pt.x - frame_origin.x, u_pt.y - frame_origin.y, u_pt.z - frame_origin.z],
-            "v_axis": [v_pt.x - frame_origin.x, v_pt.y - frame_origin.y, v_pt.z - frame_origin.z],
-            "regions": regions_json,
-            "distance": req.distance,
-            "direction": [direction.x, direction.y, direction.z],
-            // The sketch itself (entities + constraints), so the feature
-            // can be reopened and edited -- and survives a restart.
-            // Replay builds from `regions`; this is the source they came from.
-            "source": sketch.to_source(),
-            // Which sketch: its edits (csketch_* steps) fold into this feature.
-            "csketch_id": id,
-        }))
-        .with_output_solids([result_solid_id as u64])
-        .with_solid_certificate(solid_certificate);
+    let mut record = geometry_engine::operations::recorder::RecordedOperation::new(
+        "sketch_extrude",
+    )
+    .with_parameters(serde_json::json!({
+        "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
+        "u_axis": [u_pt.x - frame_origin.x, u_pt.y - frame_origin.y, u_pt.z - frame_origin.z],
+        "v_axis": [v_pt.x - frame_origin.x, v_pt.y - frame_origin.y, v_pt.z - frame_origin.z],
+        "regions": regions_json,
+        "distance": req.distance,
+        "direction": [direction.x, direction.y, direction.z],
+        // The sketch itself (entities + constraints), so the feature
+        // can be reopened and edited -- and survives a restart.
+        // Replay builds from `regions`; this is the source they came from.
+        "source": sketch.to_source(),
+        // Which sketch: its edits (csketch_* steps) fold into this feature.
+        "csketch_id": id,
+    }))
+    .with_output_solids([result_solid_id as u64])
+    .with_solid_certificate(solid_certificate);
+    crate::stamp_with_model(&model_handle, &mut record).await;
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!("sketch_extrude event not recorded: {e}");
     }
@@ -3752,21 +3755,23 @@ pub async fn revolve_csketch(
     // from an empty model, applied through the same kernel path.
     use geometry_engine::operations::recorder::OperationRecorder as _;
     let regions_json = regions_json(&regions);
-    let record = geometry_engine::operations::recorder::RecordedOperation::new("sketch_revolve")
-        .with_parameters(serde_json::json!({
-            "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
-            "u_axis": [u_axis.x, u_axis.y, u_axis.z],
-            "v_axis": [v_axis.x, v_axis.y, v_axis.z],
-            "regions": regions_json,
-            "axis_origin": req.axis_origin,
-            "axis_direction": req.axis_direction,
-            "angle": req.angle,
-            "segments": req.segments,
-            // The sketch itself, as for an extrude (reopen / edit).
-            "source": sketch.to_source(),
-            "csketch_id": id,
-        }))
-        .with_output_solids([result_solid_id as u64]);
+    let mut record =
+        geometry_engine::operations::recorder::RecordedOperation::new("sketch_revolve")
+            .with_parameters(serde_json::json!({
+                "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
+                "u_axis": [u_axis.x, u_axis.y, u_axis.z],
+                "v_axis": [v_axis.x, v_axis.y, v_axis.z],
+                "regions": regions_json,
+                "axis_origin": req.axis_origin,
+                "axis_direction": req.axis_direction,
+                "angle": req.angle,
+                "segments": req.segments,
+                // The sketch itself, as for an extrude (reopen / edit).
+                "source": sketch.to_source(),
+                "csketch_id": id,
+            }))
+            .with_output_solids([result_solid_id as u64]);
+    crate::stamp_with_model(&model_handle, &mut record).await;
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!("sketch_revolve event not recorded: {e}");
     }

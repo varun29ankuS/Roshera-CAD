@@ -632,6 +632,26 @@ pub struct BRepModel {
     /// (`RecordedOperation::reserved_sequence`) without re-parsing. `None`
     /// whenever `current_event_key` is unset or was set externally.
     pub current_reserved_sequence: PlMutex<Option<u64>>,
+    /// The allocation cursor at this model's last allocation boundary -- the
+    /// last record, restore from a snapshot, or raise: the `start` the next
+    /// recorded operation's [`AllocationFacet`] carries (document-stable ids,
+    /// `primitives/allocation.rs`). Interior-mutable because
+    /// `record_operation` takes `&self`.
+    ///
+    /// [`AllocationFacet`]: crate::primitives::allocation::AllocationFacet
+    pub allocation_mark: PlMutex<crate::primitives::allocation::AllocationCursor>,
+    /// Recorded operations a replay into this model could NOT re-allocate
+    /// exactly (its cursor ended elsewhere than the recorded `end`, or was
+    /// already past the recorded `start`): in this model, ids in their
+    /// recorded ranges may name other entities. A later step that addresses
+    /// a face, edge or vertex there by its raw id is refused as dangling,
+    /// never bound (`timeline_engine::replay`). Snapshotted with the model.
+    pub allocation_divergences: Vec<crate::primitives::allocation::AllocationFacet>,
+    /// Whose numbering this model's ids are in: `None` for the document's own
+    /// model, `Some(part)` for a pinned part's model. Stamped on every
+    /// [`AllocationFacet`](crate::primitives::allocation::AllocationFacet)
+    /// it records; snapshotted with the model.
+    pub allocation_space: Option<uuid::Uuid>,
     /// Monotonic fallback for root-pid seeds when `current_event_key` is unset.
     /// Snapshotted so a rolled-back primitive creation re-mints the same seed.
     pub root_counter: u64,
@@ -772,6 +792,11 @@ impl BRepModel {
             pid_to_solid: std::collections::HashMap::new(),
             current_event_key: PlMutex::new(None),
             current_reserved_sequence: PlMutex::new(None),
+            allocation_mark: PlMutex::new(
+                crate::primitives::allocation::AllocationCursor::default(),
+            ),
+            allocation_divergences: Vec::new(),
+            allocation_space: None,
             root_counter: 0,
             solid_provenance: std::collections::HashMap::new(),
             solid_construction: std::collections::HashMap::new(),
@@ -887,6 +912,10 @@ impl BRepModel {
                 .map(|(id, _)| entity_ref(ENTITY_VERTEX, id as u64)),
         );
 
+        // Ids are document-stable: a clear empties the stores but the counters
+        // carry on, so a part made after it never takes an id that names
+        // something else in this document's history (on any branch).
+        let cursor = self.allocation_cursor();
         let tol = self.tolerance;
         self.vertices = VertexStore::with_capacity_and_tolerance(64, tol.distance());
         self.curves = CurveStore::new();
@@ -925,6 +954,7 @@ impl BRepModel {
         // Labels are bound to the topology (entity labels) / the part (section
         // labels) being discarded.
         self.labels.clear();
+        self.raise_allocation_cursor(cursor);
         // Preserved: datums (+ seeded defaults), datum_graph, recorder, tolerance,
         // current_event_key (caller op-context, set per-op).
         swept
@@ -2640,6 +2670,63 @@ impl BRepModel {
         *self.current_event_key.lock() = key;
     }
 
+    /// The next id of each topology store (document-stable ids,
+    /// `primitives/allocation.rs`).
+    pub fn allocation_cursor(&self) -> crate::primitives::allocation::AllocationCursor {
+        crate::primitives::allocation::AllocationCursor {
+            vertices: self.vertices.allocation_next_id(),
+            edges: self.edges.allocation_next_id(),
+            loops: self.loops.allocation_next_id(),
+            faces: self.faces.allocation_next_id(),
+            shells: self.shells.allocation_next_id(),
+            solids: self.solids.allocation_next_id(),
+        }
+    }
+
+    /// Raise every store's next id to at least `to`; never lowers one, so
+    /// no id is handed out twice. The raised cursor is an allocation
+    /// boundary: the next recorded operation starts there.
+    pub fn raise_allocation_cursor(&mut self, to: crate::primitives::allocation::AllocationCursor) {
+        self.vertices.raise_allocation_next_id(to.vertices);
+        self.edges.raise_allocation_next_id(to.edges);
+        self.loops.raise_allocation_next_id(to.loops);
+        self.faces.raise_allocation_next_id(to.faces);
+        self.shells.raise_allocation_next_id(to.shells);
+        self.solids.raise_allocation_next_id(to.solids);
+        *self.allocation_mark.lock() = self.allocation_cursor();
+    }
+
+    /// Stamp `operation` with the cursor it started at (this model's last
+    /// allocation boundary) and the one it ends at (now), and make now the
+    /// boundary. `record_operation` calls this for every record it forwards;
+    /// a handler that records a consolidated event itself (the
+    /// suppress-then-record pattern) calls it on that event, with the
+    /// sub-operations' discarded records having left the boundary where the
+    /// whole operation began.
+    pub fn stamp_allocation(&self, operation: &mut crate::operations::recorder::RecordedOperation) {
+        use crate::primitives::allocation::AllocationFacet;
+        let end = self.allocation_cursor();
+        let start = {
+            let mut mark = self.allocation_mark.lock();
+            let start = *mark;
+            *mark = end;
+            start
+        };
+        // A facet that cannot serialize would be a bug in a plain-integer
+        // struct; the record still goes out, unstamped, and replays as a
+        // legacy event would.
+        if let Err(e) = operation.facets.set_facet(
+            AllocationFacet::NAME,
+            &AllocationFacet {
+                start,
+                end,
+                space: self.allocation_space,
+            },
+        ) {
+            tracing::warn!("allocation facet not attached: {}", e);
+        }
+    }
+
     /// Seed bytes for a root persistent-id of a primitive described by
     /// `kind_params`. Uses `current_event_key` when set (timeline-stable
     /// across replays); otherwise, when a recorder is attached and willing
@@ -2777,6 +2864,11 @@ impl BRepModel {
             // the wire.
             if !rec.records_are_discarded() {
                 self.attach_record_time_certificate(&mut operation);
+                // Document-stable ids: the cursor the op started and ended
+                // at, so a replay allocates exactly these ids. A discarded
+                // record (a suppressed sub-op) leaves the boundary where the
+                // whole consolidated operation began.
+                self.stamp_allocation(&mut operation);
             }
             // Root-pid reservation handoff (see `next_root_seed`): if this
             // operation minted its root pids under an on-demand

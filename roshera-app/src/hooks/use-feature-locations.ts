@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useBranchStore } from '@/stores/branch-store'
 import { useChapters } from '@/hooks/use-chapters'
 import { useSceneStore } from '@/stores/scene-store'
 import { fetchEditableParameters } from '@/lib/feature-edit'
@@ -26,7 +27,9 @@ async function partFaces(solidId: number): Promise<PartFace[]> {
  * nothing (the feature then shows its sizes in the tree's column, without
  * an arrow) -- never a guessed spot.
  */
-export function useFeatureLocations(branch = 'main'): Map<number, FeatureLocation> {
+export function useFeatureLocations(branchOverride?: string): Map<number, FeatureLocation> {
+  const activeBranch = useBranchStore((s) => s.activeBranchId)
+  const branch = branchOverride ?? activeBranch
   const { chapters } = useChapters(branch)
   const objects = useSceneStore((s) => s.objects)
   const [located, setLocated] = useState<Map<number, FeatureLocation>>(new Map())

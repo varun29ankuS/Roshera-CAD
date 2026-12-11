@@ -185,6 +185,7 @@ pub(crate) async fn make_test_state_with_database(
         uuid_to_local: Arc::new(DashMap::new()),
         local_to_uuid: Arc::new(DashMap::new()),
         consumed_uuids: Arc::new(DashMap::new()),
+        solid_uuid_memory: Arc::new(DashMap::new()),
         solid_colors: Arc::new(DashMap::new()),
         solid_profiles: Arc::new(DashMap::new()),
         sim_sessions: Arc::new(DashMap::new()),

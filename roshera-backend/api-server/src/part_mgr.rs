@@ -199,6 +199,10 @@ impl PartManager {
     pub async fn create(&self, name: impl Into<String>) -> Uuid {
         let id = Uuid::new_v4();
         let mut model = BRepModel::new();
+        // The part's ids are its own numbering, not the document's: every
+        // step it records says so, and a replay of the document's model
+        // leaves those cursors alone (document-stable ids).
+        model.allocation_space = Some(id);
         if let Some(r) = self.recorder.as_ref() {
             model.attach_recorder(Some(Arc::clone(r)));
         }

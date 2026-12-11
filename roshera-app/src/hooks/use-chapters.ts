@@ -12,6 +12,7 @@ import { forgetKeptSteps } from '@/stores/history-view-store'
 import { useDocumentStore } from '@/stores/document-store'
 import { isCurrentScope, scopeToken } from '@/lib/document-scope'
 import { createCoalescer } from '@/lib/shared-fetch'
+import { useBranchStore } from '@/stores/branch-store'
 
 /** Every `useChapters` reader shares one in-flight request per branch and
  *  document (`lib/shared-fetch.ts`): four or five panels react to the same
@@ -28,7 +29,10 @@ export interface ChaptersState {
   error: string | null
 }
 
-export function useChapters(branch = 'main'): ChaptersState {
+export function useChapters(branchOverride?: string): ChaptersState {
+  // The branch the model is on, unless a caller names one.
+  const activeBranch = useBranchStore((s) => s.activeBranchId)
+  const branch = branchOverride ?? activeBranch
   const [state, setState] = useState<ChaptersState>({
     chapters: [],
     documents: [],

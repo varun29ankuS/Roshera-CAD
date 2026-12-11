@@ -99,6 +99,8 @@ pub struct ModelSnapshot {
     pid_to_face: HashMap<PersistentId, FaceId>,
     pid_to_solid: HashMap<PersistentId, SolidId>,
     root_counter: u64,
+    allocation_divergences: Vec<crate::primitives::allocation::AllocationFacet>,
+    allocation_space: Option<uuid::Uuid>,
     /// GD&T annotation sidecar. Keyed by persistent id (also snapshotted), so a
     /// rolled-back op that authored a tolerance is undone with the geometry.
     gdt: crate::gdt::sidecar::GdtSidecar,
@@ -159,6 +161,8 @@ impl ModelSnapshot {
             pid_to_face: model.pid_to_face.clone(),
             pid_to_solid: model.pid_to_solid.clone(),
             root_counter: model.root_counter,
+            allocation_divergences: model.allocation_divergences.clone(),
+            allocation_space: model.allocation_space,
             gdt: model.gdt.clone(),
             drf: model.drf.clone(),
             solid_construction: model.solid_construction.clone(),
@@ -197,6 +201,12 @@ impl ModelSnapshot {
         model.pid_to_face = self.pid_to_face;
         model.pid_to_solid = self.pid_to_solid;
         model.root_counter = self.root_counter;
+        model.allocation_divergences = self.allocation_divergences;
+        model.allocation_space = self.allocation_space;
+        // A restored model's allocation boundary is where it now stands: an
+        // operation run on it (a bounded op's clone, a rolled-back attempt)
+        // starts here, whatever the original's last record was.
+        *model.allocation_mark.lock() = model.allocation_cursor();
         model.gdt = self.gdt;
         model.drf = self.drf;
         model.solid_construction = self.solid_construction;

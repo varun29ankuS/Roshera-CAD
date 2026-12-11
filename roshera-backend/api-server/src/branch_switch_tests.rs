@@ -4,11 +4,11 @@
 //! Three routes switched the active branch — `POST /api/branches/active`,
 //! the WS `SwitchBranch` command, and `POST /api/timeline/branch/switch/{id}`.
 //! The timeline route did not even move the recorder, and answered success on
-//! a merged branch. All three now perform one switch that moves recording (or
-//! refuses, typed) and SAYS the live model is not rebuilt (`live_model:
-//! "not_rebuilt"`): rebuilding on switch is Task 100b, which needs Task
-//! 79's document-stable solid ids, and the test that pins that deferred
-//! behaviour is `#[ignore]`d under that name.
+//! a merged branch. All three now perform one switch that rebuilds the live
+//! model from the target branch's history and moves recording (or refuses,
+//! typed, with nothing moved), and say so (`live_model: "rebuilt"`). The
+//! rebuild (Task 100b) rests on document-stable kernel ids (Task 79, spec
+//! `2026-12-11-document-stable-ids.md`).
 //!
 //! Undo/redo rebuild the live model from a history prefix. They now do it off
 //! to the side and refuse, typed, a prefix whose replay would bind a face,
@@ -267,11 +267,11 @@ async fn ws_switch(addr: SocketAddr, branch: BranchId) -> SwitchResult {
 // =====================================================================
 
 /// Every route moves recording to the branch, reports the branch it came
-/// from, and SAYS the live model is not rebuilt — the live model still holds
-/// what it held, and the next op is recorded on the branch switched to. The
-/// timeline route used to leave the recorder where it was.
+/// from, and says the live model was rebuilt from the branch's history; the
+/// next op is recorded on the branch switched to. The timeline route used to
+/// leave the recorder where it was.
 #[tokio::test]
-async fn every_switch_route_moves_recording_and_says_the_live_model_is_not_rebuilt() {
+async fn every_switch_route_moves_recording_and_says_the_live_model_is_rebuilt() {
     for route in ROUTES {
         let state = fresh_state().await;
         let (addr, server) = serve(state.clone()).await;
@@ -290,12 +290,12 @@ async fn every_switch_route_moves_recording_and_says_the_live_model_is_not_rebui
             "{route:?}: recording must move to B; ack = {ack}"
         );
         assert_eq!(
-            ack["live_model"], "not_rebuilt",
-            "{route:?}: the switch must say the live model is not rebuilt; ack = {ack}"
+            ack["live_model"], "rebuilt",
+            "{route:?}: the switch must say the live model was rebuilt; ack = {ack}"
         );
         assert!(
             same_volumes(&live_volumes(&state).await, &[CUBE]),
-            "{route:?}: the live model still holds what it held"
+            "{route:?}: B forked after the cube: its model is the cube"
         );
 
         create_side_cylinder(&state).await;
@@ -314,13 +314,13 @@ async fn every_switch_route_moves_recording_and_says_the_live_model_is_not_rebui
             .await
             .unwrap_or_else(|e| panic!("{route:?}: switch back to main must succeed; {e:?}"));
         assert_eq!(state.timeline_recorder.branch_id(), main, "{route:?}");
-        assert_eq!(ack["live_model"], "not_rebuilt", "{route:?}: ack = {ack}");
+        assert_eq!(ack["live_model"], "rebuilt", "{route:?}: ack = {ack}");
         server.abort();
     }
 }
 
 // =====================================================================
-// Deferred (Task 100b, after Task 79) — each branch's model, through every route
+// Task 100b — each branch's model, through every route
 // =====================================================================
 
 /// main: 10-cube → fork B → switch B → cylinder through the cube → switch
@@ -329,12 +329,10 @@ async fn every_switch_route_moves_recording_and_says_the_live_model_is_not_rebui
 /// after a switch sees that branch's geometry, and the three routes behave
 /// identically.
 ///
-/// RED for the deferred work: a switch does not rebuild the live model yet.
-/// Rebuilding it needs document-stable solid ids first — each rebuild
-/// allocates solid ids from zero, so two branches record different solids
-/// under the same id and a three-way merge of them reports false conflicts.
+/// Rebuilding needs document-stable kernel ids (Task 79): a rebuilt model is
+/// raised to the document's high-water mark, so two branches never record
+/// different solids under one id (spec `2026-12-11-document-stable-ids.md`).
 #[tokio::test]
-#[ignore = "Task 100b (needs Task 79's document-stable solid ids)"]
 async fn every_switch_route_rebuilds_the_model_the_target_branch_describes() {
     for route in ROUTES {
         let state = fresh_state().await;
@@ -520,82 +518,93 @@ async fn seed_legacy_face_pull(state: &AppState) -> (BranchId, u64) {
     (side, seq)
 }
 
+/// Legacy seed whose rebuild is refused: on `branch`, a 10-cube; a cylinder
+/// recorded on a side branch into the SAME model (the switch before Task
+/// 100b moved recording only); back on `branch` a 4-cube, then
+/// `difference(cube, cylinder)` -- a boolean on a solid `branch`'s history
+/// never produced -- and a 2-cube. Every rebuild of `branch` through the
+/// boolean is refused (`foreign_solid_input`): the history a mutation that
+/// cannot be undone must check BEFORE it mutates. (With document-stable ids
+/// a switch rebuilds the model, so this history can only come from a legacy
+/// document.) Returns (the boolean's sequence, its event id, the 4-cube's
+/// create event id).
+async fn seed_legacy_foreign_boolean(state: &AppState, branch: BranchId) -> (u64, String, String) {
+    legacy_retarget(state, branch).await;
+    let cube = create_ten_cube(state).await;
+    let side = fork_from_main(state, "legacy-cylinder").await;
+    legacy_retarget(state, side).await;
+    let cylinder = create_through_cylinder(state).await;
+    legacy_retarget(state, branch).await;
+    let before_small = branch_history(state, branch).await;
+    let _small = create_part(
+        state,
+        "/api/geometry/box",
+        json!({ "width": 4.0, "depth": 4.0, "height": 4.0 }),
+    )
+    .await;
+    let small_create = branch_history(state, branch)
+        .await
+        .into_iter()
+        .find(|e| !before_small.contains(e))
+        .map(|e| e.1)
+        .expect("the 4-cube recorded its create");
+    let before_boolean = branch_history(state, branch).await;
+    let (s, body) = dispatch(
+        state,
+        post(
+            "/api/geometry/boolean",
+            json!({ "operation": "difference", "object_a": cube, "object_b": cylinder }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "legacy boolean applies; body = {body}");
+    let boolean = branch_history(state, branch)
+        .await
+        .into_iter()
+        .find(|e| !before_boolean.contains(e))
+        .expect("the boolean recorded an event");
+    create_cube(state, 2.0).await;
+    settle(state).await;
+    (boolean.0, boolean.1, small_create)
+}
+
 // =====================================================================
 // (d) — undo on an interleaved history that would shift ids
 // =====================================================================
 
+/// The same interleaved script recorded today: main's steps carry their
+/// allocation cursors, so an undo that replays main's prefix through the
+/// face pull allocates exactly the ids the pull recorded -- the 4-cube's own
+/// top face (112), never another face (80). Before document-stable ids this
+/// undo had to be refused (`interleaved_foreign_history`).
 #[tokio::test]
-async fn an_undo_whose_replay_would_shift_face_ids_is_refused_and_moves_nothing() {
+async fn an_undo_across_another_branchs_steps_replays_the_face_pull_exactly() {
     let state = fresh_state().await;
-    let (_side, extrude_seq) = seed_legacy_face_pull(&state).await;
+    let (_side, _extrude_seq) = seed_legacy_face_pull(&state).await;
     // One more op on main, so the undo's replay runs through the extrude.
     create_cube(&state, 2.0).await;
     settle(&state).await;
-    let volumes_before = live_volumes(&state).await;
-    let registry_before = registry(&state);
     let session = crate::handlers::timeline::live_session_id(&BranchId::main());
 
-    let (s, body) = dispatch(
-        &state,
-        post(
-            "/api/timeline/undo",
-            json!({ "session_id": session.to_string() }),
-        ),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "undo answers in-band; body = {body}");
-    assert_eq!(
-        body["success"], false,
-        "the undo's replay binds a shifted face id, so it must be refused; body = {body}"
-    );
-    assert_eq!(body["error_code"], BRANCH_REPLAY_REFUSED, "body = {body}");
-    assert_eq!(
-        body["details"]["kind"], "interleaved_foreign_history",
-        "body = {body}"
-    );
-    assert_eq!(
-        body["details"]["sequence"],
-        json!(extrude_seq),
-        "body = {body}"
-    );
-    let message = body["message"].as_str().unwrap_or_default();
-    assert!(!message.contains("  "), "{message:?}");
+    // A cube records two ops (create, place): two undos step it back, each
+    // replaying main's prefix through the pull.
+    for _ in 0..2 {
+        let (s, body) = dispatch(
+            &state,
+            post(
+                "/api/timeline/undo",
+                json!({ "session_id": session.to_string() }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "body = {body}");
+        assert_eq!(body["success"], true, "the undo replays; body = {body}");
+    }
     let after = live_volumes(&state).await;
-    assert_eq!(
-        after, volumes_before,
-        "the refused undo leaves the model alone"
-    );
     assert!(
-        !after.iter().any(|v| close(*v, 80.0)),
-        "never the wrong face"
+        same_volumes(&after, &[CUBE, 112.0]),
+        "main's cube and the pulled 4-cube, the 2-cube undone; got {after:?}"
     );
-    assert_eq!(registry(&state), registry_before, "registry untouched");
-
-    // The session's pointer was put back to the head it was planted at.
-    let head = branch_history(&state, BranchId::main()).await.len() as u64;
-    let pointer = state
-        .timeline
-        .read()
-        .await
-        .get_session_position(session)
-        .map(|p| p.event_index);
-    assert_eq!(
-        pointer,
-        Some(head),
-        "the refused undo must leave the session pointer at the head"
-    );
-    // The identical undo earns the identical refusal, not a drifted
-    // "nothing to undo" or a deeper undo.
-    let (_, again) = dispatch(
-        &state,
-        post(
-            "/api/timeline/undo",
-            json!({ "session_id": session.to_string() }),
-        ),
-    )
-    .await;
-    assert_eq!(again["error_code"], BRANCH_REPLAY_REFUSED, "body = {again}");
-    assert_eq!(again["details"]["sequence"], json!(extrude_seq));
 }
 
 /// The solid guard at runtime: a legacy main boolean against a side
@@ -723,12 +732,12 @@ async fn an_undo_after_a_switch_steps_back_the_recording_branch() {
 // Round 2 — mutations that cannot be undone check BEFORE mutating
 // =====================================================================
 
-/// Ordinary post-change usage (no legacy seed): main 10-cube → fork B →
-/// main cylinder → switch to B (recording only; the model is shared) → B
-/// 4-cube, pull its top face by 3 → B 2-cube. B's history now addresses a
-/// raw face after main's cylinder ran in the same model, so B's replay is
-/// refused. Returns (B, the extrude's event id, the 4-cube's create event
-/// id, the switch server's address, its handle).
+/// Ordinary usage: main 10-cube → fork B → main cylinder → switch to B (the
+/// model is rebuilt: B's cube alone) → B 4-cube, pull its top face by 3 → B
+/// 2-cube. B's pull names a raw face allocated after main's cylinder; its
+/// recorded allocation cursor makes B's replay bind exactly that face.
+/// Returns (B, the extrude's event id, the 4-cube's create event id, the
+/// switch server's address, its handle).
 async fn seed_switched_face_pull(
     state: &AppState,
 ) -> (
@@ -781,18 +790,14 @@ async fn seed_switched_face_pull(
     (b, extrude, small_create, addr, server)
 }
 
-/// The reviewer's probe: truncating B after the extrude would drop the
-/// 2-cube from the ledger and then have its rebuild refused — leaving a live
-/// model that still holds the 2-cube the ledger no longer has. A truncate
-/// cannot be undone, so it is refused BEFORE anything changes.
+/// Ordinary usage, then "delete after here" on B at the pull: the rebuild
+/// replays B's cube and the pulled 4-cube exactly (main's cylinder ran in
+/// between, in another branch's model) and drops the 2-cube. Before
+/// document-stable ids this truncate was refused (`interleaved_foreign_history`).
 #[tokio::test]
-async fn a_truncate_whose_rebuild_would_be_refused_changes_nothing() {
+async fn a_truncate_after_a_switch_rebuilds_the_branch_exactly() {
     let state = fresh_state().await;
     let (b, extrude, _, _addr, server) = seed_switched_face_pull(&state).await;
-    let history_before = branch_history(&state, b).await;
-    let volumes_before = live_volumes(&state).await;
-    let registry_before = registry(&state);
-
     let (s, body) = dispatch(
         &state,
         post(
@@ -806,6 +811,42 @@ async fn a_truncate_whose_rebuild_would_be_refused_changes_nothing() {
         ),
     )
     .await;
+    assert_eq!(s, StatusCode::OK, "the truncate applies; body = {body}");
+    let after = live_volumes(&state).await;
+    assert!(
+        same_volumes(&after, &[CUBE, 112.0]),
+        "B's cube and its pulled 4-cube, the 2-cube gone; got {after:?}"
+    );
+    server.abort();
+}
+
+/// The reviewer's probe: truncating a branch after a step whose rebuild is
+/// refused would drop the 2-cube from the ledger and then have its rebuild
+/// refused — leaving a live model that still holds the 2-cube the ledger no
+/// longer has. A truncate cannot be undone, so it is refused BEFORE anything
+/// changes.
+#[tokio::test]
+async fn a_truncate_whose_rebuild_would_be_refused_changes_nothing() {
+    let state = fresh_state().await;
+    let b = fork_from_main(&state, "legacy-b").await;
+    let (_, boolean, _) = seed_legacy_foreign_boolean(&state, b).await;
+    let history_before = branch_history(&state, b).await;
+    let volumes_before = live_volumes(&state).await;
+    let registry_before = registry(&state);
+
+    let (s, body) = dispatch(
+        &state,
+        post(
+            "/api/timeline/truncate",
+            json!({
+                "session_id": Uuid::new_v4().to_string(),
+                "event_id": boolean,
+                "branch_id": b.to_string(),
+                "mode": "after_here",
+            }),
+        ),
+    )
+    .await;
     assert_eq!(
         s,
         StatusCode::CONFLICT,
@@ -813,7 +854,7 @@ async fn a_truncate_whose_rebuild_would_be_refused_changes_nothing() {
     );
     assert_eq!(body["error_code"], BRANCH_REPLAY_REFUSED, "body = {body}");
     assert_eq!(
-        body["details"]["kind"], "interleaved_foreign_history",
+        body["details"]["kind"], "foreign_solid_input",
         "body = {body}"
     );
     assert_ne!(body["success"], true, "body = {body}");
@@ -834,16 +875,16 @@ async fn a_truncate_whose_rebuild_would_be_refused_changes_nothing() {
         registry_before,
         "the registry is untouched"
     );
-    server.abort();
 }
 
-/// The same history, moulded: the mould's live replay (and the candidate
+/// The same refused history, moulded: the mould's live replay (and the candidate
 /// replay its reported objects and certificate come from) would be refused,
 /// so nothing is appended and nothing is reported as applied.
 #[tokio::test]
 async fn a_mould_whose_rebuild_would_be_refused_appends_nothing() {
     let state = fresh_state().await;
-    let (b, _, small_create, _addr, server) = seed_switched_face_pull(&state).await;
+    let b = fork_from_main(&state, "legacy-b").await;
+    let (_, _, small_create) = seed_legacy_foreign_boolean(&state, b).await;
     let history_before = branch_history(&state, b).await;
     let volumes_before = live_volumes(&state).await;
 
@@ -881,7 +922,6 @@ async fn a_mould_whose_rebuild_would_be_refused_appends_nothing() {
         volumes_before,
         "the model is untouched"
     );
-    server.abort();
 }
 
 // =====================================================================
@@ -1248,9 +1288,7 @@ async fn an_append_after_the_undo_check_is_never_filed_into_the_redo_tail() {
 async fn a_ws_undo_refusal_carries_the_typed_details() {
     let state = fresh_state().await;
     let (addr, server) = serve(state.clone()).await;
-    let (_side, extrude_seq) = seed_legacy_face_pull(&state).await;
-    create_cube(&state, 2.0).await;
-    settle(&state).await;
+    let (boolean_seq, _, _) = seed_legacy_foreign_boolean(&state, BranchId::main()).await;
     let volumes_before = live_volumes(&state).await;
 
     let url = format!("ws://{addr}/ws");
@@ -1295,12 +1333,12 @@ async fn a_ws_undo_refusal_carries_the_typed_details() {
         "frame = {reply}"
     );
     assert_eq!(
-        reply["data"]["details"]["kind"], "interleaved_foreign_history",
+        reply["data"]["details"]["kind"], "foreign_solid_input",
         "frame = {reply}"
     );
     assert_eq!(
         reply["data"]["details"]["sequence"],
-        json!(extrude_seq),
+        json!(boolean_seq),
         "frame = {reply}"
     );
     assert_eq!(live_volumes(&state).await, volumes_before, "nothing moved");
@@ -1369,8 +1407,54 @@ async fn a_truncate_whose_rebuild_fails_afterwards_says_the_ledger_changed() {
     assert!(!hint.contains("  "), "{hint:?}");
 }
 
+/// The history strip reads the NEWEST steps: `?tail=N` serves the branch's
+/// last N events and says how many earlier ones it left out. Without it the
+/// strip took the default page -- the FIRST 100 -- so on a longer history it
+/// never showed the latest work (a 569-step document showed steps 1..100), and
+/// on a branch forked after step 100 it showed nothing at all (every event it
+/// got was before the fork). 2026-12-11, timeline debugging.
+///
+/// Mutation: ignore `tail` (serve the default first page) -> the first two
+/// events and no `earlier` -> RED.
+#[tokio::test]
+async fn the_history_tail_is_the_newest_steps_and_counts_the_earlier_ones() {
+    let state = fresh_state().await;
+    for k in 0..5 {
+        create_cube(&state, 1.0 + k as f64).await;
+    }
+    let all = branch_history(&state, BranchId::main()).await;
+    assert!(all.len() >= 5, "five cubes recorded: {all:?}");
+
+    let (s, body) = dispatch(&state, get("/api/timeline/history/main?tail=2")).await;
+    assert_eq!(s, StatusCode::OK, "body = {body}");
+    let ids: Vec<String> = body["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a tail read is wrapped: {body}"))
+        .iter()
+        .map(|e| e["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let newest: Vec<String> = all[all.len() - 2..].iter().map(|e| e.1.clone()).collect();
+    assert_eq!(ids, newest, "the two NEWEST steps, oldest first");
+    assert_eq!(
+        body["earlier"],
+        all.len() - 2,
+        "and how many came before them"
+    );
+
+    // A plain read is unchanged: the bare first page, as every consumer had it.
+    let (s, plain) = dispatch(&state, get("/api/timeline/history/main")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(plain.is_array(), "a plain read keeps its shape: {plain}");
+}
+
 /// Truncating the protected trunk is refused for THAT reason first — even
-/// when the rebuild after it would also be refused.
+/// when the rebuild after it would also be refused — and the refusal says so:
+/// a 409 that names the branch and what to do instead. It was a bare 500 with
+/// no body, so the app's "Delete from here" on main failed with nothing on
+/// screen (2026-12-11, timeline debugging).
+///
+/// Mutation: answer the protected branch with `Err(INTERNAL_SERVER_ERROR)`
+/// again -> status 500, empty body -> RED.
 #[tokio::test]
 async fn a_truncate_on_the_protected_trunk_is_refused_as_protected_first() {
     let state = fresh_state().await;
@@ -1401,10 +1485,21 @@ async fn a_truncate_on_the_protected_trunk_is_refused_as_protected_first() {
     .await;
     assert_eq!(
         s,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "the protected-branch refusal answers first (truncate_branch's own status); body = {body}"
+        StatusCode::CONFLICT,
+        "the protected-branch refusal answers first, as a refusal; body = {body}"
     );
-    assert_ne!(body["error_code"], BRANCH_REPLAY_REFUSED, "body = {body}");
+    assert_eq!(body["error_code"], "branch_invalid_state", "body = {body}");
+    assert_eq!(body["details"]["protected"], true, "body = {body}");
+    assert_eq!(
+        body["details"]["branch_id"],
+        BranchId::main().to_string(),
+        "body = {body}"
+    );
+    let hint = body["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("branch") && hint.contains("clear"),
+        "the hint names what a person can do instead: {hint:?}"
+    );
     assert_eq!(
         branch_history(&state, BranchId::main()).await,
         history_before

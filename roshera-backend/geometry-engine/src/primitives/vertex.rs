@@ -221,6 +221,29 @@ pub struct VertexStoreStats {
 }
 
 impl VertexStore {
+    /// The id the next vertex added will get (document-stable ids: the
+    /// store's allocation cursor).
+    pub fn allocation_next_id(&self) -> VertexId {
+        self.next_id.load(Ordering::Acquire)
+    }
+
+    /// Raise the allocation cursor to `to`; never lowers it, so an id once
+    /// handed out is never handed out again. Ids are positions in this
+    /// store, so the gap is filled with dead slots -- exactly what a removal
+    /// leaves -- and the next add lands at `to`.
+    pub fn raise_allocation_next_id(&mut self, to: VertexId) {
+        while self.x_coords.len() < to as usize {
+            self.x_coords.push(f64::NAN);
+            self.y_coords.push(f64::NAN);
+            self.z_coords.push(f64::NAN);
+            self.u_params.push(f64::NAN);
+            self.v_params.push(f64::NAN);
+            self.flags.push(VertexFlags::DELETED);
+            self.tolerances.push(0.0);
+        }
+        self.next_id.fetch_max(to, Ordering::AcqRel);
+    }
+
     /// Create with capacity and tolerance for deduplication
     pub fn with_capacity_and_tolerance(capacity: usize, tolerance: f64) -> Self {
         Self {

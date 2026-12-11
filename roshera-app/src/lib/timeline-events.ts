@@ -214,6 +214,61 @@ export interface DurabilityNotice {
 }
 
 /**
+ * The body of "Merge into main". Three-way: a branch merges whether or not
+ * main has moved on since it forked (a fast-forward is still taken when main
+ * has not). Before (2026-12-11) the strip asked for fast-forward only, so once
+ * main had a step of its own every merge was refused, and the dialog
+ * suggested squashing, which the server does not implement.
+ */
+export function mergeRequestBody(): { target: 'main'; strategy: 'three-way' } {
+  return { target: 'main', strategy: 'three-way' }
+}
+
+/** What a merge answer says about the live model, for the person: `null` when
+ *  the model now shows the merged design (or was not on the merged branch). */
+export function mergeLiveModelNote(result: unknown): string | null {
+  if (!result || typeof result !== 'object') return null
+  const r = result as { live_model?: unknown; live_model_refusal?: { error?: unknown } }
+  if (r.live_model !== 'not_rebuilt') return null
+  const why = typeof r.live_model_refusal?.error === 'string' ? r.live_model_refusal.error : 'the rebuild was refused'
+  return `Merged, but the model was not rebuilt: ${why}`
+}
+
+/** How many of a branch's newest steps the history strip reads. */
+export const HISTORY_WINDOW = 300
+
+/**
+ * The history strip's read: the branch's NEWEST {@link HISTORY_WINDOW} steps
+ * (`?tail=`), answered as `{events, earlier}`. A read with no paging gets the
+ * server's default page -- the FIRST 100 steps -- so a longer history never
+ * showed its latest work, and a branch forked after step 100 showed nothing.
+ */
+export function historyUrl(branchId: string): string {
+  return `/api/timeline/history/${branchId}?tail=${HISTORY_WINDOW}`
+}
+
+/** The chip for steps the strip is not showing; `null` when there are none. */
+export function earlierStepsLabel(earlier: number | undefined): string | null {
+  if (!earlier || earlier <= 0) return null
+  return `${earlier} earlier step${earlier === 1 ? '' : 's'}`
+}
+
+/**
+ * The body of "Delete from here" / "Delete after here" on the history strip:
+ * the step, and the BRANCH the strip shows, so a step on a branch is cut on
+ * that branch. Without `branch_id` the server cut main, where a branch's
+ * step is not found and which is protected -- the delete never worked.
+ */
+export function truncateRequestBody(
+  sessionId: string,
+  eventId: string,
+  mode: 'from_here' | 'after_here',
+  branchId: string,
+): { session_id: string; event_id: string; mode: 'from_here' | 'after_here'; branch_id: string } {
+  return { session_id: sessionId, event_id: eventId, mode, branch_id: branchId }
+}
+
+/**
  * `null` for the calm cases (full replay, empty log) — the strip stays
  * quiet when there is nothing to disclose. Non-null exactly when the
  * boot outcome withheld or lost something the user would otherwise

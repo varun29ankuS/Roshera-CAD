@@ -1599,7 +1599,7 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                                                 super::protocol::TimelineUpdate::BranchSwitched {
                                                                     from,
                                                                     to,
-                                                                    live_model: crate::branches::LIVE_MODEL_NOT_REBUILT
+                                                                    live_model: crate::branches::LIVE_MODEL_REBUILT
                                                                         .to_string(),
                                                                 },
                                                         }

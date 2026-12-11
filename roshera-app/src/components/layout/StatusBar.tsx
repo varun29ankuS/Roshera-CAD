@@ -45,7 +45,7 @@ export function StatusBar() {
   const sheetPoint = useSheetCursorStore((s) => s.point)
   const sheet = useSheetCursorStore((s) => s.sheet)
   const hitName = useSceneStore((s) => (hit ? (s.objects.get(hit.objectId)?.name ?? 'part') : null))
-  const { chapters, loading, error, isSound } = useChapters('main')
+  const { chapters, loading, error, isSound } = useChapters()
 
   const verdict = soundLabel({ loaded: !loading && !error, sound: isSound, empty: chapters.length === 0 })
   const ping = lastPing !== null && (

@@ -809,6 +809,30 @@ pub struct EdgeStoreStats {
 }
 
 impl EdgeStore {
+    /// The id the next edge added will get (document-stable ids: the
+    /// store's allocation cursor).
+    pub fn allocation_next_id(&self) -> EdgeId {
+        self.next_id.load(Ordering::Acquire)
+    }
+
+    /// Raise the allocation cursor to `to`; never lowers it, so an id once
+    /// handed out is never handed out again. Ids are positions in this
+    /// store, so the gap is filled with dead slots -- exactly what a removal
+    /// leaves -- and the next add lands at `to`.
+    pub fn raise_allocation_next_id(&mut self, to: EdgeId) {
+        while self.edges.len() < to as usize {
+            self.edges.push(Edge::new(
+                INVALID_EDGE_ID,
+                INVALID_VERTEX_ID,
+                INVALID_VERTEX_ID,
+                0,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 0.0),
+            ));
+        }
+        self.next_id.fetch_max(to, Ordering::AcqRel);
+    }
+
     /// Create new edge store
     pub fn new() -> Self {
         Self::with_capacity(0)

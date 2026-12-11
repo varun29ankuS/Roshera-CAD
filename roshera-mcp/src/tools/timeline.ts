@@ -459,8 +459,9 @@ export function registerTimelineTools(server: ToolHost) {
         });
         let recording_on_branch = false;
         // The switch's own answer is passed through verbatim: it says what
-        // the switch did NOT do (`live_model: "not_rebuilt"`), which the
-        // agent must see rather than infer from `recording_on_branch`.
+        // the switch did to the live model (`live_model: "rebuilt"` -- the
+        // model now holds the branch's history), which the agent must see
+        // rather than infer from `recording_on_branch`.
         let switched: unknown = undefined;
         if (activate && branch?.id) {
           switched = await api("POST", "/api/branches/active", { branch_id: branch.id });

@@ -41,6 +41,8 @@ mod branches;
 mod change_ledger;
 mod child_process_lifetime;
 mod csketch;
+#[cfg(test)]
+mod document_ids_tests;
 mod documents;
 mod documents_tests;
 mod drawing_annotate;
@@ -216,6 +218,16 @@ pub struct AppState {
     /// resurrects the original UUID for surviving kernel ids that
     /// have no pre-replay mapping. See `handlers/timeline.rs`.
     pub consumed_uuids: Arc<DashMap<uuid::Uuid, HashMap<u32, uuid::Uuid>>>,
+
+    /// The public uuid every legacy-model solid id was last shown under, kept
+    /// after the solid leaves the live model. Kernel ids are document-stable
+    /// (spec `2026-12-11-document-stable-ids.md`): an id names one solid on
+    /// every branch for the life of the document, so a part that leaves the
+    /// model on a branch switch and comes back on the switch back gets the
+    /// uuid it had, not a fresh one -- selections, outliner rows and agent
+    /// references keep working. Written by every live-model rebuild
+    /// (`commit_prepared_replay`) from the registry it replaces.
+    pub solid_uuid_memory: Arc<DashMap<u32, uuid::Uuid>>,
 
     /// Per-solid display colour (RGB), set via POST /api/agent/parts/{id}/color
     /// and consumed by the scene-eye (`/api/agent/scene/orbit`) so the agent sees
@@ -4344,7 +4356,7 @@ async fn create_extrude(
     {
         use geometry_engine::operations::recorder::OperationRecorder as _;
         let profile_json: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let record =
+        let mut record =
             geometry_engine::operations::recorder::RecordedOperation::new("extrude_polygon")
                 .with_parameters(serde_json::json!({
                     "profile": profile_json,
@@ -4353,6 +4365,7 @@ async fn create_extrude(
                 }))
                 .with_output_solids([result_solid_id as u64])
                 .with_solid_certificate(solid_certificate);
+        crate::stamp_with_model(&model_handle, &mut record).await;
         if let Err(e) = state.timeline_recorder.record(record) {
             tracing::warn!("extrude_polygon event not recorded: {e}");
         }
@@ -5656,7 +5669,7 @@ async fn create_revolve_primitive(
     // selects the identical `revolve_sampled_dispatch` branch).
     {
         use geometry_engine::operations::recorder::OperationRecorder as _;
-        let record = if let Some(edges) = &profile_segments {
+        let mut record = if let Some(edges) = &profile_segments {
             geometry_engine::operations::recorder::RecordedOperation::new("revolve_typed")
                 .with_parameters(serde_json::json!({
                     "profile_segments": edges,
@@ -5682,6 +5695,7 @@ async fn create_revolve_primitive(
                 }))
                 .with_output_solids([result_solid_id as u64])
         };
+        crate::stamp_with_model(&model_handle, &mut record).await;
         if let Err(e) = state.timeline_recorder.record(record) {
             tracing::warn!("revolve event not recorded: {e}");
         }
@@ -8547,6 +8561,20 @@ pub(crate) async fn persist_display_name(
     record_set_name(state, solid_id, name);
 }
 
+/// Stamp a record a handler forwards itself (a consolidated event built after
+/// its sub-operations' records were suppressed) with the allocation cursor of
+/// the model the operation ran on -- the pinned part's or the document's
+/// (`ActiveModel`) -- where it began and where it ended, so a replay
+/// allocates exactly its ids (document-stable ids,
+/// `geometry_engine::primitives::allocation`). The caller must not hold that
+/// model's lock.
+pub(crate) async fn stamp_with_model(
+    model_handle: &crate::bounded_exec::ModelHandle,
+    record: &mut geometry_engine::operations::recorder::RecordedOperation,
+) {
+    model_handle.read().await.stamp_allocation(record);
+}
+
 /// DURABILITY Slice 3 (#39, spec §2.3) — append a durable `set_name` event so a
 /// part's display name survives a replay-only boot. `persist_display_name`
 /// writes the name to `Solid::name` in memory; this records the SAME binding as
@@ -10105,6 +10133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         uuid_to_local: Arc::new(DashMap::new()),
         local_to_uuid: Arc::new(DashMap::new()),
         consumed_uuids: Arc::new(DashMap::new()),
+        solid_uuid_memory: Arc::new(DashMap::new()),
         solid_colors: Arc::new(DashMap::new()),
         solid_profiles: Arc::new(DashMap::new()),
         sim_sessions: Arc::new(DashMap::new()),
@@ -11285,7 +11314,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
         )
         // Switch the kernel's currently-recording branch. Must precede
         // the `{id}` route so axum doesn't treat "active" as a UUID.
-        .route("/api/branches/active", post(branches::set_active_branch))
+        .route(
+            "/api/branches/active",
+            get(branches::get_active_branch).post(branches::set_active_branch),
+        )
         // Curated branch-name suggestions. Same precedence reason —
         // must come before `/api/branches/{id}`.
         .route(

@@ -2009,6 +2009,18 @@ pub struct SolidStoreStats {
 }
 
 impl SolidStore {
+    /// The id the next solid added will get (document-stable ids: the
+    /// store's allocation cursor).
+    pub fn allocation_next_id(&self) -> SolidId {
+        self.next_id
+    }
+
+    /// Raise the allocation cursor to `to`; never lowers it, so an id once
+    /// handed out is never handed out again.
+    pub fn raise_allocation_next_id(&mut self, to: SolidId) {
+        self.next_id = self.next_id.max(to);
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(0)
     }

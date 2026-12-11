@@ -15,7 +15,14 @@ import {
   normalizeKind,
   symbolForOperation,
   shortLabel,
+  truncateRequestBody,
+  HISTORY_WINDOW,
+  historyUrl,
+  earlierStepsLabel,
+  mergeRequestBody,
+  mergeLiveModelNote,
 } from '@/lib/timeline-events'
+import { MAIN_BRANCH_ID, useBranchStore } from '@/stores/branch-store'
 import { DecisionRail, DurabilityChip } from './TimelineDecisions'
 import { FilmStrip } from './FilmStrip'
 import { useChapters } from '@/hooks/use-chapters'
@@ -180,7 +187,6 @@ interface BranchView {
   fork_point?: ForkPointView
 }
 
-const MAIN_BRANCH_ID = '00000000-0000-0000-0000-000000000000'
 
 const MOCK_BRANCHES: BranchView[] = [
   { id: MAIN_BRANCH_ID, name: 'main', parent: null, state: 'active',
@@ -724,6 +730,8 @@ export function Timeline() {
   // Durability boot outcome. `quarantined` = the kernel is withholding a
   // tail it cannot faithfully replay — surfaced as an amber chip in the
   // controls row (see DurabilityChip); calm states produce no chip.
+  // Steps of the active branch older than the window the strip reads.
+  const [earlierSteps, setEarlierSteps] = useState(0)
   const [durability, setDurability] = useState<DurabilityStatus | null>(
     previewMode ? MOCK_DURABILITY : null,
   )
@@ -734,7 +742,14 @@ export function Timeline() {
   // swaps its target before we update local state and re-fetch.
   // Without this round-trip, new operations would keep landing on
   // `main` regardless of UI state — the bug Varun was hitting.
-  const [activeBranchId, setActiveBranchId] = useState<string>(MAIN_BRANCH_ID)
+  // The branch the model is on: one app-wide value the server seeds
+  // (`stores/branch-store.ts`), so the tree and status bar follow a switch.
+  const activeBranchId = useBranchStore((s) => s.activeBranchId)
+  const setActiveBranchId = useBranchStore((s) => s.setActiveBranchId)
+  const syncActiveBranch = useBranchStore((s) => s.syncFromServer)
+  useEffect(() => {
+    if (!previewMode) void syncActiveBranch()
+  }, [previewMode, syncActiveBranch])
   // Collapsed = linear strip of the active branch only (the default).
   // Expanded = drops down a roomy git-style graph panel above the
   // strip showing every branch + fork structure. The graph is heavy
@@ -827,7 +842,7 @@ export function Timeline() {
   const checkpointInputRef = useRef<HTMLInputElement | null>(null)
   const wsStatus = useWSStore((s) => s.status)
 
-  const chapterState = useChapters('main')
+  const chapterState = useChapters()
   const handleEventContextMenu = useCallback(
     (e: React.MouseEvent, event: EventSummary) => {
       e.preventDefault()
@@ -867,7 +882,7 @@ export function Timeline() {
     try {
       setLoading(true)
       const [histResp, branchResp] = await Promise.all([
-        fetch(`/api/timeline/history/${activeBranchId}`),
+        fetch(historyUrl(activeBranchId)),
         fetch('/api/branches'),
       ])
       if (!isCurrentScope(scope)) return
@@ -899,6 +914,12 @@ export function Timeline() {
           ? raw
           : raw.filter((e) => e.sequence_number > forkIdx)
         setEvents(filtered)
+        // Steps before the window the strip read. On a branch the server's
+        // count includes the parent's inherited steps, which the strip hides
+        // on purpose, so the count is only shown on a root branch.
+        const earlier =
+          !Array.isArray(data) && typeof data.earlier === 'number' ? data.earlier : 0
+        setEarlierSteps(isRoot ? earlier : 0)
       }
     } catch {
       // Backend not running
@@ -1284,7 +1305,7 @@ export function Timeline() {
     const sourceName = activeBranch?.name || 'this branch'
     const ok = await confirmDialog({
       title: `Merge "${sourceName}" into main?`,
-      body: 'Main will fast-forward to include every event added on this branch.',
+      body: 'Every step made on this branch joins main. If main has moved on too, both sets of steps are kept; steps that change the same thing are shown as conflicts and nothing is merged.',
       confirmLabel: 'Merge into main',
     })
     if (!ok) return
@@ -1294,15 +1315,14 @@ export function Timeline() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target: 'main', strategy: 'fast-forward' }),
+          body: JSON.stringify(mergeRequestBody()),
         },
       )
       if (!resp.ok) {
-        const body = await resp.text().catch(() => '')
-        console.error('[timeline] merge failed:', resp.status, body)
+        const body = await tryReadJson(resp)
         void alertDialog({
-          title: `Merge failed (${resp.status})`,
-          body: 'The kernel may have rejected a non-fast-forward merge. Try squashing instead.',
+          title: 'Not merged',
+          body: refusalMessage(body, resp.status),
         })
         return
       }
@@ -1325,20 +1345,16 @@ export function Timeline() {
         })
         return
       }
-      // Switch the active recording target back to main so the next
-      // primitive lands on the merged trunk, not the now-merged source.
-      const activeResp = await fetch('/api/branches/active', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ branch_id: MAIN_BRANCH_ID }),
-      })
-      if (activeResp.ok) {
-        setEvents([])
-        setActiveBranchId(MAIN_BRANCH_ID)
-      }
+      // The server moved recording to main and rebuilt the model with the
+      // merged steps; take its word for where the model is now.
+      const note = mergeLiveModelNote(result)
+      if (note) flashActionError(note)
+      setEvents([])
+      await syncActiveBranch()
       fetchHistory()
     } catch (err) {
       console.error('[timeline] merge threw:', err)
+      flashActionError('Backend unreachable — not merged')
     }
   }
 
@@ -1557,6 +1573,18 @@ export function Timeline() {
         </div>
 
         {(() => {
+          const label = earlierStepsLabel(earlierSteps)
+          return label ? (
+            <span
+              className="shrink-0 self-center rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+              title={`The strip shows the newest ${HISTORY_WINDOW} steps. Open the map to see the whole history.`}
+            >
+              {label}
+            </span>
+          ) : null
+        })()}
+
+        {(() => {
           const notice = durabilityNotice(durability)
           return notice ? <DurabilityChip notice={notice} /> : null
         })()}
@@ -1628,52 +1656,25 @@ export function Timeline() {
               return
             }
             try {
+              // The cut is made on the branch the strip shows -- the person
+              // stays on it; branches forked from the cut-away part are the
+              // server's to abandon, and the person is on none of them.
               const resp = await fetch('/api/timeline/truncate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  session_id: sessionId,
-                  event_id: menu.event.id,
-                  mode,
-                }),
+                body: JSON.stringify(
+                  truncateRequestBody(sessionId, menu.event.id, mode, activeBranchId),
+                ),
               })
               if (!resp.ok) {
-                console.error('[timeline] truncate failed:', resp.status)
-              } else {
-                // Truncate can cascade-abandon child branches whose
-                // fork point landed in the discarded range. If the
-                // user was sitting on one of those branches, keeping
-                // them there leaves the recorder writing to a dead
-                // branch. Snap back to main so subsequent ops have a
-                // valid home and the strip reflects "the new world".
-                if (activeBranchId !== MAIN_BRANCH_ID) {
-                  try {
-                    const activeResp = await fetch('/api/branches/active', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ branch_id: MAIN_BRANCH_ID }),
-                    })
-                    if (activeResp.ok) {
-                      setEvents([])
-                      setActiveBranchId(MAIN_BRANCH_ID)
-                    } else {
-                      const body = await tryReadJson(activeResp)
-                      const msg = refusalMessage(body, activeResp.status)
-                      console.error(
-                        '[timeline] post-truncate branch switch failed:',
-                        activeResp.status,
-                        msg,
-                      )
-                      flashActionError(`Branch switch failed: ${msg}`)
-                    }
-                  } catch (err) {
-                    console.error('[timeline] post-truncate branch switch threw:', err)
-                    flashActionError('Backend unreachable — branch not switched')
-                  }
-                }
+                const body = await tryReadJson(resp)
+                const msg = refusalMessage(body, resp.status)
+                console.error('[timeline] truncate refused:', resp.status, msg)
+                flashActionError(`Steps not deleted: ${msg}`)
               }
             } catch (err) {
               console.error('[timeline] truncate threw:', err)
+              flashActionError('Backend unreachable — steps not deleted')
             } finally {
               closeMenu()
               fetchHistory()

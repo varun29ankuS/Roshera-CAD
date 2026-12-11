@@ -174,9 +174,12 @@ pub(crate) fn record(
                 .unwrap_or_default()
         })
         .collect();
-    let op = geometry_engine::operations::recorder::RecordedOperation::new(stored.format.kind())
-        .with_parameters(record.to_params())
-        .with_output_solids(solids.iter().map(|&id| id as u64));
+    let mut op =
+        geometry_engine::operations::recorder::RecordedOperation::new(stored.format.kind())
+            .with_parameters(record.to_params())
+            .with_output_solids(solids.iter().map(|&id| id as u64));
+    // The ids the splice handed out: a replay re-imports onto exactly them.
+    model.stamp_allocation(&mut op);
     if let Err(e) = state.timeline_recorder.record(op) {
         tracing::warn!(target: "durability", "import step not recorded: {e}");
     }
