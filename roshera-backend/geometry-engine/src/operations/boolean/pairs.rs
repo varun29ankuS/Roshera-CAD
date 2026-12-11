@@ -9,6 +9,14 @@ use super::*;
 /// where N × M ≫ 100.
 const BROAD_PHASE_PAIR_THRESHOLD: usize = 64;
 
+// Test-only work counter: face pairs the broad phase hands to
+// `intersect_faces`, so a test can pin the broad phase by work done rather
+// than by time.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TESTED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Compute all face-face intersections between two solids.
 ///
 /// # Broad-phase pruning
@@ -31,6 +39,72 @@ const BROAD_PHASE_PAIR_THRESHOLD: usize = 64;
 /// evaluated. The pruned count is logged separately so a regression in
 /// bbox tightness (false negatives) or topology (drifted face extents)
 /// shows up as a sudden swing in survivor ratio.
+/// The broad-phase box of a face on `torus`. A PATCH of a torus (a fillet) is
+/// boxed by the patch: the torus over the patch's own (u, v) rectangle, read
+/// off its boundary loop by the tessellator's domain measurement, which
+/// refuses whenever the loop cannot bound the domain. The whole-torus box
+/// stays for a full torus and for any refusal. A fillet's whole torus reaches
+/// far past the fillet -- on a blister tray, across the outer wall into a
+/// touching copy, pairing 44 fillet faces with the copy's faces for nothing:
+/// 137 s of a 140 s union (2026-12-10; 4.4 s with patch boxes).
+pub(super) fn torus_face_box(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    torus: &crate::primitives::surface::Torus,
+) -> BBox {
+    if let Some(dom) = crate::tessellation::surface::measure_face_uv_domain(face, model) {
+        if let Some(bb) = torus_patch_box(torus, dom) {
+            return bb;
+        }
+    }
+    // Along world axis i the whole torus's half-extent is R·√(1 − aᵢ²) + r
+    // (the spine circle's spread, plus the tube).
+    let a = torus.axis;
+    let (big, small) = (torus.major_radius, torus.minor_radius);
+    let half = |ai: f64| big * (1.0 - ai * ai).max(0.0).sqrt() + small;
+    let h = Vector3::new(half(a.x), half(a.y), half(a.z));
+    let c = torus.center;
+    BBox::new_validated(
+        Point3::new(c.x - h.x, c.y - h.y, c.z - h.z),
+        Point3::new(c.x + h.x, c.y + h.y, c.z + h.z),
+    )
+}
+
+/// The box of `torus` over the parameter rectangle `[u0, u1] × [v0, v1]`,
+/// conservatively: the box of a 17 × 17 grid of surface points, grown by the
+/// most the surface can bulge past a grid cell's corners -- the sagitta of
+/// the u-circle (radius at most R + r) over one u-step plus that of the tube
+/// circle (radius r) over one v-step. `None` for an empty or non-finite
+/// rectangle.
+fn torus_patch_box(torus: &crate::primitives::surface::Torus, dom: [f64; 4]) -> Option<BBox> {
+    const STEPS: usize = 16;
+    let [u0, u1, v0, v1] = dom;
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+        || u1 <= u0
+        || v1 <= v0
+    {
+        return None;
+    }
+    let (du, dv) = ((u1 - u0) / STEPS as f64, (v1 - v0) / STEPS as f64);
+    let (big, small) = (torus.major_radius, torus.minor_radius);
+    let margin = (big + small) * (1.0 - (0.5 * du).cos()) + small * (1.0 - (0.5 * dv).cos());
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for i in 0..=STEPS {
+        for j in 0..=STEPS {
+            let p = torus
+                .point_at(u0 + du * i as f64, v0 + dv * j as f64)
+                .ok()?;
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+    }
+    Some(BBox::new_validated(
+        Point3::new(lo.x - margin, lo.y - margin, lo.z - margin),
+        Point3::new(hi.x + margin, hi.y + margin, hi.z + margin),
+    ))
+}
+
 pub(super) fn compute_face_intersections(
     model: &mut BRepModel,
     solid_a: SolidId,
@@ -64,8 +138,17 @@ pub(super) fn compute_face_intersections(
         // its 3D extent, and `Face::bbox`'s surface-sampling under-covers the
         // doubly-periodic domain — so the loop-derived bbox is a partial sliver
         // that wrongly prunes torus×wall pairs (only 2 of 4 walls survive a rim
-        // poke). Treat a torus face as INFINITE (broad-phase passthrough) so all
-        // candidate pairs reach `intersect_faces`; the per-pair test is cheap.
+        // poke). A torus face is boxed analytically instead (`torus_face_box`):
+        // a patch by the torus over its own measured (u, v) rectangle, a full
+        // torus (or a refused measurement) by its whole surface -- finite and
+        // conservative either way. The INFINITE box this replaced paired every
+        // torus face with every face of the other operand (2026-12-09).
+        if let Some(torus) = model.surfaces.get(f.surface_id).and_then(|s| {
+            s.as_any()
+                .downcast_ref::<crate::primitives::surface::Torus>()
+        }) {
+            return torus_face_box(model, f, torus);
+        }
         if model
             .surfaces
             .get(f.surface_id)
@@ -77,6 +160,7 @@ pub(super) fn compute_face_intersections(
             })
             .unwrap_or(false)
         {
+            // A torus type this kernel cannot read the radii of: no box.
             return BBox::INFINITE;
         }
         // Cylinder lateral: its boundary loop (two rim circles + seam) under-
@@ -112,7 +196,16 @@ pub(super) fn compute_face_intersections(
                 );
                 return BBox::new_validated(lo, hi);
             }
-            return BBox::INFINITE;
+            // No height limits: a cylinder read from a STEP file, whose extent
+            // is its boundary, not its surface. Never INFINITE -- an infinite
+            // box pairs this face with every face of the other operand, and
+            // two cylinders with skew axes (a drafted pocket corner, a drill
+            // beside it) then meet on their UNBOUNDED surfaces far outside
+            // both faces; that phantom curve was imprinted as a cut (2026-12-09
+            // blister tray). The boundary box below is exact for a cylinder
+            // patch: every point of it lies on a ruling between two boundary
+            // points, and each boundary edge contributes its curve's whole
+            // box, so the full-lateral rim circles cover the far side too.
         }
         // A planar cap bounded by a CLOSED circular edge (cylinder/cone cap)
         // has only the seam vertex on that edge, so the vertex/surface-sampled
@@ -207,6 +300,10 @@ pub(super) fn compute_face_intersections(
     let tested_pairs = candidate_pairs.len();
     let pruned_pairs = total_pairs.saturating_sub(tested_pairs);
 
+    // The mesh-guided intersection (built at most once, on first need): it
+    // answers every face pair whose curve is not closed-form.
+    let mut guide: Option<Option<super::mesh_guided::MeshGuide>> = None;
+
     // Test surviving face pairs for intersection
     let mut pair_curves_by_type: HashMap<String, (usize, usize)> = HashMap::new();
     for (face_a, face_b) in candidate_pairs {
@@ -235,7 +332,12 @@ pub(super) fn compute_face_intersections(
             .entry(pair_key.clone())
             .or_insert((0, 0));
         entry.0 += 1; // pairs tested
+        #[cfg(test)]
+        TESTED_PAIRS.with(|n| n.set(n.get() + 1));
         let result = intersect_faces(model, face_a, face_b, options)?;
+        let result = mesh_guided_override(
+            model, &mut guide, solid_a, solid_b, face_a, face_b, result, options,
+        );
         if pipeline_trace_enabled() {
             match &result {
                 Some(fi) => eprintln!(
@@ -351,6 +453,174 @@ pub(super) fn get_solid_faces(
 }
 
 /// Intersect two faces
+/// Replace a face pair's intersection with the mesh-guided one when the pair's
+/// curve is not closed-form.
+///
+/// A curve the general marcher traced (a fitted NURBS) is the meet of two
+/// UNBOUNDED surfaces and was the root of the blister tray's defects: missed
+/// branches, branches on neither face, overruns into neighbouring faces, loops
+/// a step short of closing. The mesh-guided pieces are bounded to the pair's
+/// faces, closed when they close, and end on exact corners shared with the
+/// neighbouring pieces (see `mesh_guided`). Asked for:
+///
+/// * a pair whose curves include a marched one, and
+/// * a pair the exact path found NOTHING for, when a face is freeform or a
+///   torus (the marcher's 0-seed misses: SurfaceOfRevolution x cylinder).
+///
+/// The exact answer stands when the guide cannot answer (degenerate contact),
+/// when the pair has coplanar cuts, and when the guide finds nothing where the
+/// exact path found curves (a contact finer than the mesh): the guide never
+/// drops geometry.
+#[allow(clippy::too_many_arguments)]
+fn mesh_guided_override(
+    model: &mut BRepModel,
+    guide: &mut Option<Option<super::mesh_guided::MeshGuide>>,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    face_a: FaceId,
+    face_b: FaceId,
+    result: Option<FaceIntersection>,
+    options: &BooleanOptions,
+) -> Option<FaceIntersection> {
+    let marched = |cid: CurveId| {
+        model.curves.get(cid).is_some_and(|c| {
+            c.as_any()
+                .downcast_ref::<crate::primitives::curve::NurbsCurve>()
+                .is_some()
+        })
+    };
+    let freeform_or_torus = |f: FaceId| {
+        model
+            .faces
+            .get(f)
+            .and_then(|face| model.surfaces.get(face.surface_id))
+            .is_some_and(|s| {
+                !matches!(
+                    s.surface_type(),
+                    SurfaceType::Plane
+                        | SurfaceType::Cylinder
+                        | SurfaceType::Sphere
+                        | SurfaceType::Cone
+                )
+            })
+    };
+    let wanted = match &result {
+        Some(fi) => {
+            fi.coplanar_curves_a.is_empty()
+                && fi.coplanar_curves_b.is_empty()
+                && fi.curves.iter().any(|c| marched(c.curve_id))
+        }
+        None => freeform_or_torus(face_a) || freeform_or_torus(face_b),
+    };
+    if !wanted {
+        return result;
+    }
+    let tolerance = options.common.tolerance;
+    let built = guide.get_or_insert_with(|| {
+        super::mesh_guided::MeshGuide::build(model, solid_a, solid_b, &tolerance)
+    });
+    let Some(g) = built.as_ref() else {
+        return result;
+    };
+    let Some(curves) = g.curves_for(face_a, face_b, &tolerance) else {
+        return result;
+    };
+    if curves.is_empty() {
+        return result;
+    }
+    if pipeline_trace_enabled() {
+        eprintln!(
+            "[bool]   mesh-guided pair face_a={face_a} face_b={face_b}: {} lifted piece(s) replace {} curve(s)",
+            curves.len(),
+            result.as_ref().map_or(0, |fi| fi.curves.len())
+        );
+    }
+    // TOPOLOGY from the guide, GEOMETRY from the exact cut: a piece whose
+    // two ends lie on one of the pair's own cuts is that cut's stretch
+    // between them, its ends pinned to the piece's exact corners. Fitted
+    // through lifted points, a square prism's hyperbola pieces on a cone
+    // strayed from the cone, and the tip cap's outline crossed itself in the
+    // mesher (2026-12-10). Only a piece no cut carries keeps its fit.
+    let originals: Vec<CurveId> = result
+        .as_ref()
+        .map(|fi| fi.curves.iter().map(|c| c.curve_id).collect())
+        .unwrap_or_default();
+    let curves: Vec<Box<dyn Curve>> = curves
+        .into_iter()
+        .map(|c| {
+            exact_stretch_for(model, &originals, c.curve.as_ref(), &tolerance).unwrap_or(c.curve)
+        })
+        .collect();
+    let curves = curves
+        .into_iter()
+        .map(|curve| IntersectionCurve {
+            curve_id: model.curves.add(curve),
+            crossings: Vec::new(),
+        })
+        .collect();
+    Some(FaceIntersection {
+        face_a_id: face_a,
+        face_b_id: face_b,
+        curves,
+        coplanar_curves_a: Vec::new(),
+        coplanar_curves_b: Vec::new(),
+    })
+}
+
+/// The stretch of one of the `originals` cuts between the two ends of the
+/// open guided `piece`, when both ends lie on that cut within the distance
+/// tolerance; its ends are pinned to the piece's (exact-corner) ends.
+fn exact_stretch_for(
+    model: &BRepModel,
+    originals: &[CurveId],
+    piece: &dyn Curve,
+    tolerance: &Tolerance,
+) -> Option<Box<dyn Curve>> {
+    use crate::primitives::curve::NurbsCurve;
+    let range = piece.parameter_range();
+    let (p0, p1) = (
+        piece.point_at(range.start).ok()?,
+        piece.point_at(range.end).ok()?,
+    );
+    if (p1 - p0).magnitude() <= tolerance.distance() {
+        return None; // closed: no ends to place a stretch between
+    }
+    for &cid in originals {
+        let Some(cut) = model.curves.get(cid) else {
+            continue;
+        };
+        let (Ok((t0, q0)), Ok((t1, q1))) = (
+            cut.closest_point(&p0, *tolerance),
+            cut.closest_point(&p1, *tolerance),
+        ) else {
+            continue;
+        };
+        if (q0 - p0).magnitude() > tolerance.distance()
+            || (q1 - p1).magnitude() > tolerance.distance()
+            || (t1 - t0).abs() <= f64::EPSILON
+        {
+            continue;
+        }
+        let Ok(sub) = cut.subcurve(t0.min(t1), t0.max(t1)) else {
+            continue;
+        };
+        let sub = if t0 > t1 { sub.reversed() } else { sub };
+        // Pin the ends to the piece's own corners.
+        let Some(nurbs) = sub.as_any().downcast_ref::<NurbsCurve>() else {
+            return Some(sub);
+        };
+        let mut pinned = nurbs.clone();
+        if let Some(c) = pinned.control_points.first_mut() {
+            *c = p0;
+        }
+        if let Some(c) = pinned.control_points.last_mut() {
+            *c = p1;
+        }
+        return Some(Box::new(pinned));
+    }
+    None
+}
+
 pub(super) fn intersect_faces(
     model: &mut BRepModel,
     face_a: FaceId,

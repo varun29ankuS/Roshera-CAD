@@ -4830,6 +4830,13 @@ fn tessellate_conical_face(
         return;
     }
 
+    // A BAND between two loops that each wind once round the axis, with no
+    // seam (an apex cone's rim and a cut loop round the apex): meshed along
+    // the rulings between the two cached boundaries.
+    if tessellate_cone_band(face, model, surface, cache, params, mesh) {
+        return;
+    }
+
     // Get parameter bounds from face loops
     let (u_min, u_max, v_min, v_max) = get_face_parameter_bounds(face, model);
 
@@ -5108,6 +5115,301 @@ fn tessellate_cone_apex_cap(
             tris.push([lo[i], hi[j], lo[j]]);
         }
     }
+    let agreement: f64 = tris
+        .iter()
+        .map(|&[a, b, c]| {
+            let pa = mesh.vertices[a as usize].position;
+            let pb = mesh.vertices[b as usize].position;
+            let pc = mesh.vertices[c as usize].position;
+            let centroid = Point3::new(
+                (pa.x + pb.x + pc.x) / 3.0,
+                (pa.y + pb.y + pc.y) / 3.0,
+                (pa.z + pb.z + pc.z) / 3.0,
+            );
+            (pb - pa).cross(&(pc - pa)).dot(&normal_at(centroid))
+        })
+        .sum();
+    for [a, b, c] in tris {
+        if agreement >= 0.0 {
+            mesh.add_triangle(a, b, c);
+        } else {
+            mesh.add_triangle(a, c, b);
+        }
+    }
+    true
+}
+
+/// A cone face bounded by an outer loop and ONE inner loop that each wind
+/// once round the axis, on one nappe, with no seam: the band between an apex
+/// cone's rim and a cut loop round its apex (a square prism through a cone,
+/// 2026-12-10).
+///
+/// Curved-CDT cannot mesh it: in the cone's `(θ, v)` chart both loops are
+/// lines across the chart and nothing joins them (`PolygonInvalid`); the
+/// untrimmed-grid fallback then covers the whole cone, the hole included.
+/// A cone is ruled through its apex, so the point at axial distance `v` on
+/// the ruling through a sample `b` (axial distance `v_b`) is
+/// `apex + (b - apex)·v/v_b`, exactly on the surface. Rings run along the
+/// rulings of the OUTER loop's samples from the outer loop toward the inner
+/// one; the last ring is stitched to the inner loop's own samples by angle.
+/// Both boundaries are the cached samples, shared bit-for-bit with the
+/// neighbouring faces. Declines (`false`) for anything else.
+fn tessellate_cone_band(
+    face: &Face,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    cache: &EdgeSampleCache,
+    params: &TessellationParams,
+    mesh: &mut TriangleMesh,
+) -> bool {
+    use crate::primitives::surface::Cone;
+    let Some(cone) = surface.as_any().downcast_ref::<Cone>() else {
+        return false;
+    };
+    if face.inner_loops.len() != 1 || cone.angle_limits.is_some() {
+        return false;
+    }
+    let (Some(outer_lp), Some(inner_lp)) = (
+        model.loops.get(face.outer_loop),
+        model.loops.get(face.inner_loops[0]),
+    ) else {
+        return false;
+    };
+    // No seam in either loop: an edge walked twice bounds nothing, and a
+    // seamed band is the curved-CDT's own case.
+    let seamed = |lp: &crate::primitives::r#loop::Loop| {
+        lp.edges
+            .iter()
+            .any(|e| lp.edges.iter().filter(|f| *f == e).count() > 1)
+    };
+    if seamed(outer_lp) || seamed(inner_lp) {
+        return false;
+    }
+    let outer = loop_rim_samples(outer_lp, model, cache);
+    let inner = loop_rim_samples(inner_lp, model, cache);
+    if outer.len() < 3 || inner.len() < 3 {
+        return false;
+    }
+    let Ok(axis) = cone.axis.normalize() else {
+        return false;
+    };
+    let apex = cone.apex;
+    let (sin_a, cos_a) = cone.half_angle.sin_cos();
+    let tan_a = cone.half_angle.tan();
+    let scale = outer
+        .iter()
+        .chain(inner.iter())
+        .map(|p| (*p - apex).magnitude())
+        .fold(0.0_f64, f64::max);
+    if !(scale > 0.0) {
+        return false;
+    }
+    let tol = Tolerance::default().distance().max(1e-6 * scale);
+    let radial = |p: Point3| {
+        let w = p - apex;
+        w - axis * w.dot(&axis)
+    };
+    // Every sample on the cone, on ONE nappe, none at the apex.
+    let mut nappe = 0.0_f64;
+    for &p in outer.iter().chain(inner.iter()) {
+        let along = (p - apex).dot(&axis);
+        if along.abs() <= tol || (radial(p).magnitude() - along.abs() * tan_a).abs() > tol {
+            return false;
+        }
+        if nappe == 0.0 {
+            nappe = along.signum();
+        } else if along.signum() != nappe {
+            return false;
+        }
+    }
+    let Ok(e1) = radial(outer[0]).normalize() else {
+        return false;
+    };
+    let e2 = axis.cross(&e1);
+    let ang = |p: Point3| {
+        let w = radial(p);
+        w.dot(&e2).atan2(w.dot(&e1))
+    };
+    let wrap = |d: f64| {
+        (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+    // Each ring as (unwrapped angle, sample), angle increasing once round.
+    let ordered = |ring: &[Point3]| -> Option<Vec<(f64, Point3)>> {
+        let winding: f64 = (0..ring.len())
+            .map(|i| wrap(ang(ring[(i + 1) % ring.len()]) - ang(ring[i])))
+            .sum();
+        if (winding.abs() - std::f64::consts::TAU).abs() > 1e-3 {
+            return None;
+        }
+        let mut pts: Vec<Point3> = ring.to_vec();
+        if winding < 0.0 {
+            pts.reverse();
+        }
+        let mut out: Vec<(f64, Point3)> = Vec::with_capacity(pts.len());
+        let mut theta = ang(pts[0]);
+        out.push((theta, pts[0]));
+        for w in pts.windows(2) {
+            let step = wrap(ang(w[1]) - ang(w[0]));
+            if !(step > 0.0) {
+                return None; // not monotone round the axis
+            }
+            theta += step;
+            out.push((theta, w[1]));
+        }
+        Some(out)
+    };
+    let (Some(outer), Some(inner)) = (ordered(&outer), ordered(&inner)) else {
+        return false;
+    };
+    let along = |p: Point3| ((p - apex).dot(&axis)).abs();
+    // The inner loop's axial distance at angle `theta`, by linear
+    // interpolation round its ring.
+    let tau = std::f64::consts::TAU;
+    let inner_v_at = |theta: f64| -> f64 {
+        let t0 = inner[0].0;
+        let x = t0 + (theta - t0).rem_euclid(tau);
+        let n = inner.len();
+        for i in 0..n {
+            let (ta, pa) = inner[i];
+            let (tb, pb) = if i + 1 < n {
+                inner[i + 1]
+            } else {
+                (inner[0].0 + tau, inner[0].1)
+            };
+            if x >= ta && x <= tb {
+                let s = if tb > ta { (x - ta) / (tb - ta) } else { 0.0 };
+                return along(pa) * (1.0 - s) + along(pb) * s;
+            }
+        }
+        along(inner[0].1)
+    };
+    // The two loops must not cross: one lies wholly nearer the apex.
+    let gap = |p: Point3, theta: f64| along(p) - inner_v_at(theta);
+    let sign = gap(outer[0].1, outer[0].0).signum();
+    if sign == 0.0 || outer.iter().any(|&(t, p)| gap(p, t).signum() != sign) {
+        return false;
+    }
+
+    // Normal sense, as for the apex cap.
+    let away = |p: Point3| -> Vector3 {
+        let r = radial(p).normalize().unwrap_or(e1);
+        r * cos_a - axis * (nappe * sin_a)
+    };
+    let surface_sign = match surface
+        .closest_point(&outer[0].1, Tolerance::default())
+        .and_then(|(u, v)| surface.normal_at(u, v))
+    {
+        Ok(n) if n.dot(&away(outer[0].1)).abs() > 1e-9 => n.dot(&away(outer[0].1)).signum(),
+        _ => return false,
+    };
+    let sigma = surface_sign * face.orientation.sign();
+    let normal_at = |p: Point3| away(p) * sigma;
+
+    // Rings along the outer samples' rulings: ring 0 is the outer loop,
+    // rings 1..levels-1 step toward the inner loop.
+    let widest = outer
+        .iter()
+        .map(|&(t, p)| (along(p) - inner_v_at(t)).abs() / cos_a)
+        .fold(0.0_f64, f64::max);
+    let levels = linear_steps_for_quality(widest, params).clamp(1, 16);
+    let mut rings: Vec<Vec<(f64, u32)>> = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let s = k as f64 / levels as f64;
+        let ring = outer
+            .iter()
+            .map(|&(theta, b)| {
+                let p = if k == 0 {
+                    b
+                } else {
+                    let vb = along(b);
+                    let v = vb + (inner_v_at(theta) - vb) * s;
+                    apex + (b - apex) * (v / vb)
+                };
+                let id = mesh.add_vertex(MeshVertex {
+                    position: p,
+                    normal: normal_at(p),
+                    uv: None,
+                });
+                (theta, id)
+            })
+            .collect();
+        rings.push(ring);
+    }
+    let inner_ring: Vec<(f64, u32)> = inner
+        .iter()
+        .map(|&(theta, p)| {
+            let id = mesh.add_vertex(MeshVertex {
+                position: p,
+                normal: normal_at(p),
+                uv: None,
+            });
+            (theta, id)
+        })
+        .collect();
+
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    // Equal rings: quads.
+    let n = outer.len();
+    for k in 0..levels - 1 {
+        let (lo, hi) = (&rings[k], &rings[k + 1]);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            tris.push([lo[i].1, hi[i].1, hi[j].1]);
+            tris.push([lo[i].1, hi[j].1, lo[j].1]);
+        }
+    }
+    // Last ring to the inner loop: merge by angle, both unwrapped from the
+    // last ring's first angle.
+    let a = &rings[levels - 1];
+    let t0 = a[0].0;
+    let b_start = inner_ring
+        .iter()
+        .enumerate()
+        .min_by(|x, y| {
+            let dx = (x.1 .0 - t0).rem_euclid(tau);
+            let dy = (y.1 .0 - t0).rem_euclid(tau);
+            dx.partial_cmp(&dy).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let m = inner_ring.len();
+    let a_at = |i: usize| -> (f64, u32) {
+        let (t, id) = a[i % n];
+        (
+            t0 + (t - t0).rem_euclid(tau) + if i >= n { tau } else { 0.0 },
+            id,
+        )
+    };
+    let b_at = |j: usize| -> (f64, u32) {
+        let (t, id) = inner_ring[(b_start + j) % m];
+        let base = t0 + (t - t0).rem_euclid(tau);
+        let wrapped = if j >= m { base + tau } else { base };
+        (wrapped, id)
+    };
+    // Wound like the ring quads above: (outer side, inner side, next).
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        let (_, aid) = a_at(i);
+        let (_, bid) = b_at(j);
+        let next_a = if i < n { Some(a_at(i + 1)) } else { None };
+        let next_b = if j < m { Some(b_at(j + 1)) } else { None };
+        let advance_a = match (next_a, next_b) {
+            (Some((ta, _)), Some((tb, _))) => ta <= tb,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if advance_a {
+            let Some((_, nid)) = next_a else { break };
+            tris.push([aid, bid, nid]);
+            i += 1;
+        } else {
+            let Some((_, nid)) = next_b else { break };
+            tris.push([aid, bid, nid]);
+            j += 1;
+        }
+    }
+
+    // Wind the whole face by ONE decision.
     let agreement: f64 = tris
         .iter()
         .map(|&[a, b, c]| {
@@ -8656,6 +8958,66 @@ fn tessellate_nurbs_skin_lateral(
     let n_u = bottom_ring.len().max(top_ring.len()).max(8);
     let orient_sign = face.orientation.sign();
 
+    // Each rim's v as a function of u. A rim need not be an iso-v line of
+    // the surface (an imported tube's rims wander: CADGenBench part 217's
+    // face 81, z 15.2 to 17.1 round one rim): interior rows at ONE v per rim
+    // crossed such a rim and folded facets where they did. So every column
+    // u runs from the lower rim's v at that u to the upper rim's, and the
+    // rows between them follow both rims.
+    let period_u = u_hi - u_lo;
+    let rim_uv = |ring: &[Point3]| -> Option<Vec<(f64, f64)>> {
+        let mut uv: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
+        for p in ring {
+            let (u, v) = surface.closest_point(p, Tolerance::default()).ok()?;
+            if !(u.is_finite() && v.is_finite()) {
+                return None;
+            }
+            uv.push((u_lo + (u - u_lo).rem_euclid(period_u), v));
+        }
+        uv.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        Some(uv)
+    };
+    let (Some(lower_uv), Some(upper_uv)) = (rim_uv(bottom_ring), rim_uv(top_ring)) else {
+        return false;
+    };
+    // v of a rim at u, by linear interpolation round the period.
+    let v_at = |uv: &[(f64, f64)], u: f64| -> f64 {
+        let n = uv.len();
+        let x = u_lo + (u - u_lo).rem_euclid(period_u);
+        for k in 0..n {
+            let (ua, va) = uv[k];
+            let (ub, vb) = if k + 1 < n {
+                uv[k + 1]
+            } else {
+                (uv[0].0 + period_u, uv[0].1)
+            };
+            let xx = if x < ua { x + period_u } else { x };
+            if xx >= ua && xx <= ub {
+                let s = if ub > ua { (xx - ua) / (ub - ua) } else { 0.0 };
+                return va + (vb - va) * s;
+            }
+        }
+        uv[0].1
+    };
+    // The rims must not cross: each column runs upward from the lower rim.
+    let columns: Vec<(f64, f64, f64)> = (0..n_u)
+        .map(|i| {
+            let u = at_u(i as f64 / n_u as f64);
+            (u, v_at(&lower_uv, u), v_at(&upper_uv, u))
+        })
+        .collect();
+    if columns.iter().any(|&(_, lo, hi)| !(hi > lo)) {
+        if std::env::var("ROSHERA_TESS_TRACE").is_ok() {
+            let crossing = columns.iter().filter(|&&(_, lo, hi)| !(hi > lo)).count();
+            eprintln!(
+                "[tess] skin lateral face {:?}: the rims cross in {crossing} of {} columns -> declined",
+                face.id,
+                columns.len()
+            );
+        }
+        return false;
+    }
+
     // Build the rows of mesh-vertex indices.
     let push_ring = |mesh: &mut TriangleMesh, pts: &[Point3], v: f64| -> Vec<u32> {
         let count = pts.len();
@@ -8679,10 +9041,10 @@ fn tessellate_nurbs_skin_lateral(
     let mut rows: Vec<Vec<u32>> = Vec::with_capacity(m_bands + 1);
     rows.push(push_ring(mesh, bottom_ring, band_lo));
     for j in 1..m_bands {
-        let v = at_v(j as f64 / m_bands as f64);
+        let s = j as f64 / m_bands as f64;
         let mut row = Vec::with_capacity(n_u);
-        for i in 0..n_u {
-            let u = at_u(i as f64 / n_u as f64);
+        for &(u, v_lower, v_upper) in &columns {
+            let v = v_lower + (v_upper - v_lower) * s;
             let p = match surface.point_at(u, v) {
                 Ok(p) => p,
                 Err(_) => return false,
@@ -17048,6 +17410,123 @@ mod skin_lateral_domain_tests {
             facings.len(),
             off.iter().take(8).collect::<Vec<_>>()
         );
+    }
+
+    /// The wall bounded by TILTED rims -- where it meets the planes
+    /// z = 4 + 0.3 x and z = 16 - 0.3 x, so each rim wanders 6 mm up and
+    /// down as it goes round -- as an imported tube's rims do (CADGenBench
+    /// part 217's face 81: rims climbing from z 16.4 to 17.1 and down to
+    /// 15.2). The grid's interior rows ran at constant v between ONE v per
+    /// rim, crossed the wandering rims, and folded facets where they did:
+    /// 36 facets wound against the wall at the display chord on 217, and
+    /// a 76-109 degree fold at the certificate chord once the rim's samples
+    /// moved (2026-12-10). Rows between the rims follow them.
+    ///
+    /// Mutation: lay the interior rows at constant v again -> folds -> RED.
+    #[test]
+    fn a_wall_between_tilted_rims_meshes_without_folds() {
+        use crate::primitives::curve::Curve;
+        let (mut model, fid) = nurbs_wall(1.0);
+        let face = model.faces.get(fid).expect("face").clone();
+        let lp = model.loops.get(face.outer_loop).expect("loop").clone();
+        // Replace the rim circles' curves by closed splines on the wall,
+        // starting and ending where the seam meets them.
+        let rim = |z0: f64, slope: f64| -> crate::primitives::curve::NurbsCurve {
+            let pts: Vec<Point3> = (0..=64)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / 64.0;
+                    let (x, y) = (RADIUS * a.cos(), RADIUS * a.sin());
+                    Point3::new(x, y, z0 + slope * x)
+                })
+                .collect();
+            crate::primitives::curve::NurbsCurve::fit_to_points(&pts, 3, 1e-9).expect("rim")
+        };
+        let rims: Vec<u32> = lp
+            .edges
+            .iter()
+            .copied()
+            .filter(|&e| {
+                model
+                    .edges
+                    .get(e)
+                    .is_some_and(|ed| ed.start_vertex == ed.end_vertex)
+            })
+            .collect();
+        let seam = lp
+            .edges
+            .iter()
+            .copied()
+            .find(|e| !rims.contains(e))
+            .expect("seam");
+        for &e in &rims {
+            let ed = model.edges.get(e).expect("rim edge").clone();
+            let z = model
+                .vertices
+                .get_position(ed.start_vertex)
+                .expect("vertex")[2];
+            let (z0, slope) = if z < HEIGHT / 2.0 {
+                (4.0, 0.3)
+            } else {
+                (16.0, -0.3)
+            };
+            let curve = rim(z0, slope);
+            let range = curve.parameter_range();
+            let start = curve.point_at(range.start).expect("start");
+            assert!(model
+                .vertices
+                .set_position(ed.start_vertex, start.x, start.y, start.z));
+            let cid = model.curves.add(Box::new(curve));
+            let edge = model.edges.get_mut(e).expect("rim edge");
+            edge.curve_id = cid;
+            edge.param_range = range;
+        }
+        // The seam runs between the rims' new start points.
+        let se = model.edges.get(seam).expect("seam edge").clone();
+        let a = model.vertices.get_position(se.start_vertex).expect("v");
+        let b = model.vertices.get_position(se.end_vertex).expect("v");
+        let seam_curve = model.curves.add(Box::new(Line::new(
+            Point3::new(a[0], a[1], a[2]),
+            Point3::new(b[0], b[1], b[2]),
+        )));
+        let edge = model.edges.get_mut(seam).expect("seam edge");
+        edge.curve_id = seam_curve;
+        edge.param_range = ParameterRange::new(0.0, 1.0);
+
+        let face = model.faces.get(fid).expect("face");
+        for chord in [0.01, 0.1] {
+            let params = TessellationParams {
+                max_edge_length: 2.0,
+                max_angle_deviation: 0.1,
+                chord_tolerance: chord,
+                min_segments: 3,
+                max_segments: 100,
+            };
+            let cache = EdgeSampleCache::new(&params);
+            let mut mesh = TriangleMesh::new();
+            tessellate_face(face, &model, &params, &cache, &mut mesh);
+            assert!(
+                !mesh.triangles.is_empty(),
+                "the wall meshes at chord {chord}"
+            );
+            let facings = facings(&mesh);
+            let off: Vec<f64> = facings.iter().copied().filter(|&f| f < 0.9).collect();
+            assert!(
+                off.is_empty(),
+                "chord {chord}: {} of {} facets stand more than 25 degrees off the wall: {:?}",
+                off.len(),
+                facings.len(),
+                off.iter().take(8).collect::<Vec<_>>()
+            );
+            // And the mesh stays between the rims: no vertex below the lower
+            // rim's plane or above the upper one's.
+            for v in &mesh.vertices {
+                let p = v.position;
+                assert!(
+                    p.z >= 4.0 + 0.3 * p.x - 1e-3 && p.z <= 16.0 - 0.3 * p.x + 1e-3,
+                    "chord {chord}: vertex {p:?} lies outside the band between the rims"
+                );
+            }
+        }
     }
 
     /// The same wall with knots over [0, 1] (the domain the grid assumed)

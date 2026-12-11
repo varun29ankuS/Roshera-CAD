@@ -66,8 +66,27 @@ fn trim_line_to_faces(
             PlanarTrim::Pieces(p) => Some(p),
         }
     };
-    let on_a = as_intervals(trim_line_to_planar_face(line, face_a, model, tolerance));
-    let on_b = as_intervals(trim_line_to_planar_face(line, face_b, model, tolerance));
+    let mut on_a = as_intervals(trim_line_to_planar_face(line, face_a, model, tolerance));
+    let mut on_b = as_intervals(trim_line_to_planar_face(line, face_b, model, tolerance));
+    // A planar face the exact trim refuses (a NURBS or ellipse edge in its
+    // boundary) still bounds the line: by membership, over the stretch the
+    // other face admits, with its ends on that face's exact corners. Left
+    // unbounded, the blister floor's section line ran past the floor into the
+    // wall material on the box face's side and split the section there.
+    let by_membership = |face: FaceId, partner: FaceId, other: &Option<Vec<(f64, f64)>>| {
+        let hull = other
+            .as_ref()
+            .and_then(|q| Some((q.first()?.0, q.last()?.1)))?;
+        face_is_planar(model, face).then(|| {
+            membership_stretches(line, hull.0, hull.1, false, face, partner, model, tolerance)
+        })
+    };
+    if on_a.is_none() {
+        on_a = by_membership(face_a, face_b, &on_b);
+    }
+    if on_b.is_none() {
+        on_b = by_membership(face_b, face_a, &on_a);
+    }
     let pieces = match (on_a, on_b) {
         // Neither face trims it: pass it through unchanged.
         (None, None) => return vec![curve],
@@ -86,10 +105,20 @@ fn trim_line_to_faces(
         (Some(p), Some(q)) => intersect_intervals(&p, &q),
     };
     if pipeline_trace_enabled() {
+        let world: Vec<String> = pieces
+            .iter()
+            .map(|&(t0, t1)| {
+                let at = |t: f64| line.start + (line.end - line.start) * t;
+                let (a, b) = (at(t0), at(t1));
+                format!(
+                    "({:.4},{:.4},{:.4})->({:.4},{:.4},{:.4})",
+                    a.x, a.y, a.z, b.x, b.y, b.z
+                )
+            })
+            .collect();
         eprintln!(
-            "[bool]     trim_line_to_faces: faces ({face_a},{face_b}) pieces={pieces:?} \
-             line=[{:?} -> {:?}]",
-            line.start, line.end
+            "[bool]     trim_line_to_faces: faces ({face_a},{face_b}) pieces {}",
+            world.join(" ")
         );
     }
     // A piece shorter than the distance tolerance is a graze, not a cut.
@@ -151,6 +180,7 @@ enum CircleExtent {
 fn circle_extent_on_face(
     circle: &crate::primitives::curve::Circle,
     face_id: FaceId,
+    partner: FaceId,
     model: &BRepModel,
     tolerance: &Tolerance,
 ) -> OperationResult<CircleExtent> {
@@ -159,19 +189,228 @@ fn circle_extent_on_face(
         PlanarTrim::Pieces(arcs) => return Ok(CircleExtent::Arcs(arcs)),
         PlanarTrim::NotApplicable => {}
     }
+    if face_is_planar(model, face_id) {
+        // A polyline-bounded plane is refused on purpose (its chords stand
+        // in for the modelled curve; the splitter's own clip decides). Any
+        // other refused plane -- a NURBS or ellipse edge in its boundary --
+        // bounds the circle by membership.
+        let polyline = PlanarBoundary::of_face(model, face_id, tolerance)
+            .is_some_and(|b| b.has_polyline_edge());
+        if polyline {
+            return Ok(CircleExtent::Unconstrained);
+        }
+        return Ok(circle_extent_by_membership(
+            circle, face_id, partner, model, tolerance,
+        ));
+    }
     let mut outcome = clip_circle_to_cylindrical_face(circle, face_id, model, tolerance)?;
     if matches!(outcome, CircleClipOutcome::NotApplicable) {
         outcome = clip_circle_to_spherical_face(circle, face_id, model, tolerance)?;
     }
     Ok(match outcome {
-        CircleClipOutcome::NotApplicable => CircleExtent::Unconstrained,
-        CircleClipOutcome::Full => CircleExtent::Whole,
+        // A curved face that cannot read the circle off its parameter
+        // ranges, or that reads it whole -- a sphere without parameter
+        // limits passes for the full sphere, though a STEP cap is bounded by
+        // its loops alone -- is asked point by point. A face that really
+        // holds the whole circle says so; a cap gives the arc over it, ending
+        // on its rim (the blister's dome circle ran past the cap's rim into
+        // the ring below it).
+        CircleClipOutcome::NotApplicable | CircleClipOutcome::Full => {
+            circle_extent_by_membership(circle, face_id, partner, model, tolerance)
+        }
         CircleClipOutcome::Misses => CircleExtent::Arcs(Vec::new()),
         CircleClipOutcome::Arc {
             start_angle,
             sweep_angle,
         } => CircleExtent::Arcs(vec![(start_angle, sweep_angle)]),
     })
+}
+
+/// The arcs of `circle` on `face_id` by membership (see
+/// [`membership_stretches`]): `Whole` when every sample is on the face.
+fn circle_extent_by_membership(
+    circle: &crate::primitives::curve::Circle,
+    face_id: FaceId,
+    partner: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> CircleExtent {
+    let range = circle.parameter_range();
+    let (lo, hi) = (range.start, range.end);
+    let span = hi - lo;
+    if span <= 0.0 {
+        return CircleExtent::Unconstrained;
+    }
+    let stretches = membership_stretches(circle, lo, hi, true, face_id, partner, model, tolerance);
+    if stretches.len() == 1 && (stretches[0].1 - stretches[0].0) >= span {
+        return CircleExtent::Whole;
+    }
+    let tau = std::f64::consts::TAU;
+    CircleExtent::Arcs(
+        stretches
+            .into_iter()
+            .map(|(t0, t1)| (tau * (t0 - lo) / span, tau * (t1 - t0) / span))
+            .collect(),
+    )
+}
+
+/// Samples a curve is read at when a face trims it by membership.
+const MEMBERSHIP_TRIM_SAMPLES: usize = 128;
+
+/// The stretches of `curve` over `[lo, hi]` (its own parameters) that lie on
+/// face `face`, by membership: the curve is sampled, each change of side is
+/// bisected, and the end is then moved onto the exact corner in its bracket --
+/// where a boundary edge of `face` meets the `partner` face's surface, which
+/// the curve (on both surfaces) passes through. Increasing and disjoint; for
+/// a `periodic` curve read over one whole period a stretch may run across
+/// `hi`, its end then up to one period past `hi`. `[(lo, hi)]` when every
+/// sample is on the face, empty when none is.
+#[allow(clippy::too_many_arguments)]
+fn membership_stretches(
+    curve: &dyn Curve,
+    lo: f64,
+    hi: f64,
+    periodic: bool,
+    face: FaceId,
+    partner: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> Vec<(f64, f64)> {
+    let n = MEMBERSHIP_TRIM_SAMPLES;
+    let span = hi - lo;
+    if span <= 0.0 {
+        return Vec::new();
+    }
+    let on = |t: f64| -> bool {
+        curve
+            .evaluate(t)
+            .ok()
+            .is_some_and(|c| point_on_face(model, face, &c.position, tolerance).unwrap_or(false))
+    };
+    // A periodic curve's last sample is its first.
+    let count = if periodic { n } else { n + 1 };
+    let at = |i: usize| lo + span * i as f64 / n as f64;
+    let inside: Vec<bool> = (0..count).map(|i| on(at(i))).collect();
+    if inside.iter().all(|&b| b) {
+        return vec![(lo, hi)];
+    }
+    if !inside.iter().any(|&b| b) {
+        return Vec::new();
+    }
+    // The side change between sample parameters `t_in` (on) and `t_out`
+    // (off), both within [lo, hi]: bisected, then moved onto the exact corner.
+    let crossing = |t_in: f64, t_out: f64| -> f64 {
+        let (mut a, mut b) = (t_in, t_out);
+        for _ in 0..50 {
+            let m = 0.5 * (a + b);
+            if on(m) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        let guess = 0.5 * (a + b);
+        let exact = exact_trim_parameter(
+            curve,
+            guess,
+            t_in,
+            t_out,
+            &[face],
+            face,
+            partner,
+            model,
+            tolerance,
+        );
+        if pipeline_trace_enabled() {
+            let at = |t: f64| curve.evaluate(t).map(|c| c.position).ok();
+            eprintln!(
+                "[bool]     membership trim face={face} partner={partner}: bisected {:?} -> exact {:?}{}",
+                at(guess),
+                at(exact),
+                if exact == guess { " (no corner)" } else { "" }
+            );
+        }
+        exact
+    };
+    // Walk the samples from one that is off the face (for a periodic curve,
+    // round the whole period back to it), so every stretch has both ends.
+    let start = if periodic {
+        inside.iter().position(|&b| !b).unwrap_or(0)
+    } else {
+        0
+    };
+    // Unwrapped sample parameter of walk step j (periodic: may pass hi).
+    let walk_t = |j: usize| lo + span * (start + j) as f64 / n as f64;
+    let walk_in = |j: usize| inside[(start + j) % count];
+    // A bracket's parameters folded back into [lo, hi]; the step that ends
+    // exactly at hi keeps hi (the seam point, as at lo).
+    let fold = |t_a: f64, t_b: f64| -> (f64, f64) {
+        if periodic && t_a.min(t_b) >= hi - 1e-15 * span.max(1.0) {
+            (t_a - span, t_b - span)
+        } else {
+            (t_a, t_b)
+        }
+    };
+    let shift = |t_a: f64, t_b: f64| -> f64 {
+        if periodic && t_a.min(t_b) >= hi - 1e-15 * span.max(1.0) {
+            span
+        } else {
+            0.0
+        }
+    };
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut open: Option<f64> = if walk_in(0) { Some(walk_t(0)) } else { None };
+    // Non-periodic: steps 1..=n reach the last sample. Periodic: step n is
+    // the starting (off) sample again, which closes the last stretch.
+    for j in 1..=n {
+        let (prev_in, here_in) = (walk_in(j - 1), walk_in(j));
+        let (t_prev, t_here) = (walk_t(j - 1), walk_t(j));
+        if !prev_in && here_in {
+            let (a, b) = fold(t_here, t_prev);
+            open = Some(crossing(a, b) + shift(t_here, t_prev));
+        } else if prev_in && !here_in {
+            let (a, b) = fold(t_prev, t_here);
+            let end = crossing(a, b) + shift(t_prev, t_here);
+            if let Some(s) = open.take() {
+                out.push((s, end));
+            }
+        }
+    }
+    if let Some(s) = open {
+        // Non-periodic: the curve's own end is on the face.
+        out.push((s, hi));
+    }
+    // A stretch shorter than the distance tolerance is a graze, not a cut.
+    let length_of = |t0: f64, t1: f64| -> f64 {
+        match (
+            curve.evaluate(t0),
+            curve.evaluate(0.5 * (t0 + t1)),
+            curve.evaluate(t1),
+        ) {
+            (Ok(a), Ok(m), Ok(b)) => {
+                (m.position - a.position).magnitude() + (b.position - m.position).magnitude()
+            }
+            _ => 0.0,
+        }
+    };
+    // Periodic stretches start within [lo, hi); one that wraps ends past hi.
+    for s in out.iter_mut() {
+        if periodic && s.0 >= hi {
+            s.0 -= span;
+            s.1 -= span;
+        }
+    }
+    out.retain(|&(t0, t1)| {
+        let length = if t1 > hi {
+            // A wrapped stretch, measured over its two halves.
+            length_of(t0, hi) + length_of(lo, t1 - span)
+        } else {
+            length_of(t0, t1)
+        };
+        length > tolerance.distance()
+    });
+    out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    out
 }
 
 /// The pieces of a cutting circle on both faces, each its own `Arc` (or
@@ -195,8 +434,8 @@ pub(super) fn trim_circle_to_faces(
     let tau = std::f64::consts::TAU;
     let eps = tolerance.distance() / circle.radius().max(tolerance.distance());
 
-    let mut on_a = circle_extent_on_face(circle, face_a, model, tolerance)?;
-    let mut on_b = circle_extent_on_face(circle, face_b, model, tolerance)?;
+    let mut on_a = circle_extent_on_face(circle, face_a, face_b, model, tolerance)?;
+    let mut on_b = circle_extent_on_face(circle, face_b, face_a, model, tolerance)?;
     // A sphere, cone or torus face is split by its own arrangement of the
     // WHOLE section circles that cross it (`split_sphere_face_by_circles`
     // and kin): several arcs of one circle are not a shape those splitters
@@ -327,19 +566,71 @@ fn clip_general_curve_by_face_membership(
     model: &BRepModel,
     tolerance: &Tolerance,
 ) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
-    // Gate: exactly the planar × non-analytic configuration. The PLANAR face
-    // is the bounded one we trim to; the freeform face is the (large)
-    // unbounded surface whose carrier produced the over-long curve.
+    // Which faces trim the curve.
+    //
+    // * The planar × non-analytic configuration: the PLANAR face is the
+    //   bounded one we trim to; the freeform face is the (large) unbounded
+    //   surface whose carrier produced the over-long curve.
+    // * A MARCHED curve (a fitted NURBS: the general marcher traced it on the
+    //   two UNBOUNDED surfaces) knows neither face, on any pair. Every face
+    //   whose membership test is exact enough to gate on trims it: planes and
+    //   the analytic curved surfaces. Untrimmed, a cone × cylinder curve ran
+    //   past a drafted cone strip into its neighbours' territory, and its
+    //   second branch lay on the cone's far side where the strip is not, so
+    //   the ring around an X drill through the wall overlapped itself and
+    //   never closed (2026-12-09 blister tray: 80 open edges).
+    //
+    // A closed-form curve (line, circle, ellipse, quartic) is left to its own
+    // clip arm: the curved splitters rely on those whole (`trim_line_to_faces`,
+    // `trim_circle_to_faces`).
     let a_planar = face_is_planar(model, face_a);
     let b_planar = face_is_planar(model, face_b);
     let a_freeform = face_is_nonanalytic(model, face_a);
     let b_freeform = face_is_nonanalytic(model, face_b);
-    let bounded_face = if a_planar && b_freeform {
-        face_a
+    let marched = curve
+        .curve
+        .as_any()
+        .downcast_ref::<crate::primitives::curve::NurbsCurve>()
+        .is_some();
+    let bounded_faces: Vec<FaceId> = if a_planar && b_freeform {
+        vec![face_a]
     } else if b_planar && a_freeform {
-        face_b
+        vec![face_b]
+    } else if marched && a_planar != b_planar {
+        // A plane and a curved face: the CURVED face bounds the cut. A
+        // plane's own splitter discards whatever of a cut lies off the plane
+        // face; a curved face's splitter does not, so the cut must reach it
+        // trimmed (the blister's half-box plane ends its cut on the drafted
+        // cone strip's edges). Trimmed to the plane face too, a square
+        // prism's four hyperbolas on an apex cone closed into one loop
+        // floating round the apex, which the cone's (theta, v) chart reads
+        // as no region at all, and the cone was never split (2026-12-10).
+        if a_planar {
+            vec![face_b]
+        } else {
+            vec![face_a]
+        }
+    } else if marched {
+        // Every face of a curved pair, freeform included: the drafted wall
+        // of the blister tray is a cone strip between two NURBS faces, and
+        // the ring round a drill through it closes only when each face's arc
+        // ends on the edge it shares with the next (left untrimmed, the NURBS
+        // arc stopped 1.5e-3 short of the cone's). The freeform face's test
+        // reads the surface's own global footpoint (seeded multi-start).
+        vec![face_a, face_b]
     } else {
+        Vec::new()
+    };
+    if bounded_faces.is_empty() {
         return Ok(vec![curve]);
+    }
+    // A face is a closed set: a cut that touches a face's rim (a hyperbola
+    // tangent to a frustum's top circle) stays one cut through the touch
+    // point, not two cuts ending on a rim that is never split there.
+    let on_bounded = |p: &Point3| -> bool {
+        bounded_faces.iter().all(|&f| {
+            super::planar_boundary::point_on_face(model, f, p, tolerance).unwrap_or(false)
+        })
     };
 
     // Sample the curve over t ∈ [0, 1] and test membership against the BOUNDED
@@ -363,7 +654,7 @@ fn clip_general_curve_by_face_membership(
                 continue;
             }
         };
-        inside.push(is_point_in_face(model, bounded_face, &p, tolerance).unwrap_or(false));
+        inside.push(on_bounded(&p));
     }
 
     // Collect EVERY maximal contiguous run of `inside == true` as a (lo, hi)
@@ -395,6 +686,14 @@ fn clip_general_curve_by_face_membership(
         }
     }
 
+    if super::pipeline_trace_enabled() {
+        let at = |t: f64| curve.curve.evaluate(t).map(|cp| cp.position).ok();
+        eprintln!(
+            "[bool]     membership clip faces ({face_a},{face_b}) bounded={bounded_faces:?}: curve {:?} -> {:?}, inside runs {runs:?} of {SAMPLES}",
+            at(0.0),
+            at(1.0)
+        );
+    }
     // No interior samples → the curve misses the bounded feature.
     if runs.is_empty() {
         return Ok(Vec::new());
@@ -443,9 +742,7 @@ fn clip_general_curve_by_face_membership(
         for _ in 0..40 {
             let mid = 0.5 * (lo + hi);
             let on = match curve.curve.evaluate(mid) {
-                Ok(cp) => {
-                    is_point_in_face(model, bounded_face, &cp.position, tolerance).unwrap_or(false)
-                }
+                Ok(cp) => on_bounded(&cp.position),
                 Err(_) => false,
             };
             if on {
@@ -459,18 +756,47 @@ fn clip_general_curve_by_face_membership(
 
     let mut out: Vec<SurfaceIntersectionCurve> = Vec::new();
 
+    // Bisection's trim point, moved onto the exact corner in its bracket.
+    let refine = |guess: f64, t_in: f64, t_out: f64| -> f64 {
+        exact_trim_parameter(
+            curve.curve.as_ref(),
+            guess,
+            t_in,
+            t_out,
+            &bounded_faces,
+            face_a,
+            face_b,
+            model,
+            tolerance,
+        )
+        .clamp(0.0, 1.0)
+    };
+
     // The seam-wrapped span (if any) is emitted as one curve via the wrap helper.
     if let Some((tail_lo, head_hi)) = wrapped {
         if let Some(c) = clip_wrapped_general_curve(
             &curve,
-            bounded_face,
+            &on_bounded,
+            &refine,
             tail_lo,
             head_hi,
             &ts,
-            model,
             tolerance,
         )? {
-            out.push(c);
+            let snapped = snap_trimmed_ends(
+                c.curve,
+                true,
+                true,
+                &bounded_faces,
+                face_a,
+                face_b,
+                model,
+                tolerance,
+            );
+            out.push(SurfaceIntersectionCurve {
+                curve: snapped,
+                ..c
+            });
         }
     }
 
@@ -481,12 +807,14 @@ fn clip_general_curve_by_face_membership(
         let t_lo = if lo == 0 {
             0.0
         } else {
-            bisect(ts[lo], ts[lo - 1]).clamp(0.0, 1.0)
+            let guess = bisect(ts[lo], ts[lo - 1]).clamp(0.0, 1.0);
+            refine(guess, ts[lo], ts[lo - 1])
         };
         let t_hi = if hi == last {
             1.0
         } else {
-            bisect(ts[hi], ts[hi + 1]).clamp(0.0, 1.0)
+            let guess = bisect(ts[hi], ts[hi + 1]).clamp(0.0, 1.0);
+            refine(guess, ts[hi], ts[hi + 1])
         };
         if t_hi - t_lo <= step * 0.5 {
             // Degenerate sliver — skip rather than imprint a near-zero cut.
@@ -500,7 +828,16 @@ fn clip_general_curve_by_face_membership(
             }
         } else {
             match curve.curve.subcurve(t_lo, t_hi) {
-                Ok(c) => c,
+                Ok(c) => snap_trimmed_ends(
+                    c,
+                    t_lo > 0.0,
+                    t_hi < 1.0,
+                    &bounded_faces,
+                    face_a,
+                    face_b,
+                    model,
+                    tolerance,
+                ),
                 Err(_) => continue,
             }
         };
@@ -543,17 +880,16 @@ fn clip_general_curve_by_face_membership(
 /// — concatenating across the seam yields a continuous arc whose two endpoints
 /// land on the box wall edges, closing the freeform pocket loop on both sides of
 /// the seam.
-#[allow(clippy::too_many_arguments)]
 fn clip_wrapped_general_curve(
     curve: &SurfaceIntersectionCurve,
-    bounded_face: FaceId,
+    on_bounded: &dyn Fn(&Point3) -> bool,
+    refine: &dyn Fn(f64, f64, f64) -> f64,
     tail_lo: usize,
     head_hi: usize,
     ts: &[f64],
-    model: &BRepModel,
     tolerance: &Tolerance,
 ) -> OperationResult<Option<SurfaceIntersectionCurve>> {
-    // Bisection on the bounded face's membership predicate, identical to the
+    // Bisection on the bounded faces' membership predicate, identical to the
     // non-wrapped path: find the boundary crossing between an interior `t` and
     // an adjacent exterior `t`.
     let bisect = |t_inside: f64, t_outside: f64| -> f64 {
@@ -562,9 +898,7 @@ fn clip_wrapped_general_curve(
         for _ in 0..40 {
             let mid = 0.5 * (lo + hi);
             let on = match curve.curve.evaluate(mid) {
-                Ok(cp) => {
-                    is_point_in_face(model, bounded_face, &cp.position, tolerance).unwrap_or(false)
-                }
+                Ok(cp) => on_bounded(&cp.position),
                 Err(_) => false,
             };
             if on {
@@ -579,8 +913,37 @@ fn clip_wrapped_general_curve(
     // Tail run enters the feature between sample tail_lo-1 (exterior) and tail_lo
     // (interior); the wrapped span starts there. Head run exits between head_hi
     // (interior) and head_hi+1 (exterior); the wrapped span ends there.
-    let t_lo = bisect(ts[tail_lo], ts[tail_lo - 1]).clamp(0.0, 1.0);
-    let t_hi = bisect(ts[head_hi], ts[head_hi + 1]).clamp(0.0, 1.0);
+    let t_lo = refine(
+        bisect(ts[tail_lo], ts[tail_lo - 1]).clamp(0.0, 1.0),
+        ts[tail_lo],
+        ts[tail_lo - 1],
+    );
+    let t_hi = refine(
+        bisect(ts[head_hi], ts[head_hi + 1]).clamp(0.0, 1.0),
+        ts[head_hi],
+        ts[head_hi + 1],
+    );
+
+    // Exact: the wrapped span is the curve's own [t_lo, 1] then [0, t_hi],
+    // two exact subcurves meeting at the closed curve's seam point. Joining
+    // them keeps every point of the traced curve; the resample-and-refit
+    // below drifted 1e-2 off both surfaces on a cone x cylinder loop, so the
+    // two faces' copies of the cut never matched (2026-12-09).
+    if let Some(joined) = join_wrapped_span(curve.curve.as_ref(), t_lo, t_hi) {
+        let at = |p: &ParametricCurve, t: f64| ((p.u_of_t)(t), (p.v_of_t)(t));
+        return Ok(Some(SurfaceIntersectionCurve {
+            curve: Box::new(joined),
+            on_surface_a: create_parametric_curve(&[
+                at(&curve.on_surface_a, t_lo),
+                at(&curve.on_surface_a, t_hi),
+            ]),
+            on_surface_b: create_parametric_curve(&[
+                at(&curve.on_surface_b, t_lo),
+                at(&curve.on_surface_b, t_hi),
+            ]),
+            crossings: Vec::new(),
+        }));
+    }
 
     // Re-sample the wrapped interior span [t_lo, 1] ∪ [0, t_hi] into an ordered
     // 3D point list. The seam point (t=1 ≡ t=0) appears once, so the head and
@@ -667,6 +1030,361 @@ pub(super) fn face_is_nonanalytic(model: &BRepModel, face_id: FaceId) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// A closed NURBS curve's span that wraps its seam -- `[t_lo, end]` then
+/// `[start, t_hi]` -- as ONE exact NURBS: the two subcurves' control polygons
+/// joined at the seam point they share, the junction knot repeated `degree`
+/// times (C0 there, every point of the original curve kept). `None` when the
+/// curve is not a NURBS or the two pieces do not meet.
+fn join_wrapped_span(
+    curve: &dyn Curve,
+    t_lo: f64,
+    t_hi: f64,
+) -> Option<crate::primitives::curve::NurbsCurve> {
+    use crate::primitives::curve::NurbsCurve;
+    curve.as_any().downcast_ref::<NurbsCurve>()?;
+    let range = curve.parameter_range();
+    let tail = curve.subcurve(t_lo, range.end).ok()?;
+    let head = curve.subcurve(range.start, t_hi).ok()?;
+    let tail = tail.as_any().downcast_ref::<NurbsCurve>()?;
+    let head = head.as_any().downcast_ref::<NurbsCurve>()?;
+    tail.joined(head)
+}
+
+/// Move the trimmed ends of a marched cut onto the EXACT corners it ends at.
+///
+/// Bisection on face membership stops where the membership test flips, which
+/// is up to that test's own tolerance band off the face's boundary edge. The
+/// cut that meets it there from the next face is usually closed-form (a plane
+/// × cylinder generator, trimmed exactly), so the two ends missed each other
+/// by more than the weld tolerance and the loop round a drill never closed
+/// (2026-12-09: 1.3e-6 apart at a cone strip's corner). The true corner is
+/// where the bounding face's boundary edge meets the PARTNER face's surface;
+/// each trimmed end is moved there. Only a fitted NURBS end is moved (its end
+/// IS its end control point), and only within a small band, so a cut whose end
+/// is nowhere near a boundary edge is left exactly as traced.
+fn snap_trimmed_ends(
+    curve: Box<dyn Curve>,
+    snap_start: bool,
+    snap_end: bool,
+    bounded_faces: &[FaceId],
+    face_a: FaceId,
+    face_b: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> Box<dyn Curve> {
+    use crate::primitives::curve::NurbsCurve;
+    let Some(nurbs) = curve.as_any().downcast_ref::<NurbsCurve>() else {
+        return curve;
+    };
+    let mut snapped = nurbs.clone();
+    let range = curve.parameter_range();
+    let mut moved = false;
+    for (wanted, t, index) in [
+        (snap_start, range.start, 0usize),
+        (
+            snap_end,
+            range.end,
+            snapped.control_points.len().saturating_sub(1),
+        ),
+    ] {
+        if !wanted {
+            continue;
+        }
+        let Ok(end) = curve.evaluate(t) else {
+            continue;
+        };
+        let Some(&control) = snapped.control_points.get(index) else {
+            continue;
+        };
+        // Clamped: the curve's end is its end control point.
+        if (control - end.position).magnitude() > tolerance.distance() * 1e-3 {
+            continue;
+        }
+        let found = exact_corner(
+            model,
+            bounded_faces,
+            face_a,
+            face_b,
+            end.position,
+            tolerance,
+        );
+        if pipeline_trace_enabled() {
+            let p = end.position;
+            match found {
+                Some(c) => eprintln!(
+                    "[bool]     snap faces ({face_a},{face_b}) end ({:.6},{:.6},{:.6}) -> corner ({:.6},{:.6},{:.6}) moved {:.3e}",
+                    p.x, p.y, p.z, c.x, c.y, c.z, (c - p).magnitude()
+                ),
+                None => eprintln!(
+                    "[bool]     snap faces ({face_a},{face_b}) end ({:.6},{:.6},{:.6}) -> no corner within band",
+                    p.x, p.y, p.z
+                ),
+            }
+        }
+        if let Some(corner) = found {
+            if let Some(cp) = snapped.control_points.get_mut(index) {
+                *cp = corner;
+                moved = true;
+            }
+        }
+    }
+    if moved {
+        Box::new(snapped)
+    } else {
+        curve
+    }
+}
+
+/// The exact trim parameter of a marched cut inside the bracket
+/// `[t_in, t_out]` (the last sample on the bounding faces, the first off
+/// them): where a boundary edge of a bounding face meets the PARTNER face's
+/// surface, read back on the curve.
+///
+/// Membership bisection alone is only as exact as the point-in-face test, and
+/// a curved face's test reads its boundary as the chords between its corner
+/// vertices: a curved edge between a cone strip and its NURBS neighbour sat
+/// 1.5e-3 off its chord, so every trim on the cone stopped that far short of
+/// the corner its neighbour's arc ended at, and the ring round the drill
+/// never closed (2026-12-09 blister tray). The corner is exact geometry; the
+/// samples only say which side of it a span lies on. Falls back to `t_guess`
+/// (the bisection) when no corner lies on the curve within the bracket.
+#[allow(clippy::too_many_arguments)]
+fn exact_trim_parameter(
+    curve: &dyn Curve,
+    t_guess: f64,
+    t_in: f64,
+    t_out: f64,
+    bounded_faces: &[FaceId],
+    face_a: FaceId,
+    face_b: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> f64 {
+    let (Ok(a), Ok(b), Ok(g)) = (
+        curve.evaluate(t_in),
+        curve.evaluate(t_out),
+        curve.evaluate(t_guess),
+    ) else {
+        return t_guess;
+    };
+    // The crossing lies on the curve between the two samples: within the
+    // bracket's chord of the bisected point.
+    let band = (a.position - b.position)
+        .magnitude()
+        .max(tolerance.distance() * 1e3);
+    let Some(corner) = exact_corner_within(
+        model,
+        bounded_faces,
+        face_a,
+        face_b,
+        g.position,
+        band,
+        tolerance,
+    ) else {
+        return t_guess;
+    };
+    // The curve's parameter nearest the corner, inside the bracket.
+    let (mut lo, mut hi) = if t_in < t_out {
+        (t_in, t_out)
+    } else {
+        (t_out, t_in)
+    };
+    let dist = |t: f64| {
+        curve
+            .evaluate(t)
+            .map(|c| (c.position - corner).magnitude())
+            .unwrap_or(f64::INFINITY)
+    };
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        if dist(m1) <= dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t_star = 0.5 * (lo + hi);
+    // The corner must lie ON the curve (the curve is on both surfaces, the
+    // corner on the edge and the partner surface): otherwise it is another
+    // edge's corner and the bisection stands.
+    if dist(t_star) <= tolerance.distance() * 1e2 {
+        t_star
+    } else {
+        t_guess
+    }
+}
+
+/// The corner nearest `p` where a boundary edge of a bounding face meets the
+/// partner face's surface, if one lies within the snap band.
+fn exact_corner(
+    model: &BRepModel,
+    bounded_faces: &[FaceId],
+    face_a: FaceId,
+    face_b: FaceId,
+    p: Point3,
+    tolerance: &Tolerance,
+) -> Option<Point3> {
+    exact_corner_within(
+        model,
+        bounded_faces,
+        face_a,
+        face_b,
+        p,
+        tolerance.distance() * 1e3,
+        tolerance,
+    )
+}
+
+/// [`exact_corner`] with an explicit search band.
+fn exact_corner_within(
+    model: &BRepModel,
+    bounded_faces: &[FaceId],
+    face_a: FaceId,
+    face_b: FaceId,
+    p: Point3,
+    band: f64,
+    tolerance: &Tolerance,
+) -> Option<Point3> {
+    let mut best: Option<(f64, Point3)> = None;
+    for &f in bounded_faces {
+        let partner = if f == face_a { face_b } else { face_a };
+        let Some(surface) = model
+            .faces
+            .get(partner)
+            .and_then(|pf| model.surfaces.get(pf.surface_id))
+        else {
+            continue;
+        };
+        let Some(face) = model.faces.get(f) else {
+            continue;
+        };
+        for loop_id in face.all_loops() {
+            let Some(lp) = model.loops.get(loop_id) else {
+                continue;
+            };
+            for &eid in &lp.edges {
+                let Some(edge) = model.edges.get(eid) else {
+                    continue;
+                };
+                let Some(edge_curve) = model.curves.get(edge.curve_id) else {
+                    continue;
+                };
+                let (s0, s1) = (edge.param_range.start, edge.param_range.end);
+                let Some(q) =
+                    edge_meets_surface_near(edge_curve, s0, s1, surface, p, band, tolerance)
+                else {
+                    continue;
+                };
+                let d = (q - p).magnitude();
+                if d < band && best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, q));
+                }
+            }
+        }
+    }
+    best.map(|(_, q)| q)
+}
+
+/// Where the edge curve over `[s0, s1]` crosses `surface`, near `p`: the
+/// nearest edge sample to `p` brackets a sign change of the signed distance
+/// to the surface, which bisection then pins.
+pub(super) fn edge_meets_surface_near(
+    edge_curve: &dyn Curve,
+    s0: f64,
+    s1: f64,
+    surface: &dyn Surface,
+    p: Point3,
+    band: f64,
+    tolerance: &Tolerance,
+) -> Option<Point3> {
+    const SAMPLES: usize = 64;
+    let at = |s: f64| edge_curve.evaluate(s).ok().map(|c| c.position);
+    let signed = |q: Point3| -> Option<f64> {
+        let (u, v) = surface.closest_point(&q, *tolerance).ok()?;
+        let e = surface.evaluate_full(u, v).ok()?;
+        Some((q - e.position).dot(&e.normal))
+    };
+    // Nearest sample to p.
+    let step = (s1 - s0) / SAMPLES as f64;
+    let mut nearest: Option<(f64, f64)> = None;
+    for i in 0..=SAMPLES {
+        let s = s0 + step * i as f64;
+        let Some(q) = at(s) else {
+            continue;
+        };
+        let d = (q - p).magnitude();
+        if nearest.map_or(true, |(_, nd)| d < nd) {
+            nearest = Some((s, d));
+        }
+    }
+    let (s_near, _) = nearest?;
+    // The sample intervals on either side of the nearest sample. When that
+    // sample is an END of the range, the interval at the OTHER end joins
+    // them: a closed edge's seam is both its ends, and the crossing next to
+    // it may lie just before the end rather than just after the start (the
+    // blister floor's hole round a dome is one closed NURBS whose seam vertex
+    // sits 0.054 off the section plane; the crossing past the seam end was
+    // never looked at). Every crossing a bracket holds is a true crossing of
+    // the edge with the surface, so looking at more brackets cannot invent
+    // a corner; the nearest one to `p` is kept.
+    let (range_lo, range_hi) = (s0.min(s1), s0.max(s1));
+    let width = step.abs();
+    let at_range_start = |s: f64| (s - range_lo).abs() <= width * 1e-9;
+    let at_range_end = |s: f64| (s - range_hi).abs() <= width * 1e-9;
+    let mut brackets: Vec<(f64, f64)> = vec![
+        ((s_near - width).max(range_lo), s_near),
+        (s_near, (s_near + width).min(range_hi)),
+    ];
+    if at_range_start(s_near) {
+        brackets.push((range_hi - width, range_hi));
+    }
+    if at_range_end(s_near) {
+        brackets.push((range_lo, range_lo + width));
+    }
+    let crossing_in = |lo: f64, hi: f64| -> Option<Point3> {
+        if hi <= lo {
+            return None;
+        }
+        let (mut a, mut b) = (lo, hi);
+        let mut ga = signed(at(a)?)?;
+        let gb = signed(at(b)?)?;
+        if ga == 0.0 {
+            return at(a);
+        }
+        if gb == 0.0 {
+            return at(b);
+        }
+        if ga.signum() == gb.signum() {
+            return None;
+        }
+        for _ in 0..80 {
+            let m = 0.5 * (a + b);
+            let gm = signed(at(m)?)?;
+            if gm == 0.0 {
+                a = m;
+                b = m;
+                break;
+            }
+            if gm.signum() == ga.signum() {
+                a = m;
+                ga = gm;
+            } else {
+                b = m;
+            }
+        }
+        at(0.5 * (a + b))
+    };
+    brackets
+        .into_iter()
+        .filter_map(|(lo, hi)| crossing_in(lo, hi))
+        .map(|q| ((q - p).magnitude(), q))
+        .filter(|(d, _)| *d < band)
+        .min_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, q)| q)
 }
 
 /// True when the face's surface reports `SurfaceType::Plane`.

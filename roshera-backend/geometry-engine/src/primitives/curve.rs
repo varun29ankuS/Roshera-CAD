@@ -2269,10 +2269,8 @@ impl Curve for NurbsCurve {
     fn parameters_at_point(&self, point: &Point3, tolerance: Tolerance) -> Vec<f64> {
         // Find all parameters where curve passes through point
         let mut results: Vec<f64> = Vec::new();
-        let n_samples = 20;
 
-        for i in 0..=n_samples {
-            let t_init = i as f64 / n_samples as f64;
+        for t_init in self.closest_point_seeds(point, 32) {
             if let Ok((t, p)) = self.closest_point_from_initial(point, t_init, tolerance) {
                 if point.distance(&p) < tolerance.distance() {
                     // Check if this is a new solution
@@ -2424,12 +2422,11 @@ impl Curve for NurbsCurve {
     }
 
     fn project_point(&self, point: &Point3, tolerance: Tolerance) -> Vec<(f64, Point3)> {
-        // Use closest point algorithm with multiple starting points
-        let n_samples = 10;
+        // Every local foot of the perpendicular: the local solve from each
+        // local minimum of a sample sweep over the curve's own domain.
         let mut results: Vec<(f64, Point3)> = Vec::new();
 
-        for i in 0..=n_samples {
-            let t_init = i as f64 / n_samples as f64;
+        for t_init in self.closest_point_seeds(point, 32) {
             if let Ok((t, p)) = self.closest_point_from_initial(point, t_init, tolerance) {
                 // Check if this is a new solution
                 let is_new = results
@@ -2470,6 +2467,59 @@ impl Curve for NurbsCurve {
 }
 
 impl NurbsCurve {
+    /// This curve followed by `next`, as ONE exact NURBS: the two control
+    /// polygons joined at the point where this curve ends and `next` starts,
+    /// the junction knot repeated `degree` times (C0 there; every point of
+    /// both curves kept). Both must be clamped and of one degree, and meet
+    /// within `1e-9` of their scale. `None` otherwise.
+    pub fn joined(&self, next: &NurbsCurve) -> Option<NurbsCurve> {
+        let p = self.degree;
+        if p == 0
+            || next.degree != p
+            || self.control_points.is_empty()
+            || next.control_points.is_empty()
+        {
+            return None;
+        }
+        let (Some(&a_end), Some(&b_start)) =
+            (self.control_points.last(), next.control_points.first())
+        else {
+            return None;
+        };
+        // The pieces must meet: one junction point.
+        let scale = a_end.to_vec().magnitude().max(1.0);
+        if (a_end - b_start).magnitude() > 1e-9 * scale {
+            return None;
+        }
+        let (Some(&a_knot_end), Some(&b_knot_start)) = (self.knots.last(), next.knots.first())
+        else {
+            return None;
+        };
+        // Clamped: p + 1 equal knots at each end.
+        if self.knots.len() < p + 1 || next.knots.len() < p + 1 {
+            return None;
+        }
+        // Weights: scale `next` so its first weight equals this curve's last
+        // (a homogeneous scaling of a rational curve leaves it unchanged).
+        let (Some(&wa), Some(&wb)) = (self.weights.last(), next.weights.first()) else {
+            return None;
+        };
+        if !(wa > 0.0 && wb > 0.0) {
+            return None;
+        }
+        let w_scale = wa / wb;
+        let mut control_points = self.control_points.clone();
+        control_points.extend(next.control_points.iter().skip(1).copied());
+        let mut weights = self.weights.clone();
+        weights.extend(next.weights.iter().skip(1).map(|w| w * w_scale));
+        // This curve's knots without its last one (leaving p copies of its end
+        // knot), then `next`'s shifted to start there, without its first p + 1.
+        let shift = a_knot_end - b_knot_start;
+        let mut knots: Vec<f64> = self.knots[..self.knots.len() - 1].to_vec();
+        knots.extend(next.knots.iter().skip(p + 1).map(|k| k + shift));
+        NurbsCurve::new(p, control_points, weights, knots).ok()
+    }
+
     fn intersect_plane_nurbs(
         &self,
         plane: &crate::primitives::surface::Plane,
@@ -3502,50 +3552,106 @@ impl NurbsCurve {
         t_init: f64,
         tolerance: Tolerance,
     ) -> MathResult<(f64, Point3)> {
-        let mut t = t_init;
-
-        for _ in 0..20 {
+        // Newton on g(t) = (C(t) - P) · C'(t) over the curve's OWN domain
+        // (not 0..1: a STEP spline carries its knot values), with
+        // g'(t) = |C'|² + (C - P) · C''. Where g' is not positive the step
+        // would climb toward a distance MAXIMUM; a gradient step on the
+        // squared distance is taken instead. (The former loop mixed signs --
+        // (P - C)·C' against |C'|² + (P - C)·C'' -- and clamped to 0..1, so
+        // on a rational circle it returned the point opposite the target.)
+        let range = self.parameter_range();
+        let (lo, hi) = (range.start.min(range.end), range.start.max(range.end));
+        let span = (hi - lo).max(f64::MIN_POSITIVE);
+        let mut t = t_init.clamp(lo, hi);
+        for _ in 0..40 {
             let eval = self.evaluate(t)?;
-            let to_point = *point - eval.position;
-
-            // f(t) = (C(t) - P) · C'(t) = 0
-            let f = to_point.dot(&eval.derivative1);
-
-            if f.abs() < tolerance.distance() {
+            let d = eval.position - *point;
+            let c1 = eval.derivative1;
+            let g = d.dot(&c1);
+            if g.abs() < tolerance.distance() * c1.magnitude().max(f64::MIN_POSITIVE) * 1e-3 {
                 break;
             }
-
-            // f'(t) = C'(t) · C'(t) + (C(t) - P) · C''(t)
-            let df = eval.derivative1.magnitude_squared()
-                + if let Some(d2) = eval.derivative2 {
-                    to_point.dot(&d2)
-                } else {
-                    0.0
-                };
-
-            if df.abs() < consts::EPSILON {
+            let curvature_term = eval.derivative2.map_or(0.0, |c2| d.dot(&c2));
+            let dg = c1.magnitude_squared() + curvature_term;
+            let step = if dg > consts::EPSILON {
+                g / dg
+            } else {
+                let c1_sq = c1.magnitude_squared();
+                if c1_sq <= consts::EPSILON {
+                    break;
+                }
+                g / c1_sq
+            };
+            let next = (t - step).clamp(lo, hi);
+            if (next - t).abs() <= span * 1e-15 {
                 break;
             }
-
-            let dt = f / df;
-            t = (t - dt).clamp(0.0, 1.0);
+            t = next;
         }
 
         let closest = self.point_at(t)?;
         Ok((t, closest))
     }
 
-    /// Fit a NURBS curve to a set of points
-    /// Uses uniform parameterization and creates a degree 3 curve
+    /// Starting parameters for the local closest-point solve: every local
+    /// minimum of the distance to `point` over `samples + 1` samples spread
+    /// over the curve's own domain (its ends included).
+    fn closest_point_seeds(&self, point: &Point3, samples: usize) -> Vec<f64> {
+        let range = self.parameter_range();
+        let n = samples.max(2);
+        let ts: Vec<f64> = (0..=n)
+            .map(|i| range.start + (range.end - range.start) * i as f64 / n as f64)
+            .collect();
+        let d: Vec<f64> = ts
+            .iter()
+            .map(|&t| {
+                self.point_at(t)
+                    .map(|q| (q - *point).magnitude())
+                    .unwrap_or(f64::INFINITY)
+            })
+            .collect();
+        (0..=n)
+            .filter(|&i| {
+                let left = if i == 0 { f64::INFINITY } else { d[i - 1] };
+                let right = if i == n { f64::INFINITY } else { d[i + 1] };
+                d[i] <= left && d[i] <= right
+            })
+            .map(|i| ts[i])
+            .collect()
+    }
+
+    /// A NURBS curve of `degree` (at most) through every one of `points`, in
+    /// order: global interpolation (Piegl & Tiller, The NURBS Book, A9.1) --
+    /// chord-length parameters, averaged knots, and the collocation system
+    /// solved for the control points.
+    ///
+    /// This used to take the points AS the control points, so the curve cut
+    /// inside them by about curvature x spacing^2 (3.1e-3 on a 10 mm helix
+    /// sampled every 0.4 mm): every marched intersection edge built on it lay
+    /// that far off the surfaces it was traced on (2026-12-10). The
+    /// collocation matrix of a B-spline basis is banded (bandwidth `degree`)
+    /// and totally positive, so elimination without pivoting is stable and
+    /// costs O(n·degree²). Falls back to the control-polygon curve only when
+    /// the points do not admit chord-length parameters (all coincident).
+    ///
+    /// A point far closer to its neighbour than the neighbouring spacing is
+    /// interpolated through no longer (see [`Self::without_near_duplicates`]):
+    /// such a pair carries no shape, and through it the system multiplies the
+    /// points' own noise into a swing off their curve.
     pub fn fit_to_points(points: &[Point3], degree: usize, _tolerance: f64) -> MathResult<Self> {
         if points.len() < 2 {
             return Err(MathError::InvalidParameter(
                 "Need at least 2 points to fit curve".to_string(),
             ));
         }
+        let thinned = Self::without_near_duplicates(points);
+        if thinned.len() >= 2 {
+            if let Some(interpolated) = Self::interpolate_points(&thinned, degree) {
+                return Ok(interpolated);
+            }
+        }
 
-        // For simplicity, use the points directly as control points
-        // A more sophisticated implementation would use least squares fitting
+        // The points as control points (only when interpolation is undefined).
         let n = points.len();
         let actual_degree = degree.min(n - 1);
 
@@ -3571,6 +3677,176 @@ impl NurbsCurve {
         let weights = vec![1.0; n];
 
         NurbsCurve::new(actual_degree, points.to_vec(), weights, knots)
+    }
+
+    /// `points` without those that sit a tiny fraction of the local spacing
+    /// from the point before them: a chord shorter than
+    /// `NEAR_DUPLICATE_RATIO` times the chord after it (an adaptive march
+    /// changes its step by a small factor; a jump of ten is a boundary hit
+    /// landing a hair from a step, 9e-5 beside 0.16 on a NURBS barrel,
+    /// 2026-12-10). The first and last points always stay: a short last chord
+    /// drops the point before the last instead. The curve through the rest
+    /// passes within that fraction of a chord of every dropped point.
+    fn without_near_duplicates(points: &[Point3]) -> Vec<Point3> {
+        const NEAR_DUPLICATE_RATIO: f64 = 0.1;
+        let n = points.len();
+        if n < 3 {
+            return points.to_vec();
+        }
+        let mut kept: Vec<Point3> = Vec::with_capacity(n);
+        kept.push(points[0]);
+        for i in 1..n - 1 {
+            let Some(&last) = kept.last() else {
+                break;
+            };
+            let short = last.distance(&points[i]);
+            let next = points[i].distance(&points[i + 1]);
+            if short < NEAR_DUPLICATE_RATIO * next {
+                continue;
+            }
+            kept.push(points[i]);
+        }
+        let end = points[n - 1];
+        if kept.len() >= 2 {
+            let last = kept[kept.len() - 1];
+            let before = kept[kept.len() - 2];
+            if last.distance(&end) < NEAR_DUPLICATE_RATIO * before.distance(&last) {
+                kept.pop();
+            }
+        }
+        kept.push(end);
+        kept
+    }
+
+    /// Global interpolation through `points` (see [`Self::fit_to_points`]);
+    /// `None` when the points have no chord length or the system is singular.
+    fn interpolate_points(points: &[Point3], degree: usize) -> Option<Self> {
+        let n = points.len();
+        let p = degree.min(n - 1).max(1);
+        // Chord-length parameters.
+        let chords: Vec<f64> = points.windows(2).map(|w| w[0].distance(&w[1])).collect();
+        let total: f64 = chords.iter().sum();
+        if !(total > 0.0) || chords.iter().any(|c| !(*c > 0.0)) {
+            return None;
+        }
+        let mut params = Vec::with_capacity(n);
+        params.push(0.0);
+        let mut acc = 0.0;
+        for c in &chords {
+            acc += c;
+            params.push(acc / total);
+        }
+        params[n - 1] = 1.0;
+        // Averaged knots: p+1 zeros, n-p-1 averages, p+1 ones.
+        let mut knots = vec![0.0; p + 1];
+        for j in 1..n - p {
+            knots.push(params[j..j + p].iter().sum::<f64>() / p as f64);
+        }
+        knots.extend(std::iter::repeat(1.0).take(p + 1));
+        // Basis functions at u in span `span` (The NURBS Book A2.2).
+        let basis = |span: usize, u: f64| -> Vec<f64> {
+            let mut left = vec![0.0; p + 1];
+            let mut right = vec![0.0; p + 1];
+            let mut out = vec![0.0; p + 1];
+            out[0] = 1.0;
+            for j in 1..=p {
+                left[j] = u - knots[span + 1 - j];
+                right[j] = knots[span + j] - u;
+                let mut saved = 0.0;
+                for r in 0..j {
+                    let denom = right[r + 1] + left[j - r];
+                    let temp = if denom != 0.0 { out[r] / denom } else { 0.0 };
+                    out[r] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                out[j] = saved;
+            }
+            out
+        };
+        let find_span = |u: f64| -> usize {
+            if u >= knots[n] {
+                return n - 1;
+            }
+            let (mut lo, mut hi) = (p, n);
+            let mut mid = (lo + hi) / 2;
+            while u < knots[mid] || u >= knots[mid + 1] {
+                if u < knots[mid] {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+                mid = (lo + hi) / 2;
+            }
+            mid
+        };
+        // Collocation matrix in BAND storage: row k holds columns k-p ..= k+p
+        // at offsets 0 ..= 2p (the averaged knots keep every nonzero there,
+        // and elimination without pivoting fills nothing outside the band).
+        let width = 2 * p + 1;
+        let mut band = vec![vec![0.0_f64; width]; n];
+        let at = |row: usize, col: usize| -> Option<usize> {
+            (col + p >= row && col <= row + p).then(|| col + p - row)
+        };
+        for (k, &u) in params.iter().enumerate() {
+            let span = find_span(u);
+            for (i, b) in basis(span, u).into_iter().enumerate() {
+                if b == 0.0 {
+                    continue;
+                }
+                let off = at(k, span - p + i)?;
+                band[k][off] = b;
+            }
+        }
+        let mut rhs: Vec<[f64; 3]> = points.iter().map(|q| [q.x, q.y, q.z]).collect();
+        // Banded Gaussian elimination, no pivoting (totally positive).
+        for col in 0..n {
+            let pivot = band[col][p];
+            if !(pivot.abs() > 1e-14) {
+                return None;
+            }
+            let last_row = (col + p).min(n - 1);
+            let last_col = (col + p).min(n - 1);
+            for row in col + 1..=last_row {
+                let Some(off_rc) = at(row, col) else {
+                    continue;
+                };
+                let f = band[row][off_rc] / pivot;
+                if f == 0.0 {
+                    continue;
+                }
+                for c in col..=last_col {
+                    if let (Some(o_row), Some(o_col)) = (at(row, c), at(col, c)) {
+                        band[row][o_row] -= f * band[col][o_col];
+                    }
+                }
+                for d in 0..3 {
+                    rhs[row][d] -= f * rhs[col][d];
+                }
+            }
+        }
+        let mut ctrl = vec![[0.0_f64; 3]; n];
+        for row in (0..n).rev() {
+            let last_col = (row + p).min(n - 1);
+            let mut acc = rhs[row];
+            for c in row + 1..=last_col {
+                if let Some(o) = at(row, c) {
+                    for d in 0..3 {
+                        acc[d] -= band[row][o] * ctrl[c][d];
+                    }
+                }
+            }
+            for d in 0..3 {
+                ctrl[row][d] = acc[d] / band[row][p];
+            }
+        }
+        if ctrl.iter().flatten().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let control_points = ctrl
+            .into_iter()
+            .map(|c| Point3::new(c[0], c[1], c[2]))
+            .collect();
+        NurbsCurve::new(p, control_points, vec![1.0; n], knots).ok()
     }
 }
 
@@ -4990,3 +5266,162 @@ impl Curve for Polyline {
 //         assert_eq!(end, Point3::new(0.0, 0.0, 0.0));
 //     }
 // }
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    /// A point ON a closed rational curve projects onto itself, wherever it
+    /// is -- next to the seam included, on a domain that is not `[0, 1]`. The
+    /// blister dome's rim (an exact circle; STEP B-spline domains are not
+    /// `[0, 1]`) did not take the T-junction where the section cut met it
+    /// 0.039 from the seam, and the cap was never split (2026-12-10).
+    ///
+    /// Mutation: bisect over the whole domain when Newton fails (or start
+    /// `project_point` at 0..1 with a sign-mixed Newton) -> a far point -> RED.
+    #[test]
+    fn a_point_on_a_closed_rational_curve_projects_onto_itself() {
+        let circle = Circle::new(Point3::ORIGIN, Vector3::Z, 3.3)
+            .expect("circle")
+            .to_nurbs();
+        // The same exact circle over the knot domain 2.5..6.5, as a STEP
+        // file writes it: the domain is no longer 0..1.
+        let knots: Vec<f64> = circle.knots.iter().map(|k| 2.5 + 4.0 * k).collect();
+        let rim = NurbsCurve::new(
+            circle.degree,
+            circle.control_points.clone(),
+            circle.weights.clone(),
+            knots,
+        )
+        .expect("the circle over a long domain");
+        assert!(
+            (rim.parameter_range().start - 2.5).abs() < 1e-12
+                && (rim.parameter_range().end - 6.5).abs() < 1e-12,
+            "the fixture's domain must not be 0..1"
+        );
+        let range = rim.parameter_range();
+        let seam = rim.point_at(range.start).expect("seam");
+        let tol = Tolerance::from_distance(1e-10);
+        for angle_off_seam in [0.012_f64, -0.012, 0.5, 2.0, -1.0] {
+            // A point on the circle `angle_off_seam` radians from the seam.
+            let a0 = seam.y.atan2(seam.x);
+            let a = a0 + angle_off_seam;
+            let p = Point3::new(3.3 * a.cos(), 3.3 * a.sin(), 0.0);
+            let (_, q) = rim.closest_point(&p, tol).expect("closest");
+            assert!(
+                (q - p).magnitude() < 1e-8,
+                "closest_point of a point {angle_off_seam} rad off the seam lands {:.3e} away",
+                (q - p).magnitude()
+            );
+            let best = rim
+                .project_point(&p, tol)
+                .into_iter()
+                .map(|(_, q)| (q - p).magnitude())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                best < 1e-8,
+                "project_point of a point {angle_off_seam} rad off the seam lands {best:.3e} away"
+            );
+        }
+    }
+
+    /// The stretch `[lo, end]` of a curve whose domain is not `[0, 1]` starts
+    /// at `lo`'s point. The subcurve kept the curve whole when the stretch ran
+    /// to the end, then read `lo` as if that whole curve ran 0..1: on a STEP
+    /// B-spline over 0..4, `[0.5, 4]` began at the point of 0.125.
+    ///
+    /// Mutation: map `lo` through `(lo - u_min) / (hi - u_min)` on the
+    /// un-normalised curve again -> starts at (0.125, 0, 0) -> RED.
+    #[test]
+    fn a_subcurve_to_the_end_of_a_long_domain_starts_at_its_start() {
+        let square = NurbsCurve::from_bspline(
+            1,
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+            ],
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        )
+        .expect("square");
+        let tail = square.subcurve(0.5, 4.0).expect("tail");
+        let range = tail.parameter_range();
+        let start = tail.point_at(range.start).expect("start");
+        let end = tail.point_at(range.end).expect("end");
+        assert!(
+            (start - Point3::new(0.5, 0.0, 0.0)).magnitude() < 1e-12,
+            "the tail starts at 0.5's point, not {start:?}"
+        );
+        assert!((end - Point3::new(0.0, 0.0, 0.0)).magnitude() < 1e-12);
+    }
+
+    /// A fit of points on a curve passes THROUGH the points. The fit used the
+    /// points as its control points, so the curve cut inside them by about
+    /// curvature x spacing^2 -- the cause of marched intersection edges lying
+    /// 1e-6..1e-3 off the surfaces they were traced on (2026-12-10).
+    #[test]
+    fn a_fit_passes_through_every_point() {
+        let pts: Vec<Point3> = (0..=40)
+            .map(|i| {
+                let a = 1.5 * i as f64 / 40.0;
+                Point3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.3 * i as f64)
+            })
+            .collect();
+        let fit = NurbsCurve::fit_to_points(&pts, 3, 1e-6).expect("fit");
+        for (i, p) in pts.iter().enumerate() {
+            let (_, q) = fit.closest_point(p, Tolerance::default()).expect("foot");
+            assert!(
+                q.distance(p) < 1e-9,
+                "point {i} is {:.3e} off the fit",
+                q.distance(p)
+            );
+        }
+        let ends = (
+            fit.point_at(fit.range.start).expect("start"),
+            fit.point_at(fit.range.end).expect("end"),
+        );
+        assert!(ends.0.distance(&pts[0]) < 1e-12 && ends.1.distance(&pts[40]) < 1e-12);
+    }
+
+    /// A marcher's boundary hit lands a hair from its first step: a chord of
+    /// 9e-5 beside chords of 0.16 (the NURBS barrel cut by a box, 2026-12-10).
+    /// Interpolating through such a pair multiplies the points' own 2e-8
+    /// noise by the system's conditioning: the fit swung 1.6e-4 off the
+    /// plane the points lie in, and the box face's on-plane test threw the
+    /// cut's first quarter-millimetre away. A point that close to its
+    /// neighbour carries no shape; the fit must stay on the points' curve.
+    ///
+    /// Mutation: interpolate through every point again -> the swing -> RED.
+    #[test]
+    fn a_fit_through_a_near_duplicate_point_stays_on_the_curve() {
+        let on_arc = |a: f64, noise: f64| Point3::new(10.0 * a.cos(), 10.0 * a.sin(), noise);
+        let mut pts = vec![on_arc(0.0, 2e-8), on_arc(9e-6, -2e-8)];
+        pts.extend((1..=30).map(|i| {
+            let noise = if i % 2 == 0 { 2e-8 } else { -2e-8 };
+            on_arc(0.016 * i as f64, noise)
+        }));
+        let fit = NurbsCurve::fit_to_points(&pts, 3, 1e-6).expect("fit");
+        let range = fit.range;
+        let mut worst: f64 = 0.0;
+        for k in 0..=600 {
+            let t = range.start + (range.end - range.start) * k as f64 / 600.0;
+            let q = fit.point_at(t).expect("point");
+            let off_plane = q.z.abs();
+            let off_circle = ((q.x * q.x + q.y * q.y).sqrt() - 10.0).abs();
+            worst = worst.max(off_plane).max(off_circle);
+        }
+        assert!(worst < 1e-6, "the fit leaves the arc by {worst:.3e}");
+        let start = fit.point_at(range.start).expect("start");
+        let end = fit.point_at(range.end).expect("end");
+        assert!(
+            start.distance(&pts[0]) < 1e-12,
+            "the fit starts at the first point"
+        );
+        assert!(
+            end.distance(&pts[pts.len() - 1]) < 1e-12,
+            "and ends at the last"
+        );
+    }
+}

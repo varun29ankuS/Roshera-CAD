@@ -35,6 +35,7 @@ pub(super) fn gwn_model_key(model: &BRepModel) -> usize {
 pub(super) fn clear_gwn_triangle_cache(model: &BRepModel) {
     let key = gwn_model_key(model);
     GWN_TRI_CACHE.with(|c| c.borrow_mut().retain(|(m, _), _| *m != key));
+    super::membership::clear_parameter_boundary_cache(key);
 }
 
 /// Removes one model's GWN cache entries when dropped: held by
@@ -46,6 +47,7 @@ impl Drop for GwnCacheScope {
     fn drop(&mut self) {
         let key = self.0;
         GWN_TRI_CACHE.with(|c| c.borrow_mut().retain(|(m, _), _| *m != key));
+        super::membership::clear_parameter_boundary_cache(key);
     }
 }
 

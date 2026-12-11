@@ -645,6 +645,156 @@ pub(super) fn recover_cone_apex_cap(
     let interior = apex + axis * v + e1 * (v * cone.half_angle.tan());
     Some((cap, interior))
 }
+/// An apex cone face cut by ONE closed loop round its axis that touches
+/// nothing else: the tip cap inside the loop and the band between the loop
+/// and the rim.
+///
+/// The arrangement walks neither: in the cone's `(θ, v)` chart the loop and
+/// the rim are each a line across the chart, and nothing joins them. This is
+/// the case [`recover_cone_apex_cap`] cannot reach -- no walked region uses
+/// a cut edge -- and it is what cuts bounded to their faces give: a square
+/// prism's four sections of a cone, each ending on the next at a corner of
+/// the prism (2026-12-10). In 3D the band is an annulus, the rim its outer
+/// loop and the cut loop its hole.
+///
+/// The cap's loop runs with the apex on its LEFT under the surface normal,
+/// the arrangement's own convention (a walked band runs its cut edges with
+/// the band on its left, and [`recover_cone_apex_cap`] reverses that use);
+/// the band takes the loop reversed as its inner loop. Returns `(cap loop,
+/// cap interior point, band interior point)`, or `None` unless the face's
+/// one loop and the cut edges' one closed loop each wind once round the
+/// axis, the cut loop between the apex and the rim.
+pub(super) fn split_cone_by_floating_apex_loop(
+    model: &BRepModel,
+    surface_id: SurfaceId,
+    face_id: FaceId,
+    graph: &IntersectionGraph,
+) -> Option<(Vec<(EdgeId, bool)>, Point3, Point3)> {
+    use crate::primitives::surface::Cone;
+
+    let surface = model.surfaces.get(surface_id)?;
+    let cone = surface.as_any().downcast_ref::<Cone>()?;
+    let face = model.faces.get(face_id)?;
+    if !face.inner_loops.is_empty() {
+        return None;
+    }
+    let outer = model.loops.get(face.outer_loop)?;
+    // The rim, read by geometry: its edges' starts and middles (a rim the
+    // boolean pre-split at its T-junctions is several edges).
+    let mut rim_pts: Vec<Point3> = Vec::with_capacity(outer.edges.len() * 2);
+    for &eid in &outer.edges {
+        let e = model.edges.get(eid)?;
+        let curve = model.curves.get(e.curve_id)?;
+        let (a, b) = (e.param_range.start, e.param_range.end);
+        rim_pts.push(curve.point_at(a).ok()?);
+        rim_pts.push(curve.point_at(0.5 * (a + b)).ok()?);
+    }
+    if rim_pts.is_empty() {
+        return None;
+    }
+    let axis = cone.axis.normalize().ok()?;
+    let apex = cone.apex;
+
+    // Every cut edge, chained into one closed loop through shared vertices.
+    let mut remaining: Vec<EdgeId> = graph
+        .edges
+        .values()
+        .filter(|ge| ge.edge_type == EdgeType::Splitting)
+        .map(|ge| ge.edge_id)
+        .collect();
+    remaining.sort_unstable();
+    if remaining.len() < 2 {
+        return None;
+    }
+    let ends = |eid: EdgeId| -> Option<(VertexId, VertexId)> {
+        let e = model.edges.get(eid)?;
+        Some((e.start_vertex, e.end_vertex))
+    };
+    let first = remaining.remove(0);
+    let (start, mut cur) = ends(first)?;
+    let mut chain = vec![(first, true)];
+    while cur != start {
+        let i = remaining
+            .iter()
+            .position(|&e| ends(e).is_some_and(|(s, t)| s == cur || t == cur))?;
+        let e = remaining.remove(i);
+        let (s, t) = ends(e)?;
+        let fwd = s == cur;
+        cur = if fwd { t } else { s };
+        chain.push((e, fwd));
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+
+    // Samples in chain order: each edge's start and middle.
+    let mut pts: Vec<Point3> = Vec::with_capacity(chain.len() * 2);
+    for &(eid, fwd) in &chain {
+        let e = model.edges.get(eid)?;
+        let curve = model.curves.get(e.curve_id)?;
+        let (a, b) = (e.param_range.start, e.param_range.end);
+        let t0 = if fwd { a } else { b };
+        pts.push(curve.point_at(t0).ok()?);
+        pts.push(curve.point_at(0.5 * (a + b)).ok()?);
+    }
+    let radial = |p: Point3| {
+        let w = p - apex;
+        w - axis * w.dot(&axis)
+    };
+    let e1 = radial(pts[0]).normalize().ok()?;
+    let e2 = axis.cross(&e1);
+    let ang = |p: Point3| {
+        let r = radial(p);
+        r.dot(&e2).atan2(r.dot(&e1))
+    };
+    let tau = std::f64::consts::TAU;
+    let winding_of = |samples: &[Point3]| -> f64 {
+        (0..samples.len())
+            .map(|i| {
+                let d = ang(samples[(i + 1) % samples.len()]) - ang(samples[i]);
+                (d + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI
+            })
+            .sum()
+    };
+    if (winding_of(&pts).abs() - tau).abs() > 1e-3
+        || (winding_of(&rim_pts).abs() - tau).abs() > 1e-3
+    {
+        return None;
+    }
+    // Axial distance from the apex TOWARD THE RIM (a cone may hold its face
+    // at negative `v`: apex on top, axis up).
+    let toward_rim = if (rim_pts[0] - apex).dot(&axis) < 0.0 {
+        -axis
+    } else {
+        axis
+    };
+    let along = |p: Point3| (p - apex).dot(&toward_rim);
+    let v_lo = pts.iter().map(|&p| along(p)).fold(f64::INFINITY, f64::min);
+    let v_hi = pts
+        .iter()
+        .map(|&p| along(p))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let v_rim = rim_pts
+        .iter()
+        .map(|&p| along(p))
+        .fold(f64::INFINITY, f64::min);
+    if !(v_lo > 0.0 && v_rim > v_hi) {
+        return None;
+    }
+
+    // Apex on the left of the walk under the surface normal.
+    let (u0, v0) = surface.closest_point(&pts[0], Tolerance::default()).ok()?;
+    let normal = surface.evaluate_full(u0, v0).ok()?.normal;
+    let walk = pts[1] - pts[0];
+    if normal.cross(&walk).dot(&(apex - pts[0])) < 0.0 {
+        chain = chain.into_iter().rev().map(|(e, f)| (e, !f)).collect();
+    }
+
+    let tan = cone.half_angle.tan();
+    let at = |v: f64| apex + toward_rim * v + e1 * (v * tan);
+    Some((chain, at(0.5 * v_lo), at(0.5 * (v_hi + v_rim))))
+}
+
 /// Attach NEW interior island cut-loops to their containing fragment as inner
 /// loops (task #17 blind pocket on a freeform face).
 ///

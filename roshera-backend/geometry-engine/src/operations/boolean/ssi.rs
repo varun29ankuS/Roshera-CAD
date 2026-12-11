@@ -298,7 +298,24 @@ pub(super) fn march_surface_intersection(
             })?;
 
     let mut branches = Vec::with_capacity(traced.len());
-    for t in traced {
+    for mut t in traced {
+        // The marcher closes a loop when it comes back within a step of its
+        // seed, and stops there: the last sample is up to a chord short of the
+        // first. Everything downstream judges closure at the distance
+        // tolerance, so such a loop read as OPEN, its fitted ends a step apart
+        // -- and once trimmed to a face, its two halves met nowhere, leaving
+        // the cut path broken at the seam (2026-12-09: a drill across a cone
+        // strip, ends 4.7e-3 apart). The marcher's verdict closes the polyline
+        // exactly, on its own first sample.
+        if t.is_closed {
+            if let (Some(&p), Some(&a), Some(&b)) =
+                (t.points.first(), t.params1.first(), t.params2.first())
+            {
+                t.points.push(p);
+                t.params1.push(a);
+                t.params2.push(b);
+            }
+        }
         branches.push(TracedBranch::new(t.points, t.params1, t.params2)?);
     }
     chain_traced_branches(branches, tolerance)

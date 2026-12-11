@@ -302,6 +302,446 @@ fn conical_band_membership(
     Some(v_p >= v_lo - tol && v_p <= v_hi + tol)
 }
 
+/// Samples per boundary edge for the parameter-space membership polygon.
+const MEMBERSHIP_SAMPLES_PER_EDGE: usize = 32;
+
+/// Point-in-face for a curved face, read in its surface's parameter space
+/// with the boundary SAMPLED along every edge of every loop.
+///
+/// The corner-vertex polygon this replaces read a curved edge as its chord
+/// (a cone strip's curved edge to its NURBS neighbour sat 1.5e-3 off it, so
+/// every cut trimmed on the cone stopped that far short), gave no polygon at
+/// all for a loop of fewer than three corners (an ellipse closing on a seam:
+/// every point on the surface read "inside"), and never tested inner loops.
+///
+/// * Each loop is chained by GEOMETRY: an open edge's samples are reversed
+///   when their last point, not their first, meets the chain's end, and the
+///   first edge runs whichever way meets the second (the stored loop
+///   orientations are not trusted for open edges; some producers fill them
+///   inconsistently). A closed edge (a rim circle) has no direction in its
+///   end points and takes the stored orientation.
+/// * Across a periodic seam `u` (and `v`) are unwrapped sample to sample, so
+///   a loop through the seam stays one polygon.
+/// * A loop that winds once round a periodic direction (a cylinder's rim
+///   circle) bounds a band, not a disc: it is closed far off along the
+///   other parameter, on the same side for every such loop, so the even-odd
+///   count over all loops is the band between them.
+///
+/// `None` when the boundary cannot be sampled; the caller falls back.
+fn sampled_parameter_membership(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    surface: &dyn Surface,
+    (u, v): (f64, f64),
+    tolerance: &Tolerance,
+) -> Option<bool> {
+    // A seam -- an edge the face's loops walk once down each side -- bounds
+    // nothing: the face lies on both sides of it. A face bounded by seams
+    // alone is its whole closed surface (a full torus's loop of four seam
+    // walks read as a (u, v) rectangle, and points near its sides fell out
+    // by rounding, 2026-12-10).
+    {
+        let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+        for loop_id in face.all_loops() {
+            if let Some(lp) = model.loops.get(loop_id) {
+                for &e in &lp.edges {
+                    *uses.entry(e).or_insert(0) += 1;
+                }
+            }
+        }
+        if !uses.is_empty() && uses.values().all(|&n| n == 2) {
+            return Some(true);
+        }
+    }
+    let ((u_min, u_max), (v_min, v_max)) = surface.parameter_bounds();
+    let period_u = (surface.is_periodic_u() && (u_max - u_min).is_finite())
+        .then_some(u_max - u_min)
+        .filter(|p| *p > 0.0);
+    let period_v = (surface.is_periodic_v() && (v_max - v_min).is_finite())
+        .then_some(v_max - v_min)
+        .filter(|p| *p > 0.0);
+    let boundary = cached_parameter_boundary(model, face, surface, period_u, period_v, tolerance)?;
+    let (polygons, area) = (&boundary.0, boundary.1);
+    // A boundary of no area (a full periodic face whose only loop is its
+    // seam): no trim in that direction; the caller's bounds check stands.
+    if area < tolerance.distance() * tolerance.distance() {
+        return Some(true);
+    }
+    // The test point, shifted by whole periods to sit in each polygon's range.
+    let shifted = |poly: &[(f64, f64)], x: f64, idx: usize, period: Option<f64>| -> f64 {
+        let Some(p) = period else {
+            return x;
+        };
+        let lo = poly
+            .iter()
+            .map(|q| if idx == 0 { q.0 } else { q.1 })
+            .fold(f64::INFINITY, f64::min);
+        x - ((x - lo) / p).floor() * p
+    };
+    let crossings = polygons
+        .iter()
+        .filter(|poly| {
+            let su = shifted(poly, u, 0, period_u);
+            let sv = shifted(poly, v, 1, period_v);
+            crate::math::point_in_polygon_2d(su, sv, poly)
+        })
+        .count();
+    Some(crossings % 2 == 1)
+}
+
+/// A face's parameter-space boundary polygons and their total area.
+type ParameterBoundary = std::rc::Rc<(Vec<Vec<(f64, f64)>>, f64)>;
+
+thread_local! {
+    /// Each face's sampled parameter boundary, built once per boolean: a
+    /// point-in-face query otherwise re-samples and re-projects every edge of
+    /// every loop (a NURBS footpoint is itself a grid search), which slowed
+    /// the boolean suite by half. Keyed by the model and a fingerprint of
+    /// everything the polygons are built from -- surface, loops, edges, their
+    /// curves, ranges, vertices and positions -- so a face whose edges a split
+    /// changed gets a fresh boundary. Cleared with the GWN cache at every
+    /// `boolean_operation` entry and exit.
+    static PARAMETER_BOUNDARY_CACHE: std::cell::RefCell<
+        HashMap<(usize, u64), Option<ParameterBoundary>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    /// Each planar face's loop polygons in its plane's frame (outer loop
+    /// first; `None` for a loop that cannot be sampled), under the same key
+    /// and lifetime as [`PARAMETER_BOUNDARY_CACHE`]: a polygon follows its
+    /// curves to within [`planar_loop_sag`], hundreds of points on a round
+    /// rim, too many to rebuild for every query.
+    static PLANAR_LOOP_CACHE: std::cell::RefCell<
+        HashMap<(usize, u64), std::rc::Rc<Vec<Option<Vec<(f64, f64)>>>>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Drop `model_key`'s cached face boundaries.
+pub(super) fn clear_parameter_boundary_cache(model_key: usize) {
+    PARAMETER_BOUNDARY_CACHE.with(|c| c.borrow_mut().retain(|(m, _), _| *m != model_key));
+    PLANAR_LOOP_CACHE.with(|c| c.borrow_mut().retain(|(m, _), _| *m != model_key));
+}
+
+/// How far a planar face's sampled boundary may stray from its curves: a
+/// tenth of the smallest band the exact corner is looked for in
+/// (`tolerance * 1e3`, `clip_curve::exact_trim_parameter`), so a trim the
+/// polygon brackets always has its true corner within reach.
+fn planar_loop_sag(tolerance: &Tolerance) -> f64 {
+    tolerance.distance() * 1e2
+}
+
+fn face_boundary_fingerprint(model: &BRepModel, face: &crate::primitives::face::Face) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    face.surface_id.hash(&mut h);
+    // The orientation decides which side of a lone winding rim is the face.
+    face.orientation.is_forward().hash(&mut h);
+    for loop_id in face.all_loops() {
+        loop_id.hash(&mut h);
+        let Some(lp) = model.loops.get(loop_id) else {
+            continue;
+        };
+        lp.orientations.hash(&mut h);
+        for &edge_id in &lp.edges {
+            edge_id.hash(&mut h);
+            if let Some(e) = model.edges.get(edge_id) {
+                e.curve_id.hash(&mut h);
+                e.param_range.start.to_bits().hash(&mut h);
+                e.param_range.end.to_bits().hash(&mut h);
+                for vid in [e.start_vertex, e.end_vertex] {
+                    vid.hash(&mut h);
+                    if let Some(p) = model.vertices.get_position(vid) {
+                        for c in p {
+                            c.to_bits().hash(&mut h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_parameter_boundary(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    surface: &dyn Surface,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+    tolerance: &Tolerance,
+) -> Option<ParameterBoundary> {
+    let key = (
+        model as *const BRepModel as usize,
+        face_boundary_fingerprint(model, face),
+    );
+    if let Some(hit) = PARAMETER_BOUNDARY_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let built = build_parameter_boundary(model, face, surface, period_u, period_v, tolerance).map(
+        |polygons| {
+            let area: f64 = polygons
+                .iter()
+                .map(|poly| {
+                    let n = poly.len();
+                    (0..n)
+                        .map(|i| {
+                            let (x1, y1) = poly[i];
+                            let (x2, y2) = poly[(i + 1) % n];
+                            x1 * y2 - x2 * y1
+                        })
+                        .sum::<f64>()
+                        .abs()
+                        * 0.5
+                })
+                .sum();
+            std::rc::Rc::new((polygons, area))
+        },
+    );
+    PARAMETER_BOUNDARY_CACHE.with(|c| c.borrow_mut().insert(key, built.clone()));
+    built
+}
+
+/// The sampled boundary polygons of `face` in `surface`'s parameter space
+/// (see [`sampled_parameter_membership`]).
+fn build_parameter_boundary(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    surface: &dyn Surface,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
+    tolerance: &Tolerance,
+) -> Option<Vec<Vec<(f64, f64)>>> {
+    let unwrap = |x: f64, prev: f64, period: Option<f64>| -> f64 {
+        match period {
+            Some(p) => x - ((x - prev) / p).round() * p,
+            None => x,
+        }
+    };
+
+    let mut polygons: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut open_loops: Vec<(Vec<(f64, f64)>, bool, bool)> = Vec::new();
+    for loop_id in face.all_loops() {
+        let lp = model.loops.get(loop_id)?;
+        if lp.edges.is_empty() {
+            continue;
+        }
+        // Each edge's 3D samples, start to end of its parameter range.
+        let mut pieces: Vec<Vec<Point3>> = Vec::with_capacity(lp.edges.len());
+        for &edge_id in &lp.edges {
+            let edge = model.edges.get(edge_id)?;
+            let curve = model.curves.get(edge.curve_id)?;
+            let (a, b) = (edge.param_range.start, edge.param_range.end);
+            let mut pts = Vec::with_capacity(MEMBERSHIP_SAMPLES_PER_EDGE + 1);
+            for i in 0..=MEMBERSHIP_SAMPLES_PER_EDGE {
+                let t = a + (b - a) * i as f64 / MEMBERSHIP_SAMPLES_PER_EDGE as f64;
+                pts.push(curve.point_at(t).ok()?);
+            }
+            pieces.push(pts);
+        }
+        // Chain by geometry. A CLOSED edge (a rim circle: it starts and ends
+        // at one point) carries no direction in its end points, so it takes
+        // the loop's stored orientation -- the only record of its direction
+        // (on a cylinder wall's loop the top rim runs backwards; read forwards
+        // the polygon spanned two periods and the even-odd test lied).
+        let closed = |piece: &[Point3]| -> bool {
+            match (piece.first(), piece.last()) {
+                (Some(a), Some(b)) => (*a - *b).magnitude() <= tolerance.distance() * 10.0,
+                _ => false,
+            }
+        };
+        let forward_flag = |i: usize| lp.orientations.get(i).copied().unwrap_or(true);
+        // The first OPEN edge runs whichever way makes its end meet the next
+        // edge: taken forwards blindly, a cone strip's first generator ran
+        // the wrong way and the chain jumped across the face, a chord 0.034
+        // rad inside its straight edge (2026-12-10).
+        let first_reversed = if closed(&pieces[0]) {
+            !forward_flag(0)
+        } else if let Some(next) = pieces.get(1) {
+            let near = |p: Point3| -> f64 {
+                match (next.first(), next.last()) {
+                    (Some(a), Some(b)) => (*a - p).magnitude().min((*b - p).magnitude()),
+                    _ => f64::INFINITY,
+                }
+            };
+            match (pieces[0].first(), pieces[0].last()) {
+                (Some(&s), Some(&e)) => near(s) < near(e),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let mut chain: Vec<Point3> = if first_reversed {
+            pieces[0].iter().rev().copied().collect()
+        } else {
+            pieces[0].clone()
+        };
+        for (i, piece) in pieces.iter().enumerate().skip(1) {
+            let end = *chain.last()?;
+            let (first, last) = (*piece.first()?, *piece.last()?);
+            let reverse = if closed(piece) {
+                !forward_flag(i)
+            } else {
+                (last - end).magnitude() < (first - end).magnitude()
+            };
+            if reverse {
+                chain.extend(piece.iter().rev().skip(1).copied());
+            } else {
+                chain.extend(piece.iter().skip(1).copied());
+            }
+        }
+        // A single forward edge may run end-to-start against the loop: the
+        // chain is closed either way, and even-odd does not read direction.
+        let mut uv: Vec<(f64, f64)> = Vec::with_capacity(chain.len());
+        for p in &chain {
+            let (mut pu, mut pv) = surface.closest_point(p, *tolerance).ok()?;
+            if let Some(&(lu, lv)) = uv.last() {
+                pu = unwrap(pu, lu, period_u);
+                pv = unwrap(pv, lv, period_v);
+            }
+            uv.push((pu, pv));
+        }
+        if uv.len() < 2 {
+            continue;
+        }
+        // Does the loop wind round a periodic direction?
+        let (&(u0, v0), &(u1, v1)) = (uv.first()?, uv.last()?);
+        let winds_u = period_u.is_some_and(|p| ((u1 - u0).abs() - p).abs() < 0.25 * p);
+        let winds_v = period_v.is_some_and(|p| ((v1 - v0).abs() - p).abs() < 0.25 * p);
+        open_loops.push((uv, winds_u, winds_v));
+    }
+    // Winding loops are closed far off along the other parameter, ALL on one
+    // common far line, so the even-odd count between them is exact. "Far" is
+    // measured from the loops themselves (a surface's bounds may be infinite:
+    // an imported cylinder has no height limits).
+    let (mut lo_u, mut hi_u, mut lo_v, mut hi_v) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (uv, _, _) in &open_loops {
+        for &(pu, pv) in uv {
+            lo_u = lo_u.min(pu);
+            hi_u = hi_u.max(pu);
+            lo_v = lo_v.min(pv);
+            hi_v = hi_v.max(pv);
+        }
+    }
+    // WHICH side the far line lies on matters only for an odd number of
+    // winding loops: a band between two rims is the same band either way,
+    // but ONE rim bounds two faces -- the cap on one side and its complement
+    // on the other (a sphere cap's rim, a cone's rim round its apex). The
+    // loop records which: the face's material lies to the LEFT of its walk
+    // under the FACE normal (the surface normal, flipped for a Backward face
+    // -- the convention the tessellator meshes by and STEP writes). The far
+    // line goes on the material side of the outermost winding loop; with an
+    // odd count the region beyond that loop is then the face's.
+    let far_side = |winding_u: bool| -> f64 {
+        let loops: Vec<&Vec<(f64, f64)>> = open_loops
+            .iter()
+            .filter(|(_, wu, wv)| if winding_u { *wu } else { *wv && !*wu })
+            .map(|(uv, _, _)| uv)
+            .collect();
+        if loops.len() % 2 == 0 {
+            return 1.0;
+        }
+        // The other coordinate's mean places a loop across the band.
+        let across = |uv: &Vec<(f64, f64)>| -> f64 {
+            let s: f64 = uv.iter().map(|q| if winding_u { q.1 } else { q.0 }).sum();
+            s / uv.len().max(1) as f64
+        };
+        let Some(outer) = loops.iter().max_by(|a, b| {
+            across(a)
+                .partial_cmp(&across(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
+            return 1.0;
+        };
+        winding_material_side(outer, winding_u, face, surface).unwrap_or(1.0)
+    };
+    let side_v = far_side(true);
+    let side_u = far_side(false);
+    let far_v = if side_v > 0.0 {
+        hi_v + (hi_v - lo_v).abs().max(1.0) * 1e3
+    } else {
+        lo_v - (hi_v - lo_v).abs().max(1.0) * 1e3
+    };
+    let far_u = if side_u > 0.0 {
+        hi_u + (hi_u - lo_u).abs().max(1.0) * 1e3
+    } else {
+        lo_u - (hi_u - lo_u).abs().max(1.0) * 1e3
+    };
+    for (mut uv, winds_u, winds_v) in open_loops {
+        let (Some(&(u0, v0)), Some(&(u1, v1))) = (uv.first(), uv.last()) else {
+            continue;
+        };
+        if winds_u {
+            uv.push((u1, far_v));
+            uv.push((u0, far_v));
+        } else if winds_v {
+            uv.push((far_u, v1));
+            uv.push((far_u, v0));
+        }
+        if uv.len() >= 3 {
+            polygons.push(uv);
+        }
+    }
+    if polygons.is_empty() {
+        return None;
+    }
+    Some(polygons)
+}
+
+/// The side, across the period it winds round, on which a winding loop's
+/// face lies: `+1.0` toward increasing `v` (for a loop winding in `u`; `u` for
+/// one winding in `v`), `-1.0` toward decreasing. The face's material is to
+/// the LEFT of the loop's walk under the face normal; in a parameter chart
+/// that is right-handed under that normal the left of a `+u` walk is `+v` and
+/// the left of a `+v` walk is `-u`. `None` when the surface cannot be
+/// evaluated on the loop.
+fn winding_material_side(
+    uv: &[(f64, f64)],
+    winding_u: bool,
+    face: &crate::primitives::face::Face,
+    surface: &dyn Surface,
+) -> Option<f64> {
+    let (&(u0, v0), &(u1, v1)) = (uv.first()?, uv.last()?);
+    let walk = if winding_u { u1 - u0 } else { v1 - v0 }.signum();
+    if walk == 0.0 {
+        return None;
+    }
+    // The chart's handedness under the surface normal, read on the loop
+    // (folded back into the surface's own parameter bounds).
+    let ((u_min, u_max), (v_min, v_max)) = surface.parameter_bounds();
+    let fold = |x: f64, lo: f64, hi: f64, periodic: bool| -> f64 {
+        let p = hi - lo;
+        if periodic && p.is_finite() && p > 0.0 {
+            x - ((x - lo) / p).floor() * p
+        } else {
+            x
+        }
+    };
+    let &(su, sv) = uv.get(uv.len() / 2)?;
+    let eval = surface
+        .evaluate_full(
+            fold(su, u_min, u_max, surface.is_periodic_u()),
+            fold(sv, v_min, v_max, surface.is_periodic_v()),
+        )
+        .ok()?;
+    let chart = eval.du.cross(&eval.dv).dot(&eval.normal);
+    if chart == 0.0 || !chart.is_finite() {
+        return None;
+    }
+    let orient = if face.orientation.is_forward() {
+        1.0
+    } else {
+        -1.0
+    };
+    let left = if winding_u { 1.0 } else { -1.0 };
+    Some(walk * chart.signum() * orient * left)
+}
+
 /// Check if a 3D point lies inside a face's boundary.
 ///
 /// Projects the point to UV parameter space, then uses a 2D ray-casting
@@ -397,6 +837,69 @@ pub(super) fn is_point_in_face(
         if outer_loop.edges.is_empty() {
             return Ok(true);
         }
+        // EVERY loop bounds the face: a point in a hole is off it. Each loop
+        // is its own closed polygon and the verdict is the even-odd count
+        // over them. (The outer loop alone called a point in a planar face's
+        // hole "on the face": a ray through the hole counted a hit there,
+        // and the blister top face's section line read as on the face right
+        // across its pocket, 2026-12-10.)
+        let (test_x, test_y) = project(point);
+        let key = (
+            model as *const BRepModel as usize,
+            face_boundary_fingerprint(model, face),
+        );
+        let polygons = match PLANAR_LOOP_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            Some(hit) => hit,
+            None => {
+                let built: std::rc::Rc<Vec<Option<Vec<(f64, f64)>>>> = std::rc::Rc::new(
+                    std::iter::once(face.outer_loop)
+                        .chain(face.inner_loops.iter().copied())
+                        .map(|loop_id| {
+                            model
+                                .loops
+                                .get(loop_id)
+                                .and_then(|lp| sampled_planar_loop(model, lp, &project, tolerance))
+                        })
+                        .collect(),
+                );
+                PLANAR_LOOP_CACHE.with(|c| c.borrow_mut().insert(key, built.clone()));
+                built
+            }
+        };
+        let mut inside = false;
+        for (k, polygon) in polygons.iter().enumerate() {
+            let Some(polygon) = polygon else {
+                if k == 0 {
+                    // Boundary genuinely unrecoverable -- "not in face" so the
+                    // caller doesn't get a spurious OnBoundary.
+                    return Ok(false);
+                }
+                continue;
+            };
+            // EXACT (Slice 2 of the exact-predicates campaign): crossing
+            // parity via the shared exact ray cast -- this counter is the
+            // inside/outside verdict for ray-cast classification, where a
+            // single miscounted graze flips a fragment's selection (the #81
+            // petal-drop class).
+            if crate::math::point_in_polygon_2d(test_x, test_y, polygon) {
+                inside = !inside;
+            }
+        }
+        return Ok(inside);
+    }
+    is_point_in_curved_face(model, face, surface, point, tolerance)
+}
+
+/// One loop of a planar face as a closed polygon in the plane's 2D frame,
+/// each edge's CURVE sampled in loop order; `None` when an entity is missing
+/// or fewer than three points result.
+fn sampled_planar_loop(
+    model: &BRepModel,
+    lp: &crate::primitives::r#loop::Loop,
+    project: &dyn Fn(&Point3) -> (f64, f64),
+    tolerance: &Tolerance,
+) -> Option<Vec<(f64, f64)>> {
+    {
         // Build the polygon footprint by densely sampling each boundary edge's
         // CURVE in loop-traversal order (respecting each edge's orientation),
         // NOT just its corner vertices. Sampling is load-bearing for CURVED
@@ -418,20 +921,54 @@ pub(super) fn is_point_in_face(
         // polygonal faces are unchanged.
         let mut polygon: Vec<(f64, f64)> = Vec::new();
         const SAMPLES_PER_EDGE: u32 = 24;
-        for (idx, &edge_id) in outer_loop.edges.iter().enumerate() {
-            let edge = match model.edges.get(edge_id) {
-                Some(e) => e,
-                None => return Ok(false),
+        // Each edge is walked away from the vertex the previous one ended at,
+        // so consecutive samples form one connected closed path whatever the
+        // stored orientation flags say (some builders write them
+        // inconsistently); the first edge is walked toward the vertex it
+        // shares with the second. A flag decides only where geometry cannot.
+        let same = |a: VertexId, b: VertexId| -> bool {
+            a == b
+                || match (model.vertices.get(a), model.vertices.get(b)) {
+                    (Some(va), Some(vb)) => {
+                        (va.point() - vb.point()).magnitude() <= tolerance.distance()
+                    }
+                    _ => false,
+                }
+        };
+        let ends: Vec<(VertexId, VertexId)> = lp
+            .edges
+            .iter()
+            .map(|&e| {
+                model
+                    .edges
+                    .get(e)
+                    .map(|ed| (ed.start_vertex, ed.end_vertex))
+            })
+            .collect::<Option<_>>()?;
+        let mut cursor: Option<VertexId> = None;
+        for (idx, &edge_id) in lp.edges.iter().enumerate() {
+            let edge = model.edges.get(edge_id)?;
+            let curve = model.curves.get(edge.curve_id)?;
+            let flag = lp.orientations.get(idx).copied().unwrap_or(true);
+            let (s, e) = ends[idx];
+            let forward = match cursor {
+                Some(c) if same(s, c) && !same(e, c) => true,
+                Some(c) if same(e, c) && !same(s, c) => false,
+                Some(_) => flag,
+                None => match ends.get(1) {
+                    Some(&(s1, e1)) if ends.len() > 1 => {
+                        let end_shared = same(e, s1) || same(e, e1);
+                        let start_shared = same(s, s1) || same(s, e1);
+                        match (end_shared, start_shared) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            _ => flag,
+                        }
+                    }
+                    _ => flag,
+                },
             };
-            let curve = match model.curves.get(edge.curve_id) {
-                Some(c) => c,
-                None => return Ok(false),
-            };
-            // Traverse this edge in the loop's direction so consecutive samples
-            // form a connected closed path. `orientations[idx] == false` means
-            // the loop walks the edge end→start, so sweep the curve param
-            // backward.
-            let forward = outer_loop.orientations.get(idx).copied().unwrap_or(true);
+            cursor = Some(if forward { e } else { s });
             let (p_from, p_to) = if forward {
                 (edge.param_range.start, edge.param_range.end)
             } else {
@@ -439,27 +976,62 @@ pub(super) fn is_point_in_face(
             };
             // Sample [p_from, p_to) — drop the endpoint; the next edge supplies
             // it as its own start, avoiding a duplicate at each shared vertex.
+            // Each of the SAMPLES_PER_EDGE spans is halved until its chord
+            // stays within `planar_loop_sag` of the curve (a straight edge
+            // never splits; a round rim of radius 3 takes ~400 points).
+            let at = |t: f64| curve.point_at(t).ok().map(|p| project(&p));
+            let sag = planar_loop_sag(tolerance);
             for i in 0..SAMPLES_PER_EDGE {
-                let t = p_from + (p_to - p_from) * (i as f64) / (SAMPLES_PER_EDGE as f64);
-                if let Ok(pt) = curve.point_at(t) {
-                    polygon.push(project(&pt));
-                }
+                let t0 = p_from + (p_to - p_from) * (i as f64) / (SAMPLES_PER_EDGE as f64);
+                let t1 = p_from + (p_to - p_from) * ((i + 1) as f64) / (SAMPLES_PER_EDGE as f64);
+                let (Some(a), Some(b)) = (at(t0), at(t1)) else {
+                    if let Some(a) = at(t0) {
+                        polygon.push(a);
+                    }
+                    continue;
+                };
+                push_within_sag(&at, (t0, a), (t1, b), sag, 0, &mut polygon);
             }
         }
-        if polygon.len() < 3 {
-            // Boundary genuinely unrecoverable — fall back to "not in face" so
-            // the caller doesn't get a spurious OnBoundary.
-            return Ok(false);
-        }
-        let (test_x, test_y) = project(point);
-
-        // EXACT (Slice 2 of the exact-predicates campaign): crossing parity
-        // via the shared exact ray cast — this counter is the inside/outside
-        // verdict for ray-cast classification, where a single miscounted
-        // graze flips a fragment's selection (the #81 petal-drop class).
-        return Ok(crate::math::point_in_polygon_2d(test_x, test_y, &polygon));
+        (polygon.len() >= 3).then_some(polygon)
     }
+}
 
+/// Push `a` and the points of the curve between `a` and `b` that keep every
+/// chord within `sag` of the curve (judged at each chord's middle), not `b`.
+fn push_within_sag(
+    at: &dyn Fn(f64) -> Option<(f64, f64)>,
+    (ta, a): (f64, (f64, f64)),
+    (tb, b): (f64, (f64, f64)),
+    sag: f64,
+    depth: u32,
+    out: &mut Vec<(f64, f64)>,
+) {
+    const MAX_DEPTH: u32 = 12;
+    let tm = 0.5 * (ta + tb);
+    if depth < MAX_DEPTH {
+        if let Some(m) = at(tm) {
+            let off =
+                ((m.0 - 0.5 * (a.0 + b.0)).powi(2) + (m.1 - 0.5 * (a.1 + b.1)).powi(2)).sqrt();
+            if off > sag {
+                push_within_sag(at, (ta, a), (tm, m), sag, depth + 1, out);
+                push_within_sag(at, (tm, m), (tb, b), sag, depth + 1, out);
+                return;
+            }
+        }
+    }
+    out.push(a);
+}
+
+/// [`is_point_in_face`] for a face that is not planar: the surface's
+/// footpoint, then its parameter-space boundary.
+fn is_point_in_curved_face(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    surface: &dyn Surface,
+    point: &Point3,
+    tolerance: &Tolerance,
+) -> OperationResult<bool> {
     // Non-planar path: original closest_point + UV polygon test.
     let (u, v) = surface.closest_point(point, *tolerance)?;
     let surf_point = surface.point_at(u, v)?;
@@ -492,8 +1064,13 @@ pub(super) fn is_point_in_face(
         return Ok(inside);
     }
 
-    // Project face boundary edges to UV space and use 2D point-in-polygon test.
-    // Sample the outer loop edges in UV, then count ray crossings.
+    // The face's boundary in parameter space, every loop, every edge SAMPLED:
+    // a curved edge is not its chord. Even-odd over all loops (holes count).
+    if let Some(inside) = sampled_parameter_membership(model, face, surface, (u, v), tolerance) {
+        return Ok(inside);
+    }
+
+    // Fallback when the boundary cannot be sampled: the corner-vertex polygon.
     let outer_loop = match model.loops.get(face.outer_loop) {
         Some(l) => l,
         None => return Ok(true), // No loop info → assume inside if on surface

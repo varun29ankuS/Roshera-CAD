@@ -7,20 +7,24 @@ use crate::primitives::surface::{Cylinder, Plane, Sphere};
 use crate::primitives::topology_builder::{BRepModel, TopologyBuilder};
 
 mod bores_35;
+mod broad_phase;
 mod cache_and_ssi;
 mod chained_union;
 mod circle_clip;
 mod coplanar;
 mod curve_crossings;
 mod cut_filtering;
+mod edge_range_crossings;
 mod face_loops;
 mod intersection_vertex;
 mod lone_cylinder;
+mod membership_curved_boundary;
 mod membership_ray;
 mod merge_pass;
 mod planar_boundary;
 mod proptests;
 mod recording;
+mod section_curves_on_both_faces;
 mod selection;
 mod shallow_crossing;
 mod skew_bores_35;
@@ -28,6 +32,7 @@ mod smoke;
 mod ssi_arms;
 mod ssi_chaining;
 mod unequal_bores_35;
+mod weld_residual;
 
 /// Unwrap a `GeometryId::Solid`, panicking with context on the unit-test
 /// error path only (contract-violation inside the harness itself).

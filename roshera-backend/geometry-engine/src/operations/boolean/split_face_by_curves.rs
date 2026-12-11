@@ -806,6 +806,22 @@ pub(super) fn split_face_by_curves(
     // `extract_regions` needs `&dyn Surface`. We borrow the surface for
     // exactly as long as `extract_regions` runs, so that `model` is free
     // for the split-face creation loop below.
+    if pipeline_trace_enabled() {
+        let mut ids: Vec<EdgeId> = graph.edges.keys().copied().collect();
+        ids.sort_unstable();
+        for eid in ids {
+            let ge = &graph.edges[&eid];
+            let pos = |v: VertexId| model.vertices.get_position(v);
+            eprintln!(
+                "[bool]     graph edge={eid} {:?} v{}@{:?} -> v{}@{:?}",
+                ge.edge_type,
+                ge.start_vertex,
+                pos(ge.start_vertex),
+                ge.end_vertex,
+                pos(ge.end_vertex)
+            );
+        }
+    }
     let arrangement = super::face_arrangement::build_arrangement(&graph, model, surface_id)?;
     let cycles = {
         let surface =
@@ -906,6 +922,26 @@ pub(super) fn split_face_by_curves(
     // untouched).
     if loops.is_empty() {
         let (outer_only, inner_loops_original) = get_face_outer_and_inner_loops(model, face_id)?;
+        // A closed cut loop round an apex cone's axis, touching nothing:
+        // the tip cap inside it and the band, holed by it, outside.
+        if let Some((cap, cap_point, band_point)) =
+            super::holes::split_cone_by_floating_apex_loop(model, surface_id, face_id, &graph)
+        {
+            if pipeline_trace_enabled() {
+                let eids: Vec<EdgeId> = cap.iter().map(|(e, _)| *e).collect();
+                eprintln!(
+                    "[bool]     split_face_by_curves: face={face_id:?} floating apex loop {eids:?} -> cap + holed band"
+                );
+            }
+            let hole: Vec<(EdgeId, bool)> = cap.iter().rev().map(|&(e, f)| (e, !f)).collect();
+            let mut band = create_split_face(surface_id, outer_only, face_id, origin_solid)?;
+            band.inner_loops = inner_loops_original;
+            band.inner_loops.push(hole);
+            band.interior_point = Some(band_point);
+            let mut tip = create_split_face(surface_id, cap, face_id, origin_solid)?;
+            tip.interior_point = Some(cap_point);
+            return Ok(vec![band, tip]);
+        }
         if pipeline_trace_enabled() {
             eprintln!(
                 "[bool]     split_face_by_curves: face={:?} arrangement walked 0 loops with {} active cut(s) — preserving face unsplit (#44)",

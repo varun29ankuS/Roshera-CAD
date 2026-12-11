@@ -589,7 +589,30 @@ fn find_closest_point_on_surface(
     target: &Point3,
     tolerance: &Tolerance,
 ) -> MathResult<ClosestPoint> {
-    find_closest_point_on_surface_from(surface, target, None, tolerance)
+    // A local Newton started only at the parameter box's midpoint finds
+    // whichever stationary point of the distance it starts near: on a
+    // cylinder the midpoint u = pi is the far side, so points on the near
+    // side projected to the FARTHEST point and every seed there was filtered
+    // out (2026-12-09 blister tray: one of two mirror-image walls got no seed).
+    // So the surface's own footpoint (global: exact on the analytic surfaces,
+    // multi-start on NURBS) is a second start, refined by the same Newton --
+    // some surfaces' own footpoints are coarse (`RuledSurface` samples a grid)
+    // -- and the nearer of the two answers is kept. Never worse than the
+    // midpoint start alone, on any surface.
+    let from_midpoint = find_closest_point_on_surface_from(surface, target, None, tolerance);
+    let from_footpoint = surface
+        .closest_point(target, *tolerance)
+        .ok()
+        .and_then(|uv| {
+            find_closest_point_on_surface_from(surface, target, Some(uv), tolerance).ok()
+        });
+    let gap = |c: &ClosestPoint| (c.position - *target).magnitude_squared();
+    match (from_midpoint, from_footpoint) {
+        (Ok(m), Some(f)) => Ok(if gap(&f) < gap(&m) { f } else { m }),
+        (Ok(m), None) => Ok(m),
+        (Err(_), Some(f)) => Ok(f),
+        (Err(e), None) => Err(e),
+    }
 }
 
 /// Variant of closest-point that accepts an explicit `(u, v)` initial guess.
@@ -1366,6 +1389,36 @@ mod tests {
 
     fn tol() -> Tolerance {
         Tolerance::from_distance(1e-6)
+    }
+
+    /// The seed search projects every grid sample onto the other surface
+    /// with no initial guess. A local Newton started at the parameter box's
+    /// midpoint (u = pi, the far side of a cylinder) converges to whichever
+    /// stationary point of the distance it starts near -- for points on the
+    /// near side, the FARTHEST point, a diameter away -- so every sample on
+    /// that side failed the seed pre-filter and a real branch got no seed
+    /// (2026-12-09 blister tray: an X drill through mirror-image NURBS walls
+    /// found 67 seeds on one wall and 0 on the other). The projection must
+    /// be the global footpoint wherever the point sits around the axis.
+    #[test]
+    fn seed_projection_finds_the_nearest_point_all_round_a_cylinder() {
+        let cyl = Cylinder::new_finite(Point3::new(-30.0, 0.0, -10.0), Vector3::X, 2.0, 60.0)
+            .expect("finite cylinder");
+        let x_dir = cyl.ref_dir;
+        let y_dir = cyl.axis.cross(&x_dir);
+        let t = tol();
+        let off = 0.05;
+        for k in 0..16 {
+            let angle = std::f64::consts::TAU * k as f64 / 16.0;
+            let radial = x_dir * angle.cos() + y_dir * angle.sin();
+            let target = cyl.origin + cyl.axis * 30.0 + radial * (2.0 + off);
+            let found = find_closest_point_on_surface(&cyl, &target, &t).expect("projection");
+            let gap = (found.position - target).magnitude();
+            assert!(
+                (gap - off).abs() < 1e-6,
+                "angle {angle:.3}: footpoint {gap:.4} mm away, the surface is {off} mm away"
+            );
+        }
     }
 
     #[test]

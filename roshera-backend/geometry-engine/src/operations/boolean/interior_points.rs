@@ -1039,7 +1039,31 @@ pub(super) fn get_face_interior_point(
                 surface.surface_type(),
                 SurfaceType::Cylinder | SurfaceType::Sphere | SurfaceType::Cone
             ) {
-                if let Ok((u, v)) = surface.closest_point(&centroid, Tolerance::default()) {
+                // The centroid read back AT ITS OWN HEIGHT on the axis, round
+                // its own angle. For a cylinder or a sphere that is its
+                // closest point; for a cone it is not: from a point on the
+                // axis the nearest point of the cone lies lower down the
+                // generator (v·cos² of the half-angle), clamped to the face's
+                // lower rim -- a countersink's interior point landed on its
+                // bottom rim, read OnBoundary, and the countersink was
+                // dropped (2026-12-10).
+                let read_back = match surface
+                    .as_any()
+                    .downcast_ref::<crate::primitives::surface::Cone>()
+                {
+                    Some(cone) => {
+                        let v = (centroid - cone.apex).dot(&cone.axis);
+                        let v = match cone.height_limits {
+                            Some([lo, hi]) => v.clamp(lo.min(hi), lo.max(hi)),
+                            None => v.max(0.0),
+                        };
+                        surface
+                            .closest_point(&centroid, Tolerance::default())
+                            .map(|(u, _)| (u, v))
+                    }
+                    None => surface.closest_point(&centroid, Tolerance::default()),
+                };
+                if let Ok((u, v)) = read_back {
                     // A face whose ONLY boundary is a single closed loop (e.g. a
                     // cone lateral whose sole boundary edge is its base rim
                     // circle) has its centroid = that one edge's midpoint, which

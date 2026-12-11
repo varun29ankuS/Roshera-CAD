@@ -464,12 +464,14 @@ mod tests {
         ("torus/contained", 0),
         ("torus/contained", 1),
         ("torus/contained", 2),
-        // ("torus/rim-poke", 0/1/2) MOVED to KNOWN_BROKEN_CELLS below: it
-        // regressed to an open husk in a WIP commit (#37 f0f27aa / #38 603fd34,
-        // the latter self-titled "weld_mesh_watertight regression to fix") and was
-        // never fixed, so leaving it in GREEN_CELLS kept this gate PERMANENTLY RED
-        // and masked NEW regressions (it caused innocent changes to be mis-reverted).
-        // See memory `boolean-cyl-cyl-saddle-35.md`. Promote back when fixed.
+        // torus/rim-poke: an open husk since WIP #37/#38 (KNOWN_BROKEN until
+        // 2026-12-10). Closed again when the boolean read a seams-only face
+        // as its whole surface, a face's edges as on the face, and took cut
+        // geometry from the exact sections with the mesh guide bounding them;
+        // all three ops hold both oracles.
+        ("torus/rim-poke", 0),
+        ("torus/rim-poke", 1),
+        ("torus/rim-poke", 2),
         ("sphere/corner-poke", 0),
         ("sphere/corner-poke", 1),
         ("sphere/corner-poke", 2),
@@ -501,13 +503,7 @@ mod tests {
     /// regressions. `known_broken_cells_are_still_broken` asserts these are STILL
     /// broken — if one starts passing, the underlying bug was fixed and the test
     /// fails to remind you to promote it back into GREEN_CELLS.
-    const KNOWN_BROKEN_CELLS: &[(&str, usize)] = &[
-        // box ∪/∩/∖ torus rim-poke → open husk (boundary_edges≈158). Regressed in
-        // WIP #37/#38; see memory `boolean-cyl-cyl-saddle-35.md`. Real bug to fix.
-        ("torus/rim-poke", 0),
-        ("torus/rim-poke", 1),
-        ("torus/rim-poke", 2),
-    ];
+    const KNOWN_BROKEN_CELLS: &[(&str, usize)] = &[];
 
     /// Enforced regression gate: every cell in [`GREEN_CELLS`] passes BOTH
     /// oracles (independent MC volume + topological manifold). A regression in

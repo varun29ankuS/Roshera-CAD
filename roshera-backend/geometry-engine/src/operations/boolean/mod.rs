@@ -70,6 +70,7 @@ mod gwn;
 mod holes;
 mod interior_points;
 mod membership;
+mod mesh_guided;
 mod pairs;
 mod planar_boundary;
 mod planar_nesting;
@@ -162,7 +163,14 @@ fn pipeline_trace_enabled() -> bool {
 /// Format: `[bool] stage=<name> <key>=<value> …`.
 fn pipeline_trace(args: std::fmt::Arguments<'_>) {
     if pipeline_trace_enabled() {
-        eprintln!("[bool] {}", args);
+        // Seconds since the first traced line of the process: the gaps
+        // between stages are where a boolean spends its time.
+        static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t = CLOCK
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        eprintln!("[bool] t={t:.3} {}", args);
     }
 }
 
@@ -188,6 +196,82 @@ fn gwn_classification_enabled() -> bool {
             .unwrap_or(true)
     })
 }
+
+/// Give every edge of `solid` built on a marched curve the deviation measured
+/// from each face it bounds, when that exceeds the distance tolerance but stays
+/// within [`MARCHED_EDGE_TOLERANCE_FACTOR`] times it.
+fn record_marched_edge_tolerances(
+    model: &mut BRepModel,
+    solid: SolidId,
+    marched_curves: &HashSet<CurveId>,
+    tolerance: &Tolerance,
+) {
+    if marched_curves.is_empty() {
+        return;
+    }
+    const SAMPLES: usize = 32;
+    let base = tolerance.distance();
+    let ceiling = base * MARCHED_EDGE_TOLERANCE_FACTOR;
+    let mut measured: HashMap<EdgeId, f64> = HashMap::new();
+    let Some(s) = model.solids.get(solid) else {
+        return;
+    };
+    for shell_id in s.all_shells() {
+        let Some(shell) = model.shells.get(shell_id) else {
+            continue;
+        };
+        for &face_id in &shell.faces {
+            let Some(face) = model.faces.get(face_id) else {
+                continue;
+            };
+            let Some(surface) = model.surfaces.get(face.surface_id) else {
+                continue;
+            };
+            for loop_id in face.all_loops() {
+                let Some(lp) = model.loops.get(loop_id) else {
+                    continue;
+                };
+                for &edge_id in &lp.edges {
+                    let Some(edge) = model.edges.get(edge_id) else {
+                        continue;
+                    };
+                    if !marched_curves.contains(&edge.curve_id) {
+                        continue;
+                    }
+                    let Some(curve) = model.curves.get(edge.curve_id) else {
+                        continue;
+                    };
+                    let (s0, s1) = (edge.param_range.start, edge.param_range.end);
+                    let worst = (0..=SAMPLES)
+                        .filter_map(|i| {
+                            let t = s0 + (s1 - s0) * i as f64 / SAMPLES as f64;
+                            let p = curve.evaluate(t).ok()?.position;
+                            let (u, v) = surface.closest_point(&p, *tolerance).ok()?;
+                            Some(p.distance(&surface.point_at(u, v).ok()?))
+                        })
+                        .fold(0.0_f64, f64::max);
+                    let entry = measured.entry(edge_id).or_insert(0.0);
+                    *entry = entry.max(worst);
+                }
+            }
+        }
+    }
+    for (edge_id, worst) in measured {
+        if worst > base && worst <= ceiling {
+            if let Some(edge) = model.edges.get_mut(edge_id) {
+                if !(edge.tolerance >= worst) {
+                    edge.tolerance = worst;
+                }
+            }
+        }
+    }
+}
+
+/// The most a marched cut edge may lie off its faces, as a multiple of the
+/// distance tolerance, and still be recorded as a tolerant edge rather than
+/// refused: the marcher's corrector and the curve fit each hold about one
+/// tolerance.
+const MARCHED_EDGE_TOLERANCE_FACTOR: f64 = 10.0;
 
 /// Type of Boolean operation
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -707,6 +791,32 @@ pub fn boolean_operation(
             "stage=reconstruct_topology result_solid={}",
             result_solid,
         ));
+
+        // Step 5.1: the measured precision of marched cuts. A curve the general
+        // marcher traced and a fit approximated lies on both surfaces only to
+        // the marcher's and the fit's accuracy (about the distance tolerance
+        // each), so an edge built on it can sit a hair past the default
+        // tolerance off its faces -- 1.2e-6 on a cone x cylinder cut. Each such
+        // edge carries the deviation MEASURED on its own faces, as an imported
+        // or filleted edge does; a fit worse than the bound below is left for
+        // the certificate to refuse.
+        let marched_curves: HashSet<CurveId> = intersections
+            .iter()
+            .flat_map(|fi| fi.curves.iter().map(|c| c.curve_id))
+            .filter(|&cid| {
+                model.curves.get(cid).is_some_and(|c| {
+                    c.as_any()
+                        .downcast_ref::<crate::primitives::curve::NurbsCurve>()
+                        .is_some()
+                })
+            })
+            .collect();
+        record_marched_edge_tolerances(
+            model,
+            result_solid,
+            &marched_curves,
+            &options.common.tolerance,
+        );
 
         // PILLAR 1: a boolean result is designed, derived from both operands.
         model.set_solid_provenance(

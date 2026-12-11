@@ -95,6 +95,15 @@ pub enum CurveData {
         knots: Vec<f64>,
         degree: u32,
     },
+    /// `center + major·cos t·major_dir + minor·sin t·(normal × major_dir)`,
+    /// `t` in `[0, 2π]` -- the kernel's `Ellipse` and STEP's `ELLIPSE` alike.
+    Ellipse {
+        center: [f64; 3],
+        normal: [f64; 3],
+        major_dir: [f64; 3],
+        major: f64,
+        minor: f64,
+    },
 }
 
 /// Serializable edge data
@@ -130,25 +139,41 @@ pub enum SurfaceData {
         origin: [f64; 3],
         normal: [f64; 3],
     },
+    // Each analytic surface carries its FRAME -- the `u = 0` reference
+    // direction (and a sphere its pole axis) -- so the chart a writer emits
+    // is the kernel's own: every pcurve is computed in the kernel's chart, and
+    // a frame re-derived on the way out (`[1, 0, 0]` projected) rotated them
+    // against the written surface (a blister tray's torus fillet read back as
+    // the whole torus, 2026-12-10). `None` in snapshots written before.
     Cylinder {
         origin: [f64; 3],
         axis: [f64; 3],
         radius: f64,
+        #[serde(default)]
+        ref_dir: Option<[f64; 3]>,
     },
     Sphere {
         center: [f64; 3],
         radius: f64,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        #[serde(default)]
+        ref_dir: Option<[f64; 3]>,
     },
     Cone {
         apex: [f64; 3],
         axis: [f64; 3],
         half_angle: f64,
+        #[serde(default)]
+        ref_dir: Option<[f64; 3]>,
     },
     Torus {
         center: [f64; 3],
         axis: [f64; 3],
         major_radius: f64,
         minor_radius: f64,
+        #[serde(default)]
+        ref_dir: Option<[f64; 3]>,
     },
     BSpline {
         control_points: Vec<Vec<[f64; 3]>>,
@@ -457,31 +482,59 @@ impl BRepSnapshot {
                         .ok()
                         .map(|p| Box::new(p) as Box<dyn Surface>)
                 }
+                // The stored frame, when there is one, re-seats the chart.
                 SurfaceData::Cylinder {
                     origin,
                     axis,
                     radius,
+                    ref_dir,
                 } => GeoCylinder::new(pt(*origin), vec(*axis), *radius)
                     .ok()
-                    .map(|c| Box::new(c) as Box<dyn Surface>),
-                SurfaceData::Sphere { center, radius } => GeoSphere::new(pt(*center), *radius)
-                    .ok()
-                    .map(|s| Box::new(s) as Box<dyn Surface>),
+                    .map(|mut c| {
+                        if let Some(r) = ref_dir {
+                            c.ref_dir = vec(*r);
+                        }
+                        Box::new(c) as Box<dyn Surface>
+                    }),
+                SurfaceData::Sphere {
+                    center,
+                    radius,
+                    axis,
+                    ref_dir,
+                } => GeoSphere::new(pt(*center), *radius).ok().map(|mut s| {
+                    if let (Some(a), Some(r)) = (axis, ref_dir) {
+                        s.north_dir = vec(*a);
+                        s.ref_dir = vec(*r);
+                    }
+                    Box::new(s) as Box<dyn Surface>
+                }),
                 SurfaceData::Cone {
                     apex,
                     axis,
                     half_angle,
+                    ref_dir,
                 } => GeoCone::new(pt(*apex), vec(*axis), *half_angle)
                     .ok()
-                    .map(|c| Box::new(c) as Box<dyn Surface>),
+                    .map(|mut c| {
+                        if let Some(r) = ref_dir {
+                            c.ref_dir = vec(*r);
+                        }
+                        Box::new(c) as Box<dyn Surface>
+                    }),
                 SurfaceData::Torus {
                     center,
                     axis,
                     major_radius,
                     minor_radius,
+                    ref_dir,
                 } => GeoTorus::new(pt(*center), vec(*axis), *major_radius, *minor_radius)
                     .ok()
-                    .map(|t| Box::new(t) as Box<dyn Surface>),
+                    .map(|mut t| {
+                        if let Some(r) = ref_dir {
+                            t.ref_dir = vec(*r);
+                        }
+                        Box::new(t) as Box<dyn Surface>
+                    }),
                 SurfaceData::BSpline {
                     control_points,
                     knots_u,
@@ -757,6 +810,19 @@ fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
                 .ok()
                 .map(|n| Box::new(n) as Box<dyn Curve>)
         }
+        CurveData::Ellipse {
+            center,
+            normal,
+            major_dir,
+            major,
+            minor,
+        } => {
+            let x = vc(*major_dir);
+            let y = vc(*normal).cross(&x);
+            geometry_engine::primitives::curve::Ellipse::new(pt(*center), x, y, *major, *minor)
+                .ok()
+                .map(|e| Box::new(e) as Box<dyn Curve>)
+        }
     }
 }
 
@@ -816,6 +882,22 @@ fn extract_curve_data(curve: &dyn Curve) -> CurveData {
         };
     }
 
+    if let Some(ellipse) = any.downcast_ref::<geometry_engine::primitives::curve::Ellipse>() {
+        // Exactly, as STEP's ELLIPSE: its plane's normal is major × minor, so
+        // `normal × major_dir` gives back the minor direction (the curve's
+        // sense) on the way in.
+        let (x, y) = (ellipse.major_axis, ellipse.minor_axis);
+        let n = x.cross(&y);
+        let c = ellipse.center;
+        return CurveData::Ellipse {
+            center: [c.x, c.y, c.z],
+            normal: [n.x, n.y, n.z],
+            major_dir: [x.x, x.y, x.z],
+            major: ellipse.major_length,
+            minor: ellipse.minor_length,
+        };
+    }
+
     if let Some(nurbs) = any.downcast_ref::<NurbsCurve>() {
         let cps: Vec<[f64; 3]> = nurbs
             .control_points
@@ -845,10 +927,58 @@ fn extract_curve_data(curve: &dyn Curve) -> CurveData {
     // which every conforming reader (Roshera's importer, OCCT/FreeCAD)
     // rejects, dropping the edge and tearing a topology gap. A degree-1
     // clamped uniform vector reproduces the sampled polyline exactly.
-    let n_samples = 20;
+    //
+    // First choice: the curve's own NURBS form, when it IS the curve (same
+    // ends, every sample on it) -- exact, so nothing is approximated. Only a
+    // curve without an exact NURBS form is sampled, and over its OWN domain:
+    // sampled over t in [0, 1] an ellipse (domain [0, 2pi]) went out as its
+    // first radian (a FreeCAD blister tray read back invalid, 2026-12-10).
+    let range = curve.parameter_range();
+    let nurbs = curve.to_nurbs();
+    let scale = curve
+        .point_at(range.start)
+        .map(|p| p.to_vec().magnitude().max(1.0))
+        .unwrap_or(1.0);
+    let exact = {
+        let nr = nurbs.parameter_range();
+        let ends_match = match (
+            curve.point_at(range.start),
+            curve.point_at(range.end),
+            nurbs.point_at(nr.start),
+            nurbs.point_at(nr.end),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => {
+                (a - c).magnitude() <= 1e-9 * scale && (b - d).magnitude() <= 1e-9 * scale
+            }
+            _ => false,
+        };
+        ends_match
+            && (1..32).all(|i| {
+                let t = range.start + (range.end - range.start) * i as f64 / 32.0;
+                curve.point_at(t).ok().is_some_and(|p| {
+                    nurbs
+                        .closest_point(&p, geometry_engine::math::Tolerance::from_distance(1e-12))
+                        .is_ok_and(|(_, q)| (q - p).magnitude() <= 1e-9 * scale)
+                })
+            })
+    };
+    if exact {
+        let cps: Vec<[f64; 3]> = nurbs
+            .control_points
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        return CurveData::Nurbs {
+            control_points: cps,
+            weights: nurbs.weights.clone(),
+            knots: nurbs.knots.clone(),
+            degree: nurbs.degree as u32,
+        };
+    }
+    let n_samples = 64;
     let mut cps = Vec::with_capacity(n_samples + 1);
     for i in 0..=n_samples {
-        let t = i as f64 / n_samples as f64;
+        let t = range.start + (range.end - range.start) * i as f64 / n_samples as f64;
         if let Ok(pt) = curve.point_at(t) {
             cps.push([pt.x, pt.y, pt.z]);
         }
@@ -1122,11 +1252,13 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
         });
     }
 
+    let arr = |v: Vector3| [v.x, v.y, v.z];
     if let Some(cyl) = any.downcast_ref::<GeoCylinder>() {
         return Ok(SurfaceData::Cylinder {
             origin: [cyl.origin.x, cyl.origin.y, cyl.origin.z],
             axis: [cyl.axis.x, cyl.axis.y, cyl.axis.z],
             radius: cyl.radius,
+            ref_dir: Some(arr(cyl.ref_dir)),
         });
     }
 
@@ -1148,10 +1280,14 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
     // sampled B-spline path, so it is not misdeclared as an infinite cylinder.
     if let Some(fillet) = any.downcast_ref::<CylindricalFillet>() {
         if let Some((origin, axis)) = straight_fillet_cylinder_axis(fillet) {
+            // No kernel chart of its own as a cylinder: no pcurve is computed
+            // in one (`pcurve` skips non-analytic carriers), so the writer's
+            // derived frame is as good as any.
             return Ok(SurfaceData::Cylinder {
                 origin,
                 axis,
                 radius: fillet.radius,
+                ref_dir: None,
             });
         }
     }
@@ -1160,6 +1296,8 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
         return Ok(SurfaceData::Sphere {
             center: [sph.center.x, sph.center.y, sph.center.z],
             radius: sph.radius,
+            axis: Some(arr(sph.north_dir)),
+            ref_dir: Some(arr(sph.ref_dir)),
         });
     }
 
@@ -1168,6 +1306,7 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
             apex: [cone.apex.x, cone.apex.y, cone.apex.z],
             axis: [cone.axis.x, cone.axis.y, cone.axis.z],
             half_angle: cone.half_angle,
+            ref_dir: Some(arr(cone.ref_dir)),
         });
     }
 
@@ -1177,6 +1316,7 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
             axis: [torus.axis.x, torus.axis.y, torus.axis.z],
             major_radius: torus.major_radius,
             minor_radius: torus.minor_radius,
+            ref_dir: Some(arr(torus.ref_dir)),
         });
     }
 

@@ -555,6 +555,27 @@ impl<W: Write> StepWriter<W> {
                     closed,
                 )
             }
+            CurveData::Ellipse {
+                center,
+                normal,
+                major_dir,
+                major,
+                minor,
+            } => {
+                // ELLIPSE('', AXIS2_PLACEMENT_3D(centre, normal, major axis),
+                // semi_axis_1 along the placement's x, semi_axis_2 along
+                // normal × x): the kernel's own parameterisation, so an edge's
+                // extent between its vertices is the same arc on the way back.
+                let placement =
+                    self.write_axis2_placement_3d(center, Some(normal), Some(major_dir))?;
+                let id = self.next_id();
+                writeln!(
+                    self.writer,
+                    "{}=ELLIPSE('',{},{},{});",
+                    id, placement, major, minor
+                )?;
+                Ok(id)
+            }
             CurveData::Arc {
                 center,
                 normal,
@@ -608,16 +629,19 @@ impl<W: Write> StepWriter<W> {
                 writeln!(self.writer, "{}=PLANE('',{});", id, axis)?;
                 Ok(id)
             }
+            // The kernel's own frame (`ref_dir` = the chart's `u = 0`), so the
+            // written chart is the one every pcurve was computed in.
             SurfaceData::Cylinder {
                 origin,
                 axis,
                 radius,
+                ref_dir,
             } => {
                 // Write CYLINDRICAL_SURFACE entity
                 let axis_placement = self.write_axis2_placement_3d(
                     &[origin[0], origin[1], origin[2]],
                     Some(&[axis[0], axis[1], axis[2]]),
-                    Some(&[1.0, 0.0, 0.0]),
+                    Some(ref_dir.as_ref().unwrap_or(&[1.0, 0.0, 0.0])),
                 )?;
 
                 let id = self.next_id();
@@ -628,12 +652,17 @@ impl<W: Write> StepWriter<W> {
                 )?;
                 Ok(id)
             }
-            SurfaceData::Sphere { center, radius } => {
-                // Write SPHERICAL_SURFACE entity
+            SurfaceData::Sphere {
+                center,
+                radius,
+                axis,
+                ref_dir,
+            } => {
+                // Write SPHERICAL_SURFACE entity (its pole axis and `u = 0`).
                 let axis = self.write_axis2_placement_3d(
                     &[center[0], center[1], center[2]],
-                    Some(&[0.0, 0.0, 1.0]),
-                    Some(&[1.0, 0.0, 0.0]),
+                    Some(axis.as_ref().unwrap_or(&[0.0, 0.0, 1.0])),
+                    Some(ref_dir.as_ref().unwrap_or(&[1.0, 0.0, 0.0])),
                 )?;
 
                 let id = self.next_id();
@@ -648,12 +677,13 @@ impl<W: Write> StepWriter<W> {
                 apex,
                 axis,
                 half_angle,
+                ref_dir,
             } => {
                 // Write CONICAL_SURFACE entity
                 let axis_placement = self.write_axis2_placement_3d(
                     &[apex[0], apex[1], apex[2]],
                     Some(&[axis[0], axis[1], axis[2]]),
-                    Some(&[1.0, 0.0, 0.0]),
+                    Some(ref_dir.as_ref().unwrap_or(&[1.0, 0.0, 0.0])),
                 )?;
 
                 // CONICAL_SURFACE('', placement, radius, semi_angle).
@@ -678,12 +708,13 @@ impl<W: Write> StepWriter<W> {
                 axis,
                 major_radius,
                 minor_radius,
+                ref_dir,
             } => {
                 // Write TOROIDAL_SURFACE entity
                 let axis_placement = self.write_axis2_placement_3d(
                     &[center[0], center[1], center[2]],
                     Some(&[axis[0], axis[1], axis[2]]),
-                    Some(&[1.0, 0.0, 0.0]),
+                    Some(ref_dir.as_ref().unwrap_or(&[1.0, 0.0, 0.0])),
                 )?;
 
                 let id = self.next_id();
@@ -1150,6 +1181,7 @@ impl<W: Write> StepWriter<W> {
         surface_map: &HashMap<&uuid::Uuid, StepId>,
         edge_map: &HashMap<&uuid::Uuid, StepId>,
         loop_map: &HashMap<&uuid::Uuid, &crate::formats::ros_snapshot::LoopData>,
+        reversed_bounds: &std::collections::HashSet<uuid::Uuid>,
     ) -> std::io::Result<StepId> {
         let surface_id = if let Some(surface_uuid) = &face.surface {
             surface_map.get(surface_uuid).copied().ok_or_else(|| {
@@ -1166,7 +1198,8 @@ impl<W: Write> StepWriter<W> {
 
         if let Some(outer_loop_uuid) = &face.outer_loop {
             if let Some(loop_data) = loop_map.get(outer_loop_uuid) {
-                if let Some(bound_id) = self.write_face_bound(loop_data, edge_map, true)? {
+                let flip = reversed_bounds.contains(outer_loop_uuid);
+                if let Some(bound_id) = self.write_face_bound(loop_data, edge_map, true, flip)? {
                     bound_ids.push(bound_id);
                 }
             }
@@ -1174,7 +1207,8 @@ impl<W: Write> StepWriter<W> {
 
         for inner_loop_uuid in &face.inner_loops {
             if let Some(loop_data) = loop_map.get(inner_loop_uuid) {
-                if let Some(bound_id) = self.write_face_bound(loop_data, edge_map, false)? {
+                let flip = reversed_bounds.contains(inner_loop_uuid);
+                if let Some(bound_id) = self.write_face_bound(loop_data, edge_map, false, flip)? {
                     bound_ids.push(bound_id);
                 }
             }
@@ -1210,6 +1244,7 @@ impl<W: Write> StepWriter<W> {
         loop_data: &crate::formats::ros_snapshot::LoopData,
         edge_map: &HashMap<&uuid::Uuid, StepId>,
         is_outer: bool,
+        reversed: bool,
     ) -> std::io::Result<Option<StepId>> {
         let mut oriented_ids = Vec::with_capacity(loop_data.edges.len());
         for (i, edge_uuid) in loop_data.edges.iter().enumerate() {
@@ -1239,15 +1274,23 @@ impl<W: Write> StepWriter<W> {
             format_id_list(&oriented_ids)
         )?;
 
+        // The bound's orientation flag: `.F.` reads the loop backwards, so
+        // the face stays on its left under the face normal (see
+        // `pcurve::reversed_bounds`).
+        let sense = if reversed { ".F." } else { ".T." };
         let bound_id = self.next_id();
         if is_outer {
             writeln!(
                 self.writer,
-                "{}=FACE_OUTER_BOUND('',{},.T.);",
-                bound_id, loop_id
+                "{}=FACE_OUTER_BOUND('',{},{});",
+                bound_id, loop_id, sense
             )?;
         } else {
-            writeln!(self.writer, "{}=FACE_BOUND('',{},.T.);", bound_id, loop_id)?;
+            writeln!(
+                self.writer,
+                "{}=FACE_BOUND('',{},{});",
+                bound_id, loop_id, sense
+            )?;
         }
         Ok(Some(bound_id))
     }
@@ -1620,7 +1663,13 @@ impl<W: Write> StepWriter<W> {
         // Faces (ADVANCED_FACE + bounds/loops/oriented-edges).
         let mut face_map: HashMap<&Uuid, StepId> = HashMap::new();
         for (fid, face) in &snapshot.faces {
-            let step_id = self.write_advanced_face(face, &surface_map, &edge_map, &loop_map)?;
+            let step_id = self.write_advanced_face(
+                face,
+                &surface_map,
+                &edge_map,
+                &loop_map,
+                &pcurve_export.reversed_bounds,
+            )?;
             face_map.insert(fid, step_id);
         }
 
@@ -2567,6 +2616,7 @@ mod tests {
                 origin: [0.0, 0.0, 0.0],
                 axis: [0.0, 0.0, 1.0],
                 radius: 3.0,
+                ref_dir: None,
             };
             w.write_surface(&s, false, false)?;
             Ok(())
@@ -2581,6 +2631,8 @@ mod tests {
             let s = SurfaceData::Sphere {
                 center: [0.0, 0.0, 0.0],
                 radius: 2.5,
+                axis: None,
+                ref_dir: None,
             };
             w.write_surface(&s, false, false)?;
             Ok(())
@@ -2601,12 +2653,55 @@ mod tests {
                 axis: [0.0, 0.0, 1.0],
                 major_radius: 5.0,
                 minor_radius: 1.0,
+                ref_dir: None,
             };
             w.write_surface(&s, false, false)?;
             Ok(())
         });
         assert!(out.contains("TOROIDAL_SURFACE"));
         assert!(out.contains(",5,1)"));
+    }
+
+    /// The written surface's chart is the kernel's: a torus whose `u = 0`
+    /// direction is +Y is placed with +Y as its reference direction. Written
+    /// with `[1, 0, 0]` instead, every pcurve on it (computed in the kernel's
+    /// chart) came out rotated against the surface, and OpenCascade read a
+    /// blister tray's torus fillet as the whole torus (2026-12-10).
+    ///
+    /// Mutation: write `[1, 0, 0]` as the reference direction again -> RED.
+    #[test]
+    fn write_surface_torus_keeps_its_frame() {
+        let out = write_into(|w| {
+            let s = SurfaceData::Torus {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                major_radius: 5.0,
+                minor_radius: 1.0,
+                ref_dir: Some([0.0, 1.0, 0.0]),
+            };
+            w.write_surface(&s, false, false)?;
+            Ok(())
+        });
+        // `#p=AXIS2_PLACEMENT_3D('',#location,#axis,#ref_direction)`.
+        let placement = out
+            .lines()
+            .find(|l| l.contains("AXIS2_PLACEMENT_3D"))
+            .expect("a placement");
+        let refs: Vec<&str> = placement.split('#').skip(1).collect();
+        let ref_dir_id: String = refs[3].chars().take_while(char::is_ascii_digit).collect();
+        let direction = out
+            .lines()
+            .find(|l| l.starts_with(&format!("#{ref_dir_id}=")))
+            .expect("the reference direction");
+        let nums: Vec<f64> = direction
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'E' || c == 'e'))
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let v = &nums[nums.len() - 3..];
+        assert!(
+            v[0].abs() < 1e-12 && (v[1] - 1.0).abs() < 1e-12 && v[2].abs() < 1e-12,
+            "the torus is placed with its own u = 0 direction (+Y): {direction}"
+        );
     }
 
     // ─── G. Format helpers ─────────────────────────────────────────
@@ -2809,6 +2904,7 @@ mod tests {
                 apex: [0.0, 0.0, 0.0],
                 axis: [0.0, 0.0, 1.0],
                 half_angle: std::f64::consts::FRAC_PI_4,
+                ref_dir: None,
             };
             w.write_surface(&s, false, false)?;
             Ok(())

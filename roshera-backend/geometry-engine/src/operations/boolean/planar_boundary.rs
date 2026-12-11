@@ -279,7 +279,73 @@ pub(super) fn point_on_face(
             return Ok(side != PlanarSide::Outside);
         }
     }
-    is_point_in_face(model, face_id, p, tolerance)
+    if is_point_in_face(model, face_id, p, tolerance)? {
+        return Ok(true);
+    }
+    // A face is a closed set: on one of its edges is on it. The region test
+    // reads a point exactly on the rim by the last bit of rounding (a
+    // countersink's top rim read off its cone face, so the rim was never cut
+    // and the countersink vanished, 2026-12-10); the edges themselves are
+    // exact.
+    Ok(on_face_edges(model, face_id, p, tolerance))
+}
+
+/// Whether `p` lies within the plane band of an edge of face `face_id`,
+/// within the edge's own stretch of its curve.
+fn on_face_edges(model: &BRepModel, face_id: FaceId, p: &Point3, tolerance: &Tolerance) -> bool {
+    let band = tolerance.distance() * PLANE_BAND_FACTOR;
+    let Some(face) = model.faces.get(face_id) else {
+        return false;
+    };
+    for loop_id in face.all_loops() {
+        let Some(lp) = model.loops.get(loop_id) else {
+            continue;
+        };
+        for &eid in &lp.edges {
+            let Some(edge) = model.edges.get(eid) else {
+                continue;
+            };
+            let Some(curve) = model.curves.get(edge.curve_id) else {
+                continue;
+            };
+            let (lo, hi) = curve.bounding_box();
+            let outside_box = p.x < lo.x - band
+                || p.y < lo.y - band
+                || p.z < lo.z - band
+                || p.x > hi.x + band
+                || p.y > hi.y + band
+                || p.z > hi.z + band;
+            if outside_box {
+                continue;
+            }
+            let (s0, s1) = (
+                edge.param_range.start.min(edge.param_range.end),
+                edge.param_range.start.max(edge.param_range.end),
+            );
+            let slack = (s1 - s0).abs() * 1e-9;
+            // A closed carrier's feet may come back one period off the
+            // edge's stretch.
+            let full = curve.parameter_range();
+            let period = match (curve.point_at(full.start), curve.point_at(full.end)) {
+                (Ok(a), Ok(b)) if (a - b).magnitude() <= tolerance.distance() => {
+                    Some(full.end - full.start)
+                }
+                _ => None,
+            };
+            let in_stretch = |t: f64| {
+                let within = |t: f64| t >= s0 - slack && t <= s1 + slack;
+                within(t) || period.is_some_and(|w| within(t + w) || within(t - w))
+            };
+            if curve
+                .project_point(p, *tolerance)
+                .into_iter()
+                .any(|(t, q)| (q - *p).magnitude() <= band && in_stretch(t))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The edges of `loop_id` in walk order with the direction each is walked,

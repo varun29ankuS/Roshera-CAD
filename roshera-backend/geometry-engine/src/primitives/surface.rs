@@ -3431,10 +3431,19 @@ impl Surface for Cone {
     }
 
     fn closest_point(&self, point: &Point3, _tolerance: Tolerance) -> MathResult<(f64, f64)> {
-        // Project to axis to find approximate v
+        // The perpendicular foot on the generator in the point's axial
+        // half-plane. With h the point's axial and r its radial distance
+        // from the apex, the generator runs at the half-angle a: the foot
+        // lies s = h·cos a + r·sin a along it (the apex when s < 0), at axial
+        // v = s·cos a. A point ON the cone (r = h·tan a) gives v = h, as the
+        // axial projection this replaces did; off it, the axial projection
+        // was not the nearest point (10 away instead of 7.07 for (10, 0, 0)
+        // on a 45-degree cone), which every Newton/projection search reads.
         let to_point = *point - self.apex;
-        let v = to_point.dot(&self.axis).max(0.0);
-
+        let h = to_point.dot(&self.axis);
+        let r = (to_point - self.axis * h).magnitude();
+        let (sin_a, cos_a) = self.half_angle.sin_cos();
+        let v = ((h * cos_a + r * sin_a) * cos_a).max(0.0);
         // Clamp v if finite
         let v = if let Some(limits) = self.height_limits {
             v.max(limits[0]).min(limits[1])
@@ -6927,6 +6936,29 @@ mod tests {
         let (k1, k2) = ff.principal_curvatures().unwrap();
         assert!((k1.abs() - 1.0 / r).abs() < 1e-9);
         assert!((k2.abs() - 1.0 / r).abs() < 1e-9);
+    }
+
+    /// A cone's closest point is the perpendicular foot on the generator in
+    /// the point's axial half-plane, not the point's axial projection: for a
+    /// 45-degree cone with apex at the origin, (10, 0, 0) is nearest to
+    /// (5, 0, 5), 7.07 away -- the axial projection gave the apex, 10 away.
+    /// A point ON the cone maps to itself either way.
+    #[test]
+    fn cone_closest_point_is_the_perpendicular_foot() {
+        let cone = Cone::new(Point3::ZERO, Vector3::Z, std::f64::consts::FRAC_PI_4).expect("cone");
+        let tol = Tolerance::default();
+        let p = Point3::new(10.0, 0.0, 0.0);
+        let (u, v) = cone.closest_point(&p, tol).expect("foot");
+        let foot = cone.point_at(u, v).expect("point");
+        assert!(
+            (foot.distance(&p) - 50.0_f64.sqrt()).abs() < 1e-9,
+            "foot {foot:?} is {} away, the nearest point is sqrt(50) away",
+            foot.distance(&p)
+        );
+        // On the surface: unchanged.
+        let on = cone.point_at(1.0, 3.0).expect("point");
+        let (u, v) = cone.closest_point(&on, tol).expect("foot");
+        assert!(cone.point_at(u, v).expect("point").distance(&on) < 1e-12);
     }
 
     #[test]

@@ -209,6 +209,47 @@ pub(super) fn weld_imprint_residual_vertices(
     }
     let radius_sq = radius * radius;
 
+    // The residual this pass absorbs lies between the ends of CUT curves this
+    // boolean fitted. A piece of an operand's OWN edge -- an edge on the same
+    // carrier curve as an edge of its fragment's original face -- is real
+    // material boundary however short: its two ends are never welded, so it
+    // is never dropped. (The blister tray's dome rims were cut 0.054 and
+    // 0.039 from their seam vertices; the gap-jump band took those real
+    // pieces for residue and welded the section's corners onto the seams.)
+    let operand_pieces: HashSet<(VertexId, VertexId)> = {
+        let mut original_curves: HashSet<CurveId> = HashSet::new();
+        for face in faces.iter() {
+            let Some(original) = model.faces.get(face.original_face) else {
+                continue;
+            };
+            for loop_id in original.all_loops() {
+                if let Some(lp) = model.loops.get(loop_id) {
+                    for &eid in &lp.edges {
+                        if let Some(e) = model.edges.get(eid) {
+                            original_curves.insert(e.curve_id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut pairs = HashSet::new();
+        for face in faces.iter() {
+            for &(eid, _) in face
+                .boundary_edges
+                .iter()
+                .chain(face.inner_loops.iter().flatten())
+            {
+                if let Some(e) = model.edges.get(eid) {
+                    if e.start_vertex != e.end_vertex && original_curves.contains(&e.curve_id) {
+                        let (a, b) = (e.start_vertex, e.end_vertex);
+                        pairs.insert((a.min(b), a.max(b)));
+                    }
+                }
+            }
+        }
+        pairs
+    };
+
     // Single-linkage union-find over the residual band.
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut Vec<usize>, mut x: usize) -> usize {
@@ -221,6 +262,10 @@ pub(super) fn weld_imprint_residual_vertices(
     let mut linked = false;
     for i in 0..n {
         for j in (i + 1)..n {
+            let (a, b) = (verts[i].0, verts[j].0);
+            if operand_pieces.contains(&(a.min(b), a.max(b))) {
+                continue;
+            }
             if (verts[i].1 - verts[j].1).magnitude_squared() <= radius_sq {
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri != rj {
@@ -232,6 +277,22 @@ pub(super) fn weld_imprint_residual_vertices(
     }
     if !linked {
         return;
+    }
+    // A cluster that reached both ends of an operand piece through a third
+    // vertex would still weld it away: such a cluster is not welded at all.
+    let index_of: HashMap<VertexId, usize> = verts
+        .iter()
+        .enumerate()
+        .map(|(i, &(v, _))| (v, i))
+        .collect();
+    let mut spoiled: HashSet<usize> = HashSet::new();
+    for &(a, b) in &operand_pieces {
+        if let (Some(&ia), Some(&ib)) = (index_of.get(&a), index_of.get(&b)) {
+            let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
+            if ra == rb {
+                spoiled.insert(ra);
+            }
+        }
     }
 
     // Canonical VertexId per cluster: the smallest id in the cluster (stable and
@@ -247,6 +308,9 @@ pub(super) fn weld_imprint_residual_vertices(
     let mut canon: HashMap<VertexId, VertexId> = HashMap::new();
     for i in 0..n {
         let r = find(&mut parent, i);
+        if spoiled.contains(&r) {
+            continue;
+        }
         if let Some(&cv) = cluster_min.get(&r) {
             canon.insert(verts[i].0, cv);
         }

@@ -1670,12 +1670,16 @@ impl NurbsCurve {
             return Ok(self.clone());
         }
 
-        // Stage 1: trim the right end by splitting at hi (unless hi == u_max).
-        let stage1 = if (hi - u_max).abs() < 1e-12 {
-            self.clone()
-        } else {
-            self.split(hi)?.0
-        };
+        // Running to the end: one split at lo, in the curve's own parameters.
+        // (The curve kept whole here is NOT re-normalised, so lo must not be
+        // mapped as if it ran 0..1: on a STEP B-spline over 0..4 the stretch
+        // [0.5, 4] began at the point of 0.125.)
+        if (hi - u_max).abs() < 1e-12 {
+            return Ok(self.split(lo)?.1);
+        }
+
+        // Stage 1: trim the right end by splitting at hi.
+        let stage1 = self.split(hi)?.0;
 
         if (lo - u_min).abs() < 1e-12 {
             return Ok(stage1);
@@ -1787,19 +1791,14 @@ impl NurbsCurve {
     /// seed now converge.
     pub fn closest_point(&self, point: &Point3, tolerance_distance: f64) -> (f64, Point3) {
         let (u_min, u_max) = self.parameter_bounds();
-        const N_SAMPLES: usize = 20;
-        let mut best_u = u_min;
-        let mut best_dist_sq = f64::INFINITY;
-
-        for i in 0..=N_SAMPLES {
-            let u = u_min + (u_max - u_min) * (i as f64 / N_SAMPLES as f64);
-            let p = self.evaluate(u).point;
-            let d2 = p.distance_squared(point);
-            if d2 < best_dist_sq {
-                best_dist_sq = d2;
-                best_u = u;
-            }
-        }
+        const N_SAMPLES: usize = 32;
+        let us: Vec<f64> = (0..=N_SAMPLES)
+            .map(|i| u_min + (u_max - u_min) * (i as f64 / N_SAMPLES as f64))
+            .collect();
+        let d2: Vec<f64> = us
+            .iter()
+            .map(|&u| self.evaluate(u).point.distance_squared(point))
+            .collect();
 
         // f(u) = (C(u) - P) · C'(u)
         // f'(u) = |C'(u)|² + (C(u) - P) · C''(u)
@@ -1814,17 +1813,50 @@ impl NurbsCurve {
             let c2 = ders.derivative2.unwrap_or(Vector3::ZERO);
             c1.magnitude_squared() + (ders.point - *point).dot(&c2)
         };
-        let u = crate::math::bisection::newton_with_bisection_fallback(
-            f,
-            df,
-            best_u,
-            u_min,
-            u_max,
-            tolerance_distance,
-            20,
-        );
-        let closest = self.evaluate(u).point;
-        (u, closest)
+        // Each local minimum of the sampled distance is polished inside ITS
+        // OWN bracket (the samples either side). Bracketed by the whole
+        // domain, the bisection fallback could settle on another root of f --
+        // a distance maximum, or the far side of a closed curve whose target
+        // sits next to the seam (2026-12-10: a dome rim's T-junction 0.039
+        // from its seam was never taken).
+        let mut best: Option<(f64, f64, Point3)> = None;
+        for i in 0..=N_SAMPLES {
+            let left = if i == 0 { f64::INFINITY } else { d2[i - 1] };
+            let right = if i == N_SAMPLES {
+                f64::INFINITY
+            } else {
+                d2[i + 1]
+            };
+            if !(d2[i] <= left && d2[i] <= right) {
+                continue;
+            }
+            let lo = us[i.saturating_sub(1)];
+            let hi = us[(i + 1).min(N_SAMPLES)];
+            let u = crate::math::bisection::newton_with_bisection_fallback(
+                &f,
+                &df,
+                us[i],
+                lo,
+                hi,
+                tolerance_distance,
+                20,
+            );
+            let q = self.evaluate(u).point;
+            let dist = q.distance_squared(point);
+            // The polished point, or the sample itself if polishing lost.
+            let (u, q, dist) = if dist <= d2[i] {
+                (u, q, dist)
+            } else {
+                (us[i], self.evaluate(us[i]).point, d2[i])
+            };
+            if best.map_or(true, |(bd, _, _)| dist < bd) {
+                best = Some((dist, u, q));
+            }
+        }
+        match best {
+            Some((_, u, q)) => (u, q),
+            None => (u_min, self.evaluate(u_min).point),
+        }
     }
 }
 

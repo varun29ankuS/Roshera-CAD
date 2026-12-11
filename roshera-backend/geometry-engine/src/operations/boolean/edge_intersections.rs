@@ -78,7 +78,16 @@ pub(in crate::operations) fn compute_edge_intersections(
             // half-imprinted face arrangement. `find_curve_curve_intersections`
             // returns every local minimum below tolerance, so the split-op
             // loop below produces one T-junction per crossing per edge.
-            let hits = find_curve_curve_intersections(curve_a, curve_b, tolerance)?;
+            // The EDGES cross, not their carriers: a sub-edge of a split
+            // boundary shares its carrier with its neighbours, and a hit on a
+            // neighbour's stretch is not a crossing of this edge.
+            let hits = find_edge_crossings(
+                curve_a,
+                (edge_a.param_range.start, edge_a.param_range.end),
+                curve_b,
+                (edge_b.param_range.start, edge_b.param_range.end),
+                tolerance,
+            )?;
             let hit_params_b: Vec<f64> = hits.iter().map(|&(_, t_b, _)| t_b).collect();
             for (t_a, t_b, dist) in hits {
                 // Skip TANGENTIAL contacts. Where two curves touch but do not
@@ -160,14 +169,22 @@ pub(in crate::operations) fn compute_edge_intersections(
                 .map(|c| c.type_name() == "NURBS")
                 .unwrap_or(false)
         };
+        // Terminal = at either end of the EDGE's own parameter range (a
+        // carrier's native parameters need not run 0..1: STEP B-splines
+        // carry their knot values, and a sub-edge covers part of its carrier).
         let terminal_vertex = |eid: EdgeId, t: f64| -> Option<VertexId> {
             if !edge_curve_is_freeform(eid) {
                 return None;
             }
             let edge = model.edges.get(eid)?;
-            let v = if t <= TERMINAL_EPS {
+            let span = edge.param_range.end - edge.param_range.start;
+            if span.abs() < 1e-15 {
+                return None;
+            }
+            let local = (t - edge.param_range.start) / span;
+            let v = if local <= TERMINAL_EPS {
                 edge.start_vertex
-            } else if t >= 1.0 - TERMINAL_EPS {
+            } else if local >= 1.0 - TERMINAL_EPS {
                 edge.end_vertex
             } else {
                 return None;
@@ -193,6 +210,13 @@ pub(in crate::operations) fn compute_edge_intersections(
             ),
         };
 
+        if pipeline_trace_enabled() {
+            eprintln!(
+                "[bool]     edge-hit e{eid_a} t={t_a:.6} x e{eid_b} t={t_b:.6} at ({:.4},{:.4},{:.4}) \
+                 dist={dist:.2e} terminals=({a_terminal:?},{b_terminal:?}) -> v{vid}",
+                point.x, point.y, point.z
+            );
+        }
         // Record split ops. A terminal edge in a one-sided T-junction is not
         // split (it already ends at `vid`); every other edge splits at its
         // parameter against `vid`.
@@ -433,14 +457,35 @@ pub(super) fn find_curve_curve_intersections(
     curve_b: &dyn Curve,
     tolerance: &Tolerance,
 ) -> OperationResult<Vec<(f64, f64, f64)>> {
+    let (ra, rb) = (curve_a.parameter_range(), curve_b.parameter_range());
+    find_edge_crossings(
+        curve_a,
+        (ra.start, ra.end),
+        curve_b,
+        (rb.start, rb.end),
+        tolerance,
+    )
+}
+
+/// [`find_curve_curve_intersections`] over the stretch `range_a` of `curve_a`
+/// and `range_b` of `curve_b` (native parameters, as an edge's
+/// `param_range`): only crossings inside both stretches are returned.
+pub(super) fn find_edge_crossings(
+    curve_a: &dyn Curve,
+    range_a: (f64, f64),
+    curve_b: &dyn Curve,
+    range_b: (f64, f64),
+    tolerance: &Tolerance,
+) -> OperationResult<Vec<(f64, f64, f64)>> {
     const N: usize = 24;
 
-    // The search runs in NORMALISED parameters s in [0, 1] on each curve and
-    // returns each curve's OWN parameters. A Line, Arc or NURBS is natively
-    // [0, 1], but an Ellipse runs over [0, 2pi] in radians (review finding
-    // #1); the split loop maps a hit through the edge's native param_range.
-    let na = NormalisedCurve::new(curve_a);
-    let nb = NormalisedCurve::new(curve_b);
+    // The search runs in NORMALISED parameters s in [0, 1] over each stretch
+    // and returns each curve's OWN parameters. A Line, Arc or NURBS is
+    // natively [0, 1], but an Ellipse runs over [0, 2pi] in radians (review
+    // finding #1) and a STEP B-spline over its knot values; the split loop
+    // maps a hit through the edge's native param_range.
+    let na = NormalisedCurve::over(curve_a, range_a);
+    let nb = NormalisedCurve::over(curve_b, range_b);
 
     // Pre-evaluate curve points at every parameter on the grid axes so
     // the (N+1)² distance grid is a single subtract+magnitude per cell.
@@ -652,6 +697,44 @@ pub(super) fn find_curve_curve_intersections(
     // of skew lines that miss by 1 µm with a 1 nm tolerance) drop out.
     let global_tol = tolerance.distance();
     refined.retain(|&(_, _, d)| d < global_tol);
+    // Only crossings ON BOTH STRETCHES. The end-point polish and the
+    // shallow-crossing scan project onto a curve's whole carrier, so a hit
+    // can come back outside the stretch searched: a cut starting on a closed
+    // rim's carrier past a sub-edge's end read as that sub-edge's end vertex,
+    // 9 mm away (the blister floor's hole, 2026-12-10). Judged in 3D: a hit
+    // off a stretch is moved to the stretch's end and kept only when the two
+    // curves still meet there within the distance tolerance -- a terminal
+    // incidence a fit residual past the end (a NURBS barrel's cut arc ending
+    // on a cap line, s = 1.000009) is real; one past the end by a whole
+    // stretch is not.
+    refined.retain_mut(|hit| {
+        let (sa, sb) = (hit.0.clamp(0.0, 1.0), hit.1.clamp(0.0, 1.0));
+        if (sa, sb) == (hit.0, hit.1) {
+            return true;
+        }
+        let meets = match (na.point_at(sa), nb.point_at(sb)) {
+            (Ok(pa), Ok(pb)) => {
+                let d = (pa - pb).magnitude();
+                (d < global_tol).then_some(d)
+            }
+            _ => None,
+        };
+        match meets {
+            Some(d) => {
+                *hit = (sa, sb, d);
+                true
+            }
+            None => {
+                if super::pipeline_trace_enabled() {
+                    eprintln!(
+                        "[bool]     crossing off the searched stretches dropped: s_a={:.6} s_b={:.6}",
+                        hit.0, hit.1
+                    );
+                }
+                false
+            }
+        }
+    });
 
     // Dedup in parameter space. Two adjacent seeds frequently converge
     // to the same minimum; without dedup the split-op loop would emit
@@ -859,10 +942,10 @@ const SHALLOW_SIN: f64 = 1e-2;
 /// The largest side-probe step, as a fraction of the curve's parameter range.
 const SIDE_PROBE_FRACTION: f64 = 1e-2;
 
-/// A curve read through NORMALISED parameters `s` in `[0, 1]` over its own
-/// `parameter_range()`. The crossing search's grid, step and terminal snapping
-/// are written in `[0, 1]`, which is a Line's, Arc's or NURBS's own domain but
-/// only the first radian of an Ellipse's `[0, 2pi]`.
+/// A stretch of a curve read through NORMALISED parameters `s` in `[0, 1]`.
+/// The crossing search's grid, step and terminal snapping are written in
+/// `[0, 1]`, which is a Line's, Arc's or NURBS's own domain but only the first
+/// radian of an Ellipse's `[0, 2pi]`, and only part of a sub-edge's carrier.
 struct NormalisedCurve<'c> {
     curve: &'c dyn Curve,
     start: f64,
@@ -870,12 +953,12 @@ struct NormalisedCurve<'c> {
 }
 
 impl<'c> NormalisedCurve<'c> {
-    fn new(curve: &'c dyn Curve) -> Self {
-        let range = curve.parameter_range();
+    /// The stretch `(start, end)` of `curve`, in its native parameters.
+    fn over(curve: &'c dyn Curve, (start, end): (f64, f64)) -> Self {
         Self {
             curve,
-            start: range.start,
-            span: range.end - range.start,
+            start,
+            span: end - start,
         }
     }
 
@@ -906,12 +989,18 @@ impl<'c> NormalisedCurve<'c> {
             .collect()
     }
 
-    /// The period in normalised units, for a periodic curve.
+    /// The period in normalised units, for a stretch that covers a whole
+    /// period of a periodic curve (its two ends are then one point). A
+    /// shorter stretch has distinct ends and no wrap.
     fn period(&self) -> Option<f64> {
         if !self.curve.is_periodic() || self.span.abs() <= 0.0 {
             return None;
         }
-        self.curve.period().map(|p| p / self.span.abs())
+        let p = self.curve.period()?;
+        if self.span.abs() < p * (1.0 - 1e-12) {
+            return None;
+        }
+        Some(p / self.span.abs())
     }
 }
 

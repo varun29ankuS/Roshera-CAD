@@ -307,14 +307,23 @@ fn the_conforming_stitch_emits_the_pinned_mesh() {
     .expect("a 1 mm -> 2 mm blend on a cube edge applies");
     let blend = faces[0];
 
+    // 169 / 233 -> 167 / 167 (2026-12-10): `NurbsCurve::fit_to_points`
+    // interpolates its points instead of taking them as control points. The
+    // blend's rails -- the contact lines of a linearly varying radius on a
+    // straight cube edge -- are straight lines, and now fit as straight: the
+    // edge sampler's collinearity probe gives each rail its two end samples
+    // (three before), and the finer chord no longer adds rows to follow a
+    // bow the old fit invented. Along the edge the surface is ruled, so the
+    // cap arcs (17 and 32 samples at both chords) carry all its curvature.
+    // Closure, soundness and the closed-form volume (the tests above) hold.
     assert_eq!(
         face_triangles(&model, solid, blend, GATE_CHORD),
-        169,
+        167,
         "blend face triangle count at the gate chord changed"
     );
     assert_eq!(
         face_triangles(&model, solid, blend, DISPLAY_CHORD),
-        233,
+        167,
         "blend face triangle count at the display chord changed"
     );
 
