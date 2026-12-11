@@ -2696,6 +2696,34 @@ impl BRepModel {
         *self.allocation_mark.lock() = self.allocation_cursor();
     }
 
+    /// Restart every topology store's numbering at zero -- what
+    /// `clear_geometry` did before document-stable ids. For replaying a clear
+    /// recorded under that rule ONLY: the model that recorded the steps after
+    /// it numbered them from zero, so the replay must too. Refuses (returns
+    /// `false`, changing nothing) while any vertex, edge, loop, face, shell or
+    /// solid is live: numbering restarted under live entities would hand out
+    /// their ids again.
+    pub fn restart_allocation_after_legacy_clear(&mut self) -> bool {
+        if !(self.vertices.is_empty()
+            && self.edges.is_empty()
+            && self.loops.is_empty()
+            && self.faces.is_empty()
+            && self.shells.is_empty()
+            && self.solids.is_empty())
+        {
+            return false;
+        }
+        let tol = self.tolerance;
+        self.vertices = VertexStore::with_capacity_and_tolerance(64, tol.distance());
+        self.edges = EdgeStore::default();
+        self.loops = LoopStore::default();
+        self.faces = FaceStore::default();
+        self.shells = ShellStore::default();
+        self.solids = SolidStore::default();
+        *self.allocation_mark.lock() = self.allocation_cursor();
+        true
+    }
+
     /// Stamp `operation` with the cursor it started at (this model's last
     /// allocation boundary) and the one it ends at (now), and make now the
     /// boundary. `record_operation` calls this for every record it forwards;

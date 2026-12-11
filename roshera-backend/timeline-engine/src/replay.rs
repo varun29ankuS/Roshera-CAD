@@ -837,6 +837,12 @@ pub fn apply_event(
         ))),
     };
     model.set_event_key(None);
+    // A clear recorded before document-stable ids: its recording model
+    // restarted every counter at zero there, and the steps after it recorded
+    // ids from zero. (A stamped clear kept its counters; its facet says so.)
+    if result.is_ok() && allocation.is_none() && is_clear_geometry(event) {
+        model.restart_allocation_after_legacy_clear();
+    }
     if let Some(facet) = allocation {
         // Re-allocated exactly: started at the recorded start and ended at
         // the recorded end. Otherwise its recorded ranges may name other
@@ -859,6 +865,11 @@ pub fn apply_event(
         }
     }
     result
+}
+
+/// Whether `event` is a recorded `clear_geometry`.
+fn is_clear_geometry(event: &TimelineEvent) -> bool {
+    matches!(&event.operation, Operation::Generic { command_type, .. } if command_type == "clear_geometry")
 }
 
 /// The [`AllocationFacet`] a step recorded, if it carries one (every step
@@ -3790,6 +3801,55 @@ mod tests {
             outputs: Default::default(),
             metadata: EventMetadata::default(),
         }
+    }
+
+    fn mk_box(seq: u64, edge: f64, output: u64) -> TimelineEvent {
+        let mut e = mk_event(
+            "create_box_3d",
+            serde_json::json!({
+                "params": { "Create3D": {
+                    "primitive_type": "box",
+                    "parameters": { "width": edge, "height": edge, "depth": edge },
+                    "timestamp": 0
+                }},
+                "inputs": [], "outputs": [format!("solid:{output}")]
+            }),
+        );
+        e.sequence_number = seq;
+        e
+    }
+
+    /// A clear recorded BEFORE document-stable ids (no allocation cursor) was
+    /// made by a model that restarted its numbering at zero there, so every
+    /// step after it recorded ids from zero. Replaying it must restart the
+    /// numbering too: kept counters hand the next box solid 1 and face 6,
+    /// and a later step naming solid 0 or face 0..5 binds nothing (the stored
+    /// 569-step document quarantined at step 465, "solid_id=33 not found",
+    /// after its third clear; 2026-12-11).
+    ///
+    /// Mutation: replay every clear with kept counters -> RED.
+    #[test]
+    fn a_legacy_clear_restarts_the_numbering_as_its_recording_model_did() {
+        let first = mk_box(0, 10.0, 0);
+        let mut delete = mk_event(
+            "delete_solid",
+            serde_json::json!({ "params": { "solid_id": 0 }, "inputs": ["solid:0"], "outputs": [] }),
+        );
+        delete.sequence_number = 1;
+        let mut clear = mk_event("clear_geometry", serde_json::json!({ "params": {} }));
+        clear.sequence_number = 2;
+        let second = mk_box(3, 4.0, 0);
+
+        let mut m = BRepModel::new();
+        let outcome = rebuild_model_from_events(&mut m, &[first, delete, clear, second]);
+        assert_eq!(outcome.events_skipped, 0, "{:?}", outcome.first_failure);
+        let solids: Vec<u32> = m.solids.iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            solids,
+            vec![0],
+            "the box after the clear is solid 0, as recorded"
+        );
+        assert!(m.faces.get(0).is_some(), "and owns face 0 again");
     }
 
     /// DURABILITY Slice 1.2 anti-silent-no-op pin (item 4): a legacy
