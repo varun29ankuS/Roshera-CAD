@@ -207,13 +207,32 @@ function Remove-TestModules([string]$txt) {
     return $sb.ToString()
 }
 
+# Only files git would commit are source: tracked files plus untracked files
+# that are not ignored (a new file about to be committed counts). A git-ignored
+# local scratch copy is not: a copied test file under the ignored
+# roshera-eval/drawing-bench-snapshots/ "consumed" export-engine's
+# import_step_content, so the gate's verdict depended on the machine it ran on
+# (RATCHET_VIOLATION here, clean on a fresh checkout -- 2026-12-11).
+$gitFiles = & git -C $RepoRoot ls-files --cached --others --exclude-standard 2>$null
+if ($LASTEXITCODE -ne 0 -or $null -eq $gitFiles) {
+    Write-Host ""
+    Write-Host "SCAN_REFUSED -- 'git ls-files' failed in $RepoRoot; the gate will not guess which files are source." -ForegroundColor Red
+    exit 4
+}
+$SourceSet = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($rel in $gitFiles) {
+    $full = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $rel))
+    [void]$SourceSet.Add($full.ToLowerInvariant())
+}
+
 function Get-SourceFiles([string]$root, [string[]]$extensions) {
     if (-not (Test-Path $root)) { return @() }
     return Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object {
             ($extensions -contains $_.Extension.ToLower()) -and
             (-not $SkipDirSeg.IsMatch($_.FullName)) -and
-            (-not (Test-IsTestFile $_.FullName))
+            (-not (Test-IsTestFile $_.FullName)) -and
+            $SourceSet.Contains($_.FullName.ToLowerInvariant())
         }
 }
 
