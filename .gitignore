@@ -35,6 +35,8 @@ checkpoints/
 .env
 .env.*
 !.env.example
+# The desktop app's UI build settings: empty server addresses, no secrets
+!roshera-app/.env.desktop
 
 # IDE & OS
 .vscode/
