@@ -21,6 +21,7 @@ mod lone_cylinder;
 mod membership_curved_boundary;
 mod membership_ray;
 mod merge_pass;
+mod notched_disc;
 mod planar_boundary;
 mod proptests;
 mod recording;

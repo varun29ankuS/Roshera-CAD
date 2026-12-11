@@ -88,8 +88,18 @@ fn trim_line_to_faces(
         on_b = by_membership(face_b, face_a, &on_a);
     }
     let pieces = match (on_a, on_b) {
-        // Neither face trims it: pass it through unchanged.
-        (None, None) => return vec![curve],
+        // Neither face is planar (the generator two cylinders on parallel
+        // axes share). The curved splitters take it UNBROKEN and find its
+        // exact crossings with each face's rims themselves, so a line on
+        // both faces passes through whole; one that lies off either face is
+        // no cut of this pair and is dropped.
+        (None, None) => {
+            return if curved_line_meets_both(line, face_a, face_b, model, tolerance) {
+                vec![curve]
+            } else {
+                Vec::new()
+            }
+        }
         // One face trims it, the other (a curved wall) cannot. The cut is
         // imprinted on BOTH, and the curved face's splitters expect each
         // generator as one unbroken span: a generator broken where the
@@ -146,6 +156,109 @@ fn trim_line_to_faces(
             }
         })
         .collect()
+}
+
+/// Whether a line lies on BOTH of two curved faces somewhere (the generator
+/// two cylinders on parallel axes share).
+///
+/// Neither face trims such a line in closed form, and it runs the whole
+/// crossing of the two unbounded carriers (+-1000 mm). Passed on when it
+/// lies OFF one face, it was imprinted on the other as a cut: an R18 notch's
+/// wall took the generators where it crosses an R94 disc's surface beyond
+/// the disc's flats, and the sliver between them came back as a phantom
+/// inward shell (-4218.67 mm^3), refusing the cut -- a stored history
+/// quarantined at that step on every boot (2026-12-11).
+///
+/// The line is narrowed to both faces' boxes (so the membership samples are
+/// dense over the faces, not spread over the carriers' 2 m), and each face
+/// admits its stretches by membership. Only the yes/no is used: the curved
+/// splitters bound the line themselves, exactly, at each face's rims; ends
+/// taken from membership land a few 1e-13 inside a rim and break the shared
+/// edges (rim-grazing bores scallop a disc: unsound from the second bore).
+/// A face whose extent cannot be read answers yes, the old pass-through.
+fn curved_line_meets_both(
+    line: &crate::primitives::curve::Line,
+    face_a: FaceId,
+    face_b: FaceId,
+    model: &BRepModel,
+    tolerance: &Tolerance,
+) -> bool {
+    let (Some(box_a), Some(box_b)) = (
+        face_extent_box(model, face_a),
+        face_extent_box(model, face_b),
+    ) else {
+        return true;
+    };
+    let pad = tolerance.distance().max(1e-9) * 100.0;
+    let (Some((lo_a, hi_a)), Some((lo_b, hi_b))) = (
+        line_range_in_box(line, &box_a, pad),
+        line_range_in_box(line, &box_b, pad),
+    ) else {
+        return false;
+    };
+    let (lo, hi) = (lo_a.max(lo_b), hi_a.min(hi_b));
+    if hi <= lo {
+        return false;
+    }
+    let on_a = membership_stretches(line, lo, hi, false, face_a, face_b, model, tolerance);
+    let on_b = membership_stretches(line, lo, hi, false, face_b, face_a, model, tolerance);
+    !intersect_intervals(&on_a, &on_b).is_empty()
+}
+
+/// The box holding a face: its sampled box joined with the whole box of
+/// every boundary edge's curve (a rim circle's full disc), as the broad
+/// phase boxes a face whose surface sampling under-covers it.
+fn face_extent_box(model: &BRepModel, face_id: FaceId) -> Option<BBox> {
+    let face = model.faces.get(face_id)?;
+    let mut bb = face.bbox(&model.loops, &model.edges, &model.vertices, &model.surfaces);
+    for loop_id in face.all_loops() {
+        let Some(lp) = model.loops.get(loop_id) else {
+            continue;
+        };
+        for &eid in &lp.edges {
+            let Some(curve) = model
+                .edges
+                .get(eid)
+                .and_then(|edge| model.curves.get(edge.curve_id))
+            else {
+                continue;
+            };
+            let (lo, hi) = curve.bounding_box();
+            let cbb = BBox::new_validated(lo, hi);
+            bb = Some(match bb {
+                Some(existing) => existing.union(&cbb),
+                None => cbb,
+            });
+        }
+    }
+    bb
+}
+
+/// The parameters `[t0, t1]` within `[0, 1]` where the line from its start
+/// to its end runs inside `bbox` grown by `pad`; `None` when it misses it.
+fn line_range_in_box(
+    line: &crate::primitives::curve::Line,
+    bbox: &BBox,
+    pad: f64,
+) -> Option<(f64, f64)> {
+    let d = line.end - line.start;
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for (s, dir, min, max) in [
+        (line.start.x, d.x, bbox.min.x - pad, bbox.max.x + pad),
+        (line.start.y, d.y, bbox.min.y - pad, bbox.max.y + pad),
+        (line.start.z, d.z, bbox.min.z - pad, bbox.max.z + pad),
+    ] {
+        if dir.abs() <= f64::EPSILON * (1.0 + s.abs()) {
+            if s < min || s > max {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((min - s) / dir, (max - s) / dir);
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// The common part of two sorted, disjoint interval lists.
