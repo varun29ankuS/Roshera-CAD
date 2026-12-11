@@ -120,6 +120,9 @@ mod sketch;
 #[cfg(test)]
 mod state_model_gate_tests;
 mod transactions;
+mod ui_shell;
+#[cfg(test)]
+mod ui_shell_tests;
 #[cfg(test)]
 mod unsound_base_gate_tests;
 #[cfg(test)]
@@ -10281,6 +10284,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let app = build_router(state);
+    // The installed app's UI from this same origin, when `ROSHERA_UI_DIST`
+    // names a built UI folder (see `ui_shell`). A folder without an
+    // index.html refuses the boot.
+    let app = match ui_shell::UiDist::from_env()? {
+        Some(ui) => {
+            tracing::info!("serving the UI from {}", ui.root().display());
+            ui_shell::serve_with_ui(app, &ui)
+        }
+        None => app,
+    };
 
     // Start server. `SERVER_PORT` runs a second instance beside the usual one
     // (a debug build checked against a live release server); unset, 8081 as
