@@ -82,9 +82,11 @@
   --sidebar-ring: oklch(0.55 0.17 260);
   --sidebar: oklch(0.973 0.002 106);
 
-  /* CAD-specific tokens — fine graph-paper grid in navy on cream. */
-  --cad-grid: oklch(0.24 0.008 250 / 0.07);
-  --cad-grid-section: oklch(0.24 0.008 250 / 0.14);
+  /* CAD-specific tokens — a quiet grid, drawn opaque: minor lines about
+     -26 and major about -52 under the viewport background, as SolidCraft's
+     light grid sits under its own (measured 2026-12-12). */
+  --cad-grid: rgb(210 212 216);
+  --cad-grid-section: rgb(184 187 192);
   --cad-tick: oklch(0.24 0.008 250 / 0.8);
   --cad-selected: oklch(0.78 0.16 75);   /* warm yellow — single accent */
   --cad-hovered: oklch(0.55 0.17 260);
@@ -161,9 +163,11 @@
   --sidebar-ring: oklch(0.70 0.13 260);
   --sidebar: oklch(0.235 0.008 265);
 
-  /* CAD-specific tokens — fine white graph-paper grid on navy. */
-  --cad-grid: oklch(1 0 0 / 0.05);
-  --cad-grid-section: oklch(1 0 0 / 0.11);
+  /* CAD-specific tokens — a quiet grid, drawn opaque: minor lines +13 and
+     major +27 over the viewport background (rgb 40 43 48), as SolidCraft's
+     dark grid sits over its own (measured 2026-12-12). */
+  --cad-grid: rgb(53 56 61);
+  --cad-grid-section: rgb(67 70 75);
   --cad-tick: oklch(1 0 0 / 0.8);
   --cad-selected: oklch(0.80 0.15 75);
   --cad-hovered: oklch(0.70 0.13 260);

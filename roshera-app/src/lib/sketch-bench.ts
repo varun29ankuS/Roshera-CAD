@@ -942,6 +942,36 @@ export function sketchCentroid(s: CSketchSummary): Vec2 | null {
   return [pts.reduce((t, p) => t + p.x, 0) / pts.length, pts.reduce((t, p) => t + p.y, 0) / pts.length]
 }
 
+/** Where a constraint's mark sits (`anchorOf`) and which way is out from
+ *  its curve: along a line (`along`), or out from a round's `centre`. */
+export function markFrame(entities: EntityRef[], s: CSketchSummary): { at: Vec2; along: Vec2 | null; centre: Vec2 | null } | null {
+  const at = anchorOf(entities, s)
+  if (!at) return null
+  for (const r of entities) {
+    const id = idOf(r)
+    switch (kindOf(r)) {
+      case 'Line': {
+        const g = segOf(s, id)
+        if (g) return { at, along: [g[1][0] - g[0][0], g[1][1] - g[0][1]], centre: null }
+        break
+      }
+      case 'Circle': {
+        const c = s.circles.find((x) => x.id === id)
+        if (c) return { at, along: null, centre: [c.cx, c.cy] }
+        break
+      }
+      case 'Arc': {
+        const a = (s.arcs ?? []).find((x) => x.id === id)
+        if (a) return { at, along: null, centre: [a.cx, a.cy] }
+        break
+      }
+      default:
+        break
+    }
+  }
+  return { at, along: null, centre: null }
+}
+
 /** Where a constraint's glyph or a dimension's value sits: the middle of
  *  its first curve, else its first point. */
 export function anchorOf(entities: EntityRef[], s: CSketchSummary): Vec2 | null {

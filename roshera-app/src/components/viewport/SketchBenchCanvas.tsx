@@ -21,6 +21,7 @@ import {
   crossings,
   dimensionGeometry,
   entityPaths,
+  markFrame,
   overlaps,
   PICK_TOOLS,
   pickEntity,
@@ -36,7 +37,7 @@ import {
 } from '@/lib/sketch-bench'
 import type { CSketchPlane } from '@/lib/csketch-api'
 import { planeMeshPosition, planeMeshQuaternion, pointToPlaneUV, uvToWorld } from './sketch-plane-uv'
-import { DrawnDimensions, type DrawnDimension } from './DrawnDimensions'
+import { DrawnDimensions, type DrawnDimension, type GlyphMark } from './DrawnDimensions'
 
 /** The capture plane's size (mm): big enough that the cursor never runs off it. */
 const PLANE_SIZE = 20000
@@ -356,9 +357,10 @@ function ConstraintMarks({ dark, ink }: { dark: boolean; ink: string }) {
   const summary = useSketchBench((s) => s.summary)
   const constraints = useSketchBench((s) => s.constraints)
   const picked = useSketchBench((s) => s.selectedConstraint)
-  const { marks, drawn } = useMemo(() => {
+  const { marks, drawn, glyphs } = useMemo(() => {
     const drawn: DrawnDimension[] = []
-    if (!summary) return { marks: [], drawn }
+    const glyphs: GlyphMark[] = []
+    if (!summary) return { marks: [], drawn, glyphs }
     // Several marks on one entity fan out instead of stacking.
     const seen = new Map<string, number>()
     const marks = constraints.flatMap((c) => {
@@ -391,7 +393,21 @@ function ConstraintMarks({ dark, ink }: { dark: boolean; ink: string }) {
       seen.set(key, n + 1)
       if ('Geometric' in t) {
         const name = typeof t.Geometric === 'string' ? t.Geometric : 'IntersectionAngle'
-        return [{ id: c.id, at, n, text: CONSTRAINT_GLYPH[name] ?? name.slice(0, 2), title: name, dim: null as number | null, unit: '' }]
+        const frame = markFrame(c.entities, summary)
+        if (frame) {
+          glyphs.push({
+            id: c.id,
+            at: frame.at,
+            along: frame.along,
+            centre: frame.centre,
+            fan: n,
+            text: CONSTRAINT_GLYPH[name] ?? name.slice(0, 2),
+            title: name,
+            picked: false,
+            onPick: () => useSketchBench.getState().selectConstraint(c.id),
+          })
+        }
+        return []
       }
       const [kind, raw] = Object.entries(t.Dimensional)[0] as [string, number]
       const deg = kind === 'Angle'
@@ -399,13 +415,14 @@ function ConstraintMarks({ dark, ink }: { dark: boolean; ink: string }) {
       const prefix = kind === 'Diameter' ? 'Ø' : kind === 'Radius' ? 'R' : ''
       return [{ id: c.id, at, n, text: `${prefix}${Number(value.toFixed(3))}${deg ? '°' : ''}`, title: kind, dim: value, unit: deg ? '°' : 'mm' }]
     })
-    return { marks, drawn }
+    return { marks, drawn, glyphs }
   }, [summary, constraints])
   const away = useMemo(() => (summary ? sketchCentroid(summary) : null), [summary])
   const items = useMemo(() => drawn.map((d) => (d.id === picked ? { ...d, picked: true } : d)), [drawn, picked])
+  const pickedGlyphs = useMemo(() => glyphs.map((g) => (g.id === picked ? { ...g, picked: true } : g)), [glyphs, picked])
   return (
     <>
-      <DrawnDimensions items={items} plane={plane} away={away} ink={ink} halo={dark ? '#0b0f14' : '#fafbfc'} />
+      <DrawnDimensions items={items} glyphs={pickedGlyphs} plane={plane} away={away} ink={ink} halo={dark ? '#0b0f14' : '#fafbfc'} />
       {marks.map((m) => (
         <Html key={m.id} position={uvToWorld(m.at, plane)} center zIndexRange={[20, 0]} style={{ pointerEvents: 'none' }}>
           <button

@@ -238,3 +238,53 @@ test('a dimension stands away from the middle of the drawn sketch, not its const
   assert.ok(same(sketchCentroid(s), [5, 5]))
   assert.equal(sketchCentroid(sketch({})), null)
 })
+
+// ── Constraint marks keep clear of dimensions (U4, 2026-12-12) ────────
+// Live check: the V mark on a rectangle's right edge sat under the 60 mm
+// tag -- every mark moved a fixed 10 px right and up, whatever side the
+// dimension took. A mark now stands just off its curve on the OUTSIDE, as
+// SolidCraft draws them, and steps INSIDE when a dimension is there.
+import { GLYPH, layoutLinear as lay, placeGlyph, tagBox } from '../src/lib/dimension-draw.ts'
+
+const glyphBox = (p) => ({ x0: p.x - GLYPH.half, x1: p.x + GLYPH.half, y0: p.y - GLYPH.half, y1: p.y + GLYPH.half })
+const overlap = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+
+test('a mark stands just outside its curve when nothing is there', () => {
+  const at = { x: 400, y: 300 }
+  const p = placeGlyph(at, { x: 1, y: 0 }, { x: 0, y: 1 }, 0, { boxes: [], segments: [] })
+  close(p.x, 400 + GLYPH.off, 'outside along the normal')
+  close(p.y, 300, 'level with the anchor')
+})
+
+test("a mark steps inside when its edge's dimension stands outside", () => {
+  // A rectangle's right edge, x = 400 from y = 100 to 400; the sketch's
+  // middle is to the left, so its 60 mm dimension stands to the right.
+  const a = { x: 400, y: 400 }
+  const b = { x: 400, y: 100 }
+  const w = 58
+  const d = lay(a, b, { x: 200, y: 250 }, w)
+  const obstacles = { boxes: [tagBox(d.tag, w)], segments: [...d.extension, ...d.line] }
+  const p = placeGlyph({ x: 400, y: 250 }, { x: 1, y: 0 }, { x: 0, y: -1 }, 0, obstacles)
+  close(p.x, 400 - GLYPH.off, 'inside')
+  assert.ok(!overlap(glyphBox(p), tagBox(d.tag, w)), 'clear of the value')
+})
+
+test('a mark steps inside when a dimension line runs through its outside spot', () => {
+  const seg = [{ x: 414, y: 0 }, { x: 414, y: 600 }]
+  const p = placeGlyph({ x: 400, y: 300 }, { x: 1, y: 0 }, { x: 0, y: 1 }, 0, { boxes: [], segments: [seg] })
+  close(p.x, 400 - GLYPH.off, 'inside')
+})
+
+test('a mark that would hit something on both sides stays outside', () => {
+  const boxes = [glyphBox({ x: 400 + GLYPH.off, y: 300 }), glyphBox({ x: 400 - GLYPH.off, y: 300 })]
+  const p = placeGlyph({ x: 400, y: 300 }, { x: 1, y: 0 }, { x: 0, y: 1 }, 0, { boxes, segments: [] })
+  close(p.x, 400 + GLYPH.off, 'outside')
+})
+
+test('several marks on one curve fan out along it, not on top of each other', () => {
+  const ps = [0, 1, 2].map((n) => placeGlyph({ x: 400, y: 300 }, { x: 0, y: -1 }, { x: 1, y: 0 }, n, { boxes: [], segments: [] }))
+  for (let i = 1; i < ps.length; i += 1) {
+    close(ps[i].x - ps[i - 1].x, GLYPH.step, 'one step along the curve')
+    assert.ok(!overlap(glyphBox(ps[i]), glyphBox(ps[i - 1])), 'apart')
+  }
+})

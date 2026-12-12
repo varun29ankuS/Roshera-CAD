@@ -17,9 +17,39 @@ import { useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
 import { cn } from '@/lib/utils'
 import type { CSketchPlane } from '@/lib/csketch-api'
-import { DIM, layoutLeader, layoutLinear, type DimDrawing, type Px, type Segment } from '@/lib/dimension-draw'
+import {
+  DIM,
+  GLYPH,
+  layoutLeader,
+  layoutLinear,
+  outwardNormal,
+  placeGlyph,
+  tagBox,
+  type Box,
+  type DimDrawing,
+  type Px,
+  type Segment,
+} from '@/lib/dimension-draw'
 import type { DimensionGeometry, Vec2 } from '@/lib/sketch-bench'
 import { uvToWorld } from './sketch-plane-uv'
+
+/** One constraint mark (H, V, ∥, ...): it stands just off its curve,
+ *  outside the sketch, and steps inside when a dimension is there. */
+export interface GlyphMark {
+  id: string
+  /** The point on its curve (plane units). */
+  at: Vec2
+  /** The curve's direction there, for a line. */
+  along: Vec2 | null
+  /** The centre, for a circle or arc. */
+  centre: Vec2 | null
+  /** Its place among the marks on the same spot. */
+  fan: number
+  text: string
+  title: string
+  picked: boolean
+  onPick: () => void
+}
 
 /** One dimension to draw. */
 export interface DrawnDimension {
@@ -56,12 +86,14 @@ const coverCanvas = (_el: THREE.Object3D, _camera: THREE.Camera, size: { width: 
 
 export function DrawnDimensions({
   items,
+  glyphs,
   plane,
   away,
   ink,
   halo,
 }: {
   items: DrawnDimension[]
+  glyphs: GlyphMark[]
   plane: CSketchPlane
   /** The middle of the sketch (plane units): dimensions stand away from it. */
   away: Vec2 | null
@@ -70,6 +102,7 @@ export function DrawnDimensions({
   halo: string
 }) {
   const slots = useRef(new Map<string, Slot>())
+  const marks = useRef(new Map<string, HTMLButtonElement | null>())
   const invalidate = useThree((s) => s.invalidate)
   const scratch = useRef(new THREE.Vector3())
 
@@ -87,9 +120,11 @@ export function DrawnDimensions({
   useEffect(() => {
     const live = new Set(items.map((i) => i.id))
     for (const id of [...slots.current.keys()]) if (!live.has(id)) slots.current.delete(id)
+    const liveMarks = new Set(glyphs.map((g) => g.id))
+    for (const id of [...marks.current.keys()]) if (!liveMarks.has(id)) marks.current.delete(id)
     const raf = requestAnimationFrame(() => invalidate())
     return () => cancelAnimationFrame(raf)
-  }, [items, invalidate])
+  }, [items, glyphs, invalidate])
 
   useFrame(({ camera, size }) => {
     const v = scratch.current
@@ -101,6 +136,9 @@ export function DrawnDimensions({
     const awayPx = away ? toScreen(away) : null
     // Read every tag's width before writing anything (one layout pass).
     const widths = items.map((it) => slots.current.get(it.id)?.tag?.offsetWidth ?? 0)
+    const markWidths = glyphs.map((g) => marks.current.get(g.id)?.offsetWidth ?? 0)
+    // What the marks keep clear of: every drawn dimension's value and strokes.
+    const obstacles: { boxes: Box[]; segments: Segment[] } = { boxes: [], segments: [] }
     items.forEach((it, i) => {
       const s = slots.current.get(it.id)
       if (!s || !s.g || !s.tag) return
@@ -121,6 +159,8 @@ export function DrawnDimensions({
         return
       }
       s.g.style.display = ''
+      obstacles.boxes.push(tagBox(drawing.tag, widths[i]))
+      obstacles.segments.push(...drawing.extension, ...drawing.line)
       const strokes = segsPath([...drawing.extension, ...drawing.line])
       s.halo?.setAttribute('d', strokes)
       s.ext?.setAttribute('d', segsPath(drawing.extension))
@@ -129,9 +169,43 @@ export function DrawnDimensions({
       s.tag.style.visibility = 'visible'
       s.tag.style.transform = `translate(${(drawing.tag.x - widths[i] / 2).toFixed(1)}px, ${(drawing.tag.y - DIM.tagH / 2).toFixed(1)}px)`
     })
+    glyphs.forEach((g, i) => {
+      const el = marks.current.get(g.id)
+      if (!el) return
+      const at = toScreen(g.at)
+      if (!at) {
+        el.style.visibility = 'hidden'
+        return
+      }
+      const unit = (p: Px): Px | null => {
+        const len = Math.hypot(p.x, p.y)
+        return len > 1e-6 ? { x: p.x / len, y: p.y / len } : null
+      }
+      let out: Px = { x: Math.SQRT1_2, y: -Math.SQRT1_2 }
+      let along: Px = { x: 1, y: 0 }
+      if (g.along) {
+        // The line's direction on screen, from a point a little along it.
+        const ahead = toScreen([g.at[0] + g.along[0] * 0.01, g.at[1] + g.along[1] * 0.01])
+        const d = ahead && unit({ x: ahead.x - at.x, y: ahead.y - at.y })
+        if (d) {
+          along = d
+          out = outwardNormal(d, at, awayPx)
+        }
+      } else if (g.centre) {
+        const c = toScreen(g.centre)
+        const r = c && unit({ x: at.x - c.x, y: at.y - c.y })
+        if (r) {
+          out = r
+          along = { x: -r.y, y: r.x }
+        }
+      }
+      const p = placeGlyph(at, out, along, g.fan, obstacles)
+      el.style.visibility = 'visible'
+      el.style.transform = `translate(${(p.x - markWidths[i] / 2).toFixed(1)}px, ${(p.y - GLYPH.half).toFixed(1)}px)`
+    })
   })
 
-  if (items.length === 0) return null
+  if (items.length === 0 && glyphs.length === 0) return null
   return (
     <Html fullscreen calculatePosition={coverCanvas} onOcclude={() => undefined} zIndexRange={[20, 0]} style={{ pointerEvents: 'none' }}>
       <svg width="100%" height="100%" style={{ position: 'absolute', inset: 0, overflow: 'visible', pointerEvents: 'none' }} aria-hidden="true">
@@ -167,6 +241,25 @@ export function DrawnDimensions({
           {it.prefix}
           {it.digits}
           {it.unit && <span className="ml-1 text-[11px] text-[#9ca3af]">{it.unit}</span>}
+        </button>
+      ))}
+      {glyphs.map((g) => (
+        <button
+          key={g.id}
+          ref={(el) => void marks.current.set(g.id, el)}
+          type="button"
+          title={`${g.title} -- click, then Delete removes it`}
+          onClick={(e) => {
+            e.stopPropagation()
+            g.onPick()
+          }}
+          style={{ position: 'absolute', left: 0, top: 0, height: 2 * GLYPH.half, minWidth: 2 * GLYPH.half, visibility: 'hidden', pointerEvents: 'auto' }}
+          className={cn(
+            'cad-focus flex items-center justify-center whitespace-nowrap rounded border bg-card/90 px-1 text-[11px] leading-none text-muted-foreground shadow-sm',
+            g.picked ? 'border-[var(--cad-selected)] text-foreground' : 'border-border',
+          )}
+        >
+          {g.text}
         </button>
       ))}
     </Html>

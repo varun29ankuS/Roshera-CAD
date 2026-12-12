@@ -35,6 +35,7 @@ import { ServerSketches } from './ServerSketches'
 import { SketchPanel } from '@/components/panels/SketchPanel'
 import { SketchBenchBar } from '@/components/sketch/SketchBenchBar'
 import { SketchBenchCanvas } from './SketchBenchCanvas'
+import { ViewportBackground } from './ViewportBackground'
 import { MateSuggestionPopover } from '@/components/panels/MateSuggestionPopover'
 import { DIMENSION_CHIP_LABELS } from '@/lib/dimension-kinds'
 import {
@@ -185,6 +186,7 @@ export function CADViewport() {
         onCreated={handleCreated}
         onPointerMissed={handlePointerMissed}
       >
+        <ViewportBackground />
         <CameraController />
         <SceneLighting />
         <SketchStyleController />

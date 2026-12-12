@@ -291,9 +291,6 @@ export interface EdgeSettings {
 // ─── Grid settings ───────────────────────────────────────────────────
 export interface GridSettings {
   visible: boolean
-  cellSize: number
-  sectionSize: number
-  fadeDistance: number
   infiniteGrid: boolean
 }
 
@@ -1160,9 +1157,6 @@ const sceneCreator: StateCreator<
     cameraProjection: 'perspective',
     gridSettings: {
       visible: true,
-      cellSize: 1,
-      sectionSize: 10,
-      fadeDistance: 80,
       infiniteGrid: true,
     },
     labelsVisible: false,

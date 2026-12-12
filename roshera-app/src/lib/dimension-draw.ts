@@ -141,3 +141,87 @@ export function layoutLeader(rim: Px, centre: Px, tagW: number): DimDrawing | nu
     tag: { x: end.x + sx * (tagW / 2 + DIM.tagGap), y: end.y },
   }
 }
+
+/** A box level on the screen. */
+export interface Box {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+/** The box of a value tag `w` wide centred at `c`. */
+export function tagBox(c: Px, w: number): Box {
+  return { x0: c.x - w / 2, x1: c.x + w / 2, y0: c.y - DIM.tagH / 2, y1: c.y + DIM.tagH / 2 }
+}
+
+/** A constraint mark (H, V, ∥, ...) as SolidCraft places them: just off its
+ *  curve, outside the sketch -- inside when a dimension is there. */
+export const GLYPH = {
+  /** Centre of the mark from the curve. */
+  off: 14,
+  /** Half the mark's box. */
+  half: 9,
+  /** Between marks fanned out along one curve. */
+  step: 18,
+} as const
+
+/** Whether the segment p-q meets the box (Liang-Barsky clipping). */
+function segmentMeetsBox([p, q]: Segment, b: Box): boolean {
+  let t0 = 0
+  let t1 = 1
+  const dx = q.x - p.x
+  const dy = q.y - p.y
+  const edges: Array<[number, number]> = [
+    [-dx, p.x - b.x0],
+    [dx, b.x1 - p.x],
+    [-dy, p.y - b.y0],
+    [dy, b.y1 - p.y],
+  ]
+  for (const [den, num] of edges) {
+    if (den === 0) {
+      if (num < 0) return false
+      continue
+    }
+    const t = num / den
+    if (den < 0) {
+      if (t > t1) return false
+      if (t > t0) t0 = t
+    } else {
+      if (t < t0) return false
+      if (t < t1) t1 = t
+    }
+  }
+  return t0 <= t1
+}
+
+const boxesMeet = (a: Box, b: Box): boolean => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+
+/**
+ * Where a constraint mark goes: `anchor` is the point on its curve, `out`
+ * the unit normal pointing out of the sketch, `along` the unit direction of
+ * the curve there, `fan` its place among the marks on that spot. It stands
+ * `GLYPH.off` outside the curve, inside when the outside spot meets one of
+ * the drawn dimensions' tags or strokes (`obstacles`); when both sides are
+ * taken it stays outside.
+ */
+export function placeGlyph(anchor: Px, out: Px, along: Px, fan: number, obstacles: { boxes: Box[]; segments: Segment[] }): Px {
+  const base = add(anchor, along, fan * GLYPH.step)
+  const outside = add(base, out, GLYPH.off)
+  const inside = add(base, out, -GLYPH.off)
+  const free = (p: Px): boolean => {
+    const b = { x0: p.x - GLYPH.half, x1: p.x + GLYPH.half, y0: p.y - GLYPH.half, y1: p.y + GLYPH.half }
+    return !obstacles.boxes.some((o) => boxesMeet(b, o)) && !obstacles.segments.some((s) => segmentMeetsBox(s, b))
+  }
+  if (free(outside) || !free(inside)) return outside
+  return inside
+}
+
+/** The unit normal to the unit direction `d` at `at` that points away from
+ *  `away` (the middle of the sketch); with none, up the screen. */
+export function outwardNormal(d: Px, at: Px, away: Px | null): Px {
+  const n = { x: -d.y, y: d.x }
+  const side = away ? n.x * (at.x - away.x) + n.y * (at.y - away.y) : 0
+  if (side < 0 || (side === 0 && (n.y > 0 || (n.y === 0 && n.x < 0)))) return { x: -n.x, y: -n.y }
+  return n
+}
