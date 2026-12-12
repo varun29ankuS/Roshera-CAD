@@ -13,7 +13,7 @@ import { Blackboard } from '@/components/panels/Blackboard'
 import { ModelTree } from '@/components/panels/ModelTree'
 import { DfmPanel } from '@/components/panels/DfmPanel'
 import { SimPanel } from '@/components/panels/SimPanel'
-import { ExtrudePanel } from '@/components/panels/ExtrudePanel'
+import { ToolPanel } from '@/components/tools/ToolPanel'
 import { ViewBar } from '@/components/viewport/ViewBar'
 import { OverlaySlotsContext, type SlotName, type Slots } from '@/components/viewport/overlay-slots-context'
 import { FeatureEditPanel } from '@/components/panels/FeatureEditPanel'
@@ -363,7 +363,7 @@ export function App() {
                 <ViewBar />
               </div>
 
-              {/* TOP SLOT, under the view bar: a tool's panel (Extrude), mode
+              {/* TOP SLOT, under the view bar: mode
                   banners and prompts, stacked -- never one over another. */}
               <div
                 ref={attachTopSlot}
@@ -372,7 +372,6 @@ export function App() {
                   leftInset,
                 )}
               >
-                <ExtrudePanel />
               </div>
 
               {/* Properties: about the SELECTED OBJECT, so it belongs with the
@@ -380,12 +379,15 @@ export function App() {
                   it was a permanent tenant of the right rail, which meant the
                   conversation lost a third of its column to a panel that is
                   empty most of the time. */}
-              {/* RIGHT SLOT, under the view cube: properties of the selection,
-                  the section controls, live readouts -- stacked. */}
+              {/* RIGHT SLOT, under the view cube: the open tool's panel first
+                  (at the right of the view, as SolidCraft places them, off the
+                  part), then properties of the selection, the section
+                  controls, live readouts -- stacked. */}
               <div
                 ref={attachRightSlot}
                 className="pointer-events-none absolute bottom-[9rem] right-[calc(var(--bb-w)+1rem)] top-[9.5rem] z-20 flex w-64 flex-col gap-2"
               >
+                <ToolPanel />
                 {hasSelection && (
                   <div className="pointer-events-auto flex min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-card/95 shadow-sm">
                     <PropertiesPanel />

@@ -223,7 +223,7 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'edit.redo', label: 'Redo', group: 'Edit', where: HISTORY, shortcuts: ['Ctrl+Shift+Z', 'Ctrl+Y'] },
   { id: 'edit.delete', label: 'Delete selected parts', group: 'Edit', where: SCENE, shortcuts: ['Del', 'Backspace'], keywords: ['remove'], available: needsSelection },
   { id: 'edit.select-all', label: 'Select all parts', group: 'Edit', where: SCENE, shortcuts: ['Ctrl+A'], available: needsParts },
-  { id: 'edit.deselect', label: 'Deselect all', group: 'Edit', where: SCENE, shortcuts: ['Esc'], keywords: ['clear selection', 'escape'] },
+  { id: 'edit.deselect', label: 'Deselect all', group: 'Edit', where: SCENE, shortcuts: ['Esc'], keywords: ['clear selection', 'escape', 'cancel tool'] },
 
   ...VIEWS.map(([v, name]): CatalogEntry => ({ id: `view.${v}`, label: `View: ${name}`, group: 'View', where: SCENE, shortcuts: viewShortcuts(v), keywords: ['camera', 'orient', v] })),
   { id: 'view.focus', label: 'Frame the selection', group: 'View', where: SCENE, shortcuts: ['F'], keywords: ['zoom', 'focus', 'fit selection'], available: needsSelection },
@@ -254,9 +254,11 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'boolean.subtract', label: 'Subtract', group: 'Modify', where: PART, keywords: ['boolean', 'cut', 'difference'], available: twoParts },
   { id: 'boolean.intersect', label: 'Intersect', group: 'Modify', where: PART, keywords: ['boolean', 'common'], available: twoParts },
 
-  { id: 'pattern.circular', label: 'Circular pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'polar', 'array'], available: onePart },
-  { id: 'pattern.linear', label: 'Linear pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'array', 'rectangular'], available: onePart },
-  { id: 'pattern.mirror', label: 'Mirror', group: 'Arrange', where: PART, keywords: ['symmetry', 'reflect'], available: onePart },
+  // Patterns and Mirror open their tool panel, which asks for the part if
+  // none is picked: command-then-select works as select-then-command does.
+  { id: 'pattern.circular', label: 'Circular pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'polar', 'array'] },
+  { id: 'pattern.linear', label: 'Linear pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'array', 'rectangular'] },
+  { id: 'pattern.mirror', label: 'Mirror', group: 'Arrange', where: PART, keywords: ['symmetry', 'reflect'] },
 
   { id: 'inspect.measure', label: 'Measure between two faces', group: 'Inspect', where: PART, shortcuts: ['M'], keywords: ['distance', 'angle', 'gap'], available: twoFaces },
   { id: 'inspect.section', label: 'Section view', group: 'Inspect', where: PART, keywords: ['cut', 'clip', 'cross section'] },

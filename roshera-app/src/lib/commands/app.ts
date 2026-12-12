@@ -26,17 +26,16 @@ import {
 import { constraintsFor } from '@/lib/sketch-bench'
 import {
   sendDirectBoolean,
-  sendDirectCircularPattern,
   sendDirectGeometry,
   sendDirectInterference,
-  sendDirectLinearPattern,
   sendDirectMassProperties,
   sendDirectMeasureDistance,
   sendDirectMeasureFaces,
-  sendDirectMirror,
   toggleSectionViewWithFeedback,
 } from '@/lib/model-actions'
-import { useExtrudeStore } from '@/stores/extrude-store'
+import { closeTool, openTool } from '@/lib/tools/tools'
+import { escapeStep } from '@/lib/tools/fields'
+import { useToolStore } from '@/stores/tool-store'
 import { useModifyDialogStore } from '@/stores/modify-dialog-store'
 import { timelineAction } from '@/lib/history'
 import { exportSceneAs } from '@/lib/export-api'
@@ -212,7 +211,13 @@ const RUNS: Record<CommandId, Run> = {
   'edit.select-all': () => {
     for (const id of scene().objectOrder) scene().selectObject(id, true)
   },
+  // Esc peels one layer, as SolidCraft's does: an open tool first, then
+  // the selection.
   'edit.deselect': () => {
+    if (escapeStep({ toolOpen: useToolStore.getState().id !== null }) === 'close-tool') {
+      closeTool()
+      return
+    }
     scene().deselectAll()
     scene().setActiveTool('select')
   },
@@ -228,10 +233,7 @@ const RUNS: Record<CommandId, Run> = {
   'tool.rotate': () => transformTool('rotate'),
   'tool.transform-space': () => scene().setTransformSpace(scene().transformSpace === 'world' ? 'local' : 'world'),
   'sketch.new': () => useSketchBench.getState().open('xy'),
-  'model.extrude': () => {
-    scene().setSelectionMode('face')
-    useExtrudeStore.getState().setOpen(true)
-  },
+  'model.extrude': () => openTool('extrude'),
   ...(Object.fromEntries(PRIMITIVES.map(([kind]) => [`create.${kind}`, () => sendDirectGeometry(kind, PRIMITIVE_SIZE[kind])])) as Record<`create.${(typeof PRIMITIVES)[number][0]}`, Run>),
   'model.fillet': () => useModifyDialogStore.getState().open('fillet'),
   'model.fillet-variable': () => useModifyDialogStore.getState().open('fillet-variable'),
@@ -242,9 +244,11 @@ const RUNS: Record<CommandId, Run> = {
   'boolean.union': () => sendDirectBoolean('union'),
   'boolean.subtract': () => sendDirectBoolean('difference'),
   'boolean.intersect': () => sendDirectBoolean('intersection'),
-  'pattern.circular': () => sendDirectCircularPattern('z', 6),
-  'pattern.linear': () => sendDirectLinearPattern('x', 15, 3),
-  'pattern.mirror': () => sendDirectMirror('xy'),
+  // Each opens its tool panel (lib/tools/tools.ts): its values typed, its
+  // part picked before or after, OK applies.
+  'pattern.circular': () => openTool('pattern-circular'),
+  'pattern.linear': () => openTool('pattern-linear'),
+  'pattern.mirror': () => openTool('mirror'),
   'inspect.measure': () => sendDirectMeasureFaces(),
   'inspect.section': () => toggleSectionViewWithFeedback(),
   'inspect.dimensions': () => {

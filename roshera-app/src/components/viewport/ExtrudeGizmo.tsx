@@ -1,24 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { Html } from '@react-three/drei'
+import { Html, useCursor } from '@react-three/drei'
 import { useThree, type ThreeEvent } from '@react-three/fiber'
 import { useSceneStore, type CADObject } from '@/stores/scene-store'
 import { useExtrudeStore } from '@/stores/extrude-store'
-import {
-  commitFaceExtrude,
-  faceExtrudeBody,
-  previewFaceExtrude,
-  type PreviewMesh,
-} from '@/lib/face-extrude'
+import { useToolStore } from '@/stores/tool-store'
+import { openTool, setToolText } from '@/lib/tools/tools'
 
 /**
  * Direct-modeling face-pull gizmo. Visible whenever exactly one face is
  * selected (sub-element selection mode `face`). Renders an arrow at the
- * face centroid pointing along the average face normal; dragging the
- * arrow translates that face along its normal and, on release, fires
- * `POST /api/geometry/face/extrude`. The backend remains the single
- * source of truth — the kernel mutates topology, then broadcasts
- * `ObjectDeleted` + `ObjectCreated` which drive the local scene store.
+ * face centroid pointing along the average face normal. Dragging the arrow
+ * sets the Extrude tool's distance (`lib/tools/tools.ts`), opening the tool
+ * on the first move; the tool previews it -- one ghost for a drag, a typed
+ * value or the box on the model -- and OK or Enter applies it. Releasing
+ * leaves the tool open, as SolidCraft's drag-extrude does (studied
+ * 2026-12-12); before that a release committed at once, and the arrow and
+ * the panel each ran a preview loop of their own.
  *
  * Display-only inputs:
  *   - `meshRefs.get(objectId)` — the live Three.js mesh (for matrixWorld
@@ -38,26 +36,10 @@ import {
  *   axis is nearly parallel to the view direction.
  *
  * Increment behaviour:
- *   Drag distance snaps to `EXTRUDE_STEP` (0.1 model units). This is the
- *   on-screen UX increment; the REST payload carries the snapped value
- *   verbatim. Sub-step jitter is removed at the drag layer so the readout,
- *   the arrow shaft length, and the eventual committed extrusion all agree.
- *
- * Live ghost preview:
- *   During drag, pointermoves schedule a debounced
- *   `POST /api/geometry/face/extrude/preview` call (50 ms trailing
- *   debounce). The backend runs the kernel face-pull against a
- *   ModelSnapshot, tessellates with realtime params, restores, and
- *   returns the mesh — leaving the model untouched. The response is
- *   rendered as a translucent ghost overlay so the user sees the
- *   final shape before committing. Stale responses are discarded via
- *   a per-drag sequence counter + AbortController; the ghost is torn
- *   down when the drag ends regardless of how it terminates (commit,
- *   sub-tolerance no-op, selection change, etc).
+ *   Drag distance snaps to `EXTRUDE_STEP` (0.1 model units), so the
+ *   readout, the arrow and the tool's distance agree.
  */
 const EXTRUDE_STEP = 0.1
-const PREVIEW_DEBOUNCE_MS = 50
-
 
 export function ExtrudeGizmo() {
   const subElementSelections = useSceneStore((s) => s.subElementSelections)
@@ -148,18 +130,31 @@ export function ExtrudeGizmo() {
     return { origin: centroid, axis: accumNormal }
   }, [sel, meshRefs, objects])
 
-  // The Extrude panel extrudes the face this arrow sits on.
+  // The Extrude tool extrudes the face this arrow sits on.
   useEffect(() => {
     useExtrudeStore
       .getState()
       .setTarget(
         sel && transform
-          ? { objectId: sel.objectId, faceId: sel.index, axis: [transform.axis.x, transform.axis.y, transform.axis.z] }
+          ? {
+              objectId: sel.objectId,
+              faceId: sel.index,
+              axis: [transform.axis.x, transform.axis.y, transform.axis.z],
+              origin: [transform.origin.x, transform.origin.y, transform.origin.z],
+            }
           : null,
       )
   }, [sel, transform])
-  const typedPreview = useExtrudeStore((s) => (s.open ? s.preview : null))
-  const typedDistance = useExtrudeStore((s) => (s.open ? s.distance : null))
+  // The tool's one value and its preview: the panel, the box on the model
+  // and this arrow all show and set the same distance (lib/tools/tools.ts).
+  const extruding = useToolStore((s) => s.id === 'extrude')
+  const toolPreview = useToolStore((s) => (s.id === 'extrude' ? s.preview : null))
+  const toolDistance = useToolStore((s) => {
+    if (s.id !== 'extrude') return null
+    const d = Number(s.texts.distance)
+    return Number.isFinite(d) ? (s.texts.direction === 'in' ? -d : d) : null
+  })
+  const submitting = useToolStore((s) => s.id === 'extrude' && s.status === 'committing')
 
   const [active, setActive] = useState(false)
   // Two independent hover states so each arrow's tint reflects only
@@ -173,7 +168,6 @@ export function ExtrudeGizmo() {
   // signs the distance submitted to the backend (the REST endpoint
   // takes a signed scalar along the face's original normal).
   const [pickedDirection, setPickedDirection] = useState<1 | -1 | null>(null)
-  const [submitting, setSubmitting] = useState(false)
   const dragRef = useRef<{
     refDot: number
     objectId: string
@@ -184,35 +178,6 @@ export function ExtrudeGizmo() {
     currentDistance: number
   } | null>(null)
 
-  // Live ghost-mesh state. `previewMesh` drives the React render; the
-  // refs sequence in-flight requests so a slow response from a stale
-  // distance never overwrites a fresh one. Sequence guard: every
-  // dispatched preview call captures the seq value at issue time; on
-  // resolve, the response is dropped unless seq still matches.
-  const [previewMesh, setPreviewMesh] = useState<PreviewMesh | null>(null)
-  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const previewAbortRef = useRef<AbortController | null>(null)
-  const previewSeqRef = useRef(0)
-  const previewLastDistanceRef = useRef<number | null>(null)
-
-  // Tear down any pending preview work. Safe to call from anywhere —
-  // clears the debounce timer, aborts the in-flight fetch (which
-  // surfaces as an AbortError handled below), invalidates the
-  // sequence counter, and drops the ghost mesh from the scene.
-  const cancelPreview = () => {
-    if (previewTimerRef.current !== null) {
-      clearTimeout(previewTimerRef.current)
-      previewTimerRef.current = null
-    }
-    if (previewAbortRef.current !== null) {
-      previewAbortRef.current.abort()
-      previewAbortRef.current = null
-    }
-    previewSeqRef.current += 1
-    previewLastDistanceRef.current = null
-    setPreviewMesh(null)
-  }
-
   // Reset live distance whenever the selection target changes — the
   // gizmo always starts at zero relative offset for the currently-
   // selected face. CRITICAL: also release `gizmoDragging` here. If the
@@ -222,17 +187,21 @@ export function ExtrudeGizmo() {
   // the drag-cleanup effect unmounts its listeners — leaving
   // `gizmoDragging` stuck at `true` forever, which permanently
   // disables LMB camera orbit. See CameraController.tsx.
-  useEffect(() => {
+  // The arrow's own state resets while rendering the new face (React's
+  // pattern for state that follows a key); the drag and the orbit
+  // suppression, which live outside React, reset in the effect.
+  const faceKey = sel ? `${sel.objectId}:${sel.index}` : ''
+  const [seenFace, setSeenFace] = useState(faceKey)
+  if (seenFace !== faceKey) {
+    setSeenFace(faceKey)
     setDistance(0)
     setPickedDirection(null)
-    dragRef.current = null
     setActive(false)
+  }
+  useEffect(() => {
+    dragRef.current = null
     setGizmoDragging(false)
-    cancelPreview()
-    // cancelPreview is stable across renders (refs only), and we
-    // deliberately want this to run on every selection change.
-     
-  }, [sel?.objectId, sel?.index, setGizmoDragging])
+  }, [faceKey, setGizmoDragging])
 
   // Window-level pointer listeners while dragging. Three-fiber's event
   // system would lose the pointer once it leaves the arrow geometry;
@@ -281,87 +250,15 @@ export function ExtrudeGizmo() {
       const snapped = Math.round(raw / EXTRUDE_STEP) * EXTRUDE_STEP
       drag.currentDistance = snapped
       setDistance(snapped)
-      schedulePreview(drag.objectId, drag.faceId, snapped, drag.axis)
-    }
-
-    // Trailing-edge debounced preview dispatcher. Rapid moves coalesce
-    // into a single backend call per `PREVIEW_DEBOUNCE_MS` window;
-    // the most recent distance always wins. Sub-tolerance distances
-    // collapse to "no preview" so a brief drift back to ~0 clears
-    // the ghost rather than showing a degenerate zero-thickness body.
-    const schedulePreview = (
-      objectId: string,
-      faceId: number,
-      snapped: number,
-      axis: THREE.Vector3,
-    ) => {
-      if (!Number.isFinite(snapped) || Math.abs(snapped) < 1e-6) {
-        // Tear down any ghost from a previous step and abort any
-        // in-flight request — we want the ghost to disappear cleanly
-        // when the user drags back through zero.
-        if (previewTimerRef.current !== null) {
-          clearTimeout(previewTimerRef.current)
-          previewTimerRef.current = null
-        }
-        if (previewAbortRef.current !== null) {
-          previewAbortRef.current.abort()
-          previewAbortRef.current = null
-        }
-        previewSeqRef.current += 1
-        previewLastDistanceRef.current = null
-        setPreviewMesh(null)
-        return
-      }
-      // Coalesce identical-distance moves — the snap step means the
-      // user can move the pointer several pixels without crossing a
-      // step boundary; re-issuing the same call wastes a roundtrip.
-      if (previewLastDistanceRef.current === snapped) return
-      if (previewTimerRef.current !== null) {
-        clearTimeout(previewTimerRef.current)
-      }
-      previewTimerRef.current = setTimeout(() => {
-        previewTimerRef.current = null
-        void dispatchPreview(objectId, faceId, snapped, axis)
-      }, PREVIEW_DEBOUNCE_MS)
-    }
-
-    const dispatchPreview = async (
-      objectId: string,
-      faceId: number,
-      snapped: number,
-      axis: THREE.Vector3,
-    ) => {
-      // Abort the prior in-flight preview, if any. The kernel still
-      // ran on the server (we can't recall it), but the response
-      // body is never parsed and never overwrites our ghost.
-      if (previewAbortRef.current !== null) {
-        previewAbortRef.current.abort()
-      }
-      const controller = new AbortController()
-      previewAbortRef.current = controller
-      const seq = ++previewSeqRef.current
-      previewLastDistanceRef.current = snapped
-      try {
-        // The same request the Extrude panel sends (lib/face-extrude.ts).
-        // A sequence guard drops a slower answer from an earlier tick.
-        const mesh = await previewFaceExtrude(
-          faceExtrudeBody(objectId, faceId, snapped, [axis.x, axis.y, axis.z]),
-          controller.signal,
-        )
-        if (seq !== previewSeqRef.current || !mesh) return
-        setPreviewMesh(mesh)
-      } catch (err) {
-        // AbortError is the expected path when a newer dispatch
-        // supersedes us; ignore. Anything else is a network error
-        // we also ignore for preview — the ghost simply doesn't
-        // update, and the commit path will surface real failures.
-        if ((err as { name?: string })?.name !== 'AbortError') {
-          // Swallow; preview is best-effort.
-        }
-      } finally {
-        if (previewAbortRef.current === controller) {
-          previewAbortRef.current = null
-        }
+      // The drag sets the Extrude tool's distance (opening the tool on the
+      // first move): one value, previewed once, applied with OK or Enter.
+      // Releasing leaves the tool open, as SolidCraft's drag-extrude does.
+      if (Math.abs(snapped) < 1e-6) return
+      const texts = { direction: snapped < 0 ? 'in' : 'out', distance: String(Number(Math.abs(snapped).toFixed(3))) }
+      if (useToolStore.getState().id !== 'extrude') openTool('extrude', texts)
+      else {
+        setToolText('direction', texts.direction)
+        setToolText('distance', texts.distance)
       }
     }
 
@@ -370,62 +267,10 @@ export function ExtrudeGizmo() {
       dragRef.current = null
       setActive(false)
       setPickedDirection(null)
-      // Release orbit-rotate suppression — this gesture is over.
+      // Release orbit-rotate suppression — this gesture is over. The
+      // distance stays in the Extrude tool, for OK or Enter.
       setGizmoDragging(false)
-      // Drop the ghost the moment the user releases. Either the
-      // commit succeeds and the real mesh arrives via WS broadcast
-      // (no overlap window — kernel meshing is fast at realtime
-      // params), or the commit is a sub-tolerance no-op and the
-      // original mesh is correct. Either way, the ghost has done
-      // its job.
-      cancelPreview()
-      if (!drag) {
-        setDistance(0)
-        return
-      }
-      // Distance is already signed along the face's +axis (positive
-      // toward `transform.axis`, negative away). The REST API takes
-      // the same signed scalar — `pickedDirection` only affects which
-      // arrow rendered during the drag, not the wire payload.
-      const finalDistance = drag.currentDistance
-      // Sub-tolerance moves are treated as a click-with-no-pull and
-      // don't fire the REST call — avoids "I tapped the arrow and got
-      // a no-op solid".
-      if (!Number.isFinite(finalDistance) || Math.abs(finalDistance) < 1e-6) {
-        setDistance(0)
-        return
-      }
-
-      void submitExtrude(drag.objectId, drag.faceId, finalDistance, drag.axis)
-    }
-
-    const submitExtrude = async (
-      objectId: string,
-      faceId: number,
-      finalDistance: number,
-      axis: THREE.Vector3,
-    ) => {
-      setSubmitting(true)
-      try {
-        // Pin the direction to the same vector the gizmo renders: for a
-        // closed curved face the backend's own default normal disagrees
-        // with the axial arrow the user sees.
-        const result = await commitFaceExtrude(
-          faceExtrudeBody(objectId, faceId, finalDistance, [axis.x, axis.y, axis.z]),
-        )
-        if (!result.ok) {
-          console.error('[ExtrudeGizmo] face/extrude failed:', result.reason)
-        }
-        // Backend broadcasts ObjectDeleted + ObjectCreated; the local
-        // scene store reconciles via ws-bridge. The selection is
-        // cleared because the host UUID is retired — and a fresh face
-        // selection has to be made on the new solid.
-      } catch (err) {
-        console.error('[ExtrudeGizmo] face/extrude refused before sending:', err)
-      } finally {
-        setSubmitting(false)
-        setDistance(0)
-      }
+      if (drag) setDistance(0)
     }
 
     window.addEventListener('pointermove', onMove)
@@ -433,14 +278,7 @@ export function ExtrudeGizmo() {
     return () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
-      // The drag was torn down externally (selection change,
-      // unmount). Cancel any pending preview so a late response
-      // doesn't paint a ghost over a now-irrelevant face.
-      cancelPreview()
     }
-    // cancelPreview is stable (refs only). The other deps are the
-    // values the inner closures actually read.
-     
   }, [active, camera, gl, setGizmoDragging])
 
   // Quaternion that aligns the cone/cylinder default +Y axis to the
@@ -460,8 +298,9 @@ export function ExtrudeGizmo() {
   // hashes to "once per preview tick". The geometry's previous
   // `.dispose()` is called inside the same memo to free the WebGL
   // buffers before the next one allocates.
-  // A drag's own ghost wins; otherwise the typed distance's (Extrude panel).
-  const ghost = previewMesh ?? (active ? null : typedPreview)
+  // The Extrude tool's preview: one ghost for a drag, a typed value or the
+  // box on the model.
+  const ghost = extruding ? toolPreview : null
   const previewGeometry = useMemo(() => {
     if (!ghost) return null
     const geometry = new THREE.BufferGeometry()
@@ -485,6 +324,9 @@ export function ExtrudeGizmo() {
       if (previewGeometry) previewGeometry.dispose()
     }
   }, [previewGeometry])
+
+  // The grab cursor over either arrow, and while dragging.
+  useCursor(hoveredPos || hoveredNeg || active, 'grab', '')
 
   if (!sel || !transform) return null
 
@@ -552,7 +394,7 @@ export function ExtrudeGizmo() {
   // reflects which way the face is moving regardless of which arrow
   // the user grabbed.
   // The arrow shows a typed distance too, while the Extrude panel previews.
-  const shown = active ? distance : (typedDistance ?? distance)
+  const shown = active ? distance : (toolDistance ?? distance)
   const posShaft = Math.max(SHAFT_BASE, SHAFT_BASE + Math.max(0, shown))
   const negShaft = Math.max(SHAFT_BASE, SHAFT_BASE + Math.max(0, -shown))
 
@@ -569,7 +411,8 @@ export function ExtrudeGizmo() {
         ? '#ffaa00'
         : '#ff8800'
 
-  const showReadout = active || Math.abs(shown) > 1e-4
+  // While the Extrude tool is open its box on the model shows the distance.
+  const showReadout = !extruding && (active || Math.abs(shown) > 1e-4)
 
   // Tip offset for the readout — anchor on whichever arrow currently
   // dominates so the readout follows the active drag.
@@ -621,8 +464,6 @@ export function ExtrudeGizmo() {
           onPointerDown={handlePointerDown(1)}
           onHoverChange={(h) => {
             setHoveredPos(h)
-            if (h) gl.domElement.style.cursor = 'grab'
-            else if (!active) gl.domElement.style.cursor = ''
           }}
         />
       )}
@@ -640,8 +481,6 @@ export function ExtrudeGizmo() {
           onPointerDown={handlePointerDown(-1)}
           onHoverChange={(h) => {
             setHoveredNeg(h)
-            if (h) gl.domElement.style.cursor = 'grab'
-            else if (!active) gl.domElement.style.cursor = ''
           }}
         />
       )}

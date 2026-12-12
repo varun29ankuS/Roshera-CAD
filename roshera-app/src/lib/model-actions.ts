@@ -184,13 +184,16 @@ export async function sendDirectShell(thickness: number) {
  * exists in the protocol yet). Plane defaults to XY (mirror through
  * the world Z=0 plane).
  */
-export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy') {
+/** What a tool's commit learns: done, or the kernel's reason it refused. */
+export type ActionResult = { ok: true } | { ok: false; reason: string }
+
+export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy'): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const selectedIds = Array.from(useSceneStore.getState().selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Mirror.', 'system')
-    return
+    return { ok: false, reason: 'Select one part' }
   }
 
   const [object] = selectedIds
@@ -219,9 +222,11 @@ export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy') {
       throw new Error(data?.error || 'malformed response')
     }
     addLine(`Mirrored ${object.slice(0, 6)} across the ${plane.toUpperCase()} plane.`, 'system')
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Mirror failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -608,13 +613,13 @@ export async function sendDirectLinearPattern(
   axis: 'x' | 'y' | 'z' = 'x',
   spacing: number = 15,
   count: number = 3,
-) {
+): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const selectedIds = Array.from(useSceneStore.getState().selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Linear Pattern.', 'system')
-    return
+    return { ok: false, reason: 'Select one part' }
   }
   const [object] = selectedIds
   const direction: [number, number, number] =
@@ -641,9 +646,11 @@ export async function sendDirectLinearPattern(
       throw new Error(data?.error || 'malformed response')
     }
     addLine(`Linear pattern: created ${data.count} copies of ${object.slice(0, 6)}.`, 'system')
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Linear pattern failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -658,13 +665,13 @@ export async function sendDirectCircularPattern(
   axis: 'x' | 'y' | 'z' = 'z',
   count: number = 6,
   totalAngleRad: number = Math.PI * 2,
-) {
+): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const selectedIds = Array.from(useSceneStore.getState().selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Circular Pattern.', 'system')
-    return
+    return { ok: false, reason: 'Select one part' }
   }
   const [object] = selectedIds
   const axisVec: [number, number, number] =
@@ -697,9 +704,11 @@ export async function sendDirectCircularPattern(
       throw new Error(data?.error || 'malformed response')
     }
     addLine(`Circular pattern: created ${data.count} copies of ${object.slice(0, 6)}.`, 'system')
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Circular pattern failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
