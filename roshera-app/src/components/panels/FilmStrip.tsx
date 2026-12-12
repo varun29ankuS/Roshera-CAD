@@ -24,6 +24,7 @@ import { nextPlayIndex } from '@/lib/slider'
 import { prefetchStep, useHistoryView } from '@/stores/history-view-store'
 import { DocumentScopedCache, scopeToken } from '@/lib/document-scope'
 import { shareInFlight } from '@/lib/in-flight'
+import { createLimiter } from '@/lib/request-limiter'
 import { useDocumentStore } from '@/stores/document-store'
 
 // Compact clips (Varun 2026-11-13): the viewport is the viewer; the track is
@@ -48,6 +49,34 @@ const pictures = new DocumentScopedCache<string>(MAX_PICTURES, (url) => URL.revo
  *  re-run effect (or a second strip) shares the request instead of asking
  *  again -- each step picture was fetched twice on every switch. */
 const pictureLoads = new Map<string, Promise<string | null>>()
+/** A few pictures at a time: the strip of a 569-step document asked for 337
+ *  at once and emptied the read budget (429s for the history and the
+ *  notebook after them, 2026-12-12). */
+const pictureSlots = createLimiter(6)
+
+/** True once `ref`'s element has come within reach of the screen (and from
+ *  then on): a step's picture is fetched when it can be seen, not because
+ *  the strip has a row for it. */
+function useSeen(ref: React.RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = useState(false)
+  useEffect(() => {
+    const el = ref.current
+    if (seen || !el) return
+    if (typeof IntersectionObserver === 'undefined') {
+      setSeen(true)
+      return
+    }
+    const watch = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setSeen(true)
+      },
+      { rootMargin: '200px' },
+    )
+    watch.observe(el)
+    return () => watch.disconnect()
+  }, [ref, seen])
+  return seen
+}
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
@@ -83,12 +112,14 @@ export function FramePicture({
   const kept = pictures.get(key)
   const url = kept ?? (loaded?.key === loadKey ? loaded.url : null)
   const failed = !kept && loaded?.key === loadKey && loaded.failed
+  const holder = useRef<HTMLSpanElement>(null)
+  const seen = useSeen(holder)
   useEffect(() => {
-    if (pictures.has(key)) return
+    if (!seen || pictures.has(key)) return
     let live = true
     const token = scopeToken()
     shareInFlight(pictureLoads, `${token.generation}|${key}`, () =>
-      fetch(framePictureUrl(branch, seq, px * scale))
+      pictureSlots(() => fetch(framePictureUrl(branch, seq, px * scale)))
         .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then((blob) => {
           const objectUrl = URL.createObjectURL(blob)
@@ -109,20 +140,22 @@ export function FramePicture({
     return () => {
       live = false
     }
-  }, [branch, seq, px, scale, key, loadKey])
-  if (failed) {
-    return <span className="flex h-full w-full items-center justify-center text-[11px] text-muted-foreground">no picture</span>
-  }
-  if (!url) return null
+  }, [seen, branch, seq, px, scale, key, loadKey])
   return (
-    <img
-      src={url}
-      width={px}
-      height={px}
-      alt={alt}
-      draggable={false}
-      className="block h-full w-full object-contain animate-in fade-in duration-300 motion-reduce:animate-none"
-    />
+    <span ref={holder} className="block h-full w-full">
+      {failed ? (
+        <span className="flex h-full w-full items-center justify-center text-[11px] text-muted-foreground">no picture</span>
+      ) : url ? (
+        <img
+          src={url}
+          width={px}
+          height={px}
+          alt={alt}
+          draggable={false}
+          className="block h-full w-full object-contain animate-in fade-in duration-300 motion-reduce:animate-none"
+        />
+      ) : null}
+    </span>
   )
 }
 
