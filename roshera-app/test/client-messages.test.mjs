@@ -144,7 +144,7 @@ test('a server Error frame is shown to the user, not only logged', () => {
 test('there is no scale tool: the kernel transform route carries no scale', () => {
   assert.doesNotMatch(read('stores/scene-store.ts'), /export type TransformTool = [^\n]*'scale'/)
   assert.doesNotMatch(read('lib/shortcuts.ts'), /setActiveTool\('scale'\)/)
-  assert.doesNotMatch(read('components/layout/ToolBar.tsx'), /handleToolChange\('scale'\)/)
+  assert.doesNotMatch(read('lib/commands/catalog.ts'), /scale/, 'no command scales a part')
   assert.doesNotMatch(read('components/CommandPalette.tsx'), /\['scale',/)
   // The properties panel shows scale but cannot set it.
   const panel = read('components/panels/PropertiesPanel.tsx')

@@ -2,7 +2,8 @@ import { ModifyDialogHost } from '@/components/commands/ModifyDialogHost'
 import { useEffect, useState, useCallback, type CSSProperties } from 'react'
 import { TopBar } from '@/components/layout/TopBar'
 import { AgentShowBar } from '@/components/layout/AgentShowBar'
-import { ToolBar } from '@/components/layout/ToolBar'
+import { Ribbon } from '@/components/layout/Ribbon'
+import { WorkspaceRail } from '@/components/layout/WorkspaceRail'
 import { StatusBar } from '@/components/layout/StatusBar'
 import { CADViewport } from '@/components/viewport/CADViewport'
 import { AgentEyePanel } from '@/components/viewport/AgentEyePanel'
@@ -220,7 +221,14 @@ export function App() {
       <div className="pointer-events-none relative z-50 h-0">
         <AgentShowBar />
       </div>
+      {/* The workspace rail on the left; the ribbon over the Part
+          workspace -- both generated from the command registry (U1, the
+          approved screens artifact). */}
       <div className="relative flex flex-1 min-h-0">
+        <WorkspaceRail />
+        <div className="relative flex min-w-0 flex-1 flex-col">
+        {docMode === 'part' && <Ribbon />}
+        <div className="relative flex flex-1 min-h-0">
         {/* The Drawing workspace replaces the 3D pipeline entirely:
             no ToolBar (modelling primitives are irrelevant in a 2D
             sheet workspace), no PropertiesPanel, no Timeline strip.
@@ -267,9 +275,6 @@ export function App() {
             {/* The modify tool panel (fillet, chamfer, shell) shows in the
                 viewport's left slot, so it mounts inside the slots. */}
             <ModifyDialogHost />
-            {/* DFM keeps the model and its history but not the modelling
-                tools: it is a check on the part, run on its own. */}
-            {!checkWorkspace && <ToolBar />}
 
             {/* The tree lives INSIDE the viewport, over the model — not beside
                 it. I had docked it as a column for symmetry with the right
@@ -432,6 +437,8 @@ export function App() {
               </div>
             </div>
           </OverlaySlotsContext.Provider>
+        </div>
+        </div>
         </div>
       </div>
       {/* Timeline — horizontal strip, full width. Hidden in Drawing

@@ -27,10 +27,30 @@ export interface AppState extends CommandState {
   parts: number
   /** Faces picked (Face pick mode). */
   facesPicked: number
+  /** The sketch bench, while it is open. */
+  bench: BenchState | null
+}
+
+/** What the sketch bench's commands read. */
+export interface BenchState {
+  /** Sketch entities selected. */
+  selected: number
+  /** The constraints the selection takes (`lib/sketch-bench` constraintsFor). */
+  offers: readonly SketchConstraint[]
+  /** Exactly one point is selected (Fix pins it). */
+  onePoint: boolean
+  /** A drawn constraint is selected (Delete removes it). */
+  constraintSelected: boolean
+  /** Steps the bench can undo. */
+  undoable: number
+  /** The sketch has no geometry yet. */
+  empty: boolean
+  /** A change is on its way to the kernel. */
+  busy: boolean
 }
 
 /** Everywhere: every workspace and the sketch. */
-export const EVERYWHERE: readonly Context[] = ['part', 'assembly', 'drawing', 'dfm', 'simulate', 'sketch']
+export const EVERYWHERE: readonly Context[] = ['part', 'assembly', 'drawing', 'dfm', 'simulate', 'sketch', 'sketch-panel']
 /** Where the app's undo changes the document's history (a sketch has its
  *  own Ctrl+Z, for the sketch). */
 export const HISTORY: readonly Context[] = ['part', 'assembly', 'drawing', 'dfm', 'simulate']
@@ -57,6 +77,50 @@ export const PICKS = [
 ] as const
 
 export const EXPORTS = ['STEP', 'STL', 'OBJ', 'ROS'] as const
+
+/** The sketch bench's drawing tools: [id, label, key]. The id is the bench's
+ *  tool (`lib/sketch-bench` BenchTool). */
+export const SKETCH_DRAW = [
+  ['line', 'Line', 'L'],
+  ['centerline', 'Centre line', null],
+  ['rectangle', 'Rectangle', 'R'],
+  ['center-rectangle', 'Centre rectangle', null],
+  ['circle', 'Circle', 'C'],
+  ['arc3', '3-point arc', 'A'],
+  ['arc-center', 'Centre arc', null],
+  ['polygon', 'Polygon', 'P'],
+  ['slot', 'Slot', null],
+  ['spline', 'Spline', 'S'],
+  ['point', 'Point', null],
+] as const
+
+/** The bench's modify tools that work by clicking: [id, label, key]. */
+export const SKETCH_MODIFY = [
+  ['trim', 'Trim', 'T'],
+  ['extend', 'Extend', null],
+  ['fillet', 'Sketch fillet', 'F'],
+  ['chamfer', 'Sketch chamfer', null],
+  ['mirror', 'Sketch mirror', 'M'],
+  ['circular-pattern', 'Sketch circular pattern', null],
+] as const
+
+/** The geometric constraints the bench applies to a selection: [kind, label,
+ *  what it needs]. */
+export const SKETCH_CONSTRAINTS = [
+  ['Horizontal', 'Horizontal', 'a line'],
+  ['Vertical', 'Vertical', 'a line'],
+  ['Coincident', 'Coincident', 'two points'],
+  ['PointOnCurve', 'Point on curve', 'a point and a line or curve'],
+  ['Midpoint', 'Midpoint', 'a point and a line'],
+  ['Parallel', 'Parallel', 'two lines'],
+  ['Perpendicular', 'Perpendicular', 'two lines'],
+  ['Equal', 'Equal', 'two lines, or two circles or arcs'],
+  ['Tangent', 'Tangent', 'a line and a circle or arc, or two of them'],
+  ['Concentric', 'Concentric', 'two circles or arcs'],
+  ['Symmetric', 'Symmetric', 'two points and a line'],
+] as const
+
+export type SketchConstraint = (typeof SKETCH_CONSTRAINTS)[number][0]
 
 /** The primitives Create makes, with the size it makes them (mm). */
 export const PRIMITIVES = [
@@ -112,6 +176,21 @@ export type CommandId =
   | 'inspect.interference'
   | 'help.getting-started'
   | 'theme.toggle'
+  | `sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`
+  | `sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`
+  | `sketch.constrain.${Lowercase<SketchConstraint>}`
+  | 'sketch.fix'
+  | 'sketch.dimension'
+  | 'sketch.offset'
+  | 'sketch.linear-pattern'
+  | 'sketch.select'
+  | 'sketch.delete'
+  | 'sketch.construction'
+  | 'sketch.undo'
+  | 'sketch.end-chain'
+  | 'sketch.escape'
+  | 'sketch.finish'
+  | 'sketch.cancel'
 
 export interface CatalogEntry extends CommandDef<AppState> {
   id: CommandId
@@ -124,6 +203,8 @@ const twoParts = (s: AppState) => (s.selectedParts !== 2 ? 'Select two parts (Sh
 const twoOrMoreParts = (s: AppState) => (s.selectedParts < 2 ? 'Select two or more parts (Shift-click)' : null)
 const twoFaces = (s: AppState) => (s.facesPicked !== 2 ? 'Pick two faces (Face pick mode, 2; Shift-click the second)' : null)
 const PART: readonly Context[] = ['part']
+const SKETCH: readonly Context[] = ['sketch']
+const benchSelection = (what: string) => (s: AppState) => (!s.bench || s.bench.selected === 0 ? `Select ${what} first` : null)
 
 export const CATALOG: readonly CatalogEntry[] = [
   { id: 'palette.open', label: 'Search commands', group: 'Help', where: EVERYWHERE, shortcuts: ['Ctrl+K'], whileTyping: true, keywords: ['commands', 'find', 'search'] },
@@ -186,6 +267,48 @@ export const CATALOG: readonly CatalogEntry[] = [
 
   { id: 'help.getting-started', label: 'Getting started', group: 'Help', where: EVERYWHERE, keywords: ['help', 'guide', 'tour', 'how'] },
   { id: 'theme.toggle', label: 'Switch light or dark theme', group: 'Appearance', where: EVERYWHERE, keywords: ['dark', 'light', 'theme', 'colors'] },
+
+  // The sketch bench (its tools were a rail of their own with their own keys,
+  // until 2026-12-12). They apply only while a sketch is open on the bench.
+  ...SKETCH_DRAW.map(([tool, label, key]): CatalogEntry => ({ id: `sketch.draw.${tool}`, label, group: 'Sketch: draw', where: SKETCH, shortcuts: key ? [key] : undefined, keywords: ['draw', 'sketch', tool] })),
+  { id: 'sketch.dimension', label: 'Smart dimension', group: 'Sketch: constrain', where: SKETCH, shortcuts: ['D'], keywords: ['dimension', 'size', 'distance', 'radius', 'angle'] },
+  ...SKETCH_MODIFY.map(([tool, label, key]): CatalogEntry => ({ id: `sketch.modify.${tool}`, label, group: 'Sketch: modify', where: SKETCH, shortcuts: key ? [key] : undefined, keywords: ['sketch', tool] })),
+  { id: 'sketch.offset', label: 'Sketch offset', group: 'Sketch: modify', where: SKETCH, keywords: ['offset', 'parallel copy'], available: benchSelection('a closed loop') },
+  { id: 'sketch.linear-pattern', label: 'Sketch linear pattern', group: 'Sketch: modify', where: SKETCH, keywords: ['pattern', 'array'], available: benchSelection('what to pattern') },
+  ...SKETCH_CONSTRAINTS.map(
+    ([kind, label, needs]): CatalogEntry => ({
+      id: `sketch.constrain.${kind.toLowerCase() as Lowercase<SketchConstraint>}`,
+      label,
+      group: 'Sketch: constrain',
+      where: SKETCH,
+      keywords: ['constraint', 'relation', kind.toLowerCase()],
+      available: (s) => (s.bench?.offers.includes(kind) ? null : `Select ${needs}`),
+    }),
+  ),
+  { id: 'sketch.fix', label: 'Fix', group: 'Sketch: constrain', where: SKETCH, keywords: ['pin', 'lock', 'ground'], available: (s) => (s.bench?.onePoint ? null : 'Select a point') },
+  { id: 'sketch.select', label: 'Select', group: 'Sketch: edit', where: SKETCH, shortcuts: ['V'] },
+  {
+    id: 'sketch.delete',
+    label: 'Delete from the sketch',
+    group: 'Sketch: edit',
+    where: SKETCH,
+    shortcuts: ['Del', 'Backspace'],
+    keywords: ['remove', 'erase'],
+    available: (s) => (s.bench && (s.bench.selected > 0 || s.bench.constraintSelected) ? null : 'Select geometry or a constraint first'),
+  },
+  { id: 'sketch.construction', label: 'Construction geometry', group: 'Sketch: edit', where: SKETCH, shortcuts: ['X'], keywords: ['reference', 'helper', 'dashed'], available: benchSelection('the geometry') },
+  { id: 'sketch.undo', label: 'Undo in the sketch', group: 'Sketch: edit', where: SKETCH, shortcuts: ['Ctrl+Z'], available: (s) => (s.bench && s.bench.undoable > 0 ? null : 'Nothing to undo in this sketch') },
+  { id: 'sketch.end-chain', label: 'End the line chain', group: 'Sketch: edit', where: SKETCH, shortcuts: ['Enter'] },
+  { id: 'sketch.escape', label: 'Step back (tool, then selection)', group: 'Sketch: edit', where: SKETCH, shortcuts: ['Esc'] },
+  {
+    id: 'sketch.finish',
+    label: 'Finish sketch',
+    group: 'Sketch',
+    where: SKETCH,
+    keywords: ['done', 'complete', 'extrude', 'exit'],
+    available: (s) => (!s.bench ? 'No sketch is open' : s.bench.busy ? 'The sketch is still updating' : s.bench.empty ? 'Draw something first' : null),
+  },
+  { id: 'sketch.cancel', label: 'Cancel sketch', group: 'Sketch', where: SKETCH, keywords: ['discard', 'exit', 'close'] },
 ]
 
 /** A command's entry by id. */

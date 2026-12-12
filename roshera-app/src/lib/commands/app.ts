@@ -8,7 +8,22 @@
 import { invalidate } from '@react-three/fiber'
 import * as THREE from 'three'
 import { availability, type Context } from '@/lib/commands/core'
-import { CATALOG, EXPORTS, PICKS, PRIMITIVES, VIEWS, type AppState, type CatalogEntry, type CommandId } from '@/lib/commands/catalog'
+import {
+  CATALOG,
+  EXPORTS,
+  PICKS,
+  PRIMITIVES,
+  SKETCH_CONSTRAINTS,
+  SKETCH_DRAW,
+  SKETCH_MODIFY,
+  VIEWS,
+  type AppState,
+  type BenchState,
+  type CatalogEntry,
+  type CommandId,
+  type SketchConstraint,
+} from '@/lib/commands/catalog'
+import { constraintsFor } from '@/lib/sketch-bench'
 import {
   sendDirectBoolean,
   sendDirectCircularPattern,
@@ -45,14 +60,42 @@ type Run = () => void | Promise<unknown>
  *  older sketch panel both own the keys while open: either is "sketch". */
 export function appState(): AppState {
   const scene = useSceneStore.getState()
-  const sketching = useSketchBench.getState().sketchId !== null || scene.sketch.active
-  const context: Context = sketching ? 'sketch' : (useDocModeStore.getState().mode ?? 'part')
+  const bench = useSketchBench.getState()
+  const context: Context =
+    bench.sketchId !== null ? 'sketch' : scene.sketch.active ? 'sketch-panel' : (useDocModeStore.getState().mode ?? 'part')
   return {
     context,
     selectedParts: scene.selectedIds.size,
     parts: scene.objectOrder.length,
     facesPicked: scene.subElementSelections.filter((s) => s.type === 'face').length,
+    bench: bench.sketchId === null ? null : benchState(),
   }
+}
+
+/** The sketch bench as its commands read it. */
+function benchState(): BenchState {
+  const b = useSketchBench.getState()
+  const m = b.summary
+  const drawn = m ? m.lines.length + m.circles.length + (m.arcs?.length ?? 0) + (m.splines?.length ?? 0) : 0
+  return {
+    selected: b.selection.length,
+    offers: constraintsFor(b.selection)
+      .map((o) => o.kind)
+      .filter((k): k is SketchConstraint => SKETCH_CONSTRAINTS.some(([kind]) => kind === k)),
+    onePoint: b.selection.length === 1 && 'Point' in b.selection[0],
+    constraintSelected: b.selectedConstraint !== null,
+    undoable: b.history.length,
+    empty: drawn === 0,
+    busy: b.busy,
+  }
+}
+
+const bench = () => useSketchBench.getState()
+
+/** Apply the constraint the selection takes of this kind. */
+function constrain(kind: SketchConstraint): void {
+  const offer = constraintsFor(bench().selection).find((o) => o.kind === kind)
+  if (offer) void bench().applyConstraint(offer)
 }
 
 /** Export the selected parts, or every part when none is selected (what the
@@ -119,6 +162,32 @@ const PRIMITIVE_SIZE: Record<(typeof PRIMITIVES)[number][0], Record<string, numb
 }
 
 const RUNS: Record<CommandId, Run> = {
+  ...(Object.fromEntries(SKETCH_DRAW.map(([tool]) => [`sketch.draw.${tool}`, () => bench().setTool(tool)])) as Record<`sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`, Run>),
+  ...(Object.fromEntries(SKETCH_MODIFY.map(([tool]) => [`sketch.modify.${tool}`, () => bench().setTool(tool)])) as Record<`sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`, Run>),
+  ...(Object.fromEntries(SKETCH_CONSTRAINTS.map(([kind]) => [`sketch.constrain.${kind.toLowerCase()}`, () => constrain(kind)])) as Record<`sketch.constrain.${Lowercase<SketchConstraint>}`, Run>),
+  'sketch.fix': () => {
+    const sel = bench().selection
+    if (sel.length === 1 && 'Point' in sel[0]) void bench().fixPoint(sel[0].Point)
+  },
+  'sketch.dimension': () => bench().setTool('dimension'),
+  'sketch.offset': () => bench().setAction('offset'),
+  'sketch.linear-pattern': () => bench().setAction('linear-pattern'),
+  'sketch.select': () => bench().setTool('select'),
+  'sketch.delete': () => bench().deleteSelection(),
+  'sketch.construction': () => bench().toggleConstruction(),
+  'sketch.undo': () => bench().undo(),
+  'sketch.end-chain': () => bench().endChain(),
+  // Esc steps back one level: an open value field, then a bar action, then
+  // the tool and the selection (the bench's own escape).
+  'sketch.escape': () => {
+    const b = bench()
+    if (b.editing) b.setEditing(null)
+    else if (b.action) b.setAction(null)
+    else b.escape()
+  },
+  'sketch.finish': () => bench().complete(),
+  'sketch.cancel': () => bench().close(),
+
   'palette.open': () => useCommandPaletteStore.getState().toggle(),
   ...(Object.fromEntries(WORKSPACES.map((w) => [`workspace.${w.id}`, () => useDocModeStore.getState().setMode(w.id)])) as Record<`workspace.${(typeof WORKSPACES)[number]['id']}`, Run>),
 

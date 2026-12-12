@@ -508,6 +508,123 @@ TOOLS = {
 
 
 # --------------------------------------------------------------------------
+# Views, framing and measuring (the command registry's View and Inspect
+# commands, 2026-12-12). A view is a wire cube with the face it looks at as a
+# yellow plate -- seen through the frame whichever side it is, as CAD view
+# menus draw them; the isometric view marks the corner it looks from.
+# --------------------------------------------------------------------------
+
+_H = 0.62
+
+
+def _wire(p):
+    return box_frame(p, V(0, 0, 0), V(_H, _H, _H), 0.05)
+
+
+def _face_plate(axis, sign):
+    def f(p):
+        c = [0.0, 0.0, 0.0]
+        h = [_H * 0.82, _H * 0.82, _H * 0.82]
+        c[axis] = sign * _H
+        h[axis] = 0.045
+        return box(p, V(*c), V(*h))
+    return f
+
+
+def _view(axis, sign):
+    plate = _face_plate(axis, sign)
+    return lambda: Scene(lambda p: union(_wire(p), plate(p)), {"feature": on(plate, 0.04)})
+
+
+t_view_front = _view(1, -1)
+t_view_back = _view(1, 1)
+t_view_left = _view(0, -1)
+t_view_right = _view(0, 1)
+t_view_top = _view(2, 1)
+t_view_bottom = _view(2, -1)
+
+
+def t_view_iso():
+    def corner(p):
+        return sphere(p, V(_H, -_H, _H), 0.2)
+    return Scene(lambda p: union(box(p, V(0, 0, 0), V(_H, _H, _H)), corner(p)), {"feature": on(corner, 0.05)})
+
+
+def t_view_focus():
+    def frame(p):
+        return box_frame(p, V(0, 0, 0), V(0.8, 0.8, 0.8), 0.05)
+
+    def part(p):
+        return box(p, V(0, 0, 0), V(0.38, 0.38, 0.38))
+    return Scene(lambda p: union(frame(p), part(p)), {"feature": on(frame, 0.04)})
+
+
+def t_dimensions():
+    def part(p):
+        return box(p, V(0, 0, -0.2), V(0.7, 0.45, 0.35))
+
+    def dim(p):
+        return union(arrow(p, V(0, -0.45, 0.45), V(0.7, -0.45, 0.45), 0.05),
+                     arrow(p, V(0, -0.45, 0.45), V(-0.7, -0.45, 0.45), 0.05))
+    return Scene(lambda p: union(part(p), dim(p)), {"feature": on(dim, 0.04)})
+
+
+def t_distance():
+    def a(p):
+        return box(p, V(-0.65, 0, 0), V(0.3, 0.45, 0.45))
+
+    def b(p):
+        return box(p, V(0.65, 0, 0), V(0.3, 0.45, 0.45))
+
+    def gap(p):
+        return union(arrow(p, V(0, -0.1, 0.1), V(0.33, -0.1, 0.1), 0.05),
+                     arrow(p, V(0, -0.1, 0.1), V(-0.33, -0.1, 0.1), 0.05))
+    return Scene(lambda p: union(union(a(p), b(p)), gap(p)), {"feature": on(gap, 0.04)})
+
+
+def t_assembly():
+    def base(p):
+        return box(p, V(0, 0, -0.35), V(0.75, 0.55, 0.25))
+
+    def top(p):
+        return box(p, V(0.15, 0.05, 0.3), V(0.35, 0.35, 0.38))
+    return Scene(lambda p: union(base(p), top(p)), {"feature": on(top, 0.04)})
+
+
+def t_simulate():
+    def beam(p):
+        return box(p, V(0, 0, 0.1), V(0.85, 0.22, 0.18))
+
+    def wall(p):
+        return box(p, V(-0.95, 0, 0), V(0.1, 0.5, 0.6))
+
+    def load(p):
+        return arrow(p, V(0.7, 0, 1.0), V(0.7, 0, 0.32), 0.06)
+    return Scene(lambda p: union(union(beam(p), wall(p)), load(p)), {"go": on(load, 0.05), "feature": on(beam, 0.04)})
+
+
+def t_axes():
+    def x(p):
+        return arrow(p, V(0, 0, 0), V(1.05, 0, 0), 0.06)
+
+    def y(p):
+        return arrow(p, V(0, 0, 0), V(0, 1.05, 0), 0.06)
+
+    def z(p):
+        return arrow(p, V(0, 0, 0), V(0, 0, 1.05), 0.06)
+    return Scene(lambda p: union(union(union(x(p), y(p)), z(p)), sphere(p, V(0, 0, 0), 0.16)),
+                 {"stop": on(x, 0.05), "go": on(y, 0.05), "info": on(z, 0.05)})
+
+
+TOOLS.update({
+    "view-front": t_view_front, "view-back": t_view_back, "view-left": t_view_left,
+    "view-right": t_view_right, "view-top": t_view_top, "view-bottom": t_view_bottom,
+    "view-iso": t_view_iso, "view-focus": t_view_focus, "dimensions": t_dimensions,
+    "distance": t_distance, "assembly": t_assembly, "simulate": t_simulate, "axes": t_axes,
+})
+
+
+# --------------------------------------------------------------------------
 # Glyphs: a 2D shape (in the unit square, y up) raised into a thin slab and
 # seen almost face-on. 2D helpers return signed distance in the plane.
 # --------------------------------------------------------------------------
@@ -770,5 +887,25 @@ _g("tags", G("feature", lambda p: np.minimum(d_rect(p, (-0.25, 0.12), (0.5, 0.36
                                   -(np.minimum(d_rect(p, (-0.25, 0.12), (0.5, 0.36), 0.06),
                                                d_tri(p, (0.25, 0.48), (0.25, -0.24), (0.62, 0.12))) - 0.08))),
    G("node", lambda p: d_circle(p, (0.22, 0.12), 0.08)))
+
+# The command registry's (2026-12-12).
+_g("redo", G("body", lambda p: d_arc(p, (-0.1, -0.1), 0.5, 0.11, 1.54, 4.74)),
+   G("body", lambda p: d_seg(p, (-0.1, 0.4), (0.35, 0.4), 0.11)),
+   G("go", lambda p: d_head(p, (0.72, 0.4), (1, 0), 0.42)))
+_g("select-all", G("body", lambda p: np.maximum(np.abs(d_rect(p, (0, 0), (0.72, 0.72), 0.08)) - 0.07,
+                                                 -(np.abs(((p[..., 0] + p[..., 1]) * 2.2) % 1 - 0.5) - 0.2))),
+   G("feature", lambda p: d_rect(p, (-0.2, 0.2), (0.22, 0.22), 0.04)),
+   G("feature", lambda p: d_rect(p, (0.25, -0.25), (0.22, 0.22), 0.04)))
+_g("deselect", G("body", lambda p: np.maximum(np.abs(d_rect(p, (0, 0), (0.72, 0.72), 0.08)) - 0.07,
+                                               -(np.abs(((p[..., 0] + p[..., 1]) * 2.2) % 1 - 0.5) - 0.2))),
+   G("stop", lambda p: np.minimum(d_seg(p, (-0.3, -0.3), (0.3, 0.3), 0.1), d_seg(p, (-0.3, 0.3), (0.3, -0.3), 0.1))))
+_g("drawing", G("body", lambda p: d_rect(p, (0, 0), (0.62, 0.8), 0.05)),
+   G("feature", lambda p: d_rect(p, (-0.18, 0.28), (0.3, 0.26), 0.03)),
+   G("ink", lambda p: np.minimum(d_seg(p, (-0.42, -0.25), (0.42, -0.25), 0.05), d_seg(p, (-0.42, -0.5), (0.2, -0.5), 0.05))))
+_g("dfm", G("body", lambda p: d_rect(p, (-0.1, 0.05), (0.6, 0.72), 0.05)),
+   G("ink", lambda p: np.minimum(np.minimum(d_seg(p, (-0.45, 0.45), (0.3, 0.45), 0.05), d_seg(p, (-0.45, 0.2), (0.2, 0.2), 0.05)),
+                                 d_seg(p, (-0.45, -0.05), (0.05, -0.05), 0.05))),
+   G("go", lambda p: d_circle(p, (0.42, -0.45), 0.34)),
+   G("node", lambda p: d_poly(p, [(0.27, -0.45), (0.38, -0.57), (0.58, -0.33)], 0.05)))
 
 GLYPHS = {name: make for name, make in GL.items()}

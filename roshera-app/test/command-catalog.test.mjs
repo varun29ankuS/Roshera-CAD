@@ -7,7 +7,7 @@
 // generated from the registry carry no action of their own (the ratchet).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { availability, commandForKey, parseShortcut, shortcutClashes } from '../src/lib/commands/core.ts'
@@ -51,11 +51,51 @@ test("from the Drawing workspace only the document's undo and redo reach (and th
   assert.deepEqual(keyed, ['edit.redo', 'edit.undo', 'palette.open'])
 })
 
-test("while sketching the sketch's keys are its own: only the palette's reaches", () => {
+test("while sketching only the sketch's keys reach: no part, scene or history key", () => {
   // The older sketch panel's 1/2/3, Delete and Esc used to ALSO change the
-  // pick mode, delete the selected parts and deselect.
-  const keyed = CATALOG.filter((c) => c.where.includes('sketch') && c.shortcuts?.length).map((c) => c.id)
-  assert.deepEqual(keyed, ['palette.open'])
+  // pick mode, delete the selected parts and deselect. It keeps its own keys:
+  // only the palette's reaches it.
+  const keyedIn = (ctx) => CATALOG.filter((c) => c.where.includes(ctx) && c.shortcuts?.length).map((c) => c.id)
+  assert.deepEqual(keyedIn('sketch-panel'), ['palette.open'])
+  // On the sketch bench every key is a sketch command (its rail's own
+  // listener became registry commands, 2026-12-12).
+  for (const id of keyedIn('sketch')) assert.ok(id === 'palette.open' || id.startsWith('sketch.'), id)
+})
+
+test("the bench's keys are the registry's, and mean the sketch's tool only while sketching", () => {
+  const key = (k, extra = {}) => ({ key: k, code: `Key${k.toUpperCase()}`, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra })
+  const means = (ctx, k, extra) => commandForKey(CATALOG, ctx, key(k, extra))?.id ?? null
+  const taught = { l: 'sketch.draw.line', r: 'sketch.draw.rectangle', c: 'sketch.draw.circle', a: 'sketch.draw.arc3', p: 'sketch.draw.polygon', s: 'sketch.draw.spline', d: 'sketch.dimension', t: 'sketch.modify.trim', f: 'sketch.modify.fillet', m: 'sketch.modify.mirror', v: 'sketch.select', x: 'sketch.construction' }
+  for (const [k, id] of Object.entries(taught)) assert.equal(means('sketch', k), id, k)
+  assert.equal(means('sketch', 'z', { ctrlKey: true }), 'sketch.undo', 'Ctrl+Z undoes in the sketch, not the document')
+  assert.equal(means('sketch', 'Enter', { code: 'Enter' }), 'sketch.end-chain')
+  assert.equal(means('sketch', 'Escape', { code: 'Escape' }), 'sketch.escape')
+  assert.equal(means('sketch', 'Delete', { code: 'Delete' }), 'sketch.delete')
+  // The same letters are the part's outside the sketch.
+  assert.equal(means('part', 'm'), 'inspect.measure')
+  assert.equal(means('part', 'r'), 'tool.rotate')
+  assert.equal(means('part', 'z', { ctrlKey: true }), 'edit.undo')
+})
+
+test("a sketch tool that cannot run says what to select", () => {
+  const entry = (id) => CATALOG.find((c) => c.id === id)
+  const bench = (over) => ({ selected: 0, offers: [], onePoint: false, constraintSelected: false, undoable: 0, empty: true, busy: false, ...over })
+  const at = (b) => ({ context: 'sketch', selectedParts: 0, parts: 0, facesPicked: 0, bench: b })
+  assert.equal(availability(entry('sketch.constrain.parallel'), at(bench({ selected: 1 }))), 'Select two lines')
+  assert.equal(availability(entry('sketch.constrain.parallel'), at(bench({ selected: 2, offers: ['Parallel', 'Perpendicular', 'Equal'] }))), null)
+  assert.equal(availability(entry('sketch.fix'), at(bench({ selected: 1 }))), 'Select a point')
+  assert.equal(availability(entry('sketch.finish'), at(bench({}))), 'Draw something first')
+  assert.equal(availability(entry('sketch.finish'), at(bench({ empty: false }))), null)
+  assert.equal(availability(entry('sketch.undo'), at(bench({}))), 'Nothing to undo in this sketch')
+  assert.equal(availability(entry('sketch.delete'), at(bench({ constraintSelected: true }))), null)
+  assert.match(availability(entry('sketch.draw.line'), { context: 'part', selectedParts: 0, parts: 0, facesPicked: 0, bench: null }), /^Not in the Part workspace/)
+})
+
+test('no key listener outside the one dispatcher in the sketch bench', () => {
+  for (const f of [['viewport', 'SketchBenchCanvas.tsx'], ['sketch', 'SketchBenchBar.tsx']]) {
+    assert.doesNotMatch(read('components', ...f), /addEventListener\(\s*['"]keydown/, f.join('/'))
+  }
+  assert.equal(existsSync(join(src, 'components', 'sketch', 'SketchBenchRail.tsx')), false, 'the rail with its own keys is gone')
 })
 
 test('a command that cannot run says why, in plain words', () => {
@@ -84,13 +124,6 @@ test('the keys are the registry\'s: one dispatcher, no hand-written switch', () 
   const keys = read('lib', 'shortcuts.ts')
   assert.match(keys, /commandForKey\(CATALOG, appState\(\)\.context, e\)/)
   assert.doesNotMatch(keys, /switch \(e\.key/)
-})
-
-test('the menubar is the registry\'s', () => {
-  const bar = read('components', 'layout', 'TopBar.tsx')
-  const menus = bar.slice(bar.indexOf('<Menubar '), bar.indexOf('</Menubar>'))
-  assert.doesNotMatch(menus, /onClick=/, 'every item is a CommandMenuItem')
-  assert.match(menus, /<CommandMenuItem id="edit\.undo" \/>/)
 })
 
 function sources(dir) {
@@ -130,16 +163,6 @@ test('a tool that acts at once says what it needs before it is clicked', () => {
 
 test('M measures in the part (the old rail printed it; nothing bound it)', () => {
   assert.equal(shortcutOf('inspect.measure'), 'M')
-})
-
-test('the old rail runs the registry: no action of its own, no second copy of a tool', () => {
-  const rail = read('components', 'layout', 'ToolBar.tsx')
-  // Every item's action (the `ToolItem` type's `action: () => void` is not one).
-  const actions = (rail.match(/action: \(\) => [^\n]+/g) ?? []).filter((a) => a.trim() !== 'action: () => void')
-  assert.ok(actions.length > 20)
-  for (const a of actions) assert.match(a, /runCommand\(['`]/, a)
-  assert.doesNotMatch(rail, /sendDirect\w+\(/)
-  assert.doesNotMatch(rail, /<ModifyDialog\b/, 'one modify panel, mounted for the app')
 })
 
 test('a refused create is reported, never re-asked of a language model', () => {

@@ -1,0 +1,181 @@
+/**
+ * The ribbon (U1 slice 2b), generated from the command registry: the layout
+ * is `lib/commands/ribbon.ts`; a tool's label, icon, key and the reason it
+ * cannot run come from its command.
+ *
+ * Behaviour, from operating SolidCraft 0.62 (2026-12-12,
+ * `.scratch-solidcraft/study.md` + `catalog.md`), kept uncluttered:
+ *  - a group shows a few buttons; the ▾ beside its label opens the whole
+ *    group, in sections, every row with its key and -- when it cannot run --
+ *    why (an unavailable command is `aria-disabled` with its reason, never a
+ *    native `disabled`, which would drop the reason);
+ *  - a sketch brings its own coloured tab, ending in an Exit group pinned at
+ *    the right; finishing it brings back the tab you were on;
+ *  - menus open and close on click (SolidCraft's hover-follow is an opt-in,
+ *    off by default).
+ *
+ * It replaces the old left tool rail (`ToolBar`) and the sketch bench's rail
+ * (`SketchBenchRail`), which each defined their tools a second time.
+ */
+
+import { useState } from 'react'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { ChevronDown } from '@/components/ui/icons'
+import { availability } from '@/lib/commands/core'
+import { catalogEntry, type AppState, type CommandId } from '@/lib/commands/catalog'
+import { runCommand } from '@/lib/commands/app'
+import { groupCommands, ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
+import { cn } from '@/lib/utils'
+import { CommandIcon, useAppState, useCommandOn } from '@/components/commands/command-ui'
+
+/** A command's tooltip: its label and key, and why it cannot run now. */
+function tooltip(id: CommandId, reason: string | null): string {
+  const entry = catalogEntry(id)
+  const key = entry?.shortcuts?.[0]
+  const name = `${entry?.label ?? id}${key ? ` (${key})` : ''}`
+  return reason ? `${name}\n${reason}` : name
+}
+
+/** The ribbon button's label: its short ribbon name, else the command's. */
+function buttonLabel(id: CommandId): string {
+  return RIBBON_LABEL[id] ?? catalogEntry(id)?.label ?? id
+}
+
+/** Rows that remove something read red, as SolidCraft's Delete and Remove do. */
+const destructive = (id: CommandId) => id.endsWith('.delete') || id === 'file.delete-all-parts'
+
+function ToolButton({ id, state, on }: { id: CommandId; state: AppState; on: (id: CommandId) => boolean }) {
+  const entry = catalogEntry(id)
+  if (!entry) return null
+  const reason = availability(entry, state)
+  const pressed = on(id)
+  return (
+    <button
+      type="button"
+      aria-disabled={reason !== null || undefined}
+      aria-pressed={pressed || undefined}
+      title={tooltip(id, reason)}
+      onClick={() => void runCommand(id)}
+      className={cn(
+        'cad-focus flex min-w-14 flex-col items-center gap-[3px] rounded-md px-1.5 pb-1 pt-[5px] text-[11.5px] leading-tight transition-colors',
+        pressed ? 'bg-accent text-foreground shadow-[inset_0_0_0_1px_var(--border)]' : 'text-foreground/80 hover:bg-accent/60',
+        id === 'sketch.finish' && reason === null && 'text-emerald-700 dark:text-emerald-300',
+        reason !== null && 'opacity-45',
+      )}
+    >
+      <CommandIcon id={id} size={24} />
+      <span className="whitespace-nowrap text-center">{buttonLabel(id)}</span>
+    </button>
+  )
+}
+
+/** The group's whole list, in sections: the ▾ beside its label. */
+function GroupMenu({ group, state }: { group: RibbonGroup; state: AppState }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        aria-label={`All ${group.label} tools`}
+        className="cad-focus flex items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground"
+      >
+        {group.label}
+        <ChevronDown size={10} />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-60">
+        {group.menu.map((section, i) => (
+          <DropdownMenuGroup key={section.title ?? i}>
+            {i > 0 && <DropdownMenuSeparator />}
+            {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
+            {section.ids.map((id) => {
+              const entry = catalogEntry(id)
+              if (!entry) return null
+              const reason = availability(entry, state)
+              return (
+                <DropdownMenuItem
+                  key={id}
+                  variant={destructive(id) ? 'destructive' : 'default'}
+                  aria-disabled={reason !== null || undefined}
+                  title={reason ?? undefined}
+                  onClick={() => void runCommand(id)}
+                  className={cn('gap-2', reason !== null && 'opacity-60')}
+                >
+                  <CommandIcon id={id} size={18} />
+                  <span className="flex min-w-0 flex-col">
+                    <span>{entry.label}</span>
+                    {reason && <span className="text-[11px] text-muted-foreground">{reason}</span>}
+                  </span>
+                  {entry.shortcuts?.[0] && <DropdownMenuShortcut>{entry.shortcuts[0]}</DropdownMenuShortcut>}
+                </DropdownMenuItem>
+              )
+            })}
+          </DropdownMenuGroup>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+export function Ribbon() {
+  const state = useAppState()
+  const on = useCommandOn()
+  const tabs = ribbonTabs(state.context)
+  // The tab you chose in the Part workspace; a sketch's own tab stands in for
+  // it while the sketch is open, and this one is there again after.
+  const [chosen, setChosen] = useState(tabs[0].id)
+  const tab = tabs.find((t) => t.id === chosen) ?? tabs[0]
+  return (
+    <div className="border-b border-border bg-card" role="toolbar" aria-label="Tools">
+      <div role="tablist" aria-label="Tool tabs" className="flex h-8 items-end gap-1 px-3">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={t.id === tab.id}
+            onClick={() => setChosen(t.id)}
+            className={cn(
+              'cad-focus relative h-7 px-2.5 text-[13px] transition-colors',
+              t.id === tab.id
+                ? cn(
+                    'font-medium after:absolute after:inset-x-2 after:bottom-0 after:h-0.5',
+                    t.contextual ? 'text-emerald-700 after:bg-emerald-500 dark:text-emerald-300' : 'text-foreground after:bg-primary',
+                  )
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" aria-label={tab.label} className="flex h-[78px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
+        {tab.groups.map((g) => {
+          // The Exit group (Finish, Cancel) keeps its place at the right.
+          const exit = g.label === 'Exit'
+          const more = groupCommands(g).length > g.shown.length
+          return (
+            <section
+              key={g.label}
+              aria-label={g.label}
+              className={cn('flex shrink-0 flex-col items-center border-border px-1.5', exit ? 'ml-auto border-l' : 'border-r')}
+            >
+              <div className="flex flex-1 items-start gap-0.5 pt-1">
+                {g.shown.map((id) => (
+                  <ToolButton key={id} id={id} state={state} on={on} />
+                ))}
+              </div>
+              {more ? <GroupMenu group={g} state={state} /> : <span className="px-1 text-[11px] text-muted-foreground">{g.label}</span>}
+            </section>
+          )
+        })}
+      </div>
+    </div>
+  )
+}

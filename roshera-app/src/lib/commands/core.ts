@@ -15,9 +15,11 @@
  * ranking. Dependency free (`test/command-core.test.mjs`).
  */
 
-/** Where you are: a workspace, or the sketch bench (which owns the keys
- *  while it is open). */
-export type Context = 'part' | 'assembly' | 'drawing' | 'dfm' | 'simulate' | 'sketch'
+/** Where you are: a workspace, the sketch bench ('sketch': its tools are
+ *  registry commands), or the older sketch panel ('sketch-panel', reached
+ *  from the model tree's Edit sketch on a server sketch; it keeps its own
+ *  keys, so only the everywhere commands apply while it is open). */
+export type Context = 'part' | 'assembly' | 'drawing' | 'dfm' | 'simulate' | 'sketch' | 'sketch-panel'
 
 const CONTEXT_LABEL: Record<Context, string> = {
   part: 'Part',
@@ -26,6 +28,7 @@ const CONTEXT_LABEL: Record<Context, string> = {
   dfm: 'DFM',
   simulate: 'Simulate',
   sketch: 'Sketch',
+  'sketch-panel': 'Sketch',
 }
 
 /** The minimum a command's availability rule reads. */
@@ -160,7 +163,7 @@ export function shortcutClashes(defs: readonly CommandDef<never>[]): string[] {
  *  Outside the places it applies it says where it does. */
 export function availability<S extends CommandState>(def: CommandDef<S>, state: S): string | null {
   if (!def.where.includes(state.context)) {
-    const here = state.context === 'sketch' ? 'Not while sketching' : `Not in the ${CONTEXT_LABEL[state.context]} workspace`
+    const here = state.context === 'sketch' || state.context === 'sketch-panel' ? 'Not while sketching' : `Not in the ${CONTEXT_LABEL[state.context]} workspace`
     return `${here}: works in ${def.where.map((w) => CONTEXT_LABEL[w]).join(', ')}`
   }
   return def.available ? def.available(state) : null

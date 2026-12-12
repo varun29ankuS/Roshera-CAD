@@ -276,6 +276,8 @@ function ContextRow() {
   const action = useSketchBench((s) => s.action);
   const opts = useSketchBench((s) => s.opts);
   const setOpts = useSketchBench((s) => s.setOpts);
+  const sides = useSketchBench((s) => s.sides);
+  const setSides = useSketchBench((s) => s.setSides);
   const setAction = useSketchBench((s) => s.setAction);
   const selection = useSketchBench((s) => s.selection);
   const summary = useSketchBench((s) => s.summary);
@@ -347,6 +349,17 @@ function ContextRow() {
       </span>,
     );
   }
+  // A polygon's number of sides (it was on the bench's old rail).
+  if (tool === "polygon")
+    parts.push(
+      <Num
+        key="sides"
+        label="Sides"
+        unit=""
+        value={sides}
+        onChange={(v) => setSides(Math.round(v))}
+      />,
+    );
   if (tool === "fillet")
     parts.push(
       <Num
