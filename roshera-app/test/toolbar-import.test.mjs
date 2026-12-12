@@ -18,7 +18,10 @@ test('Import is its own MAKE button, before Export, and opens the STEP picker', 
   const imp = make.indexOf("label: 'Import'")
   assert.ok(imp > 0, 'an Import button in MAKE')
   assert.ok(imp < make.indexOf("flyout(exportGroup"), 'before Export')
-  assert.ok(make.slice(imp - 200, imp + 300).includes('roshera:open-step-import'), 'it opens the STEP picker')
+  // It runs the registry's import (lib/commands), which opens the STEP picker.
+  assert.ok(make.slice(imp - 200, imp + 300).includes("runCommand('file.import-step')"), 'it runs the import command')
+  const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'lib', 'commands', 'app.ts'), 'utf8')
+  assert.ok(app.includes("dispatchEvent(new Event('roshera:open-step-import'))"), 'which opens the STEP picker')
 })
 
 test('the Export flyout no longer hides Import', () => {

@@ -63,3 +63,16 @@ export function viewPresetForKey(e: ViewKey): StandardView | null {
   if (e.shiftKey && !e.ctrlKey) return SHIFT_DIGIT[e.code] ?? null
   return null
 }
+
+/** Every key that turns the model to `view`, as the command registry writes
+ *  shortcuts ('Shift+1', 'Numpad1', 'Ctrl+Numpad1'), from the same tables
+ *  `viewPresetForKey` reads. */
+export function viewShortcuts(view: StandardView): string[] {
+  const keys: string[] = []
+  for (const [code, v] of Object.entries(SHIFT_DIGIT)) if (v === view) keys.push(`Shift+${code.slice('Digit'.length)}`)
+  for (const [code, [plain, withCtrl]] of Object.entries(NUMPAD)) {
+    if (plain === view) keys.push(code)
+    if (withCtrl === view) keys.push(`Ctrl+${code}`)
+  }
+  return keys
+}

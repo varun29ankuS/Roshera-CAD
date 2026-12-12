@@ -80,9 +80,11 @@ test('sign-in failures are said in plain words', () => {
 test('the guide is mounted in the app and reopenable from the command palette', () => {
   const app = src('App.tsx')
   assert.ok(/<FirstRunGuide\s*\/>/.test(app), 'App mounts <FirstRunGuide />')
-  const palette = src('components/CommandPalette.tsx')
-  assert.ok(palette.includes("'help.getting-started'"), 'a command reopens the guide')
-  assert.ok(palette.includes('openGuide('), 'and it calls openGuide()')
+  // The palette lists the registry (lib/commands), so the guide's command is
+  // in it.
+  assert.ok(src('components/CommandPalette.tsx').includes('CATALOG.map'), 'the palette lists every command')
+  assert.ok(src('lib/commands/catalog.ts').includes("id: 'help.getting-started'"), 'a command reopens the guide')
+  assert.ok(src('lib/commands/app.ts').includes("'help.getting-started': () => openGuide()"), 'and it calls openGuide()')
 })
 
 test('the sign-in screen explains Roshera and uses the plain-language errors', () => {

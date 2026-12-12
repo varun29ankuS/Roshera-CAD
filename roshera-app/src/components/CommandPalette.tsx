@@ -1,114 +1,30 @@
 /**
  * Command palette.
  *
- * Ctrl/Cmd-K opens a centred overlay with a search input and a
- * categorised, fuzzy-matched list of every action the user can take
- * from the keyboard or menus. Mirrors the VS Code / Figma / Linear
- * pattern — one keybinding to do anything.
+ * Ctrl/Cmd-K opens a centred overlay with a search input and a fuzzy-matched
+ * list of every command in the app -- generated from the command registry
+ * (lib/commands, U1), so it lists exactly what the keys, the ribbon, the
+ * menus and the agent run, under the same labels and shortcuts. A command
+ * that cannot run here stays listed, dimmed, with the plain-words reason
+ * beside it; choosing it shows the reason instead of doing nothing.
  *
- * Design notes:
- * - Commands are *derived from existing stores at render time*, not
- *   maintained as a separate registry. The TopBar / ToolBar / sketch
- *   panel each own their canonical actions; this surface only wraps
- *   them. That guarantees the palette never goes stale relative to
- *   the menubar.
- * - Filtering is a small in-house scorer (substring-prefix > substring
- *   > subsequence). Good enough for ~50 commands; bringing in `cmdk`
- *   or `fzf-for-js` would dwarf this entire file.
- * - Keyboard model: ↑/↓ to move, Enter to invoke, Esc to close. Tab
- *   does *not* move focus inside the palette — it cycles back to the
- *   input so the user can immediately keep typing after a wrong nav.
+ * Keyboard model: ↑/↓ to move, Enter to invoke, Esc to close. Tab does
+ * *not* move focus inside the palette — it cycles back to the input so the
+ * user can immediately keep typing after a wrong nav.
  */
 
-import { timelineAction } from '@/lib/history'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Search,
-} from '@/components/ui/icons'
+import { Search } from '@/components/ui/icons'
 import { useCommandPaletteStore } from '@/stores/command-palette-store'
-import { useDocModeStore } from '@/stores/doc-mode-store'
-import { WORKSPACES } from '@/lib/workspaces'
-import { useSceneStore, CAMERA_PRESETS } from '@/stores/scene-store'
-import { useThemeStore } from '@/stores/theme-store'
-import { useBlackboardStore } from '@/stores/blackboard-store'
-import { exportSceneAs } from '@/lib/export-api'
-import { newDocument } from '@/lib/documents-api'
-import { runNewProject } from '@/lib/new-project'
-import { openGuide } from '@/lib/first-run'
-import { VIEW_SHORTCUT_LABEL, type StandardView } from '@/lib/view-shortcuts'
-import { deleteAllParts, deleteSelectedParts } from '@/lib/shortcuts'
-import { confirmNewDocument } from '@/lib/confirm-new-document'
+import { availability, rankCommand } from '@/lib/commands/core'
+import { CATALOG, type CatalogEntry } from '@/lib/commands/catalog'
+import { appState, runCommand } from '@/lib/commands/app'
 
-
-// ── Types ───────────────────────────────────────────────────────────
-
-interface Command {
-  /** Stable identifier — used as React key + telemetry id. */
-  id: string
-  /** Title shown in the palette row. */
-  label: string
-  /** Category header. Commands with the same group render together. */
-  group: string
-  /** Secondary keyboard shortcut hint, displayed right-aligned. */
-  hint?: string
-  /** Synonyms / extra search tokens that don't fit in the label. */
-  keywords?: string[]
-  /** Fired when the user picks this row. Runs after the palette closes. */
-  run: () => void
-}
-
-interface ScoredCommand {
-  cmd: Command
+interface Row {
+  cmd: CatalogEntry
   score: number
-}
-
-// ── Scoring ─────────────────────────────────────────────────────────
-
-/**
- * Score `haystack` against `needle`. Higher is better; 0 means "no
- * match". Tuned so that prefix matches dominate substring matches,
- * which dominate subsequence matches — predictable ordering with
- * tiny code.
- */
-function score(haystack: string, needle: string): number {
-  if (!needle) return 1
-  const h = haystack.toLowerCase()
-  const n = needle.toLowerCase()
-  if (h.startsWith(n)) return 1000 + (n.length / h.length) * 100
-  const idx = h.indexOf(n)
-  if (idx >= 0) return 500 + (n.length / h.length) * 100 - idx
-  // Subsequence: every char of `needle` appears in `haystack` in order.
-  let hi = 0
-  for (let ni = 0; ni < n.length; ni++) {
-    while (hi < h.length && h[hi] !== n[ni]) hi++
-    if (hi >= h.length) return 0
-    hi++
-  }
-  return 100
-}
-
-function rank(cmd: Command, query: string): number {
-  if (!query) return 1
-  const labelScore = score(cmd.label, query)
-  const groupScore = score(cmd.group, query) * 0.4
-  const keywordScore = cmd.keywords
-    ? Math.max(...cmd.keywords.map((k) => score(k, query))) * 0.6
-    : 0
-  return Math.max(labelScore, groupScore, keywordScore)
-}
-
-async function runExport(format: string): Promise<void> {
-  const { addLine } = useBlackboardStore.getState()
-  addLine(`Exporting the scene as ${format}.`, 'system')
-  const result = await exportSceneAs(format)
-  addLine(
-    result.ok
-      ? result.filename
-        ? `Exported as ${result.filename}.`
-        : 'Export ready.'
-      : `Export failed: ${result.error ?? 'unknown error'}`,
-    'system',
-  )
+  /** Why it cannot run here, or null. */
+  reason: string | null
 }
 
 // ── Component ───────────────────────────────────────────────────────
@@ -119,205 +35,31 @@ export function CommandPalette() {
   const setQuery = useCommandPaletteStore((s) => s.setQuery)
   const close = useCommandPaletteStore((s) => s.close)
 
-  // Whatever the palette dispatches happens against the live stores.
-  // We read setters here (not state, to keep the selectors stable so
-  // the palette doesn't re-render on every viewport tick).
-  const setDocMode = useDocModeStore((s) => s.setMode)
-  const setCameraPreset = useSceneStore((s) => s.setCameraPreset)
-  const setSelectionMode = useSceneStore((s) => s.setSelectionMode)
-  const setActiveTool = useSceneStore((s) => s.setActiveTool)
-  const setGridSettings = useSceneStore((s) => s.setGridSettings)
-  const toggleTheme = useThemeStore((s) => s.toggleTheme)
-  const gridVisible = useSceneStore((s) => s.gridSettings.visible)
-
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const [activeIndex, setActiveIndex] = useState(0)
 
-  // ── Command catalogue ────────────────────────────────────────────
-  const commands: Command[] = useMemo(() => {
-    const cmds: Command[] = []
+  // Filter, rank and say what cannot run here -- read when the palette opens
+  // and as the query changes (the app's state is read fresh each time).
+  const filtered: Row[] = useMemo(() => {
+    if (!open) return []
+    const state = appState()
+    const rows = CATALOG.map((cmd) => ({ cmd, score: rankCommand(cmd, query), reason: availability(cmd, state) }))
+      .filter((r) => r.score > 0)
+      // What can run here first; then by how well it matches.
+      .sort((a, b) => Number(a.reason !== null) - Number(b.reason !== null) || b.score - a.score)
+    return rows.slice(0, 50)
+  }, [open, query])
 
-    // Workspace switch
-    for (const w of WORKSPACES) {
-      cmds.push({
-        id: `workspace.${w.id}`,
-        label: `Switch to ${w.label}`,
-        group: 'Workspace',
-        keywords: ['mode', 'workspace', w.id, w.label.toLowerCase()],
-        run: () => setDocMode(w.id),
-      })
-    }
-
-    // File
-    cmds.push({
-      id: 'file.new',
-      label: 'New Project',
-      group: 'File',
-      keywords: ['clear', 'reset', 'fresh'],
-      // Same action as File → New in the TopBar: a new backend document.
-      // The scene is left alone until the backend has switched documents
-      // (the page then reloads onto it); a refusal keeps it and says why.
-      run: () => {
-        void confirmNewDocument().then((ok) => {
-          if (!ok) return
-          void runNewProject(newDocument, (line) => useBlackboardStore.getState().addLine(line, 'system'))
-        })
-      },
-    })
-    cmds.push({
-      id: 'file.delete-all-parts',
-      label: 'Delete all parts…',
-      group: 'File',
-      keywords: ['clear scene', 'delete all', 'reset', 'empty'],
-      run: () => void deleteAllParts(),
-    })
-    cmds.push({
-      id: 'file.demos',
-      label: 'Open Demo Gallery',
-      group: 'File',
-      keywords: ['examples', 'samples', 'demo'],
-      run: () => {
-        window.location.hash = '#/demos'
-      },
-    })
-    for (const fmt of ['ROS', 'STEP', 'STL', 'OBJ']) {
-      cmds.push({
-        id: `file.export.${fmt.toLowerCase()}`,
-        label: `Export as ${fmt}`,
-        group: 'File',
-        keywords: ['save', 'download', fmt.toLowerCase()],
-        run: () => {
-          void runExport(fmt)
-        },
-      })
-    }
-
-    // Help -- after File, so each heading's commands stay together.
-    cmds.push({
-      id: 'help.getting-started',
-      label: 'Getting started',
-      group: 'Help',
-      keywords: ['help', 'guide', 'tour', 'how', 'first', 'start'],
-      run: () => openGuide(),
-    })
-
-    // Edit
-    cmds.push({
-      id: 'edit.undo',
-      label: 'Undo',
-      group: 'Edit',
-      hint: 'Ctrl+Z',
-      run: () => {
-        void timelineAction('undo')
-      },
-    })
-    cmds.push({
-      id: 'edit.redo',
-      label: 'Redo',
-      group: 'Edit',
-      hint: 'Ctrl+Shift+Z',
-      run: () => {
-        void timelineAction('redo')
-      },
-    })
-    cmds.push({
-      id: 'edit.delete',
-      label: 'Delete Selected',
-      group: 'Edit',
-      hint: 'Del',
-      keywords: ['remove'],
-      run: () => void deleteSelectedParts(),
-    })
-    cmds.push({
-      id: 'edit.select-all',
-      label: 'Select All',
-      group: 'Edit',
-      hint: 'Ctrl+A',
-      run: () => {
-        const s = useSceneStore.getState()
-        for (const id of s.objectOrder) s.selectObject(id, true)
-      },
-    })
-
-    // View — camera presets
-    for (const [key, preset] of Object.entries(CAMERA_PRESETS)) {
-      cmds.push({
-        id: `view.camera.${key}`,
-        label: `View: ${preset.name}`,
-        group: 'View',
-        hint: key in VIEW_SHORTCUT_LABEL ? VIEW_SHORTCUT_LABEL[key as StandardView] : undefined,
-        keywords: ['camera', 'orient', key],
-        run: () => setCameraPreset(key),
-      })
-    }
-    cmds.push({
-      id: 'view.grid.toggle',
-      label: `${gridVisible ? 'Hide' : 'Show'} Grid`,
-      group: 'View',
-      keywords: ['grid', 'toggle'],
-      run: () => setGridSettings({ visible: !gridVisible }),
-    })
-
-    // Selection modes
-    for (const [mode, hint] of [
-      ['object', '1'],
-      ['face', '2'],
-      ['edge', '3'],
-      ['vertex', '4'],
-    ] as const) {
-      cmds.push({
-        id: `select.${mode}`,
-        label: `Pick: ${mode === 'object' ? 'Part' : mode[0].toUpperCase() + mode.slice(1)}`,
-        group: 'Selection',
-        hint,
-        run: () => setSelectionMode(mode),
-      })
-    }
-
-    // Transform tools
-    for (const [tool, hint] of [
-      ['select', 'V'],
-      ['translate', 'G'],
-      ['rotate', 'R'],
-    ] as const) {
-      cmds.push({
-        id: `tool.${tool}`,
-        label: `Tool: ${tool[0].toUpperCase() + tool.slice(1)}`,
-        group: 'Tools',
-        hint,
-        run: () => setActiveTool(tool),
-      })
-    }
-
-    // Theme
-    cmds.push({
-      id: 'theme.toggle',
-      label: 'Toggle Theme',
-      group: 'Appearance',
-      keywords: ['dark', 'light', 'colors'],
-      run: () => toggleTheme(),
-    })
-
-    return cmds
-  }, [
-    setDocMode,
-    setCameraPreset,
-    setSelectionMode,
-    setActiveTool,
-    setGridSettings,
-    toggleTheme,
-    gridVisible,
-  ])
-
-  // ── Filter + group ───────────────────────────────────────────────
-  const filtered: ScoredCommand[] = useMemo(() => {
-    const scored = commands
-      .map((cmd) => ({ cmd, score: rank(cmd, query.trim()) }))
-      .filter((s) => s.score > 0)
-    scored.sort((a, b) => b.score - a.score)
-    return scored.slice(0, 50)
-  }, [commands, query])
+  const choose = useCallback(
+    (row: Row) => {
+      close()
+      // One tick later, so a command that opens another modal does not race
+      // the palette's own close.
+      window.setTimeout(() => void runCommand(row.cmd.id), 0)
+    },
+    [close],
+  )
 
   // Keep the highlight inside the visible range as the user types.
   // Resetting derived selection state when the query changes is the
@@ -383,16 +125,10 @@ export function CommandPalette() {
       if (e.key === 'Enter') {
         e.preventDefault()
         const picked = filtered[activeIndex]
-        if (picked) {
-          close()
-          // Defer execution one tick so any focus-side-effects in the
-          // command (e.g. opening another modal) don't race with the
-          // palette's own close-and-cleanup.
-          window.setTimeout(() => picked.cmd.run(), 0)
-        }
+        if (picked) choose(picked)
       }
     },
-    [filtered, activeIndex, close],
+    [filtered, activeIndex, close, choose],
   )
 
   if (!open) return null
@@ -454,22 +190,23 @@ export function CommandPalette() {
                     <button
                       type="button"
                       data-cmd-index={i}
+                      aria-disabled={s.reason !== null || undefined}
+                      title={s.reason ?? undefined}
                       onMouseEnter={() => setActiveIndex(i)}
-                      onClick={() => {
-                        close()
-                        window.setTimeout(() => s.cmd.run(), 0)
-                      }}
+                      onClick={() => choose(s)}
                       className={[
                         'w-full flex items-center justify-between gap-2 px-3 py-1.5 text-left text-xs',
-                        isActive
-                          ? 'bg-accent text-accent-foreground'
-                          : 'text-foreground hover:bg-accent/40',
+                        isActive ? 'bg-accent text-accent-foreground' : 'text-foreground hover:bg-accent/40',
+                        s.reason !== null ? 'opacity-60' : '',
                       ].join(' ')}
                     >
-                      <span className="truncate">{s.cmd.label}</span>
-                      {s.cmd.hint && (
+                      <span className="min-w-0 truncate">
+                        {s.cmd.label}
+                        {s.reason && <span className="ml-2 text-muted-foreground">— {s.reason}</span>}
+                      </span>
+                      {s.cmd.shortcuts?.[0] && (
                         <kbd className="ml-2 text-[11px] font-mono text-muted-foreground border border-border/60 rounded px-1 py-0.5 shrink-0">
-                          {s.cmd.hint}
+                          {s.cmd.shortcuts[0]}
                         </kbd>
                       )}
                     </button>

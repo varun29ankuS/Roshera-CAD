@@ -1,17 +1,15 @@
-import { useCallback, useEffect } from 'react'
+import { useEffect } from 'react'
 import {
   Menubar,
   MenubarContent,
-  MenubarItem,
   MenubarMenu,
   MenubarSeparator,
-  MenubarShortcut,
   MenubarTrigger,
   MenubarSub,
   MenubarSubContent,
   MenubarSubTrigger,
 } from '@/components/ui/menubar'
-import { useSceneStore, CAMERA_PRESETS } from '@/stores/scene-store'
+import { useSceneStore } from '@/stores/scene-store'
 import { useWSStore } from '@/stores/ws-store'
 import { useThemeStore } from '@/stores/theme-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
@@ -25,17 +23,11 @@ import {
   Sun,
   Moon,
 } from '@/components/ui/icons'
-import { exportSceneAs } from '@/lib/export-api'
-import { useBlackboardStore } from '@/stores/blackboard-store'
 import { getDocumentUnit } from '@/lib/units-api'
-import { newDocument } from '@/lib/documents-api'
-import { runNewProject } from '@/lib/new-project'
-import { confirmNewDocument } from '@/lib/confirm-new-document'
 import { useDocumentStore } from '@/stores/document-store'
 import { UnitSelector } from '@/components/layout/UnitSelector'
-import { timelineAction } from '@/lib/history'
-import { VIEW_SHORTCUT_LABEL, type StandardView } from '@/lib/view-shortcuts'
-import { deleteAllParts, deleteSelectedParts } from '@/lib/shortcuts'
+import { CommandMenuItem } from '@/components/commands/CommandMenuItem'
+import { EXPORTS, PICKS, VIEWS } from '@/lib/commands/catalog'
 
 // Two-step export (POST /api/export → GET /api/download/:filename) is
 // implemented in `lib/export-api.ts` and shared with the ToolBar Export
@@ -44,24 +36,8 @@ import { deleteAllParts, deleteSelectedParts } from '@/lib/shortcuts'
 // Blackboard line so the user always gets visible feedback — a
 // silent `console.error` was misread as "click does nothing" because
 // the user had no reason to crack open DevTools.
-async function exportGeometry(format: string) {
-  const { addLine } = useBlackboardStore.getState()
-  addLine(`Exporting the scene as ${format}.`, 'system')
-  const result = await exportSceneAs(format)
-  if (result.ok) {
-    addLine(result.filename ? `Exported as ${result.filename}.` : 'Export ready.', 'system')
-  } else {
-    addLine(`Export failed: ${result.error ?? 'unknown error'}`, 'system')
-  }
-}
-
 export function TopBar() {
-  const setCameraPreset = useSceneStore((s) => s.setCameraPreset)
-  const gridSettings = useSceneStore((s) => s.gridSettings)
-  const setGridSettings = useSceneStore((s) => s.setGridSettings)
-  const setSelectionMode = useSceneStore((s) => s.setSelectionMode)
   const selectionMode = useSceneStore((s) => s.selectionMode)
-  const hasSelection = useSceneStore((s) => s.selectedIds.size > 0)
   const status = useWSStore((s) => s.status)
   const docMode = useDocModeStore((s) => s.mode) ?? 'part'
   const setDocMode = useDocModeStore((s) => s.setMode)
@@ -98,30 +74,6 @@ export function TopBar() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documentEpoch])
 
-  // "File → New": creates a fresh, empty document on the backend and opens
-  // it. The old model/timeline/blackboard were client-side-only resets
-  // (`clearScene` + a `NewProject` WS command the backend never handled)
-  // — every user shared one document forever, so "new" never actually
-  // meant new. The current document is durable (nothing here deletes it;
-  // it stays reachable from the document tab strip's `+` menu), so this
-  // only asks for confirmation because it navigates away from what's on
-  // screen. Switching between EXISTING documents now lives on the tab
-  // strip (`DocumentTabs.tsx`, rendered below TopBar) — that is the
-  // constant, every-day action; this menu item is for the rare one.
-  const handleNewProject = useCallback(() => {
-    void confirmNewDocument().then((ok) => {
-      if (!ok) return
-      void runNewProject(newDocument, (line) => useBlackboardStore.getState().addLine(line, 'system'))
-    })
-  }, [])
-
-  const handleSelectAll = useCallback(() => {
-    const state = useSceneStore.getState()
-    for (const id of state.objectOrder) {
-      state.selectObject(id, true)
-    }
-  }, [])
-
   return (
     <div className="flex items-center h-9 cad-panel border-b px-1">
       <div className="flex items-center gap-1.5 px-2">
@@ -131,60 +83,31 @@ export function TopBar() {
         </span>
       </div>
 
+      {/* Every item is a registry command (lib/commands, U1): the same
+          label, shortcut and reason the palette, the keys and the agent use. */}
       <Menubar className="border-none bg-transparent h-7 px-0">
         <MenubarMenu>
           <MenubarTrigger className="text-xs px-2 py-0.5 h-6">
             File
           </MenubarTrigger>
           <MenubarContent>
-            <MenubarItem onClick={handleNewProject}>
-              {/* No shortcut is printed: Ctrl+N is the browser's "new window"
-                  and never reaches the page, so a hint here would be a key
-                  that does nothing. */}
-              New Project
-            </MenubarItem>
+            {/* No shortcut on New: Ctrl+N is the browser's "new window" and
+                never reaches the page. */}
+            <CommandMenuItem id="file.new" />
             <MenubarSeparator />
-            {/* Import: STEP is the only format the backend can ingest today
-                (`POST /api/geometry/import_step`). The event opens the
-                dropzone's native file picker — same path as drag-and-drop.
-                The dropzone (and its listener) mounts with the 3D viewport,
-                so switch to Modeling first when in Drawing mode — otherwise
-                the click would silently do nothing. `.ros` files are
-                export-only until an import route exists. */}
-            <MenubarItem
-              onClick={() => {
-                if (useDocModeStore.getState().mode === 'drawing') {
-                  useDocModeStore.getState().setMode('part')
-                }
-                // Give the viewport (and the dropzone's event listener) a
-                // beat to mount before dispatching. 150 ms is well inside
-                // the browser's transient-activation window, so the native
-                // file picker still opens.
-                window.setTimeout(
-                  () => window.dispatchEvent(new Event('roshera:open-step-import')),
-                  150,
-                )
-              }}
-            >
-              Import STEP…
-            </MenubarItem>
+            <CommandMenuItem id="file.import-step" />
             <MenubarSub>
               <MenubarSubTrigger>Export</MenubarSubTrigger>
               <MenubarSubContent>
-                <MenubarItem onClick={() => exportGeometry('ROS')}>ROS</MenubarItem>
-                <MenubarItem onClick={() => exportGeometry('STEP')}>STEP</MenubarItem>
-                <MenubarItem onClick={() => exportGeometry('STL')}>STL</MenubarItem>
-                <MenubarItem onClick={() => exportGeometry('OBJ')}>OBJ</MenubarItem>
+                {EXPORTS.map((fmt) => (
+                  <CommandMenuItem key={fmt} id={`file.export.${fmt.toLowerCase() as Lowercase<typeof fmt>}`} label={fmt} />
+                ))}
               </MenubarSubContent>
             </MenubarSub>
             <MenubarSeparator />
-            <MenubarItem variant="destructive" onClick={() => void deleteAllParts()}>
-              Delete all parts…
-            </MenubarItem>
+            <CommandMenuItem id="file.delete-all-parts" destructive />
             <MenubarSeparator />
-            <MenubarItem onClick={() => (window.location.hash = '#/demos')}>
-              Demo Gallery
-            </MenubarItem>
+            <CommandMenuItem id="file.demos" />
           </MenubarContent>
         </MenubarMenu>
 
@@ -193,21 +116,12 @@ export function TopBar() {
             Edit
           </MenubarTrigger>
           <MenubarContent>
-            <MenubarItem onClick={() => timelineAction('undo')}>
-              Undo <MenubarShortcut>Ctrl+Z</MenubarShortcut>
-            </MenubarItem>
-            <MenubarItem onClick={() => timelineAction('redo')}>
-              Redo <MenubarShortcut>Ctrl+Shift+Z</MenubarShortcut>
-            </MenubarItem>
+            <CommandMenuItem id="edit.undo" />
+            <CommandMenuItem id="edit.redo" />
             <MenubarSeparator />
-            {/* Nothing selected, nothing to delete: the item says so by
-                being unavailable instead of doing nothing when clicked. */}
-            <MenubarItem disabled={!hasSelection} onClick={() => void deleteSelectedParts()}>
-              Delete <MenubarShortcut>Del</MenubarShortcut>
-            </MenubarItem>
-            <MenubarItem onClick={handleSelectAll}>
-              Select All <MenubarShortcut>Ctrl+A</MenubarShortcut>
-            </MenubarItem>
+            <CommandMenuItem id="edit.delete" />
+            <CommandMenuItem id="edit.select-all" />
+            <CommandMenuItem id="edit.deselect" />
           </MenubarContent>
         </MenubarMenu>
 
@@ -216,22 +130,12 @@ export function TopBar() {
             View
           </MenubarTrigger>
           <MenubarContent>
-            {Object.entries(CAMERA_PRESETS).map(([key, preset]) => (
-              <MenubarItem key={key} onClick={() => setCameraPreset(key)}>
-                {preset.name}
-                {key in VIEW_SHORTCUT_LABEL && (
-                  <MenubarShortcut>{VIEW_SHORTCUT_LABEL[key as StandardView]}</MenubarShortcut>
-                )}
-              </MenubarItem>
+            {VIEWS.map(([v, name]) => (
+              <CommandMenuItem key={v} id={`view.${v}`} label={name} />
             ))}
             <MenubarSeparator />
-            <MenubarItem
-              onClick={() =>
-                setGridSettings({ visible: !gridSettings.visible })
-              }
-            >
-              {gridSettings.visible ? 'Hide' : 'Show'} Grid
-            </MenubarItem>
+            <CommandMenuItem id="view.focus" />
+            <CommandMenuItem id="view.grid" />
           </MenubarContent>
         </MenubarMenu>
 
@@ -240,30 +144,9 @@ export function TopBar() {
             Select
           </MenubarTrigger>
           <MenubarContent>
-            <MenubarItem
-              onClick={() => setSelectionMode('object')}
-              className={selectionMode === 'object' ? 'bg-accent' : ''}
-            >
-              Part <MenubarShortcut>1</MenubarShortcut>
-            </MenubarItem>
-            <MenubarItem
-              onClick={() => setSelectionMode('face')}
-              className={selectionMode === 'face' ? 'bg-accent' : ''}
-            >
-              Face <MenubarShortcut>2</MenubarShortcut>
-            </MenubarItem>
-            <MenubarItem
-              onClick={() => setSelectionMode('edge')}
-              className={selectionMode === 'edge' ? 'bg-accent' : ''}
-            >
-              Edge <MenubarShortcut>3</MenubarShortcut>
-            </MenubarItem>
-            <MenubarItem
-              onClick={() => setSelectionMode('vertex')}
-              className={selectionMode === 'vertex' ? 'bg-accent' : ''}
-            >
-              Vertex <MenubarShortcut>4</MenubarShortcut>
-            </MenubarItem>
+            {PICKS.map(([mode, label]) => (
+              <CommandMenuItem key={mode} id={`pick.${label.toLowerCase() as Lowercase<typeof label>}`} label={label} current={selectionMode === mode} />
+            ))}
           </MenubarContent>
         </MenubarMenu>
       </Menubar>

@@ -1,0 +1,151 @@
+/**
+ * What the app's commands do (U1): each catalogue entry (`./catalog.ts`)
+ * bound by id to its action, and the one `runCommand` every surface and the
+ * agent go through. `RUNS` is keyed by every `CommandId`, so a command
+ * without an action -- or an action without a command -- does not compile.
+ */
+
+import { invalidate } from '@react-three/fiber'
+import * as THREE from 'three'
+import { availability, type Context } from '@/lib/commands/core'
+import { CATALOG, EXPORTS, PICKS, VIEWS, type AppState, type CatalogEntry, type CommandId } from '@/lib/commands/catalog'
+import { timelineAction } from '@/lib/history'
+import { exportSceneAs } from '@/lib/export-api'
+import { newDocument } from '@/lib/documents-api'
+import { runNewProject } from '@/lib/new-project'
+import { openGuide } from '@/lib/first-run'
+import { confirmNewDocument } from '@/lib/confirm-new-document'
+import { deleteAllParts, deleteSelectedParts } from '@/lib/delete-parts-actions'
+import { WORKSPACES } from '@/lib/workspaces'
+import { useActionErrorStore } from '@/stores/action-error-store'
+import { useBlackboardStore } from '@/stores/blackboard-store'
+import { useCommandPaletteStore } from '@/stores/command-palette-store'
+import { useDocModeStore } from '@/stores/doc-mode-store'
+import { useSceneStore } from '@/stores/scene-store'
+import { useSketchBench } from '@/stores/sketch-bench-store'
+import { useThemeStore } from '@/stores/theme-store'
+
+type Run = () => void | Promise<unknown>
+
+/** The app now, as the availability rules read it. The sketch bench and the
+ *  older sketch panel both own the keys while open: either is "sketch". */
+export function appState(): AppState {
+  const scene = useSceneStore.getState()
+  const sketching = useSketchBench.getState().sketchId !== null || scene.sketch.active
+  const context: Context = sketching ? 'sketch' : (useDocModeStore.getState().mode ?? 'part')
+  return { context, selectedParts: scene.selectedIds.size, parts: scene.objectOrder.length }
+}
+
+/** Export the selected parts, or every part when none is selected (what the
+ *  server's export takes: `exportSceneAs` sends the selection). */
+async function exportAs(format: string): Promise<void> {
+  const { addLine, setProcessing } = useBlackboardStore.getState()
+  const selected = useSceneStore.getState().selectedIds.size
+  addLine(`Exporting ${selected > 0 ? 'the selected parts' : 'every part'} as ${format}.`, 'system')
+  setProcessing(true)
+  try {
+    const result = await exportSceneAs(format)
+    addLine(result.ok ? (result.filename ? `Exported as ${result.filename}.` : 'Export ready.') : `Export failed: ${result.error ?? 'unknown error'}`, 'system')
+  } finally {
+    setProcessing(false)
+  }
+}
+
+/** Frame the selected parts. */
+function focusSelected(): void {
+  const state = useSceneStore.getState()
+  const { cameraRef, sceneRef } = state
+  if (!cameraRef || !sceneRef || state.selectedIds.size === 0) return
+  const box = new THREE.Box3()
+  for (const id of state.selectedIds) {
+    sceneRef.traverse((child) => {
+      if (child.userData?.cadObjectId === id && child instanceof THREE.Mesh) box.union(new THREE.Box3().setFromObject(child))
+    })
+  }
+  if (box.isEmpty()) return
+  const center = new THREE.Vector3()
+  box.getCenter(center)
+  const size = new THREE.Vector3()
+  box.getSize(size)
+  const maxDim = Math.max(size.x, size.y, size.z, 1)
+  const camera = cameraRef as THREE.PerspectiveCamera
+  const fov = camera.fov * (Math.PI / 180)
+  const dist = (maxDim / (2 * Math.tan(fov / 2))) * 1.5
+  const direction = new THREE.Vector3()
+  camera.getWorldDirection(direction)
+  camera.position.copy(center).sub(direction.multiplyScalar(dist))
+  camera.lookAt(center)
+  camera.updateProjectionMatrix()
+  // The canvas renders on demand; a camera moved outside React asks for the
+  // frame that shows it.
+  invalidate()
+}
+
+const scene = () => useSceneStore.getState()
+
+const RUNS: Record<CommandId, Run> = {
+  'palette.open': () => useCommandPaletteStore.getState().toggle(),
+  ...(Object.fromEntries(WORKSPACES.map((w) => [`workspace.${w.id}`, () => useDocModeStore.getState().setMode(w.id)])) as Record<`workspace.${(typeof WORKSPACES)[number]['id']}`, Run>),
+
+  'file.new': async () => {
+    if (!(await confirmNewDocument())) return
+    await runNewProject(newDocument, (line) => useBlackboardStore.getState().addLine(line, 'system'))
+  },
+  'file.import-step': () => {
+    // The import drop zone lives on the part viewport: leave the Drawing
+    // workspace first, and give the viewport a beat to mount -- well inside
+    // the browser's window for opening the file picker.
+    if (useDocModeStore.getState().mode === 'drawing') useDocModeStore.getState().setMode('part')
+    window.setTimeout(() => window.dispatchEvent(new Event('roshera:open-step-import')), 150)
+  },
+  ...(Object.fromEntries(EXPORTS.map((fmt) => [`file.export.${fmt.toLowerCase()}`, () => exportAs(fmt)])) as Record<`file.export.${Lowercase<(typeof EXPORTS)[number]>}`, Run>),
+  'file.delete-all-parts': () => deleteAllParts(),
+  'file.demos': () => void (window.location.hash = '#/demos'),
+
+  'edit.undo': () => timelineAction('undo'),
+  'edit.redo': () => timelineAction('redo'),
+  'edit.delete': () => deleteSelectedParts(),
+  'edit.select-all': () => {
+    for (const id of scene().objectOrder) scene().selectObject(id, true)
+  },
+  'edit.deselect': () => {
+    scene().deselectAll()
+    scene().setActiveTool('select')
+  },
+
+  ...(Object.fromEntries(VIEWS.map(([v]) => [`view.${v}`, () => scene().setCameraPreset(v)])) as Record<`view.${(typeof VIEWS)[number][0]}`, Run>),
+  'view.focus': () => focusSelected(),
+  'view.grid': () => scene().setGridSettings({ visible: !scene().gridSettings.visible }),
+
+  ...(Object.fromEntries(PICKS.map(([mode, label]) => [`pick.${label.toLowerCase()}`, () => scene().setSelectionMode(mode)])) as Record<`pick.${Lowercase<(typeof PICKS)[number][1]>}`, Run>),
+
+  'tool.select': () => scene().setActiveTool('select'),
+  'tool.move': () => scene().setActiveTool('translate'),
+  'tool.rotate': () => scene().setActiveTool('rotate'),
+  'tool.transform-space': () => scene().setTransformSpace(scene().transformSpace === 'world' ? 'local' : 'world'),
+  'sketch.new': () => useSketchBench.getState().open('xy'),
+
+  'help.getting-started': () => openGuide(),
+  'theme.toggle': () => useThemeStore.getState().toggleTheme(),
+}
+
+/** What running a command came to: done, or refused with the reason. */
+export interface CommandResult {
+  ok: boolean
+  message: string
+}
+
+/** Run a command: refused, with its plain-words reason, when it is
+ *  unavailable; otherwise run. A refusal a person met is shown on screen
+ *  (the action flash); the agent gets it back. */
+export async function runCommand(id: CommandId, origin: 'person' | 'agent' = 'person'): Promise<CommandResult> {
+  const entry: CatalogEntry | undefined = CATALOG.find((c) => c.id === id)
+  if (!entry) return { ok: false, message: `No command "${id}"` }
+  const reason = availability(entry, appState())
+  if (reason) {
+    if (origin === 'person') useActionErrorStore.getState().flash(`${entry.label}: ${reason}`)
+    return { ok: false, message: reason }
+  }
+  await RUNS[id]()
+  return { ok: true, message: entry.label }
+}

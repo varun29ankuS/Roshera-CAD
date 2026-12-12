@@ -57,16 +57,16 @@ test('where the scene is on screen its keys are untouched', () => {
   }
 })
 
-test("the scene's shortcuts ask before any of them acts", () => {
+test("the scene's shortcuts ask where you are before any of them acts", () => {
+  // The keys are the command registry's (U1): a key finds only a command
+  // that applies where you are -- the Drawing workspace's keys are exactly
+  // undo, redo and the palette (test/command-catalog.test.mjs reads the real
+  // list; this is the same rule `sceneShortcutApplies` states).
   const src = read('lib', 'shortcuts.ts')
-  const gate = src.indexOf(
-    "if (!sceneShortcutApplies(useDocModeStore.getState().mode ?? 'part', e.key, ctrl)) return",
-  )
-  assert.ok(gate > 0, 'the gate is there')
-  assert.ok(gate < src.indexOf('switch (e.key.toLowerCase())'), 'before the keys are dispatched')
-  assert.ok(gate < src.indexOf('useSketchBench.getState().sketchId'), 'and before the sketch bench is consulted')
-  // The command palette is the app's, not the scene's: it stays ahead of the gate.
-  assert.ok(src.indexOf('useCommandPaletteStore.getState().toggle()') < gate)
+  assert.match(src, /commandForKey\(CATALOG, appState\(\)\.context, e\)/)
+  const catalog = read('lib', 'commands', 'catalog.ts')
+  assert.match(catalog, /export const SCENE: readonly Context\[\] = \['part', 'assembly', 'dfm', 'simulate'\]/)
+  for (const key of ['Delete', 'Escape', 'g']) assert.equal(sceneShortcutApplies('drawing', key, false), false)
 })
 
 test('the Part workspace is parked by the same rule its key listeners ask', () => {

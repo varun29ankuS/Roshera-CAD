@@ -116,17 +116,20 @@ function commandBlock(src, id) {
   return src.slice(start, next < 0 ? undefined : next)
 }
 
-test('palette New Project opens a backend document and does not clear the scene first', () => {
-  const block = commandBlock(read('components/CommandPalette.tsx'), 'file.new')
+test('New document opens a backend document and does not clear the scene first', () => {
+  // The registry's command (lib/commands, U1) is the one the palette, the
+  // File menu and the agent run.
+  const app = read('lib/commands/app.ts')
+  const block = app.slice(app.indexOf("'file.new':"), app.indexOf("'file.import-step':"))
   assert.match(block, /runNewProject\(/)
   assert.doesNotMatch(block, /clearScene\(/)
 })
 
-test('TopBar New Project reports the backend refusal, not a blanket "unreachable"', () => {
-  const src = read('components/layout/TopBar.tsx')
-  const start = src.indexOf('const handleNewProject')
-  const block = src.slice(start, src.indexOf('}, [])', start))
-  assert.match(block, /runNewProject\(/)
+test('File > New document reports the backend refusal, not a blanket "unreachable"', () => {
+  // The menu item is the registry command, which goes through runNewProject
+  // (its reporting is tested with lib/new-project).
+  assert.match(read('components/layout/TopBar.tsx'), /<CommandMenuItem id="file\.new" \/>/)
+  assert.match(read('lib/commands/app.ts'), /'file\.new': async \(\) => \{[\s\S]*?runNewProject\(/)
 })
 
 test('a server Error frame is shown to the user, not only logged', () => {

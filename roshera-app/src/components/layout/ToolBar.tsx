@@ -1,3 +1,5 @@
+import { runCommand } from '@/lib/commands/app'
+import { EXPORTS } from '@/lib/commands/catalog'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { SketchBenchRail } from '@/components/sketch/SketchBenchRail'
@@ -16,7 +18,6 @@ import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useSceneStore, type TransformTool } from '@/stores/scene-store'
 import { useBlackboardStore } from '@/stores/blackboard-store'
 import { processBlackboardMessage } from '@/lib/ai-client'
-import { exportSceneAs } from '@/lib/export-api'
 import { measureFaces, MeasureRefusalError } from '@/lib/measure-api'
 import { cn } from '@/lib/utils'
 import { AgentButton } from '@/components/settings/ProviderSettingsDialog'
@@ -1091,22 +1092,6 @@ function toggleSectionViewWithFeedback() {
  * block deterministic export operations. Reports success / failure to
  * the Blackboard so the user gets visible feedback either way.
  */
-async function sendDirectExport(format: string) {
-  const { addLine, setProcessing } = useBlackboardStore.getState()
-  addLine(`Exporting the selection as ${format}.`, 'system')
-  setProcessing(true)
-  try {
-    const result = await exportSceneAs(format)
-    if (result.ok) {
-      addLine(result.filename ? `Exported as ${result.filename}.` : 'Export ready.', 'system')
-    } else {
-      addLine(`Export failed: ${result.error ?? 'unknown error'}`, 'system')
-    }
-  } finally {
-    setProcessing(false)
-  }
-}
-
 // ─── Flyout group — pure CSS hover, no timers ────────────────────
 
 /** One entry of the rail: a heading, a tool, or a tool with variants. */
@@ -1475,10 +1460,9 @@ export function ToolBar() {
       {
         label: 'Export',
         items: [
-          { icon: FileDown, label: 'STEP', action: () => sendDirectExport('STEP') },
-          { icon: FileDown, label: 'STL', action: () => sendDirectExport('STL') },
-          { icon: FileDown, label: 'OBJ', action: () => sendDirectExport('OBJ') },
-          { icon: FileDown, label: 'ROS (Roshera)', action: () => sendDirectExport('ROS') },
+          // The registry's export (lib/commands): one implementation for
+          // the rail, the menu, the palette and the agent.
+          ...EXPORTS.map((fmt) => ({ icon: FileDown, label: fmt, action: () => void runCommand(`file.export.${fmt.toLowerCase() as Lowercase<typeof fmt>}`) })),
         ],
       },
     ],
@@ -1519,7 +1503,7 @@ export function ToolBar() {
     tool({
       icon: FileUp,
       label: 'Import',
-      action: () => window.dispatchEvent(new CustomEvent('roshera:open-step-import')),
+      action: () => void runCommand('file.import-step'),
     }),
     flyout(exportGroup, 'Export'),
   ]

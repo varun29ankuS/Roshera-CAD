@@ -1,3 +1,6 @@
+import { runCommand } from '@/lib/commands/app'
+import { shortcutOf } from '@/lib/commands/catalog'
+import { HISTORY_CHANGED_EVENT } from '@/lib/history'
 import { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { useWSStore } from '@/stores/ws-store'
 import { useActionErrorStore } from '@/stores/action-error-store'
@@ -961,6 +964,16 @@ export function Timeline() {
     }
   }, [wsStatus, fetchHistory])
 
+  // Undo and redo are the registry's (lib/commands): from the keys, the
+  // menu, the palette, these buttons or the agent, the strip shows the
+  // history they left. (Its own copies of undo and redo refreshed it; the
+  // keys and the menu did not.)
+  useEffect(() => {
+    const refresh = () => void fetchHistory()
+    window.addEventListener(HISTORY_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(HISTORY_CHANGED_EVENT, refresh)
+  }, [fetchHistory])
+
   // Checkpoints — the decision layer. Deliberately NOT part of the 5s
   // history poll: the API's read class is rate-limited and the existing
   // poll already runs 2 GETs per tick per open tab (adding a third
@@ -1101,72 +1114,6 @@ export function Timeline() {
       document.removeEventListener('keydown', onKey)
     }
   }, [checkpointPickerOpen, closeCheckpointPicker])
-
-  const handleUndo = async () => {
-    // Backend `/api/timeline/undo` requires `session_id` in the body
-    // (see handlers/timeline.rs::undo_operation). Without it the call
-    // silently 400s and the toolbar button looks broken. Mirror the
-    // keyboard-shortcut path in `lib/shortcuts.ts`.
-    const sessionId = useWSStore.getState().sessionId
-    if (!sessionId) return
-    try {
-      const resp = await fetch('/api/timeline/undo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sessionId }),
-      })
-      const body = await tryReadJson(resp)
-      // Malformed input / kernel failure comes back as a bare non-2xx
-      // status; expected refusals (nothing to undo, session not found)
-      // come back as HTTP 200 with `success: false` — both must surface.
-      if (!resp.ok) {
-        flashActionError(`Undo failed: ${refusalMessage(body, resp.status)}`)
-        return
-      }
-      if (body && body.success === false) {
-        flashActionError(`Undo: ${refusalMessage(body, resp.status)}`)
-        return
-      }
-      // Undo can apply to the timeline but fail to replay into the live
-      // BRepModel (`handlers/timeline.rs::undo_operation` still answers
-      // `success: true`). Left unsurfaced this is the exact "refusal
-      // looks identical to success" defect: the strip updates but the
-      // viewport silently holds stale geometry.
-      if (body && body.model_reconciled === false) {
-        flashActionError('Undo applied, but the 3D model may be stale (reconciliation failed)')
-      }
-      fetchHistory()
-    } catch {
-      flashActionError('Backend unreachable — undo not applied')
-    }
-  }
-
-  const handleRedo = async () => {
-    const sessionId = useWSStore.getState().sessionId
-    if (!sessionId) return
-    try {
-      const resp = await fetch('/api/timeline/redo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sessionId }),
-      })
-      const body = await tryReadJson(resp)
-      if (!resp.ok) {
-        flashActionError(`Redo failed: ${refusalMessage(body, resp.status)}`)
-        return
-      }
-      if (body && body.success === false) {
-        flashActionError(`Redo: ${refusalMessage(body, resp.status)}`)
-        return
-      }
-      if (body && body.model_reconciled === false) {
-        flashActionError('Redo applied, but the 3D model may be stale (reconciliation failed)')
-      }
-      fetchHistory()
-    } catch {
-      flashActionError('Backend unreachable — redo not applied')
-    }
-  }
 
   const handleCheckpoint = () => {
     // Toggle the intent picker — never mint a name. The previous
@@ -1556,8 +1503,8 @@ export function Timeline() {
         <span aria-hidden className="mx-1 h-8 w-px shrink-0 bg-border/60" />
 
         <div className="flex shrink-0 items-center gap-0.5 text-[13px]">
-          <HeaderButton onClick={handleUndo} title="Undo (Ctrl+Z)" ariaLabel="Undo">↶</HeaderButton>
-          <HeaderButton onClick={handleRedo} title="Redo (Ctrl+Shift+Z)" ariaLabel="Redo">↷</HeaderButton>
+          <HeaderButton onClick={() => void runCommand('edit.undo')} title={`Undo (${shortcutOf('edit.undo')})`} ariaLabel="Undo">↶</HeaderButton>
+          <HeaderButton onClick={() => void runCommand('edit.redo')} title={`Redo (${shortcutOf('edit.redo')})`} ariaLabel="Redo">↷</HeaderButton>
           <HeaderButton onClick={handleCheckpoint} title="Checkpoint: name this point in the history" ariaLabel="Create checkpoint">◈</HeaderButton>
           <HeaderButton onClick={handleBranch} title="Branch: try something without touching main" ariaLabel="Create branch">⑂</HeaderButton>
           <HeaderButton
