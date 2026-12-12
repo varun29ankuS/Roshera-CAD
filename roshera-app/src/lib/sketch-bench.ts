@@ -858,6 +858,90 @@ export function nearerEnd(lineId: string, pick: Vec2, s: CSketchSummary): 'start
   return d0 <= d1 ? 'start' : 'end'
 }
 
+/** What a dimension measures, laid out on the sketch plane so it can be
+ *  DRAWN (`lib/dimension-draw.ts`): a length or distance runs from `a` to
+ *  `b`; a diameter or radius leads from `rim` of a circle round `centre`. */
+export type DimensionGeometry = { kind: 'linear'; a: Vec2; b: Vec2 } | { kind: 'leader'; centre: Vec2; rim: Vec2 }
+
+/** The foot of the perpendicular from `p` onto the line through `g`. */
+function footOn(p: Vec2, g: [Vec2, Vec2]): Vec2 | null {
+  const dx = g[1][0] - g[0][0]
+  const dy = g[1][1] - g[0][1]
+  const len2 = dx * dx + dy * dy
+  if (!(len2 > 1e-18)) return null
+  const t = ((p[0] - g[0][0]) * dx + (p[1] - g[0][1]) * dy) / len2
+  return [g[0][0] + t * dx, g[0][1] + t * dy]
+}
+
+/**
+ * Where a dimension of `kind` on `entities` is drawn, or `null` when it is
+ * not drawn as lines (an angle, a coordinate, a zero distance, an entity
+ * the summary no longer has) -- those stay a value tag.
+ */
+export function dimensionGeometry(kind: string, entities: EntityRef[], s: CSketchSummary): DimensionGeometry | null {
+  const point = (r: EntityRef): Vec2 | null => {
+    if (kindOf(r) !== 'Point') return null
+    const p = s.points.find((x) => x.id === idOf(r))
+    return p ? [p.x, p.y] : null
+  }
+  const line = (r: EntityRef): [Vec2, Vec2] | null => (kindOf(r) === 'Line' ? segOf(s, idOf(r)) : null)
+  const linear = (a: Vec2 | null, b: Vec2 | null): DimensionGeometry | null =>
+    a && b && Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-9 ? { kind: 'linear', a, b } : null
+
+  switch (kind) {
+    case 'Length': {
+      const g = entities[0] && line(entities[0])
+      return g ? linear(g[0], g[1]) : null
+    }
+    case 'Distance': {
+      if (entities.length < 2) return null
+      const [r0, r1] = entities
+      const p0 = point(r0)
+      const p1 = point(r1)
+      if (p0 && p1) return linear(p0, p1)
+      const l0 = line(r0)
+      const l1 = line(r1)
+      if (p0 && l1) return linear(p0, footOn(p0, l1))
+      if (l0 && p1) return linear(p1, footOn(p1, l0))
+      if (l0 && l1) {
+        const mid: Vec2 = [(l0[0][0] + l0[1][0]) / 2, (l0[0][1] + l0[1][1]) / 2]
+        return linear(mid, footOn(mid, l1))
+      }
+      return null
+    }
+    case 'Diameter':
+    case 'Radius': {
+      const r = entities[0]
+      if (!r) return null
+      const id = idOf(r)
+      if (kindOf(r) === 'Circle') {
+        const c = s.circles.find((x) => x.id === id)
+        if (!c) return null
+        return { kind: 'leader', centre: [c.cx, c.cy], rim: [c.cx + c.radius * Math.SQRT1_2, c.cy + c.radius * Math.SQRT1_2] }
+      }
+      if (kindOf(r) === 'Arc') {
+        const a = (s.arcs ?? []).find((x) => x.id === id)
+        if (!a) return null
+        // The middle of the arc on the side it actually runs.
+        const sweep = a.ccw ? norm(a.end_angle - a.start_angle) || TAU : -(norm(a.start_angle - a.end_angle) || TAU)
+        const mid = a.start_angle + sweep / 2
+        return { kind: 'leader', centre: [a.cx, a.cy], rim: [a.cx + a.radius * Math.cos(mid), a.cy + a.radius * Math.sin(mid)] }
+      }
+      return null
+    }
+    default:
+      return null
+  }
+}
+
+/** The middle of the drawn sketch (its non-construction points): the side
+ *  a dimension stands away from. `null` for a sketch with no points. */
+export function sketchCentroid(s: CSketchSummary): Vec2 | null {
+  const pts = s.points.filter((p) => !p.is_construction)
+  if (pts.length === 0) return null
+  return [pts.reduce((t, p) => t + p.x, 0) / pts.length, pts.reduce((t, p) => t + p.y, 0) / pts.length]
+}
+
 /** Where a constraint's glyph or a dimension's value sits: the middle of
  *  its first curve, else its first point. */
 export function anchorOf(entities: EntityRef[], s: CSketchSummary): Vec2 | null {
