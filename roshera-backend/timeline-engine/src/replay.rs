@@ -2701,6 +2701,21 @@ fn dispatch_generic(
         // that shaped the profile are replayed. Validating the payload
         // shape (rather than erroring UnknownKind) keeps full-timeline
         // replays of sketch-op sessions at `events_skipped == 0`.
+        // A finished sketch kept as a step of its own (2026-12-12): the
+        // frame, the sketch and its profile, building nothing -- a feature
+        // made from it carries its own copy. Validated, then a no-op.
+        "sketch_create" => {
+            for key in ["origin", "u_axis", "v_axis", "source"] {
+                if inner.get(key).is_none() {
+                    return Err(ReplayError::InvalidParameters {
+                        kind: kind.to_string(),
+                        reason: format!("missing `{key}`"),
+                    });
+                }
+            }
+            Ok(())
+        }
+
         "csketch_trim"
         | "csketch_extend"
         | "csketch_offset"

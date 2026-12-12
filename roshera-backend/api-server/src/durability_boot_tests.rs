@@ -1859,6 +1859,79 @@ async fn linear_pattern_document_replays_without_quarantine() {
     assert_full_replay(&state2, total_events, 3, fp_before).await;
 }
 
+/// A sketch that stays a sketch (2026-12-12): a document holding a finished
+/// sketch and a feature built from it boots with no quarantine -- the
+/// sketch step changes nothing in the model and the feature carries its own
+/// copy -- and the sketch can still be reopened after the reboot.
+#[tokio::test]
+async fn a_finished_sketch_and_its_feature_replay_without_quarantine() {
+    let path = temp_db_path();
+    let (total_events, fp_before, sketch_seq) = {
+        let db = open_db(&path).await;
+        let state = build_state(db, true).await;
+        let (_, body) = dispatch(&state, post("/api/csketch", json!({}))).await;
+        let sk = body["id"].as_str().expect("sketch id").to_string();
+        let (s, b) = dispatch(
+            &state,
+            post(
+                &format!("/api/csketch/{sk}/rectangle"),
+                json!({"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 6.0}),
+            ),
+        )
+        .await;
+        assert!(s.is_success(), "{b}");
+        let (s, b) = dispatch(
+            &state,
+            post(&format!("/api/csketch/{sk}/finish"), json!({"plane": "xz"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let seq = b["sequence"].as_u64().expect("sketch step");
+        let (_, opened) = dispatch(
+            &state,
+            post("/api/timeline/sketch/reopen", json!({ "sequences": [seq] })),
+        )
+        .await;
+        let reopened = opened["csketch_id"].as_str().expect("reopened").to_string();
+        let (s, b) = dispatch(
+            &state,
+            post(
+                &format!("/api/csketch/{reopened}/extrude"),
+                json!({"distance": 4.0, "plane": "xz", "from_sketch": seq}),
+            ),
+        )
+        .await;
+        assert!(s.is_success(), "{b}");
+        state
+            .timeline_recorder
+            .flush()
+            .await
+            .expect("recorder flush must succeed");
+        let total = state
+            .database
+            .get_event_count(durability::DURABILITY_SESSION_ID)
+            .await
+            .expect("event count must query");
+        (total, geom_fingerprint(&state).await, seq)
+    };
+    let db2 = open_db(&path).await;
+    let state2 = build_state(db2, true).await;
+    assert_full_replay(&state2, total_events, 1, fp_before).await;
+    let (s, opened) = dispatch(
+        &state2,
+        post(
+            "/api/timeline/sketch/reopen",
+            json!({ "sequences": [sketch_seq] }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the sketch reopens after the reboot: {opened}"
+    );
+}
+
 // =====================================================================
 // (i) SUPPRESSED-BUILD ROOT-PID PARITY (task #4, measured live 2026-08-09)
 //

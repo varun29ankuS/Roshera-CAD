@@ -67,8 +67,8 @@ pub use incremental::{
 pub use lineage::{EntityRef, EventSummary, LineageEdge, LineageError, LineageGraph};
 pub use mould::{
     is_param_meta, mould_operation, name_binding_operation, params_have_numeric,
-    resketch_operation, suppress_operation, NameBindings, OverrideSet, MOULD_COMMAND, NAME_COMMAND,
-    RESKETCH_COMMAND, SUPPRESS_COMMAND,
+    resketch_operation, resketch_operation_also, suppress_operation, NameBindings, OverrideSet,
+    MOULD_COMMAND, NAME_COMMAND, RESKETCH_COMMAND, SUPPRESS_COMMAND,
 };
 pub use part_graph_projection::{
     is_part_graph_kind, project_targets, TargetSet, NODE_COMPLETE, NODE_FACET, TARGET_AMEND,

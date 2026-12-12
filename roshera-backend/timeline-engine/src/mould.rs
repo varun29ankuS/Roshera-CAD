@@ -84,14 +84,36 @@ pub const RESKETCH_COMMAND: &str = "param.resketch";
 /// The `param.resketch` operation for the sketch feature at
 /// `target_sequence`.
 pub fn resketch_operation(target_sequence: u64, regions: &Value, source: &Value) -> Operation {
+    resketch_operation_also(target_sequence, regions, source, &[])
+}
+
+/// A `param.resketch` that also re-applies the same sketch to the features
+/// built from it (`also`: each feature's step and its outline from the new
+/// sketch) -- ONE step, so one undo takes the edit and its re-applications
+/// back together (2026-12-12, "Copy + update on edit"). Every step keeps its
+/// own copy: replay reads no step from another.
+pub fn resketch_operation_also(
+    target_sequence: u64,
+    regions: &Value,
+    source: &Value,
+    also: &[(u64, Value)],
+) -> Operation {
+    let mut params = json!({
+        "target_sequence": target_sequence,
+        "regions": regions,
+        "source": source,
+    });
+    if !also.is_empty() {
+        params["also"] = Value::Array(
+            also.iter()
+                .map(|(seq, regions)| json!({ "target_sequence": seq, "regions": regions }))
+                .collect(),
+        );
+    }
     Operation::Generic {
         command_type: RESKETCH_COMMAND.to_string(),
         parameters: json!({
-            "params": {
-                "target_sequence": target_sequence,
-                "regions": regions,
-                "source": source,
-            },
+            "params": params,
             "inputs": [],
             "outputs": [],
         }),
@@ -349,7 +371,27 @@ impl OverrideSet {
                         p.get("regions"),
                     ) {
                         let source = p.get(SKETCH_SOURCE_KEY).cloned().unwrap_or(Value::Null);
-                        resketches.push((e.sequence_number, target, regions.clone(), source));
+                        resketches.push((
+                            e.sequence_number,
+                            target,
+                            regions.clone(),
+                            source.clone(),
+                        ));
+                        // The features built from a re-sketched sketch take
+                        // the same sketch, each with its own outline.
+                        for a in p
+                            .get("also")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let (Some(t), Some(r)) = (
+                                a.get("target_sequence").and_then(Value::as_u64),
+                                a.get("regions"),
+                            ) {
+                                resketches.push((e.sequence_number, t, r.clone(), source.clone()));
+                            }
+                        }
                     }
                 }
             }

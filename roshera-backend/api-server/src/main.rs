@@ -11227,6 +11227,9 @@ pub(crate) fn build_router(state: AppState) -> Router {
                     require_declared_intent,
                 )),
         )
+        // Finish keeps the sketch as a step of its own (a sketch that stays
+        // a sketch); it builds nothing, so it takes no create gate.
+        .route("/api/csketch/{id}/finish", post(csketch::finish_csketch))
         .route(
             "/api/csketch/{id}/revolve",
             post(csketch::revolve_csketch)

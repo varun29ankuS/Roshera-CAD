@@ -2970,6 +2970,11 @@ fn validate_extrude_direction(
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExtrudeCSketchRequest {
     pub distance: f64,
+    /// The finished sketch (its `sketch_create` step) this sketch was
+    /// reopened from: recorded on the feature, so editing that sketch
+    /// re-applies it here. Must name a sketch step.
+    #[serde(default)]
+    pub from_sketch: Option<u64>,
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
     #[serde(default)]
@@ -3041,6 +3046,7 @@ pub async fn extrude_csketch(
     validate_extrude_direction(&direction, &plane.normal())?;
 
     let sketch = require_sketch(&state, id)?;
+    require_sketch_step(&state, req.from_sketch).await?;
     // Materialise every region loop up front (no kernel mutation yet —
     // input errors must not leave orphan topology behind). Analytic
     // typed edges wherever the entity kinds allow (SKETCH-DCM #45
@@ -3137,6 +3143,7 @@ pub async fn extrude_csketch(
     }))
     .with_output_solids([result_solid_id as u64])
     .with_solid_certificate(solid_certificate);
+    with_from_sketch(&mut record, req.from_sketch);
     crate::stamp_with_model(&model_handle, &mut record).await;
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!("sketch_extrude event not recorded: {e}");
@@ -3655,6 +3662,9 @@ pub struct RevolveCSketchRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub plane: Option<crate::sketch::SketchPlane>,
+    /// As [`ExtrudeCSketchRequest::from_sketch`].
+    #[serde(default)]
+    pub from_sketch: Option<u64>,
 }
 
 fn default_revolve_angle() -> f64 {
@@ -3715,6 +3725,7 @@ pub async fn revolve_csketch(
     validate_wire_plane(&plane)?;
 
     let sketch = require_sketch(&state, id)?;
+    require_sketch_step(&state, req.from_sketch).await?;
     let (regions, analytic_loops, sampled_loops) = revolution_regions(&sketch, [ax, ay], [dx, dy])?;
 
     let frame_origin = plane.lift(0.0, 0.0);
@@ -3771,6 +3782,7 @@ pub async fn revolve_csketch(
                 "csketch_id": id,
             }))
             .with_output_solids([result_solid_id as u64]);
+    with_from_sketch(&mut record, req.from_sketch);
     crate::stamp_with_model(&model_handle, &mut record).await;
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!("sketch_revolve event not recorded: {e}");
@@ -5502,5 +5514,155 @@ mod tests {
             .await
             .expect("a well-formed constraint still passes the door");
         assert_eq!(sketch.all_constraints().len(), 1);
+    }
+}
+
+// ── A sketch that stays a sketch ─────────────────────────────────────────
+//
+// Step 2 of the parity build order (2026-12-12; SolidCraft 0.62 study steps
+// 7-12): Finish keeps the sketch as its own step of the history, as
+// SolidCraft's Finish Sketch does, instead of building a feature at once.
+// The step is self-contained -- the frame, the sketch (`source`), its
+// profile and a name -- so it survives a restart and a document switch
+// (the `csketches` store does not), and changes nothing in the model.
+// A feature built from it copies it (`sketch_extrude` keeps its own
+// `source` and `regions`) and records `from_sketch`, so editing the sketch
+// re-applies it to that feature (`handlers::timeline::resketch_feature`).
+
+/// `POST /api/csketch/{id}/finish` body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FinishCSketchRequest {
+    /// The plane the sketch was drawn on (default XY).
+    #[serde(default)]
+    pub plane: Option<crate::sketch::SketchPlane>,
+    /// Its name in the history and the browser ("Sketch1").
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `POST /api/csketch/{id}/finish` -- record the sketch as a `sketch_create`
+/// step and answer its sequence. A sketch of open lines is a sketch too: its
+/// profile is then empty and `profile_note` says why.
+pub async fn finish_csketch(
+    State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
+    Path(id): Path<Uuid>,
+    Json(req): Json<FinishCSketchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use geometry_engine::operations::recorder::OperationRecorder as _;
+    let plane = req.plane.unwrap_or(crate::sketch::SketchPlane::XY);
+    validate_wire_plane(&plane)?;
+    let sketch = require_sketch(&state, id)?;
+    let origin = plane.lift(0.0, 0.0);
+    let u = plane.lift(1.0, 0.0);
+    let v = plane.lift(0.0, 1.0);
+    let (regions, profile_note) = match extrusion_regions(&sketch) {
+        Ok((regions, _, _)) => (regions_json(&regions), serde_json::Value::Null),
+        Err(e) => (serde_json::json!([]), serde_json::json!(e.error)),
+    };
+    let mut record = geometry_engine::operations::recorder::RecordedOperation::new("sketch_create")
+        .with_parameters(serde_json::json!({
+            "origin": [origin.x, origin.y, origin.z],
+            "u_axis": [u.x - origin.x, u.y - origin.y, u.z - origin.z],
+            "v_axis": [v.x - origin.x, v.y - origin.y, v.z - origin.z],
+            "regions": regions,
+            "profile_note": profile_note,
+            "source": sketch.to_source(),
+            "name": req.name,
+            // Its drawing (csketch_* steps) folds into this step.
+            "csketch_id": id,
+        }));
+    crate::stamp_with_model(&model_handle, &mut record).await;
+    state.timeline_recorder.record(record).map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("the sketch was not saved: {e}"),
+        )
+    })?;
+    let id_text = id.to_string();
+    let sequence = live_events(&state)
+        .await
+        .iter()
+        .rev()
+        .find(|e| {
+            step_command(e) == Some("sketch_create")
+                && step_params(e).get("csketch_id").and_then(|v| v.as_str())
+                    == Some(id_text.as_str())
+        })
+        .map(|e| e.sequence_number)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Internal,
+                "the sketch's step was not found after recording it",
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "sequence": sequence,
+        "csketch_id": id,
+        "name": req.name,
+    })))
+}
+
+/// The live branch's events in order, once the recorder has settled.
+pub(crate) async fn live_events(state: &AppState) -> Vec<timeline_engine::TimelineEvent> {
+    let _ = state.timeline_recorder.settle().await;
+    let branch = state.timeline_recorder.branch_id();
+    let timeline = state.timeline.read().await;
+    let mut events = timeline
+        .get_branch_events(&branch, None, None)
+        .unwrap_or_default();
+    events.sort_by_key(|e| e.sequence_number);
+    events
+}
+
+fn step_command(e: &timeline_engine::TimelineEvent) -> Option<&str> {
+    match &e.operation {
+        timeline_engine::Operation::Generic { command_type, .. } => Some(command_type.as_str()),
+        _ => None,
+    }
+}
+
+fn step_params(e: &timeline_engine::TimelineEvent) -> &serde_json::Value {
+    match &e.operation {
+        timeline_engine::Operation::Generic { parameters, .. } => {
+            parameters.get("params").unwrap_or(parameters)
+        }
+        _ => &serde_json::Value::Null,
+    }
+}
+
+/// `from_sketch`, when given, must name a finished sketch still in the
+/// history (not deleted): a feature never claims a sketch it did not come
+/// from.
+async fn require_sketch_step(state: &AppState, from_sketch: Option<u64>) -> Result<(), ApiError> {
+    let Some(seq) = from_sketch else {
+        return Ok(());
+    };
+    let events = live_events(state).await;
+    let found = events
+        .iter()
+        .any(|e| e.sequence_number == seq && step_command(e) == Some("sketch_create"));
+    let deleted = timeline_engine::OverrideSet::collect(&events).is_suppressed(seq);
+    if found && !deleted {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            ErrorCode::NotASketchStep,
+            format!("step {seq} is not a finished sketch in this history"),
+        ))
+    }
+}
+
+/// Record on the feature which finished sketch it was built from.
+fn with_from_sketch(
+    record: &mut geometry_engine::operations::recorder::RecordedOperation,
+    from_sketch: Option<u64>,
+) {
+    let Some(seq) = from_sketch else {
+        return;
+    };
+    if let Some(obj) = record.parameters.as_object_mut() {
+        obj.insert("from_sketch".to_string(), serde_json::json!(seq));
     }
 }

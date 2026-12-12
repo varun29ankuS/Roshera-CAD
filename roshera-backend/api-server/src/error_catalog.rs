@@ -168,6 +168,10 @@ pub enum ErrorCode {
     /// names each vertex range with its fitted centre and radius, and
     /// `details.replace_with` the exact arc / circle entities to send.
     FacetedArc,
+    /// `from_sketch` names no sketch step: not a finished sketch
+    /// (`sketch_create`) in the history, or one since deleted. HTTP 422,
+    /// non-retryable.
+    NotASketchStep,
     /// The kernel returned a structured
     /// [`geometry_engine::operations::diagnostics::BlendFailure`]
     /// (fillet / chamfer / sew). The typed payload is serialised
@@ -688,7 +692,8 @@ impl ErrorCode {
             | ErrorCode::VerificationRequired
             | ErrorCode::Unsupported
             | ErrorCode::ResultInvalid
-            | ErrorCode::FacetedArc => StatusCode::UNPROCESSABLE_ENTITY,
+            | ErrorCode::FacetedArc
+            | ErrorCode::NotASketchStep => StatusCode::UNPROCESSABLE_ENTITY,
 
             ErrorCode::SolidNotFound
             | ErrorCode::PartNotFound
@@ -755,6 +760,7 @@ impl ErrorCode {
             | ErrorCode::Unsupported
             | ErrorCode::ResultInvalid
             | ErrorCode::FacetedArc
+            | ErrorCode::NotASketchStep
             | ErrorCode::SolidNotFound
             | ErrorCode::PartNotFound
             | ErrorCode::IdempotencyKeyEmpty
@@ -873,6 +879,7 @@ impl ErrorCode {
             ErrorCode::Unsupported => "unsupported",
             ErrorCode::ResultInvalid => "result_invalid",
             ErrorCode::FacetedArc => "faceted_arc",
+            ErrorCode::NotASketchStep => "not_a_sketch_step",
             ErrorCode::BlendFailed => "blend_failed",
             ErrorCode::BooleanDisjoint => "boolean_disjoint",
             ErrorCode::OpTimeout => "op_timeout",
@@ -947,6 +954,7 @@ impl ErrorCode {
             ErrorCode::Unsupported,
             ErrorCode::ResultInvalid,
             ErrorCode::FacetedArc,
+            ErrorCode::NotASketchStep,
             ErrorCode::BlendFailed,
             ErrorCode::BooleanDisjoint,
             ErrorCode::OpTimeout,

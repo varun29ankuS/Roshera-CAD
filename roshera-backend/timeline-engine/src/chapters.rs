@@ -270,7 +270,13 @@ fn fold_sketch_edits(events: &[TimelineEvent], chapters: Vec<Chapter>) -> Vec<Ch
         }
         // A sketch feature takes the edits of its own sketch.
         let mut c = c;
-        if c.kind == "extrude" || c.kind == "revolve" || c.kind == "cut" || c.kind == "boss" {
+        // ...and so does a finished sketch, its own drawing.
+        if c.kind == "extrude"
+            || c.kind == "revolve"
+            || c.kind == "cut"
+            || c.kind == "boss"
+            || c.kind == "sketch"
+        {
             if let Some(id) = sketch_id(&c) {
                 let (mine, rest): (Vec<_>, Vec<_>) =
                     pending.into_iter().partition(|(sid, _)| *sid == id);
@@ -526,6 +532,8 @@ fn kind_of(s: &Step, tool: Option<&Step>) -> String {
             // name decides the icon, whether the sketch's edits fold into
             // the feature, and whether the app offers "Edit sketch".
             _ if c.starts_with("revolve") || c == "sketch_revolve" => "revolve",
+            // A finished sketch kept as its own step (`csketch/{id}/finish`).
+            "sketch_create" => "sketch",
             _ if c.contains("extrude") => "extrude",
             _ if c.starts_with("fillet") => "fillet",
             _ if c.starts_with("chamfer") => "chamfer",

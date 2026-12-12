@@ -4069,7 +4069,11 @@ fn sketch_step(
         else {
             return None;
         };
-        if command_type != "sketch_extrude" && command_type != "sketch_revolve" {
+        // A feature made from a sketch, or a finished sketch of its own.
+        if command_type != "sketch_extrude"
+            && command_type != "sketch_revolve"
+            && command_type != "sketch_create"
+        {
             return None;
         }
         let params = parameters.get("params").unwrap_or(parameters).clone();
@@ -4179,7 +4183,11 @@ pub async fn reopen_sketch(
         Json(serde_json::json!({
             "csketch_id": id.0,
             "target_sequence": seq,
-            "kind": if command == "sketch_revolve" { "revolve" } else { "extrude" },
+            "kind": match command.as_str() {
+                "sketch_revolve" => "revolve",
+                "sketch_create" => "sketch",
+                _ => "extrude",
+            },
             "plane": recorded_plane(&params),
             "distance": params.get("distance"),
         })),
@@ -4255,6 +4263,46 @@ fn with_policy(
     }
 }
 
+/// The features built from the finished sketch at `sketch_seq` (their
+/// `from_sketch`), not deleted, in order -- each with its revolve axis, if
+/// it is a revolve.
+fn features_built_from(
+    events: &[TimelineEvent],
+    sketch_seq: u64,
+) -> Vec<(u64, Option<([f64; 2], [f64; 2])>)> {
+    let overrides = timeline_engine::OverrideSet::collect(events);
+    events
+        .iter()
+        .filter(|e| !overrides.is_suppressed(e.sequence_number))
+        .filter_map(|e| {
+            let Operation::Generic {
+                command_type,
+                parameters,
+            } = &e.operation
+            else {
+                return None;
+            };
+            if command_type != "sketch_extrude" && command_type != "sketch_revolve" {
+                return None;
+            }
+            let p = parameters.get("params").unwrap_or(parameters);
+            if p.get("from_sketch").and_then(|v| v.as_u64()) != Some(sketch_seq) {
+                return None;
+            }
+            let v2 = |k: &str| -> Option<[f64; 2]> {
+                let a = p.get(k)?.as_array()?;
+                Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+            };
+            let axis = if command_type == "sketch_revolve" {
+                Some((v2("axis_origin")?, v2("axis_direction")?))
+            } else {
+                None
+            };
+            Some((e.sequence_number, axis))
+        })
+        .collect()
+}
+
 /// `POST /api/timeline/resketch` -- apply an edited sketch to its feature:
 /// the new outline is built with exactly the checks the feature was first
 /// built with, then appended as a `param.resketch` step, trialled like an
@@ -4312,19 +4360,37 @@ pub async fn resketch_feature(
     } else {
         None
     };
+    // A finished sketch re-applies to every feature built from it, in the
+    // same step (Varun 2026-12-12: "Copy + update on edit").
+    let dependents = if command == "sketch_create" {
+        features_built_from(&events, seq)
+    } else {
+        Vec::new()
+    };
+    let profile_invalid = |e: crate::error_catalog::ApiError| {
+        Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "status": "SketchRejected",
+                "kind": "ProfileInvalid",
+                "reason": e.error, "details": e.details,
+            })),
+        ))
+    };
     let regions = match crate::csketch::feature_regions(&sketch, axis) {
         Ok(r) => r,
-        Err(e) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "status": "SketchRejected",
-                    "kind": "ProfileInvalid",
-                    "reason": e.error, "details": e.details,
-                })),
-            ))
-        }
+        // A sketch of open lines is a sketch too -- unless a feature needs
+        // its profile.
+        Err(_) if command == "sketch_create" && dependents.is_empty() => serde_json::json!([]),
+        Err(e) => return profile_invalid(e),
     };
+    let mut also: Vec<(u64, serde_json::Value)> = Vec::with_capacity(dependents.len());
+    for (feature, revolve_axis) in &dependents {
+        match crate::csketch::feature_regions(&sketch, *revolve_axis) {
+            Ok(r) => also.push((*feature, r)),
+            Err(e) => return profile_invalid(e),
+        }
+    }
     let source = serde_json::to_value(sketch.to_source()).unwrap_or_default();
     append_trialled(
         &state,
@@ -4332,7 +4398,7 @@ pub async fn resketch_feature(
         session_uuid,
         session_is_live,
         events,
-        timeline_engine::resketch_operation(seq, &regions, &source),
+        timeline_engine::resketch_operation_also(seq, &regions, &source, &also),
         seq,
         TrialledStep {
             verb: "resketch",

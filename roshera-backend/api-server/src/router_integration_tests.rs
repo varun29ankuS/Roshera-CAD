@@ -16019,3 +16019,309 @@ async fn preview_refuses_what_its_commit_would_and_changes_nothing() {
         "a refused preview leaves the model as it was"
     );
 }
+
+// =====================================================================
+// A sketch that stays a sketch (step 2 of the parity build order,
+// 2026-12-12; SolidCraft 0.62 study steps 7-12): Finish records the sketch
+// as its own self-contained step; a feature built from it copies it and
+// says where it came from; editing it re-applies it to every feature built
+// from it, as ONE step (Varun: "Copy + update on edit").
+// =====================================================================
+
+/// The branch's events, in order, once the recorder has settled.
+async fn main_events(state: &AppState) -> Vec<timeline_engine::TimelineEvent> {
+    let _ = state.timeline_recorder.settle().await;
+    let timeline = state.timeline.read().await;
+    let mut all = timeline
+        .get_branch_events(&timeline_engine::BranchId::main(), None, None)
+        .unwrap_or_default();
+    all.sort_by_key(|e| e.sequence_number);
+    all
+}
+
+fn command_and_params(e: &timeline_engine::TimelineEvent) -> (String, Value) {
+    match &e.operation {
+        timeline_engine::Operation::Generic {
+            command_type,
+            parameters,
+        } => (
+            command_type.clone(),
+            parameters.get("params").unwrap_or(parameters).clone(),
+        ),
+        other => (format!("{other:?}"), Value::Null),
+    }
+}
+
+/// A 10 x 6 rectangle in a fresh sketch; its id.
+async fn drawn_rectangle(state: &AppState) -> String {
+    let (_, body) = dispatch(state, json_post("/api/csketch", json!({}))).await;
+    let sk = body["id"].as_str().expect("sketch id").to_string();
+    let (s, b) = dispatch(
+        state,
+        json_post(
+            &format!("/api/csketch/{sk}/rectangle"),
+            json!({"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 6.0}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    sk
+}
+
+fn outer_faces(m: &geometry_engine::primitives::topology_builder::BRepModel) -> usize {
+    m.solids
+        .iter()
+        .map(|(_, s)| {
+            m.shells
+                .get(s.outer_shell)
+                .map(|sh| sh.faces.len())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn finishing_a_sketch_records_one_self_contained_step_and_builds_nothing() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    let solids_before = state.model.read().await.solids.iter().count();
+
+    let (s, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{sk}/finish"),
+            json!({"plane": "xz", "name": "Sketch1"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let seq = body["sequence"].as_u64().expect("the sketch's step");
+
+    let events = main_events(&state).await;
+    let step = events
+        .iter()
+        .find(|e| e.sequence_number == seq)
+        .expect("the step is in the history");
+    let (command, p) = command_and_params(step);
+    assert_eq!(command, "sketch_create");
+    // Self-contained: the frame itself (XZ), the sketch, its profile, a name.
+    assert_eq!(p["origin"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(p["u_axis"], json!([1.0, 0.0, 0.0]));
+    assert_eq!(p["v_axis"], json!([0.0, 0.0, 1.0]));
+    assert!(p["source"].is_object(), "the sketch itself: {p}");
+    assert_eq!(
+        p["regions"].as_array().map(Vec::len),
+        Some(1),
+        "the rectangle's one profile: {p}"
+    );
+    assert_eq!(p["name"], "Sketch1");
+    assert_eq!(p["csketch_id"], json!(sk));
+    // A sketch builds no solid.
+    assert_eq!(
+        state.model.read().await.solids.iter().count(),
+        solids_before
+    );
+}
+
+#[tokio::test]
+async fn a_finished_sketch_is_a_sketch_in_the_history_and_reopens() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    // A recorded drawing step (a rounded rectangle is one), to fold in.
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{sk}/rounded-rectangle"),
+            json!({"center": [30.0, 3.0], "width": 8.0, "height": 4.0, "radius": 1.0}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    let drawing = main_events(&state)
+        .await
+        .iter()
+        .rev()
+        .find(|e| command_and_params(e).0 == "csketch_rounded_rectangle")
+        .map(|e| e.sequence_number)
+        .expect("the drawing step is recorded");
+    let (s, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({"plane": "xz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let seq = body["sequence"].clone();
+
+    let (_, ch) = dispatch(&state, json_get("/api/timeline/chapters/main")).await;
+    let chapters = ch["chapters"].as_array().cloned().unwrap_or_default();
+    let sketch = chapters
+        .iter()
+        .find(|c| c["kind"] == "sketch")
+        .expect("a sketch in the history");
+    assert!(
+        sketch["events"]
+            .as_array()
+            .is_some_and(|e| e.contains(&seq)),
+        "the finish step is the sketch's: {ch}"
+    );
+    assert!(
+        sketch["events"]
+            .as_array()
+            .is_some_and(|e| e.contains(&json!(drawing))),
+        "its drawing is the sketch's: {ch}"
+    );
+    assert_eq!(
+        chapters.iter().filter(|c| c["kind"] == "sketch").count(),
+        1,
+        "its drawing folds into it: {ch}"
+    );
+
+    let (s, opened) = dispatch(
+        &state,
+        json_post("/api/timeline/sketch/reopen", json!({ "sequences": [seq] })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{opened}");
+    assert_eq!(opened["kind"], "sketch", "{opened}");
+    assert_eq!(opened["plane"], json!("xz"), "{opened}");
+    let reopened = opened["csketch_id"].as_str().expect("a sketch to edit");
+    let (_, snap) = dispatch(&state, json_get(&format!("/api/csketch/{reopened}"))).await;
+    assert_eq!(
+        snap["rectangles"].as_array().map(Vec::len),
+        Some(1),
+        "the drawn rectangle: {snap}"
+    );
+}
+
+#[tokio::test]
+async fn a_feature_built_from_a_finished_sketch_records_where_it_came_from() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    let (_, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({})),
+    )
+    .await;
+    let seq = body["sequence"].as_u64().expect("sketch step");
+    let (_, opened) = dispatch(
+        &state,
+        json_post("/api/timeline/sketch/reopen", json!({ "sequences": [seq] })),
+    )
+    .await;
+    let reopened = opened["csketch_id"].as_str().expect("reopened").to_string();
+
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{reopened}/extrude"),
+            json!({"distance": 4.0, "from_sketch": seq}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    let events = main_events(&state).await;
+    let extrude = events
+        .iter()
+        .rev()
+        .find(|e| command_and_params(e).0 == "sketch_extrude")
+        .expect("the extrude step");
+    let (_, p) = command_and_params(extrude);
+    assert_eq!(p["from_sketch"], json!(seq), "{p}");
+    assert!(
+        p["source"].is_object(),
+        "the feature keeps its own copy: {p}"
+    );
+
+    // `from_sketch` must name a sketch step.
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{reopened}/extrude"),
+            json!({"distance": 4.0, "from_sketch": 9999}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+}
+
+#[tokio::test]
+async fn editing_a_finished_sketch_reapplies_it_to_every_feature_built_from_it_in_one_step() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    let (_, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({})),
+    )
+    .await;
+    let sketch_seq = body["sequence"].as_u64().expect("sketch step");
+    let (_, opened) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/sketch/reopen",
+            json!({ "sequences": [sketch_seq] }),
+        ),
+    )
+    .await;
+    let for_feature = opened["csketch_id"].as_str().expect("reopened").to_string();
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{for_feature}/extrude"),
+            json!({"distance": 4.0, "from_sketch": sketch_seq}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    assert_eq!(outer_faces(&*state.model.read().await), 6, "a plain plate");
+    let before = main_events(&state).await.len();
+
+    // Edit the SKETCH (not the feature): add a hole, apply.
+    let (_, opened) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/sketch/reopen",
+            json!({ "sequences": [sketch_seq] }),
+        ),
+    )
+    .await;
+    let edit = opened["csketch_id"].as_str().expect("reopened").to_string();
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{edit}/circle"),
+            json!({"cx": 5.0, "cy": 3.0, "radius": 1.0}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    let edits_before_apply = main_events(&state).await.len();
+    let (s, applied) = crate::durability_boot_tests::dispatch_signed_in(
+        &state,
+        json_post(
+            "/api/timeline/resketch",
+            json!({ "target_sequence": sketch_seq, "csketch_id": edit }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "resketch: {applied}");
+    assert_eq!(applied["status"], "SketchApplied", "{applied}");
+
+    // The feature built from the sketch has its hole now...
+    assert_eq!(
+        outer_faces(&*state.model.read().await),
+        7,
+        "the plate follows its sketch"
+    );
+    // ...and the edit is ONE step: one undo takes it all back.
+    let after = main_events(&state).await;
+    assert_eq!(after.len(), edits_before_apply + 1, "one appended step");
+    let (command, p) = command_and_params(after.last().expect("the edit"));
+    assert_eq!(command, "param.resketch");
+    assert_eq!(p["target_sequence"], json!(sketch_seq));
+    assert_eq!(
+        p["also"].as_array().map(Vec::len),
+        Some(1),
+        "the one feature built from it: {p}"
+    );
+    assert!(before <= edits_before_apply);
+}
