@@ -8,7 +8,10 @@
  * here previews them -- so a typed 20, a dragged 20 and the panel's 20 are
  * one value, and OK commits exactly what was previewed.
  *
- * A tool with no preview says so in its panel; it never draws a guess.
+ * Every tool previews through the kernel: the face extrude through its own
+ * route, the others through `POST /api/geometry/preview` with the very body
+ * their commit sends (`lib/operation-bodies`). A refused preview shows the
+ * kernel's reason in the panel -- the reason OK would get.
  */
 
 import { readValues, type FieldDef, type Values } from '@/lib/tools/fields'
@@ -29,6 +32,8 @@ import type { CommandId } from '@/lib/commands/catalog'
 import { useExtrudeStore } from '@/stores/extrude-store'
 import { useSceneStore, type SelectionMode } from '@/stores/scene-store'
 import { useToolStore, type ToolId } from '@/stores/tool-store'
+import { bodies, PREVIEW_OP, type Axis, type Plane } from '@/lib/operation-bodies'
+import { previewOperation } from '@/lib/operation-preview'
 
 export interface ToolDef {
   id: ToolId
@@ -111,6 +116,16 @@ const restorePick = () => {
 
 const edgeTool = { needs: needsEdges, summary: edgeSummary, onOpen: pickEdges, onClose: restorePick }
 
+/** The picked edges' ids, in pick order, as the fillet and chamfer bodies take them. */
+const edgeIds = () => pickedEdges().map((e) => e.index)
+
+/** Station rows as (station, radius) samples. */
+const samplesOf = (v: Values): [number, number][] => {
+  const out: [number, number][] = []
+  for (let i = 0; `s${i}` in v; i++) out.push([Number(v[`s${i}`]), Number(v[`r${i}`])])
+  return out
+}
+
 /** The stations of a stations fillet: how many rows. */
 const stationRows = (texts: Readonly<Record<string, string>>) => {
   const n = Math.round(Number(texts.rows))
@@ -124,6 +139,13 @@ const AXES = [
 ] as const
 
 const onePart = () => (useSceneStore.getState().selectedIds.size === 1 ? null : 'Select one part')
+
+/** The one selected part's id (the kernel's object uuid). */
+const thePart = (): string => {
+  const [object] = Array.from(useSceneStore.getState().selectedIds)
+  if (!object) throw new Error('no part selected')
+  return object
+}
 
 /** The signed distance along the face's normal: Out adds, In cuts. */
 const signed = (v: Values) => (v.direction === 'in' ? -1 : 1) * Number(v.distance)
@@ -142,6 +164,7 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     fields: [{ key: 'radius', label: 'Radius', kind: 'length', initial: 2 }],
     main: 'radius',
     ...edgeTool,
+    preview: (v, signal) => previewOperation(PREVIEW_OP.fillet, bodies.fillet(thePart(), edgeIds(), Number(v.radius)), signal),
     commit: (v) => sendDirectFillet(Number(v.radius)),
     anchor: edgeMiddle,
   },
@@ -151,6 +174,8 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     command: 'model.fillet-variable',
     fields: () => pickedEdges().map((e, i) => ({ key: `r${e.index}`, label: `Edge ${i + 1}`, kind: 'length' as const, initial: 2 })),
     ...edgeTool,
+    preview: (v, signal) =>
+      previewOperation(PREVIEW_OP.fillet, bodies.filletVariable(thePart(), edgeIds(), pickedEdges().map((e) => Number(v[`r${e.index}`]))), signal),
     commit: (v) => sendDirectFilletVariable(pickedEdges().map((e) => Number(v[`r${e.index}`]))),
   },
   'fillet-linear': {
@@ -162,6 +187,7 @@ export const TOOLS: Record<ToolId, ToolDef> = {
       { key: 'end', label: 'End', kind: 'length', initial: 3 },
     ],
     ...edgeTool,
+    preview: (v, signal) => previewOperation(PREVIEW_OP.fillet, bodies.filletLinear(thePart(), edgeIds(), Number(v.start), Number(v.end)), signal),
     commit: (v) => sendDirectFilletLinear(Number(v.start), Number(v.end)),
   },
   'fillet-stations': {
@@ -180,11 +206,8 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     },
     rows: { key: 'rows', label: 'station', min: 1, max: 12, count: stationRows },
     ...edgeTool,
-    commit: (v) => {
-      const samples: [number, number][] = []
-      for (let i = 0; `s${i}` in v; i++) samples.push([Number(v[`s${i}`]), Number(v[`r${i}`])])
-      return sendDirectFilletStations(samples)
-    },
+    preview: (v, signal) => previewOperation(PREVIEW_OP.fillet, bodies.filletStations(thePart(), edgeIds(), samplesOf(v)), signal),
+    commit: (v) => sendDirectFilletStations(samplesOf(v)),
   },
   chamfer: {
     id: 'chamfer',
@@ -193,6 +216,7 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     fields: [{ key: 'distance', label: 'Distance', kind: 'length', initial: 1 }],
     main: 'distance',
     ...edgeTool,
+    preview: (v, signal) => previewOperation(PREVIEW_OP.chamfer, bodies.chamfer(thePart(), edgeIds(), Number(v.distance)), signal),
     commit: (v) => sendDirectChamfer(Number(v.distance)),
     anchor: edgeMiddle,
   },
@@ -202,6 +226,7 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     command: 'model.shell',
     fields: [{ key: 'thickness', label: 'Thickness', kind: 'length', initial: 1 }],
     needs: onePart,
+    preview: (v, signal) => previewOperation(PREVIEW_OP.shell, bodies.shell(thePart(), Number(v.thickness)), signal),
     commit: (v) => sendDirectShell(Number(v.thickness)),
   },
   extrude: {
@@ -231,7 +256,8 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     command: 'pattern.mirror',
     fields: [{ key: 'plane', label: 'Plane', kind: 'choice', initial: 'xy', options: [['xy', 'XY'], ['yz', 'YZ'], ['xz', 'XZ']] }],
     needs: onePart,
-    commit: (v) => sendDirectMirror(v.plane as 'xy' | 'yz' | 'xz'),
+    preview: (v, signal) => previewOperation(PREVIEW_OP.mirror, bodies.mirror(thePart(), v.plane as Plane), signal),
+    commit: (v) => sendDirectMirror(v.plane as Plane),
   },
   'pattern-linear': {
     id: 'pattern-linear',
@@ -244,7 +270,8 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     ],
     main: 'spacing',
     needs: onePart,
-    commit: (v) => sendDirectLinearPattern(v.axis as 'x' | 'y' | 'z', Number(v.spacing), Number(v.count)),
+    preview: (v, signal) => previewOperation(PREVIEW_OP.linearPattern, bodies.linearPattern(thePart(), v.axis as Axis, Number(v.spacing), Number(v.count)), signal),
+    commit: (v) => sendDirectLinearPattern(v.axis as Axis, Number(v.spacing), Number(v.count)),
   },
   'pattern-circular': {
     id: 'pattern-circular',
@@ -257,7 +284,9 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     ],
     main: 'count',
     needs: onePart,
-    commit: (v) => sendDirectCircularPattern(v.axis as 'x' | 'y' | 'z', Number(v.count), (Number(v.angle) * Math.PI) / 180),
+    preview: (v, signal) =>
+      previewOperation(PREVIEW_OP.circularPattern, bodies.circularPattern(thePart(), v.axis as Axis, Number(v.count), (Number(v.angle) * Math.PI) / 180), signal),
+    commit: (v) => sendDirectCircularPattern(v.axis as Axis, Number(v.count), (Number(v.angle) * Math.PI) / 180),
   },
 }
 
@@ -300,9 +329,11 @@ export function schedulePreview(): void {
       const mesh = await def.preview!(read.values, controller.signal)
       if (mine !== seq) return
       useToolStore.getState().setPreview(mesh)
-      useToolStore.getState().setStatus(mesh ? 'idle' : 'no-shape')
+      useToolStore.getState().setStatus(mesh ? 'idle' : 'no-shape', null)
     } catch (err) {
       if (mine !== seq || (err as { name?: string })?.name === 'AbortError') return
+      // Refused: no ghost, and the kernel's reason -- the one OK would get.
+      useToolStore.getState().setPreview(null)
       useToolStore.getState().setStatus('idle', err instanceof Error ? err.message : String(err))
     }
   }, PREVIEW_DELAY_MS)
@@ -345,6 +376,8 @@ export function commitBlocker(): string | null {
   const read = readValues(fieldsOf(def, s.texts), s.texts)
   if (!('values' in read)) return read.reason
   if (s.status === 'committing') return 'Applying…'
+  // The preview runs the commit's own plan: what it refused, OK would too.
+  if (s.error) return s.error
   return null
 }
 

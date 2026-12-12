@@ -12,7 +12,7 @@
 import { useEffect, useRef } from 'react'
 import { X } from '@/components/ui/icons'
 import { readField, unitOf, type FieldDef } from '@/lib/tools/fields'
-import { closeTool, commitBlocker, commitTool, fieldsOf, setToolText, TOOLS } from '@/lib/tools/tools'
+import { closeTool, commitBlocker, commitTool, fieldsOf, schedulePreview, setToolText, TOOLS } from '@/lib/tools/tools'
 import { useToolStore } from '@/stores/tool-store'
 import { useExtrudeStore } from '@/stores/extrude-store'
 import { useSceneStore } from '@/stores/scene-store'
@@ -71,10 +71,14 @@ export function ToolPanel() {
   const texts = useToolStore((s) => s.texts)
   const status = useToolStore((s) => s.status)
   const error = useToolStore((s) => s.error)
-  // What the tool needs picked is re-read when the picks change.
-  useExtrudeStore((s) => s.target)
-  useSceneStore((s) => s.selectedIds)
-  useSceneStore((s) => s.subElementSelections)
+  // What the tool needs picked is re-read when the picks change -- and the
+  // preview follows them (another edge, another face, another part).
+  const target = useExtrudeStore((s) => s.target)
+  const selected = useSceneStore((s) => s.selectedIds)
+  const picks = useSceneStore((s) => s.subElementSelections)
+  useEffect(() => {
+    if (id) schedulePreview()
+  }, [id, target, selected, picks])
   if (!id) return null
   const def = TOOLS[id]
   const blocker = commitBlocker()

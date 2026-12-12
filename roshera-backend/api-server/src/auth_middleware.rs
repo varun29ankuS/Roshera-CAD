@@ -763,6 +763,10 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 /// in a bucket with a finite budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateLimitClass {
+    /// A tool's side-effect-free preview (see [`PREVIEW_PATHS`]): run on a
+    /// snapshot and restored, sent as a value is typed or dragged. Its own
+    /// budget, so previewing never spends the one real edits need.
+    Preview,
     /// Frequent, non-mutating browser/viewport reads. Matched by
     /// GET/HEAD on a known read-only prefix (see [`is_poll_prefix`]).
     Poll,
@@ -805,6 +809,7 @@ impl RateLimitClass {
     const fn budget(self) -> (&'static str, usize, i64) {
         match self {
             RateLimitClass::Poll => ("poll", 300, 60),
+            RateLimitClass::Preview => ("preview", 600, 60),
             RateLimitClass::Agent => ("agent", 240, 60),
             RateLimitClass::Ambient => ("ambient", 240, 60),
             RateLimitClass::Mutation => ("mutation", 100, 60),
@@ -926,6 +931,16 @@ fn is_ambient_write(path: &str) -> bool {
     under("/api/blackboard") || under("/api/agent/user-context")
 }
 
+/// The preview routes: each runs its operation against a snapshot of the
+/// model and restores it -- no id mapped, no frame broadcast, no event
+/// recorded. Exact paths, so a look-alike never lands in this budget.
+const PREVIEW_PATHS: &[&str] = &[
+    "/api/geometry/preview",
+    "/api/geometry/face/extrude/preview",
+    "/api/section/preview",
+    "/api/sketch/regions/preview",
+];
+
 fn is_poll_prefix(path: &str) -> bool {
     POLL_PREFIXES.iter().any(|prefix| {
         path.strip_prefix(prefix)
@@ -988,6 +1003,9 @@ fn classify_request_with_allowlist(request: &Request, eval_allowlist: &[String])
     let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     if read && is_poll_prefix(path) {
         return RateLimitClass::Poll;
+    }
+    if !read && PREVIEW_PATHS.contains(&path) {
+        return RateLimitClass::Preview;
     }
     if !read && is_ambient_write(path) {
         return RateLimitClass::Ambient;
@@ -1567,6 +1585,50 @@ mod tests {
     /// never starve the person's edits (2026-12-12: a notebook resync of 341
     /// writes did). An agent's writes to the same paths stay `Agent`, and a
     /// path that merely starts with the same letters is not taken for it.
+    #[test]
+    fn side_effect_free_previews_are_preview_class() {
+        // A tool previews as the value is typed or dragged (debounced, a few
+        // a second). Counted as mutations they drained the 100/min budget
+        // the real edits need; they change nothing, so they get their own.
+        for path in [
+            "/api/geometry/preview",
+            "/api/geometry/face/extrude/preview",
+            "/api/section/preview",
+            "/api/sketch/regions/preview",
+        ] {
+            let req = mk_request("POST", path, &[], None);
+            assert_eq!(
+                classify_request_with_allowlist(&req, &[]),
+                RateLimitClass::Preview,
+                "POST {path} is a preview"
+            );
+        }
+        // The commits stay mutations, and a look-alike path is not a preview.
+        for path in [
+            "/api/geometry/fillet",
+            "/api/geometry/face/extrude",
+            "/api/geometry/previews",
+        ] {
+            let req = mk_request("POST", path, &[], None);
+            assert_eq!(
+                classify_request_with_allowlist(&req, &[]),
+                RateLimitClass::Mutation,
+                "POST {path} is not a preview"
+            );
+        }
+        // An agent's preview is the agent's.
+        let agent = mk_request(
+            "POST",
+            "/api/geometry/preview",
+            &[("x-roshera-agent", "mcp")],
+            None,
+        );
+        assert_eq!(
+            classify_request_with_allowlist(&agent, &[]),
+            RateLimitClass::Agent
+        );
+    }
+
     #[test]
     fn background_writes_are_ambient_class() {
         for (method, path) in [

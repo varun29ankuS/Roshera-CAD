@@ -16,6 +16,7 @@ import { SectionCaps } from './SectionCaps'
 import { TransformGizmo } from './TransformGizmo'
 import { AssemblyTransformGizmo } from './AssemblyTransformGizmo'
 import { ToolValueBox } from '@/components/viewport/ToolValueBox'
+import { ToolGhost } from '@/components/viewport/ToolGhost'
 import { ExtrudeGizmo } from './ExtrudeGizmo'
 import { SelectionOutline } from './SelectionOutline'
 import { SubElementHighlight } from './SubElementHighlight'
@@ -203,6 +204,8 @@ export function CADViewport() {
         <ExtrudeGizmo />
         {/* The open tool's value box, on the geometry it changes. */}
         <ToolValueBox />
+        {/* The open tool's preview: what OK would make. */}
+        <ToolGhost />
         <SelectionOutline />
         <SketchOverlay />
         <SketchBenchCanvas />

@@ -63,11 +63,19 @@ test("the panel's OK says why it is off, never a native disabled", () => {
   assert.match(panel, /title=\{blocker \?\? undefined\}/)
 })
 
-test('a tool with no preview says so; it never draws a guess', () => {
+test('every tool previews through the kernel, and one ghost draws it', () => {
   const tools = read('lib', 'tools', 'tools.ts')
-  for (const id of ['mirror', 'pattern-linear', 'pattern-circular']) {
-    const def = tools.slice(tools.indexOf(`${id === 'mirror' ? 'mirror' : `'${id}'`}: {`))
-    assert.doesNotMatch(def.slice(0, def.indexOf('commit:')), /preview:/, `${id} has no preview yet`)
+  const ids = ['extrude', 'fillet', 'fillet-variable', 'fillet-linear', 'fillet-stations', 'chamfer', 'shell', 'mirror', 'pattern-linear', 'pattern-circular']
+  for (const id of ids) {
+    const at = tools.indexOf(`  ${/-/.test(id) ? `'${id}'` : id}: {`)
+    assert.ok(at > 0, id)
+    const def = tools.slice(at, tools.indexOf('    commit:', at))
+    assert.match(def, /preview: \(v, signal\) =>/, `${id} previews`)
   }
-  assert.match(read('components', 'tools', 'ToolPanel.tsx'), /No preview for this tool yet/)
+  assert.match(tools, /useToolStore\.getState\(\)\.setPreview\(null\)\s*\n\s*useToolStore\.getState\(\)\.setStatus\('idle', err/, 'a refused preview drops its ghost and shows the reason')
+  assert.match(tools, /if \(s\.error\) return s\.error/, 'OK is off while the preview is refused')
+  assert.doesNotMatch(read('components', 'viewport', 'ExtrudeGizmo.tsx'), /meshStandardMaterial[\s\S]*opacity=\{0\.35\}/, 'the arrow draws no ghost of its own')
+  assert.match(read('components', 'viewport', 'CADViewport.tsx'), /<ToolGhost \/>/)
+  // The preview follows the picks, not only the typing.
+  assert.match(read('components', 'tools', 'ToolPanel.tsx'), /if \(id\) schedulePreview\(\)\s*\n\s*\}, \[id, target, selected, picks\]\)/)
 })

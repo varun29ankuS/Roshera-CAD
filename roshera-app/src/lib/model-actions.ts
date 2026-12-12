@@ -5,6 +5,7 @@
  * runs them (lib/commands); they moved here from the old tool rail.
  */
 
+import { bodies } from '@/lib/operation-bodies'
 import { useBlackboardStore } from '@/stores/blackboard-store'
 import { useSceneStore } from '@/stores/scene-store'
 import { measureFaces, MeasureRefusalError } from '@/lib/measure-api'
@@ -158,7 +159,7 @@ export async function sendDirectShell(thickness: number): Promise<ActionResult> 
     const resp = await fetch(`${API_BASE}/geometry/shell`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ object, thickness }),
+      body: JSON.stringify(bodies.shell(object, thickness)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -199,8 +200,6 @@ export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy'): Promis
   }
 
   const [object] = selectedIds
-  const plane_normal: [number, number, number] =
-    plane === 'xy' ? [0, 0, 1] : plane === 'yz' ? [1, 0, 0] : [0, 1, 0]
 
   addLine(`Mirroring ${object.slice(0, 6)} across the ${plane.toUpperCase()} plane.`, 'system')
   setProcessing(true)
@@ -209,11 +208,7 @@ export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy'): Promis
     const resp = await fetch(`${API_BASE}/geometry/mirror`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        object,
-        plane_origin: [0, 0, 0],
-        plane_normal,
-      }),
+      body: JSON.stringify(bodies.mirror(object, plane)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -279,7 +274,7 @@ export async function sendDirectFillet(radius: number): Promise<ActionResult> {
     const resp = await fetch(`${API_BASE}/geometry/fillet`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ object, edges, radius }),
+      body: JSON.stringify(bodies.fillet(object, edges, radius)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -358,7 +353,7 @@ export async function sendDirectFilletVariable(radii: number[]): Promise<ActionR
     const resp = await fetch(`${API_BASE}/geometry/fillet`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ object, edges, radii }),
+      body: JSON.stringify(bodies.filletVariable(object, edges, radii)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -427,11 +422,7 @@ export async function sendDirectFilletLinear(start: number, end: number): Promis
     const resp = await fetch(`${API_BASE}/geometry/fillet`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        object,
-        edges,
-        radius: { kind: 'linear', start, end },
-      }),
+      body: JSON.stringify(bodies.filletLinear(object, edges, start, end)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -522,11 +513,7 @@ export async function sendDirectFilletStations(samples: Array<[number, number]>)
     const resp = await fetch(`${API_BASE}/geometry/fillet`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        object,
-        edges,
-        radius: { kind: 'variable', samples },
-      }),
+      body: JSON.stringify(bodies.filletStations(object, edges, samples)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -591,7 +578,7 @@ export async function sendDirectChamfer(distance: number): Promise<ActionResult>
     const resp = await fetch(`${API_BASE}/geometry/chamfer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ object, edges, distance }),
+      body: JSON.stringify(bodies.chamfer(object, edges, distance)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -634,8 +621,6 @@ export async function sendDirectLinearPattern(
     return { ok: false, reason: 'Select one part' }
   }
   const [object] = selectedIds
-  const direction: [number, number, number] =
-    axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : [0, 0, 1]
 
   addLine(
     `Patterning ${object.slice(0, 6)} × ${count} along ${axis.toUpperCase()} (spacing ${spacing}).`,
@@ -647,7 +632,7 @@ export async function sendDirectLinearPattern(
     const resp = await fetch(`${API_BASE}/geometry/pattern/linear`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ object, direction, spacing, count }),
+      body: JSON.stringify(bodies.linearPattern(object, axis, spacing, count)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))
@@ -686,8 +671,6 @@ export async function sendDirectCircularPattern(
     return { ok: false, reason: 'Select one part' }
   }
   const [object] = selectedIds
-  const axisVec: [number, number, number] =
-    axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : [0, 0, 1]
 
   addLine(
     `Patterning ${object.slice(0, 6)} × ${count} around the ${axis.toUpperCase()}-axis.`,
@@ -699,13 +682,7 @@ export async function sendDirectCircularPattern(
     const resp = await fetch(`${API_BASE}/geometry/pattern/circular`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        object,
-        axis_origin: [0, 0, 0],
-        axis: axisVec,
-        count,
-        total_angle: totalAngleRad,
-      }),
+      body: JSON.stringify(bodies.circularPattern(object, axis, count, totalAngleRad)),
     })
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}))

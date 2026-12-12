@@ -15856,3 +15856,166 @@ async fn non_numeric_coordinates_are_refused_by_name() {
         "transform: {body}"
     );
 }
+
+// =====================================================================
+// POST /api/geometry/preview -- what an operation would make, made on a
+// snapshot and thrown away (2026-12-12, the tool panel's preview).
+// =====================================================================
+
+fn preview_post(payload: Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri("/api/geometry/preview")
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .expect("static request must build")
+}
+
+/// The model's topology, counted: equal before and after means the
+/// preview left nothing behind.
+async fn topology_counts(state: &AppState) -> [usize; 4] {
+    let model = state.model.read().await;
+    [
+        model.solids.iter().count(),
+        model.faces.iter().count(),
+        model.edges.iter().count(),
+        model.vertices.iter().count(),
+    ]
+}
+
+#[tokio::test]
+async fn preview_fillet_shows_the_rounded_part_and_leaves_the_model_identical() {
+    let state = make_test_state().await;
+    let (uuid, _solid_id, corner) = seed_box(&state, 10.0).await;
+    let before = topology_counts(&state).await;
+
+    let (status, body) = dispatch(
+        &state,
+        preview_post(json!({ "op": "fillet", "object": uuid.to_string(), "edges": [corner[0]], "radius": 1.0 })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["success"], true);
+    let triangles = body["stats"]["triangle_count"].as_u64().unwrap_or(0);
+    // A plain box tessellates to 12 triangles; the rounded edge adds a
+    // curved strip, so the preview is visibly the fillet, not the box.
+    assert!(
+        triangles > 12,
+        "the preview must be the filleted part; {triangles} triangles"
+    );
+    assert_eq!(body["stats"]["solid_count"], 1);
+    let indices = body["mesh"]["indices"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let vertices = body["mesh"]["vertices"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert_eq!(indices, triangles as usize * 3);
+    assert!(vertices > 0 && vertices % 3 == 0);
+
+    assert_eq!(
+        topology_counts(&state).await,
+        before,
+        "the model is restored"
+    );
+    // ...and the commit still finds the edge the preview rounded.
+    let (status, body) = dispatch(
+        &state,
+        fillet_post(json!({ "object": uuid.to_string(), "edges": [corner[0]], "radius": 1.0 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "commit after preview: body = {body}"
+    );
+}
+
+#[tokio::test]
+async fn preview_linear_pattern_shows_every_copy_and_makes_none() {
+    let state = make_test_state().await;
+    let (uuid, _solid_id, _corner) = seed_box(&state, 10.0).await;
+    let before = topology_counts(&state).await;
+
+    let (status, body) = dispatch(
+        &state,
+        preview_post(json!({ "op": "pattern/linear", "object": uuid.to_string(), "direction": [1.0, 0.0, 0.0], "spacing": 15.0, "count": 3 })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(
+        body["stats"]["solid_count"], 2,
+        "count 3 = the base and two copies; the copies are previewed"
+    );
+    // Two boxes' triangles, indices offset into one mesh.
+    let indices: Vec<u64> = body["mesh"]["indices"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let vertex_count = body["mesh"]["vertices"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0) as u64
+        / 3;
+    assert!(
+        indices.iter().all(|&i| i < vertex_count),
+        "every index points at a vertex of the joined mesh"
+    );
+    assert!(
+        indices.iter().any(|&i| i >= vertex_count / 2),
+        "the second copy's indices are offset past the first's vertices"
+    );
+    assert_eq!(
+        topology_counts(&state).await,
+        before,
+        "no copy is left in the model"
+    );
+}
+
+#[tokio::test]
+async fn preview_refuses_an_op_it_has_no_preview_for() {
+    let state = make_test_state().await;
+    let (uuid, _solid_id, _corner) = seed_box(&state, 10.0).await;
+    let (status, body) = dispatch(
+        &state,
+        preview_post(json!({ "op": "explode", "object": uuid.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body = {body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("no preview for op 'explode'"),
+        "names the op: {error}"
+    );
+    let (status, _) = dispatch(&state, preview_post(json!({ "object": uuid.to_string() }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an op is required");
+}
+
+#[tokio::test]
+async fn preview_refuses_what_its_commit_would_and_changes_nothing() {
+    let state = make_test_state().await;
+    let (uuid, _solid_id, rim) = seed_cylinder(&state, 1.0, 1.0).await;
+    let before = topology_counts(&state).await;
+    // The same request the commit refuses (fillet_oversize_radius_routes_to_blend_failed_400).
+    let (status, body) = dispatch(
+        &state,
+        preview_post(
+            json!({ "op": "fillet", "object": uuid.to_string(), "edges": [rim], "radius": 2.0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body = {body}");
+    assert_eq!(
+        body["error_code"], "blend_failed",
+        "the commit's own typed refusal; body = {body}"
+    );
+    assert_eq!(
+        topology_counts(&state).await,
+        before,
+        "a refused preview leaves the model as it was"
+    );
+}

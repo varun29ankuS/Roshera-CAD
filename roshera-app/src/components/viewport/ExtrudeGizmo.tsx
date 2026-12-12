@@ -148,7 +148,6 @@ export function ExtrudeGizmo() {
   // The tool's one value and its preview: the panel, the box on the model
   // and this arrow all show and set the same distance (lib/tools/tools.ts).
   const extruding = useToolStore((s) => s.id === 'extrude')
-  const toolPreview = useToolStore((s) => (s.id === 'extrude' ? s.preview : null))
   const toolDistance = useToolStore((s) => {
     if (s.id !== 'extrude') return null
     const d = Number(s.texts.distance)
@@ -292,39 +291,6 @@ export function ExtrudeGizmo() {
     return q
   }, [transform])
 
-  // Build a BufferGeometry from the latest preview response. Rebuilt
-  // only when the mesh data identity changes — React state replaces
-  // `previewMesh` wholesale on every successful response, so this
-  // hashes to "once per preview tick". The geometry's previous
-  // `.dispose()` is called inside the same memo to free the WebGL
-  // buffers before the next one allocates.
-  // The Extrude tool's preview: one ghost for a drag, a typed value or the
-  // box on the model.
-  const ghost = extruding ? toolPreview : null
-  const previewGeometry = useMemo(() => {
-    if (!ghost) return null
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(ghost.vertices, 3),
-    )
-    geometry.setAttribute(
-      'normal',
-      new THREE.Float32BufferAttribute(ghost.normals, 3),
-    )
-    geometry.setIndex(ghost.indices)
-    return geometry
-  }, [ghost])
-
-  // Dispose the previous geometry when this hook re-runs or the
-  // gizmo unmounts. `previewGeometry` holds onto GPU buffers; React
-  // garbage-collecting the JS object doesn't free them.
-  useEffect(() => {
-    return () => {
-      if (previewGeometry) previewGeometry.dispose()
-    }
-  }, [previewGeometry])
-
   // The grab cursor over either arrow, and while dragging.
   useCursor(hoveredPos || hoveredNeg || active, 'grab', '')
 
@@ -423,33 +389,6 @@ export function ExtrudeGizmo() {
 
   return (
     <>
-      {/* Translucent ghost mesh of what the commit would produce.
-          Kernel returns world-space vertices (matches the commit
-          response's `position: [0,0,0]`), so the mesh mounts at
-          the root — outside the gizmo's positioned/oriented group.
-          `depthWrite={false}` keeps the original solid visible
-          through the ghost; `side: DoubleSide` makes the ghost
-          read sensibly when the preview face normals temporarily
-          flip during an extrude-through-self regime. */}
-      {previewGeometry && (
-        <mesh geometry={previewGeometry} renderOrder={1}>
-          <meshStandardMaterial
-            color="#ffaa00"
-            transparent
-            opacity={0.35}
-            depthWrite={false}
-            side={THREE.DoubleSide}
-            metalness={0.0}
-            roughness={0.8}
-            // The ghost is the whole resulting part; where it coincides with
-            // the unchanged part it would fight it for depth and speckle.
-            // Pulled toward the camera, it tints those faces evenly instead.
-            polygonOffset
-            polygonOffsetFactor={-2}
-            polygonOffsetUnits={-4}
-          />
-        </mesh>
-      )}
       <group position={transform.origin} quaternion={orientation}>
         {/* +axis arrow */}
       {showPos && (

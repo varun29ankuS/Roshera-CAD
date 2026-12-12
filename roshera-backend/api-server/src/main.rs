@@ -2416,35 +2416,21 @@ async fn boolean_operation(
     })))
 }
 
-/// POST /api/geometry/shell — hollow a solid with constant wall
-/// thickness. The faces in `faces_to_remove` are opened up to expose
-/// the interior cavity (e.g., the top face of a box to make an
-/// open-top container).
-///
-/// Request:
-/// ```json
-/// { "object":          "<uuid>",
-///   "thickness":       1.0,
-///   "faces_to_remove": [face_id_u32, ...]   // optional; defaults to []
-/// }
-/// ```
-///
-/// Response mirrors `boolean_operation`: a new UUID + tessellated
-/// mesh for the hollow solid, with the source UUID dropped from the
-/// id-mapping table and broadcast as deleted (the agent / UI sees
-/// the hollow solid replacing the original).
-async fn shell_solid(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A shell request, read once: commit and the preview run the same plan
+/// through [`shell_apply`].
+struct ShellPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    thickness: f64,
+    faces_to_remove: Vec<geometry_engine::primitives::face::FaceId>,
+}
+/// Read a shell request into its plan (every wire-shape check).
+fn shell_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<ShellPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::operations::offset::{
-        offset_solid as kernel_offset_solid, IntersectionHandling, OffsetOptions, OffsetType,
-    };
     use geometry_engine::primitives::face::FaceId;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let object_uuid_str = payload
         .get("object")
@@ -2505,6 +2491,67 @@ async fn shell_solid(
         )
     })?;
 
+    Ok(ShellPlan {
+        object_uuid,
+        solid_id,
+        thickness,
+        faces_to_remove,
+    })
+}
+
+/// Run a shell plan on `model`: the kernel call only. Returns the shelled
+/// solid's id (the kernel may mint a new one).
+fn shell_apply(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &ShellPlan,
+) -> Result<geometry_engine::primitives::solid::SolidId, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::operations::offset::{
+        offset_solid as kernel_offset_solid, IntersectionHandling, OffsetOptions, OffsetType,
+    };
+    let thickness_abs = plan.thickness.abs();
+    kernel_offset_solid(
+        model,
+        plan.solid_id,
+        thickness_abs,
+        plan.faces_to_remove.clone(),
+        OffsetOptions {
+            offset_type: OffsetType::Distance(thickness_abs),
+            intersection_handling: IntersectionHandling::Trim,
+            ..OffsetOptions::default()
+        },
+    )
+    .map_err(ApiError::from)
+}
+/// POST /api/geometry/shell — hollow a solid with constant wall
+/// thickness. The faces in `faces_to_remove` are opened up to expose
+/// the interior cavity (e.g., the top face of a box to make an
+/// open-top container).
+///
+/// Request:
+/// ```json
+/// { "object":          "<uuid>",
+///   "thickness":       1.0,
+///   "faces_to_remove": [face_id_u32, ...]   // optional; defaults to []
+/// }
+/// ```
+///
+/// Response mirrors `boolean_operation`: a new UUID + tessellated
+/// mesh for the hollow solid, with the source UUID dropped from the
+/// id-mapping table and broadcast as deleted (the agent / UI sees
+/// the hollow solid replacing the original).
+async fn shell_solid(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use std::time::Instant;
+
+    let plan = shell_plan(&state, &payload)?;
+    let (object_uuid, solid_id, thickness) = (plan.object_uuid, plan.solid_id, plan.thickness);
+
     // ★ UNSOUND-BASE GATE.
     refuse_unsound_base(&model_handle, &payload, "shell", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
@@ -2515,20 +2562,7 @@ async fn shell_solid(
     let result_solid_id = {
         let mut model = model_handle.write().await;
         let new_id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || {
-                kernel_offset_solid(
-                    &mut model,
-                    solid_id,
-                    thickness_abs,
-                    faces_to_remove,
-                    OffsetOptions {
-                        offset_type: OffsetType::Distance(thickness_abs),
-                        intersection_handling: IntersectionHandling::Trim,
-                        ..OffsetOptions::default()
-                    },
-                )
-            })
-            .map_err(ApiError::from)?;
+            .sync_scope(ack_unsound, || shell_apply(&mut model, &plan))?;
         // Re-point the host UUID under the SAME write lock (see
         // boolean_operation): if the kernel minted a fresh SolidId the
         // remap must be atomic with the mutation, else a window opened
@@ -2634,32 +2668,20 @@ async fn shell_solid(
     })))
 }
 
-/// POST /api/geometry/mirror — mirror a solid across a plane in place.
-///
-/// Request:
-/// ```json
-/// { "object":       "<uuid>",
-///   "plane_origin": [0.0, 0.0, 0.0],   // optional, defaults to origin
-///   "plane_normal": [0.0, 0.0, 1.0]    // required; non-zero
-/// }
-/// ```
-///
-/// The kernel mirror op transforms the solid in place (vertices, curves,
-/// surface parameterization) and reverses face orientations to keep
-/// outward normals consistent. `Solid::id` is preserved across the
-/// transform, so the public UUID survives — the frontend keeps the
-/// user-visible name and the feature tree nests `Mirror-N` as a child
-/// of the original body event rather than replacing it.
-async fn mirror_solid(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A mirror request, read once: commit and the preview run the same plan
+/// through [`mirror_apply`].
+struct MirrorPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    origin: [f64; 3],
+    normal: [f64; 3],
+}
+/// Read a mirror request into its plan (every wire-shape check).
+fn mirror_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<MirrorPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::math::{Point3, Vector3};
-    use geometry_engine::operations::transform::{mirror as kernel_mirror, TransformOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let object_uuid_str = payload
         .get("object")
@@ -2729,6 +2751,62 @@ async fn mirror_solid(
         )
     })?;
 
+    Ok(MirrorPlan {
+        object_uuid,
+        solid_id,
+        origin,
+        normal,
+    })
+}
+
+/// Run a mirror plan on `model`: the kernel call only (in place).
+fn mirror_apply(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &MirrorPlan,
+) -> Result<(), error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::math::{Point3, Vector3};
+    use geometry_engine::operations::transform::{mirror as kernel_mirror, TransformOptions};
+    let (o, n) = (plan.origin, plan.normal);
+    kernel_mirror(
+        model,
+        vec![plan.solid_id],
+        Point3::new(o[0], o[1], o[2]),
+        Vector3::new(n[0], n[1], n[2]),
+        TransformOptions::default(),
+    )
+    .map(|_| ())
+    .map_err(ApiError::from)
+}
+/// POST /api/geometry/mirror — mirror a solid across a plane in place.
+///
+/// Request:
+/// ```json
+/// { "object":       "<uuid>",
+///   "plane_origin": [0.0, 0.0, 0.0],   // optional, defaults to origin
+///   "plane_normal": [0.0, 0.0, 1.0]    // required; non-zero
+/// }
+/// ```
+///
+/// The kernel mirror op transforms the solid in place (vertices, curves,
+/// surface parameterization) and reverses face orientations to keep
+/// outward normals consistent. `Solid::id` is preserved across the
+/// transform, so the public UUID survives — the frontend keeps the
+/// user-visible name and the feature tree nests `Mirror-N` as a child
+/// of the original body event rather than replacing it.
+async fn mirror_solid(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use std::time::Instant;
+
+    let plan = mirror_plan(&state, &payload)?;
+    let (object_uuid, solid_id, origin, normal) =
+        (plan.object_uuid, plan.solid_id, plan.origin, plan.normal);
+
     // ★ UNSOUND-BASE GATE.
     refuse_unsound_base(&model_handle, &payload, "mirror", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
@@ -2739,16 +2817,7 @@ async fn mirror_solid(
     {
         let mut model = model_handle.write().await;
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || {
-                kernel_mirror(
-                    &mut model,
-                    vec![solid_id],
-                    Point3::new(origin[0], origin[1], origin[2]),
-                    Vector3::new(normal[0], normal[1], normal[2]),
-                    TransformOptions::default(),
-                )
-            })
-            .map_err(ApiError::from)?;
+            .sync_scope(ack_unsound, || mirror_apply(&mut model, &plan))?;
     };
 
     let (tri_mesh, tessellation_ms) = {
@@ -3012,19 +3081,26 @@ fn fillet_report_echo(
     (built, skipped)
 }
 
-async fn fillet_edges_endpoint(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A fillet request, read once: the commit endpoint and the preview
+/// (`POST /api/geometry/preview`) run the same plan through
+/// [`fillet_apply`], so a preview shows exactly what commit would build.
+struct FilletPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    edges: Vec<geometry_engine::primitives::edge::EdgeId>,
+    radii_parsed: fillet_payload::FilletRadii,
+    partial_corner_vertices: Vec<geometry_engine::primitives::vertex::VertexId>,
+    seam_continuity: geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity,
+    graceful_corner_skip: bool,
+}
+
+/// Read a fillet request into its plan (every wire-shape check).
+fn fillet_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<FilletPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::operations::fillet::{
-        fillet_edges_reported as kernel_fillet, FilletOptions, FilletReport, FilletType,
-        PropagationMode,
-    };
     use geometry_engine::primitives::edge::EdgeId;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let object_uuid_str = payload
         .get("object")
@@ -3139,6 +3215,141 @@ async fn fillet_edges_endpoint(
         )
     })?;
 
+    Ok(FilletPlan {
+        object_uuid,
+        solid_id,
+        edges,
+        radii_parsed,
+        partial_corner_vertices,
+        seam_continuity,
+        graceful_corner_skip,
+    })
+}
+
+/// Run a fillet plan on `model`: the kernel calls, nothing else (no id
+/// mapping, broadcast or recorder handling -- the caller owns those).
+fn fillet_apply(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &FilletPlan,
+) -> Result<Vec<geometry_engine::operations::fillet::FilletReport>, error_catalog::ApiError> {
+    use error_catalog::{ApiError, ErrorCode};
+    use geometry_engine::operations::fillet::{
+        fillet_edges_reported as kernel_fillet, FilletOptions, FilletReport, FilletType,
+        PropagationMode,
+    };
+    let FilletPlan {
+        solid_id,
+        edges,
+        radii_parsed,
+        partial_corner_vertices,
+        seam_continuity,
+        graceful_corner_skip,
+        ..
+    } = plan;
+    let (solid_id, seam_continuity, graceful_corner_skip) =
+        (*solid_id, *seam_continuity, *graceful_corner_skip);
+    let mut reports: Vec<FilletReport> = Vec::new();
+    if radii_parsed.per_edge_overrides.is_some() {
+        // F5-β.5.9 — Mixed{default, overrides} → PerEdgeProfile.
+        // The expansion fills every edge in `edges` with either
+        // its explicit override profile or the broadcast
+        // default. The conservative radius seeded into
+        // `FilletOptions.radius` is the max across the default
+        // and every override; the kernel's F6-α curvature gate
+        // walks the map itself for per-edge bounds.
+        let expanded = radii_parsed.expand_to_per_edge_profile(&edges);
+        let conservative_radius = expanded
+            .values()
+            .map(|p| match p {
+                geometry_engine::operations::blend_graph::EdgeFilletProfile::Radius(b) => {
+                    b.max_value()
+                }
+                geometry_engine::operations::blend_graph::EdgeFilletProfile::Chord(c) => *c,
+            })
+            .fold(0.0_f64, f64::max);
+        let opts = FilletOptions {
+            fillet_type: FilletType::PerEdgeProfile(expanded),
+            radius: conservative_radius,
+            propagation: PropagationMode::None,
+            partial_corner_vertices: partial_corner_vertices.clone(),
+            seam_continuity,
+            graceful_corner_skip,
+            ..FilletOptions::default()
+        };
+        reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
+    } else if radii_parsed.uniform_constant {
+        let opts = FilletOptions {
+            fillet_type: radii_parsed.to_fillet_type(0),
+            propagation: PropagationMode::None,
+            partial_corner_vertices: partial_corner_vertices.clone(),
+            seam_continuity,
+            graceful_corner_skip,
+            ..FilletOptions::default()
+        };
+        reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
+    } else if radii_parsed.all_constant {
+        // F5-β.5.3 — distinct per-edge constants in one atomic
+        // call. `to_per_edge_constant_map` returns `Some` iff
+        // every profile is `Constant`, which `all_constant`
+        // guarantees here; the `None` branch is defensive
+        // against future parser drift.
+        let map = radii_parsed
+            .to_per_edge_constant_map(&edges)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    "internal: all_constant flag set but per-edge map empty".to_string(),
+                )
+            })?;
+        let radius_repr = map.values().copied().fold(f64::INFINITY, f64::min);
+        let opts = FilletOptions {
+            fillet_type: FilletType::PerEdgeConstant(map),
+            radius: radius_repr,
+            propagation: PropagationMode::None,
+            partial_corner_vertices: partial_corner_vertices.clone(),
+            seam_continuity,
+            graceful_corner_skip,
+            ..FilletOptions::default()
+        };
+        reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
+    } else {
+        // Per-edge variable-profile loop. The opt-in vector is
+        // cloned per iteration: at each kernel call the same
+        // pending-corner set carves out the same corner from
+        // F2-γ.1, and the surgery-side dedup is idempotent for
+        // already-pending vertices.
+        for (i, &edge_id) in edges.iter().enumerate() {
+            let opts = FilletOptions {
+                fillet_type: radii_parsed.to_fillet_type(i),
+                propagation: PropagationMode::None,
+                partial_corner_vertices: partial_corner_vertices.clone(),
+                seam_continuity,
+                graceful_corner_skip,
+                ..FilletOptions::default()
+            };
+            reports
+                .push(kernel_fillet(model, solid_id, vec![edge_id], opts).map_err(ApiError::from)?);
+        }
+    }
+    Ok(reports)
+}
+
+async fn fillet_edges_endpoint(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::operations::fillet::FilletReport;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use std::time::Instant;
+
+    let plan = fillet_plan(&state, &payload)?;
+    let (object_uuid, solid_id) = (plan.object_uuid, plan.solid_id);
+    let radii_parsed = &plan.radii_parsed;
+    let partial_corner_vertices = &plan.partial_corner_vertices;
+    let seam_continuity = plan.seam_continuity;
+
     // ★ UNSOUND-BASE GATE.
     refuse_unsound_base(&model_handle, &payload, "fillet", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
@@ -3195,115 +3406,14 @@ async fn fillet_edges_endpoint(
     // so an agent sees exactly the work done.
     let reports: Vec<FilletReport> = {
         let mut model = model_handle.write().await;
-        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
-            ack_unsound,
-            || -> Result<Vec<FilletReport>, ApiError> {
-                let mut reports: Vec<FilletReport> = Vec::new();
-                if radii_parsed.per_edge_overrides.is_some() {
-                    // F5-β.5.9 — Mixed{default, overrides} → PerEdgeProfile.
-                    // The expansion fills every edge in `edges` with either
-                    // its explicit override profile or the broadcast
-                    // default. The conservative radius seeded into
-                    // `FilletOptions.radius` is the max across the default
-                    // and every override; the kernel's F6-α curvature gate
-                    // walks the map itself for per-edge bounds.
-                    let expanded = radii_parsed.expand_to_per_edge_profile(&edges);
-                    let conservative_radius = expanded
-                        .values()
-                        .map(|p| match p {
-                            geometry_engine::operations::blend_graph::EdgeFilletProfile::Radius(
-                                b,
-                            ) => b.max_value(),
-                            geometry_engine::operations::blend_graph::EdgeFilletProfile::Chord(
-                                c,
-                            ) => *c,
-                        })
-                        .fold(0.0_f64, f64::max);
-                    let opts = FilletOptions {
-                        fillet_type: FilletType::PerEdgeProfile(expanded),
-                        radius: conservative_radius,
-                        propagation: PropagationMode::None,
-                        partial_corner_vertices: partial_corner_vertices.clone(),
-                        seam_continuity,
-                        graceful_corner_skip,
-                        ..FilletOptions::default()
-                    };
-                    reports.push(
-                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                            .map_err(ApiError::from)?,
-                    );
-                } else if radii_parsed.uniform_constant {
-                    let opts = FilletOptions {
-                        fillet_type: radii_parsed.to_fillet_type(0),
-                        propagation: PropagationMode::None,
-                        partial_corner_vertices: partial_corner_vertices.clone(),
-                        seam_continuity,
-                        graceful_corner_skip,
-                        ..FilletOptions::default()
-                    };
-                    reports.push(
-                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                            .map_err(ApiError::from)?,
-                    );
-                } else if radii_parsed.all_constant {
-                    // F5-β.5.3 — distinct per-edge constants in one atomic
-                    // call. `to_per_edge_constant_map` returns `Some` iff
-                    // every profile is `Constant`, which `all_constant`
-                    // guarantees here; the `None` branch is defensive
-                    // against future parser drift.
-                    let map = radii_parsed
-                        .to_per_edge_constant_map(&edges)
-                        .ok_or_else(|| {
-                            ApiError::new(
-                                ErrorCode::InvalidParameter,
-                                "internal: all_constant flag set but per-edge map empty"
-                                    .to_string(),
-                            )
-                        })?;
-                    let radius_repr = map.values().copied().fold(f64::INFINITY, f64::min);
-                    let opts = FilletOptions {
-                        fillet_type: FilletType::PerEdgeConstant(map),
-                        radius: radius_repr,
-                        propagation: PropagationMode::None,
-                        partial_corner_vertices: partial_corner_vertices.clone(),
-                        seam_continuity,
-                        graceful_corner_skip,
-                        ..FilletOptions::default()
-                    };
-                    reports.push(
-                        kernel_fillet(&mut model, solid_id, edges.clone(), opts)
-                            .map_err(ApiError::from)?,
-                    );
-                } else {
-                    // Per-edge variable-profile loop. The opt-in vector is
-                    // cloned per iteration: at each kernel call the same
-                    // pending-corner set carves out the same corner from
-                    // F2-γ.1, and the surgery-side dedup is idempotent for
-                    // already-pending vertices.
-                    for (i, &edge_id) in edges.iter().enumerate() {
-                        let opts = FilletOptions {
-                            fillet_type: radii_parsed.to_fillet_type(i),
-                            propagation: PropagationMode::None,
-                            partial_corner_vertices: partial_corner_vertices.clone(),
-                            seam_continuity,
-                            graceful_corner_skip,
-                            ..FilletOptions::default()
-                        };
-                        reports.push(
-                            kernel_fillet(&mut model, solid_id, vec![edge_id], opts)
-                                .map_err(ApiError::from)?,
-                        );
-                    }
-                }
-                Ok(reports)
-            },
-        )?
+        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+            .sync_scope(ack_unsound, || fillet_apply(&mut model, &plan))?
     };
     let (filleted_edges, skipped_edges) = fillet_report_echo(&reports);
 
     // Bind for the downstream broadcast block — the canonical per-edge
     // wire echo and uniform flag remain readable below.
-    let canonical_per_edge = radii_parsed.canonical_per_edge;
+    let canonical_per_edge = radii_parsed.canonical_per_edge.clone();
     let uniform_constant = radii_parsed.uniform_constant;
 
     let (tri_mesh, tessellation_ms) = {
@@ -3436,23 +3546,23 @@ async fn fillet_edges_endpoint(
     })))
 }
 
-/// POST /api/geometry/chamfer — bevel one or more edges of a solid with
-/// equal-distance chamfers. Mirrors fillet_edges_endpoint but routes to
-/// kernel chamfer_edges with ChamferType::EqualDistance(distance) and
-/// PropagationMode::None. Same UUID-swap pattern as Shell, Mirror,
-/// Fillet.
-async fn chamfer_edges_endpoint(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A chamfer request, read once: commit and the preview run the same plan
+/// through [`chamfer_apply`].
+struct ChamferPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    distance: f64,
+    edges: Vec<geometry_engine::primitives::edge::EdgeId>,
+    partial_corner_vertices: Vec<geometry_engine::primitives::vertex::VertexId>,
+    seam_continuity: geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity,
+}
+/// Read a chamfer request into its plan (every wire-shape check).
+fn chamfer_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<ChamferPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::operations::chamfer::{
-        chamfer_edges as kernel_chamfer, ChamferOptions, ChamferType, PropagationMode,
-    };
     use geometry_engine::primitives::edge::EdgeId;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let object_uuid_str = payload
         .get("object")
@@ -3537,27 +3647,66 @@ async fn chamfer_edges_endpoint(
         )
     })?;
 
+    Ok(ChamferPlan {
+        object_uuid,
+        solid_id,
+        distance,
+        edges,
+        partial_corner_vertices,
+        seam_continuity,
+    })
+}
+
+/// Run a chamfer plan on `model`: the kernel call only.
+fn chamfer_apply(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &ChamferPlan,
+) -> Result<(), error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::operations::chamfer::{
+        chamfer_edges as kernel_chamfer, ChamferOptions, ChamferType, PropagationMode,
+    };
+    let opts = ChamferOptions {
+        chamfer_type: ChamferType::EqualDistance(plan.distance),
+        distance1: plan.distance,
+        distance2: plan.distance,
+        symmetric: true,
+        propagation: PropagationMode::None,
+        partial_corner_vertices: plan.partial_corner_vertices.clone(),
+        seam_continuity: plan.seam_continuity,
+        ..ChamferOptions::default()
+    };
+    kernel_chamfer(model, plan.solid_id, plan.edges.clone(), opts)
+        .map(|_| ())
+        .map_err(ApiError::from)
+}
+/// POST /api/geometry/chamfer — bevel one or more edges of a solid with
+/// equal-distance chamfers. Mirrors fillet_edges_endpoint but routes to
+/// kernel chamfer_edges with ChamferType::EqualDistance(distance) and
+/// PropagationMode::None. Same UUID-swap pattern as Shell, Mirror,
+/// Fillet.
+async fn chamfer_edges_endpoint(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use std::time::Instant;
+
+    let plan = chamfer_plan(&state, &payload)?;
+    let (object_uuid, solid_id, distance) = (plan.object_uuid, plan.solid_id, plan.distance);
+    let partial_corner_vertices = &plan.partial_corner_vertices;
+    let seam_continuity = plan.seam_continuity;
+
     // ★ UNSOUND-BASE GATE.
     refuse_unsound_base(&model_handle, &payload, "chamfer", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
     {
         let mut model = model_handle.write().await;
-        let opts = ChamferOptions {
-            chamfer_type: ChamferType::EqualDistance(distance),
-            distance1: distance,
-            distance2: distance,
-            symmetric: true,
-            propagation: PropagationMode::None,
-            partial_corner_vertices: partial_corner_vertices.clone(),
-            seam_continuity,
-            ..ChamferOptions::default()
-        };
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || {
-                kernel_chamfer(&mut model, solid_id, edges, opts)
-            })
-            .map_err(ApiError::from)?;
+            .sync_scope(ack_unsound, || chamfer_apply(&mut model, &plan))?;
     };
 
     let (tri_mesh, tessellation_ms) = {
@@ -3854,16 +4003,22 @@ async fn transform_geometry_endpoint(
     })))
 }
 
-async fn pattern_linear_endpoint(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A linear-pattern request, read once: commit and the preview make each
+/// copy with [`linear_pattern_copy`].
+struct LinearPatternPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    dir_norm: geometry_engine::math::Vector3,
+    spacing: f64,
+    count: u64,
+}
+/// Read a linear-pattern request into its plan (every wire-shape check).
+fn linear_pattern_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<LinearPatternPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::math::{Matrix4, Vector3};
-    use geometry_engine::operations::deep_clone::deep_clone_solid;
-    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use geometry_engine::math::Vector3;
 
     let object_uuid_str = payload
         .get("object")
@@ -3934,6 +4089,59 @@ async fn pattern_linear_endpoint(
         )
     })?;
 
+    Ok(LinearPatternPlan {
+        object_uuid,
+        solid_id,
+        dir_norm,
+        spacing,
+        count,
+    })
+}
+
+/// Make copy `i` (1-based) of a linear pattern on `model`: clone the base
+/// and move it `i` spacings along the direction. Returns the copy's id.
+fn linear_pattern_copy(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &LinearPatternPlan,
+    i: u64,
+) -> Result<geometry_engine::primitives::solid::SolidId, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::math::{Matrix4, Vector3};
+    use geometry_engine::operations::deep_clone::deep_clone_solid;
+    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
+    let d = plan.spacing * (i as f64);
+    let translation = Vector3::new(
+        plan.dir_norm.x * d,
+        plan.dir_norm.y * d,
+        plan.dir_norm.z * d,
+    );
+    let cloned = deep_clone_solid(model, plan.solid_id, None).map_err(ApiError::from)?;
+    transform_solid(
+        model,
+        cloned,
+        Matrix4::from_translation(&translation),
+        TransformOptions::default(),
+    )
+    .map_err(ApiError::from)?;
+    Ok(cloned)
+}
+async fn pattern_linear_endpoint(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+
+    let plan = linear_pattern_plan(&state, &payload)?;
+    let (object_uuid, solid_id, dir_norm, spacing, count) = (
+        plan.object_uuid,
+        plan.solid_id,
+        plan.dir_norm,
+        plan.spacing,
+        plan.count,
+    );
+
     // ★ UNSOUND-BASE GATE. A pattern REPLICATES the base — an unsound base
     // would be copied N times, not merely inherited from once.
     refuse_unsound_base(&model_handle, &payload, "pattern/linear", &[solid_id]).await?;
@@ -3942,12 +4150,6 @@ async fn pattern_linear_endpoint(
     let mut emitted: Vec<String> = Vec::with_capacity((count as usize) - 1);
 
     for i in 1..count {
-        let translation = Vector3::new(
-            dir_norm.x * spacing * (i as f64),
-            dir_norm.y * spacing * (i as f64),
-            dir_norm.z * spacing * (i as f64),
-        );
-
         // Clone + transform under a single write lock per instance. Both
         // ops inherit from `solid_id` (the clone copies its geometry, the
         // transform then moves that copy), so both are scoped — every one
@@ -3955,21 +4157,8 @@ async fn pattern_linear_endpoint(
         // Tessellation runs under a read lock immediately after.
         let new_solid_id = {
             let mut model = model_handle.write().await;
-            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
-                ack_unsound,
-                || -> Result<u32, ApiError> {
-                    let cloned =
-                        deep_clone_solid(&mut model, solid_id, None).map_err(ApiError::from)?;
-                    transform_solid(
-                        &mut model,
-                        cloned,
-                        Matrix4::from_translation(&translation),
-                        TransformOptions::default(),
-                    )
-                    .map_err(ApiError::from)?;
-                    Ok(cloned)
-                },
-            )?
+            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+                .sync_scope(ack_unsound, || linear_pattern_copy(&mut model, &plan, i))?
         };
 
         let tri_mesh = {
@@ -4024,29 +4213,23 @@ async fn pattern_linear_endpoint(
     })))
 }
 
-/// POST /api/geometry/pattern/circular — replicate a solid by rotating
-/// it around an axis. Equivalent to linear pattern but transforms are
-/// `Matrix4::rotation_axis(origin, axis, angle * i)` for each instance.
-///
-/// Request:
-/// ```json
-/// { "object":      "<uuid>",
-///   "axis_origin": [0.0, 0.0, 0.0],
-///   "axis":        [0.0, 0.0, 1.0],   // will be normalized
-///   "count":       6,                  // ≥ 2
-///   "total_angle": 6.2831853             // radians; full circle by default
-/// }
-/// ```
-async fn pattern_circular_endpoint(
-    State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+/// A circular-pattern request, read once: commit and the preview make each
+/// copy with [`circular_pattern_copy`].
+struct CircularPatternPlan {
+    object_uuid: Uuid,
+    solid_id: geometry_engine::primitives::solid::SolidId,
+    axis_origin: [f64; 3],
+    axis_norm: geometry_engine::math::Vector3,
+    count: u64,
+    total_angle: f64,
+}
+/// Read a circular-pattern request into its plan (every wire-shape check).
+fn circular_pattern_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<CircularPatternPlan, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
-    use geometry_engine::math::{Matrix4, Point3, Vector3};
-    use geometry_engine::operations::deep_clone::deep_clone_solid;
-    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use geometry_engine::math::Vector3;
 
     let object_uuid_str = payload
         .get("object")
@@ -4127,37 +4310,86 @@ async fn pattern_circular_endpoint(
         )
     })?;
 
-    // ★ UNSOUND-BASE GATE. See the linear-pattern note above.
-    refuse_unsound_base(&model_handle, &payload, "pattern/circular", &[solid_id]).await?;
-    let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
+    Ok(CircularPatternPlan {
+        object_uuid,
+        solid_id,
+        axis_origin,
+        axis_norm,
+        count,
+        total_angle,
+    })
+}
 
-    let step = total_angle / (count as f64);
-    let origin_pt = Point3::new(axis_origin[0], axis_origin[1], axis_origin[2]);
-    let mut emitted: Vec<String> = Vec::with_capacity((count as usize) - 1);
-
-    for i in 1..count {
-        let angle = step * (i as f64);
-        let rot = Matrix4::rotation_axis(origin_pt, axis_norm, angle).map_err(|e| {
+/// Make copy `i` (1-based) of a circular pattern on `model`: clone the base
+/// and turn it `i` steps of `total_angle / count` about the axis.
+fn circular_pattern_copy(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &CircularPatternPlan,
+    i: u64,
+) -> Result<geometry_engine::primitives::solid::SolidId, error_catalog::ApiError> {
+    use error_catalog::{ApiError, ErrorCode};
+    use geometry_engine::math::{Matrix4, Point3};
+    use geometry_engine::operations::deep_clone::deep_clone_solid;
+    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
+    let angle = plan.total_angle / (plan.count as f64) * (i as f64);
+    let o = plan.axis_origin;
+    let rot = Matrix4::rotation_axis(Point3::new(o[0], o[1], o[2]), plan.axis_norm, angle)
+        .map_err(|e| {
             ApiError::new(
                 ErrorCode::InvalidParameter,
                 format!("rotation_axis failed: {e:?}"),
             )
         })?;
+    let cloned = deep_clone_solid(model, plan.solid_id, None).map_err(ApiError::from)?;
+    transform_solid(model, cloned, rot, TransformOptions::default()).map_err(ApiError::from)?;
+    Ok(cloned)
+}
+/// POST /api/geometry/pattern/circular — replicate a solid by rotating
+/// it around an axis. Equivalent to linear pattern but transforms are
+/// `Matrix4::rotation_axis(origin, axis, angle * i)` for each instance.
+///
+/// Request:
+/// ```json
+/// { "object":      "<uuid>",
+///   "axis_origin": [0.0, 0.0, 0.0],
+///   "axis":        [0.0, 0.0, 1.0],   // will be normalized
+///   "count":       6,                  // ≥ 2
+///   "total_angle": 6.2831853             // radians; full circle by default
+/// }
+/// ```
+async fn pattern_circular_endpoint(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::ApiError;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
-        // Both ops (clone, then transform) inherit from `solid_id` — see
-        // the linear-pattern note above for why both are scoped.
+    let plan = circular_pattern_plan(&state, &payload)?;
+    let (object_uuid, solid_id, axis_origin, axis_norm, count, total_angle) = (
+        plan.object_uuid,
+        plan.solid_id,
+        plan.axis_origin,
+        plan.axis_norm,
+        plan.count,
+        plan.total_angle,
+    );
+
+    // ★ UNSOUND-BASE GATE. See the linear-pattern note above.
+    refuse_unsound_base(&model_handle, &payload, "pattern/circular", &[solid_id]).await?;
+    let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
+
+    let step = total_angle / (count as f64);
+    let mut emitted: Vec<String> = Vec::with_capacity((count as usize) - 1);
+
+    for i in 1..count {
+        // The copy's angle, for the broadcast; circular_pattern_copy turns it
+        // by the same step (total_angle / count) times i.
+        let angle = step * (i as f64);
         let new_solid_id = {
             let mut model = model_handle.write().await;
-            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
-                ack_unsound,
-                || -> Result<u32, ApiError> {
-                    let cloned =
-                        deep_clone_solid(&mut model, solid_id, None).map_err(ApiError::from)?;
-                    transform_solid(&mut model, cloned, rot, TransformOptions::default())
-                        .map_err(ApiError::from)?;
-                    Ok(cloned)
-                },
-            )?
+            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+                .sync_scope(ack_unsound, || circular_pattern_copy(&mut model, &plan, i))?
         };
 
         let tri_mesh = {
@@ -7232,6 +7464,162 @@ async fn preview_face_extrude(
         "stats": {
             "vertex_count":    tri_mesh.vertices.len(),
             "triangle_count":  tri_mesh.triangles.len(),
+            "tessellation_ms": tessellation_ms,
+        }
+    })))
+}
+
+/// One modelling operation, read for a preview: the same plan its commit
+/// endpoint reads.
+enum PreviewPlan {
+    Fillet(FilletPlan),
+    Chamfer(ChamferPlan),
+    Shell(ShellPlan),
+    Mirror(MirrorPlan),
+    LinearPattern(LinearPatternPlan),
+    CircularPattern(CircularPatternPlan),
+}
+
+impl PreviewPlan {
+    /// The base solid, and the unsound-base gate's name for the operation
+    /// (the same one its commit endpoint checks).
+    fn gate(&self) -> (geometry_engine::primitives::solid::SolidId, &'static str) {
+        match self {
+            PreviewPlan::Fillet(p) => (p.solid_id, "fillet"),
+            PreviewPlan::Chamfer(p) => (p.solid_id, "chamfer"),
+            PreviewPlan::Shell(p) => (p.solid_id, "shell"),
+            PreviewPlan::Mirror(p) => (p.solid_id, "mirror"),
+            PreviewPlan::LinearPattern(p) => (p.solid_id, "pattern/linear"),
+            PreviewPlan::CircularPattern(p) => (p.solid_id, "pattern/circular"),
+        }
+    }
+
+    /// Run the operation on `model` and name the solids its result shows:
+    /// the modified part, or the pattern's new copies.
+    fn apply(
+        &self,
+        model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    ) -> Result<Vec<geometry_engine::primitives::solid::SolidId>, error_catalog::ApiError> {
+        match self {
+            PreviewPlan::Fillet(p) => fillet_apply(model, p).map(|_| vec![p.solid_id]),
+            PreviewPlan::Chamfer(p) => chamfer_apply(model, p).map(|_| vec![p.solid_id]),
+            PreviewPlan::Shell(p) => shell_apply(model, p).map(|id| vec![id]),
+            PreviewPlan::Mirror(p) => mirror_apply(model, p).map(|_| vec![p.solid_id]),
+            PreviewPlan::LinearPattern(p) => (1..p.count)
+                .map(|i| linear_pattern_copy(model, p, i))
+                .collect(),
+            PreviewPlan::CircularPattern(p) => (1..p.count)
+                .map(|i| circular_pattern_copy(model, p, i))
+                .collect(),
+        }
+    }
+}
+
+/// POST /api/geometry/preview -- what a modelling operation would make,
+/// without making it. The body is the operation's own commit body plus
+/// `"op"`: `fillet`, `chamfer`, `shell`, `mirror`, `pattern/linear` or
+/// `pattern/circular`. It is read into the SAME plan and run through the
+/// SAME kernel step as the commit, against a snapshot of the model with the
+/// history recorder detached; the result is tessellated at realtime quality
+/// and the snapshot restored on every exit. No id is mapped, no frame is
+/// broadcast, no event is recorded -- the model is identical after.
+///
+/// The unsound-base gate is the commit's: an operation its commit would
+/// refuse is refused here too, so a ghost never shows what OK cannot do.
+///
+/// Response: `{ "success": true, "mesh": { vertices, indices, normals,
+/// face_ids }, "stats": { ... } }` -- one mesh, every result solid in it.
+async fn preview_operation(
+    State(state): State<AppState>,
+    ActiveModel(model_handle): ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
+    use error_catalog::{ApiError, ErrorCode};
+    use geometry_engine::primitives::snapshot::ModelSnapshot;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams, TriangleMesh};
+    use std::time::Instant;
+
+    let op = payload
+        .get("op")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::missing_field("op"))?;
+    let plan = match op {
+        "fillet" => PreviewPlan::Fillet(fillet_plan(&state, &payload)?),
+        "chamfer" => PreviewPlan::Chamfer(chamfer_plan(&state, &payload)?),
+        "shell" => PreviewPlan::Shell(shell_plan(&state, &payload)?),
+        "mirror" => PreviewPlan::Mirror(mirror_plan(&state, &payload)?),
+        "pattern/linear" => PreviewPlan::LinearPattern(linear_pattern_plan(&state, &payload)?),
+        "pattern/circular" => {
+            PreviewPlan::CircularPattern(circular_pattern_plan(&state, &payload)?)
+        }
+        other => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                format!(
+                    "no preview for op '{other}': fillet, chamfer, shell, mirror, \
+                     pattern/linear and pattern/circular have one"
+                ),
+            ))
+        }
+    };
+    let (base, gate) = plan.gate();
+    refuse_unsound_base(&model_handle, &payload, gate, &[base]).await?;
+    let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
+
+    let outcome: Result<(Vec<TriangleMesh>, u64), ApiError> = {
+        let mut model = model_handle.write().await;
+        let saved_recorder = model.attach_recorder(None);
+        let snap = ModelSnapshot::take(&model);
+        let applied = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+            .sync_scope(ack_unsound, || plan.apply(&mut model));
+        let outcome = applied.and_then(|solids| {
+            let start = Instant::now();
+            let meshes = solids
+                .iter()
+                .map(|&id| {
+                    model
+                        .solids
+                        .get(id)
+                        .map(|solid| {
+                            tessellate_solid(solid, &model, &TessellationParams::realtime())
+                        })
+                        .ok_or_else(|| ApiError::solid_not_found(id))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((meshes, start.elapsed().as_millis() as u64))
+        });
+        snap.restore(&mut model);
+        model.attach_recorder(saved_recorder);
+        outcome
+    };
+    let (meshes, tessellation_ms) = outcome?;
+
+    // One mesh: each result solid's triangles, indices offset past the
+    // vertices before them.
+    let (mut vertices, mut indices, mut normals, mut face_ids) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for mesh in &meshes {
+        let (v, i, n, f) = flatten_tri_mesh(mesh);
+        let offset = (vertices.len() / 3) as u32;
+        vertices.extend(v);
+        indices.extend(i.into_iter().map(|k| k + offset));
+        normals.extend(n);
+        face_ids.extend(f);
+    }
+    if indices.is_empty() {
+        return Err(ApiError::tessellation_empty(base, vertices.len() / 3));
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "mesh": {
+            "vertices": vertices,
+            "indices":  indices,
+            "normals":  normals,
+            "face_ids": face_ids,
+        },
+        "stats": {
+            "solid_count":     meshes.len(),
+            "triangle_count":  indices.len() / 3,
             "tessellation_ms": tessellation_ms,
         }
     })))
@@ -10606,6 +10994,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/geometry/face/extrude/preview",
             post(preview_face_extrude),
         )
+        .route("/api/geometry/preview", post(preview_operation))
         .route(
             "/api/geometry/shell",
             post(shell_solid)
