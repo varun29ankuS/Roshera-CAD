@@ -7,7 +7,17 @@ import type { PreviewMesh } from '@/lib/face-extrude'
  * the panel, in the box on the model or set by a handle -- and its preview.
  * What each tool is and does lives in `lib/tools/tools.ts`; this holds state.
  */
-export type ToolId = 'extrude' | 'mirror' | 'pattern-linear' | 'pattern-circular'
+export type ToolId =
+  | 'extrude'
+  | 'fillet'
+  | 'fillet-variable'
+  | 'fillet-linear'
+  | 'fillet-stations'
+  | 'chamfer'
+  | 'shell'
+  | 'mirror'
+  | 'pattern-linear'
+  | 'pattern-circular'
 
 export type ToolStatus = 'idle' | 'previewing' | 'no-shape' | 'committing'
 

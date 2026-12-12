@@ -97,6 +97,7 @@ export const COMMAND_ICONS: Record<CommandId, IconRef> = {
   'tool.move': t('translate'),
   'tool.rotate': t('rotate'),
   'tool.transform-space': t('axes'),
+  'tool.apply': u('check'),
   'sketch.new': t('sketch'),
 
   'model.extrude': t('extrude'),

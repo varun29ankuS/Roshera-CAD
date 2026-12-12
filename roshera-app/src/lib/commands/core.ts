@@ -55,6 +55,9 @@ export interface CommandDef<S extends CommandState = CommandState> {
   /** Ctrl+K opens the palette even while a field has the focus; nothing
    *  else does. */
   whileTyping?: boolean
+  /** Its key does nothing, and says nothing, when it cannot run (Enter
+   *  applies an open tool; with no tool open, Enter is left alone). */
+  quiet?: boolean
 }
 
 // ── Shortcuts ───────────────────────────────────────────────────────────

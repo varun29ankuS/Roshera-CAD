@@ -12,7 +12,7 @@
 import { useEffect, useRef } from 'react'
 import { X } from '@/components/ui/icons'
 import { readField, unitOf, type FieldDef } from '@/lib/tools/fields'
-import { closeTool, commitBlocker, commitTool, setToolText, TOOLS } from '@/lib/tools/tools'
+import { closeTool, commitBlocker, commitTool, fieldsOf, setToolText, TOOLS } from '@/lib/tools/tools'
 import { useToolStore } from '@/stores/tool-store'
 import { useExtrudeStore } from '@/stores/extrude-store'
 import { useSceneStore } from '@/stores/scene-store'
@@ -74,10 +74,14 @@ export function ToolPanel() {
   // What the tool needs picked is re-read when the picks change.
   useExtrudeStore((s) => s.target)
   useSceneStore((s) => s.selectedIds)
+  useSceneStore((s) => s.subElementSelections)
   if (!id) return null
   const def = TOOLS[id]
   const blocker = commitBlocker()
   const needs = def.needs()
+  const fields = fieldsOf(def, texts)
+  const summary = def.summary?.() ?? null
+  const rows = def.rows ? def.rows.count(texts) : 0
   // The box on the model takes the keyboard when the tool has one.
   const boxOnModel = def.main !== undefined && def.anchor !== undefined && needs === null
   const line =
@@ -99,6 +103,7 @@ export function ToolPanel() {
           closeTool()
         } else if (e.key === 'Enter') {
           e.preventDefault()
+          e.stopPropagation()
           void commitTool()
         }
       }}
@@ -111,9 +116,30 @@ export function ToolPanel() {
         </button>
       </div>
       <div className="flex flex-col gap-2.5 px-3 py-2.5">
-        {def.fields.map((f) => (
-          <Field key={f.key} f={f} text={texts[f.key] ?? ''} focus={!boxOnModel && f.key === def.main} />
+        {summary && <p className="text-[11px] font-medium text-foreground/80">{summary}</p>}
+        {fields.map((f) => (
+          <Field key={f.key} f={f} text={texts[f.key] ?? String(f.initial)} focus={!boxOnModel && f.key === def.main} />
         ))}
+        {def.rows && (
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              aria-disabled={rows >= def.rows.max || undefined}
+              onClick={() => rows < def.rows!.max && setToolText(def.rows!.key, String(rows + 1))}
+              className={cn('cad-focus rounded border border-border px-2 py-0.5', rows >= def.rows.max && 'opacity-50')}
+            >
+              Add a {def.rows.label}
+            </button>
+            <button
+              type="button"
+              aria-disabled={rows <= def.rows.min || undefined}
+              onClick={() => rows > def.rows!.min && setToolText(def.rows!.key, String(rows - 1))}
+              className={cn('cad-focus rounded border border-border px-2 py-0.5', rows <= def.rows.min && 'opacity-50')}
+            >
+              Remove the last
+            </button>
+          </div>
+        )}
         <p className="min-h-4 text-[11px] text-muted-foreground" role="status">
           {line}
         </p>

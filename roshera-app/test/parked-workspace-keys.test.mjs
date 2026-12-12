@@ -83,10 +83,12 @@ test("a parked Part workspace's key listeners are silent", () => {
   const sketch = read('components', 'panels', 'SketchPanel.tsx')
   assert.ok(sketch.includes(parked))
   assert.ok(/if \(!sketch\.active \|\| parked\) return\s*const onKey/.test(sketch))
-  // Enter applies the open fillet / chamfer / shell.
-  const modify = read('components', 'panels', 'ModifyDialog.tsx')
-  assert.ok(modify.includes(parked))
-  assert.ok(/if \(!open \|\| parked\) return\s*const onKey/.test(modify))
+  // Enter applies the open tool through the registry's key, which holds
+  // only where the part scene is on screen; the tool panel and the box on
+  // the model listen on themselves, never on the window.
+  for (const f of [['components', 'tools', 'ToolPanel.tsx'], ['components', 'viewport', 'ToolValueBox.tsx']]) {
+    assert.doesNotMatch(read(...f), /window\.addEventListener/, f.join('/'))
+  }
 })
 
 test("a parked Drawing workspace's Delete does not remove the selected view", () => {

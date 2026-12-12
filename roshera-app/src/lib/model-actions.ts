@@ -137,17 +137,17 @@ export async function sendDirectBoolean(
  * the kernel registers a fresh UUID for the hollow solid and the
  * frontend's WS bridge reconciles the scene store.
  */
-export async function sendDirectShell(thickness: number) {
+export async function sendDirectShell(thickness: number): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const selectedIds = Array.from(useSceneStore.getState().selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Shell.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Shell.' }
   }
   if (!Number.isFinite(thickness) || thickness <= 0) {
     addLine(`Shell thickness must be a positive number — got ${thickness}.`, 'system')
-    return
+    return { ok: false, reason: `Shell thickness must be a positive number — got ${thickness}.` }
   }
 
   const [object] = selectedIds
@@ -169,9 +169,11 @@ export async function sendDirectShell(thickness: number) {
       throw new Error(data?.error || 'malformed response')
     }
     addLine(`Shelled ${object.slice(0, 6)} to a wall thickness of ${thickness}.`, 'system')
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Shell failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -240,18 +242,18 @@ export async function sendDirectMirror(plane: 'xy' | 'yz' | 'xz' = 'xy'): Promis
  * `/api/geometry/fillet`. Surfaces a clear chat message if no
  * edges are picked instead of routing through the NLP pipeline.
  */
-export async function sendDirectFillet(radius: number) {
+export async function sendDirectFillet(radius: number): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const sceneState = useSceneStore.getState()
   const selectedIds = Array.from(sceneState.selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Fillet.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Fillet.' }
   }
   if (!Number.isFinite(radius) || radius <= 0) {
     addLine('Fillet radius must be a positive number.', 'system')
-    return
+    return { ok: false, reason: 'Fillet radius must be a positive number.' }
   }
 
   const [object] = selectedIds
@@ -264,7 +266,7 @@ export async function sendDirectFillet(radius: number) {
       'Pick one or more edges (Edge selection mode → click edges) before running Fillet.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick one or more edges (Edge selection mode → click edges) before running Fillet.' }
   }
 
   addLine(
@@ -291,9 +293,11 @@ export async function sendDirectFillet(radius: number) {
       `Filleted ${edges.length} edge${edges.length === 1 ? '' : 's'} of ${object.slice(0, 6)} at radius ${radius}.`,
       'system',
     )
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Fillet failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -305,19 +309,19 @@ export async function sendDirectFillet(radius: number) {
  * that the api-server routes to a per-edge kernel dispatch loop.
  *
  * `radii` is expected to be parallel to the picked-edge list in pick
- * order; ModifyDialog builds it that way. We re-read the live edge
+ * order; the Fillet tool builds it that way (lib/tools/tools.ts). We re-read the live edge
  * list here for defence-in-depth: if the selection changed between
  * dialog construction and Apply, we surface a clear error instead of
  * dispatching a mis-aligned payload.
  */
-export async function sendDirectFilletVariable(radii: number[]) {
+export async function sendDirectFilletVariable(radii: number[]): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const sceneState = useSceneStore.getState()
   const selectedIds = Array.from(sceneState.selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Fillet.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Fillet.' }
   }
 
   const [object] = selectedIds
@@ -330,18 +334,18 @@ export async function sendDirectFilletVariable(radii: number[]) {
       'Pick one or more edges (Edge selection mode → click edges) before running Fillet.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick one or more edges (Edge selection mode → click edges) before running Fillet.' }
   }
   if (radii.length !== edges.length) {
     addLine(
       `Picked ${edges.length} edges but got ${radii.length} radii — reopen the dialog and try again.`,
       'system',
     )
-    return
+    return { ok: false, reason: `Picked ${edges.length} edges but got ${radii.length} radii — reopen the dialog and try again.` }
   }
   if (!radii.every((r) => Number.isFinite(r) && r > 0)) {
     addLine('Every per-edge radius must be a positive finite number.', 'system')
-    return
+    return { ok: false, reason: 'Every per-edge radius must be a positive finite number.' }
   }
 
   addLine(
@@ -368,9 +372,11 @@ export async function sendDirectFilletVariable(radii: number[]) {
       `Filleted ${edges.length} edge${edges.length === 1 ? '' : 's'} of ${object.slice(0, 6)} with per-edge radii ${radii.join(', ')}.`,
       'system',
     )
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Fillet failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -384,18 +390,18 @@ export async function sendDirectFilletVariable(radii: number[]) {
  *
  * Wire shape: `{ object, edges, radius: { kind: "linear", start, end } }`.
  */
-export async function sendDirectFilletLinear(start: number, end: number) {
+export async function sendDirectFilletLinear(start: number, end: number): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const sceneState = useSceneStore.getState()
   const selectedIds = Array.from(sceneState.selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Fillet.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Fillet.' }
   }
   if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(end) || end <= 0) {
     addLine('Linear fillet endpoints must be positive finite numbers.', 'system')
-    return
+    return { ok: false, reason: 'Linear fillet endpoints must be positive finite numbers.' }
   }
 
   const [object] = selectedIds
@@ -408,7 +414,7 @@ export async function sendDirectFilletLinear(start: number, end: number) {
       'Pick one or more edges (Edge selection mode → click edges) before running Fillet.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick one or more edges (Edge selection mode → click edges) before running Fillet.' }
   }
 
   addLine(
@@ -439,9 +445,11 @@ export async function sendDirectFilletLinear(start: number, end: number) {
       `Filleted ${edges.length} edge${edges.length === 1 ? '' : 's'} of ${object.slice(0, 6)} with a linear profile from ${start} to ${end}.`,
       'system',
     )
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Fillet failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -461,18 +469,18 @@ export async function sendDirectFilletLinear(start: number, end: number) {
  * here are defence-in-depth — the dialog already gates Apply on the
  * same predicate and the api-server re-validates at the wire edge.
  */
-export async function sendDirectFilletStations(samples: Array<[number, number]>) {
+export async function sendDirectFilletStations(samples: Array<[number, number]>): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const sceneState = useSceneStore.getState()
   const selectedIds = Array.from(sceneState.selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Fillet.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Fillet.' }
   }
   if (samples.length === 0) {
     addLine('Add at least one station/radius row before running Fillet.', 'system')
-    return
+    return { ok: false, reason: 'Add at least one station/radius row before running Fillet.' }
   }
   const bad = samples.find(
     ([s, r]) =>
@@ -484,7 +492,7 @@ export async function sendDirectFilletStations(samples: Array<[number, number]>)
   )
   if (bad) {
     addLine('Every station must be in [0, 1] with a positive radius.', 'system')
-    return
+    return { ok: false, reason: 'Every station must be in [0, 1] with a positive radius.' }
   }
 
   const [object] = selectedIds
@@ -497,7 +505,7 @@ export async function sendDirectFilletStations(samples: Array<[number, number]>)
       'Pick one or more edges (Edge selection mode → click edges) before running Fillet.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick one or more edges (Edge selection mode → click edges) before running Fillet.' }
   }
 
   const summary = samples
@@ -532,9 +540,11 @@ export async function sendDirectFilletStations(samples: Array<[number, number]>)
       `Filleted ${edges.length} edge${edges.length === 1 ? '' : 's'} of ${object.slice(0, 6)} with ${samples.length} station${samples.length === 1 ? '' : 's'}.`,
       'system',
     )
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Fillet failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -544,18 +554,18 @@ export async function sendDirectFilletStations(samples: Array<[number, number]>)
  * Direct REST chamfer mirroring sendDirectFillet. Equal-distance
  * chamfer (distance1 == distance2 == distance) — most common case.
  */
-export async function sendDirectChamfer(distance: number) {
+export async function sendDirectChamfer(distance: number): Promise<ActionResult> {
   const { addLine, setProcessing } = useBlackboardStore.getState()
   const sceneState = useSceneStore.getState()
   const selectedIds = Array.from(sceneState.selectedIds)
 
   if (selectedIds.length !== 1) {
     addLine('Select exactly one solid before running Chamfer.', 'system')
-    return
+    return { ok: false, reason: 'Select exactly one solid before running Chamfer.' }
   }
   if (!Number.isFinite(distance) || distance <= 0) {
     addLine('Chamfer distance must be a positive number.', 'system')
-    return
+    return { ok: false, reason: 'Chamfer distance must be a positive number.' }
   }
 
   const [object] = selectedIds
@@ -568,7 +578,7 @@ export async function sendDirectChamfer(distance: number) {
       'Pick one or more edges (Edge selection mode → click edges) before running Chamfer.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick one or more edges (Edge selection mode → click edges) before running Chamfer.' }
   }
 
   addLine(
@@ -595,9 +605,11 @@ export async function sendDirectChamfer(distance: number) {
       `Chamfered ${edges.length} edge${edges.length === 1 ? '' : 's'} of ${object.slice(0, 6)} at distance ${distance}.`,
       'system',
     )
+    return { ok: true }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`Chamfer failed: ${msg}`, 'system')
+    return { ok: false, reason: msg }
   } finally {
     setProcessing(false)
   }
@@ -739,7 +751,7 @@ export async function sendDirectMeasureFaces() {
       'Pick exactly two faces (Face selection mode → click two faces) before running Measure.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Pick exactly two faces (Face selection mode → click two faces) before running Measure.' }
   }
 
   const [fa, fb] = faces
@@ -750,7 +762,7 @@ export async function sendDirectMeasureFaces() {
       'Measure needs kernel-backed solids — one of the picked faces belongs to an object without a kernel solid id.',
       'system',
     )
-    return
+    return { ok: false, reason: 'Measure needs kernel-backed solids — one of the picked faces belongs to an object without a kernel solid id.' }
   }
 
   addLine(

@@ -11,7 +11,9 @@
  * Dependency free (`test/tool-fields.test.mjs`).
  */
 
-export type NumberKind = 'length' | 'angle' | 'count'
+/** A length in mm, an angle in degrees, a whole count, or a fraction from
+ *  0 to 1 (a station along an edge). */
+export type NumberKind = 'length' | 'angle' | 'count' | 'ratio'
 
 export interface NumberField {
   key: string
@@ -51,6 +53,11 @@ export function readField(f: FieldDef, text: string): { value: number | string; 
   const unit = unitOf(f.kind)
   const shown = (v: number) => (unit === '°' ? `${v}°` : unit ? `${v} ${unit}` : `${v}`)
   if (f.kind === 'count' && !Number.isInteger(n)) return { reason: `${f.label} must be a whole number` }
+  if (f.kind === 'ratio') {
+    if (n < 0) return { reason: `${f.label} must be at least 0` }
+    if (n > 1) return { reason: `${f.label} must be at most 1` }
+    return { value: n }
+  }
   if (f.min === undefined && n <= 0) return { reason: `${f.label} must be more than ${shown(0)}` }
   if (f.min !== undefined && n < f.min) return { reason: `${f.label} must be at least ${shown(f.min)}` }
   if (f.max !== undefined && n > f.max) return { reason: `${f.label} must be at most ${shown(f.max)}` }

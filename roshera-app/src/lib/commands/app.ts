@@ -33,10 +33,9 @@ import {
   sendDirectMeasureFaces,
   toggleSectionViewWithFeedback,
 } from '@/lib/model-actions'
-import { closeTool, openTool } from '@/lib/tools/tools'
+import { closeTool, commitTool, openTool } from '@/lib/tools/tools'
 import { escapeStep } from '@/lib/tools/fields'
 import { useToolStore } from '@/stores/tool-store'
-import { useModifyDialogStore } from '@/stores/modify-dialog-store'
 import { timelineAction } from '@/lib/history'
 import { exportSceneAs } from '@/lib/export-api'
 import { newDocument } from '@/lib/documents-api'
@@ -67,6 +66,7 @@ export function appState(): AppState {
     selectedParts: scene.selectedIds.size,
     parts: scene.objectOrder.length,
     facesPicked: scene.subElementSelections.filter((s) => s.type === 'face').length,
+    toolOpen: useToolStore.getState().id !== null,
     bench: bench.sketchId === null ? null : benchState(),
   }
 }
@@ -231,16 +231,18 @@ const RUNS: Record<CommandId, Run> = {
   'tool.select': () => transformTool('select'),
   'tool.move': () => transformTool('translate'),
   'tool.rotate': () => transformTool('rotate'),
+  'tool.apply': () => commitTool(),
   'tool.transform-space': () => scene().setTransformSpace(scene().transformSpace === 'world' ? 'local' : 'world'),
   'sketch.new': () => useSketchBench.getState().open('xy'),
   'model.extrude': () => openTool('extrude'),
   ...(Object.fromEntries(PRIMITIVES.map(([kind]) => [`create.${kind}`, () => sendDirectGeometry(kind, PRIMITIVE_SIZE[kind])])) as Record<`create.${(typeof PRIMITIVES)[number][0]}`, Run>),
-  'model.fillet': () => useModifyDialogStore.getState().open('fillet'),
-  'model.fillet-variable': () => useModifyDialogStore.getState().open('fillet-variable'),
-  'model.fillet-linear': () => useModifyDialogStore.getState().open('fillet-linear'),
-  'model.fillet-stations': () => useModifyDialogStore.getState().open('fillet-stations'),
-  'model.chamfer': () => useModifyDialogStore.getState().open('chamfer'),
-  'model.shell': () => useModifyDialogStore.getState().open('shell'),
+  'model.fillet': () => openTool('fillet'),
+  'model.fillet-variable': () => openTool('fillet-variable'),
+  'model.fillet-linear': () => openTool('fillet-linear'),
+  // Three stations, the middle one larger: a recognisable start to edit.
+  'model.fillet-stations': () => openTool('fillet-stations', { r1: '3' }),
+  'model.chamfer': () => openTool('chamfer'),
+  'model.shell': () => openTool('shell'),
   'boolean.union': () => sendDirectBoolean('union'),
   'boolean.subtract': () => sendDirectBoolean('difference'),
   'boolean.intersect': () => sendDirectBoolean('intersection'),

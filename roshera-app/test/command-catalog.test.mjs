@@ -171,12 +171,26 @@ test('a refused create is reported, never re-asked of a language model', () => {
   assert.match(actions, /Could not create the \$\{shapeType\}/)
 })
 
-test('the modify tool panel is mounted once, inside the viewport slots it shows in', () => {
+test('the tool panel is mounted once, inside the viewport slots it shows in', () => {
   // Mounted outside them it rendered nothing: Fillet switched to edge picking
-  // with no panel on screen (seen live 2026-12-12).
+  // with no panel on screen (seen live 2026-12-12). One panel serves every
+  // modelling tool (lib/tools); the fillet / chamfer / shell dialog of its
+  // own is gone.
   const app = read('App.tsx')
-  const host = app.indexOf('<ModifyDialogHost />')
+  const host = app.indexOf('<ToolPanel />')
   assert.ok(host > app.indexOf('<OverlaySlotsContext.Provider value={slots}>'), 'after the slots open')
   assert.ok(host < app.indexOf('</OverlaySlotsContext.Provider>'), 'before they close')
-  assert.equal(app.split('<ModifyDialogHost />').length - 1, 1, 'once')
+  assert.equal(app.split('<ToolPanel />').length - 1, 1, 'once')
+  assert.doesNotMatch(app, /ModifyDialog/)
+})
+
+test('Enter applies the open tool from anywhere, and is left alone when none is open', () => {
+  const enter = { key: 'Enter', code: 'Enter', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false }
+  const cmd = commandForKey(CATALOG, 'part', enter)
+  assert.equal(cmd?.id, 'tool.apply')
+  assert.equal(cmd.quiet, true, 'no refusal flashes for an Enter with no tool open')
+  const at = (toolOpen) => ({ context: 'part', selectedParts: 0, parts: 1, facesPicked: 0, toolOpen, bench: null })
+  assert.equal(availability(cmd, at(false)), 'No tool is open')
+  assert.equal(availability(cmd, at(true)), null)
+  assert.match(read('lib', 'shortcuts.ts'), /if \(command\.quiet && availability\(command, appState\(\)\) !== null\) return/)
 })

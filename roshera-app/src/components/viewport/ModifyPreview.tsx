@@ -1,7 +1,7 @@
 /**
- * Live cross-section preview for the fillet / chamfer modify dialog.
+ * Live cross-section indicator for the Fillet and Chamfer tools.
  *
- * While `scene.modifyPreview` is non-null and edges are picked on the
+ * While one of them is open (lib/tools) and edges are picked on the
  * selected solid, this component renders one indicator at the midpoint
  * of each picked edge:
  *
@@ -14,23 +14,30 @@
  *     rotated 45° (a diamond) — visually distinct from fillet so the
  *     user can tell at a glance which mode they're in.
  *
- * No backend round-trip; this is purely a frontend visualisation that
- * couples the dialog's numeric input to a geometric scale. A real
- * "ghost mesh" preview (running the kernel and displaying the result)
- * is a follow-up — see Task #85 description.
+ * No backend round-trip: it is a size indicator that couples the typed
+ * value to a geometric scale, labelled as one -- not the result. The
+ * result's ghost needs the kernel's preview of the operation, which these
+ * tools do not have yet.
  */
 
 import { useMemo } from 'react'
 import { Line } from '@react-three/drei'
 import * as THREE from 'three'
 import { useSceneStore } from '@/stores/scene-store'
+import { useToolStore } from '@/stores/tool-store'
 
 const FILLET_COLOR = '#22d3ee' // cyan-400
 const CHAMFER_COLOR = '#f59e0b' // amber-500
 const SEGMENTS = 48
 
 export function ModifyPreview() {
-  const modifyPreview = useSceneStore((s) => s.modifyPreview)
+  // The open Fillet's radius or Chamfer's distance, as typed.
+  const toolId = useToolStore((s) => s.id)
+  const typed = useToolStore((s) => (s.id === 'fillet' ? s.texts.radius : s.id === 'chamfer' ? s.texts.distance : undefined))
+  const modifyPreview = useMemo(
+    () => (toolId === 'fillet' || toolId === 'chamfer' ? { mode: toolId, value: Number(typed) } : null),
+    [toolId, typed],
+  )
   const subElementSelections = useSceneStore((s) => s.subElementSelections)
   const selectedIds = useSceneStore((s) => s.selectedIds)
 

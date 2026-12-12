@@ -58,3 +58,13 @@ test('Esc peels one layer: an open tool first, then the selection', () => {
   assert.equal(escapeStep({ toolOpen: true }), 'close-tool')
   assert.equal(escapeStep({ toolOpen: false }), 'deselect')
 })
+
+test('a station along an edge is a fraction from 0 to 1, both ends included', () => {
+  const station = { key: 's0', label: 'Station', kind: 'ratio', initial: 0 }
+  assert.deepEqual(readField(station, '0'), { value: 0 })
+  assert.deepEqual(readField(station, '1'), { value: 1 })
+  assert.deepEqual(readField(station, '0.25'), { value: 0.25 })
+  assert.equal(readField(station, '1.5').reason, 'Station must be at most 1')
+  assert.equal(readField(station, '-0.1').reason, 'Station must be at least 0')
+  assert.equal(unitOf('ratio'), '')
+})

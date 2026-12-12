@@ -1,4 +1,3 @@
-import { ModifyDialogHost } from '@/components/commands/ModifyDialogHost'
 import { useEffect, useState, useCallback, type CSSProperties } from 'react'
 import { TopBar } from '@/components/layout/TopBar'
 import { AgentShowBar } from '@/components/layout/AgentShowBar'
@@ -269,13 +268,9 @@ export function App() {
             change the tab when it should be instant"). The canvas renders on
             demand, so a parked viewport costs nothing. */}
         <div inert={sheetWorkspace} aria-hidden={sheetWorkspace} className={parked(sheetWorkspace)}>
-          {/* The slots' provider wraps the tool rail too: its dialogs (fillet,
-              chamfer, shell) go in the viewport's top slot. */}
+          {/* The slots' provider wraps the viewport's overlays; the open
+              tool's panel shows in its right slot (lib/tools). */}
           <OverlaySlotsContext.Provider value={slots}>
-            {/* The modify tool panel (fillet, chamfer, shell) shows in the
-                viewport's left slot, so it mounts inside the slots. */}
-            <ModifyDialogHost />
-
             {/* The tree lives INSIDE the viewport, over the model — not beside
                 it. I had docked it as a column for symmetry with the right
                 rail, and Varun rejected that on the ground that matters more

@@ -27,6 +27,8 @@ export interface AppState extends CommandState {
   parts: number
   /** Faces picked (Face pick mode). */
   facesPicked: number
+  /** A modelling tool's panel is open (lib/tools). */
+  toolOpen: boolean
   /** The sketch bench, while it is open. */
   bench: BenchState | null
 }
@@ -153,6 +155,7 @@ export type CommandId =
   | 'tool.move'
   | 'tool.rotate'
   | 'tool.transform-space'
+  | 'tool.apply'
   | 'sketch.new'
   | 'model.extrude'
   | 'model.fillet'
@@ -236,6 +239,9 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'tool.select', label: 'Select', group: 'Tools', where: SCENE, shortcuts: ['V'] },
   { id: 'tool.move', label: 'Move', group: 'Tools', where: SCENE, shortcuts: ['G'], keywords: ['translate'] },
   { id: 'tool.rotate', label: 'Rotate', group: 'Tools', where: SCENE, shortcuts: ['R'] },
+  // Enter applies the open tool from anywhere -- a field, the box on the
+  // model, or the model after picking more edges -- as SolidCraft's does.
+  { id: 'tool.apply', label: 'Apply the open tool', group: 'Tools', where: SCENE, shortcuts: ['Enter'], keywords: ['ok', 'done', 'apply'], quiet: true, available: (s) => (s.toolOpen ? null : 'No tool is open') },
   { id: 'tool.transform-space', label: 'Move and rotate in world or local axes', group: 'Tools', where: SCENE, shortcuts: ['X'], keywords: ['world', 'local', 'space'] },
   { id: 'sketch.new', label: 'New sketch', group: 'Sketch', where: ['part'], shortcuts: ['K'], keywords: ['draw', 'profile'] },
 

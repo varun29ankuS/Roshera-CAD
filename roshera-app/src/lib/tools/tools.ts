@@ -13,10 +13,21 @@
 
 import { readValues, type FieldDef, type Values } from '@/lib/tools/fields'
 import { commitFaceExtrude, faceExtrudeBody, previewFaceExtrude, type PreviewMesh } from '@/lib/face-extrude'
-import { sendDirectCircularPattern, sendDirectLinearPattern, sendDirectMirror, type ActionResult } from '@/lib/model-actions'
+import {
+  sendDirectChamfer,
+  sendDirectCircularPattern,
+  sendDirectFillet,
+  sendDirectFilletLinear,
+  sendDirectFilletStations,
+  sendDirectFilletVariable,
+  sendDirectLinearPattern,
+  sendDirectMirror,
+  sendDirectShell,
+  type ActionResult,
+} from '@/lib/model-actions'
 import type { CommandId } from '@/lib/commands/catalog'
 import { useExtrudeStore } from '@/stores/extrude-store'
-import { useSceneStore } from '@/stores/scene-store'
+import { useSceneStore, type SelectionMode } from '@/stores/scene-store'
 import { useToolStore, type ToolId } from '@/stores/tool-store'
 
 export interface ToolDef {
@@ -24,7 +35,14 @@ export interface ToolDef {
   title: string
   /** The registry command that opens it (its icon and label). */
   command: CommandId
-  fields: readonly FieldDef[]
+  /** Its fields -- fixed, or following the picks and the texts (one radius
+   *  per picked edge; one row per station). */
+  fields: readonly FieldDef[] | ((texts: Readonly<Record<string, string>>) => readonly FieldDef[])
+  /** A field holding how many rows a table of fields has (the stations),
+   *  which the panel's add and remove buttons change. */
+  rows?: { key: string; label: string; min: number; max: number; count: (texts: Readonly<Record<string, string>>) => number }
+  /** What is picked, in a few words ("3 edges"). */
+  summary?: () => string | null
   /** The field the box on the model types into, if the tool has one. */
   main?: string
   /** What to pick before it can run, in plain words; null once picked. */
@@ -35,8 +53,68 @@ export interface ToolDef {
   commit: (values: Values) => Promise<ActionResult>
   /** Where the box on the model sits, in world mm. */
   anchor?: (values: Values) => [number, number, number] | null
-  /** Called when the tool opens (pick mode it needs). */
+  /** Called when the tool opens (the pick mode it needs) and closes (the
+   *  pick mode it found, back). */
   onOpen?: () => void
+  onClose?: () => void
+}
+
+/** A tool's fields for the texts it has now. */
+export function fieldsOf(def: ToolDef, texts: Readonly<Record<string, string>>): readonly FieldDef[] {
+  return typeof def.fields === 'function' ? def.fields(texts) : def.fields
+}
+
+// ── Edges ───────────────────────────────────────────────────────────────
+
+interface PickedEdge {
+  index: number
+  /** The edge as a polyline, world mm: x, y, z, x, y, z, ... */
+  polyline?: readonly number[]
+}
+
+/** The edges picked on the one selected part, in pick order. */
+export function pickedEdges(): PickedEdge[] {
+  const scene = useSceneStore.getState()
+  const ids = Array.from(scene.selectedIds)
+  if (ids.length !== 1) return []
+  return scene.subElementSelections.filter((s) => s.type === 'edge' && s.objectId === ids[0]).map((s) => ({ index: s.index, polyline: s.polyline }))
+}
+
+const needsEdges = () =>
+  useSceneStore.getState().selectedIds.size !== 1 || pickedEdges().length === 0 ? 'Pick one or more edges of one part (Shift-click for more)' : null
+
+const edgeSummary = () => {
+  const n = pickedEdges().length
+  return n === 0 ? null : `${n} edge${n === 1 ? '' : 's'} picked`
+}
+
+/** The middle of the first picked edge: where a radius box sits. */
+const edgeMiddle = (): [number, number, number] | null => {
+  const flat = pickedEdges()[0]?.polyline
+  if (!flat || flat.length < 3) return null
+  const i = Math.floor(flat.length / 3 / 2) * 3
+  return [flat[i], flat[i + 1], flat[i + 2]]
+}
+
+/** Edge tools pick edges: the tool turns Edge picking on, and gives back
+ *  the pick mode it found when it closes. */
+let priorPick: SelectionMode | null = null
+const pickEdges = () => {
+  const scene = useSceneStore.getState()
+  priorPick = scene.selectionMode
+  if (scene.selectionMode !== 'edge') scene.setSelectionMode('edge')
+}
+const restorePick = () => {
+  if (priorPick !== null && useSceneStore.getState().selectionMode !== priorPick) useSceneStore.getState().setSelectionMode(priorPick)
+  priorPick = null
+}
+
+const edgeTool = { needs: needsEdges, summary: edgeSummary, onOpen: pickEdges, onClose: restorePick }
+
+/** The stations of a stations fillet: how many rows. */
+const stationRows = (texts: Readonly<Record<string, string>>) => {
+  const n = Math.round(Number(texts.rows))
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 12) : 3
 }
 
 const AXES = [
@@ -57,6 +135,75 @@ const extrudeBody = (v: Values) => {
 }
 
 export const TOOLS: Record<ToolId, ToolDef> = {
+  fillet: {
+    id: 'fillet',
+    title: 'Fillet',
+    command: 'model.fillet',
+    fields: [{ key: 'radius', label: 'Radius', kind: 'length', initial: 2 }],
+    main: 'radius',
+    ...edgeTool,
+    commit: (v) => sendDirectFillet(Number(v.radius)),
+    anchor: edgeMiddle,
+  },
+  'fillet-variable': {
+    id: 'fillet-variable',
+    title: 'Fillet, a radius per edge',
+    command: 'model.fillet-variable',
+    fields: () => pickedEdges().map((e, i) => ({ key: `r${e.index}`, label: `Edge ${i + 1}`, kind: 'length' as const, initial: 2 })),
+    ...edgeTool,
+    commit: (v) => sendDirectFilletVariable(pickedEdges().map((e) => Number(v[`r${e.index}`]))),
+  },
+  'fillet-linear': {
+    id: 'fillet-linear',
+    title: 'Fillet, one radius to another',
+    command: 'model.fillet-linear',
+    fields: [
+      { key: 'start', label: 'Start', kind: 'length', initial: 2 },
+      { key: 'end', label: 'End', kind: 'length', initial: 3 },
+    ],
+    ...edgeTool,
+    commit: (v) => sendDirectFilletLinear(Number(v.start), Number(v.end)),
+  },
+  'fillet-stations': {
+    id: 'fillet-stations',
+    title: 'Fillet, radii along the edge',
+    command: 'model.fillet-stations',
+    // Each row: where along the edge (0 its start, 1 its end) and the radius there.
+    fields: (texts) => {
+      const n = stationRows(texts)
+      const out: FieldDef[] = []
+      for (let i = 0; i < n; i++) {
+        out.push({ key: `s${i}`, label: `Station ${i + 1}`, kind: 'ratio', initial: n > 1 ? Number((i / (n - 1)).toFixed(3)) : 0 })
+        out.push({ key: `r${i}`, label: `Radius ${i + 1}`, kind: 'length', initial: 2 })
+      }
+      return out
+    },
+    rows: { key: 'rows', label: 'station', min: 1, max: 12, count: stationRows },
+    ...edgeTool,
+    commit: (v) => {
+      const samples: [number, number][] = []
+      for (let i = 0; `s${i}` in v; i++) samples.push([Number(v[`s${i}`]), Number(v[`r${i}`])])
+      return sendDirectFilletStations(samples)
+    },
+  },
+  chamfer: {
+    id: 'chamfer',
+    title: 'Chamfer',
+    command: 'model.chamfer',
+    fields: [{ key: 'distance', label: 'Distance', kind: 'length', initial: 1 }],
+    main: 'distance',
+    ...edgeTool,
+    commit: (v) => sendDirectChamfer(Number(v.distance)),
+    anchor: edgeMiddle,
+  },
+  shell: {
+    id: 'shell',
+    title: 'Shell',
+    command: 'model.shell',
+    fields: [{ key: 'thickness', label: 'Thickness', kind: 'length', initial: 1 }],
+    needs: onePart,
+    commit: (v) => sendDirectShell(Number(v.thickness)),
+  },
   extrude: {
     id: 'extrude',
     title: 'Extrude',
@@ -72,7 +219,8 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     anchor: (v) => {
       const t = useExtrudeStore.getState().target
       if (!t) return null
-      const d = signed(v)
+      const s = signed(v)
+      const d = Number.isFinite(s) ? s : 0
       return [t.origin[0] + t.axis[0] * d, t.origin[1] + t.axis[1] * d, t.origin[2] + t.axis[2] * d]
     },
     onOpen: () => useSceneStore.getState().setSelectionMode('face'),
@@ -136,7 +284,7 @@ export function schedulePreview(): void {
   const store = useToolStore.getState()
   const def = store.id ? TOOLS[store.id] : null
   if (!def?.preview) return
-  const read = readValues(def.fields, store.texts)
+  const read = readValues(fieldsOf(def, store.texts), store.texts)
   if (!('values' in read) || def.needs() !== null) {
     store.setPreview(null)
     store.setStatus('idle')
@@ -166,8 +314,9 @@ export function schedulePreview(): void {
  *  some, e.g. the distance a drag already set). */
 export function openTool(id: ToolId, texts: Record<string, string> = {}): void {
   stopPreview()
+  closeTool()
   const def = TOOLS[id]
-  const initial = Object.fromEntries(def.fields.map((f) => [f.key, String(f.initial)]))
+  const initial = Object.fromEntries(fieldsOf(def, texts).map((f) => [f.key, String(f.initial)]))
   useToolStore.getState().start(id, { ...initial, ...texts })
   def.onOpen?.()
   schedulePreview()
@@ -181,6 +330,8 @@ export function setToolText(key: string, text: string): void {
 
 export function closeTool(): void {
   stopPreview()
+  const id = useToolStore.getState().id
+  if (id) TOOLS[id].onClose?.()
   useToolStore.getState().end()
 }
 
@@ -191,7 +342,7 @@ export function commitBlocker(): string | null {
   const def = TOOLS[s.id]
   const needs = def.needs()
   if (needs) return needs
-  const read = readValues(def.fields, s.texts)
+  const read = readValues(fieldsOf(def, s.texts), s.texts)
   if (!('values' in read)) return read.reason
   if (s.status === 'committing') return 'Applying…'
   return null
@@ -203,7 +354,7 @@ export async function commitTool(): Promise<void> {
   const s = useToolStore.getState()
   if (!s.id || commitBlocker() !== null) return
   const def = TOOLS[s.id]
-  const read = readValues(def.fields, s.texts)
+  const read = readValues(fieldsOf(def, s.texts), s.texts)
   if (!('values' in read)) return
   const epoch = s.epoch
   stopPreview()

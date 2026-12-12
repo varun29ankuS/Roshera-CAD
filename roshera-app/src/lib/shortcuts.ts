@@ -14,7 +14,7 @@
  */
 
 import { useEffect } from 'react'
-import { commandForKey } from '@/lib/commands/core'
+import { availability, commandForKey } from '@/lib/commands/core'
 import { CATALOG } from '@/lib/commands/catalog'
 import { appState, runCommand } from '@/lib/commands/app'
 import { isTypingTarget } from '@/lib/typing-target'
@@ -25,6 +25,7 @@ export function useKeyboardShortcuts() {
       const command = commandForKey(CATALOG, appState().context, e)
       if (!command) return
       if (!command.whileTyping && isTypingTarget(e.target as HTMLElement)) return
+      if (command.quiet && availability(command, appState()) !== null) return
       e.preventDefault()
       void runCommand(command.id)
     }
