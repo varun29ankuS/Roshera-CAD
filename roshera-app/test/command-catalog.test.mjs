@@ -108,3 +108,52 @@ test('undo, export and import each exist once', () => {
   assert.deepEqual(where(/exportSceneAs\(/), ['lib/commands/app.ts', 'lib/export-api.ts'], 'one export')
   assert.deepEqual(where(/dispatchEvent\(new (Custom)?Event\('roshera:open-step-import'/), ['lib/commands/app.ts'], 'one import')
 })
+
+// ── Slice 2a: the model tools are registry commands ────────────────────
+
+test('a tool that acts at once says what it needs before it is clicked', () => {
+  const at = (o) => ({ context: 'part', selectedParts: 0, parts: 3, facesPicked: 0, ...o })
+  const entry = (id) => CATALOG.find((c) => c.id === id)
+  // They used to check after the click and post a Blackboard line.
+  assert.equal(availability(entry('boolean.union'), at({ selectedParts: 1 })), 'Select two parts (Shift-click the second)')
+  assert.equal(availability(entry('boolean.union'), at({ selectedParts: 2 })), null)
+  assert.match(availability(entry('inspect.measure'), at({ facesPicked: 1 })), /^Pick two faces/)
+  assert.equal(availability(entry('inspect.measure'), at({ facesPicked: 2 })), null)
+  assert.equal(availability(entry('inspect.mass'), at({ selectedParts: 0 })), 'Select one part')
+  assert.match(availability(entry('inspect.interference'), at({ selectedParts: 1 })), /two or more parts/)
+  // A tool panel asks for its own picks and applies only when they are made:
+  // opening it needs nothing selected.
+  for (const id of ['model.fillet', 'model.fillet-variable', 'model.chamfer', 'model.shell', 'model.extrude']) {
+    assert.equal(availability(entry(id), at({})), null, id)
+  }
+})
+
+test('M measures in the part (the old rail printed it; nothing bound it)', () => {
+  assert.equal(shortcutOf('inspect.measure'), 'M')
+})
+
+test('the old rail runs the registry: no action of its own, no second copy of a tool', () => {
+  const rail = read('components', 'layout', 'ToolBar.tsx')
+  // Every item's action (the `ToolItem` type's `action: () => void` is not one).
+  const actions = (rail.match(/action: \(\) => [^\n]+/g) ?? []).filter((a) => a.trim() !== 'action: () => void')
+  assert.ok(actions.length > 20)
+  for (const a of actions) assert.match(a, /runCommand\(['`]/, a)
+  assert.doesNotMatch(rail, /sendDirect\w+\(/)
+  assert.doesNotMatch(rail, /<ModifyDialog\b/, 'one modify panel, mounted for the app')
+})
+
+test('a refused create is reported, never re-asked of a language model', () => {
+  const actions = read('lib', 'model-actions.ts')
+  assert.doesNotMatch(actions, /processBlackboardMessage/)
+  assert.match(actions, /Could not create the \$\{shapeType\}/)
+})
+
+test('the modify tool panel is mounted once, inside the viewport slots it shows in', () => {
+  // Mounted outside them it rendered nothing: Fillet switched to edge picking
+  // with no panel on screen (seen live 2026-12-12).
+  const app = read('App.tsx')
+  const host = app.indexOf('<ModifyDialogHost />')
+  assert.ok(host > app.indexOf('<OverlaySlotsContext.Provider value={slots}>'), 'after the slots open')
+  assert.ok(host < app.indexOf('</OverlaySlotsContext.Provider>'), 'before they close')
+  assert.equal(app.split('<ModifyDialogHost />').length - 1, 1, 'once')
+})

@@ -1,3 +1,4 @@
+import { ModifyDialogHost } from '@/components/commands/ModifyDialogHost'
 import { useEffect, useState, useCallback, type CSSProperties } from 'react'
 import { TopBar } from '@/components/layout/TopBar'
 import { AgentShowBar } from '@/components/layout/AgentShowBar'
@@ -263,6 +264,9 @@ export function App() {
           {/* The slots' provider wraps the tool rail too: its dialogs (fillet,
               chamfer, shell) go in the viewport's top slot. */}
           <OverlaySlotsContext.Provider value={slots}>
+            {/* The modify tool panel (fillet, chamfer, shell) shows in the
+                viewport's left slot, so it mounts inside the slots. */}
+            <ModifyDialogHost />
             {/* DFM keeps the model and its history but not the modelling
                 tools: it is a check on the part, run on its own. */}
             {!checkWorkspace && <ToolBar />}

@@ -8,7 +8,21 @@
 import { invalidate } from '@react-three/fiber'
 import * as THREE from 'three'
 import { availability, type Context } from '@/lib/commands/core'
-import { CATALOG, EXPORTS, PICKS, VIEWS, type AppState, type CatalogEntry, type CommandId } from '@/lib/commands/catalog'
+import { CATALOG, EXPORTS, PICKS, PRIMITIVES, VIEWS, type AppState, type CatalogEntry, type CommandId } from '@/lib/commands/catalog'
+import {
+  sendDirectBoolean,
+  sendDirectCircularPattern,
+  sendDirectGeometry,
+  sendDirectInterference,
+  sendDirectLinearPattern,
+  sendDirectMassProperties,
+  sendDirectMeasureDistance,
+  sendDirectMeasureFaces,
+  sendDirectMirror,
+  toggleSectionViewWithFeedback,
+} from '@/lib/model-actions'
+import { useExtrudeStore } from '@/stores/extrude-store'
+import { useModifyDialogStore } from '@/stores/modify-dialog-store'
 import { timelineAction } from '@/lib/history'
 import { exportSceneAs } from '@/lib/export-api'
 import { newDocument } from '@/lib/documents-api'
@@ -33,7 +47,12 @@ export function appState(): AppState {
   const scene = useSceneStore.getState()
   const sketching = useSketchBench.getState().sketchId !== null || scene.sketch.active
   const context: Context = sketching ? 'sketch' : (useDocModeStore.getState().mode ?? 'part')
-  return { context, selectedParts: scene.selectedIds.size, parts: scene.objectOrder.length }
+  return {
+    context,
+    selectedParts: scene.selectedIds.size,
+    parts: scene.objectOrder.length,
+    facesPicked: scene.subElementSelections.filter((s) => s.type === 'face').length,
+  }
 }
 
 /** Export the selected parts, or every part when none is selected (what the
@@ -83,6 +102,22 @@ function focusSelected(): void {
 
 const scene = () => useSceneStore.getState()
 
+/** Move and rotate act on parts: the pick mode goes to Part with them. */
+function transformTool(tool: 'select' | 'translate' | 'rotate'): void {
+  if (scene().selectionMode !== 'object') scene().setSelectionMode('object')
+  scene().setActiveTool(tool)
+}
+
+/** The size each primitive is made at (mm); the agent and the tool panel
+ *  give their own. */
+const PRIMITIVE_SIZE: Record<(typeof PRIMITIVES)[number][0], Record<string, number>> = {
+  box: { width: 10, height: 10, depth: 10 },
+  cylinder: { radius: 5, height: 10 },
+  sphere: { radius: 5 },
+  cone: { radius: 5, height: 10 },
+  torus: { major_radius: 8, minor_radius: 2 },
+}
+
 const RUNS: Record<CommandId, Run> = {
   'palette.open': () => useCommandPaletteStore.getState().toggle(),
   ...(Object.fromEntries(WORKSPACES.map((w) => [`workspace.${w.id}`, () => useDocModeStore.getState().setMode(w.id)])) as Record<`workspace.${(typeof WORKSPACES)[number]['id']}`, Run>),
@@ -119,11 +154,37 @@ const RUNS: Record<CommandId, Run> = {
 
   ...(Object.fromEntries(PICKS.map(([mode, label]) => [`pick.${label.toLowerCase()}`, () => scene().setSelectionMode(mode)])) as Record<`pick.${Lowercase<(typeof PICKS)[number][1]>}`, Run>),
 
-  'tool.select': () => scene().setActiveTool('select'),
-  'tool.move': () => scene().setActiveTool('translate'),
-  'tool.rotate': () => scene().setActiveTool('rotate'),
+  'tool.select': () => transformTool('select'),
+  'tool.move': () => transformTool('translate'),
+  'tool.rotate': () => transformTool('rotate'),
   'tool.transform-space': () => scene().setTransformSpace(scene().transformSpace === 'world' ? 'local' : 'world'),
   'sketch.new': () => useSketchBench.getState().open('xy'),
+  'model.extrude': () => {
+    scene().setSelectionMode('face')
+    useExtrudeStore.getState().setOpen(true)
+  },
+  ...(Object.fromEntries(PRIMITIVES.map(([kind]) => [`create.${kind}`, () => sendDirectGeometry(kind, PRIMITIVE_SIZE[kind])])) as Record<`create.${(typeof PRIMITIVES)[number][0]}`, Run>),
+  'model.fillet': () => useModifyDialogStore.getState().open('fillet'),
+  'model.fillet-variable': () => useModifyDialogStore.getState().open('fillet-variable'),
+  'model.fillet-linear': () => useModifyDialogStore.getState().open('fillet-linear'),
+  'model.fillet-stations': () => useModifyDialogStore.getState().open('fillet-stations'),
+  'model.chamfer': () => useModifyDialogStore.getState().open('chamfer'),
+  'model.shell': () => useModifyDialogStore.getState().open('shell'),
+  'boolean.union': () => sendDirectBoolean('union'),
+  'boolean.subtract': () => sendDirectBoolean('difference'),
+  'boolean.intersect': () => sendDirectBoolean('intersection'),
+  'pattern.circular': () => sendDirectCircularPattern('z', 6),
+  'pattern.linear': () => sendDirectLinearPattern('x', 15, 3),
+  'pattern.mirror': () => sendDirectMirror('xy'),
+  'inspect.measure': () => sendDirectMeasureFaces(),
+  'inspect.section': () => toggleSectionViewWithFeedback(),
+  'inspect.dimensions': () => {
+    const [id] = Array.from(scene().selectedIds)
+    if (id) scene().toggleDimensions(id)
+  },
+  'inspect.distance': () => sendDirectMeasureDistance(),
+  'inspect.mass': () => sendDirectMassProperties(),
+  'inspect.interference': () => sendDirectInterference(),
 
   'help.getting-started': () => openGuide(),
   'theme.toggle': () => useThemeStore.getState().toggleTheme(),

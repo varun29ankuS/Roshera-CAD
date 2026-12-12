@@ -25,6 +25,8 @@ export interface AppState extends CommandState {
   selectedParts: number
   /** Parts in the document. */
   parts: number
+  /** Faces picked (Face pick mode). */
+  facesPicked: number
 }
 
 /** Everywhere: every workspace and the sketch. */
@@ -56,6 +58,15 @@ export const PICKS = [
 
 export const EXPORTS = ['STEP', 'STL', 'OBJ', 'ROS'] as const
 
+/** The primitives Create makes, with the size it makes them (mm). */
+export const PRIMITIVES = [
+  ['box', 'Box'],
+  ['cylinder', 'Cylinder'],
+  ['sphere', 'Sphere'],
+  ['cone', 'Cone'],
+  ['torus', 'Torus'],
+] as const
+
 /** Every command id. */
 export type CommandId =
   | 'palette.open'
@@ -79,6 +90,26 @@ export type CommandId =
   | 'tool.rotate'
   | 'tool.transform-space'
   | 'sketch.new'
+  | 'model.extrude'
+  | 'model.fillet'
+  | 'model.fillet-variable'
+  | 'model.fillet-linear'
+  | 'model.fillet-stations'
+  | 'model.chamfer'
+  | 'model.shell'
+  | 'boolean.union'
+  | 'boolean.subtract'
+  | 'boolean.intersect'
+  | 'pattern.circular'
+  | 'pattern.linear'
+  | 'pattern.mirror'
+  | `create.${(typeof PRIMITIVES)[number][0]}`
+  | 'inspect.measure'
+  | 'inspect.section'
+  | 'inspect.dimensions'
+  | 'inspect.distance'
+  | 'inspect.mass'
+  | 'inspect.interference'
   | 'help.getting-started'
   | 'theme.toggle'
 
@@ -88,6 +119,11 @@ export interface CatalogEntry extends CommandDef<AppState> {
 
 const needsSelection = (s: AppState) => (s.selectedParts === 0 ? 'Select a part first' : null)
 const needsParts = (s: AppState) => (s.parts === 0 ? 'This document has no parts yet' : null)
+const onePart = (s: AppState) => (s.selectedParts !== 1 ? 'Select one part' : null)
+const twoParts = (s: AppState) => (s.selectedParts !== 2 ? 'Select two parts (Shift-click the second)' : null)
+const twoOrMoreParts = (s: AppState) => (s.selectedParts < 2 ? 'Select two or more parts (Shift-click)' : null)
+const twoFaces = (s: AppState) => (s.facesPicked !== 2 ? 'Pick two faces (Face pick mode, 2; Shift-click the second)' : null)
+const PART: readonly Context[] = ['part']
 
 export const CATALOG: readonly CatalogEntry[] = [
   { id: 'palette.open', label: 'Search commands', group: 'Help', where: EVERYWHERE, shortcuts: ['Ctrl+K'], whileTyping: true, keywords: ['commands', 'find', 'search'] },
@@ -121,6 +157,32 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'tool.rotate', label: 'Rotate', group: 'Tools', where: SCENE, shortcuts: ['R'] },
   { id: 'tool.transform-space', label: 'Move and rotate in world or local axes', group: 'Tools', where: SCENE, shortcuts: ['X'], keywords: ['world', 'local', 'space'] },
   { id: 'sketch.new', label: 'New sketch', group: 'Sketch', where: ['part'], shortcuts: ['K'], keywords: ['draw', 'profile'] },
+
+  { id: 'model.extrude', label: 'Extrude', group: 'Create', where: PART, keywords: ['pull', 'push', 'face', 'boss', 'cut'] },
+  ...PRIMITIVES.map(([kind, name]): CatalogEntry => ({ id: `create.${kind}`, label: name, group: 'Create', where: PART, keywords: ['primitive', 'create', kind] })),
+
+  // Fillet, chamfer and shell open their tool panel, which asks for the
+  // edges (or the part) itself and applies only when they are picked.
+  { id: 'model.fillet', label: 'Fillet', group: 'Modify', where: PART, keywords: ['round', 'blend', 'edge'] },
+  { id: 'model.fillet-variable', label: 'Fillet with a radius per edge', group: 'Modify', where: PART, keywords: ['fillet', 'variable'] },
+  { id: 'model.fillet-linear', label: 'Fillet from one radius to another', group: 'Modify', where: PART, keywords: ['fillet', 'variable', 'taper'] },
+  { id: 'model.fillet-stations', label: 'Fillet with radii along the edge', group: 'Modify', where: PART, keywords: ['fillet', 'variable', 'stations'] },
+  { id: 'model.chamfer', label: 'Chamfer', group: 'Modify', where: PART, keywords: ['bevel', 'edge'] },
+  { id: 'model.shell', label: 'Shell', group: 'Modify', where: PART, keywords: ['hollow', 'wall', 'thickness'] },
+  { id: 'boolean.union', label: 'Union', group: 'Modify', where: PART, keywords: ['boolean', 'join', 'combine', 'add'], available: twoParts },
+  { id: 'boolean.subtract', label: 'Subtract', group: 'Modify', where: PART, keywords: ['boolean', 'cut', 'difference'], available: twoParts },
+  { id: 'boolean.intersect', label: 'Intersect', group: 'Modify', where: PART, keywords: ['boolean', 'common'], available: twoParts },
+
+  { id: 'pattern.circular', label: 'Circular pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'polar', 'array'], available: onePart },
+  { id: 'pattern.linear', label: 'Linear pattern', group: 'Arrange', where: PART, keywords: ['pattern', 'array', 'rectangular'], available: onePart },
+  { id: 'pattern.mirror', label: 'Mirror', group: 'Arrange', where: PART, keywords: ['symmetry', 'reflect'], available: onePart },
+
+  { id: 'inspect.measure', label: 'Measure between two faces', group: 'Inspect', where: PART, shortcuts: ['M'], keywords: ['distance', 'angle', 'gap'], available: twoFaces },
+  { id: 'inspect.section', label: 'Section view', group: 'Inspect', where: PART, keywords: ['cut', 'clip', 'cross section'] },
+  { id: 'inspect.dimensions', label: 'Show or hide the part\'s dimensions', group: 'Inspect', where: PART, keywords: ['dimensions', 'sizes'], available: onePart },
+  { id: 'inspect.distance', label: 'Distance between two parts', group: 'Inspect', where: PART, keywords: ['measure', 'gap', 'bounds'], available: twoParts },
+  { id: 'inspect.mass', label: 'Mass properties', group: 'Inspect', where: PART, keywords: ['volume', 'mass', 'centre of mass', 'inertia'], available: onePart },
+  { id: 'inspect.interference', label: 'Interference', group: 'Inspect', where: PART, keywords: ['clash', 'overlap', 'collision'], available: twoOrMoreParts },
 
   { id: 'help.getting-started', label: 'Getting started', group: 'Help', where: EVERYWHERE, keywords: ['help', 'guide', 'tour', 'how'] },
   { id: 'theme.toggle', label: 'Switch light or dark theme', group: 'Appearance', where: EVERYWHERE, keywords: ['dark', 'light', 'theme', 'colors'] },
