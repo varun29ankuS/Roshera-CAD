@@ -780,6 +780,7 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use timeline_engine::recorder_bridge::ACTION_OVERRIDE;
 
     /// M3 (2026-08-15 closeout residual) — THE unit pin the review named as
     /// both the higher-value and the cheaper fix. `router_integration_tests
@@ -911,6 +912,9 @@ mod tests {
         kind: String,
         ack_unsound: Option<bool>,
         under_swap_guard: bool,
+        /// The request's action as the live recorder sees it at forward
+        /// time (one request = one undo step).
+        action: Option<uuid::Uuid>,
     }
 
     #[derive(Debug, Default)]
@@ -947,6 +951,7 @@ mod tests {
                     kind: operation.kind,
                     ack_unsound: ACK_UNSOUND_OVERRIDE.try_with(|v| *v).ok(),
                     under_swap_guard,
+                    action: ACTION_OVERRIDE.try_with(|a| *a).ok(),
                 });
             Ok(())
         }
@@ -1064,27 +1069,36 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_swapped_op_forwards_its_record_once_under_the_guard_with_its_facets() {
         let (handle, capture) = live_model_with_capture();
-        let result = bounded_model_op(
-            Arc::clone(&handle),
-            OpClass::Boolean,
-            tight(Duration::from_secs(60)),
-            vec![1, 2],
-            no_gate(),
-            move |model| {
-                ACK_UNSOUND_OVERRIDE.sync_scope(true, || {
-                    model.record_operation(RecordedOperation::new("swapped_boolean"))
-                });
-                // A rolled-back inner scope must not reach the timeline.
-                if let Some(rec) = model.recorder.clone() {
-                    rec.begin_pending();
-                    model.record_operation(RecordedOperation::new("rolled_back_inner"));
-                    rec.abort_pending();
-                }
-                Ok(())
-            },
-            |_| {},
-        )
-        .await;
+        // The request's action reaches the live recorder with the op's
+        // records: they are forwarded from the request task, inside its
+        // action, so a boolean undoes as one step with the rest of its
+        // request.
+        let action = uuid::Uuid::new_v4();
+        let result = ACTION_OVERRIDE
+            .scope(
+                action,
+                bounded_model_op(
+                    Arc::clone(&handle),
+                    OpClass::Boolean,
+                    tight(Duration::from_secs(60)),
+                    vec![1, 2],
+                    no_gate(),
+                    move |model| {
+                        ACK_UNSOUND_OVERRIDE.sync_scope(true, || {
+                            model.record_operation(RecordedOperation::new("swapped_boolean"))
+                        });
+                        // A rolled-back inner scope must not reach the timeline.
+                        if let Some(rec) = model.recorder.clone() {
+                            rec.begin_pending();
+                            model.record_operation(RecordedOperation::new("rolled_back_inner"));
+                            rec.abort_pending();
+                        }
+                        Ok(())
+                    },
+                    |_| {},
+                ),
+            )
+            .await;
         assert!(result.is_ok(), "the op must swap; got {result:?}");
         assert_eq!(
             capture.seen(),
@@ -1092,6 +1106,7 @@ mod tests {
                 kind: "swapped_boolean".to_string(),
                 ack_unsound: Some(true),
                 under_swap_guard: true,
+                action: Some(action),
             }],
             "exactly the committed record, forwarded under the swap guard, facet intact"
         );

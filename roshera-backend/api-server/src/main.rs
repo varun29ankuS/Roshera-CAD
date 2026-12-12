@@ -12441,8 +12441,13 @@ async fn agent_origin_layer(
     } else {
         geometry_engine::operations::recorder::Origin::Rest
     };
+    // One request is one action: every step it records undoes together.
     timeline_engine::recorder_bridge::ORIGIN_OVERRIDE
-        .scope(origin, next.run(request))
+        .scope(
+            origin,
+            timeline_engine::recorder_bridge::ACTION_OVERRIDE
+                .scope(uuid::Uuid::new_v4(), next.run(request)),
+        )
         .await
 }
 

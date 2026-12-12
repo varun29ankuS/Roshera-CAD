@@ -1814,24 +1814,36 @@ impl Timeline {
             )));
         }
         let target_key = sorted_keys[kth];
+
+        // Move the session pointer back over the whole ACTION the undone
+        // step belongs to (one request -- a box's create and placement), so
+        // one click is one undo. A step with no action moves alone. Replay
+        // rebuilds the live model from the first `new_index` events of the
+        // branch (sorted by sequence_number).
+        let action = self.action_of_key(&position.branch_id, target_key);
+        let mut new_index = kth;
+        while action.is_some()
+            && new_index > 0
+            && self.action_of_key(&position.branch_id, sorted_keys[new_index - 1]) == action
+        {
+            new_index -= 1;
+        }
+        // The action's FIRST step names what was undone (a box's create, not
+        // its placement), as redo names the first step it brings back.
+        let first_key = sorted_keys[new_index];
         let event_id = {
             let branch_events = self
                 .branch_events
                 .get(&position.branch_id)
                 .ok_or(TimelineError::BranchNotFound(position.branch_id))?;
-            branch_events.get(&target_key).map(|r| *r).ok_or_else(|| {
+            branch_events.get(&first_key).map(|r| *r).ok_or_else(|| {
                 TimelineError::Internal(format!(
                     "branch {} lost event at key {} between key-snapshot and lookup",
-                    position.branch_id, target_key
+                    position.branch_id, first_key
                 ))
             })?
         };
-
-        // Move the session pointer one count back. Replay rebuilds the
-        // live model from the first `event_index - 1` events of the
-        // branch (sorted by sequence_number), excluding the just-undone
-        // event.
-        self.update_session_position(session, position.branch_id, position.event_index - 1)?;
+        self.update_session_position(session, position.branch_id, new_index as EventIndex)?;
 
         Ok(event_id)
     }
@@ -1876,9 +1888,36 @@ impl Timeline {
             })?
         };
 
-        self.update_session_position(session, position.branch_id, position.event_index + 1)?;
+        // Forward over the whole action the next step belongs to (see
+        // `undo`); a step with no action moves alone.
+        let action = self.action_of_key(&position.branch_id, target_key);
+        let mut new_index = next_kth + 1;
+        while action.is_some()
+            && new_index < sorted_keys.len()
+            && self.action_of_key(&position.branch_id, sorted_keys[new_index]) == action
+        {
+            new_index += 1;
+        }
+        self.update_session_position(session, position.branch_id, new_index as EventIndex)?;
 
         Ok(next_event_id)
+    }
+
+    /// The action (`roshera.action`) of the step at `key` on `branch`:
+    /// `None` for a step recorded before actions were stamped, or one with
+    /// no request behind it.
+    fn action_of_key(&self, branch: &BranchId, key: EventIndex) -> Option<uuid::Uuid> {
+        let event_id = *self.branch_events.get(branch)?.get(&key)?;
+        let event = self.events.get(&event_id)?;
+        let Operation::Generic { parameters, .. } = &event.operation else {
+            return None;
+        };
+        let raw = parameters
+            .get("facets")?
+            .get(geometry_engine::operations::recorder::ActionFacet::NAME)?;
+        serde_json::from_value::<geometry_engine::operations::recorder::ActionFacet>(raw.clone())
+            .ok()
+            .map(|facet| facet.id)
     }
 
     /// Sorted snapshot of a branch's `branch_events` keys.
@@ -3505,6 +3544,61 @@ mod tests {
             .await
             .expect_err("unknown session must error");
         assert!(matches!(err, TimelineError::SessionNotFound));
+    }
+
+    /// One click is one undo: every step one action recorded (a box is its
+    /// create and its placement, one request) is undone and redone
+    /// together. A step with no action (recorded before actions were
+    /// stamped) still moves one at a time. Before (2026-12-11) undo moved one
+    /// STEP, so a box took two Ctrl+Z and visibly jumped back to its
+    /// unplaced position in between, while the history strip showed it as
+    /// one card.
+    ///
+    /// Mutation: step one event regardless of action -> RED.
+    #[tokio::test]
+    async fn undo_and_redo_step_over_one_whole_action() {
+        let timeline = Timeline::new(TimelineConfig::default());
+        let op = |action: Option<&str>| {
+            let mut parameters = serde_json::json!({ "params": {} });
+            if let Some(a) = action {
+                parameters["facets"] = serde_json::json!({ "roshera.action": { "id": a } });
+            }
+            Operation::Generic {
+                command_type: "create_box_3d".to_string(),
+                parameters,
+            }
+        };
+        let a = "6f1c7f8e-0000-4000-8000-00000000000a";
+        let b = "6f1c7f8e-0000-4000-8000-00000000000b";
+        let mut ids = Vec::new();
+        for action in [Some(a), Some(b), Some(b), None] {
+            ids.push(
+                timeline
+                    .add_operation(op(action), Author::System, BranchId::main())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let session_uuid = uuid::Uuid::new_v4();
+        timeline
+            .update_session_position(
+                SessionId::new(session_uuid.to_string()),
+                BranchId::main(),
+                4,
+            )
+            .unwrap();
+        let at = |t: &Timeline| t.get_session_position(session_uuid).unwrap().event_index;
+
+        timeline.undo(session_uuid).await.unwrap();
+        assert_eq!(at(&timeline), 3, "an untagged step undoes alone");
+        let undone = timeline.undo(session_uuid).await.unwrap();
+        assert_eq!(at(&timeline), 1, "both steps of action b undo together");
+        assert_eq!(undone, ids[1], "undo names the action's first step");
+        let redone = timeline.redo(session_uuid).await.unwrap();
+        assert_eq!(at(&timeline), 3, "and redo together");
+        assert_eq!(redone, ids[1], "redo names the same first step");
+        timeline.redo(session_uuid).await.unwrap();
+        assert_eq!(at(&timeline), 4);
     }
 
     /// `undo` then `redo` returns the session pointer to its original

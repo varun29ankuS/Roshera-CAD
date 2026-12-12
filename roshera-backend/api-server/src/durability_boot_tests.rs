@@ -5572,10 +5572,13 @@ async fn a_discard_that_never_reached_the_store_cannot_hide_later_operations() {
             .any(|k| k.contains("cylinder")),
         "a later head write must not bring the discarded cylinder back"
     );
+    // That undo took off the whole 4-cube (its create and its placement are
+    // one action, and the action survives a restart): the cube alone, and
+    // no cylinder either.
     assert_eq!(
         rounded_volumes(&state3).await,
-        vec![64.0, 1000.0],
-        "no cylinder after the next restart either"
+        vec![1000.0],
+        "no cylinder after the next restart either, and the 4-cube undone whole"
     );
 }
 

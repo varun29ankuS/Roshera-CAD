@@ -453,9 +453,10 @@ pub enum TimelineUpdate {
     BranchSwitched {
         from: String,
         to: String,
-        /// What the switch did to the live model — always
-        /// `crate::branches::LIVE_MODEL_REBUILT` (`"rebuilt"`): the live
-        /// model was rebuilt from `to`'s history and recording moved.
+        /// What the switch did to the live model:
+        /// `crate::branches::LIVE_MODEL_REBUILT` (`"rebuilt"`, from `to`'s
+        /// history) or `crate::branches::LIVE_MODEL_UNCHANGED`
+        /// (`"unchanged"`, already on `to`).
         live_model: String,
     },
 }

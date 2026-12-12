@@ -1522,7 +1522,7 @@ pub async fn switch_branch(
         "success": true,
         "branch_id": branch_id,
         "previous_branch_id": switched.from.to_string(),
-        "live_model": crate::branches::LIVE_MODEL_REBUILT,
+        "live_model": switched.live_model,
     })))
 }
 
@@ -6199,6 +6199,11 @@ pub async fn replay_events(
 /// this fix exists to close.
 pub struct UndoRedoOutcome {
     pub event_id: EventId,
+    /// Every step the undo/redo moved over, in sequence order: one action
+    /// (a box's create and placement) is one undo, so there can be several.
+    /// A caller that tracks steps (the agent's program rollback) counts
+    /// these, not one per undo.
+    pub event_ids: Vec<EventId>,
     pub entities_affected: Vec<String>,
     pub operation_type: String,
     pub model_reconciled: bool,
@@ -6449,6 +6454,25 @@ async fn finish_undo_redo(
         (affected, operation_kind(&event.operation))
     };
 
+    // The steps between the position before and after: what this undo/redo
+    // moved over (a whole action).
+    let event_ids: Vec<EventId> = {
+        let timeline = state.timeline.read().await;
+        let after = timeline
+            .get_session_position(session_uuid)
+            .map(|p| p.event_index)
+            .unwrap_or(before.1);
+        let (lo, hi) = (before.1.min(after) as usize, before.1.max(after) as usize);
+        let mut events = timeline
+            .get_branch_events(&before.0, None, None)
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.sequence_number);
+        events
+            .get(lo..hi)
+            .map(|moved| moved.iter().map(|e| e.id).collect())
+            .unwrap_or_default()
+    };
+
     // Reconcile the live BRepModel with the new timeline position and make
     // that position the document's applied head — both, or neither
     // (`replay_undo_redo`). On any refusal the head never moved, so the
@@ -6533,6 +6557,7 @@ async fn finish_undo_redo(
 
     Ok(UndoRedoOutcome {
         event_id,
+        event_ids,
         entities_affected,
         operation_type: operation_type_str,
         model_reconciled: true,
@@ -6569,6 +6594,7 @@ pub async fn undo_operation(
             "success": true,
             "message": "Undo operation completed successfully",
             "event_id": outcome.event_id.to_string(),
+            "event_ids": outcome.event_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "entities_affected": outcome.entities_affected,
             "operation_type": outcome.operation_type,
             "model_reconciled": outcome.model_reconciled,
@@ -7015,6 +7041,7 @@ pub async fn redo_operation(
             "success": true,
             "message": "Redo operation completed successfully",
             "event_id": outcome.event_id.to_string(),
+            "event_ids": outcome.event_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "entities_affected": outcome.entities_affected,
             "operation_type": outcome.operation_type,
             "model_reconciled": outcome.model_reconciled,

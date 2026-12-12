@@ -14,14 +14,17 @@
  *             {branch}?start=` pages each one). Sequence numbers are burned
  *             globally and monotonically (timeline-engine `append_internal`),
  *             so every event the program records has a higher one.
- *   rollback  after the failure: the events above the baseline, then one
- *             `POST /api/timeline/undo` per event. Each undo steps the
- *             document's applied head back one event and re-derives the live
- *             model (handlers/timeline.rs `perform_undo`); the undone events
- *             stay as a redo tail that the next new operation discards.
+ *   rollback  after the failure: the events above the baseline, then
+ *             `POST /api/timeline/undo` until they are all undone. Each undo
+ *             steps the document's applied head back over one ACTION (every
+ *             step one request recorded -- a box's create and placement) and
+ *             re-derives the live model (handlers/timeline.rs `perform_undo`);
+ *             its answer lists the steps in `event_ids` (one `event_id` from a
+ *             server before actions). The undone events stay as a redo tail
+ *             that the next new operation discards.
  *
- * WHAT IS CHECKED, NOT ASSUMED. Each undo names the event it stepped over; it
- * must be one of the program's. A foreign one (another client recorded during
+ * WHAT IS CHECKED, NOT ASSUMED. Each undo names the events it stepped over;
+ * every one must be the program's. A foreign one (another client recorded during
  * the program) is put back with one redo and the rollback stops there. An
  * undo the server refuses (a replay boundary, history moved, the rate
  * limiter) stops it too. Either way the report says how many were undone and
@@ -188,8 +191,15 @@ export async function rollbackSince(baseline: TimelineBaseline): Promise<Rollbac
       const said = typeof r?.message === "string" ? r.message : JSON.stringify(r);
       return stopped(`the server refused the undo: ${said}`);
     }
-    const mine = found.get(r.event_id);
-    if (!mine) {
+    // One undo takes off one ACTION -- every step one request recorded (a
+    // box's create and placement) -- and lists them all in `event_ids`. A
+    // server from before actions names one step in `event_id`.
+    const moved: string[] =
+      Array.isArray(r.event_ids) && r.event_ids.length > 0 && r.event_ids.every((id: unknown) => typeof id === "string")
+        ? r.event_ids
+        : [r.event_id];
+    const foreign = moved.find((id) => !found.has(id));
+    if (foreign !== undefined) {
       // Stepped over an event the program did not record: put it back.
       let back: string;
       try {
@@ -199,12 +209,18 @@ export async function rollbackSince(baseline: TimelineBaseline): Promise<Rollbac
         back = `its redo failed: ${why(e)}`;
       }
       return stopped(
-        `the next undo stepped over event ${r.event_id}, which the program did not record ` +
+        `the next undo stepped over event ${foreign}, which the program did not record ` +
           `(another client recorded it meanwhile); ${back}`,
       );
     }
-    found.delete(r.event_id);
-    undone.push(mine);
+    // Newest first, as the report lists them.
+    for (const id of [...moved].reverse()) {
+      const mine = found.get(id);
+      if (mine) {
+        found.delete(id);
+        undone.push(mine);
+      }
+    }
   }
   return { complete: true, events_found: total, events_undone: undone.length, undone, remaining: [] };
 

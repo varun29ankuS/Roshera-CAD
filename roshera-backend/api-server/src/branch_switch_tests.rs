@@ -443,6 +443,33 @@ async fn every_switch_route_rebuilds_the_model_the_target_branch_describes() {
     }
 }
 
+/// Switching to the branch the model is already on changes nothing and
+/// rebuilds nothing (`live_model: "unchanged"`), through every route. It
+/// rebuilt the whole model -- minutes on a long history -- for no change
+/// (live check 2026-12-11).
+///
+/// Mutation: rebuild even when the branch is the same -> RED.
+#[tokio::test]
+async fn switching_to_the_branch_already_on_rebuilds_nothing() {
+    for route in ROUTES {
+        let state = fresh_state().await;
+        let (addr, server) = serve(state.clone()).await;
+        create_cube(&state, 10.0).await;
+        let ack = switch_via(&state, addr, route, BranchId::main())
+            .await
+            .unwrap_or_else(|e| panic!("{route:?}: a switch to main on main answers; {e:?}"));
+        assert_eq!(
+            ack["live_model"], "unchanged",
+            "{route:?}: nothing to rebuild; ack = {ack}"
+        );
+        assert!(
+            same_volumes(&live_volumes(&state).await, &[CUBE]),
+            "{route:?}"
+        );
+        server.abort();
+    }
+}
+
 /// Every route refuses a branch that can take no events (merged), typed,
 /// and moves nothing — the timeline route used to answer success on it.
 #[tokio::test]
@@ -586,9 +613,9 @@ async fn an_undo_across_another_branchs_steps_replays_the_face_pull_exactly() {
     settle(&state).await;
     let session = crate::handlers::timeline::live_session_id(&BranchId::main());
 
-    // A cube records two ops (create, place): two undos step it back, each
-    // replaying main's prefix through the pull.
-    for _ in 0..2 {
+    // A cube is one action (its create and its placement): one undo takes
+    // it off, replaying main's prefix through the pull.
+    for _ in 0..1 {
         let (s, body) = dispatch(
             &state,
             post(
@@ -604,6 +631,183 @@ async fn an_undo_across_another_branchs_steps_replays_the_face_pull_exactly() {
     assert!(
         same_volumes(&after, &[CUBE, 112.0]),
         "main's cube and the pulled 4-cube, the 2-cube undone; got {after:?}"
+    );
+}
+
+async fn undo_once(state: &AppState) -> Value {
+    let session = crate::handlers::timeline::live_session_id(&BranchId::main());
+    let (s, body) = dispatch(
+        state,
+        post(
+            "/api/timeline/undo",
+            json!({ "session_id": session.to_string() }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "undo answers; body = {body}");
+    assert_eq!(body["success"], true, "undo applies; body = {body}");
+    body
+}
+
+async fn redo_once(state: &AppState) -> Value {
+    let session = crate::handlers::timeline::live_session_id(&BranchId::main());
+    let (s, body) = dispatch(
+        state,
+        post(
+            "/api/timeline/redo",
+            json!({ "session_id": session.to_string() }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "redo answers; body = {body}");
+    assert_eq!(body["success"], true, "redo applies; body = {body}");
+    body
+}
+
+/// One click is one undo: a box (its create and its placement, recorded by
+/// one request) comes off with ONE undo and back with ONE redo. It took two,
+/// and in between the box sat at its unplaced position while the history
+/// strip showed it as one card (live check 2026-12-11).
+///
+/// Mutation: stop stamping the request's action -> RED (one undo leaves the
+/// unplaced box).
+#[tokio::test]
+async fn one_undo_takes_off_a_whole_box_and_one_redo_puts_it_back() {
+    let state = fresh_state().await;
+    create_cube(&state, 10.0).await;
+    create_cube(&state, 4.0).await;
+    settle(&state).await;
+    assert!(same_volumes(&live_volumes(&state).await, &[CUBE, 64.0]));
+
+    let undone = undo_once(&state).await;
+    assert!(
+        same_volumes(&live_volumes(&state).await, &[CUBE]),
+        "one undo takes the whole 4-cube off; got {:?}",
+        live_volumes(&state).await
+    );
+    assert_eq!(
+        undone["event_ids"].as_array().map(Vec::len),
+        Some(2),
+        "the answer lists both steps it took off (create, placement): {undone}"
+    );
+    assert_eq!(
+        undone["operation_type"], "create_box_3d",
+        "named by its first step"
+    );
+    let redone = redo_once(&state).await;
+    assert_eq!(
+        redone["event_ids"], undone["event_ids"],
+        "redo puts back the same steps"
+    );
+    assert!(
+        same_volumes(&live_volumes(&state).await, &[CUBE, 64.0]),
+        "one redo puts it back; got {:?}",
+        live_volumes(&state).await
+    );
+}
+
+/// The `roshera.action` of every step `branch` recorded after `before`.
+async fn actions_since(state: &AppState, before: usize) -> Vec<Option<String>> {
+    settle(state).await;
+    let timeline = state.timeline.read().await;
+    let events = timeline
+        .get_branch_events(&BranchId::main(), None, None)
+        .expect("main exists");
+    events[before..]
+        .iter()
+        .map(|e| match &e.operation {
+            timeline_engine::Operation::Generic { parameters, .. } => parameters["facets"]
+                ["roshera.action"]["id"]
+                .as_str()
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A WebSocket command is one action too: every step a box made over the
+/// socket records shares one action, so it undoes as one step.
+///
+/// Mutation: drop the per-command action scope -> RED (no action).
+#[tokio::test]
+async fn a_websocket_command_is_one_action() {
+    let state = fresh_state().await;
+    let (addr, server) = serve(state.clone()).await;
+    settle(&state).await;
+    let before = branch_history(&state, BranchId::main()).await.len();
+
+    let url = format!("ws://{addr}/ws");
+    let (mut socket, _resp) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("WebSocket upgrade must succeed");
+    let request_id = format!("box-{}", Uuid::new_v4());
+    let frame = json!({
+        "type": "GeometryCommand",
+        "data": {
+            "command": {
+                "cmd": "CreatePrimitive",
+                "primitive_type": "Box",
+                "parameters": { "params": { "width": 10.0, "height": 10.0, "depth": 10.0 } }
+            },
+            "request_id": request_id
+        }
+    });
+    socket
+        .send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .expect("must send the box");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(WsMessage::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                match v["type"].as_str() {
+                    Some("Success") | Some("ObjectCreated") => break,
+                    Some("Error") => panic!("the box must be made; frame = {v}"),
+                    _ => {}
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => panic!("no reply to the box command"),
+        }
+    }
+    let _ = socket.close(None).await;
+    server.abort();
+
+    let actions = actions_since(&state, before).await;
+    assert!(!actions.is_empty(), "the box recorded steps");
+    assert!(
+        actions.iter().all(|a| a.is_some()) && actions.iter().all(|a| *a == actions[0]),
+        "every step of the one command shares one action: {actions:?}"
+    );
+}
+
+/// The same for an operation run on the bounded executor's worker thread (a
+/// boolean): its action is carried across the thread with the request's
+/// other scopes, so one undo brings back both operands.
+#[tokio::test]
+async fn one_undo_takes_back_a_whole_boolean() {
+    let state = fresh_state().await;
+    let cube = create_ten_cube(&state).await;
+    let cylinder = create_through_cylinder(&state).await;
+    let (s, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/boolean",
+            json!({ "operation": "difference", "object_a": cube, "object_b": cylinder }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "boolean applies; body = {body}");
+    settle(&state).await;
+    assert!(same_volumes(&live_volumes(&state).await, &[BORED_CUBE]));
+
+    undo_once(&state).await;
+    let after = live_volumes(&state).await;
+    assert!(
+        same_volumes(&after, &[CUBE, CYLINDER]),
+        "one undo brings back the cube and the cylinder; got {after:?}"
     );
 }
 
@@ -705,9 +909,9 @@ async fn an_undo_after_a_switch_steps_back_the_recording_branch() {
     create_cube(&state, 2.0).await;
     settle(&state).await;
 
-    // A cube records two ops (create, place): two undos step it back.
+    // A cube is one action (its create and its placement): one undo.
     let session = Uuid::new_v4();
-    for _ in 0..2 {
+    for _ in 0..1 {
         let (s, body) = dispatch(
             &state,
             post(
@@ -1109,8 +1313,9 @@ async fn an_op_landing_during_a_redo_rebuild_is_never_dropped() {
     );
     assert_eq!(
         history_after.len(),
-        history_before.len() + 1,
-        "minus the undone event, plus the concurrent cube's two; after = {history_after:?}"
+        history_before.len(),
+        "minus the undone 3-cube's two steps (one action, one undo), plus the concurrent \
+         cube's two; after = {history_after:?}"
     );
     assert_eq!(
         state.timeline.read().await.applied_head(&BranchId::main()),

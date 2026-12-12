@@ -161,8 +161,8 @@ pub struct ActiveBranchView {
     pub branch_id: String,
     /// The branch recording targeted before the switch.
     pub previous_branch_id: String,
-    /// Always [`LIVE_MODEL_REBUILT`]: the live model holds the branch's
-    /// history.
+    /// [`LIVE_MODEL_REBUILT`]: the live model was rebuilt from the branch's
+    /// history; [`LIVE_MODEL_UNCHANGED`]: it was already on that branch.
     pub live_model: &'static str,
 }
 
@@ -897,7 +897,8 @@ fn branch_keys(
 /// is keyed on real identity (spec `2026-12-11-document-stable-ids.md`).
 pub const LIVE_MODEL_REBUILT: &str = "rebuilt";
 
-/// A merge's `live_model` when the live model's branch did not change.
+/// A merge's or switch's `live_model` when the live model's branch did not
+/// change (nothing to rebuild).
 pub const LIVE_MODEL_UNCHANGED: &str = "unchanged";
 
 /// A merge's `live_model` when the rebuild of the merged branch was refused:
@@ -911,6 +912,9 @@ pub struct BranchSwitch {
     pub from: BranchId,
     /// The branch recording targets now.
     pub to: BranchId,
+    /// What the switch did to the live model: [`LIVE_MODEL_REBUILT`], or
+    /// [`LIVE_MODEL_UNCHANGED`] when it was already on `to`.
+    pub live_model: &'static str,
 }
 
 /// The existence + Active check a switch makes (Task 69): a merged,
@@ -967,7 +971,9 @@ fn switchable(
 /// after it run against the target's model and land on it. A history whose
 /// replay would not rebuild the model it describes is refused, typed
 /// (`branch_replay_refused`), with the model and recording unchanged.
-/// Every route reports `live_model: "rebuilt"` ([`LIVE_MODEL_REBUILT`]).
+/// Every route reports `live_model: "rebuilt"` ([`LIVE_MODEL_REBUILT`]), or
+/// `"unchanged"` ([`LIVE_MODEL_UNCHANGED`]) for a switch to the branch it is
+/// already on, which rebuilds nothing.
 pub async fn switch_live_branch(
     state: &AppState,
     target: BranchId,
@@ -979,6 +985,15 @@ pub async fn switch_live_branch(
     {
         let timeline = state.timeline.read().await;
         switchable(&timeline, target, from)?;
+    }
+    // Already on the branch: the live model already holds its history, so
+    // there is nothing to rebuild (a rebuild is minutes on a long history).
+    if target == from {
+        return Ok(BranchSwitch {
+            from,
+            to: target,
+            live_model: LIVE_MODEL_UNCHANGED,
+        });
     }
     // Rebuild the target's model and move recording under one model guard;
     // the Active check is made again there, so a merge that retired the
@@ -996,7 +1011,11 @@ pub async fn switch_live_branch(
         events_applied = outcome.events_applied,
         "active recording branch switched; live model rebuilt"
     );
-    Ok(BranchSwitch { from, to: target })
+    Ok(BranchSwitch {
+        from,
+        to: target,
+        live_model: LIVE_MODEL_REBUILT,
+    })
 }
 
 /// `GET /api/branches/active` response: the branch the live model holds
@@ -1027,7 +1046,7 @@ pub async fn set_active_branch(
     Ok(Json(ActiveBranchView {
         branch_id: switched.to.to_string(),
         previous_branch_id: switched.from.to_string(),
-        live_model: LIVE_MODEL_REBUILT,
+        live_model: switched.live_model,
     }))
 }
 

@@ -395,6 +395,23 @@ impl OriginFacet {
     pub const NAME: &'static str = "roshera.origin";
 }
 
+/// The person's or agent's ACTION a recorded step belongs to: one request
+/// (an HTTP call, a WebSocket command) is one action, however many kernel
+/// steps it records -- a box is its create and its placement. Undo and redo
+/// move over a whole action, so one click is one undo. Stamped by the
+/// recorder bridge from the request's scope; absent on steps recorded before
+/// actions were stamped (those undo one step at a time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionFacet {
+    /// The action's id, fresh per request.
+    pub id: uuid::Uuid,
+}
+
+impl ActionFacet {
+    /// The facet's namespaced wire name.
+    pub const NAME: &'static str = "roshera.action";
+}
+
 /// A structured description of one geometry operation that has just
 /// completed successfully.
 ///

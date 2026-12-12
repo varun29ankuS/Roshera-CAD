@@ -557,14 +557,15 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
     // presence all mutate shared session state, so an anonymous socket
     // must not reach them). When the connection has not authenticated, it
     // replies with an `auth_required` error carrying the client's
-    // `request_id` and `continue`s the receive loop — the command is
-    // never dispatched. `Ping`, `Authenticate`, and the
+    // `request_id` and ends this command — the command is never
+    // dispatched. `Ping`, `Authenticate`, and the
     // subscription/query frames are deliberately not gated: a client must
     // be able to ping and to authenticate, and read-only subscription
     // bookkeeping carries no mutation or budget. Expands in place so it
     // borrows `sender`,
-    // `ws_authenticated`, and `user_id` from this scope and its
-    // `continue` targets the receive loop.
+    // `ws_authenticated`, and `user_id` from this scope. Every use is inside
+    // the per-command action scope (an async block), so it `return`s from
+    // that block: the receive loop goes on to the next frame.
     macro_rules! require_ws_auth {
         ($request_id:expr) => {
             if !ws_authenticated {
@@ -584,7 +585,7 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                 if let Ok(refusal_json) = serde_json::to_string(&refusal) {
                     let _ = sender.send(Message::Text(refusal_json.into())).await;
                 }
-                continue;
+                return;
             }
         };
     }
@@ -646,6 +647,10 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                     Ok(client_msg) => {
                         // Handle the ClientMessage and send appropriate response
                         info!("Received ClientMessage: {:?}", client_msg);
+                        // One WebSocket command is one action: every step it records undoes
+                        // together (a `return` ends this command, as `continue` did).
+                        timeline_engine::recorder_bridge::ACTION_OVERRIDE
+                            .scope(uuid::Uuid::new_v4(), async {
                         match client_msg {
                             ClientMessage::Ping { timestamp } => {
                                 info!("Processing Ping with timestamp: {}", timestamp);
@@ -741,7 +746,7 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                     if let Ok(json) = serde_json::to_string(&response) {
                                         let _ = sender.send(Message::Text(json.into())).await;
                                     }
-                                    continue;
+                                    return;
                                 }                                crate::broadcast_log(
                                     "INFO",
                                     &format!("Creating geometry: {:?}", command),
@@ -1266,7 +1271,7 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                     if let Ok(json) = serde_json::to_string(&response) {
                                         let _ = sender.send(Message::Text(json.into())).await;
                                     }
-                                    continue;
+                                    return;
                                 }                                info!("Processing timeline command: {:?}", command);
 
                                 // Use the actual timeline engine
@@ -1599,7 +1604,8 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                                                 super::protocol::TimelineUpdate::BranchSwitched {
                                                                     from,
                                                                     to,
-                                                                    live_model: crate::branches::LIVE_MODEL_REBUILT
+                                                                    live_model: switched
+                                                                        .live_model
                                                                         .to_string(),
                                                                 },
                                                         }
@@ -2095,7 +2101,7 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                     if let Ok(json) = serde_json::to_string(&frame) {
                                         let _ = sender.send(Message::Text(json.into())).await;
                                     }
-                                    continue;
+                                    return;
                                 }
 
                                 // Parse the query type from JSON and execute
@@ -2390,6 +2396,8 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                 }
                             }
                         }
+                            })
+                            .await;
                     }
                     Err(e) => {
                         error!("Failed to parse ClientMessage: {}", e);

@@ -54,6 +54,9 @@ const tl = {
   refuseUndoAfter: null, // refuse the undo once this many have succeeded
   foreignUndoOnFail: false, // another client undoes one event when the failing op arrives
   sessionsFail: false,
+  /** One request = one action (the server since 2026-12-12): a box records
+   *  its create and its placement, and one undo/redo moves over both. */
+  actions: false,
 };
 let calls = []; // every timeline-route call, for asserting traffic
 let undoCount = 0;
@@ -65,10 +68,10 @@ let lateLanded = null;
 /** Every checkpoint body that reached the backend (gate 6 checks). */
 const checkpointBodies = [];
 
-function append(operation_type) {
+function append(operation_type, action = null) {
   // A new operation after an undo discards the redo tail (timeline.rs append_internal).
   tl.events = tl.events.slice(0, tl.head);
-  const e = { id: `evt-${tl.nextSeq}`, sequence_number: tl.nextSeq, operation_type };
+  const e = { id: `evt-${tl.nextSeq}`, sequence_number: tl.nextSeq, operation_type, action };
   tl.nextSeq += 1;
   tl.events.push(e);
   tl.head = tl.events.length;
@@ -83,6 +86,7 @@ function reset(preexisting = 2) {
   tl.refuseUndoAfter = null;
   tl.foreignUndoOnFail = false;
   tl.sessionsFail = false;
+  tl.actions = false;
   calls = [];
   undoCount = 0;
   for (let i = 0; i < preexisting; i++) append("create_box");
@@ -131,7 +135,9 @@ const stub = http.createServer((req, res) => {
         if (tl.foreignUndoOnFail && tl.head > 0) tl.head -= 1; // another client's undo
         return send({ error: "kernel refused: width 99 is out of the envelope", error_code: "invalid_parameter", retryable: false }, 400);
       }
-      const e = append("create_box");
+      const action = tl.actions ? `act-${tl.nextSeq}` : null;
+      const e = append("create_box", action);
+      if (tl.actions) append("transform_solid", action);
       return send({
         solid_id: e.sequence_number,
         object: { id: UUID(e.sequence_number) },
@@ -160,7 +166,14 @@ const stub = http.createServer((req, res) => {
       }
       if (tl.head === 0) return send({ success: false, message: "Nothing to undo - at beginning of timeline", can_undo: false });
       undoCount++;
+      const top = tl.head;
       tl.head -= 1;
+      if (tl.actions) {
+        const act = tl.events[tl.head].action;
+        while (act && tl.head > 0 && tl.events[tl.head - 1].action === act) tl.head -= 1;
+        const moved = tl.events.slice(tl.head, top).map((e) => e.id);
+        return send({ success: true, event_id: moved[0], event_ids: moved, model_reconciled: true });
+      }
       return send({ success: true, event_id: tl.events[tl.head].id, model_reconciled: true });
     }
     if (req.method === "POST" && url === "/api/timeline/redo") {
@@ -230,6 +243,21 @@ await check("(a1) an atomic program whose third op fails leaves the document as 
   assert.equal(j.rollback.events_undone, 2);
   assert.deepEqual(j.rollback.undone.map((e) => e.sequence), [4, 3], "newest first, exactly the program's");
   assert.match(j.note, /Rolled back 2 op\(s\); the document is as it was before the program/);
+});
+
+await check("(a1b) one undo per ACTION: a box's two steps come off together and are both counted", async () => {
+  reset();
+  tl.actions = true;
+  await openIntent();
+  const before = applied();
+  const r = await call("cad_program", program());
+  const j = firstJson(r);
+  assert.deepEqual(applied(), before, "the applied events are exactly the pre-program ones");
+  assert.equal(j.rollback.complete, true, JSON.stringify(j.rollback));
+  assert.equal(j.rollback.events_found, 4, "two boxes, two steps each");
+  assert.equal(j.rollback.events_undone, 4);
+  assert.equal(calls.filter((c) => c.includes("/undo")).length, 2, "one undo per box");
+  assert.ok(!calls.some((c) => c.includes("/redo")), "nothing foreign was stepped over");
 });
 
 await check("(a2) atomic:false keeps the completed ops applied and its note", async () => {

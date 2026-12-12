@@ -474,6 +474,19 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
+    /// Per-task ACTION consulted by [`TimelineRecorder::record`]: the person's
+    /// or agent's one action (an HTTP request, a WebSocket command) every
+    /// step it records belongs to, stamped as the `roshera.action` facet.
+    /// Undo and redo move over a whole action, so a box -- its create and its
+    /// placement -- is one Ctrl+Z. Scoped fresh per request by the api-server
+    /// middleware and per WebSocket command; carried across `spawn_blocking`
+    /// with the other per-request scopes. A task-local, not shared state, for
+    /// the same reason as [`ORIGIN_OVERRIDE`]: a shared slot would put one
+    /// request's steps into another's action.
+    pub static ACTION_OVERRIDE: uuid::Uuid;
+}
+
+tokio::task_local! {
     /// Per-task DOCUMENT override consulted by [`TimelineRecorder::record`] —
     /// the fourth attribution dimension, and the one that governs WHERE an
     /// event is persisted rather than how it is labelled.
@@ -1183,6 +1196,28 @@ impl OperationRecorder for TimelineRecorder {
                     error = %err,
                     "failed to stamp OriginFacet — recording without it"
                 );
+            }
+        }
+        // Stamp the action NOW, on the recording task, for the same reason
+        // as origin: the drain worker runs on another task. A record that
+        // already names its action (replay re-applying a stored event) is
+        // left as it is; no scope -> no facet, and the step undoes alone.
+        if !operation
+            .facets
+            .contains(geometry_engine::operations::recorder::ActionFacet::NAME)
+        {
+            if let Ok(id) = ACTION_OVERRIDE.try_with(|a| *a) {
+                if let Err(err) = operation.facets.set_facet(
+                    geometry_engine::operations::recorder::ActionFacet::NAME,
+                    &geometry_engine::operations::recorder::ActionFacet { id },
+                ) {
+                    tracing::warn!(
+                        target: "timeline.recorder_bridge",
+                        kind = %operation.kind,
+                        error = %err,
+                        "failed to stamp ActionFacet — recording without it"
+                    );
+                }
             }
         }
         // Stamp the caller's unsound-base acknowledgement NOW, on the
