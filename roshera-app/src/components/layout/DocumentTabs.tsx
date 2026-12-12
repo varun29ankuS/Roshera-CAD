@@ -361,12 +361,18 @@ export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
       >
       {tabs.map((doc) => {
         const isSwitchingHere = switchingId === doc.id
+        // A click shows at once: while a switch runs, the tab being opened
+        // looks selected (its underline pulses until the document is on
+        // screen) and the tab being left steps back. Varun 2026-12-12: "why
+        // tabs dont change instantly" -- the old tab kept the selected look
+        // for the whole server round trip, so the click read as ignored.
+        const looksSelected = switchingId ? isSwitchingHere : doc.active
         const onlyTab = tabs.length === 1
         return (
           <div
             key={doc.id}
             role="tab"
-            aria-selected={doc.active}
+            aria-selected={looksSelected}
             tabIndex={0}
             onKeyDown={(e) => {
               if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
@@ -394,12 +400,10 @@ export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
               // "unsaved" in every editor an engineer has used.
               'cad-focus group relative flex h-7 items-center gap-1.5 pl-2.5 pr-1 rounded-t border text-[12px] shrink-0 max-w-[180px] cursor-pointer transition-colors',
               'after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:content-[""]',
-              doc.active
-                ? 'bg-background border-border-strong/70 text-foreground font-semibold shadow-sm after:bg-primary'
-                : isSwitchingHere
-                  ? 'border-transparent text-foreground after:bg-primary/60 after:animate-pulse'
-                  : 'border-transparent text-muted-foreground hover:text-foreground hover:bg-accent/40 after:bg-transparent',
-              switchingId && !isSwitchingHere && !doc.active && 'pointer-events-none opacity-60',
+              looksSelected
+                ? cn('bg-background border-border-strong/70 text-foreground font-semibold shadow-sm', isSwitchingHere ? 'after:bg-primary/70 after:animate-pulse' : 'after:bg-primary')
+                : 'border-transparent text-muted-foreground hover:text-foreground hover:bg-accent/40 after:bg-transparent',
+              switchingId && !isSwitchingHere && 'pointer-events-none opacity-60',
             )}
           >
             {isSwitchingHere && (

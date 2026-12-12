@@ -1286,6 +1286,17 @@ async fn boot_replay_inner(state: &AppState) -> DurabilityStatus {
             }
         }
     };
+    // Keep this document's head frame while it is open: switching back to it
+    // later resumes from this frame instead of replaying its whole history
+    // (2026-12-12: 0.5 s instead of 143 s for a 569-event document). The
+    // certify pass just replayed exactly `live_events` through the cache, so
+    // their head frame is stored.
+    if !state.frames.pin(
+        &document_id,
+        timeline_engine::frames::FrameCache::key_of(&live_events),
+    ) {
+        tracing::debug!(target: "durability", document = %document_id, "durability: no head frame to keep for this document");
+    }
     let replay_break = cert
         .first_break()
         .map(|v| (v.sequence, v.kind.clone(), format!("{:?}", v.status)));

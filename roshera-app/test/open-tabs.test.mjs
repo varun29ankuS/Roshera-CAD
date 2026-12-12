@@ -58,3 +58,15 @@ test('the strip uses the open set, not the old closed-tabs list', () => {
   assert.ok(!src.includes('tabs.closed.v1'), 'the closed-tabs list is gone')
   assert.ok(/useDocumentStore\.subscribe\([\s\S]*?withOpened\(prev, activeId\)/.test(src), 'the document you switch to joins the strip')
 })
+
+// Varun 2026-12-12: "why tabs dont change instantly". A switch waits for the
+// server (0.1-2.5 s) and the clicked tab only pulsed meanwhile: the old tab
+// still looked selected, so the click read as ignored. The clicked tab now
+// takes the selected look at once, with a pulsing underline while it opens;
+// the tab being left steps back.
+test('a clicked tab looks selected at once while its document opens', () => {
+  const tabs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/components/layout/DocumentTabs.tsx'), 'utf8')
+  assert.match(tabs, /const looksSelected = switchingId \? isSwitchingHere : doc\.active/)
+  assert.match(tabs, /aria-selected=\{looksSelected\}/)
+  assert.match(tabs, /looksSelected\s*\n?\s*\?\s*cn\('bg-background border-border-strong\/70 text-foreground font-semibold shadow-sm'/)
+})

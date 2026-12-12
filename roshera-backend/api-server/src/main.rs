@@ -350,6 +350,12 @@ pub struct AppState {
     /// swap. Two at once (a double-pressed Ctrl+Z) both decided from the same
     /// applied head and both answered success for the same step.
     pub undo_redo_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Opening a document -- its reset and its replay -- runs one at a time:
+    /// the boot replay, a tab, an agent and a new document all go through
+    /// it. Two at once ended with the active document, the live model and
+    /// the live timeline belonging to different documents (2026-12-12,
+    /// `documents_tests::concurrent_switches_end_in_one_consistent_document`).
+    pub document_switch: Arc<tokio::sync::Mutex<()>>,
     /// The live document's audit log: approvals and policy decisions, kept
     /// apart from the design history so undo, truncate and clear never
     /// rewrite them. See [`audit_log`].
@@ -10126,6 +10132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let state = AppState {
         undo_redo_gate: Arc::new(tokio::sync::Mutex::new(())),
+        document_switch: Arc::new(tokio::sync::Mutex::new(())),
         audit_log,
         guidance: Arc::new(guidance::GuidanceState::new()),
         model: model.clone(),
@@ -10228,7 +10235,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(id) = documents::reopen_last_document(&state).await {
         tracing::info!(document = %id, "documents: reopening the last open document");
     }
-    match durability::boot_replay(&state).await {
+    // The boot replay is a document opening like any other: no switch may
+    // interleave with it.
+    let boot_switch = state.document_switch.lock().await;
+    let boot_status = durability::boot_replay(&state).await;
+    drop(boot_switch);
+    match boot_status {
         durability::DurabilityStatus::Quarantined {
             first_break_sequence,
             first_break_kind,

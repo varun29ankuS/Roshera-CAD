@@ -181,3 +181,77 @@ fn a_tiny_memory_budget_is_slower_never_wrong() {
     }
     assert!(cache.len() <= 2, "the budget holds: {} frames", cache.len());
 }
+
+// ── Open documents keep their head frame (2026-12-12) ───────────────────
+//
+// Varun: "why there is a lot of lag for tab change". Opening a document
+// replays its history through this cache; with the frame at the head of that
+// history still cached, the replay re-executes nothing (measured: his
+// 569-event document opened in 0.5 s, against 143 s cold). But the head was
+// one LRU frame among every document's, so opening another document evicted
+// it. A document's head frame is now pinned while the document is open.
+
+/// A second document's history: three boxes.
+fn other_history() -> Vec<TimelineEvent> {
+    vec![box20(0, 1), box20(1, 2), box20(2, 3)]
+}
+
+#[test]
+fn an_open_documents_head_frame_survives_other_documents() {
+    let a = history();
+    let cache = FrameCache::new(3);
+    cache.replay(&a);
+    assert!(
+        cache.pin("doc-a", FrameCache::key_of(&a)),
+        "the head was just shot"
+    );
+    // Another document's replay fills the 3-frame budget.
+    cache.replay(&other_history());
+    cache.replay(&other_history()[..2]);
+    let (model, _, stats) = cache.replay(&a);
+    assert_eq!(
+        stats.events_reused,
+        a.len(),
+        "reopening A reuses its pinned head: {stats:?}"
+    );
+    assert_eq!(stats.events_reexecuted, 0, "{stats:?}");
+    assert_eq!(
+        ModelDigest::of(&model),
+        full(&a).0,
+        "and is exactly a full replay"
+    );
+}
+
+#[test]
+fn a_pin_names_a_stored_frame_and_never_a_missing_one() {
+    let a = history();
+    let cache = FrameCache::new(64);
+    cache.replay(&a[..3]);
+    assert!(cache.pin("doc-a", FrameCache::key_of(&a[..3])));
+    // The head moved past what any replay has shot: the pin stays where a
+    // frame is, instead of naming nothing.
+    assert!(!cache.pin("doc-a", FrameCache::key_of(&a)));
+    assert_eq!(cache.pinned(), 1);
+    let (_, _, stats) = cache.replay(&a);
+    assert_eq!(stats.events_reused, 3, "{stats:?}");
+}
+
+#[test]
+fn pins_are_one_per_document_and_bounded() {
+    let cache = FrameCache::new(64);
+    let histories: Vec<Vec<TimelineEvent>> = (0..FrameCache::MAX_PINNED + 2)
+        .map(|_| other_history())
+        .collect();
+    for (n, h) in histories.iter().enumerate() {
+        cache.replay(h);
+        assert!(cache.pin(&format!("doc-{n}"), FrameCache::key_of(h)));
+        // Re-pinning the same document replaces its pin.
+        cache.replay(&h[..2]);
+        assert!(cache.pin(&format!("doc-{n}"), FrameCache::key_of(&h[..2])));
+    }
+    assert_eq!(
+        cache.pinned(),
+        FrameCache::MAX_PINNED,
+        "the most recent documents keep theirs"
+    );
+}

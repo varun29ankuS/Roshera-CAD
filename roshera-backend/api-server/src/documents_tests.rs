@@ -1114,3 +1114,91 @@ async fn a_legacy_undo_keeps_part_uuids() {
         "the part's box must still answer to its uuid after a legacy undo; got {volume:?}"
     );
 }
+
+/// Two document switches at once must end in ONE document. Nothing used to
+/// serialize them -- the server's boot replay, two tabs, an agent and the
+/// app could each `activate` while another was mid-way -- so the active
+/// document, the live model and the live timeline could each end up
+/// belonging to a different document: edits recorded against the wrong
+/// one. A has one box, B two; after the race, whichever document is active,
+/// the model and the timeline must be that document's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_switches_end_in_one_consistent_document() {
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+    let mut ids = Vec::new();
+    for (name, boxes) in [("Race A", 1usize), ("Race B", 2usize)] {
+        let (status, body) =
+            dispatch(&state, post("/api/documents", json!({ "name": name }))).await;
+        assert_eq!(status, StatusCode::OK, "create {name}; body = {body}");
+        let id = body["id"].as_str().expect("id").to_string();
+        documents::activate(&state, &id).await;
+        for _ in 0..boxes {
+            create_a_box(&state).await;
+        }
+        ids.push((id, boxes));
+    }
+    let (a, b) = (ids[0].clone(), ids[1].clone());
+
+    for round in 0..12 {
+        let (s1, s2) = (state.clone(), state.clone());
+        let (ia, ib) = (a.0.clone(), b.0.clone());
+        let (one, two) = if round % 2 == 0 { (ia, ib) } else { (ib, ia) };
+        let first = tokio::spawn(async move { documents::activate(&s1, &one).await });
+        let second = tokio::spawn(async move { documents::activate(&s2, &two).await });
+        let _ = first.await;
+        let _ = second.await;
+
+        let active = state.active_document.read().await.clone();
+        let boxes = if active == a.0 { a.1 } else { b.1 };
+        assert_eq!(
+            solid_count(&state).await,
+            boxes,
+            "round {round}: the live model must be the active document's ({active})"
+        );
+        let timeline = state.timeline.read().await;
+        let live = timeline
+            .get_branch_events(&timeline_engine::BranchId::main(), None, None)
+            .expect("main branch events")
+            .len() as i64;
+        drop(timeline);
+        let stored = state
+            .database
+            .get_event_count(&active)
+            .await
+            .expect("count");
+        assert_eq!(
+            live, stored,
+            "round {round}: the live timeline must be the active document's"
+        );
+    }
+}
+
+/// Opening a document pins the head frame its replay just shot, so switching
+/// back to it later resumes from that frame instead of replaying its whole
+/// history (Varun 2026-12-12: "a lot of lag for tab change"; his 569-event
+/// document reopened in 0.5 s with its head cached, 143 s without).
+#[tokio::test]
+async fn opening_a_document_keeps_its_head_frame() {
+    let db = open_db(&temp_db_path()).await;
+    let state = build_state(db, true).await;
+    let mut ids = Vec::new();
+    for name in ["Pinned A", "Pinned B"] {
+        let (status, body) =
+            dispatch(&state, post("/api/documents", json!({ "name": name }))).await;
+        assert_eq!(status, StatusCode::OK, "create {name}; body = {body}");
+        let id = body["id"].as_str().expect("id").to_string();
+        documents::activate(&state, &id).await;
+        create_a_box(&state).await;
+        ids.push(id);
+    }
+    // Reopen both: each opening replays the stored history and pins its head.
+    for id in &ids {
+        documents::activate(&state, id).await;
+    }
+    assert_eq!(
+        state.frames.pinned(),
+        2,
+        "each open document keeps its head frame"
+    );
+}

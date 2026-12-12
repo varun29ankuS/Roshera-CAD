@@ -107,6 +107,12 @@ pub struct FrameCache {
     /// and forth through the history re-reads these instead of re-tessellating
     /// and re-encoding the part on every visit.
     presentations: DashMap<[u8; 32], Arc<Vec<u8>>>,
+    /// The head frame of each open document, most recently opened last:
+    /// never evicted while pinned, so reopening a document replays nothing
+    /// (2026-12-12: Varun's 569-event document opened in 0.5 s with its head
+    /// cached, 143 s without). One pin per document; the
+    /// [`FrameCache::MAX_PINNED`] most recent documents keep theirs.
+    pins: std::sync::Mutex<Vec<(String, [u8; 32])>>,
 }
 
 impl std::fmt::Debug for FrameCache {
@@ -153,7 +159,48 @@ impl FrameCache {
             sheets: DashMap::new(),
             views: DashMap::new(),
             presentations: DashMap::new(),
+            pins: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// How many documents keep their head frame pinned: the open tabs a
+    /// person moves between. Each pinned frame is one model copy beyond the
+    /// LRU budget.
+    pub const MAX_PINNED: usize = 4;
+
+    /// Pin `key` as `owner`'s head frame, replacing `owner`'s previous pin.
+    /// Only a stored frame can be pinned: `false` (and the previous pin kept)
+    /// when no frame has that key, so a pin always names something to reuse.
+    pub fn pin(&self, owner: &str, key: [u8; 32]) -> bool {
+        if !self.frames.contains_key(&key) {
+            return false;
+        }
+        let mut pins = self
+            .pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pins.retain(|(o, _)| o != owner);
+        pins.push((owner.to_string(), key));
+        let excess = pins.len().saturating_sub(Self::MAX_PINNED);
+        pins.drain(..excess);
+        true
+    }
+
+    /// How many documents have a head frame pinned.
+    pub fn pinned(&self) -> usize {
+        self.pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn pinned_keys(&self) -> Vec<[u8; 32]> {
+        self.pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(_, k)| *k)
+            .collect()
     }
 
     /// The key of the state after all of `events` (the frame key of the last
@@ -412,11 +459,21 @@ impl FrameCache {
 
     fn store(&self, key: [u8; 32], frame: Frame) {
         self.frames.insert(key, Arc::new(frame));
-        // Evict least-recently-used frames past the budget.
-        while self.frames.len() > self.max_frames {
+        // Evict least-recently-used frames past the budget. A pinned frame
+        // (an open document's head) is neither evicted nor counted.
+        let pinned = self.pinned_keys();
+        let held = |k: &[u8; 32]| pinned.contains(k);
+        while self.frames.len()
+            - pinned
+                .iter()
+                .filter(|k| self.frames.contains_key(*k))
+                .count()
+            > self.max_frames
+        {
             let oldest = self
                 .frames
                 .iter()
+                .filter(|kv| !held(kv.key()))
                 .min_by_key(|kv| kv.value().last_used.load(Ordering::Relaxed))
                 .map(|kv| *kv.key());
             match oldest {

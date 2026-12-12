@@ -178,6 +178,7 @@ pub(crate) async fn make_test_state_with_database(
     ));
     AppState {
         undo_redo_gate: Arc::new(tokio::sync::Mutex::new(())),
+        document_switch: Arc::new(tokio::sync::Mutex::new(())),
         audit_log,
         guidance: Arc::new(crate::guidance::GuidanceState::new()),
         model: model.clone(),

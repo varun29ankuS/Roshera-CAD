@@ -23,6 +23,7 @@ import { frameIndexAt, stepTo } from '@/lib/history-view'
 import { nextPlayIndex } from '@/lib/slider'
 import { prefetchStep, useHistoryView } from '@/stores/history-view-store'
 import { DocumentScopedCache, scopeToken } from '@/lib/document-scope'
+import { shareInFlight } from '@/lib/in-flight'
 import { useDocumentStore } from '@/stores/document-store'
 
 // Compact clips (Varun 2026-11-13): the viewport is the viewer; the track is
@@ -43,6 +44,10 @@ const PLAY_STEP_MS = 850
  *  strip showed the previous document's pictures after a tab switch. */
 const MAX_PICTURES = 300
 const pictures = new DocumentScopedCache<string>(MAX_PICTURES, (url) => URL.revokeObjectURL(url))
+/** Picture requests in flight, per document generation and picture: a
+ *  re-run effect (or a second strip) shares the request instead of asking
+ *  again -- each step picture was fetched twice on every switch. */
+const pictureLoads = new Map<string, Promise<string | null>>()
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
@@ -82,13 +87,21 @@ export function FramePicture({
     if (pictures.has(key)) return
     let live = true
     const token = scopeToken()
-    fetch(framePictureUrl(branch, seq, px * scale))
-      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((blob) => {
-        const objectUrl = URL.createObjectURL(blob)
-        // Fetched for a document that is no longer open: shown nowhere.
-        if (!pictures.setIfCurrent(token, key, objectUrl)) return
-        if (live) setLoaded({ key: loadKey, url: objectUrl, failed: false })
+    shareInFlight(pictureLoads, `${token.generation}|${key}`, () =>
+      fetch(framePictureUrl(branch, seq, px * scale))
+        .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((blob) => {
+          const objectUrl = URL.createObjectURL(blob)
+          // Fetched for a document that is no longer open: shown nowhere.
+          if (!pictures.setIfCurrent(token, key, objectUrl)) {
+            URL.revokeObjectURL(objectUrl)
+            return null
+          }
+          return objectUrl
+        }),
+    )
+      .then((objectUrl) => {
+        if (objectUrl && live) setLoaded({ key: loadKey, url: objectUrl, failed: false })
       })
       .catch(() => {
         if (live) setLoaded({ key: loadKey, url: null, failed: true })

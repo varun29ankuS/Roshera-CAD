@@ -605,6 +605,10 @@ pub async fn delete_document(
 /// live model; the header scopes a request against per-document state
 /// WITHOUT moving anything.
 pub async fn activate(state: &AppState, document_id: &str) -> durability::DurabilityStatus {
+    // One opening at a time, reset through replay (see
+    // `AppState::document_switch`): a second switch waits for this one and
+    // then opens its own document from a consistent state.
+    let _switch = state.document_switch.lock().await;
     // 0. Drain the recorder BEFORE anything is reset or re-pointed. The
     //    kernel's `record()` is fire-and-forget into a bounded MPSC; ops
     //    recorded microseconds before this switch may still be sitting in
