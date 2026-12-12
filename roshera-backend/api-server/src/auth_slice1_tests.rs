@@ -1339,3 +1339,95 @@ async fn editor_can_extrude_sketch() {
         );
     }
 }
+
+/// What one tab does in the background -- syncing the Blackboard notebook
+/// and telling the agent what the person points at -- must never starve the
+/// person's own edits. Found live 2026-12-12: a notebook resync sent 341
+/// POSTs to `/api/blackboard/entries`; they drained the 100/min Mutation
+/// bucket, and every sketch command after them came back 429.
+///
+/// **Fails against the tree where these writes are `Mutation`:** 150
+/// notebook writes exhaust the 100/min edit budget and the follow-up
+/// request in the same identity's `Mutation` bucket (`GET /api/auth/keys`,
+/// not a poll route) 429s. (`/health` would not do: it is unauthenticated,
+/// so it is counted under another identity.)
+#[tokio::test]
+async fn background_writes_do_not_starve_edits() {
+    let state = secure_state().await;
+    let bearer = bearer_header_for_fresh_user(&state, "ambientflood").await;
+    for n in 0..150 {
+        authed(
+            &state,
+            Method::POST,
+            "/api/blackboard/entries",
+            &bearer,
+            Some(serde_json::json!({ "text": format!("line {n}"), "author": "system" })),
+        )
+        .await;
+    }
+    for _ in 0..30 {
+        authed(
+            &state,
+            Method::POST,
+            "/api/agent/user-context",
+            &bearer,
+            Some(serde_json::json!({})),
+        )
+        .await;
+    }
+    let (status, body) = authed(&state, Method::GET, "/api/auth/keys", &bearer, None).await;
+    assert_ne!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "an edit must not be refused because the notebook sync and pointer sharing \
+         spent the budget -- got 429: {body}"
+    );
+}
+
+/// The background bucket is still bounded: flooding it past its budget
+/// produces 429s (a client stuck in a retry loop is slowed, not served
+/// without end).
+#[tokio::test]
+async fn background_writes_are_bounded() {
+    let state = secure_state().await;
+    let bearer = bearer_header_for_fresh_user(&state, "ambientbound").await;
+    let mut throttled = 0usize;
+    for n in 0..260 {
+        let (status, _) = authed(
+            &state,
+            Method::POST,
+            "/api/blackboard/entries",
+            &bearer,
+            Some(serde_json::json!({ "text": format!("line {n}"), "author": "system" })),
+        )
+        .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            throttled += 1;
+        }
+    }
+    assert!(
+        throttled > 0,
+        "260 notebook writes (budget 240/min) produced no 429s"
+    );
+}
+
+/// The app polls the approval requests every few seconds; that read must
+/// not spend the edit budget either (found live 2026-12-12: ~20/min of an
+/// idle tab's 100/min went to it).
+#[tokio::test]
+async fn polled_approval_reads_do_not_starve_edits() {
+    let state = secure_state().await;
+    let bearer = bearer_header_for_fresh_user(&state, "approvalpoll").await;
+    for _ in 0..110 {
+        authed(
+            &state,
+            Method::GET,
+            "/api/approvals/requests",
+            &bearer,
+            None,
+        )
+        .await;
+    }
+    let (status, body) = authed(&state, Method::GET, "/api/auth/keys", &bearer, None).await;
+    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "got 429: {body}");
+}

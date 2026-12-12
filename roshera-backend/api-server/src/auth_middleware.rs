@@ -739,14 +739,15 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 /// |-------------------|-------------|-------------------------------------------------------------------|
 /// | [`Poll`](Self::Poll)             | 300 req/min | Frequent, non-mutating browser reads (parts/datums/hierarchy/scene/perception/viewport-bridge status), often several panels polling concurrently. |
 /// | [`Agent`](Self::Agent)           | 240 req/min | `/acp` plus any MCP-tagged request; must absorb one full agent turn's burst of tool calls without any single call tripping the limiter. |
+/// | [`Ambient`](Self::Ambient)       | 240 req/min | What a tab writes in the background on the person's behalf: the Blackboard notebook's sync (`/api/blackboard*` writes) and pointer sharing (`POST /api/agent/user-context`). A resync once sent 341 notebook writes and starved every edit (2026-12-12). |
 /// | [`Mutation`](Self::Mutation)     | 100 req/min | Everything else: real user/agent actions that change state, plus the auth-exempt `/health` probe. Unchanged from the original single-bucket figure. |
 /// | [`ProviderConfig`](Self::ProviderConfig) | 30 req/min | The AI-provider dialog (`/api/ai/provider`, all methods) — low-frequency human configuration traffic that must never starve behind poll/mutation noise; this is the exact bug this module fixes. |
 /// | [`ProviderTest`](Self::ProviderTest)     | 10 req/min | `/api/ai/provider/test` makes a real outbound vendor round trip, so it is deliberately tighter than `ProviderConfig` rather than sharing its bucket or being exempted outright. |
 /// | [`EvalHarness`](Self::EvalHarness) | 6000 req/min | Opt-in, server-side-allowlisted only (see [`is_eval_identity`]) — the nightly `roshera-eval` sweep, which posts hundreds of mutations per scenario across 18 scenarios and cannot fit inside `Mutation`'s 100/min. Nobody lands here by default; see that function's doc for why this cannot be acquired by a spoofed header. |
 ///
-/// **Worst-case total per identity per minute is now 300 + 240 + 100 +
-/// 30 + 10 + 6000 = 6680** for an identity on the `EvalHarness`
-/// allowlist, 680 for everyone else. Splitting one bucket into six
+/// **Worst-case total per identity per minute is now 300 + 240 + 240 +
+/// 100 + 30 + 10 + 6000 = 6920** for an identity on the `EvalHarness`
+/// allowlist, 920 for everyone else. Splitting one bucket into seven
 /// necessarily raises the ceiling a client *may* reach across all
 /// classes combined — that is the intended trade, not an oversight: the
 /// goal is that no class can starve another, not a higher single-class
@@ -758,7 +759,7 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 /// figure exactly for everyone not on that allowlist).
 ///
 /// No path in this classifier is unbounded: [`classify_request`] always
-/// returns exactly one of the six classes above, so every request lands
+/// returns exactly one of the seven classes above, so every request lands
 /// in a bucket with a finite budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateLimitClass {
@@ -785,6 +786,11 @@ enum RateLimitClass {
     /// header) appears on the server-side `ROSHERA_EVAL_IDENTITIES`
     /// allowlist — see [`is_eval_identity`] for the full contract.
     EvalHarness,
+    /// Background writes a tab makes on the person's behalf: the
+    /// Blackboard notebook's sync and pointer sharing (see
+    /// [`is_ambient_write`]). Their own bucket, so however many a resync or
+    /// a retry sends, the person's edits are never refused for them.
+    Ambient,
     /// Everything not matched above: sketch/csketch/boolean/assembly/
     /// timeline mutations, session and auth-credential routes (including
     /// `/health`), and any GET that isn't on the poll allowlist.
@@ -800,6 +806,7 @@ impl RateLimitClass {
         match self {
             RateLimitClass::Poll => ("poll", 300, 60),
             RateLimitClass::Agent => ("agent", 240, 60),
+            RateLimitClass::Ambient => ("ambient", 240, 60),
             RateLimitClass::Mutation => ("mutation", 100, 60),
             RateLimitClass::ProviderConfig => ("provider-config", 30, 60),
             RateLimitClass::ProviderTest => ("provider-test", 10, 60),
@@ -899,7 +906,25 @@ const POLL_PREFIXES: &[&str] = &[
     // spent the user's whole 100/min budget and every tab of theirs came
     // back 429 (Varun 2026-11-14: "unable to select parts and features").
     "/api/csketch",
+    // The approval requests, polled every few seconds by the app: as
+    // Mutation they spent ~20/min of an idle tab's edit budget (2026-12-12).
+    // GET/HEAD only -- creating or deciding an approval stays Mutation.
+    "/api/approvals",
 ];
+
+/// A write the app makes in the background on the person's behalf, not an
+/// edit of theirs: the Blackboard notebook's sync (`POST`/`PATCH`/`DELETE`
+/// under `/api/blackboard`) and pointer sharing (`/api/agent/user-context`).
+/// Called only for non-GET requests; an agent's own writes are classed
+/// [`RateLimitClass::Agent`] before this is asked.
+fn is_ambient_write(path: &str) -> bool {
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .map(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(false)
+    };
+    under("/api/blackboard") || under("/api/agent/user-context")
+}
 
 fn is_poll_prefix(path: &str) -> bool {
     POLL_PREFIXES.iter().any(|prefix| {
@@ -960,10 +985,12 @@ fn classify_request_with_allowlist(request: &Request, eval_allowlist: &[String])
         return RateLimitClass::Agent;
     }
     let method = request.method();
-    if (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
-        && is_poll_prefix(path)
-    {
+    let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    if read && is_poll_prefix(path) {
         return RateLimitClass::Poll;
+    }
+    if !read && is_ambient_write(path) {
+        return RateLimitClass::Ambient;
     }
     RateLimitClass::Mutation
 }
@@ -1512,10 +1539,13 @@ mod tests {
         }
         for (method, path) in [
             ("POST", "/api/documents"),
-            ("POST", "/api/blackboard/entries"),
-            ("DELETE", "/api/blackboard"),
             ("POST", "/api/timeline/mould"),
             ("POST", "/api/branches"),
+            ("POST", "/api/approvals"),
+            (
+                "POST",
+                "/api/approvals/requests/00000000-0000-0000-0000-000000000000/decision",
+            ),
         ] {
             let req = mk_request(method, path, &[], None);
             assert_eq!(
@@ -1524,6 +1554,51 @@ mod tests {
                 "{method} {path} changes state and stays Mutation"
             );
         }
+        // The approval requests are polled too (2026-12-12).
+        let req = mk_request("GET", "/api/approvals/requests", &[], None);
+        assert_eq!(
+            classify_request_with_allowlist(&req, &[]),
+            RateLimitClass::Poll
+        );
+    }
+
+    /// What a tab writes in the background on the person's behalf -- the
+    /// notebook's sync and pointer sharing -- has its own bucket, so it can
+    /// never starve the person's edits (2026-12-12: a notebook resync of 341
+    /// writes did). An agent's writes to the same paths stay `Agent`, and a
+    /// path that merely starts with the same letters is not taken for it.
+    #[test]
+    fn background_writes_are_ambient_class() {
+        for (method, path) in [
+            ("POST", "/api/blackboard/entries"),
+            ("PATCH", "/api/blackboard/entries/bb-1"),
+            ("DELETE", "/api/blackboard/entries/bb-1"),
+            ("POST", "/api/blackboard/clear"),
+            ("DELETE", "/api/blackboard"),
+            ("POST", "/api/agent/user-context"),
+        ] {
+            let req = mk_request(method, path, &[], None);
+            assert_eq!(
+                classify_request_with_allowlist(&req, &[]),
+                RateLimitClass::Ambient,
+                "{method} {path} is a background write"
+            );
+        }
+        let agent = mk_request(
+            "POST",
+            "/api/blackboard/entries",
+            &[("x-roshera-agent", "mcp")],
+            None,
+        );
+        assert_eq!(
+            classify_request_with_allowlist(&agent, &[]),
+            RateLimitClass::Agent
+        );
+        let lookalike = mk_request("POST", "/api/blackboards", &[], None);
+        assert_eq!(
+            classify_request_with_allowlist(&lookalike, &[]),
+            RateLimitClass::Mutation
+        );
     }
 
     /// Pins the literal task requirement end-to-end through the real

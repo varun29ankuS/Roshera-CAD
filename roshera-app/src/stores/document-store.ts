@@ -23,7 +23,7 @@
  * What it DOES re-fetch after the backend confirms the switch:
  *  - The scene (`refreshSceneFromServer`, `lib/ws-bridge.ts`) — same primitive
  *    the WS reconnect path uses for a full scene resync.
- *  - The Blackboard's one document notebook (`syncNotebook`,
+ *  - The Blackboard's one document notebook (`enterNotebook`,
  *    `lib/blackboard-api.ts`) — the backend resolves it against its own
  *    global `active_document`, so this is a plain re-fetch, nothing to swap.
  *  - The document list itself, so every tab's `active` flag is current.
@@ -62,7 +62,7 @@
 import { create } from 'zustand'
 import { createDocument, listDocuments, openDocument, renameDocument, type DocumentInfo } from '@/lib/documents-api'
 import { refreshSceneFromServer } from '@/lib/ws-bridge'
-import { syncNotebook } from '@/lib/blackboard-api'
+import { enterNotebook, flushNotebook } from '@/lib/blackboard-api'
 import { establishAcpSession, getAcpSessionId, resetAcpClient } from '@/lib/acp-blackboard'
 import { enterDocument, onDocumentChange } from '@/lib/document-scope'
 
@@ -104,7 +104,9 @@ function errorMessage(err: unknown): string {
  *  on `epoch`: the scene and the Blackboard's notebook. Loaded on every
  *  change of document, whoever made it. */
 function loadDocumentContents(): Promise<unknown> {
-  return Promise.all([refreshSceneFromServer(), syncNotebook()])
+  // `enterNotebook`, not the poll's sync: writes still queued belong to the
+  // document that was open and must not be sent into this one.
+  return Promise.all([refreshSceneFromServer(), enterNotebook()])
 }
 
 export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
@@ -146,6 +148,9 @@ export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
 
     set({ switchingId: id })
     try {
+      // Notebook writes still queued were made in the document being left:
+      // send them while it is still the server's active one.
+      await flushNotebook()
       await openDocument(id)
       // Backend confirmed (200) — the new document is live server-side.
       // The agent's ACP session is scoped to the document it was talking

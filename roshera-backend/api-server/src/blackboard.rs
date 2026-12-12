@@ -242,10 +242,21 @@ pub struct BlackboardLine {
 
 /// Append-only event for the document history. Tagged by `kind` to match the
 /// frontend `BlackboardEvent` union, so the same payloads flow both ways.
+///
+/// Every event carries its own `id`, minted where it is born: by the client
+/// for its own writes (sent verbatim), here for everything else. A write
+/// whose event id the log already holds changes nothing, so a retry can never
+/// log twice, and a client tells "new" from "already there" by id -- never by
+/// an event's position in the log (2026-12-12: a position diff sent a whole
+/// cached notebook into another document). `#[serde(default)]` only so a row
+/// stored before ids existed still loads; [`with_legacy_event_ids`] then
+/// gives each such event a stable id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum BlackboardEvent {
     Add {
+        #[serde(default)]
+        id: String,
         #[serde(rename = "lineId")]
         line_id: String,
         text: String,
@@ -254,6 +265,8 @@ pub enum BlackboardEvent {
         index: usize,
     },
     Edit {
+        #[serde(default)]
+        id: String,
         #[serde(rename = "lineId")]
         line_id: String,
         before: String,
@@ -261,12 +274,77 @@ pub enum BlackboardEvent {
         at: u64,
     },
     Delete {
+        #[serde(default)]
+        id: String,
         #[serde(rename = "lineId")]
         line_id: String,
         text: String,
         at: u64,
         index: usize,
     },
+}
+
+impl BlackboardEvent {
+    /// The event's own id.
+    pub fn id(&self) -> &str {
+        match self {
+            BlackboardEvent::Add { id, .. }
+            | BlackboardEvent::Edit { id, .. }
+            | BlackboardEvent::Delete { id, .. } => id,
+        }
+    }
+
+    fn id_mut(&mut self) -> &mut String {
+        match self {
+            BlackboardEvent::Add { id, .. }
+            | BlackboardEvent::Edit { id, .. }
+            | BlackboardEvent::Delete { id, .. } => id,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            BlackboardEvent::Add { .. } => "add",
+            BlackboardEvent::Edit { .. } => "edit",
+            BlackboardEvent::Delete { .. } => "delete",
+        }
+    }
+
+    fn line_id(&self) -> &str {
+        match self {
+            BlackboardEvent::Add { line_id, .. }
+            | BlackboardEvent::Edit { line_id, .. }
+            | BlackboardEvent::Delete { line_id, .. } => line_id,
+        }
+    }
+
+    fn at(&self) -> u64 {
+        match self {
+            BlackboardEvent::Add { at, .. }
+            | BlackboardEvent::Edit { at, .. }
+            | BlackboardEvent::Delete { at, .. } => *at,
+        }
+    }
+}
+
+/// Give every event stored before event ids existed a stable id, derived
+/// from its place in the append-only log: `legacy-<n>-<kind>-<line>-<at>`.
+/// The same log always gets the same ids, and nothing stored is rewritten
+/// until the notebook's next write persists it with them. The client derives
+/// the same ids for events in its own cache (`lib/blackboard-delta.ts`).
+pub fn with_legacy_event_ids(mut events: Vec<BlackboardEvent>) -> Vec<BlackboardEvent> {
+    for (n, event) in events.iter_mut().enumerate() {
+        if event.id().is_empty() {
+            let id = format!(
+                "legacy-{n}-{}-{}-{}",
+                event.kind(),
+                event.line_id(),
+                event.at()
+            );
+            *event.id_mut() = id;
+        }
+    }
+    events
 }
 
 // ── Snapshot (wire shape of GET /api/blackboard) ────────────────────
@@ -330,6 +408,40 @@ impl Notebook {
         }
     }
 
+    /// A fresh id for an event born here (an agent's or the server's own):
+    /// unique on its own, like the client's `ev-<uuid>` -- it neither leans on
+    /// the clock nor spends the line-id counter.
+    fn next_event_id(&self) -> String {
+        format!("ev-{}", uuid::Uuid::new_v4())
+    }
+
+    /// The event already logged under `event_id`, if any.
+    fn event(&self, event_id: &str) -> Option<&BlackboardEvent> {
+        self.events.iter().find(|e| e.id() == event_id)
+    }
+
+    /// What a resent write answers: the line as it stands now, or -- when a
+    /// later delete took it away -- as that event recorded it.
+    fn line_after(&self, event: &BlackboardEvent) -> BlackboardLine {
+        if let Some(line) = self.lines.iter().find(|l| l.id == event.line_id()) {
+            return line.clone();
+        }
+        let (text, author) = match event {
+            BlackboardEvent::Add { text, author, .. } => (text.clone(), *author),
+            BlackboardEvent::Edit { after, .. } => (after.clone(), LineAuthor::User),
+            BlackboardEvent::Delete { text, .. } => (text.clone(), LineAuthor::User),
+        };
+        BlackboardLine {
+            id: event.line_id().to_string(),
+            text,
+            author,
+            created_at: event.at(),
+            updated_at: event.at(),
+            part_id: None,
+            part_uuid: None,
+        }
+    }
+
     fn next_id(&mut self) -> String {
         self.counter += 1;
         // Mirrors the frontend's `bb-<base36 time>-<n>` shape closely enough
@@ -348,7 +460,16 @@ impl Notebook {
     /// that id. `None` (agents over MCP, raw REST) gets a server-generated
     /// id. A supplied id that already exists is de-duplicated against — the
     /// existing line is returned untouched (idempotent re-POST on poll race).
-    fn add(&mut self, id: Option<String>, text: String, author: LineAuthor) -> BlackboardLine {
+    fn add(
+        &mut self,
+        id: Option<String>,
+        text: String,
+        author: LineAuthor,
+        event_id: Option<String>,
+    ) -> BlackboardLine {
+        if let Some(seen) = event_id.as_deref().and_then(|e| self.event(e)) {
+            return self.line_after(seen);
+        }
         if let Some(ref supplied) = id {
             if let Some(existing) = self.lines.iter().find(|l| &l.id == supplied) {
                 return existing.clone();
@@ -367,7 +488,9 @@ impl Notebook {
             part_uuid: None,
         };
         self.lines.push(line.clone());
+        let event_id = event_id.unwrap_or_else(|| self.next_event_id());
         self.events.push(BlackboardEvent::Add {
+            id: event_id,
             line_id: id,
             text,
             author,
@@ -381,7 +504,10 @@ impl Notebook {
     /// unknown. A no-op edit (text unchanged) still returns the line but logs
     /// nothing — matching the frontend reducer, which early-returns on an
     /// identical edit so the log stays meaningful.
-    fn edit(&mut self, id: &str, text: String) -> Option<BlackboardLine> {
+    fn edit(&mut self, id: &str, text: String, event_id: Option<String>) -> Option<BlackboardLine> {
+        if let Some(seen) = event_id.as_deref().and_then(|e| self.event(e)) {
+            return Some(self.line_after(seen));
+        }
         let pos = self.lines.iter().position(|l| l.id == id)?;
         let before = self.lines[pos].text.clone();
         if before == text {
@@ -390,7 +516,9 @@ impl Notebook {
         let now = now_ms();
         self.lines[pos].text = text.clone();
         self.lines[pos].updated_at = now;
+        let event_id = event_id.unwrap_or_else(|| self.next_event_id());
         self.events.push(BlackboardEvent::Edit {
+            id: event_id,
             line_id: id.to_string(),
             before,
             after: text,
@@ -400,10 +528,15 @@ impl Notebook {
     }
 
     /// Remove a line + log a `delete` event. `None` if the id is unknown.
-    fn delete(&mut self, id: &str) -> Option<BlackboardLine> {
+    fn delete(&mut self, id: &str, event_id: Option<String>) -> Option<BlackboardLine> {
+        if let Some(seen) = event_id.as_deref().and_then(|e| self.event(e)) {
+            return Some(self.line_after(seen));
+        }
         let pos = self.lines.iter().position(|l| l.id == id)?;
         let removed = self.lines.remove(pos);
+        let event_id = event_id.unwrap_or_else(|| self.next_event_id());
         self.events.push(BlackboardEvent::Delete {
+            id: event_id,
             line_id: id.to_string(),
             text: removed.text.clone(),
             at: now_ms(),
@@ -551,7 +684,7 @@ impl BlackboardManager {
                 dashmap::mapref::entry::Entry::Vacant(v) => {
                     v.insert(Arc::new(RwLock::new(Notebook {
                         lines: state.lines,
-                        events: state.events,
+                        events: with_legacy_event_ids(state.events),
                         counter: state.counter,
                     })));
                     restored += 1;
@@ -604,9 +737,24 @@ impl BlackboardManager {
         text: String,
         author: LineAuthor,
     ) -> BlackboardLine {
+        self.add_with_event(document_id, scope, line_id, text, author, None)
+            .await
+    }
+
+    /// [`Self::add`] for a write that carries its own event id (a client's):
+    /// kept verbatim, and a resend of an id the log holds changes nothing.
+    pub async fn add_with_event(
+        &self,
+        document_id: &str,
+        scope: &BlackboardScope,
+        line_id: Option<String>,
+        text: String,
+        author: LineAuthor,
+        event_id: Option<String>,
+    ) -> BlackboardLine {
         let handle = self.notebook(document_id, scope);
         let mut nb = handle.write().await;
-        let line = nb.add(line_id, text, author);
+        let line = nb.add(line_id, text, author, event_id);
         let state = nb.persisted();
         drop(nb);
         self.write_through(document_id, &scope.key(), state);
@@ -622,9 +770,22 @@ impl BlackboardManager {
         line_id: &str,
         text: String,
     ) -> Option<BlackboardLine> {
+        self.edit_with_event(document_id, scope, line_id, text, None)
+            .await
+    }
+
+    /// [`Self::edit`] for a write that carries its own event id.
+    pub async fn edit_with_event(
+        &self,
+        document_id: &str,
+        scope: &BlackboardScope,
+        line_id: &str,
+        text: String,
+        event_id: Option<String>,
+    ) -> Option<BlackboardLine> {
         let handle = self.notebook(document_id, scope);
         let mut nb = handle.write().await;
-        let line = nb.edit(line_id, text)?;
+        let line = nb.edit(line_id, text, event_id)?;
         let state = nb.persisted();
         drop(nb);
         self.write_through(document_id, &scope.key(), state);
@@ -639,9 +800,21 @@ impl BlackboardManager {
         scope: &BlackboardScope,
         line_id: &str,
     ) -> Option<BlackboardLine> {
+        self.delete_with_event(document_id, scope, line_id, None)
+            .await
+    }
+
+    /// [`Self::delete`] for a write that carries its own event id.
+    pub async fn delete_with_event(
+        &self,
+        document_id: &str,
+        scope: &BlackboardScope,
+        line_id: &str,
+        event_id: Option<String>,
+    ) -> Option<BlackboardLine> {
         let handle = self.notebook(document_id, scope);
         let mut nb = handle.write().await;
-        let line = nb.delete(line_id)?;
+        let line = nb.delete(line_id, event_id)?;
         let state = nb.persisted();
         drop(nb);
         self.write_through(document_id, &scope.key(), state);
@@ -793,9 +966,21 @@ impl BlackboardManager {
         line_id: &str,
         text: String,
     ) -> Option<BlackboardLine> {
+        self.edit_any_scope_with_event(document_id, line_id, text, None)
+            .await
+    }
+
+    /// [`Self::edit_any_scope`] for a write that carries its own event id.
+    pub async fn edit_any_scope_with_event(
+        &self,
+        document_id: &str,
+        line_id: &str,
+        text: String,
+        event_id: Option<String>,
+    ) -> Option<BlackboardLine> {
         for (scope_key, nb) in self.handles_for_document(document_id) {
             let mut guard = nb.write().await;
-            if let Some(line) = guard.edit(line_id, text.clone()) {
+            if let Some(line) = guard.edit(line_id, text.clone(), event_id.clone()) {
                 let state = guard.persisted();
                 drop(guard);
                 self.write_through(document_id, &scope_key, state);
@@ -814,9 +999,20 @@ impl BlackboardManager {
         document_id: &str,
         line_id: &str,
     ) -> Option<BlackboardLine> {
+        self.delete_any_scope_with_event(document_id, line_id, None)
+            .await
+    }
+
+    /// [`Self::delete_any_scope`] for a write that carries its own event id.
+    pub async fn delete_any_scope_with_event(
+        &self,
+        document_id: &str,
+        line_id: &str,
+        event_id: Option<String>,
+    ) -> Option<BlackboardLine> {
         for (scope_key, nb) in self.handles_for_document(document_id) {
             let mut guard = nb.write().await;
-            if let Some(line) = guard.delete(line_id) {
+            if let Some(line) = guard.delete(line_id, event_id.clone()) {
                 let state = guard.persisted();
                 drop(guard);
                 self.write_through(document_id, &scope_key, state);
@@ -915,6 +1111,10 @@ pub struct AddEntryRequest {
     /// Ignored when `scope` is present.
     #[serde(default)]
     pub part_id: Option<String>,
+    /// The client's own id for this write's `add` event (see
+    /// [`BlackboardEvent`]): kept verbatim; a resend changes nothing.
+    #[serde(default, rename = "eventId")]
+    pub event_id: Option<String>,
 }
 
 fn default_author() -> LineAuthor {
@@ -924,6 +1124,9 @@ fn default_author() -> LineAuthor {
 #[derive(Debug, Clone, Deserialize)]
 pub struct EditEntryRequest {
     pub text: String,
+    /// The client's own id for this write's `edit` event.
+    #[serde(default, rename = "eventId")]
+    pub event_id: Option<String>,
 }
 
 /// Query params for the scope-filtered GET / mutate routes. Either `scope`
@@ -936,6 +1139,10 @@ pub struct ScopeQuery {
     pub scope: Option<String>,
     #[serde(default)]
     pub part_id: Option<String>,
+    /// The client's own id for a DELETE's `delete` event (a query
+    /// parameter: a DELETE carries no body).
+    #[serde(default, rename = "eventId")]
+    pub event_id: Option<String>,
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -1061,7 +1268,14 @@ pub async fn add_entry(
     let document_id = crate::documents::resolve_document(&state, &headers).await?;
     let line = state
         .blackboard
-        .add(&document_id, &scope, req.id, req.text, req.author)
+        .add_with_event(
+            &document_id,
+            &scope,
+            req.id,
+            req.text,
+            req.author,
+            req.event_id,
+        )
         .await;
     Ok(Json(line))
 }
@@ -1083,14 +1297,14 @@ pub async fn edit_entry(
         (None, None) => {
             state
                 .blackboard
-                .edit_any_scope(&document_id, &id, req.text)
+                .edit_any_scope_with_event(&document_id, &id, req.text, req.event_id)
                 .await
         }
         (s, p) => {
             let scope = resolve_scope(&state, s, p)?;
             state
                 .blackboard
-                .edit(&document_id, &scope, &id, req.text)
+                .edit_with_event(&document_id, &scope, &id, req.text, req.event_id)
                 .await
         }
     };
@@ -1110,10 +1324,18 @@ pub async fn delete_entry(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let document_id = crate::documents::resolve_document(&state, &headers).await?;
     let result = match (q.scope.as_deref(), q.part_id.as_deref()) {
-        (None, None) => state.blackboard.delete_any_scope(&document_id, &id).await,
+        (None, None) => {
+            state
+                .blackboard
+                .delete_any_scope_with_event(&document_id, &id, q.event_id.clone())
+                .await
+        }
         (s, p) => {
             let scope = resolve_scope(&state, s, p)?;
-            state.blackboard.delete(&document_id, &scope, &id).await
+            state
+                .blackboard
+                .delete_with_event(&document_id, &scope, &id, q.event_id.clone())
+                .await
         }
     };
     match result {
@@ -1805,6 +2027,7 @@ mod tests {
                 part_uuid: None,
             }],
             events: vec![BlackboardEvent::Add {
+                id: "ev-1".into(),
                 line_id: "bb-1".into(),
                 text: "x".into(),
                 author: LineAuthor::Agent,
@@ -1841,5 +2064,112 @@ mod tests {
         let line: BlackboardLine = serde_json::from_str(json).expect("old-shape line must parse");
         assert_eq!(line.part_id, None);
         assert_eq!(line.part_uuid, None);
+    }
+
+    // ── Event ids (Varun 2026-12-12: "events have to have id's please") ──
+    //
+    // Found live: after the server's active document changed, a client sent a
+    // whole cached notebook (341 lines, someone else's document) into another
+    // document, because it could only tell "new" from "already there" by the
+    // POSITION of an event in the log. An event now carries its own id, minted
+    // where it is born -- by the client for its writes, here for the rest --
+    // and a write that carries an id already in the log changes nothing, so a
+    // retry can never log twice.
+
+    fn event_ids(snap: &BlackboardSnapshot) -> Vec<String> {
+        snap.events.iter().map(|e| e.id().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn every_event_has_its_own_id() {
+        let mgr = BlackboardManager::new();
+        let line = mgr.add(D, &DOC, None, "a".into(), LineAuthor::Agent).await;
+        mgr.edit(D, &DOC, &line.id, "b".into()).await;
+        mgr.delete(D, &DOC, &line.id).await;
+        let ids = event_ids(&mgr.snapshot(D, &DOC).await);
+        assert_eq!(ids.len(), 3);
+        assert!(
+            ids.iter().all(|id| !id.is_empty()),
+            "every event has an id: {ids:?}"
+        );
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), 3, "no two events share an id: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_event_id_is_kept_verbatim() {
+        let mgr = BlackboardManager::new();
+        let line = mgr
+            .add_with_event(
+                D,
+                &DOC,
+                Some("bb-1".into()),
+                "a".into(),
+                LineAuthor::User,
+                Some("ev-client-1".into()),
+            )
+            .await;
+        mgr.edit_with_event(D, &DOC, &line.id, "b".into(), Some("ev-client-2".into()))
+            .await;
+        mgr.delete_any_scope_with_event(D, &line.id, Some("ev-client-3".into()))
+            .await;
+        assert_eq!(
+            event_ids(&mgr.snapshot(D, &DOC).await),
+            vec!["ev-client-1", "ev-client-2", "ev-client-3"],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_sent_twice_is_logged_once() {
+        let mgr = BlackboardManager::new();
+        let add = || {
+            mgr.add_with_event(
+                D,
+                &DOC,
+                Some("bb-1".into()),
+                "a".into(),
+                LineAuthor::User,
+                Some("ev-1".into()),
+            )
+        };
+        add().await;
+        add().await;
+        let edit = || mgr.edit_any_scope_with_event(D, "bb-1", "b".into(), Some("ev-2".into()));
+        assert!(edit().await.is_some());
+        assert!(edit().await.is_some(), "a resent edit is a success");
+        let del = || mgr.delete_any_scope_with_event(D, "bb-1", Some("ev-3".into()));
+        assert!(del().await.is_some());
+        // The line is gone, but the delete that removed it is known: a retry
+        // of it is a success that changes nothing -- not "entry not found",
+        // which would leave a client retrying forever.
+        assert!(del().await.is_some(), "a resent delete is a success");
+        // An add resent after the line was deleted does not bring it back.
+        add().await;
+        let snap = mgr.snapshot(D, &DOC).await;
+        assert!(snap.lines.is_empty(), "the deleted line stays deleted");
+        assert_eq!(event_ids(&snap), vec!["ev-1", "ev-2", "ev-3"]);
+    }
+
+    #[tokio::test]
+    async fn a_notebook_stored_before_event_ids_loads_with_stable_ids() {
+        let row = serde_json::json!({
+            "lines": [{"id": "bb-x", "text": "kept", "author": "user", "createdAt": 5, "updatedAt": 6}],
+            "events": [
+                {"kind": "add", "lineId": "bb-x", "text": "k", "author": "user", "at": 5, "index": 0},
+                {"kind": "edit", "lineId": "bb-x", "before": "k", "after": "kept", "at": 6}
+            ],
+            "counter": 1
+        });
+        let first = BlackboardManager::new();
+        assert_eq!(first.hydrate(D, vec![(DOC.key(), row.clone())]), 1);
+        let ids = event_ids(&first.snapshot(D, &DOC).await);
+        assert_eq!(ids, vec!["legacy-0-add-bb-x-5", "legacy-1-edit-bb-x-6"]);
+        // The same row loads with the same ids every time.
+        let again = BlackboardManager::new();
+        again.hydrate(D, vec![(DOC.key(), row)]);
+        assert_eq!(event_ids(&again.snapshot(D, &DOC).await), ids);
+        // And the wire carries them.
+        let wire = serde_json::to_value(first.snapshot(D, &DOC).await).expect("serialize");
+        assert_eq!(wire["events"][0]["id"], "legacy-0-add-bb-x-5");
     }
 }

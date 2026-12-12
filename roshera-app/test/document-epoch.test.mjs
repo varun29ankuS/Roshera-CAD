@@ -85,7 +85,9 @@ test('a list re-read that finds the server elsewhere follows it', () => {
     'the scene and the notebook are loaded as a tab switch loads them',
   )
   const load = store.slice(store.indexOf('function loadDocumentContents()'))
-  assert.ok(/Promise\.all\(\[refreshSceneFromServer\(\), syncNotebook\(\)\]\)/.test(load.slice(0, 200)))
+  // The notebook loads with `enterNotebook` (2026-12-12): writes still queued
+  // belong to the document that was open and are not sent into this one.
+  assert.ok(/Promise\.all\(\[refreshSceneFromServer\(\), enterNotebook\(\)\]\)/.test(load.slice(0, 400)))
   // The tab switch uses the same loader and the same entry.
   const sw = store.slice(store.indexOf('switchTo: async'), store.indexOf('createAndSwitch: async'))
   assert.ok(sw.includes('enterDocument(id, { reopened: true })'))

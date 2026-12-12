@@ -58,6 +58,7 @@ import {
   setBlackboardAdapter,
   useBlackboardStore,
 } from '@/stores/blackboard-store'
+import { isTransient, newEvents, retryDelayMs, withEventIds } from '@/lib/blackboard-delta'
 
 const API_BASE = `${import.meta.env.VITE_API_URL || ''}/api`
 const STORAGE_KEY = 'roshera.blackboard.v1.document'
@@ -74,7 +75,7 @@ function loadLocal(): BlackboardSnapshot | null {
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<BlackboardSnapshot>
     if (!Array.isArray(parsed.lines) || !Array.isArray(parsed.events)) return null
-    const snapshot = { lines: parsed.lines, events: parsed.events }
+    const snapshot = { lines: parsed.lines, events: withEventIds(parsed.events) }
     // An untouched copy of the retired demo notebook is not user content.
     if (isLegacySeedSnapshot(snapshot)) return null
     return snapshot
@@ -100,7 +101,8 @@ async function fetchSnapshot(): Promise<BlackboardSnapshot | null> {
     if (!res.ok) return null
     const snap = (await res.json()) as Partial<BlackboardSnapshot>
     if (!Array.isArray(snap.lines) || !Array.isArray(snap.events)) return null
-    return { lines: snap.lines, events: snap.events }
+    // A server older than event ids sends none; give them the stable ones.
+    return { lines: snap.lines, events: withEventIds(snap.events) }
   } catch {
     return null
   }
@@ -124,41 +126,65 @@ function wireAuthor(author: BlackboardLine['author']): 'user' | 'agent' | 'syste
   return author
 }
 
-async function postEntry(line: BlackboardLine): Promise<void> {
+/** A write the server did not take: its status (0 = no answer) and the
+ *  server's Retry-After, so the outbox can tell a failure that can pass from
+ *  a definite answer (lib/blackboard-delta.ts `isTransient`). */
+class WriteFailure extends Error {
+  readonly status: number
+  readonly retryAfter: string | null
+  constructor(what: string, status: number, retryAfter: string | null) {
+    super(`${what} failed: ${status || 'no answer'}`)
+    this.status = status
+    this.retryAfter = retryAfter
+  }
+}
+
+async function send(what: string, url: string, init: RequestInit): Promise<void> {
+  let res: Response
+  try {
+    res = await fetch(url, init)
+  } catch {
+    throw new WriteFailure(what, 0, null)
+  }
+  if (!res.ok) throw new WriteFailure(what, res.status, res.headers.get('Retry-After'))
+}
+
+async function postEntry(line: BlackboardLine, eventId: string): Promise<void> {
   // The frontend owns line ids; the backend keeps `id` verbatim so edit /
   // delete address the same row. No scope is sent — every write lands in
   // the Document notebook.
-  const res = await fetch(`${API_BASE}/blackboard/entries`, {
+  // Each write names its event: the server keeps the id verbatim and logs a
+  // resend of it once, so a retry can never log twice.
+  await send('POST /blackboard/entries', `${API_BASE}/blackboard/entries`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       id: line.id,
       text: line.text,
       author: wireAuthor(line.author),
+      eventId,
     }),
   })
-  if (!res.ok) throw new Error(`POST /blackboard/entries failed: ${res.status}`)
 }
 
-async function patchEntry(id: string, text: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/blackboard/entries/${encodeURIComponent(id)}`, {
+async function patchEntry(id: string, text: string, eventId: string): Promise<void> {
+  await send(`PATCH /blackboard/entries/${id}`, `${API_BASE}/blackboard/entries/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, eventId }),
   })
-  if (!res.ok) throw new Error(`PATCH /blackboard/entries/${id} failed: ${res.status}`)
 }
 
-async function deleteEntry(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/blackboard/entries/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  })
-  if (!res.ok) throw new Error(`DELETE /blackboard/entries/${id} failed: ${res.status}`)
+async function deleteEntry(id: string, eventId: string): Promise<void> {
+  await send(
+    `DELETE /blackboard/entries/${id}`,
+    `${API_BASE}/blackboard/entries/${encodeURIComponent(id)}?eventId=${encodeURIComponent(eventId)}`,
+    { method: 'DELETE' },
+  )
 }
 
 async function clearBackend(): Promise<void> {
-  const res = await fetch(`${API_BASE}/blackboard/clear`, { method: 'POST' })
-  if (!res.ok) throw new Error(`POST /blackboard/clear failed: ${res.status}`)
+  await send('POST /blackboard/clear', `${API_BASE}/blackboard/clear`, { method: 'POST' })
 }
 
 // ─── Delta detection ─────────────────────────────────────────────────
@@ -194,9 +220,9 @@ function findLine(snapshot: BlackboardSnapshot, id: string): BlackboardLine | un
 // repaint clobber it. Nothing is dropped; nothing needs a reload.
 
 type PendingOp =
-  | { kind: 'add'; lineId: string; line: BlackboardLine }
-  | { kind: 'edit'; lineId: string; after: string }
-  | { kind: 'delete'; lineId: string }
+  | { kind: 'add'; eventId: string; lineId: string; line: BlackboardLine }
+  | { kind: 'edit'; eventId: string; lineId: string; after: string }
+  | { kind: 'delete'; eventId: string; lineId: string }
   | { kind: 'clear' }
 
 const outbox: PendingOp[] = []
@@ -207,14 +233,14 @@ async function sendOp(op: PendingOp): Promise<void> {
       // Prefer the freshest local text — the line may have streamed or been
       // edited since the failed attempt captured it.
       const current = useBlackboardStore.getState().lines.find((l) => l.id === op.lineId)
-      await postEntry(current ?? op.line)
+      await postEntry(current ?? op.line, op.eventId)
       break
     }
     case 'edit':
-      await patchEntry(op.lineId, op.after)
+      await patchEntry(op.lineId, op.after, op.eventId)
       break
     case 'delete':
-      await deleteEntry(op.lineId)
+      await deleteEntry(op.lineId, op.eventId)
       break
     case 'clear':
       await clearBackend()
@@ -226,17 +252,36 @@ async function sendOp(op: PendingOp): Promise<void> {
  *  rather than double-sending the head op. */
 let flushInFlight: Promise<void> | null = null
 
+/** Failures in a row, and when the next try may go out. A failed write is
+ *  retried only when its failure can pass, and then after a pause that
+ *  grows (or the server's Retry-After): retrying a rate-limited write on
+ *  every save kept the server's budget at zero (2026-12-12). */
+let failures = 0
+let retryAt = 0
+
 /** Flush queued ops in FIFO order, stopping at the first failure. The
  *  remainder stays queued for the next save or poll tick — retry cadence is
  *  bounded by those triggers, never a spin loop. */
-function flushOutbox(): Promise<void> {
+function flushOutbox(force = false): Promise<void> {
   if (flushInFlight) return flushInFlight
+  if (!force && Date.now() < retryAt) return Promise.resolve()
   const run = (async () => {
     while (outbox.length > 0) {
       try {
         await sendOp(outbox[0])
-      } catch {
-        return
+        failures = 0
+        retryAt = 0
+      } catch (err) {
+        const status = err instanceof WriteFailure ? err.status : 0
+        if (isTransient(status)) {
+          failures += 1
+          retryAt = Date.now() + retryDelayMs(failures, err instanceof WriteFailure ? err.retryAfter : null)
+          return
+        }
+        // A definite answer (the line is gone, the request is refused):
+        // retrying cannot change it, and holding it at the head would stop
+        // every write queued behind it.
+        console.warn('blackboard: a write the server refused was dropped:', err)
       }
       outbox.shift()
     }
@@ -265,24 +310,27 @@ async function persistDelta(next: BlackboardSnapshot): Promise<void> {
     // Append-only log: any new event sits at the tail. We only ever apply one
     // reducer between saves, so a single new event is the common case; if the
     // log advanced by more than one (e.g. a streamed sequence), replay the tail.
-    const newEvents: BlackboardEvent[] = next.events.slice(prev.events.length)
-    if (newEvents.length === 0 && outbox.length === 0) {
+    // An event is new when the baseline does not hold its id -- whatever
+    // the two logs' lengths (a position diff sent a whole cached notebook of
+    // another document into the active one, 2026-12-12).
+    const fresh: BlackboardEvent[] = newEvents(prev.events, next.events)
+    if (fresh.length === 0 && outbox.length === 0) {
       // No log change (e.g. `setLineText` streaming chunk, which does not
       // log) and nothing pending — nothing to send.
       return
     }
-    for (const ev of newEvents) {
+    for (const ev of fresh) {
       switch (ev.kind) {
         case 'add': {
           const line = findLine(next, ev.lineId)
-          if (line) outbox.push({ kind: 'add', lineId: ev.lineId, line })
+          if (line) outbox.push({ kind: 'add', eventId: ev.id, lineId: ev.lineId, line })
           break
         }
         case 'edit':
-          outbox.push({ kind: 'edit', lineId: ev.lineId, after: ev.after })
+          outbox.push({ kind: 'edit', eventId: ev.id, lineId: ev.lineId, after: ev.after })
           break
         case 'delete':
-          outbox.push({ kind: 'delete', lineId: ev.lineId })
+          outbox.push({ kind: 'delete', eventId: ev.id, lineId: ev.lineId })
           break
       }
     }
@@ -419,6 +467,33 @@ export async function syncNotebook(): Promise<void> {
 }
 
 /**
+ * Send what is queued now, ignoring the retry pause: a switch of document
+ * calls this BEFORE asking the server to switch, so the writes still land
+ * in the document they were made in (`stores/document-store.ts`).
+ */
+export async function flushNotebook(): Promise<void> {
+  await flushOutbox(true)
+}
+
+/**
+ * The server is in another document: load its notebook. Writes still queued
+ * belonged to the document that was open -- the REST surface addresses the
+ * active document only, so sending them now would write them into this one.
+ * They are dropped, and said so.
+ */
+export async function enterNotebook(): Promise<void> {
+  if (flushInFlight) await flushInFlight
+  if (outbox.length > 0) {
+    console.warn(`blackboard: ${outbox.length} unsent write(s) of the previous document were dropped on a change of document`)
+    outbox.length = 0
+  }
+  failures = 0
+  retryAt = 0
+  const snap = await fetchSnapshot()
+  if (snap) applyRemoteSnapshot(snap)
+}
+
+/**
  * Install the backend adapter and start syncing. Idempotent. Returns a
  * teardown that stops the poll (the adapter stays installed, the desired
  * steady state for the app).
@@ -430,6 +505,10 @@ export async function syncNotebook(): Promise<void> {
  */
 export function installBackendBlackboard(intervalMs: number = POLL_INTERVAL_MS): () => void {
   setBlackboardAdapter(backendBlackboardAdapter)
+  // What the store started with (the cache) is the baseline: none of it is
+  // new, so none of it is sent -- it may even be another document's.
+  const state = useBlackboardStore.getState()
+  lastApplied = { lines: state.lines, events: state.events }
 
   // Initial hydration.
   void syncNotebook()

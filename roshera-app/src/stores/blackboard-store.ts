@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { NO_THINKING, type TurnThinking } from '@/lib/agent-thinking'
+import { withEventIds } from '@/lib/blackboard-delta'
 
 /**
  * BLACKBOARD STORE
@@ -126,10 +127,19 @@ export interface BlackboardLine {
   partUuid?: string
 }
 
+/** One entry of the notebook's append-only log. `id` is the event's own,
+ *  minted where it is born (`newEventId` here, the server for an agent's
+ *  writes) and sent verbatim, so the two sides tell an event they already
+ *  hold by id -- never by its position in the log (lib/blackboard-delta.ts). */
 export type BlackboardEvent =
-  | { kind: 'add'; lineId: string; text: string; author: LineAuthor; at: number; index: number }
-  | { kind: 'edit'; lineId: string; before: string; after: string; at: number }
-  | { kind: 'delete'; lineId: string; text: string; at: number; index: number }
+  | { id: string; kind: 'add'; lineId: string; text: string; author: LineAuthor; at: number; index: number }
+  | { id: string; kind: 'edit'; lineId: string; before: string; after: string; at: number }
+  | { id: string; kind: 'delete'; lineId: string; text: string; at: number; index: number }
+
+/** A fresh event id: unique across tabs, clients and reloads. */
+export function newEventId(): string {
+  return `ev-${crypto.randomUUID()}`
+}
 
 /**
  * PERSISTENCE SEAM
@@ -166,7 +176,9 @@ const localStorageAdapter: BlackboardPersistenceAdapter = {
       if (!raw) return null
       const parsed = JSON.parse(raw) as Partial<BlackboardSnapshot>
       if (!Array.isArray(parsed.lines) || !Array.isArray(parsed.events)) return null
-      const snapshot = { lines: parsed.lines, events: parsed.events }
+      // A cache written before events had ids gets the stable ones the server
+      // gives the same events.
+      const snapshot = { lines: parsed.lines, events: withEventIds(parsed.events) }
       // An untouched copy of the retired demo notebook is not user content.
       if (isLegacySeedSnapshot(snapshot)) return null
       return snapshot
@@ -340,7 +352,7 @@ export const useBlackboardStore = create<BlackboardState>((set) => ({
       ]
       const events: BlackboardEvent[] = [
         ...state.events,
-        { kind: 'add', lineId: id, text, author, at: now, index },
+        { id: newEventId(), kind: 'add', lineId: id, text, author, at: now, index },
       ]
       persist({ lines, events })
       return { lines, events }
@@ -375,7 +387,7 @@ export const useBlackboardStore = create<BlackboardState>((set) => ({
       )
       const events: BlackboardEvent[] = [
         ...state.events,
-        { kind: 'edit', lineId: id, before: existing.text, after: text, at: now },
+        { id: newEventId(), kind: 'edit', lineId: id, before: existing.text, after: text, at: now },
       ]
       persist({ lines, events })
       return { lines, events }
@@ -390,7 +402,7 @@ export const useBlackboardStore = create<BlackboardState>((set) => ({
       const lines = state.lines.filter((l) => l.id !== id)
       const events: BlackboardEvent[] = [
         ...state.events,
-        { kind: 'delete', lineId: id, text: existing.text, at: now, index },
+        { id: newEventId(), kind: 'delete', lineId: id, text: existing.text, at: now, index },
       ]
       persist({ lines, events })
       return { lines, events }
