@@ -36,6 +36,22 @@ test('every command has an icon from the rendered set, rendered at every size', 
   }
 })
 
+test('the sketch tools draw with rendered icons, and every sketch icon exists at every size', () => {
+  // Varun 2026-12-13: our own icons, expanded to every sketch tool. The
+  // draw and modify buttons use the rendered set (an upright sketch panel,
+  // the curve in yellow); the line glyphs stay for the constraint marks.
+  for (const c of CATALOG.filter((c) => /^sketch\.(draw|modify)\./.test(c.id) || c.id === 'sketch.offset' || c.id === 'sketch.linear-pattern')) {
+    assert.ok('tool' in COMMAND_ICONS[c.id], `${c.id} uses a rendered icon`)
+  }
+  const sketchIcons = TOOL_ICON_NAMES.filter((n) => n.startsWith('sketch-'))
+  assert.ok(sketchIcons.length >= 33, `the sketch set: ${sketchIcons.length}`)
+  for (const name of sketchIcons) {
+    for (const px of [16, 24, 32, 48, 64]) {
+      assert.ok(existsSync(join(here, '..', 'public', 'icons', 'tools', `${name}-${px}.png`)), `${name}-${px}.png`)
+    }
+  }
+})
+
 const ALL_TABS = [...PART_TABS, SKETCH_TAB]
 
 test('every ribbon tool is a registry command; no tab or group is empty', () => {

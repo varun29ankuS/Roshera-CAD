@@ -2,7 +2,7 @@
 
     python scripts/icons/build.py [--only name,name] [--sizes 16,24,32,48,64]
 
-Renders every scene in scenes.TOOLS and scenes.GLYPHS at each size into
+Renders every scene in scenes.TOOLS, scenes_sketch.SKETCH_TOOLS and scenes.GLYPHS at each size into
 public/icons/<family>/<name>-<size>.png, writes the typed manifest
 src/components/ui/icon-manifest.ts, and a contact sheet
 scripts/icons/contact-sheet.png for review. Requires numpy.
@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from render import render  # noqa: E402
 from scenes import GLYPHS, TOOLS  # noqa: E402
+from scenes_sketch import SKETCH_TOOLS  # noqa: E402
 
 APP = os.path.dirname(os.path.dirname(HERE))
 SIZES = [16, 24, 32, 48, 64]
@@ -66,7 +67,9 @@ def main():
     args = ap.parse_args()
     only = {s for s in args.only.split(",") if s}
     sizes = [int(s) for s in args.sizes.split(",")]
-    families = {"tools": TOOLS, "ui": GLYPHS}
+    # Sketch tools render in the tools family: the same CAD style, an
+    # upright sketch panel in place of a part.
+    families = {"tools": {**TOOLS, **SKETCH_TOOLS}, "ui": GLYPHS}
     sheet, problems = [], []
     for family, table in families.items():
         out = os.path.join(APP, "public", "icons", family)

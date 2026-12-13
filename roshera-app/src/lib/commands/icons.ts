@@ -1,10 +1,11 @@
 /**
  * Every command's icon (U1; Varun 2026-12-12: "build icons whereever
  * needed"). Keyed by every `CommandId`, so a command without an icon does not
- * compile. `tool` names a modelling icon (a small part in isometric) and
- * `ui` an interface glyph, both from our rendered set (`scripts/icons`);
- * `sketch` names one of the sketch bench's line icons
- * (`components/sketch/sketch-icons`), drawn for the sketch's flat geometry.
+ * compile. `tool` names a rendered tool icon (a small part, or for a sketch
+ * tool an upright sketch panel, in isometric) and `ui` an interface glyph,
+ * both from our rendered set (`scripts/icons`); `sketch` names one of the
+ * sketch bench's line icons (`components/sketch/sketch-icons`), kept for the
+ * constraint marks, which the sketch also draws on its own geometry.
  * Dependency free (types only), so the tests read it.
  */
 
@@ -20,26 +21,28 @@ const t = (tool: ToolIconName): IconRef => ({ tool })
 const u = (ui: UiIconName): IconRef => ({ ui })
 const k = (sketch: SketchIconName): IconRef => ({ sketch })
 
-const DRAW_ICON: Record<(typeof SKETCH_DRAW)[number][0], SketchIconName> = {
-  line: 'LineIcon',
-  centerline: 'CenterlineIcon',
-  rectangle: 'RectIcon',
-  'center-rectangle': 'CenterRectIcon',
-  circle: 'CircleIcon',
-  arc3: 'Arc3Icon',
-  'arc-center': 'CenterArcIcon',
-  polygon: 'PolygonIcon',
-  slot: 'SlotIcon',
-  spline: 'SplineIcon',
-  point: 'PointIcon',
+// Sketch tools draw with the rendered set (scripts/icons/scenes_sketch.py,
+// 2026-12-13): an upright sketch panel, the curve the tool makes in yellow.
+const DRAW_ICON: Record<(typeof SKETCH_DRAW)[number][0], IconRef> = {
+  line: t('line'),
+  centerline: t('sketch-centerline'),
+  rectangle: t('rectangle'),
+  'center-rectangle': t('sketch-center-rectangle'),
+  circle: t('circle'),
+  arc3: t('sketch-arc-3pt'),
+  'arc-center': t('sketch-arc-center'),
+  polygon: t('sketch-polygon'),
+  slot: t('sketch-slot'),
+  spline: t('sketch-spline'),
+  point: t('point'),
 }
-const MODIFY_ICON: Record<(typeof SKETCH_MODIFY)[number][0], SketchIconName> = {
-  trim: 'TrimIcon',
-  extend: 'ExtendIcon',
-  fillet: 'SketchFilletIcon',
-  chamfer: 'SketchChamferIcon',
-  mirror: 'MirrorIcon',
-  'circular-pattern': 'CircularPatternIcon',
+const MODIFY_ICON: Record<(typeof SKETCH_MODIFY)[number][0], IconRef> = {
+  trim: t('sketch-trim'),
+  extend: t('sketch-extend'),
+  fillet: t('sketch-fillet'),
+  chamfer: t('sketch-chamfer'),
+  mirror: t('sketch-mirror'),
+  'circular-pattern': t('sketch-circular-pattern'),
 }
 const CONSTRAINT_ICON: Record<SketchConstraint, SketchIconName> = {
   Horizontal: 'HorizontalIcon',
@@ -130,13 +133,13 @@ export const COMMAND_ICONS: Record<CommandId, IconRef> = {
   'help.getting-started': u('help'),
   'theme.toggle': u('moon'),
 
-  ...(Object.fromEntries(SKETCH_DRAW.map(([tool]) => [`sketch.draw.${tool}`, k(DRAW_ICON[tool])])) as Record<`sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`, IconRef>),
-  ...(Object.fromEntries(SKETCH_MODIFY.map(([tool]) => [`sketch.modify.${tool}`, k(MODIFY_ICON[tool])])) as Record<`sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`, IconRef>),
+  ...(Object.fromEntries(SKETCH_DRAW.map(([tool]) => [`sketch.draw.${tool}`, DRAW_ICON[tool]])) as Record<`sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`, IconRef>),
+  ...(Object.fromEntries(SKETCH_MODIFY.map(([tool]) => [`sketch.modify.${tool}`, MODIFY_ICON[tool]])) as Record<`sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`, IconRef>),
   ...(Object.fromEntries(SKETCH_CONSTRAINTS.map(([kind]) => [`sketch.constrain.${kind.toLowerCase()}`, k(CONSTRAINT_ICON[kind])])) as Record<`sketch.constrain.${Lowercase<SketchConstraint>}`, IconRef>),
   'sketch.fix': k('FixIcon'),
   'sketch.dimension': k('DimensionIcon'),
-  'sketch.offset': k('OffsetIcon'),
-  'sketch.linear-pattern': k('LinearPatternIcon'),
+  'sketch.offset': t('sketch-offset'),
+  'sketch.linear-pattern': t('sketch-linear-pattern'),
   'sketch.select': k('SelectIcon'),
   'sketch.delete': k('DeleteIcon'),
   'sketch.construction': k('ConstructionIcon'),
