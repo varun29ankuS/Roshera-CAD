@@ -266,3 +266,14 @@ test('where a spline crosses a line is marked too', async () => {
   assert.equal(xs.length, 1, JSON.stringify(xs))
   assert.ok(Math.hypot(xs[0].at[0], xs[0].at[1]) < 1e-3, JSON.stringify(xs[0].at))
 })
+
+test('a drag the kernel held back says so, and a drag that moved says nothing', async () => {
+  // The kernel writes only solutions (2026-12-13): a drag that would break
+  // one of the sketch's own constraints leaves the sketch as it was, and
+  // the user is told why the point snapped back.
+  const { dragHeldBackNote } = await lib()
+  assert.equal(dragHeldBackNote({ applied: true, violations: [] }), null)
+  assert.equal(dragHeldBackNote({ violations: [] }), null, 'an older server never held anything back')
+  assert.match(dragHeldBackNote({ applied: false, violations: [['c1', 2.5]] }), /break a constraint, so the sketch stays as it was/)
+  assert.match(dragHeldBackNote({ applied: false, violations: [['c1', 1], ['c2', 1]] }), /break 2 constraints/)
+})

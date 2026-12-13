@@ -2196,11 +2196,17 @@ pub async fn build_op(
                         };
                         entities.push(e);
                     }
-                    sketch.add_constraint(Constraint::new_geometric(
-                        *kind,
-                        entities,
-                        geometry_engine::sketch2d::ConstraintPriority::Required,
-                    ));
+                    // The same door every other way in uses: a shape the
+                    // kernel does not define is refused here, naming the
+                    // step, instead of being stored for the solver to
+                    // refuse on every solve after.
+                    sketch
+                        .try_add_constraint(Constraint::new_geometric(
+                            *kind,
+                            entities,
+                            geometry_engine::sketch2d::ConstraintPriority::Required,
+                        ))
+                        .map_err(|e| refuse(i, e.to_string()))?;
                     constrained = true;
                 }
             }

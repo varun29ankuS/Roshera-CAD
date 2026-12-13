@@ -38,6 +38,7 @@ import {
   type PlanOp,
   type SnapKind,
   type Vec2,
+  dragHeldBackNote,
 } from '@/lib/sketch-bench'
 
 const API_BASE = `${(import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL ?? ''}/api`
@@ -357,7 +358,11 @@ export const useSketchBench = create<BenchState>((set, get) => {
       }),
 
     dragPoint: (pointId, to) =>
-      op((id) => csketchApi.drag(id, { entity: { Point: pointId }, target: { kind: 'point', params: { x: to[0], y: to[1] } } })),
+      op(async (id) => {
+        const report = await csketchApi.drag(id, { entity: { Point: pointId }, target: { kind: 'point', params: { x: to[0], y: to[1] } } })
+        const note = dragHeldBackNote(report)
+        if (note) throw new Error(note)
+      }),
 
     sketchId: null,
     plane: 'xy',

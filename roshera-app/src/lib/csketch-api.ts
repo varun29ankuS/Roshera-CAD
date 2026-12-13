@@ -426,6 +426,10 @@ export interface SketchSolveReport {
   entities_solved: number
   constraints_solved: number
   entities_skipped: EntityRef[]
+  /** False when one of the sketch's own constraints could not be held:
+   *  that part of the sketch kept the geometry it had (the kernel writes
+   *  only solutions). Absent on replies from servers before 2026-12-13. */
+  applied?: boolean
 }
 
 /**

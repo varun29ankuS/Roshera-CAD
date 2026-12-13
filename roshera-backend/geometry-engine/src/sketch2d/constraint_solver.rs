@@ -1955,6 +1955,34 @@ impl ConstraintSolver {
             .sum()
     }
 
+    /// Every entity that shares a connected component with one of the
+    /// given constraints.
+    ///
+    /// Components share no variable, so a component whose constraints
+    /// all hold is a solution of its own however the others fare. The
+    /// sketch bridge uses this to keep the geometry of exactly the
+    /// components a solve could not settle, and write the rest.
+    pub(crate) fn entities_sharing_a_component_with(
+        &self,
+        constraints: &HashSet<ConstraintId>,
+    ) -> HashSet<EntityRef> {
+        let mut entities = HashSet::new();
+        if constraints.is_empty() {
+            return entities;
+        }
+        for component in self.split_components() {
+            let touched = component.constraint_indices.iter().any(|&i| {
+                self.constraints
+                    .get(i)
+                    .is_some_and(|c| constraints.contains(&c.id))
+            });
+            if touched {
+                entities.extend(component.entities.iter().copied());
+            }
+        }
+        entities
+    }
+
     /// Build the connected components of the current constraint graph.
     ///
     /// Nodes are the registered entities; edges are (a) every

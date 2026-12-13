@@ -13879,6 +13879,37 @@ async fn a_drawn_shape_is_built_in_one_request_or_not_at_all() {
     );
 }
 
+/// A build plan's constraints pass the same shape check as every other way
+/// in: `Parallel` on two circles means nothing, so the plan is refused at
+/// that step and builds nothing -- it is never stored for the solver to
+/// trip over later.
+#[tokio::test]
+async fn a_build_plan_with_a_constraint_of_no_defined_shape_builds_nothing() {
+    let state = make_test_state().await;
+    let (_, body) = dispatch(&state, json_post("/api/csketch", json!({}))).await;
+    let sk = body["id"].as_str().expect("sketch id").to_string();
+    let plan = json!({ "ops": [
+        {"op": "circle", "key": "a", "c": [0.0, 0.0], "r": 5.0},
+        {"op": "circle", "key": "b", "c": [20.0, 0.0], "r": 5.0},
+        {"op": "constrain", "kind": "Parallel", "refs": [
+            {"kind": "Circle", "ref": "a"}, {"kind": "Circle", "ref": "b"}
+        ]}
+    ]});
+    let (s, b) = dispatch(&state, json_post(&format!("/api/csketch/{sk}/build"), plan)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["error"].as_str().is_some_and(|e| e.contains("step 2")),
+        "names the step: {b}"
+    );
+    let (_, snap) = dispatch(&state, json_get(&format!("/api/csketch/{sk}"))).await;
+    assert_eq!(
+        snap["circles"].as_array().map(Vec::len),
+        Some(0),
+        "the refused plan left nothing: {snap}"
+    );
+    assert_eq!(snap["constraint_count"], 0, "{snap}");
+}
+
 /// One tree for parts and features (Varun 2026-11-14): each feature in the
 /// chapters names the LIVE part it ended up in, so the tree nests it there.
 #[tokio::test]

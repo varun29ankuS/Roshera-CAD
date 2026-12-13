@@ -13,7 +13,7 @@
  *  - `entityPaths`, `pickEntity`: what to draw, and what a click hits.
  */
 
-import type { CSketchSummary, EntityRef, GeometricConstraint } from './csketch-api'
+import type { CSketchSummary, EntityRef, GeometricConstraint, SketchSolveReport } from './csketch-api'
 
 export type Vec2 = [number, number]
 
@@ -1047,4 +1047,12 @@ export function showsMark(entities: EntityRef[], s: CSketchSummary): boolean {
  *  points are sketch points -- drag one and the curve reshapes. */
 export function controlPolygons(s: CSketchSummary): Vec2[][] {
   return (s.splines ?? []).map((sp) => sp.control_points.map((p) => [p[0], p[1]] as Vec2))
+}
+
+/** What to tell the user when a drag could not be held: the kernel writes
+ *  only solutions, so the sketch stayed as it was. Null when it moved. */
+export function dragHeldBackNote(report: Pick<SketchSolveReport, 'applied' | 'violations'>): string | null {
+  if (report.applied !== false) return null
+  const n = report.violations.length
+  return `That drag would break ${n === 1 ? 'a constraint' : `${n} constraints`}, so the sketch stays as it was.`
 }

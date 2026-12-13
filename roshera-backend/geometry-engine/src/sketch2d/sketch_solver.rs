@@ -69,6 +69,7 @@ use super::sketch::Sketch;
 use super::spline2d::{BSpline2d, NurbsCurve2d, ParametricSpline2d, Spline2d};
 use super::{Circle2d, Line2d, LineSegment2d, Point2d, Ray2d, Vector2d};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use thiserror::Error;
 
 /// Tag for an entity the bridge skipped because the solver does not yet
@@ -251,6 +252,24 @@ pub struct SketchSolveReport {
     /// not part of it. `None` only on payloads recorded before SK-C4.
     #[serde(default)]
     pub dof: Option<DofReport>,
+    /// Whether the whole result was written into the sketch.
+    ///
+    /// True when every one of the sketch's OWN constraints holds at the
+    /// solver's result (a drag's temporary pull may stay unmet: that is
+    /// how a drag toward an unreachable cursor lands on the nearest
+    /// reachable point). False when any of them is left violated: that
+    /// constraint's connected component has no solution to write, so
+    /// its entities keep the geometry they had, while components that
+    /// share no variable with it and did settle are written. `status`
+    /// and `violations` say what the attempt could not hold. Payloads
+    /// recorded before this field read `true`, which is what those
+    /// solves did.
+    #[serde(default = "applied_by_default")]
+    pub applied: bool,
+}
+
+fn applied_by_default() -> bool {
+    true
 }
 
 impl SketchSolveReport {
@@ -753,7 +772,32 @@ pub fn solve_drag_with_options(
     options: SolveOptions,
 ) -> Result<SketchSolveReport, SketchSolveError> {
     let extra = build_drag_constraints(sketch, dragged, target)?;
-    solve_internal(sketch, options, extra)
+    let (pulled, held_back) = solve_settling(sketch, options, extra)?;
+    if !held_back.contains(&dragged) {
+        return Ok(pulled);
+    }
+    // The pull could not be honoured without bending one of the
+    // sketch's own constraints (an unreachable cursor, or a pull
+    // strong enough to drag a rigid row with it), so the dragged
+    // point's component kept its geometry. Start again from the
+    // cursor: put the dragged point there and solve the sketch's own
+    // constraints alone. The solver's minimum-norm steps take the
+    // nearest configuration that holds them — a point held on a
+    // circle lands where the circle meets the line to the cursor. If
+    // that component still cannot settle, the sketch goes back
+    // exactly as it was and the first attempt's report says why.
+    let before = sketch.snapshot_entity_geometry();
+    if let (EntityRef::Point(id), DragTarget::Point(at)) = (dragged, target) {
+        if let Some(mut entry) = sketch.points().get_mut(&id) {
+            entry.value_mut().position = at;
+        }
+    }
+    let (settled, still_held) = solve_settling(sketch, options, Vec::new())?;
+    if !still_held.contains(&dragged) {
+        return Ok(settled);
+    }
+    sketch.restore_entity_geometry(&before);
+    Ok(pulled)
 }
 
 /// Analyse the sketch's degrees of freedom.
@@ -1360,6 +1404,16 @@ fn solve_internal(
     options: SolveOptions,
     extra_constraints: Vec<super::constraints::Constraint>,
 ) -> Result<SketchSolveReport, SketchSolveError> {
+    solve_settling(sketch, options, extra_constraints).map(|(report, _)| report)
+}
+
+/// [`solve_internal`], also naming the entities whose geometry was
+/// held back (see below) so a drag can tell whether its own point was.
+fn solve_settling(
+    sketch: &Sketch,
+    options: SolveOptions,
+    extra_constraints: Vec<super::constraints::Constraint>,
+) -> Result<(SketchSolveReport, HashSet<EntityRef>), SketchSolveError> {
     validate_options(&options)?;
 
     let mut solver = ConstraintSolver::new();
@@ -1370,26 +1424,58 @@ fn solve_internal(
     let entities_solved = populate_solver(sketch, &solver);
     let entities_skipped = collect_unsupported(sketch);
 
+    // A drag's temporary pull rows may stay unmet (that is what an
+    // unreachable cursor means); the sketch's own constraints may not.
+    let pull_ids: HashSet<ConstraintId> = extra_constraints.iter().map(|c| c.id).collect();
     let mut constraints = sketch.all_constraints();
     constraints.extend(extra_constraints);
     let constraints_solved = constraints.len();
     solver.set_constraints(constraints);
 
-    let result: SolverResult = solver.solve();
+    let mut result: SolverResult = solver.solve();
 
+    // Only a solution enters the sketch. A component that leaves one
+    // of the sketch's own constraints violated — a conflict's
+    // least-squares compromise, an iteration cap hit half way, a pull
+    // that bent a rigid constraint — has no solution to write, so its
+    // entities keep the geometry they had. Components share no
+    // variable, so every other component's result is a solution of its
+    // own and is written. `Unstable` writes nothing at all: a
+    // non-finite residual does not compare above tolerance, so it
+    // cannot show as a violation.
+    let violated: HashSet<ConstraintId> = result
+        .violations
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !pull_ids.contains(id))
+        .collect();
+    let unstable = matches!(result.status, SolverStatus::Unstable);
+    let held_back: HashSet<EntityRef> = if unstable {
+        result.entity_updates.keys().copied().collect()
+    } else {
+        solver.entities_sharing_a_component_with(&violated)
+    };
+    result
+        .entity_updates
+        .retain(|entity, _| !held_back.contains(entity));
     apply_solver_result(sketch, &result);
+    let applied = violated.is_empty() && !unstable;
     let dof = analyze_dofs(sketch);
     let status = rank_verdict(result.status, &result.violations, &dof);
 
-    Ok(SketchSolveReport {
-        status,
-        violations: result.violations,
-        solve_time_ms: result.solve_time_ms,
-        entities_solved,
-        constraints_solved,
-        entities_skipped,
-        dof: Some(dof),
-    })
+    Ok((
+        SketchSolveReport {
+            status,
+            violations: result.violations,
+            solve_time_ms: result.solve_time_ms,
+            entities_solved,
+            constraints_solved,
+            entities_skipped,
+            dof: Some(dof),
+            applied,
+        },
+        held_back,
+    ))
 }
 
 /// The solve verdict a caller sees (SK-C4): Newton's outcome where the
@@ -2991,6 +3077,7 @@ mod tests {
             constraints_solved: 0,
             entities_skipped: Vec::new(),
             dof: None,
+            applied: true,
         }
     }
 
@@ -4681,5 +4768,142 @@ mod tests {
             "a refusal is not a singular CONFIGURATION - moving the geometry \
              cannot make an undefined shape enforceable"
         );
+    }
+
+    // ── A failed solve leaves the sketch as it found it ────────────
+
+    fn pin(sketch: &Sketch, p: crate::sketch2d::Point2dId, x: f64, y: f64) {
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(x),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::YCoordinate(y),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+    }
+
+    #[test]
+    fn a_solve_that_cannot_hold_every_constraint_writes_nothing_back() {
+        // One free point told to sit at x = 0 and at x = 10: no
+        // configuration holds both. The solver's least-squares
+        // compromise (x = 5) is not a solution, so the sketch must
+        // keep the geometry it had, and the report must still say why.
+        let sketch = fresh_sketch();
+        let p = sketch.add_point(Point2d::new(3.0, 4.0));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(0.0),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(10.0),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        let report = solve(&sketch).expect("solve runs");
+        assert!(
+            !report.converged(),
+            "a conflict cannot converge: {:?}",
+            report.status
+        );
+        assert!(
+            !report.violations.is_empty(),
+            "the report names what failed"
+        );
+        assert!(
+            !report.applied,
+            "the report says the geometry was left alone"
+        );
+        let pos = sketch.points().get(&p).expect("p").value().position;
+        assert_eq!(
+            (pos.x, pos.y),
+            (3.0, 4.0),
+            "geometry must be bit-identical to before"
+        );
+    }
+
+    #[test]
+    fn a_drag_to_an_unreachable_target_still_lands_on_the_nearest_reachable_point() {
+        // b is held 5 from a fixed centre a; the cursor asks for (20, 0),
+        // which no configuration reaches. The drag's own pull is the
+        // only thing left unmet, so the drag must still move b onto
+        // the circle toward the cursor: (5, 0).
+        let sketch = fresh_sketch();
+        let a = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(0.0, 5.0));
+        pin(&sketch, a, 0.0, 0.0);
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(5.0),
+            vec![EntityRef::Point(a), EntityRef::Point(b)],
+            ConstraintPriority::Required,
+        ));
+        let report = solve_drag(
+            &sketch,
+            EntityRef::Point(b),
+            DragTarget::Point(Point2d::new(20.0, 0.0)),
+        )
+        .expect("drag runs");
+        assert!(
+            report.applied,
+            "the sketch's own constraints held: {:?}",
+            report.violations
+        );
+        let pb = sketch.points().get(&b).expect("b").value().position;
+        assert!(
+            (pb.x - 5.0).abs() < 1e-3 && pb.y.abs() < 1e-3,
+            "b should reach (5, 0), got ({}, {})",
+            pb.x,
+            pb.y
+        );
+    }
+
+    #[test]
+    fn a_conflict_in_one_group_holds_back_that_group_only() {
+        // p carries a conflict; q, sharing nothing with p, is simply
+        // pinned. q's group is a solution on its own and is written;
+        // p's group has none and keeps its geometry exactly.
+        let sketch = fresh_sketch();
+        let p = sketch.add_point(Point2d::new(3.0, 4.0));
+        let q = sketch.add_point(Point2d::new(7.0, 7.0));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(0.0),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(10.0),
+            vec![EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        pin(&sketch, q, 1.0, 2.0);
+        let report = solve(&sketch).expect("solve runs");
+        assert!(!report.applied);
+        let pp = sketch.points().get(&p).expect("p").value().position;
+        assert_eq!(
+            (pp.x, pp.y),
+            (3.0, 4.0),
+            "the conflicted group keeps its geometry"
+        );
+        let pq = sketch.points().get(&q).expect("q").value().position;
+        assert!(
+            (pq.x - 1.0).abs() < 1e-9 && (pq.y - 2.0).abs() < 1e-9,
+            "the group that settled is written: ({}, {})",
+            pq.x,
+            pq.y
+        );
+    }
+
+    #[test]
+    fn a_solve_that_holds_every_constraint_writes_its_result_back() {
+        let sketch = fresh_sketch();
+        let p = sketch.add_point(Point2d::new(3.0, 4.0));
+        pin(&sketch, p, 1.0, 2.0);
+        let report = solve(&sketch).expect("solve runs");
+        assert!(report.converged() && report.applied, "{:?}", report.status);
+        let pos = sketch.points().get(&p).expect("p").value().position;
+        assert!((pos.x - 1.0).abs() < 1e-9 && (pos.y - 2.0).abs() < 1e-9);
     }
 }
