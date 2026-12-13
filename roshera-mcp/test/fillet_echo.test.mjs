@@ -130,7 +130,13 @@ await check("(f3) the server answers the kernel's report", async () => {
   assert.ok(start > 0, "fillet_edges_endpoint is no longer in main.rs");
   const end = main.indexOf("\nasync fn ", start + 10);
   const fn = main.slice(start, end);
-  assert.match(fn, /fillet_edges_reported as kernel_fillet/, "the endpoint calls the reporting entry point");
+  // The kernel call lives in `fillet_apply`, shared with the preview route
+  // (1231a0ba): the endpoint calls it, and it calls the reporting entry point.
+  assert.match(fn, /fillet_apply\(/, "the endpoint builds through fillet_apply");
+  const applyAt = main.indexOf("fn fillet_apply(");
+  assert.ok(applyAt > 0, "fillet_apply is no longer in main.rs");
+  const apply = main.slice(applyAt, main.indexOf("\nfn ", applyAt + 10));
+  assert.match(apply, /fillet_edges_reported as kernel_fillet/, "fillet_apply calls the reporting entry point");
   assert.match(fn, /"filleted_edges": filleted_edges/);
   assert.match(fn, /"skipped_edges": skipped_edges/);
 });
