@@ -11377,6 +11377,16 @@ async fn a_dimension_edit_that_cannot_converge_is_reverted_whatever_the_count() 
         "5 and 7 for one distance cannot both hold; the edit must be \
          reverted, not accepted as under-constrained: {status} {body}"
     );
+    // The route runs the kernel's dimension edit: its conflict says why
+    // and carries the `folded` list (empty: a contradiction, not a
+    // mirror choice turned over).
+    let details = if body["details"].is_object() {
+        &body["details"]
+    } else {
+        &body["error"]["details"]
+    };
+    assert_eq!(details["reason"], "not_converged", "{body}");
+    assert_eq!(details["folded"], json!([]), "{body}");
 
     let (status, body) = dispatch(
         &state,

@@ -421,9 +421,14 @@ pub struct ConstraintUpdateResponse {
 /// to the one before the request.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConstraintUpdateConflict {
-    /// Why the edit was rejected. One of `"over_constrained"`,
-    /// `"not_converged"`, `"unstable"`.
+    /// Why the edit was rejected. One of `"folded"`,
+    /// `"over_constrained"`, `"not_converged"`, `"unstable"`.
     pub reason: &'static str,
+    /// For `"folded"`: the constraints whose mirror choice the edit
+    /// would have turned over (a triangle of distances turned the other
+    /// way, a point or tangent circle across its line). The edit solved,
+    /// but into a different design, so it was refused. Empty otherwise.
+    pub folded: Vec<Uuid>,
     /// Full solver status from the failed solve.
     pub status: SolverStatus,
     /// Constraint residuals that remained above the conflict
@@ -499,26 +504,7 @@ fn dimensional_error_to_api(err: DimensionalUpdateError) -> ApiError {
 /// Used to capture the old value before an edit so the handler can
 /// revert on conflict.
 fn dimensional_scalar(d: &DimensionalConstraint) -> Option<f64> {
-    match d {
-        DimensionalConstraint::Distance(v)
-        | DimensionalConstraint::Angle(v)
-        | DimensionalConstraint::Radius(v)
-        | DimensionalConstraint::Diameter(v)
-        | DimensionalConstraint::Length(v)
-        | DimensionalConstraint::XCoordinate(v)
-        | DimensionalConstraint::YCoordinate(v)
-        | DimensionalConstraint::Area(v)
-        | DimensionalConstraint::Perimeter(v)
-        | DimensionalConstraint::ArcLength(v)
-        | DimensionalConstraint::Curvature(v)
-        | DimensionalConstraint::Slope(v)
-        | DimensionalConstraint::OffsetDistance(v)
-        | DimensionalConstraint::AspectRatio(v)
-        | DimensionalConstraint::MinDistance(v)
-        | DimensionalConstraint::MaxDistance(v)
-        | DimensionalConstraint::MomentOfInertia(v) => Some(*v),
-        DimensionalConstraint::CenterOfMass { .. } => None,
-    }
+    d.scalar()
 }
 
 /// Build the 404 returned when a sketch id is not in the manager.
@@ -1291,6 +1277,74 @@ pub async fn delete_entities(
     Ok(Json(summarise(&sketch)))
 }
 
+/// A dimension edit's outcome as the value route decides it.
+pub(crate) struct ValueEdit {
+    /// The kept solve, or the refused attempt's.
+    pub report: SketchSolveReport,
+    /// Constraints a refused edit would have turned over (`"folded"`).
+    pub folded: Vec<Uuid>,
+    /// `None` when the edit stands; otherwise why it is reverted:
+    /// `"folded"`, `"over_constrained"`, `"not_converged"` or
+    /// `"unstable"`.
+    pub conflict_reason: Option<&'static str>,
+}
+
+/// Run the kernel's dimension edit and decide whether it stands -- the
+/// one decision the value route makes, shared with its tests.
+///
+/// `edit_dimension` sets the value, solves, steps the value in when a
+/// direct solve cannot keep the design, and itself restores geometry
+/// and value when it refuses (a mirror choice turned over, or no
+/// solution). An edit it keeps can still be reverted here on status:
+/// `Converged` and `UnderConstrained` stand (the latter means DOFs
+/// remain); `OverConstrained`, `Unstable` and a `NotConverged` above
+/// the visual threshold do not.
+pub(crate) fn value_edit(
+    sketch: &Sketch,
+    constraint_id: &ConstraintId,
+    value: f64,
+) -> Result<ValueEdit, ApiError> {
+    let edit = geometry_engine::sketch2d::edit_dimension(
+        sketch,
+        constraint_id,
+        value,
+        SolveOptions::default(),
+    )
+    .map_err(|err| match err {
+        geometry_engine::sketch2d::DimensionEditError::Update(e) => dimensional_error_to_api(e),
+        geometry_engine::sketch2d::DimensionEditError::Solve(e) => solver_error_to_api(e),
+    })?;
+    let folded: Vec<Uuid> = edit.folded.iter().map(|c| c.0).collect();
+    let status_reason: Option<&'static str> = match edit.report.status {
+        SolverStatus::Converged { .. } | SolverStatus::UnderConstrained { .. } => None,
+        SolverStatus::OverConstrained { .. } => Some("over_constrained"),
+        SolverStatus::Unstable => Some("unstable"),
+        SolverStatus::NotConverged { final_error, .. } => {
+            // Near-convergence is success: the residual is below the
+            // visual threshold even though the solve did not formally
+            // terminate. Anything else is a conflict.
+            if final_error >= CONFLICT_RESIDUAL_THRESHOLD {
+                Some("not_converged")
+            } else {
+                None
+            }
+        }
+    };
+    let conflict_reason = if !folded.is_empty() {
+        Some("folded")
+    } else if !edit.kept {
+        // Refused for a reason other than a fold: name the solve's.
+        Some(status_reason.unwrap_or("not_converged"))
+    } else {
+        status_reason
+    };
+    Ok(ValueEdit {
+        report: edit.report,
+        folded,
+        conflict_reason,
+    })
+}
+
 /// `PATCH /api/csketch/{id}/constraint/{cid}/value` — edit the scalar
 /// target of a single dimensional constraint and re-solve the sketch.
 ///
@@ -1401,46 +1455,11 @@ pub async fn update_constraint_value(
     // snapshot covers points, lines, arcs, circles — every entity
     // the solver writes back to.
     let snapshot = sketch.snapshot_entity_geometry();
-
-    sketch
-        .update_dimensional_value(&constraint_id, req.value)
-        .map_err(dimensional_error_to_api)?;
-
-    let report = sketch
-        .solve_constraints_with_options(SolveOptions::default())
-        .map_err(|err| {
-            // Solver itself rejected the inputs (bad tolerance, etc.)
-            // Restore state before propagating so we don't leak a
-            // partially-applied edit.
-            sketch.restore_entity_geometry(&snapshot);
-            // Best-effort revert of the constraint value. The
-            // constraint id is the same one we just successfully
-            // edited a microsecond ago, so this can only fail under
-            // a concurrent delete — which is itself a caller bug we
-            // surface via the original solver error.
-            let _ = sketch.update_dimensional_value(&constraint_id, previous_value);
-            solver_error_to_api(err)
-        })?;
-
-    // Decide accept vs revert. `Converged` and `UnderConstrained`
-    // are both success outcomes — the latter means the caller's
-    // edit is structurally fine, the sketch simply has remaining
-    // DOFs. The other three statuses revert.
-    let conflict_reason: Option<&'static str> = match report.status {
-        SolverStatus::Converged { .. } | SolverStatus::UnderConstrained { .. } => None,
-        SolverStatus::OverConstrained { .. } => Some("over_constrained"),
-        SolverStatus::Unstable => Some("unstable"),
-        SolverStatus::NotConverged { final_error, .. } => {
-            // Treat near-convergence as success — the residual is
-            // below the visual threshold even if Newton-Raphson did
-            // not formally terminate. Anything else is a conflict.
-            if final_error >= CONFLICT_RESIDUAL_THRESHOLD {
-                Some("not_converged")
-            } else {
-                None
-            }
-        }
-    };
+    let ValueEdit {
+        report,
+        folded,
+        conflict_reason,
+    } = value_edit(&sketch, &constraint_id, req.value)?;
 
     if let Some(reason) = conflict_reason {
         // Revert geometry, then the constraint value. Order matters
@@ -1461,6 +1480,7 @@ pub async fn update_constraint_value(
 
         let payload = ConstraintUpdateConflict {
             reason,
+            folded,
             status: report.status,
             violations,
             previous_value,
@@ -4331,11 +4351,10 @@ mod tests {
         (sketch, p0, p1, cid)
     }
 
-    /// Mimic the `update_constraint_value` handler's flow without
-    /// the axum wrapper. Returns the conflict reason on revert, or
-    /// `Ok(report)` on accept. Mirrors the exact decision logic in
-    /// the handler so the test exercises the production code path,
-    /// not a parallel implementation.
+    /// The `update_constraint_value` handler's flow without the axum
+    /// wrapper: the same `value_edit` decision, then the handler's
+    /// revert. Returns the conflict reason on revert, or `Ok(report)`
+    /// on accept.
     fn try_update(
         sketch: &Sketch,
         cid: ConstraintId,
@@ -4351,35 +4370,17 @@ mod tests {
             ConstraintType::Geometric(_) => return Err("not_dimensional"),
         };
         let previous = dimensional_scalar(dim).expect("scalar variant");
-
         let snapshot = sketch.snapshot_entity_geometry();
-        sketch
-            .update_dimensional_value(&cid, new_value)
-            .expect("update");
-        let report = sketch
-            .solve_constraints_with_options(SolveOptions::default())
-            .expect("solve");
-
-        let reason = match report.status {
-            SolverStatus::Converged { .. } | SolverStatus::UnderConstrained { .. } => None,
-            SolverStatus::OverConstrained { .. } => Some("over_constrained"),
-            SolverStatus::Unstable => Some("unstable"),
-            SolverStatus::NotConverged { final_error, .. } => {
-                if final_error >= CONFLICT_RESIDUAL_THRESHOLD {
-                    Some("not_converged")
-                } else {
-                    None
-                }
+        let edit = value_edit(sketch, &cid, new_value).expect("edit runs");
+        match edit.conflict_reason {
+            Some(r) => {
+                sketch.restore_entity_geometry(&snapshot);
+                sketch
+                    .update_dimensional_value(&cid, previous)
+                    .expect("revert");
+                Err(r)
             }
-        };
-        if let Some(r) = reason {
-            sketch.restore_entity_geometry(&snapshot);
-            sketch
-                .update_dimensional_value(&cid, previous)
-                .expect("revert");
-            Err(r)
-        } else {
-            Ok(report)
+            None => Ok(edit.report),
         }
     }
 

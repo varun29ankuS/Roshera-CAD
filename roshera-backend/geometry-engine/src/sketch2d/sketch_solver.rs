@@ -838,6 +838,142 @@ pub fn solve_drag_with_options(
     Ok(pulled)
 }
 
+/// The outcome of [`edit_dimension`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DimensionEdit {
+    /// Whether the sketch now carries the new value and its solution.
+    /// When false the sketch is exactly as it was: geometry and value.
+    pub kept: bool,
+    /// The kept solve, or the refused attempt's report (the direct
+    /// attempt, which names what could not hold).
+    pub report: SketchSolveReport,
+    /// Constraints whose mirror choice the refused attempt turned over
+    /// (a triangle of distances turned the other way, a point or a
+    /// tangent circle on the other side of its line). Empty when kept,
+    /// and when the attempt failed for another reason.
+    pub folded: Vec<ConstraintId>,
+    /// How many solves the value was walked in: 1 is the edit taken at
+    /// once; 2, 4, 8 or 16 stepped it from the old value, each solve
+    /// starting from the last, to keep every mirror choice.
+    pub steps: usize,
+}
+
+/// Why [`edit_dimension`] could not run at all (as opposed to running
+/// and refusing the edit, which is a [`DimensionEdit`] with
+/// `kept: false`).
+#[derive(Debug, thiserror::Error)]
+pub enum DimensionEditError {
+    /// The constraint is missing, not dimensional, or the value is
+    /// outside its domain.
+    #[error(transparent)]
+    Update(#[from] super::constraints::DimensionalUpdateError),
+    /// The solve options are invalid.
+    #[error(transparent)]
+    Solve(#[from] SketchSolveError),
+}
+
+/// Change a dimension's value and re-solve, keeping the sketch the
+/// design it was.
+///
+/// Records the mirror choices the sketch has made ([`super::fold`]),
+/// sets the value and solves. The edit is kept when every constraint
+/// holds and no choice turned over. When the direct solve fails or turns
+/// one over, the value is walked from the old to the new in 2, 4, 8 and
+/// 16 steps, each solve starting from the last -- a large edit reached
+/// in small ones stays on the side it started (the continuation of
+/// SolidCraft's `solve_in_steps`, MIT OR Apache-2.0; implemented here on
+/// Roshera's solve). If none keeps every choice, the sketch goes back
+/// exactly as it was, value included, and the outcome names the
+/// constraints the edit would have turned over: a different design is
+/// refused, never shown as the edited one.
+pub fn edit_dimension(
+    sketch: &Sketch,
+    id: &ConstraintId,
+    value: f64,
+    options: SolveOptions,
+) -> Result<DimensionEdit, DimensionEditError> {
+    use super::constraints::{ConstraintType, DimensionalUpdateError};
+    validate_options(&options)?;
+    let existing = sketch
+        .all_constraints()
+        .into_iter()
+        .find(|c| c.id == *id)
+        .ok_or(DimensionalUpdateError::NotFound(*id))?;
+    let ConstraintType::Dimensional(dim) = &existing.constraint_type else {
+        return Err(DimensionalUpdateError::NotDimensional(*id).into());
+    };
+    let old = dim
+        .scalar()
+        .ok_or(DimensionalUpdateError::UnsupportedVariant {
+            variant: "CenterOfMass",
+        })?;
+    // Domain check before anything moves: a value the constraint
+    // refuses leaves the sketch untouched.
+    let mut probe = dim.clone();
+    probe.set_scalar(value)?;
+
+    let recorded = super::fold::orientations(sketch);
+    let before = sketch.snapshot_entity_geometry();
+    // Walk the value from `old` to `value` in `steps` solves, from the
+    // configuration as it was; the last solve's report, and the mirror
+    // choices it turned over (only judged when every constraint held).
+    let attempt =
+        |steps: usize| -> Result<(SketchSolveReport, Vec<ConstraintId>), DimensionEditError> {
+            sketch.restore_entity_geometry(&before);
+            let mut k = 1usize;
+            loop {
+                let at = if k == steps {
+                    value
+                } else {
+                    old + (value - old) * (k as f64) / (steps as f64)
+                };
+                sketch.update_dimensional_value(id, at)?;
+                let report = solve_internal(sketch, options, Vec::new())?;
+                if !report.applied {
+                    return Ok((report, Vec::new()));
+                }
+                if k == steps {
+                    let folded = super::fold::flipped(sketch, &recorded);
+                    return Ok((report, folded));
+                }
+                k += 1;
+            }
+        };
+    let kept =
+        |report: &SketchSolveReport, folded: &[ConstraintId]| report.applied && folded.is_empty();
+
+    let (report, folded) = attempt(1)?;
+    if kept(&report, &folded) {
+        return Ok(DimensionEdit {
+            kept: true,
+            report,
+            folded,
+            steps: 1,
+        });
+    }
+    for steps in [2usize, 4, 8, 16] {
+        let (stepped, stepped_folded) = attempt(steps)?;
+        if kept(&stepped, &stepped_folded) {
+            return Ok(DimensionEdit {
+                kept: true,
+                report: stepped,
+                folded: stepped_folded,
+                steps,
+            });
+        }
+    }
+    // Nothing kept the design: back exactly as it was, and the direct
+    // attempt says why.
+    sketch.restore_entity_geometry(&before);
+    sketch.update_dimensional_value(id, old)?;
+    Ok(DimensionEdit {
+        kept: false,
+        report,
+        folded,
+        steps: 1,
+    })
+}
+
 /// Analyse the sketch's degrees of freedom.
 ///
 /// Returns a [`DofReport`] containing the same DOF accounting the
@@ -5319,5 +5455,136 @@ mod tests {
             at.x,
             at.y
         );
+    }
+
+    // ── Dimension edits keep the design (fold refusal, 2026-12-13) ──
+
+    /// A point held 4 from a fixed centre (3, -2) and dimensioned 1 from
+    /// the x axis, above it. The circle reaches y = 2 at most, so any
+    /// distance above 2 can only be met BELOW the axis.
+    fn point_on_circle_dimensioned_from_a_line(
+    ) -> (Sketch, crate::sketch2d::Point2dId, ConstraintId) {
+        let sketch = fresh_sketch();
+        let s0 = sketch.add_point(Point2d::new(0.0, 0.0));
+        let s1 = sketch.add_point(Point2d::new(10.0, 0.0));
+        let centre = sketch.add_point(Point2d::new(3.0, -2.0));
+        for q in [s0, s1, centre] {
+            sketch
+                .points()
+                .get_mut(&q)
+                .expect("fixed")
+                .value_mut()
+                .fix();
+        }
+        let axis = sketch.add_line(s0, s1).expect("axis");
+        let p = sketch.add_point(Point2d::new(3.0 + 7f64.sqrt(), 1.0));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(4.0),
+            vec![EntityRef::Point(centre), EntityRef::Point(p)],
+            ConstraintPriority::Required,
+        ));
+        let from_axis = sketch
+            .try_add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(1.0),
+                vec![EntityRef::Point(p), EntityRef::Line(axis)],
+                ConstraintPriority::Required,
+            ))
+            .expect("point-line distance");
+        (sketch, p, from_axis)
+    }
+
+    fn value_of(sketch: &Sketch, id: ConstraintId) -> f64 {
+        let c = sketch
+            .all_constraints()
+            .into_iter()
+            .find(|c| c.id == id)
+            .expect("constraint");
+        match c.constraint_type {
+            crate::sketch2d::constraints::ConstraintType::Dimensional(d) => {
+                d.scalar().expect("scalar")
+            }
+            _ => panic!("not dimensional"),
+        }
+    }
+
+    #[test]
+    fn a_dimension_edit_only_the_other_side_of_a_line_could_meet_is_refused_and_changes_nothing() {
+        let (sketch, p, from_axis) = point_on_circle_dimensioned_from_a_line();
+        let before = sketch.points().get(&p).expect("p").value().position;
+        let edit =
+            edit_dimension(&sketch, &from_axis, 5.0, SolveOptions::default()).expect("edit runs");
+        assert!(
+            !edit.kept,
+            "only below the axis holds 5: a different design"
+        );
+        // Only below the axis holds 5. The solve from above cannot cross
+        // (the distance is unsigned: it stalls at the circle's top, 2),
+        // so the edit is refused as one the design cannot meet; had a
+        // solve landed below, `folded` would name `from_axis` instead.
+        // Either way nothing changes.
+        assert!(
+            edit.folded.is_empty() || edit.folded == vec![from_axis],
+            "{:?}",
+            edit.folded
+        );
+        let after = sketch.points().get(&p).expect("p").value().position;
+        assert_eq!(
+            (after.x, after.y),
+            (before.x, before.y),
+            "geometry exactly as it was"
+        );
+        assert_eq!(value_of(&sketch, from_axis), 1.0, "and the value too");
+    }
+
+    #[test]
+    fn a_dimension_edit_the_design_can_take_is_kept_on_its_side() {
+        let (sketch, p, from_axis) = point_on_circle_dimensioned_from_a_line();
+        let edit =
+            edit_dimension(&sketch, &from_axis, 1.5, SolveOptions::default()).expect("edit runs");
+        assert!(edit.kept && edit.folded.is_empty(), "{edit:?}");
+        let at = sketch.points().get(&p).expect("p").value().position;
+        assert!(
+            (at.y - 1.5).abs() < 1e-9,
+            "still above the axis: y = {}",
+            at.y
+        );
+        assert_eq!(value_of(&sketch, from_axis), 1.5);
+    }
+
+    #[test]
+    fn a_dimension_edit_nothing_can_meet_is_refused_and_changes_nothing() {
+        // A triangle with a 10 base: sides 5.5 and 2 cannot reach.
+        let sketch = fresh_sketch();
+        let a = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(10.0, 0.0));
+        for q in [a, b] {
+            sketch
+                .points()
+                .get_mut(&q)
+                .expect("fixed")
+                .value_mut()
+                .fix();
+        }
+        let c = sketch.add_point(Point2d::new(2.0, 4.0));
+        let ca = sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(5.5),
+            vec![EntityRef::Point(a), EntityRef::Point(c)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(7.0),
+            vec![EntityRef::Point(b), EntityRef::Point(c)],
+            ConstraintPriority::Required,
+        ));
+        solve(&sketch).expect("solve");
+        let before = sketch.points().get(&c).expect("c").value().position;
+        let edit = edit_dimension(&sketch, &ca, 2.0, SolveOptions::default()).expect("edit runs");
+        assert!(
+            !edit.kept && edit.folded.is_empty() && !edit.report.applied,
+            "{edit:?}"
+        );
+        let after = sketch.points().get(&c).expect("c").value().position;
+        assert_eq!((after.x, after.y), (before.x, before.y));
+        assert_eq!(value_of(&sketch, ca), 5.5);
     }
 }

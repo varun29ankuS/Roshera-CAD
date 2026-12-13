@@ -51,6 +51,9 @@ pub mod decompose;
 // Rigid-cluster DR-plan discovery (SKETCH-DCM #45 Slice 3 —
 // Fudos-Hoffmann constructive planning within a component).
 pub mod dr_plan;
+// Fold detection for dimension edits: the open mirror choices a sketch
+// has made, and which an edit turned over.
+pub mod fold;
 pub mod sketch_solver;
 
 // Sketch container and management
@@ -99,8 +102,8 @@ pub use constraints::{
     DimensionalConstraint, DimensionalUpdateError, EntityRef, GeometricConstraint,
 };
 pub use sketch_solver::{
-    analyze_dofs, ComponentDof, DofReport, DofStatus, DragTarget, SketchSolveError,
-    SketchSolveReport, SolveOptions,
+    analyze_dofs, edit_dimension, ComponentDof, DimensionEdit, DimensionEditError, DofReport,
+    DofStatus, DragTarget, SketchSolveError, SketchSolveReport, SolveOptions,
 };
 
 pub use inference::{

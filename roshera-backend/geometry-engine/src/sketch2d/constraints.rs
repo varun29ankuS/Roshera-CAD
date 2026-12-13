@@ -288,6 +288,32 @@ pub enum DimensionalConstraint {
 }
 
 impl DimensionalConstraint {
+    /// The scalar value a single-value dimensional constraint carries;
+    /// `None` for the two-field `CenterOfMass`. The read side of
+    /// [`Self::set_scalar`].
+    pub fn scalar(&self) -> Option<f64> {
+        match self {
+            DimensionalConstraint::Distance(v)
+            | DimensionalConstraint::Angle(v)
+            | DimensionalConstraint::Radius(v)
+            | DimensionalConstraint::Diameter(v)
+            | DimensionalConstraint::Length(v)
+            | DimensionalConstraint::XCoordinate(v)
+            | DimensionalConstraint::YCoordinate(v)
+            | DimensionalConstraint::Area(v)
+            | DimensionalConstraint::Perimeter(v)
+            | DimensionalConstraint::ArcLength(v)
+            | DimensionalConstraint::Curvature(v)
+            | DimensionalConstraint::Slope(v)
+            | DimensionalConstraint::OffsetDistance(v)
+            | DimensionalConstraint::AspectRatio(v)
+            | DimensionalConstraint::MinDistance(v)
+            | DimensionalConstraint::MaxDistance(v)
+            | DimensionalConstraint::MomentOfInertia(v) => Some(*v),
+            DimensionalConstraint::CenterOfMass { .. } => None,
+        }
+    }
+
     /// Replace the scalar value carried by a single-value dimensional
     /// constraint. Returns `Err(UnsupportedVariant)` for the two-field
     /// `CenterOfMass` variant — that constraint carries `{x, y}` and
