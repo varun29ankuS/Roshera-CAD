@@ -97,8 +97,10 @@ export function ToolPanel() {
   const rows = def.rows ? def.rows.count(texts) : 0
   // The box on the model takes the keyboard when the tool has one.
   const boxOnModel = def.main !== undefined && def.anchor !== undefined && needs === null
-  const line =
-    needs ??
+  // A tool that runs on a choice (New sketch) has no preview to speak of.
+  const line = def.startsOnChoice
+    ? needs
+    : needs ??
     (status === 'previewing'
       ? 'Previewing…'
       : status === 'no-shape'

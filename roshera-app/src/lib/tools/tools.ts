@@ -113,11 +113,12 @@ const edgeMiddle = (): [number, number, number] | null => {
 /** Edge tools pick edges: the tool turns Edge picking on, and gives back
  *  the pick mode it found when it closes. */
 let priorPick: SelectionMode | null = null
-const pickEdges = () => {
+const pickMode = (mode: SelectionMode) => () => {
   const scene = useSceneStore.getState()
   priorPick = scene.selectionMode
-  if (scene.selectionMode !== 'edge') scene.setSelectionMode('edge')
+  if (scene.selectionMode !== mode) scene.setSelectionMode(mode)
 }
+const pickEdges = pickMode('edge')
 const restorePick = () => {
   if (priorPick !== null && useSceneStore.getState().selectionMode !== priorPick) useSceneStore.getState().setSelectionMode(priorPick)
   priorPick = null
@@ -206,7 +207,9 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     autoCommit: () => pickedFace() !== null,
     summary: () => 'Choose a plane, or click a flat face of a part',
     needs: () => null,
-    onOpen: () => useSceneStore.getState().setSelectionMode('face'),
+    // Face picking while it is open; the pick mode it found comes back.
+    onOpen: pickMode('face'),
+    onClose: restorePick,
     commit: async (v) => {
       const face = pickedFace()
       const scene = useSceneStore.getState()

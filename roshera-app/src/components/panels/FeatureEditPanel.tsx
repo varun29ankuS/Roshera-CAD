@@ -52,7 +52,9 @@ type Outcome = { key: string; kind: 'busy' } | { key: string; kind: 'refused'; r
  * would break or the part would not be sound -- nothing changes then.
  */
 /** Features made from a sketch: their sketch can be reopened and edited. */
-const SKETCH_FEATURES = new Set(['extrude', 'cut', 'boss', 'revolve'])
+// A finished sketch is edited the same way: editing it re-applies it to
+// every feature built from it (2026-12-12).
+const SKETCH_FEATURES = new Set(['extrude', 'cut', 'boss', 'revolve', 'sketch'])
 
 export function FeatureEditPanel({
   branch: branchOverride,

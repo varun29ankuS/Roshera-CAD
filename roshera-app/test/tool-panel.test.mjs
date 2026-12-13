@@ -115,3 +115,14 @@ test('Extrude takes a finished sketch; Press pull pushes or pulls a face (Q)', (
   assert.match(read('lib', 'commands', 'catalog.ts'), /id: 'model\.press-pull', label: 'Press pull', group: 'Modify', where: PART, shortcuts: \['Q'\]/)
 })
 
+test('a finished sketch is edited like a feature, and New sketch leaves the pick mode as it found it', () => {
+  // Seen live 2026-12-13: the face-pick banner stayed on after New sketch, and
+  // a finished sketch in the history offered no way to edit it.
+  assert.match(read('components', 'panels', 'FeatureEditPanel.tsx'), /const SKETCH_FEATURES = new Set\(\['extrude', 'cut', 'boss', 'revolve', 'sketch'\]\)/)
+  const tools = read('lib', 'tools', 'tools.ts')
+  const def = tools.slice(tools.indexOf("  'new-sketch': {"), tools.indexOf('  extrude: {'))
+  assert.match(def, /onOpen: pickMode\('face'\),\s*\n\s*onClose: restorePick,/)
+  // It runs on a choice: no preview line to speak of.
+  assert.match(read('components', 'tools', 'ToolPanel.tsx'), /const line = def\.startsOnChoice\s*\n\s*\? needs/)
+})
+
