@@ -352,6 +352,21 @@ pub struct DragRequest {
     pub target: DragTarget,
     #[serde(default)]
     pub options: Option<SolveOptions>,
+    /// Answer with the sketch as the drag left it, too: a live drag
+    /// redraws from every frame, and this spares each frame a second
+    /// request to read it back.
+    #[serde(default)]
+    pub with_summary: bool,
+}
+
+/// Response body for `POST /api/csketch/{id}/drag`: the solve report,
+/// and the sketch snapshot when the request asked for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DragResponse {
+    #[serde(flatten)]
+    pub report: SketchSolveReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<CSketchSummary>,
 }
 
 /// Response body for `POST /api/csketch/{id}/constraint`.
@@ -1589,19 +1604,22 @@ pub async fn certify(
 }
 
 /// `POST /api/csketch/{id}/drag` — pull a single entity toward a
-/// target while honouring every other constraint.
+/// target while honouring every other constraint. With `with_summary`
+/// the answer carries the sketch as the drag left it (a live drag's
+/// frame: one request, not two).
 pub async fn drag(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<DragRequest>,
-) -> Result<Json<SketchSolveReport>, ApiError> {
+) -> Result<Json<DragResponse>, ApiError> {
     let sketch = require_sketch(&state, id)?;
     let report = match req.options {
         Some(opts) => sketch.solve_drag_with_options(req.entity, req.target, opts),
         None => sketch.solve_drag(req.entity, req.target),
     }
     .map_err(solver_error_to_api)?;
-    Ok(Json(report))
+    let summary = req.with_summary.then(|| summarise(&sketch));
+    Ok(Json(DragResponse { report, summary }))
 }
 
 /// `GET /api/csketch/{id}/dof` — DOF analysis: the structural tally,
@@ -5452,6 +5470,66 @@ mod tests {
             .await
             .expect("a well-formed constraint still passes the door");
         assert_eq!(sketch.all_constraints().len(), 1);
+    }
+
+    /// A live drag redraws the sketch from every answer. Reading it back
+    /// with a second request would double each frame's traffic, so a drag
+    /// that asks for the sketch gets it in the same answer -- the very
+    /// snapshot `GET` would give. A drag that does not ask answers exactly
+    /// as before: the report alone.
+    #[tokio::test]
+    async fn a_drag_that_asks_for_the_sketch_answers_with_it() {
+        let state = crate::router_integration_tests::make_test_state().await;
+        let sid = state.csketches.create(doc_owner());
+        let sketch = state.csketches.get(&sid).expect("sketch exists");
+        let p = sketch.add_point(Point2d::new(0.0, 0.0));
+        let body = |extra: serde_json::Value| -> DragRequest {
+            let mut v = serde_json::json!({
+                "entity": { "Point": p },
+                "target": { "kind": "point", "params": { "x": 3.0, "y": 4.0 } },
+            });
+            if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            serde_json::from_value(v).expect("a drag body")
+        };
+
+        let Json(plain) = drag(
+            State(state.clone()),
+            Path(sid.0),
+            Json(body(serde_json::json!({}))),
+        )
+        .await
+        .expect("drag");
+        let plain = serde_json::to_value(&plain).expect("serialises");
+        assert!(plain.get("status").is_some(), "the report: {plain}");
+        assert!(
+            plain.get("summary").is_none(),
+            "nothing asked, nothing added: {plain}"
+        );
+
+        let Json(framed) = drag(
+            State(state.clone()),
+            Path(sid.0),
+            Json(body(serde_json::json!({ "with_summary": true }))),
+        )
+        .await
+        .expect("drag");
+        let framed = serde_json::to_value(&framed).expect("serialises");
+        assert!(
+            framed.get("status").is_some(),
+            "the report's fields stay where they were: {framed}"
+        );
+        let Json(read_back) = get_csketch(State(state.clone()), Path(sid.0))
+            .await
+            .expect("get");
+        assert_eq!(
+            framed["summary"],
+            serde_json::to_value(&read_back).expect("serialises"),
+            "the sketch in the answer is the one GET reads"
+        );
+        let moved = sketch.get_point(&p).expect("the point");
+        assert!((moved.x - 3.0).abs() < 1e-6 && (moved.y - 4.0).abs() < 1e-6);
     }
 }
 

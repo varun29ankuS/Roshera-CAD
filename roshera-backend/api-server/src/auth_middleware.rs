@@ -737,6 +737,8 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 ///
 /// | Class            | Budget       | Why                                                             |
 /// |-------------------|-------------|-------------------------------------------------------------------|
+/// | [`Preview`](Self::Preview)       | 600 req/min | A tool's side-effect-free preview, sent as a value is typed or dragged. |
+/// | [`Drag`](Self::Drag)             | 1800 req/min | A live sketch drag's frames, one every 40 ms while the button is down (1500/min), with room to spare. |
 /// | [`Poll`](Self::Poll)             | 300 req/min | Frequent, non-mutating browser reads (parts/datums/hierarchy/scene/perception/viewport-bridge status), often several panels polling concurrently. |
 /// | [`Agent`](Self::Agent)           | 240 req/min | `/acp` plus any MCP-tagged request; must absorb one full agent turn's burst of tool calls without any single call tripping the limiter. |
 /// | [`Ambient`](Self::Ambient)       | 240 req/min | What a tab writes in the background on the person's behalf: the Blackboard notebook's sync (`/api/blackboard*` writes) and pointer sharing (`POST /api/agent/user-context`). A resync once sent 341 notebook writes and starved every edit (2026-12-12). |
@@ -745,9 +747,9 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 /// | [`ProviderTest`](Self::ProviderTest)     | 10 req/min | `/api/ai/provider/test` makes a real outbound vendor round trip, so it is deliberately tighter than `ProviderConfig` rather than sharing its bucket or being exempted outright. |
 /// | [`EvalHarness`](Self::EvalHarness) | 6000 req/min | Opt-in, server-side-allowlisted only (see [`is_eval_identity`]) — the nightly `roshera-eval` sweep, which posts hundreds of mutations per scenario across 18 scenarios and cannot fit inside `Mutation`'s 100/min. Nobody lands here by default; see that function's doc for why this cannot be acquired by a spoofed header. |
 ///
-/// **Worst-case total per identity per minute is now 300 + 240 + 240 +
-/// 100 + 30 + 10 + 6000 = 6920** for an identity on the `EvalHarness`
-/// allowlist, 920 for everyone else. Splitting one bucket into seven
+/// **Worst-case total per identity per minute is now 600 + 1800 + 300 +
+/// 240 + 240 + 100 + 30 + 10 + 6000 = 9320** for an identity on the
+/// `EvalHarness` allowlist, 3320 for everyone else. Splitting one bucket into nine
 /// necessarily raises the ceiling a client *may* reach across all
 /// classes combined — that is the intended trade, not an oversight: the
 /// goal is that no class can starve another, not a higher single-class
@@ -759,7 +761,7 @@ pub(crate) fn get_default_user_permissions() -> Vec<Permission> {
 /// figure exactly for everyone not on that allowlist).
 ///
 /// No path in this classifier is unbounded: [`classify_request`] always
-/// returns exactly one of the seven classes above, so every request lands
+/// returns exactly one of the nine classes above, so every request lands
 /// in a bucket with a finite budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateLimitClass {
@@ -767,6 +769,11 @@ enum RateLimitClass {
     /// snapshot and restored, sent as a value is typed or dragged. Its own
     /// budget, so previewing never spends the one real edits need.
     Preview,
+    /// A live sketch drag's frames (see [`is_sketch_drag`]): the solver
+    /// follows the cursor while the button is down, a frame every 40 ms.
+    /// Each frame re-solves the sketch in memory and records nothing; its
+    /// own budget, so a drag never spends the one real edits need.
+    Drag,
     /// Frequent, non-mutating browser/viewport reads. Matched by
     /// GET/HEAD on a known read-only prefix (see [`is_poll_prefix`]).
     Poll,
@@ -803,13 +810,14 @@ enum RateLimitClass {
 
 impl RateLimitClass {
     /// `(bucket label, max requests, window in seconds)`. The label is
-    /// folded into the bucket key (`"{client_id}|{label}"`) so the six
+    /// folded into the bucket key (`"{client_id}|{label}"`) so the nine
     /// classes cannot collide inside `AuthManager`'s shared
     /// `rate_limits` map.
     const fn budget(self) -> (&'static str, usize, i64) {
         match self {
             RateLimitClass::Poll => ("poll", 300, 60),
             RateLimitClass::Preview => ("preview", 600, 60),
+            RateLimitClass::Drag => ("drag", 1800, 60),
             RateLimitClass::Agent => ("agent", 240, 60),
             RateLimitClass::Ambient => ("ambient", 240, 60),
             RateLimitClass::Mutation => ("mutation", 100, 60),
@@ -941,6 +949,14 @@ const PREVIEW_PATHS: &[&str] = &[
     "/api/sketch/regions/preview",
 ];
 
+/// `POST /api/csketch/{id}/drag` and nothing else: the id must be a sketch
+/// id, and a longer or shorter path is not a drag.
+fn is_sketch_drag(path: &str) -> bool {
+    path.strip_prefix("/api/csketch/")
+        .and_then(|rest| rest.strip_suffix("/drag"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 fn is_poll_prefix(path: &str) -> bool {
     POLL_PREFIXES.iter().any(|prefix| {
         path.strip_prefix(prefix)
@@ -1007,6 +1023,9 @@ fn classify_request_with_allowlist(request: &Request, eval_allowlist: &[String])
     if !read && PREVIEW_PATHS.contains(&path) {
         return RateLimitClass::Preview;
     }
+    if !read && is_sketch_drag(path) {
+        return RateLimitClass::Drag;
+    }
     if !read && is_ambient_write(path) {
         return RateLimitClass::Ambient;
     }
@@ -1016,7 +1035,7 @@ fn classify_request_with_allowlist(request: &Request, eval_allowlist: &[String])
 /// Rate limiting middleware. Enforces a separate
 /// [`RateLimitClass`] budget per identity via
 /// `AuthManager::check_rate_limit_budget`, keyed as `"{client_id}|{class
-/// label}"` — see [`RateLimitClass`] for the five classes, their
+/// label}"` — see [`RateLimitClass`] for the nine classes, their
 /// budgets, and the resulting worst-case total per identity.
 ///
 /// Shares [`AuthLayerState`] with [`auth_middleware`] so the layer knows
@@ -1620,6 +1639,51 @@ mod tests {
         let agent = mk_request(
             "POST",
             "/api/geometry/preview",
+            &[("x-roshera-agent", "mcp")],
+            None,
+        );
+        assert_eq!(
+            classify_request_with_allowlist(&agent, &[]),
+            RateLimitClass::Agent
+        );
+    }
+
+    /// A live sketch drag sends a frame every 40 ms while the button is
+    /// down (the app's `DRAG_FRAME_MS`): 1500 a minute. As `Mutation`
+    /// (100/min) a few seconds of dragging spent the whole edit budget and
+    /// every edit after it came back 429. Only the drag route of a sketch
+    /// is taken for one; its neighbours stay edits.
+    #[test]
+    fn a_sketch_drag_has_its_own_budget() {
+        let id = "7d0c3f0e-8a7b-4c1e-9a43-2f5e9b1c6d10";
+        let req = mk_request("POST", &format!("/api/csketch/{id}/drag"), &[], None);
+        assert_eq!(
+            classify_request_with_allowlist(&req, &[]),
+            RateLimitClass::Drag
+        );
+        let (_, per_window, window_s) = RateLimitClass::Drag.budget();
+        assert!(
+            per_window * 60 / window_s as usize >= 1500,
+            "a drag of 25 frames a second fits its budget"
+        );
+        for path in [
+            format!("/api/csketch/{id}/solve"),
+            format!("/api/csketch/{id}/drag/again"),
+            format!("/api/csketch/not-a-sketch/drag"),
+            "/api/csketch/drag".to_string(),
+            format!("/api/sketch/{id}/drag"),
+        ] {
+            let req = mk_request("POST", &path, &[], None);
+            assert_eq!(
+                classify_request_with_allowlist(&req, &[]),
+                RateLimitClass::Mutation,
+                "POST {path} is not a sketch drag"
+            );
+        }
+        // An agent's drag is the agent's.
+        let agent = mk_request(
+            "POST",
+            &format!("/api/csketch/{id}/drag"),
             &[("x-roshera-agent", "mcp")],
             None,
         );

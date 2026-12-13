@@ -31,6 +31,7 @@ import {
   showsMark,
   sketchCentroid,
   snap,
+  snapWhileDragging,
   snapTargets,
   TOOL_CLICKS,
   type Vec2,
@@ -102,6 +103,9 @@ function BenchSurface() {
   // A sketch point being dragged (select tool): where it is now.
   const [drag, setDrag] = useState<{ id: string; at: Vec2 } | null>(null)
   const dragRef = useRef<{ id: string; at: Vec2 } | null>(null)
+  // Where the drag's button went down (screen px): the solver follows the
+  // cursor only once the mouse has moved past a click.
+  const dragFromRef = useRef<{ x: number; y: number; live: boolean } | null>(null)
   const known = useMemo(() => new Map<string, Vec2>((summary?.points ?? []).map((p) => [p.id, [p.x, p.y]])), [summary])
 
   const toUv = useCallback(
@@ -118,11 +122,21 @@ function BenchSurface() {
       const m = reachRef.current * 0.5
       if (Math.abs(m - mark) > mark * 0.15) setMark(m)
       const grid = useSketchBench.getState().grid
-      const snapped = snap(uv, targets, { reach: reachRef.current, grid })
+      const dragging = dragRef.current
+      const snapped = dragging
+        ? snapWhileDragging(uv, targets, dragging.id, { reach: reachRef.current, grid })
+        : snap(uv, targets, { reach: reachRef.current, grid })
       useBenchCursor.getState().set(snapped)
       if (dragRef.current) {
         dragRef.current = { id: dragRef.current.id, at: snapped.at }
         setDrag(dragRef.current)
+        const from = dragFromRef.current
+        if (from && !from.live) {
+          const dx = e.nativeEvent.clientX - from.x
+          const dy = e.nativeEvent.clientY - from.y
+          from.live = dx * dx + dy * dy > 16
+        }
+        if (from?.live) useSketchBench.getState().dragMove(dragRef.current.id, snapped.at)
       }
     },
     [toUv, targets, mark],
@@ -141,19 +155,21 @@ function BenchSurface() {
       const under = start.summary ? pickEntity(uv, paths, start.summary, reachRef.current) : null
       if (start.tool === 'select' && under && 'Point' in under) {
         dragRef.current = { id: under.Point, at: uv }
+        dragFromRef.current = { x: x0, y: y0, live: false }
         useSceneStore.getState().setGizmoDragging(true)
       }
       const onUp = (up: PointerEvent) => {
         window.removeEventListener('pointerup', onUp)
         const dragged = dragRef.current
         dragRef.current = null
+        dragFromRef.current = null
         setDrag(null)
         useSceneStore.getState().setGizmoDragging(false)
         if (up.button !== 0) return
         const dx = up.clientX - x0
         const dy = up.clientY - y0
         if (dx * dx + dy * dy > 16) {
-          if (dragged) void useSketchBench.getState().dragPoint(dragged.id, dragged.at)
+          if (dragged) void useSketchBench.getState().dragEnd(dragged.id, dragged.at)
           return
         }
         const bench = useSketchBench.getState()

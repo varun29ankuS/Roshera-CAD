@@ -39,6 +39,7 @@ import {
   type SnapKind,
   type Vec2,
   dragHeldBackNote,
+  latestWins,
 } from '@/lib/sketch-bench'
 
 const API_BASE = `${(import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL ?? ''}/api`
@@ -106,6 +107,12 @@ interface BenchState {
   offsetSelection: () => Promise<void>
   linearPatternSelection: () => Promise<void>
   dragPoint: (pointId: string, to: Vec2) => Promise<void>
+  /** A point dragged with the button still down: the solver follows the
+   *  cursor and the sketch redraws from each answer. */
+  dragMove: (pointId: string, to: Vec2) => void
+  /** The button let go: the last move lands (its refusal, if any, shown)
+   *  once the moves on the wire have settled. */
+  dragEnd: (pointId: string, to: Vec2) => Promise<void>
 
   open: (plane: CSketchPlane, onPart?: string | null) => Promise<void>
   /** The feature whose sketch is open for editing; null for a new sketch. */
@@ -137,6 +144,10 @@ export const useBenchCursor = create<{
   at: (Click & { kind: SnapKind }) | null
   set: (at: (Click & { kind: SnapKind }) | null) => void
 }>((set) => ({ at: null, set: (at) => set({ at }) }))
+
+/** Shortest gap between a live drag's frames (ms): smooth to the eye, and
+ *  a rate the server's drag budget is sized for. */
+const DRAG_FRAME_MS = 40
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -177,6 +188,21 @@ export const useSketchBench = create<BenchState>((set, get) => {
       set({ busy: false })
       await refresh().catch((e) => set({ error: message(e) }))
     }
+  }
+
+  /** A live drag's frames: one on the wire, newest cursor next, at most
+   *  one per DRAG_FRAME_MS (25 a second); each
+   *  redraws the sketch from the server's answer. */
+  let liveDrag: ReturnType<typeof latestWins<{ pointId: string; to: Vec2 }>> | null = null
+  const dragFrame = async ({ pointId, to }: { pointId: string; to: Vec2 }) => {
+    const id = get().sketchId
+    if (!id) return
+    const { summary } = await csketchApi.drag(id, {
+      entity: { Point: pointId },
+      target: { kind: 'point', params: { x: to[0], y: to[1] } },
+      with_summary: true,
+    })
+    if (summary && get().sketchId === id) set({ summary })
   }
 
   /** Run one sketch op: busy, refusal in the server's words, then re-read. */
@@ -363,6 +389,18 @@ export const useSketchBench = create<BenchState>((set, get) => {
         const note = dragHeldBackNote(report)
         if (note) throw new Error(note)
       }),
+
+    dragMove: (pointId, to) => {
+      liveDrag ??= latestWins(dragFrame, DRAG_FRAME_MS)
+      liveDrag.push({ pointId, to })
+    },
+
+    dragEnd: async (pointId, to) => {
+      const frames = liveDrag
+      liveDrag = null
+      if (frames) await frames.settle()
+      await get().dragPoint(pointId, to)
+    },
 
     sketchId: null,
     plane: 'xy',

@@ -274,6 +274,94 @@ test('a drag the kernel held back says so, and a drag that moved says nothing', 
   const { dragHeldBackNote } = await lib()
   assert.equal(dragHeldBackNote({ applied: true, violations: [] }), null)
   assert.equal(dragHeldBackNote({ violations: [] }), null, 'an older server never held anything back')
-  assert.match(dragHeldBackNote({ applied: false, violations: [['c1', 2.5]] }), /break a constraint, so the sketch stays as it was/)
+  assert.match(dragHeldBackNote({ applied: false, violations: [['c1', 2.5]] }), /break a constraint, so the sketch stops at the last place it could hold/)
   assert.match(dragHeldBackNote({ applied: false, violations: [['c1', 1], ['c2', 1]] }), /break 2 constraints/)
+})
+
+test('a live drag sends only the newest cursor position while the server is busy', async () => {
+  // A drag shows the sketch following the mouse: each move asks the solver
+  // again. The mouse moves faster than the solver answers, so one request
+  // is on the wire at a time and positions that queued behind it are
+  // replaced by the newest -- the sketch never replays a stale path.
+  const { latestWins } = await lib()
+  const sent = []
+  const gates = []
+  const pump = latestWins((v) => {
+    sent.push(v)
+    return new Promise((resolve) => gates.push(resolve))
+  })
+  pump.push(1)
+  pump.push(2)
+  pump.push(3)
+  assert.deepEqual(sent, [1], 'one request at a time')
+  gates.shift()()
+  await new Promise((r) => setTimeout(r, 0))
+  assert.deepEqual(sent, [1, 3], 'the newest queued position goes next; 2 was stale')
+  gates.shift()()
+  await pump.settle()
+  assert.deepEqual(sent, [1, 3], 'nothing queued, nothing more sent')
+})
+
+test('a live drag keeps going after a frame the sketch could not take, and settles when it is done', async () => {
+  const { latestWins } = await lib()
+  const sent = []
+  const pump = latestWins(async (v) => {
+    sent.push(v)
+    if (v === 1) throw new Error('held back')
+  })
+  pump.push(1)
+  await pump.settle()
+  pump.push(2)
+  await pump.settle()
+  assert.deepEqual(sent, [1, 2])
+  await pump.settle()
+})
+
+test('a dragged point does not snap the cursor onto itself, but other points still catch it', async () => {
+  // The sketch redraws during a drag, so the dragged point sits where the
+  // last answer put it -- just behind the cursor. Snapping onto it would
+  // hold the cursor there and the point would stall on a slow drag.
+  const { snapWhileDragging } = await lib()
+  const targets = [
+    { at: [0.1, 0], kind: 'endpoint', pointId: 'p' },
+    { at: [5, 5], kind: 'endpoint', pointId: 'q' },
+  ]
+  const free = snapWhileDragging([0, 0], targets, 'p', { reach: 1, grid: 0 })
+  assert.deepEqual(free.at, [0, 0])
+  assert.equal(free.kind, 'none')
+  const caught = snapWhileDragging([5.2, 5], targets, 'p', { reach: 1, grid: 0 })
+  assert.equal(caught.pointId, 'q')
+})
+
+test('the sketch canvas drives the live drag: moves while the button is down, lands on release', async () => {
+  // Wiring, not logic: the pump and the drag snapping are only worth
+  // having if the canvas and the store call them.
+  const { readFileSync } = await import('node:fs')
+  const read = (rel) => readFileSync(new URL(`../src/${rel}`, import.meta.url), 'utf8')
+  const canvas = read('components/viewport/SketchBenchCanvas.tsx')
+  assert.match(canvas, /\.dragMove\(/, 'moves go to the solver while the button is down')
+  assert.match(canvas, /\.dragEnd\(/, 'the release lands the drag')
+  assert.match(canvas, /snapWhileDragging\(/, 'a dragged point does not snap onto itself')
+  const store = read('stores/sketch-bench-store.ts')
+  assert.match(store, /latestWins\(dragFrame, DRAG_FRAME_MS\)/, 'one frame on the wire, newest next, at a capped rate')
+  // One request per frame: the drag answers with the sketch it moved.
+  const frame = store.slice(store.indexOf('const dragFrame'), store.indexOf('/** Run one sketch op'))
+  assert.match(frame, /with_summary: true/)
+  assert.doesNotMatch(frame, /csketchApi\.get\(/, 'no second request to read the sketch back')
+})
+
+test('a live drag sends at most one frame per interval, however fast the server answers', async () => {
+  // The pump would otherwise send as fast as answers come back -- tens a
+  // second on a local server -- and spend the request budget in seconds.
+  const { latestWins } = await lib()
+  const at = []
+  const pump = latestWins(async () => {
+    at.push(performance.now())
+  }, 40)
+  pump.push(1)
+  await new Promise((r) => setTimeout(r, 0))
+  pump.push(2)
+  await pump.settle()
+  assert.equal(at.length, 2)
+  assert.ok(at[1] - at[0] >= 35, `second frame ${at[1] - at[0]} ms after the first`)
 })

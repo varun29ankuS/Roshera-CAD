@@ -519,7 +519,14 @@ export interface DragRequest {
   entity: EntityRef
   target: DragTarget
   options?: SolveOptions
+  /** Answer with the sketch as the drag left it, too (a live drag's
+   *  frame: one request, not a drag and a read-back). */
+  with_summary?: boolean
 }
+
+/** Answer of `POST /drag`: the solve report, and the sketch when the
+ *  request asked for it. */
+export type DragResponse = SketchSolveReport & { summary?: CSketchSummary }
 
 /** Body of `PATCH /constraint/{cid}/value`. */
 export interface UpdateConstraintValueRequest {
@@ -891,7 +898,7 @@ export const csketchApi = {
    * other constraint. Uses the framerate-tuned defaults from
    * `SolveOptions::for_drag` when `options` is omitted.
    */
-  drag(id: string, body: DragRequest): Promise<SketchSolveReport> {
+  drag(id: string, body: DragRequest): Promise<DragResponse> {
     return request('POST', `/csketch/${id}/drag`, body)
   },
   /**

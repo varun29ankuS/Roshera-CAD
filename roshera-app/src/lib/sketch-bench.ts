@@ -371,6 +371,22 @@ export function snap(cursor: Vec2, targets: SnapTarget[], opts: { reach: number;
   return { at: cursor, kind: 'none' }
 }
 
+/** Snap while a point is dragged: everything but the point itself. The
+ *  sketch redraws during the drag, so the point sits where the last answer
+ *  put it, just behind the cursor -- snapping onto it would stall the drag. */
+export function snapWhileDragging(
+  cursor: Vec2,
+  targets: SnapTarget[],
+  draggedPointId: string,
+  opts: { reach: number; grid: number },
+): Click & { kind: SnapKind } {
+  return snap(
+    cursor,
+    targets.filter((t) => t.pointId !== draggedPointId),
+    opts,
+  )
+}
+
 /** Snap targets of a sketch: points, line midpoints, circle / arc centres. */
 export function snapTargets(s: CSketchSummary): SnapTarget[] {
   const out: SnapTarget[] = []
@@ -1050,9 +1066,55 @@ export function controlPolygons(s: CSketchSummary): Vec2[][] {
 }
 
 /** What to tell the user when a drag could not be held: the kernel writes
- *  only solutions, so the sketch stayed as it was. Null when it moved. */
+ *  only solutions, so the sketch stays where the last frame it could hold
+ *  put it. Null when it moved. */
 export function dragHeldBackNote(report: Pick<SketchSolveReport, 'applied' | 'violations'>): string | null {
   if (report.applied !== false) return null
   const n = report.violations.length
-  return `That drag would break ${n === 1 ? 'a constraint' : `${n} constraints`}, so the sketch stays as it was.`
+  return `That drag would break ${n === 1 ? 'a constraint' : `${n} constraints`}, so the sketch stops at the last place it could hold.`
+}
+
+/** A live drag's request pump: at most one request on the wire; while it
+ *  runs, newer values replace each other and only the newest goes next, so
+ *  a slow answer never makes the sketch replay a stale cursor path. A
+ *  frame that fails is passed over -- the next value is still sent; the
+ *  drag's final request reports what the sketch could not take. Frames
+ *  start at least `intervalMs` apart, so the request rate does not follow
+ *  the server's speed. */
+export function latestWins<T>(
+  send: (value: T) => Promise<unknown>,
+  intervalMs = 0,
+): {
+  push: (value: T) => void
+  settle: () => Promise<void>
+} {
+  let next: { value: T } | null = null
+  let running: Promise<void> | null = null
+  // When the last frame went out: kept across idle spells, so a frame
+  // after a pause still waits out the interval.
+  let last = -Infinity
+  const run = async () => {
+    while (next) {
+      const wait = last + intervalMs - performance.now()
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      const { value } = next
+      next = null
+      last = performance.now()
+      try {
+        await send(value)
+      } catch {
+        // Passed over: the drag's final request carries the refusal.
+      }
+    }
+    running = null
+  }
+  return {
+    push: (value) => {
+      next = { value }
+      if (!running) running = run()
+    },
+    settle: async () => {
+      while (running) await running
+    },
+  }
 }
