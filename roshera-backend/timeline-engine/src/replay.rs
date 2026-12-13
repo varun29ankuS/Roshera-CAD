@@ -1492,69 +1492,12 @@ fn dispatch_generic(
             // unchanged), while `{"edges": [...]}` carries typed
             // analytic `ProfileEdge`s so replayed bores stay TRUE
             // cylinders, byte-equivalent to the live build.
-            let vec3 = |key: &str| -> Option<geometry_engine::math::Vector3> {
-                let a = inner.get(key)?.as_array()?;
-                Some(geometry_engine::math::Vector3::new(
-                    a.first()?.as_f64()?,
-                    a.get(1)?.as_f64()?,
-                    a.get(2)?.as_f64()?,
-                ))
-            };
-            let point3 = |key: &str| -> Option<geometry_engine::math::Point3> {
-                let a = inner.get(key)?.as_array()?;
-                Some(geometry_engine::math::Point3::new(
-                    a.first()?.as_f64()?,
-                    a.get(1)?.as_f64()?,
-                    a.get(2)?.as_f64()?,
-                ))
-            };
-            let polygon = |v: &serde_json::Value| -> Option<Vec<[f64; 2]>> {
-                v.as_array()?
-                    .iter()
-                    .map(|p| {
-                        let pa = p.as_array()?;
-                        Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
-                    })
-                    .collect()
-            };
-            let profile_loop =
-                |v: &serde_json::Value| -> Option<geometry_engine::operations::extrude::ProfileLoop> {
-                    if v.is_array() {
-                        return Some(
-                            geometry_engine::operations::extrude::ProfileLoop::Polygon(polygon(v)?),
-                        );
-                    }
-                    let edges = v.get("edges")?.clone();
-                    let edges: Vec<geometry_engine::sketch2d::sketch_topology::ProfileEdge> =
-                        serde_json::from_value(edges).ok()?;
-                    Some(geometry_engine::operations::extrude::ProfileLoop::Edges(edges))
-                };
             let parsed = (|| -> Option<_> {
-                let origin = point3("origin")?;
-                let u_axis = vec3("u_axis")?;
-                let v_axis = vec3("v_axis")?;
+                let (origin, u_axis, v_axis) = sketch_frame_from_json(inner)?;
                 let distance = inner.get("distance")?.as_f64()?;
-                let direction = vec3("direction");
-                let regions: Option<Vec<geometry_engine::operations::extrude::ProfileRegion>> =
-                    inner
-                        .get("regions")?
-                        .as_array()?
-                        .iter()
-                        .map(|r| {
-                            let outer = profile_loop(r.get("outer")?)?;
-                            let holes: Option<Vec<_>> = r
-                                .get("holes")?
-                                .as_array()?
-                                .iter()
-                                .map(&profile_loop)
-                                .collect();
-                            Some(geometry_engine::operations::extrude::ProfileRegion {
-                                outer,
-                                holes: holes?,
-                            })
-                        })
-                        .collect();
-                Some((origin, u_axis, v_axis, regions?, distance, direction))
+                let direction = inner.get("direction").and_then(json_vec3);
+                let regions = profile_regions_from_json(inner.get("regions")?)?;
+                Some((origin, u_axis, v_axis, regions, distance, direction))
             })();
             match parsed {
                 Some((origin, u_axis, v_axis, regions, distance, direction)) => {
@@ -1586,79 +1529,22 @@ fn dispatch_generic(
             // `{"edges": [...]}` both accepted); replays through the
             // SAME kernel entry the live csketch route uses
             // (`revolve_profile_regions`) — no live/replay drift.
-            let vec3 = |key: &str| -> Option<geometry_engine::math::Vector3> {
-                let a = inner.get(key)?.as_array()?;
-                Some(geometry_engine::math::Vector3::new(
-                    a.first()?.as_f64()?,
-                    a.get(1)?.as_f64()?,
-                    a.get(2)?.as_f64()?,
-                ))
-            };
-            let point3 = |key: &str| -> Option<geometry_engine::math::Point3> {
-                let a = inner.get(key)?.as_array()?;
-                Some(geometry_engine::math::Point3::new(
-                    a.first()?.as_f64()?,
-                    a.get(1)?.as_f64()?,
-                    a.get(2)?.as_f64()?,
-                ))
-            };
             let vec2 = |key: &str| -> Option<[f64; 2]> {
                 let a = inner.get(key)?.as_array()?;
                 Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
             };
-            let polygon = |v: &serde_json::Value| -> Option<Vec<[f64; 2]>> {
-                v.as_array()?
-                    .iter()
-                    .map(|p| {
-                        let pa = p.as_array()?;
-                        Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
-                    })
-                    .collect()
-            };
-            let profile_loop =
-                |v: &serde_json::Value| -> Option<geometry_engine::operations::extrude::ProfileLoop> {
-                    if v.is_array() {
-                        return Some(
-                            geometry_engine::operations::extrude::ProfileLoop::Polygon(polygon(v)?),
-                        );
-                    }
-                    let edges = v.get("edges")?.clone();
-                    let edges: Vec<geometry_engine::sketch2d::sketch_topology::ProfileEdge> =
-                        serde_json::from_value(edges).ok()?;
-                    Some(geometry_engine::operations::extrude::ProfileLoop::Edges(edges))
-                };
             let parsed = (|| -> Option<_> {
-                let origin = point3("origin")?;
-                let u_axis = vec3("u_axis")?;
-                let v_axis = vec3("v_axis")?;
+                let (origin, u_axis, v_axis) = sketch_frame_from_json(inner)?;
                 let axis_origin = vec2("axis_origin")?;
                 let axis_direction = vec2("axis_direction")?;
                 let angle = inner.get("angle")?.as_f64()?;
                 let segments = inner.get("segments").and_then(|v| v.as_u64()).unwrap_or(48) as u32;
-                let regions: Option<Vec<geometry_engine::operations::extrude::ProfileRegion>> =
-                    inner
-                        .get("regions")?
-                        .as_array()?
-                        .iter()
-                        .map(|r| {
-                            let outer = profile_loop(r.get("outer")?)?;
-                            let holes: Option<Vec<_>> = r
-                                .get("holes")?
-                                .as_array()?
-                                .iter()
-                                .map(&profile_loop)
-                                .collect();
-                            Some(geometry_engine::operations::extrude::ProfileRegion {
-                                outer,
-                                holes: holes?,
-                            })
-                        })
-                        .collect();
+                let regions = profile_regions_from_json(inner.get("regions")?)?;
                 Some((
                     origin,
                     u_axis,
                     v_axis,
-                    regions?,
+                    regions,
                     axis_origin,
                     axis_direction,
                     angle,
@@ -3018,6 +2904,78 @@ fn missing_inputs(kind: &str) -> ReplayError {
         kind: kind.to_string(),
         reason: "missing inputs[]".to_string(),
     }
+}
+
+/// Three numbers as a vector (`[x, y, z]`).
+fn json_vec3(v: &serde_json::Value) -> Option<geometry_engine::math::Vector3> {
+    let a = v.as_array()?;
+    Some(geometry_engine::math::Vector3::new(
+        a.first()?.as_f64()?,
+        a.get(1)?.as_f64()?,
+        a.get(2)?.as_f64()?,
+    ))
+}
+
+/// A recorded sketch frame -- `origin`, `u_axis`, `v_axis` of a sketch step
+/// or a feature built from one -- read back. Replay and the live routes that
+/// build from a finished sketch read it the same way.
+pub fn sketch_frame_from_json(
+    params: &serde_json::Value,
+) -> Option<(
+    geometry_engine::math::Point3,
+    geometry_engine::math::Vector3,
+    geometry_engine::math::Vector3,
+)> {
+    let o = json_vec3(params.get("origin")?)?;
+    Some((
+        geometry_engine::math::Point3::new(o.x, o.y, o.z),
+        json_vec3(params.get("u_axis")?)?,
+        json_vec3(params.get("v_axis")?)?,
+    ))
+}
+
+/// A recorded sketch profile (`regions`) read back into kernel regions.
+/// Loop payloads (SKETCH-DCM #45 Slice 5): a plain vertex array `[[u, v],
+/// ...]` is a materialised polygon (the legacy shape, still replayable);
+/// `{"edges": [...]}` carries typed analytic `ProfileEdge`s, so a bore stays
+/// a TRUE cylinder. Replay and the live routes that build from a finished
+/// sketch read it the same way.
+pub fn profile_regions_from_json(
+    regions: &serde_json::Value,
+) -> Option<Vec<geometry_engine::operations::extrude::ProfileRegion>> {
+    use geometry_engine::operations::extrude::{ProfileLoop, ProfileRegion};
+    let profile_loop = |v: &serde_json::Value| -> Option<ProfileLoop> {
+        if let Some(points) = v.as_array() {
+            let polygon: Option<Vec<[f64; 2]>> = points
+                .iter()
+                .map(|p| {
+                    let pa = p.as_array()?;
+                    Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
+                })
+                .collect();
+            return Some(ProfileLoop::Polygon(polygon?));
+        }
+        let edges: Vec<geometry_engine::sketch2d::sketch_topology::ProfileEdge> =
+            serde_json::from_value(v.get("edges")?.clone()).ok()?;
+        Some(ProfileLoop::Edges(edges))
+    };
+    regions
+        .as_array()?
+        .iter()
+        .map(|r| {
+            let outer = profile_loop(r.get("outer")?)?;
+            let holes: Option<Vec<_>> = r
+                .get("holes")?
+                .as_array()?
+                .iter()
+                .map(&profile_loop)
+                .collect();
+            Some(ProfileRegion {
+                outer,
+                holes: holes?,
+            })
+        })
+        .collect()
 }
 
 fn kernel_err<E: std::fmt::Display>(kind: &str, e: &E) -> ReplayError {

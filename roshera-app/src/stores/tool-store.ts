@@ -8,7 +8,9 @@ import type { PreviewMesh } from '@/lib/face-extrude'
  * What each tool is and does lives in `lib/tools/tools.ts`; this holds state.
  */
 export type ToolId =
+  | 'new-sketch'
   | 'extrude'
+  | 'press-pull'
   | 'fillet'
   | 'fillet-variable'
   | 'fillet-linear'

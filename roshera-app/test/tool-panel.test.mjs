@@ -29,7 +29,7 @@ test('the commands open their tool; no value is fixed in code', () => {
 test('the arrow sets the tool\'s value: no preview or commit of its own', () => {
   const arrow = read('components', 'viewport', 'ExtrudeGizmo.tsx')
   assert.doesNotMatch(arrow, /previewFaceExtrude|commitFaceExtrude/, 'one preview loop and one commit, in lib/tools/tools.ts')
-  assert.match(arrow, /openTool\('extrude', texts\)/, 'the first drag opens Extrude with the dragged distance')
+  assert.match(arrow, /openTool\('press-pull', texts\)/, 'the first drag opens Press pull with the dragged distance')
   assert.match(arrow, /setToolText\('distance', texts\.distance\)/)
 })
 
@@ -65,7 +65,8 @@ test("the panel's OK says why it is off, never a native disabled", () => {
 
 test('every tool previews through the kernel, and one ghost draws it', () => {
   const tools = read('lib', 'tools', 'tools.ts')
-  const ids = ['extrude', 'fillet', 'fillet-variable', 'fillet-linear', 'fillet-stations', 'chamfer', 'shell', 'mirror', 'pattern-linear', 'pattern-circular']
+  // Every tool that changes geometry previews; New sketch only opens a sketch.
+  const ids = ['extrude', 'press-pull', 'fillet', 'fillet-variable', 'fillet-linear', 'fillet-stations', 'chamfer', 'shell', 'mirror', 'pattern-linear', 'pattern-circular']
   for (const id of ids) {
     const at = tools.indexOf(`  ${/-/.test(id) ? `'${id}'` : id}: {`)
     assert.ok(at > 0, id)
@@ -77,5 +78,40 @@ test('every tool previews through the kernel, and one ghost draws it', () => {
   assert.doesNotMatch(read('components', 'viewport', 'ExtrudeGizmo.tsx'), /meshStandardMaterial[\s\S]*opacity=\{0\.35\}/, 'the arrow draws no ghost of its own')
   assert.match(read('components', 'viewport', 'CADViewport.tsx'), /<ToolGhost \/>/)
   // The preview follows the picks, not only the typing.
-  assert.match(read('components', 'tools', 'ToolPanel.tsx'), /if \(id\) schedulePreview\(\)\s*\n\s*\}, \[id, target, selected, picks\]\)/)
+  assert.match(read('components', 'tools', 'ToolPanel.tsx'), /schedulePreview\(\)\s*\n\s*\}, \[id, target, selected, picks\]\)/)
 })
+
+test('New sketch asks for its plane; a plane chosen or a face picked starts it, with no OK', () => {
+  // SolidCraft 0.62 study steps 7-8: the pick starts the sketch.
+  assert.match(read('lib', 'commands', 'app.ts'), /'sketch\.new': \(\) => openTool\('new-sketch'\)/)
+  const tools = read('lib', 'tools', 'tools.ts')
+  const def = tools.slice(tools.indexOf("  'new-sketch': {"), tools.indexOf('  extrude: {'))
+  assert.match(def, /startsOnChoice: true/)
+  assert.match(def, /autoCommit: \(\) => pickedFace\(\) !== null/)
+  assert.match(def, /setCameraPreset\(VIEW_OF/, 'the camera turns to face a standard plane')
+  assert.match(def, /setCameraView\(\{ direction: normal, up: w \}\)/, 'and to face a picked face')
+  const panel = read('components', 'tools', 'ToolPanel.tsx')
+  assert.match(panel, /if \(TOOLS\[id\]\.autoCommit\?\.\(\)\) \{\s*void commitTool\(\)/)
+  assert.match(panel, /onChoose=\{def\.startsOnChoice \? \(\) => void commitTool\(\) : undefined\}/)
+})
+
+test('Finish keeps the sketch; a build chosen at Finish is made from the kept sketch', () => {
+  const bench = read('stores', 'sketch-bench-store.ts')
+  const complete = bench.slice(bench.indexOf('    complete: async () => {'))
+  assert.match(complete, /const \{ sequence \} = await csketchApi\.finish\(sketchId, \{ plane \}\)/)
+  assert.ok(complete.indexOf('csketchApi.finish(') < complete.indexOf('csketchApi.extrude('), 'kept first, built after')
+  assert.equal((complete.match(/from_sketch: sequence/g) ?? []).length, 2, 'the extrude and the revolve name the sketch')
+  assert.match(bench, /finish: \{ op: 'sketch', distance: 10, angle: 360 \}/, 'Finish alone is the default')
+})
+
+test('Extrude takes a finished sketch; Press pull pushes or pulls a face (Q)', () => {
+  const tools = read('lib', 'tools', 'tools.ts')
+  const extrude = tools.slice(tools.indexOf('  extrude: {'), tools.indexOf("  'press-pull': {"))
+  assert.match(extrude, /csketchApi\.extrudeSketch\(bodies\.sketchExtrude\(/)
+  assert.match(extrude, /PREVIEW_OP\.sketchExtrude/)
+  assert.match(extrude, /Finish a sketch with a closed outline first/)
+  const press = tools.slice(tools.indexOf("  'press-pull': {"))
+  assert.match(press.slice(0, 1500), /commitFaceExtrude/)
+  assert.match(read('lib', 'commands', 'catalog.ts'), /id: 'model\.press-pull', label: 'Press pull', group: 'Modify', where: PART, shortcuts: \['Q'\]/)
+})
+

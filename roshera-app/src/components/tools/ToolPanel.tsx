@@ -19,7 +19,7 @@ import { useSceneStore } from '@/stores/scene-store'
 import { CommandIcon } from '@/components/commands/command-ui'
 import { cn } from '@/lib/utils'
 
-function Field({ f, text, focus }: { f: FieldDef; text: string; focus: boolean }) {
+function Field({ f, text, focus, onChoose }: { f: FieldDef; text: string; focus: boolean; onChoose?: () => void }) {
   const ref = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (focus) {
@@ -38,7 +38,10 @@ function Field({ f, text, focus }: { f: FieldDef; text: string; focus: boolean }
               type="button"
               role="radio"
               aria-checked={text === value}
-              onClick={() => setToolText(f.key, value)}
+              onClick={() => {
+                setToolText(f.key, value)
+                onChoose?.()
+              }}
               className={cn('cad-focus rounded px-2 py-1', text === value ? 'bg-background font-semibold shadow-sm' : 'text-muted-foreground')}
             >
               {label}
@@ -77,7 +80,13 @@ export function ToolPanel() {
   const selected = useSceneStore((s) => s.selectedIds)
   const picks = useSceneStore((s) => s.subElementSelections)
   useEffect(() => {
-    if (id) schedulePreview()
+    if (!id) return
+    // A tool that starts by itself on a pick (New sketch: a flat face) does.
+    if (TOOLS[id].autoCommit?.()) {
+      void commitTool()
+      return
+    }
+    schedulePreview()
   }, [id, target, selected, picks])
   if (!id) return null
   const def = TOOLS[id]
@@ -122,7 +131,14 @@ export function ToolPanel() {
       <div className="flex flex-col gap-2.5 px-3 py-2.5">
         {summary && <p className="text-[11px] font-medium text-foreground/80">{summary}</p>}
         {fields.map((f) => (
-          <Field key={f.key} f={f} text={texts[f.key] ?? String(f.initial)} focus={!boxOnModel && f.key === def.main} />
+          <Field
+            key={f.key}
+            f={f}
+            text={texts[f.key] ?? String(f.initial)}
+            focus={!boxOnModel && f.key === def.main}
+            // Choosing runs it at once (New sketch: the plane).
+            onChoose={def.startsOnChoice ? () => void commitTool() : undefined}
+          />
         ))}
         {def.rows && (
           <div className="flex gap-1.5">

@@ -194,6 +194,20 @@ export interface CSketchPolylineSummary {
 
 /** A sketch plane, as the server takes it: a standard plane, or a frame
  *  (e.g. from a picked face). */
+/** A finished sketch, as `GET /api/timeline/sketches` lists it. */
+export interface FinishedSketch {
+  sequence: number
+  name: string | null
+  origin: [number, number, number]
+  u_axis: [number, number, number]
+  v_axis: [number, number, number]
+  /** Closed outlines it has to extrude. */
+  profiles: number
+  profile_note: string | null
+  /** The features built from it. */
+  used_by: number[]
+}
+
 export type CSketchPlane =
   | 'xy'
   | 'xz'
@@ -808,14 +822,28 @@ export const csketchApi = {
   /** Extrude the sketch's closed regions into a solid. */
   extrude(
     id: string,
-    body: { distance: number; plane: CSketchPlane; name?: string },
+    body: { distance: number; plane: CSketchPlane; name?: string; from_sketch?: number },
   ): Promise<{ object?: { id: string }; [k: string]: unknown }> {
     return request('POST', `/csketch/${id}/extrude`, body)
+  },
+  /** The finished sketches of the history, in order. */
+  sketches(): Promise<{ sketches: FinishedSketch[] }> {
+    return request('GET', '/timeline/sketches')
+  },
+  /** Extrude a finished sketch (its step): a new solid that records where
+   *  it came from, so editing the sketch re-applies to it. */
+  extrudeSketch(body: { from_sketch: number; distance: number; name?: string }): Promise<{ object?: { id: string }; [k: string]: unknown }> {
+    return request('POST', '/geometry/sketch-extrude', body)
+  },
+  /** Keep the sketch as a sketch: its own step in the history (SolidCraft's
+   *  Finish Sketch). Builds nothing; answers the step. */
+  finish(id: string, body: { plane: CSketchPlane; name?: string }): Promise<{ sequence: number }> {
+    return request('POST', `/csketch/${id}/finish`, body)
   },
   /** Revolve the sketch's closed regions about an in-plane axis. */
   revolve(
     id: string,
-    body: { axis_origin: [number, number]; axis_direction: [number, number]; angle: number; plane: CSketchPlane },
+    body: { axis_origin: [number, number]; axis_direction: [number, number]; angle: number; plane: CSketchPlane; from_sketch?: number },
   ): Promise<{ object?: { id: string }; [k: string]: unknown }> {
     return request('POST', `/csketch/${id}/revolve`, body)
   },

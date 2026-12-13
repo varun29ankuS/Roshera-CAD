@@ -1040,3 +1040,20 @@ export function toggleSectionViewWithFeedback() {
  * block deterministic export operations. Reports success / failure to
  * the Blackboard so the user gets visible feedback either way.
  */
+
+/** Cut `cutter` out of `target` (a boolean difference): the Extrude tool's
+ *  Cut. Answers the kernel's reason when it refuses. */
+export async function cutWith(target: string, cutter: string): Promise<ActionResult> {
+  try {
+    const resp = await fetch(`${API_BASE}/geometry/boolean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operation: 'difference', object_a: target, object_b: cutter }),
+    })
+    if (resp.ok) return { ok: true }
+    const body = (await resp.json().catch(() => ({}))) as { message?: string; error?: string }
+    return { ok: false, reason: body.message ?? body.error ?? `cut refused (HTTP ${resp.status})` }
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) }
+  }
+}

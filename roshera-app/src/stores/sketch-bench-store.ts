@@ -42,7 +42,9 @@ import {
 
 const API_BASE = `${(import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL ?? ''}/api`
 
-export type FinishOp = 'extrude' | 'cut' | 'revolve'
+/** What Finish does: keep the sketch (SolidCraft's Finish Sketch), or keep
+ *  it and build from it at once. */
+export type FinishOp = 'sketch' | 'extrude' | 'cut' | 'revolve'
 
 /** Sizes the Modify tools use (shown and edited in the bar). */
 export interface ModifyOptions {
@@ -371,7 +373,7 @@ export const useSketchBench = create<BenchState>((set, get) => {
     busy: false,
     error: null,
     history: [],
-    finish: { op: 'extrude', distance: 10, angle: 360 },
+    finish: { op: 'sketch', distance: 10, angle: 360 },
 
     editOf: null,
 
@@ -429,7 +431,7 @@ export const useSketchBench = create<BenchState>((set, get) => {
           history: [],
           summary: null,
           dof: null,
-          finish: { op: onPart ? 'cut' : 'extrude', distance: 10, angle: 360 },
+          finish: { op: 'sketch', distance: 10, angle: 360 },
         })
         await refresh()
       } catch (e) {
@@ -624,6 +626,10 @@ export const useSketchBench = create<BenchState>((set, get) => {
           window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT, { detail: { action: 'resketch' } }))
           return true
         }
+        // Finish keeps the sketch as its own step of the history (SolidCraft's
+        // Finish Sketch); a build chosen here is made FROM that step, so
+        // editing the sketch later re-applies to it.
+        const { sequence } = await csketchApi.finish(sketchId, { plane })
         if (finish.op === 'revolve') {
           // The axis is a selected line (usually a centre line).
           const axisRef = selection.find((r) => 'Line' in r)
@@ -637,11 +643,13 @@ export const useSketchBench = create<BenchState>((set, get) => {
             axis_direction: [end.x - start.x, end.y - start.y],
             angle: (finish.angle * Math.PI) / 180,
             plane,
+            from_sketch: sequence,
           })
-        } else {
+        } else if (finish.op === 'extrude' || finish.op === 'cut') {
           const made = await csketchApi.extrude(sketchId, {
             distance: finish.op === 'cut' ? -Math.abs(finish.distance) : finish.distance,
             plane,
+            from_sketch: sequence,
           })
           if (finish.op === 'cut') {
             const cutter = made.object?.id
@@ -661,6 +669,7 @@ export const useSketchBench = create<BenchState>((set, get) => {
             }
           }
         }
+        window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT, { detail: { action: 'sketch' } }))
         get().close()
         return true
       } catch (e) {

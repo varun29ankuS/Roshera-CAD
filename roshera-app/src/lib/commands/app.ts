@@ -233,8 +233,11 @@ const RUNS: Record<CommandId, Run> = {
   'tool.rotate': () => transformTool('rotate'),
   'tool.apply': () => commitTool(),
   'tool.transform-space': () => scene().setTransformSpace(scene().transformSpace === 'world' ? 'local' : 'world'),
-  'sketch.new': () => useSketchBench.getState().open('xy'),
+  // New sketch asks for its plane: a plane chosen or a flat face picked
+  // starts it (lib/tools 'new-sketch').
+  'sketch.new': () => openTool('new-sketch'),
   'model.extrude': () => openTool('extrude'),
+  'model.press-pull': () => openTool('press-pull'),
   ...(Object.fromEntries(PRIMITIVES.map(([kind]) => [`create.${kind}`, () => sendDirectGeometry(kind, PRIMITIVE_SIZE[kind])])) as Record<`create.${(typeof PRIMITIVES)[number][0]}`, Run>),
   'model.fillet': () => openTool('fillet'),
   'model.fillet-variable': () => openTool('fillet-variable'),

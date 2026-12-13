@@ -16325,3 +16325,217 @@ async fn editing_a_finished_sketch_reapplies_it_to_every_feature_built_from_it_i
     );
     assert!(before <= edits_before_apply);
 }
+
+#[tokio::test]
+async fn extruding_a_finished_sketch_builds_it_records_its_source_and_follows_its_edits() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    let (_, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({"plane": "xz"})),
+    )
+    .await;
+    let sketch_seq = body["sequence"].as_u64().expect("sketch step");
+
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/sketch-extrude",
+            json!({"from_sketch": sketch_seq, "distance": 4.0}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["object"]["objectType"], "extrude");
+    assert_eq!(
+        outer_faces(&*state.model.read().await),
+        6,
+        "the 10 x 6 plate"
+    );
+    let events = main_events(&state).await;
+    let extrude = events
+        .iter()
+        .rev()
+        .find(|e| command_and_params(e).0 == "sketch_extrude")
+        .expect("one sketch_extrude step");
+    let (_, p) = command_and_params(extrude);
+    assert_eq!(p["from_sketch"], json!(sketch_seq), "{p}");
+    assert!(p["source"].is_object(), "its own copy of the sketch: {p}");
+    assert_eq!(
+        p["v_axis"],
+        json!([0.0, 0.0, 1.0]),
+        "built on the sketch's own plane (XZ): {p}"
+    );
+
+    // Edit the sketch: the extruded plate follows, in one step.
+    let (_, opened) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/sketch/reopen",
+            json!({ "sequences": [sketch_seq] }),
+        ),
+    )
+    .await;
+    let edit = opened["csketch_id"].as_str().expect("reopened").to_string();
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{edit}/circle"),
+            json!({"cx": 5.0, "cy": 3.0, "radius": 1.0}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    let (s, applied) = crate::durability_boot_tests::dispatch_signed_in(
+        &state,
+        json_post(
+            "/api/timeline/resketch",
+            json!({ "target_sequence": sketch_seq, "csketch_id": edit }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{applied}");
+    assert_eq!(
+        outer_faces(&*state.model.read().await),
+        7,
+        "the plate has the sketch's new hole"
+    );
+}
+
+#[tokio::test]
+async fn a_sketch_with_nothing_closed_has_nothing_to_extrude() {
+    use geometry_engine::sketch2d::Point2d;
+    let state = make_test_state().await;
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
+    let sketch = state.csketches.get(&sid).expect("sketch exists");
+    let a = sketch.add_point(Point2d::new(0.0, 0.0));
+    let b = sketch.add_point(Point2d::new(10.0, 0.0));
+    sketch.add_line(a, b).expect("a-b");
+    // An open line is still a sketch: it is kept...
+    let (s, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{}/finish", sid.0), json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let seq = body["sequence"].as_u64().expect("sketch step");
+    // ...but it has no outline to extrude, and says so.
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/sketch-extrude",
+            json!({"from_sketch": seq, "distance": 4.0}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing to extrude"),
+        "{b}"
+    );
+    assert_eq!(
+        state.model.read().await.solids.iter().count(),
+        0,
+        "nothing built"
+    );
+}
+
+#[tokio::test]
+async fn preview_of_a_sketch_extrude_shows_the_body_and_makes_none() {
+    let state = make_test_state().await;
+    let sk = drawn_rectangle(&state).await;
+    let (_, body) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({})),
+    )
+    .await;
+    let seq = body["sequence"].as_u64().expect("sketch step");
+    let before = topology_counts(&state).await;
+    let (s, b) = dispatch(
+        &state,
+        preview_post(json!({"op": "sketch_extrude", "from_sketch": seq, "distance": 4.0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["stats"]["solid_count"], 1);
+    assert!(
+        b["stats"]["triangle_count"].as_u64().unwrap_or(0) >= 12,
+        "a plate: {b}"
+    );
+    assert_eq!(
+        topology_counts(&state).await,
+        before,
+        "the preview builds nothing"
+    );
+    assert_eq!(
+        main_events(&state)
+            .await
+            .iter()
+            .filter(|e| command_and_params(e).0 == "sketch_extrude")
+            .count(),
+        0,
+        "and records nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_finished_sketches_are_listed_with_what_was_built_from_them() {
+    let state = make_test_state().await;
+    let first = drawn_rectangle(&state).await;
+    let (_, a) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{first}/finish"),
+            json!({"name": "Sketch1", "plane": "xz"}),
+        ),
+    )
+    .await;
+    let second = drawn_rectangle(&state).await;
+    let (_, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{second}/finish"),
+            json!({"name": "Sketch2"}),
+        ),
+    )
+    .await;
+    let (s, built) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/sketch-extrude",
+            json!({"from_sketch": a["sequence"], "distance": 2.0}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{built}");
+
+    let (s, list) = dispatch(&state, json_get("/api/timeline/sketches")).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let sketches = list["sketches"].as_array().cloned().unwrap_or_default();
+    assert_eq!(sketches.len(), 2, "{list}");
+    assert_eq!(sketches[0]["name"], "Sketch1");
+    assert_eq!(sketches[0]["sequence"], a["sequence"]);
+    assert_eq!(
+        sketches[0]["v_axis"],
+        json!([0.0, 0.0, 1.0]),
+        "its plane (XZ)"
+    );
+    assert_eq!(sketches[0]["profiles"], 1);
+    assert_eq!(
+        sketches[0]["used_by"].as_array().map(Vec::len),
+        Some(1),
+        "the extrude built from it"
+    );
+    assert_eq!(sketches[1]["name"], "Sketch2");
+    assert_eq!(
+        sketches[1]["used_by"],
+        json!([]),
+        "nothing built from it yet"
+    );
+    assert_eq!(sketches[1]["sequence"], b["sequence"]);
+}

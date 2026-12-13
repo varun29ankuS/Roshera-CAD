@@ -158,6 +158,7 @@ export type CommandId =
   | 'tool.apply'
   | 'sketch.new'
   | 'model.extrude'
+  | 'model.press-pull'
   | 'model.fillet'
   | 'model.fillet-variable'
   | 'model.fillet-linear'
@@ -245,7 +246,10 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'tool.transform-space', label: 'Move and rotate in world or local axes', group: 'Tools', where: SCENE, shortcuts: ['X'], keywords: ['world', 'local', 'space'] },
   { id: 'sketch.new', label: 'New sketch', group: 'Sketch', where: ['part'], shortcuts: ['K'], keywords: ['draw', 'profile'] },
 
-  { id: 'model.extrude', label: 'Extrude', group: 'Create', where: PART, keywords: ['pull', 'push', 'face', 'boss', 'cut'] },
+  // Extrude takes a finished sketch's outline; Press pull pushes or pulls a
+  // face of the part -- two tools, as SolidCraft has them.
+  { id: 'model.extrude', label: 'Extrude', group: 'Create', where: PART, keywords: ['sketch', 'profile', 'boss', 'cut', 'pad'] },
+  { id: 'model.press-pull', label: 'Press pull', group: 'Modify', where: PART, shortcuts: ['Q'], keywords: ['push', 'pull', 'face', 'offset face'] },
   ...PRIMITIVES.map(([kind, name]): CatalogEntry => ({ id: `create.${kind}`, label: name, group: 'Create', where: PART, keywords: ['primitive', 'create', kind] })),
 
   // Fillet, chamfer and shell open their tool panel, which asks for the

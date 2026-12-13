@@ -61,9 +61,10 @@ export const PART_TABS: readonly RibbonTab[] = [
       },
       {
         label: 'Modify',
-        shown: ['model.fillet', 'model.chamfer', 'model.shell'],
+        shown: ['model.fillet', 'model.chamfer', 'model.shell', 'model.press-pull'],
         menu: [
           { title: 'Edges', ids: ['model.fillet', 'model.fillet-variable', 'model.fillet-linear', 'model.fillet-stations', 'model.chamfer'] },
+          { title: 'Faces', ids: ['model.press-pull'] },
           { title: 'Bodies', ids: ['model.shell'] },
         ],
       },

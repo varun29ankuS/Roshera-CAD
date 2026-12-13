@@ -7478,19 +7478,22 @@ enum PreviewPlan {
     Mirror(MirrorPlan),
     LinearPattern(LinearPatternPlan),
     CircularPattern(CircularPatternPlan),
+    SketchExtrude(csketch::SketchStepExtrudePlan),
 }
 
 impl PreviewPlan {
     /// The base solid, and the unsound-base gate's name for the operation
-    /// (the same one its commit endpoint checks).
-    fn gate(&self) -> (geometry_engine::primitives::solid::SolidId, &'static str) {
+    /// (the same one its commit endpoint checks); `None` for an operation
+    /// that makes a new body from nothing (an extruded sketch).
+    fn gate(&self) -> Option<(geometry_engine::primitives::solid::SolidId, &'static str)> {
         match self {
-            PreviewPlan::Fillet(p) => (p.solid_id, "fillet"),
-            PreviewPlan::Chamfer(p) => (p.solid_id, "chamfer"),
-            PreviewPlan::Shell(p) => (p.solid_id, "shell"),
-            PreviewPlan::Mirror(p) => (p.solid_id, "mirror"),
-            PreviewPlan::LinearPattern(p) => (p.solid_id, "pattern/linear"),
-            PreviewPlan::CircularPattern(p) => (p.solid_id, "pattern/circular"),
+            PreviewPlan::Fillet(p) => Some((p.solid_id, "fillet")),
+            PreviewPlan::Chamfer(p) => Some((p.solid_id, "chamfer")),
+            PreviewPlan::Shell(p) => Some((p.solid_id, "shell")),
+            PreviewPlan::Mirror(p) => Some((p.solid_id, "mirror")),
+            PreviewPlan::LinearPattern(p) => Some((p.solid_id, "pattern/linear")),
+            PreviewPlan::CircularPattern(p) => Some((p.solid_id, "pattern/circular")),
+            PreviewPlan::SketchExtrude(_) => None,
         }
     }
 
@@ -7511,6 +7514,9 @@ impl PreviewPlan {
             PreviewPlan::CircularPattern(p) => (1..p.count)
                 .map(|i| circular_pattern_copy(model, p, i))
                 .collect(),
+            PreviewPlan::SketchExtrude(p) => {
+                csketch::sketch_step_extrude_apply(model, p).map(|id| vec![id])
+            }
         }
     }
 }
@@ -7552,18 +7558,22 @@ async fn preview_operation(
         "pattern/circular" => {
             PreviewPlan::CircularPattern(circular_pattern_plan(&state, &payload)?)
         }
+        "sketch_extrude" => {
+            PreviewPlan::SketchExtrude(csketch::sketch_step_extrude_plan(&state, &payload).await?)
+        }
         other => {
             return Err(ApiError::new(
                 ErrorCode::InvalidParameter,
                 format!(
                     "no preview for op '{other}': fillet, chamfer, shell, mirror, \
-                     pattern/linear and pattern/circular have one"
+                     pattern/linear, pattern/circular and sketch_extrude have one"
                 ),
             ))
         }
     };
-    let (base, gate) = plan.gate();
-    refuse_unsound_base(&model_handle, &payload, gate, &[base]).await?;
+    if let Some((base, gate)) = plan.gate() {
+        refuse_unsound_base(&model_handle, &payload, gate, &[base]).await?;
+    }
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
     let outcome: Result<(Vec<TriangleMesh>, u64), ApiError> = {
@@ -7607,7 +7617,10 @@ async fn preview_operation(
         face_ids.extend(f);
     }
     if indices.is_empty() {
-        return Err(ApiError::tessellation_empty(base, vertices.len() / 3));
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "the preview tessellated to no triangles",
+        ));
     }
     Ok(Json(serde_json::json!({
         "success": true,
@@ -11230,6 +11243,21 @@ pub(crate) fn build_router(state: AppState) -> Router {
         // Finish keeps the sketch as a step of its own (a sketch that stays
         // a sketch); it builds nothing, so it takes no create gate.
         .route("/api/csketch/{id}/finish", post(csketch::finish_csketch))
+        .route("/api/timeline/sketches", get(csketch::list_sketches))
+        // Extrude a finished sketch (its step), as SolidCraft's Extrude
+        // after Finish Sketch: a new solid, so the same gates as the
+        // csketch extrude.
+        .route(
+            "/api/geometry/sketch-extrude",
+            post(csketch::sketch_extrude_from_step)
+                .route_layer(axum::middleware::from_fn(
+                    auth_middleware::require_create_geometry,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    intent_gate.clone(),
+                    require_declared_intent,
+                )),
+        )
         .route(
             "/api/csketch/{id}/revolve",
             post(csketch::revolve_csketch)

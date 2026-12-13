@@ -3073,61 +3073,8 @@ pub async fn extrude_csketch(
         v_pt.y - frame_origin.y,
         v_pt.z - frame_origin.z,
     );
-    let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
-    let build_result = {
-        let mut model = model_handle.write().await;
-        // The SAME kernel entry the timeline replay arm uses — live
-        // and replayed builds cannot drift.
-        extrude_profile_regions(
-            &mut model,
-            frame_origin,
-            u_axis,
-            v_axis,
-            &regions,
-            req.distance,
-            Some(direction),
-            Tolerance::default(),
-        )
-        .map_err(ApiError::from)
-    };
-    // Close the suppression window (drop = abort_pending) before the
-    // consolidated event below is recorded for real.
-    drop(suppress);
-    let result_solid_id = build_result?;
-
-    // Per-event certificate producer (certified timeline, Move 02 / spec
-    // §5.2(i)): certify the solid this op ACTUALLY produced, under the write
-    // lock, BEFORE the consolidated event below is recorded — the proof then
-    // rides on the `RecordedOperation` itself and the recorder bridge stores
-    // it on the event (`EventMetadata.properties["certificate"]`), so the
-    // evidence pack reads it back verbatim instead of `certificate: null`.
-    // `certify_solid` is the FULL kernel certificate (memoized per solid;
-    // this same pass warms the cache later verify calls hit), and
-    // volume/face_count are the cheap structural facts stored alongside.
-    let solid_certificate = {
-        let mut model = model_handle.write().await;
-        let validity = model.certify_solid(result_solid_id);
-        let volume = model.calculate_solid_volume(result_solid_id);
-        let face_count = model.solid_outer_face_count(result_solid_id);
-        geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
-            &validity, volume, face_count,
-        )
-    };
-
-    // The replayable record: everything needed to rebuild this solid
-    // from an empty model (frame + per-loop payloads), applied by
-    // `replay::dispatch_generic("sketch_extrude")` through the same
-    // kernel path. This is what makes time-scrub, undo
-    // reconciliation, and branch exploration work for sketch-built
-    // parts. Loop payloads: a plain vertex array for sampled polygons
-    // (the legacy shape, still replayable), `{"edges": [...]}` for
-    // analytic typed edges.
-    use geometry_engine::operations::recorder::OperationRecorder as _;
     let regions_json = regions_json(&regions);
-    let mut record = geometry_engine::operations::recorder::RecordedOperation::new(
-        "sketch_extrude",
-    )
-    .with_parameters(serde_json::json!({
+    let mut params = serde_json::json!({
         "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
         "u_axis": [u_pt.x - frame_origin.x, u_pt.y - frame_origin.y, u_pt.z - frame_origin.z],
         "v_axis": [v_pt.x - frame_origin.x, v_pt.y - frame_origin.y, v_pt.z - frame_origin.z],
@@ -3140,58 +3087,42 @@ pub async fn extrude_csketch(
         "source": sketch.to_source(),
         // Which sketch: its edits (csketch_* steps) fold into this feature.
         "csketch_id": id,
-    }))
-    .with_output_solids([result_solid_id as u64])
-    .with_solid_certificate(solid_certificate);
-    with_from_sketch(&mut record, req.from_sketch);
-    crate::stamp_with_model(&model_handle, &mut record).await;
-    if let Err(e) = state.timeline_recorder.record(record) {
-        tracing::warn!("sketch_extrude event not recorded: {e}");
-    }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-    let display_name = req.name.clone().unwrap_or_else(|| "Extrude".to_string());
-    crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
-
-    let parameters = serde_json::json!({
-        "csketch_id": id.to_string(),
-        "regions":    regions.len(),
-        "distance":   req.distance,
-        "direction":  [direction.x, direction.y, direction.z],
     });
-    crate::broadcast_object_created(
-        &result_id_str,
-        &display_name,
+    if let (Some(seq), Some(obj)) = (req.from_sketch, params.as_object_mut()) {
+        obj.insert("from_sketch".to_string(), serde_json::json!(seq));
+    }
+    let BuiltExtrude {
         result_solid_id,
-        "extrude",
-        &parameters,
-        &vertices,
-        &indices,
-        &normals,
-        &face_ids,
-        [0.0, 0.0, 0.0],
-    );
+        result_id_str,
+        display_name,
+        vertices,
+        indices,
+        normals,
+        face_ids,
+        vertex_count,
+        triangle_count,
+        tessellation_ms,
+    } = build_sketch_extrude(
+        &state,
+        &model_handle,
+        SketchExtrudeInput {
+            origin: frame_origin,
+            u_axis,
+            v_axis,
+            regions: &regions,
+            distance: req.distance,
+            direction,
+            params,
+            broadcast: serde_json::json!({
+                "csketch_id": id.to_string(),
+                "regions":    regions.len(),
+                "distance":   req.distance,
+                "direction":  [direction.x, direction.y, direction.z],
+            }),
+            name: req.name.clone(),
+        },
+    )
+    .await?;
 
     // Additive certificate digest (SKETCH-DCM #45 Slice 4): the
     // certified state of the SKETCH that produced this solid, so an
@@ -3222,8 +3153,8 @@ pub async fn extrude_csketch(
             "scale":    [1.0_f32, 1.0, 1.0],
         },
         "stats": {
-            "vertex_count":    tri_mesh.vertices.len(),
-            "triangle_count":  tri_mesh.triangles.len(),
+            "vertex_count":    vertex_count,
+            "triangle_count":  triangle_count,
             "tessellation_ms": tessellation_ms,
             "regions":         regions.len(),
             // Honest profile provenance (SKETCH-DCM #45 Slice 5): how
@@ -5665,4 +5596,424 @@ fn with_from_sketch(
     if let Some(obj) = record.parameters.as_object_mut() {
         obj.insert("from_sketch".to_string(), serde_json::json!(seq));
     }
+}
+
+/// What [`build_sketch_extrude`] builds from: a sketch profile in its frame,
+/// and the record and broadcast that describe it.
+pub(crate) struct SketchExtrudeInput<'a> {
+    pub origin: geometry_engine::math::Point3,
+    pub u_axis: geometry_engine::math::Vector3,
+    pub v_axis: geometry_engine::math::Vector3,
+    pub regions: &'a [geometry_engine::operations::extrude::ProfileRegion],
+    pub distance: f64,
+    pub direction: geometry_engine::math::Vector3,
+    /// The replayable `sketch_extrude` record's parameters.
+    pub params: serde_json::Value,
+    /// The `ObjectCreated` frame's parameters.
+    pub broadcast: serde_json::Value,
+    pub name: Option<String>,
+}
+
+/// The solid [`build_sketch_extrude`] made, tessellated and announced.
+pub(crate) struct BuiltExtrude {
+    pub result_solid_id: geometry_engine::primitives::solid::SolidId,
+    pub result_id_str: String,
+    pub display_name: String,
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub normals: Vec<f32>,
+    pub face_ids: Vec<u32>,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub tessellation_ms: u64,
+}
+
+/// Build a sketch profile into a solid and record ONE self-contained
+/// `sketch_extrude` step: the kernel's inner events are suppressed, the
+/// solid is certified and the certificate rides on the record, then it is
+/// tessellated, registered, named and broadcast. The live sketch extrude and
+/// the extrude of a finished sketch (`sketch_extrude_from_step`) both build
+/// here, so neither can drift from the other or from replay.
+pub(crate) async fn build_sketch_extrude(
+    state: &AppState,
+    model_handle: &Arc<
+        tokio::sync::RwLock<geometry_engine::primitives::topology_builder::BRepModel>,
+    >,
+    input: SketchExtrudeInput<'_>,
+) -> Result<BuiltExtrude, ApiError> {
+    use geometry_engine::math::Tolerance;
+    use geometry_engine::operations::extrude::extrude_profile_regions;
+    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
+    use std::time::Instant;
+    let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
+    let build_result = {
+        let mut model = model_handle.write().await;
+        // The SAME kernel entry the timeline replay arm uses — live
+        // and replayed builds cannot drift.
+        extrude_profile_regions(
+            &mut model,
+            input.origin,
+            input.u_axis,
+            input.v_axis,
+            input.regions,
+            input.distance,
+            Some(input.direction),
+            Tolerance::default(),
+        )
+        .map_err(ApiError::from)
+    };
+    // Close the suppression window (drop = abort_pending) before the
+    // consolidated event below is recorded for real.
+    drop(suppress);
+    let result_solid_id = build_result?;
+
+    // Per-event certificate producer (certified timeline, Move 02 / spec
+    // §5.2(i)): certify the solid this op ACTUALLY produced, under the write
+    // lock, BEFORE the consolidated event below is recorded — the proof then
+    // rides on the `RecordedOperation` itself and the recorder bridge stores
+    // it on the event (`EventMetadata.properties["certificate"]`), so the
+    // evidence pack reads it back verbatim instead of `certificate: null`.
+    // `certify_solid` is the FULL kernel certificate (memoized per solid;
+    // this same pass warms the cache later verify calls hit), and
+    // volume/face_count are the cheap structural facts stored alongside.
+    let solid_certificate = {
+        let mut model = model_handle.write().await;
+        let validity = model.certify_solid(result_solid_id);
+        let volume = model.calculate_solid_volume(result_solid_id);
+        let face_count = model.solid_outer_face_count(result_solid_id);
+        geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
+            &validity, volume, face_count,
+        )
+    };
+
+    // The replayable record: everything needed to rebuild this solid
+    // from an empty model (frame + per-loop payloads), applied by
+    // `replay::dispatch_generic("sketch_extrude")` through the same
+    // kernel path. This is what makes time-scrub, undo
+    // reconciliation, and branch exploration work for sketch-built
+    // parts. Loop payloads: a plain vertex array for sampled polygons
+    // (the legacy shape, still replayable), `{"edges": [...]}` for
+    // analytic typed edges.
+    use geometry_engine::operations::recorder::OperationRecorder as _;
+    let mut record =
+        geometry_engine::operations::recorder::RecordedOperation::new("sketch_extrude")
+            .with_parameters(input.params)
+            .with_output_solids([result_solid_id as u64])
+            .with_solid_certificate(solid_certificate);
+    crate::stamp_with_model(model_handle, &mut record).await;
+    if let Err(e) = state.timeline_recorder.record(record) {
+        tracing::warn!("sketch_extrude event not recorded: {e}");
+    }
+
+    let (tri_mesh, tessellation_ms) = {
+        let model = model_handle.read().await;
+        let solid = model
+            .solids
+            .get(result_solid_id)
+            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
+        let tess_start = Instant::now();
+        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
+        let elapsed = tess_start.elapsed().as_millis() as u64;
+        (mesh, elapsed)
+    };
+    if tri_mesh.triangles.is_empty() {
+        return Err(ApiError::tessellation_empty(
+            result_solid_id,
+            tri_mesh.vertices.len(),
+        ));
+    }
+    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
+
+    let result_uuid = Uuid::new_v4();
+    let result_id_str = result_uuid.to_string();
+    state.register_id_mapping_in(model_handle, result_uuid, result_solid_id);
+    let display_name = input.name.unwrap_or_else(|| "Extrude".to_string());
+    crate::persist_display_name(state, model_handle, result_solid_id, &display_name).await;
+
+    let parameters = input.broadcast;
+    crate::broadcast_object_created(
+        &result_id_str,
+        &display_name,
+        result_solid_id,
+        "extrude",
+        &parameters,
+        &vertices,
+        &indices,
+        &normals,
+        &face_ids,
+        [0.0, 0.0, 0.0],
+    );
+    Ok(BuiltExtrude {
+        result_solid_id,
+        result_id_str,
+        display_name,
+        vertices,
+        indices,
+        normals,
+        face_ids,
+        vertex_count: tri_mesh.vertices.len(),
+        triangle_count: tri_mesh.triangles.len(),
+        tessellation_ms,
+    })
+}
+
+// ── Extrude a finished sketch ────────────────────────────────────────────
+
+/// An extrude of a finished sketch, read once: the commit
+/// (`POST /api/geometry/sketch-extrude`) and the preview
+/// (`POST /api/geometry/preview`, op `sketch_extrude`) build the same plan.
+/// The sketch is read as the history now has it -- an edit already applied.
+pub(crate) struct SketchStepExtrudePlan {
+    pub from_sketch: u64,
+    pub origin: geometry_engine::math::Point3,
+    pub u_axis: geometry_engine::math::Vector3,
+    pub v_axis: geometry_engine::math::Vector3,
+    pub regions: Vec<geometry_engine::operations::extrude::ProfileRegion>,
+    pub regions_json: serde_json::Value,
+    pub source: serde_json::Value,
+    pub distance: f64,
+    pub direction: geometry_engine::math::Vector3,
+    pub name: Option<String>,
+}
+
+/// Read `{from_sketch, distance, direction?, name?}` into its plan: the
+/// sketch step must be a live finished sketch with a closed profile; the
+/// distance non-zero; the direction (default: the sketch plane's normal)
+/// not in the plane.
+pub(crate) async fn sketch_step_extrude_plan(
+    state: &AppState,
+    payload: &serde_json::Value,
+) -> Result<SketchStepExtrudePlan, ApiError> {
+    let from_sketch = payload
+        .get("from_sketch")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ApiError::missing_field("from_sketch"))?;
+    let distance = payload
+        .get("distance")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| ApiError::missing_field("distance"))?;
+    if !distance.is_finite() || distance.abs() < 1e-9 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidParameter,
+            format!("distance must be non-zero and finite (got {distance})"),
+        ));
+    }
+    require_sketch_step(state, Some(from_sketch)).await?;
+    let events = live_events(state).await;
+    let overrides = timeline_engine::OverrideSet::collect(&events);
+    let step = events
+        .iter()
+        .find(|e| e.sequence_number == from_sketch)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotASketchStep,
+                format!("step {from_sketch} is not a finished sketch in this history"),
+            )
+        })?;
+    let effective = overrides
+        .overridden_event(step)
+        .unwrap_or_else(|| step.clone());
+    let params = step_params(&effective).clone();
+    let (origin, u_axis, v_axis) = timeline_engine::replay::sketch_frame_from_json(&params)
+        .ok_or_else(|| {
+            ApiError::new(ErrorCode::Internal, "the sketch's frame could not be read")
+        })?;
+    let regions_json = params
+        .get("regions")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if regions_json.as_array().map_or(true, |r| r.is_empty()) {
+        let why = params
+            .get("profile_note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no closed outline");
+        return Err(ApiError::new(
+            ErrorCode::InvalidParameter,
+            format!("this sketch has nothing to extrude: {why}"),
+        ));
+    }
+    let regions =
+        timeline_engine::replay::profile_regions_from_json(&regions_json).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Internal,
+                "the sketch's profile could not be read",
+            )
+        })?;
+    let normal = u_axis.cross(&v_axis);
+    let direction = match payload.get("direction").and_then(|v| v.as_array()) {
+        Some(a) if a.len() == 3 => {
+            let c = |i: usize| a[i].as_f64().filter(|x| x.is_finite());
+            match (c(0), c(1), c(2)) {
+                (Some(x), Some(y), Some(z)) => geometry_engine::math::Vector3::new(x, y, z),
+                _ => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        "direction components must all be finite numbers",
+                    ))
+                }
+            }
+        }
+        Some(_) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                "direction must be an array of 3 numbers",
+            ))
+        }
+        None => normal,
+    };
+    validate_extrude_direction(&direction, &normal)?;
+    Ok(SketchStepExtrudePlan {
+        from_sketch,
+        origin,
+        u_axis,
+        v_axis,
+        regions,
+        regions_json,
+        source: params
+            .get("source")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        distance,
+        direction,
+        name: payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// Run a finished-sketch extrude plan on `model`: the kernel build only.
+pub(crate) fn sketch_step_extrude_apply(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    plan: &SketchStepExtrudePlan,
+) -> Result<geometry_engine::primitives::solid::SolidId, ApiError> {
+    geometry_engine::operations::extrude::extrude_profile_regions(
+        model,
+        plan.origin,
+        plan.u_axis,
+        plan.v_axis,
+        &plan.regions,
+        plan.distance,
+        Some(plan.direction),
+        geometry_engine::math::Tolerance::default(),
+    )
+    .map_err(ApiError::from)
+}
+
+/// `POST /api/geometry/sketch-extrude` -- extrude a finished sketch
+/// (SolidCraft's Extrude after Finish Sketch, study step 12). Records ONE
+/// self-contained `sketch_extrude` step carrying its own copy of the sketch
+/// and `from_sketch`, so editing the sketch re-applies it here.
+pub async fn sketch_extrude_from_step(
+    State(state): State<AppState>,
+    crate::part_mgr::ActiveModel(model_handle): crate::part_mgr::ActiveModel,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let plan = sketch_step_extrude_plan(&state, &payload).await?;
+    let (o, u, v, d) = (plan.origin, plan.u_axis, plan.v_axis, plan.direction);
+    let params = serde_json::json!({
+        "origin": [o.x, o.y, o.z],
+        "u_axis": [u.x, u.y, u.z],
+        "v_axis": [v.x, v.y, v.z],
+        "regions": plan.regions_json,
+        "distance": plan.distance,
+        "direction": [d.x, d.y, d.z],
+        // Its own copy of the sketch (reopen / edit), and where it came from.
+        "source": plan.source,
+        "from_sketch": plan.from_sketch,
+    });
+    let broadcast = serde_json::json!({
+        "from_sketch": plan.from_sketch,
+        "regions": plan.regions.len(),
+        "distance": plan.distance,
+        "direction": [d.x, d.y, d.z],
+    });
+    let built = build_sketch_extrude(
+        &state,
+        &model_handle,
+        SketchExtrudeInput {
+            origin: plan.origin,
+            u_axis: plan.u_axis,
+            v_axis: plan.v_axis,
+            regions: &plan.regions,
+            distance: plan.distance,
+            direction: plan.direction,
+            params,
+            broadcast,
+            name: plan.name.clone(),
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "solid_id": built.result_solid_id,
+        "from_sketch": plan.from_sketch,
+        "object": {
+            "id": built.result_id_str,
+            "name": built.display_name,
+            "objectType": "extrude",
+            "mesh": {
+                "vertices": built.vertices,
+                "indices": built.indices,
+                "normals": built.normals,
+                "face_ids": built.face_ids,
+            },
+            "analyticalGeometry": serde_json::Value::Null,
+            "position": [0.0_f32, 0.0, 0.0],
+            "rotation": [0.0_f32, 0.0, 0.0],
+            "scale": [1.0_f32, 1.0, 1.0],
+        },
+        "stats": {
+            "vertex_count": built.vertex_count,
+            "triangle_count": built.triangle_count,
+            "tessellation_ms": built.tessellation_ms,
+            "regions": plan.regions.len(),
+        }
+    })))
+}
+
+/// `GET /api/timeline/sketches` -- the finished sketches of the live
+/// history, in order, as the history now has them (an edit applied, a
+/// deleted one gone): each one's step, name, plane, whether it has a closed
+/// outline to extrude, and the features built from it. The Extrude tool
+/// lists these (SolidCraft picks the only one by itself, study step 12).
+pub async fn list_sketches(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let events = live_events(&state).await;
+    let overrides = timeline_engine::OverrideSet::collect(&events);
+    let live = |e: &&timeline_engine::TimelineEvent| !overrides.is_suppressed(e.sequence_number);
+    let used_by = |seq: u64| -> Vec<u64> {
+        events
+            .iter()
+            .filter(live)
+            .filter(|e| matches!(step_command(e), Some("sketch_extrude" | "sketch_revolve")))
+            .filter(|e| step_params(e).get("from_sketch").and_then(|v| v.as_u64()) == Some(seq))
+            .map(|e| e.sequence_number)
+            .collect()
+    };
+    let sketches: Vec<serde_json::Value> = events
+        .iter()
+        .filter(live)
+        .filter(|e| step_command(e) == Some("sketch_create"))
+        .map(|e| {
+            let effective = overrides.overridden_event(e).unwrap_or_else(|| e.clone());
+            let p = step_params(&effective);
+            let profiles = p
+                .get("regions")
+                .and_then(|r| r.as_array())
+                .map_or(0, Vec::len);
+            serde_json::json!({
+                "sequence": e.sequence_number,
+                "name": p.get("name"),
+                "origin": p.get("origin"),
+                "u_axis": p.get("u_axis"),
+                "v_axis": p.get("v_axis"),
+                "profiles": profiles,
+                "profile_note": p.get("profile_note"),
+                "used_by": used_by(e.sequence_number),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "sketches": sketches })))
 }

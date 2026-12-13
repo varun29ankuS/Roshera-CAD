@@ -147,13 +147,13 @@ export function ExtrudeGizmo() {
   }, [sel, transform])
   // The tool's one value and its preview: the panel, the box on the model
   // and this arrow all show and set the same distance (lib/tools/tools.ts).
-  const extruding = useToolStore((s) => s.id === 'extrude')
+  const extruding = useToolStore((s) => s.id === 'press-pull')
   const toolDistance = useToolStore((s) => {
-    if (s.id !== 'extrude') return null
+    if (s.id !== 'press-pull') return null
     const d = Number(s.texts.distance)
     return Number.isFinite(d) ? (s.texts.direction === 'in' ? -d : d) : null
   })
-  const submitting = useToolStore((s) => s.id === 'extrude' && s.status === 'committing')
+  const submitting = useToolStore((s) => s.id === 'press-pull' && s.status === 'committing')
 
   const [active, setActive] = useState(false)
   // Two independent hover states so each arrow's tint reflects only
@@ -254,7 +254,7 @@ export function ExtrudeGizmo() {
       // Releasing leaves the tool open, as SolidCraft's drag-extrude does.
       if (Math.abs(snapped) < 1e-6) return
       const texts = { direction: snapped < 0 ? 'in' : 'out', distance: String(Number(Math.abs(snapped).toFixed(3))) }
-      if (useToolStore.getState().id !== 'extrude') openTool('extrude', texts)
+      if (useToolStore.getState().id !== 'press-pull') openTool('press-pull', texts)
       else {
         setToolText('direction', texts.direction)
         setToolText('distance', texts.distance)

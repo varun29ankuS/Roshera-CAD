@@ -101,6 +101,7 @@ export const COMMAND_ICONS: Record<CommandId, IconRef> = {
   'sketch.new': t('sketch'),
 
   'model.extrude': t('extrude'),
+  'model.press-pull': t('offset'),
   'create.box': t('box'),
   'create.cylinder': t('cylinder'),
   'create.sphere': t('sphere'),

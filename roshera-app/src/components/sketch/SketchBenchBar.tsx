@@ -85,6 +85,8 @@ function planeName(
 }
 
 const OPS: { op: FinishOp; label: string }[] = [
+  // Finish keeps the sketch; the others keep it and build from it at once.
+  { op: "sketch", label: "Sketch only" },
   { op: "extrude", label: "Extrude" },
   { op: "cut", label: "Cut" },
   { op: "revolve", label: "Revolve" },
@@ -177,7 +179,7 @@ export function SketchBenchBar() {
                 {label}
               </button>
             ))}
-            {finish.op === "revolve" ? (
+            {finish.op === "sketch" ? null : finish.op === "revolve" ? (
               <label className="ml-1 flex items-center gap-1 text-muted-foreground">
                 <input name="sketch-bench-bar-field-1"
                   type="number"
@@ -221,7 +223,11 @@ export function SketchBenchBar() {
           className="cad-focus flex items-center gap-1 rounded bg-[var(--cad-selected)] px-2.5 py-0.5 font-medium text-black disabled:opacity-40"
         >
           <Check size={12} />{" "}
-          {editOf ? "Apply" : OPS.find((o) => o.op === finish.op)?.label}
+          {editOf
+            ? "Apply"
+            : finish.op === "sketch"
+              ? "Finish"
+              : `Finish & ${OPS.find((o) => o.op === finish.op)?.label.toLowerCase()}`}
         </button>
       </div>
       <ContextRow />

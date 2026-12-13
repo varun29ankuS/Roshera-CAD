@@ -17,6 +17,7 @@
 import { readValues, type FieldDef, type Values } from '@/lib/tools/fields'
 import { commitFaceExtrude, faceExtrudeBody, previewFaceExtrude, type PreviewMesh } from '@/lib/face-extrude'
 import {
+  cutWith,
   sendDirectChamfer,
   sendDirectCircularPattern,
   sendDirectFillet,
@@ -32,6 +33,10 @@ import type { CommandId } from '@/lib/commands/catalog'
 import { useExtrudeStore } from '@/stores/extrude-store'
 import { useSceneStore, type SelectionMode } from '@/stores/scene-store'
 import { useToolStore, type ToolId } from '@/stores/tool-store'
+import { csketchApi, type FinishedSketch } from '@/lib/csketch-api'
+import { sketchApi } from '@/lib/sketch-api'
+import { useSketchBench } from '@/stores/sketch-bench-store'
+import { timelineAction } from '@/lib/history'
 import { bodies, PREVIEW_OP, type Axis, type Plane } from '@/lib/operation-bodies'
 import { previewOperation } from '@/lib/operation-preview'
 
@@ -58,6 +63,10 @@ export interface ToolDef {
   commit: (values: Values) => Promise<ActionResult>
   /** Where the box on the model sits, in world mm. */
   anchor?: (values: Values) => [number, number, number] | null
+  /** Choosing one of its options runs it at once (New sketch: a plane). */
+  startsOnChoice?: boolean
+  /** It runs by itself as soon as this holds (New sketch: a face picked). */
+  autoCommit?: () => boolean
   /** Called when the tool opens (the pick mode it needs) and closes (the
    *  pick mode it found, back). */
   onOpen?: () => void
@@ -116,6 +125,35 @@ const restorePick = () => {
 
 const edgeTool = { needs: needsEdges, summary: edgeSummary, onOpen: pickEdges, onClose: restorePick }
 
+// ── Sketches ────────────────────────────────────────────────────────────
+
+/** The face picked, if one is. */
+const pickedFace = () => useSceneStore.getState().subElementSelections.find((s) => s.type === 'face') ?? null
+
+/** Start a sketch on a standard plane, the camera turned to face it. */
+const VIEW_OF: Record<string, string> = { xy: 'top', xz: 'front', yz: 'right' }
+
+/** The finished sketches, as the server last listed them (Extrude reads
+ *  them when it opens). */
+let finished: FinishedSketch[] = []
+
+const sketchLabel = (s: FinishedSketch, i: number) => s.name ?? `Sketch ${i + 1}`
+
+/** Read the finished sketches; pick the newest one nothing is built from
+ *  yet, else the newest (SolidCraft picks the only one by itself). */
+async function loadSketches(): Promise<void> {
+  const { sketches } = await csketchApi.sketches()
+  finished = sketches
+  if (useToolStore.getState().id !== 'extrude') return
+  const open = [...sketches].reverse().find((s) => s.profiles > 0 && s.used_by.length === 0) ?? sketches.at(-1)
+  setToolText('sketch', open ? String(open.sequence) : '')
+}
+
+const chosenSketch = (v: Values | Readonly<Record<string, string>>) => finished.find((s) => String(s.sequence) === String(v.sketch)) ?? null
+
+/** Extrude's signed distance: along the sketch plane's normal, or against it. */
+const sketchDistance = (v: Values) => (v.direction === 'reverse' ? -1 : 1) * Number(v.distance)
+
 /** The picked edges' ids, in pick order, as the fillet and chamfer bodies take them. */
 const edgeIds = () => pickedEdges().map((e) => e.index)
 
@@ -157,6 +195,84 @@ const extrudeBody = (v: Values) => {
 }
 
 export const TOOLS: Record<ToolId, ToolDef> = {
+  'new-sketch': {
+    id: 'new-sketch',
+    title: 'New sketch',
+    command: 'sketch.new',
+    fields: [{ key: 'plane', label: 'Plane', kind: 'choice', initial: 'xy', options: [['xy', 'XY'], ['xz', 'XZ'], ['yz', 'YZ']] }],
+    // A plane chosen, or a flat face picked, starts the sketch at once (as
+    // SolidCraft's: the pick starts it, no OK).
+    startsOnChoice: true,
+    autoCommit: () => pickedFace() !== null,
+    summary: () => 'Choose a plane, or click a flat face of a part',
+    needs: () => null,
+    onOpen: () => useSceneStore.getState().setSelectionMode('face'),
+    commit: async (v) => {
+      const face = pickedFace()
+      const scene = useSceneStore.getState()
+      if (face) {
+        const plane = await sketchApi.planeFromFace(face.objectId, face.index)
+        if (typeof plane !== 'string') {
+          const [u, w] = [plane.u_axis, plane.v_axis]
+          const normal: [number, number, number] = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+          scene.setCameraView({ direction: normal, up: w })
+        }
+        await useSketchBench.getState().open(plane, face.objectId)
+      } else {
+        scene.setCameraPreset(VIEW_OF[String(v.plane)] ?? 'top')
+        await useSketchBench.getState().open(v.plane as 'xy' | 'xz' | 'yz')
+      }
+      const error = useSketchBench.getState().error
+      return error ? { ok: false, reason: error } : { ok: true }
+    },
+  },
+  extrude: {
+    id: 'extrude',
+    title: 'Extrude',
+    command: 'model.extrude',
+    // A finished sketch's outline, pulled into a solid (SolidCraft's Extrude
+    // after Finish Sketch). A face is pushed or pulled by Press pull.
+    fields: () => [
+      {
+        key: 'sketch',
+        label: 'Sketch',
+        kind: 'choice',
+        initial: '',
+        options: finished.filter((s) => s.profiles > 0).map((s) => [String(s.sequence), sketchLabel(s, finished.indexOf(s))] as const),
+      },
+      { key: 'direction', label: 'Direction', kind: 'choice', initial: 'out', options: [['out', 'Normal'], ['reverse', 'Reverse']] },
+      { key: 'distance', label: 'Distance', kind: 'length', initial: 10 },
+      { key: 'operation', label: 'Make', kind: 'choice', initial: 'new', options: [['new', 'New body'], ['cut', 'Cut']] },
+    ],
+    main: 'distance',
+    summary: () => {
+      const s = chosenSketch(useToolStore.getState().texts)
+      if (!s) return null
+      return s.used_by.length ? `${sketchLabel(s, finished.indexOf(s))} -- already built from` : `${sketchLabel(s, finished.indexOf(s))} -- ${s.profiles} outline${s.profiles === 1 ? '' : 's'}`
+    },
+    needs: () => {
+      if (!finished.some((s) => s.profiles > 0)) return 'Finish a sketch with a closed outline first (New sketch)'
+      if (useToolStore.getState().texts.operation === 'cut' && useSceneStore.getState().selectedIds.size !== 1) return 'Select the part to cut'
+      return null
+    },
+    preview: (v, signal) => previewOperation(PREVIEW_OP.sketchExtrude, bodies.sketchExtrude(Number(v.sketch), sketchDistance(v)), signal),
+    commit: async (v) => {
+      const made = await csketchApi.extrudeSketch(bodies.sketchExtrude(Number(v.sketch), sketchDistance(v)))
+      if (v.operation !== 'cut') return { ok: true }
+      const cutter = made.object?.id
+      if (!cutter) return { ok: false, reason: 'the extrude made no body to cut with' }
+      const [target] = Array.from(useSceneStore.getState().selectedIds)
+      const r = await cutWith(target, cutter)
+      if (!r.ok) {
+        // Take the tool body back out: a refused cut leaves no stray solid.
+        await timelineAction('undo').catch(() => false)
+      }
+      return r
+    },
+    onOpen: () => {
+      void loadSketches()
+    },
+  },
   fillet: {
     id: 'fillet',
     title: 'Fillet',
@@ -229,10 +345,10 @@ export const TOOLS: Record<ToolId, ToolDef> = {
     preview: (v, signal) => previewOperation(PREVIEW_OP.shell, bodies.shell(thePart(), Number(v.thickness)), signal),
     commit: (v) => sendDirectShell(Number(v.thickness)),
   },
-  extrude: {
-    id: 'extrude',
-    title: 'Extrude',
-    command: 'model.extrude',
+  'press-pull': {
+    id: 'press-pull',
+    title: 'Press pull',
+    command: 'model.press-pull',
     fields: [
       { key: 'direction', label: 'Direction', kind: 'choice', initial: 'out', options: [['out', 'Out · add'], ['in', 'In · cut']] },
       { key: 'distance', label: 'Distance', kind: 'length', initial: 5 },

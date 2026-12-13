@@ -36,6 +36,7 @@ export const bodies = {
   shell: (object: string, thickness: number) => ({ object, thickness }),
   mirror: (object: string, plane: Plane) => ({ object, plane_origin: [0, 0, 0] as Vec3, plane_normal: [...PLANE_NORMAL[plane]] as Vec3 }),
   linearPattern: (object: string, axis: Axis, spacing: number, count: number) => ({ object, direction: axisVector(axis), spacing, count }),
+  sketchExtrude: (fromSketch: number, distance: number) => ({ from_sketch: fromSketch, distance }),
   circularPattern: (object: string, axis: Axis, count: number, totalAngleRad: number) => ({
     object,
     axis_origin: [0, 0, 0] as Vec3,
@@ -53,6 +54,7 @@ export const PREVIEW_OP = {
   mirror: 'mirror',
   linearPattern: 'pattern/linear',
   circularPattern: 'pattern/circular',
+  sketchExtrude: 'sketch_extrude',
 } as const
 
 /** A preview request: the commit's body and the operation's name. */

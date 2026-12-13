@@ -37,7 +37,9 @@ test('a preview is the commit body plus the op the server names', () => {
   })
   // The server's op names (main.rs preview_operation).
   const server = read('..', '..', 'roshera-backend', 'api-server', 'src', 'main.rs')
-  for (const op of Object.values(PREVIEW_OP)) assert.ok(server.includes(`"${op}" => PreviewPlan::`), `the server previews ${op}`)
+  for (const op of Object.values(PREVIEW_OP)) {
+    assert.match(server, new RegExp(`"${op.replace('/', '\\/')}" => \\{?\\s*PreviewPlan::`), `the server previews ${op}`)
+  }
 })
 
 test('the commits send these bodies; none is built by hand', () => {
