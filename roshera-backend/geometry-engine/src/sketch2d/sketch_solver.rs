@@ -116,16 +116,21 @@ impl DragTarget {
 ///
 /// [`SolveOptions::for_drag`] returns a preset tuned for live-drag
 /// re-solve at ~60 fps: looser tolerance (`1e-6`, sub-pixel at
-/// reasonable zoom), fewer iterations (`30`), and tighter damping
-/// (`0.8`, closer to undamped Newton) so the dragged point tracks
-/// the cursor crisply without overshoot.
+/// reasonable zoom) and fewer iterations (`30`).
+///
+/// The solve itself is Levenberg-Marquardt (2026-12-13): it damps its
+/// own steps, adaptively, and keeps a step only when it lowers the
+/// error. `damping_factor` no longer scales those steps; it scales
+/// only the rigid-cluster placement step of the decomposition plan.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SolveOptions {
-    /// Cap on Newton-Raphson iterations before declaring divergence.
+    /// Cap on kept solver steps before the solve stops where it is.
     pub max_iterations: usize,
     /// Stop when `‖residual‖₂ < tolerance`.
     pub tolerance: f64,
-    /// Step-size damping (0 < d ≤ 1). Lower = more conservative.
+    /// Step fraction (0 < d ≤ 1) of the decomposition plan's
+    /// rigid-cluster placement step. The main solve's steps are damped
+    /// adaptively (Levenberg-Marquardt) and do not read it.
     pub damping_factor: f64,
 }
 
@@ -156,9 +161,8 @@ impl SolveOptions {
     /// see while spending iteration budget. `max_iterations = 30`
     /// caps worst-case drag latency at ~3× the average solve cost
     /// (most drag frames converge in 2-5 iterations from the prior
-    /// frame's warm start). `damping_factor = 0.8` is closer to a
-    /// pure Newton step than the conservative 0.5 default, so the
-    /// dragged point tracks the cursor without visible lag.
+    /// frame's warm start). `damping_factor = 0.8` takes the plan's
+    /// cluster placements in larger steps than the 0.5 default.
     pub fn for_drag() -> Self {
         Self {
             max_iterations: 30,
@@ -772,26 +776,60 @@ pub fn solve_drag_with_options(
     options: SolveOptions,
 ) -> Result<SketchSolveReport, SketchSolveError> {
     let extra = build_drag_constraints(sketch, dragged, target)?;
+    // `build_drag_constraints` has refused every pair but point/point.
+    let EntityRef::Point(point) = dragged else {
+        return Err(SketchSolveError::DragTargetKindMismatch {
+            entity: dragged,
+            target_kind: target.kind().to_string(),
+        });
+    };
+    let DragTarget::Point(at) = target;
+    let before = sketch.snapshot_entity_geometry();
+    let place = |fixed: bool| {
+        if let Some(mut entry) = sketch.points().get_mut(&point) {
+            entry.value_mut().position = at;
+            if fixed {
+                entry.value_mut().fix();
+            } else {
+                entry.value_mut().unfix();
+            }
+        }
+    };
+
+    // 1. HOLD (SolidCraft's drag, ported 2026-12-13): the dragged point
+    //    sits exactly on the cursor and everything else solves around
+    //    it. Exact whenever the cursor is reachable, and no weak pull
+    //    row for the damping to creep along -- a spiral of a dozen
+    //    points turns to the cursor in one solve.
+    place(true);
+    let held = solve_settling(sketch, options, Vec::new());
+    place(false);
+    if let Ok((_, held_back)) = &held {
+        if !held_back.contains(&dragged) {
+            // Report the sketch as it now stands, the point free again:
+            // a plain solve from a configuration that already holds
+            // takes no step, and its DOF count is the sketch's own.
+            return solve_internal(sketch, options, Vec::new());
+        }
+    }
+    sketch.restore_entity_geometry(&before);
+
+    // 2. PULL: the cursor is not reachable with the point held there.
+    //    A soft pull toward it lands on the closest reachable place in
+    //    the drag's direction, when the sketch's own constraints hold.
     let (pulled, held_back) = solve_settling(sketch, options, extra)?;
     if !held_back.contains(&dragged) {
         return Ok(pulled);
     }
-    // The pull could not be honoured without bending one of the
-    // sketch's own constraints (an unreachable cursor, or a pull
-    // strong enough to drag a rigid row with it), so the dragged
-    // point's component kept its geometry. Start again from the
-    // cursor: put the dragged point there and solve the sketch's own
-    // constraints alone. The solver's minimum-norm steps take the
-    // nearest configuration that holds them — a point held on a
-    // circle lands where the circle meets the line to the cursor. If
-    // that component still cannot settle, the sketch goes back
-    // exactly as it was and the first attempt's report says why.
+
+    // 3. SETTLE: start from the cursor, point free, and solve the
+    //    sketch's own constraints alone. The minimum-norm steps take
+    //    the nearest configuration that holds them -- a point held on
+    //    a circle lands where the circle meets the line to the cursor.
+    //    If even that cannot settle, the sketch goes back exactly as it
+    //    was and the pull's report says why.
     let before = sketch.snapshot_entity_geometry();
-    if let (EntityRef::Point(id), DragTarget::Point(at)) = (dragged, target) {
-        if let Some(mut entry) = sketch.points().get_mut(&id) {
-            entry.value_mut().position = at;
-        }
-    }
+    place(false);
     let (settled, still_held) = solve_settling(sketch, options, Vec::new())?;
     if !still_held.contains(&dragged) {
         return Ok(settled);
@@ -5049,5 +5087,237 @@ mod tests {
                 ConstraintPriority::Required,
             ))
             .is_err());
+    }
+
+    // ── The solve converges in few iterations (LM, 2026-12-13) ─────
+    // Iterations are a work count: a bound on them cannot flake the way
+    // a wall-clock bound does.
+
+    fn iterations_of(report: &SketchSolveReport) -> usize {
+        match report.status {
+            SolverStatus::Converged { iterations, .. } => iterations,
+            ref other => panic!(
+                "expected Converged, got {other:?}; violations {:?}",
+                report.violations
+            ),
+        }
+    }
+
+    fn dimensioned_rectangle_started_off() -> Sketch {
+        let sketch = fresh_sketch();
+        let p: Vec<_> = [(0.0, 0.0), (13.0, 1.0), (12.0, 7.0), (-1.0, 6.0)]
+            .iter()
+            .map(|&(x, y)| sketch.add_point(Point2d::new(x, y)))
+            .collect();
+        let l: Vec<_> = (0..4)
+            .map(|i| sketch.add_line(p[i], p[(i + 1) % 4]).expect("line"))
+            .collect();
+        pin(&sketch, p[0], 0.0, 0.0);
+        for (i, kind) in [
+            GeometricConstraint::Horizontal,
+            GeometricConstraint::Vertical,
+        ]
+        .iter()
+        .cycle()
+        .take(4)
+        .enumerate()
+        {
+            sketch.add_constraint(Constraint::new_geometric(
+                *kind,
+                vec![EntityRef::Line(l[i])],
+                ConstraintPriority::Required,
+            ));
+        }
+        for (a, b, d) in [(0, 1, 10.0), (1, 2, 5.0)] {
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(d),
+                vec![EntityRef::Point(p[a]), EntityRef::Point(p[b])],
+                ConstraintPriority::Required,
+            ));
+        }
+        sketch
+    }
+
+    fn point_on_circle_started_near_centre() -> Sketch {
+        let sketch = fresh_sketch();
+        let c = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(0.5, 0.3));
+        pin(&sketch, c, 0.0, 0.0);
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(5.0),
+            vec![EntityRef::Point(c), EntityRef::Point(b)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::XCoordinate(3.0),
+            vec![EntityRef::Point(b)],
+            ConstraintPriority::Required,
+        ));
+        sketch
+    }
+
+    fn triangle_from_three_sides() -> Sketch {
+        let sketch = fresh_sketch();
+        let a = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(9.0, 1.5));
+        let c = sketch.add_point(Point2d::new(2.0, 6.0));
+        pin(&sketch, a, 0.0, 0.0);
+        let ab = sketch.add_line(a, b).expect("ab");
+        sketch.add_constraint(Constraint::new_geometric(
+            GeometricConstraint::Horizontal,
+            vec![EntityRef::Line(ab)],
+            ConstraintPriority::Required,
+        ));
+        for (u, v, d) in [(a, b, 12.0), (b, c, 9.0), (c, a, 7.0)] {
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(d),
+                vec![EntityRef::Point(u), EntityRef::Point(v)],
+                ConstraintPriority::Required,
+            ));
+        }
+        sketch
+    }
+
+    fn triangle_started_nearly_flat() -> Sketch {
+        // The top corner starts a hair above the base: the first full
+        // Gauss-Newton step throws it far off, so it is refused and λ
+        // climbs; the solve is quick only if λ comes back down.
+        let sketch = fresh_sketch();
+        let a = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(12.0, 0.0));
+        let c = sketch.add_point(Point2d::new(6.0, 0.001));
+        pin(&sketch, a, 0.0, 0.0);
+        pin(&sketch, b, 12.0, 0.0);
+        for (u, v, d) in [(b, c, 9.0), (c, a, 7.0)] {
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(d),
+                vec![EntityRef::Point(u), EntityRef::Point(v)],
+                ConstraintPriority::Required,
+            ));
+        }
+        sketch
+    }
+
+    fn long_lines_at_an_angle() -> Sketch {
+        // Metre-long lines: an angle's derivative is about 1/length, so
+        // its rows are weak beside the distance rows. The damping must
+        // shrink below their scale for the angle to close.
+        let sketch = fresh_sketch();
+        let o = sketch.add_point(Point2d::new(0.0, 0.0));
+        let a = sketch.add_point(Point2d::new(1000.0, 0.0));
+        let b = sketch.add_point(Point2d::new(900.0, 300.0));
+        pin(&sketch, o, 0.0, 0.0);
+        pin(&sketch, a, 1000.0, 0.0);
+        let oa = sketch.add_line(o, a).expect("oa");
+        let ob = sketch.add_line(o, b).expect("ob");
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Distance(1000.0),
+            vec![EntityRef::Point(o), EntityRef::Point(b)],
+            ConstraintPriority::Required,
+        ));
+        sketch.add_constraint(Constraint::new_dimensional(
+            DimensionalConstraint::Angle(30f64.to_radians()),
+            vec![EntityRef::Line(oa), EntityRef::Line(ob)],
+            ConstraintPriority::Required,
+        ));
+        sketch
+    }
+
+    #[test]
+    fn well_posed_sketches_converge_in_few_iterations() {
+        let mut taken = Vec::new();
+        for (name, sketch) in [
+            ("rectangle", dimensioned_rectangle_started_off()),
+            ("point on circle", point_on_circle_started_near_centre()),
+            ("triangle", triangle_from_three_sides()),
+            ("long lines at an angle", long_lines_at_an_angle()),
+            (
+                "triangle started nearly flat",
+                triangle_started_nearly_flat(),
+            ),
+        ] {
+            let report = solve(&sketch).expect("solve");
+            taken.push((name, iterations_of(&report)));
+        }
+        // A fixed half-step (the Gauss-Newton loop before LM) took
+        // 36 on each here: linear convergence, halving the error per
+        // iteration. LM takes nearly full steps from the start: 3, 4, 4,
+        // 4 for the metre-long lines, 6 for the flat start (whose first
+        // full step is refused).
+        assert!(taken.iter().all(|&(_, n)| n <= 8), "iterations: {taken:?}");
+    }
+
+    #[test]
+    fn a_solve_that_cannot_hold_its_constraints_never_ends_worse_than_it_started() {
+        // A point asked to sit 5 from (0, 0) and 5 from (20, 0): no point
+        // does. Every kept step lowers the error, so the run ends at the
+        // least-squares compromise -- midway, (10, 0), error sqrt(50) --
+        // and never above where it began.
+        let sketch = fresh_sketch();
+        let a = sketch.add_point(Point2d::new(0.0, 0.0));
+        let b = sketch.add_point(Point2d::new(20.0, 0.0));
+        let q = sketch.add_point(Point2d::new(10.0, 3.0));
+        // Fixed points, not pinning constraints: only q may move, so the
+        // compromise is q's alone.
+        for centre in [a, b] {
+            sketch
+                .points()
+                .get_mut(&centre)
+                .expect("centre")
+                .value_mut()
+                .fix();
+        }
+        for centre in [a, b] {
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(5.0),
+                vec![EntityRef::Point(centre), EntityRef::Point(q)],
+                ConstraintPriority::Required,
+            ));
+        }
+        let start = 2f64.sqrt() * (109f64.sqrt() - 5.0);
+        let report = solve(&sketch).expect("solve runs");
+        let final_error = match report.status {
+            SolverStatus::NotConverged { final_error, .. } => final_error,
+            ref other => panic!("cannot converge: {other:?}"),
+        };
+        assert!(
+            final_error <= start,
+            "ended at {final_error}, began at {start}"
+        );
+        assert!(
+            (final_error - 50f64.sqrt()).abs() < 1e-6,
+            "the least-squares compromise has error sqrt(50): {final_error}"
+        );
+    }
+
+    #[test]
+    fn a_free_point_dragged_lands_on_the_cursor_with_the_drag_preset() {
+        // The cursor pull is a Low-priority row (weight 1e-3, so 1e-6 in
+        // the normal equations). Damping must shrink below that scale
+        // within the drag's 30 iterations, or the point creeps.
+        let sketch = fresh_sketch();
+        let p = sketch.add_point(Point2d::new(0.0, 0.0));
+        let report = solve_drag(
+            &sketch,
+            EntityRef::Point(p),
+            DragTarget::Point(Point2d::new(40.0, -25.0)),
+        )
+        .expect("drag");
+        assert!(report.applied);
+        // The drag held the point on the cursor to solve; the report is
+        // the sketch's own, the point free again: both its freedoms.
+        assert_eq!(
+            report.dof.as_ref().map(|d| d.status),
+            Some(DofStatus::UnderConstrained { dofs: 2 }),
+            "{:?}",
+            report.dof
+        );
+        let at = sketch.points().get(&p).expect("p").value().position;
+        assert!(
+            (at.x - 40.0).abs() < 1e-6 && (at.y + 25.0).abs() < 1e-6,
+            "landed at ({}, {})",
+            at.x,
+            at.y
+        );
     }
 }

@@ -678,6 +678,56 @@ pub struct ConstraintSolver {
     next_entity_sequence: Arc<AtomicU64>,
 }
 
+/// Levenberg-Marquardt damping (see `run_newton`; the update rule
+/// follows SolidCraft's `lm_compute`, MIT OR Apache-2.0). λ divides by 3
+/// after a kept step (never below `LM_MIN_LAMBDA`), multiplies by 4
+/// after a refused one, and an iteration gives up past `LM_MAX_LAMBDA`
+/// or after `LM_MAX_ATTEMPTS` tries. `LM_DIAGONAL_FLOOR` keeps the
+/// damped matrix positive definite when λ has shrunk to its floor.
+///
+/// The run STARTS at `LM_INITIAL_SCALE` times the mean diagonal of the
+/// first normal matrix -- nearly a Gauss-Newton step, measured against
+/// the system's own scale. SolidCraft starts at an absolute 1e-3, which
+/// suits its mm-only rows; here an angle between metre-long lines has
+/// rows near 1e-6 in `JᵀJ`, and an absolute 1e-3 spent 50 iterations
+/// shrinking λ past them where the old fixed step took 36. A step that
+/// does not help is refused and λ climbs 4× per try, so starting low
+/// costs a few rejected tries where a full step is wrong.
+const LM_INITIAL_SCALE: f64 = 1e-9;
+const LM_MIN_LAMBDA: f64 = 1e-12;
+const LM_MAX_LAMBDA: f64 = 1e12;
+const LM_MAX_ATTEMPTS: usize = 30;
+const LM_DIAGONAL_FLOOR: f64 = 1e-12;
+
+/// `JᵀW²J` and `−JᵀW²e` restricted to the involved columns.
+struct NormalEquations {
+    /// The Jacobian columns some residual row touches, ascending.
+    involved: Vec<usize>,
+    /// `JᵀW²J` over `involved`.
+    a: Vec<Vec<f64>>,
+    /// `−JᵀW²e` over `involved`.
+    rhs: Vec<f64>,
+}
+
+/// Euclidean norm of the residual vector (the convergence measure).
+fn l2(errors: &[f64]) -> f64 {
+    errors.iter().map(|e| e * e).sum::<f64>().sqrt()
+}
+
+/// The objective the weighted normal equations minimise, `Σ (w·e)²`:
+/// what an LM step must reduce to be kept. Rows past the weight list
+/// weigh 1, as in the normal equations.
+fn weighted_cost(errors: &[f64], weights: &[f64]) -> f64 {
+    errors
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let w = weights.get(k).copied().unwrap_or(1.0);
+            (w * e) * (w * e)
+        })
+        .sum()
+}
+
 /// Outcome of one run of the damped Newton-Raphson core (whole-system
 /// or aggregated across components).
 struct NewtonOutcome {
@@ -688,9 +738,12 @@ struct NewtonOutcome {
     /// `‖residual‖₂` over the FULL constraint set at exit — measured
     /// identically in both paths.
     final_error: f64,
-    /// True when any linear solve (any component) failed both the
-    /// plain and Tikhonov-regularised attempts.
-    linear_solve_failed: bool,
+    /// True when a residual went non-finite (any component): the
+    /// configuration cannot be evaluated, so nothing it produced may be
+    /// trusted. A step the damped solve cannot improve on is NOT this:
+    /// it ends the run with the error it reached, reported as not
+    /// converged.
+    unstable: bool,
 }
 
 /// Outcome of offering one component to the DR-planner
@@ -1100,7 +1153,7 @@ impl ConstraintSolver {
         let outcome = self.run_newton_decomposed();
 
         // Determine final status with the precedence documented above.
-        let status = if outcome.linear_solve_failed {
+        let status = if outcome.unstable {
             SolverStatus::Unstable
         } else if outcome.final_error >= self.tolerance {
             match dof_verdict {
@@ -1132,47 +1185,116 @@ impl ConstraintSolver {
     /// solver instance holds; callers are responsible for having
     /// sorted `constraints` by priority.
     fn run_newton(&mut self) -> NewtonOutcome {
+        // Portions derived from SolidCraft (solidcraft-sketch/solver.rs,
+        // `lm_compute`), Copyright (c) 2026 SolidCraft contributors,
+        // MIT OR Apache-2.0 (see THIRD-PARTY-NOTICES.md). Modified for
+        // Roshera: our priority row weights stay in the objective and the
+        // acceptance test, damping is the plain identity on the involved
+        // columns (motion weights wait for every column to be in mm),
+        // and the run reports through `NewtonOutcome`.
+        //
+        // Levenberg-Marquardt: each iteration solves
+        //     (JᵀW²J + λI) s = −JᵀW²e
+        // and TRIES the full step. It is kept only if the weighted cost
+        // Σ (w·e)² falls -- then λ shrinks (λ/3), trusting the
+        // Gauss-Newton direction more -- otherwise the parameters are put
+        // back and λ grows (4λ), shortening the step toward steepest
+        // descent. A step that cannot be improved on by λ = 1e12 ends the
+        // run where it is: never a step that made things worse. The
+        // fixed-fraction step this replaces (x += 0.5·dx, kept whatever
+        // it did) converged linearly and could climb.
+        let weights = self.priority_weights();
+        let mut errors = self.compute_constraint_errors();
+        let mut error = l2(&errors);
+        let mut cost = weighted_cost(&errors, &weights);
+        // Set from the first normal matrix (see `LM_INITIAL_SCALE`).
+        let mut lambda: Option<f64> = None;
         let mut iteration = 0;
-        let mut error = f64::INFINITY;
-        let mut linear_solve_failed = false;
+        let mut unstable = false;
 
-        while iteration < self.max_iterations && error > self.tolerance {
-            // Compute constraint errors
-            let errors = self.compute_constraint_errors();
-            error = errors.iter().map(|e| e * e).sum::<f64>().sqrt();
-
+        while iteration < self.max_iterations {
+            if !error.is_finite() {
+                unstable = true;
+                break;
+            }
             if error < self.tolerance {
                 break;
             }
-
-            // Compute Jacobian matrix
             let jacobian = self.compute_jacobian();
-
             // Empty Jacobian (no free parameters or no constraint
             // equations) — nothing to update; exit cleanly.
             if jacobian.is_empty() || jacobian[0].is_empty() {
                 break;
             }
-
-            // Solve linear system: J * dx = -errors
-            match self.solve_linear_system(&jacobian, &errors) {
-                Ok(delta) => {
-                    // Apply updates with damping
-                    self.apply_updates(&delta, self.damping_factor);
+            let Some(normal) = self.normal_equations(&jacobian, &errors, &weights) else {
+                break;
+            };
+            let lambda = lambda.get_or_insert_with(|| {
+                let nr = normal.a.len().max(1) as f64;
+                let mean_diagonal = normal
+                    .a
+                    .iter()
+                    .enumerate()
+                    .map(|(k, row)| row[k])
+                    .sum::<f64>()
+                    / nr;
+                (mean_diagonal * LM_INITIAL_SCALE).max(LM_MIN_LAMBDA)
+            });
+            let saved = self.ordered_free_params();
+            let mut improved = false;
+            for _attempt in 0..LM_MAX_ATTEMPTS {
+                let mut a = normal.a.clone();
+                for (k, row) in a.iter_mut().enumerate() {
+                    row[k] += *lambda + LM_DIAGONAL_FLOOR;
                 }
-                Err(_) => {
-                    linear_solve_failed = true;
+                match self.gaussian_elimination(a, normal.rhs.clone()) {
+                    Ok(reduced) => {
+                        let mut step = vec![0.0; jacobian[0].len()];
+                        for (ri, &ci) in normal.involved.iter().enumerate() {
+                            step[ci] = reduced[ri];
+                        }
+                        self.apply_updates(&step, 1.0);
+                        let trial = self.compute_constraint_errors();
+                        let trial_cost = weighted_cost(&trial, &weights);
+                        if trial_cost.is_finite() && trial_cost < cost {
+                            error = l2(&trial);
+                            errors = trial;
+                            cost = trial_cost;
+                            *lambda = (*lambda / 3.0).max(LM_MIN_LAMBDA);
+                            improved = true;
+                            break;
+                        }
+                        self.restore_free_params(&saved);
+                        *lambda *= 4.0;
+                    }
+                    // A system too close to singular for this λ: damp harder.
+                    Err(()) => *lambda *= 10.0,
+                }
+                if *lambda > LM_MAX_LAMBDA {
                     break;
                 }
             }
-
+            if !improved {
+                break;
+            }
             iteration += 1;
         }
 
         NewtonOutcome {
             iterations: iteration,
             final_error: error,
-            linear_solve_failed,
+            unstable,
+        }
+    }
+
+    /// Put every free parameter back to the value a walk recorded.
+    fn restore_free_params(&self, saved: &[FreeParameter]) {
+        for param in saved {
+            if let Some(mut state) = self.entity_state.get_mut(&param.entity) {
+                if let Some(cell) = state.parameters.get_mut(param.index) {
+                    *cell = param.value;
+                }
+            }
         }
     }
 
@@ -1191,7 +1313,7 @@ impl ConstraintSolver {
     /// - `final_error` is re-measured GLOBALLY over the full constraint
     ///   set at exit — the same quantity the whole-system loop exits
     ///   with (constraints without any live entity included).
-    /// - `linear_solve_failed` is true if ANY component's linear solve
+    /// - `unstable` is true if ANY component's residual went non-finite
     ///   failed, matching the whole path's any-iteration-failure ⇒
     ///   `Unstable` precedence.
     /// - `iterations` is the max over components (the longest chain —
@@ -1229,7 +1351,7 @@ impl ConstraintSolver {
                         return NewtonOutcome {
                             iterations: stats.max_iterations,
                             final_error,
-                            linear_solve_failed: false,
+                            unstable: false,
                         };
                     }
                     PlanAttempt::Fallback => self.last_stats.plan_fallbacks += 1,
@@ -1257,7 +1379,7 @@ impl ConstraintSolver {
         };
 
         let mut iterations = 0usize;
-        let mut linear_solve_failed = false;
+        let mut unstable = false;
         for component in &components {
             // Entities with no constraint rows anywhere take no Newton
             // step in either path (their columns are structurally
@@ -1303,7 +1425,7 @@ impl ConstraintSolver {
                 self.record_run(outcome.iterations, sub_params);
                 self.last_stats.dense_components += 1;
                 iterations = iterations.max(outcome.iterations);
-                linear_solve_failed |= outcome.linear_solve_failed;
+                unstable |= outcome.unstable;
             }
 
             for entity in &component.entities {
@@ -1320,7 +1442,7 @@ impl ConstraintSolver {
         NewtonOutcome {
             iterations,
             final_error,
-            linear_solve_failed,
+            unstable,
         }
     }
 
@@ -1764,7 +1886,7 @@ impl ConstraintSolver {
 
         let params = mini.count_degrees_of_freedom();
         let outcome = mini.run_newton();
-        if outcome.linear_solve_failed {
+        if outcome.unstable {
             return Err(());
         }
         let solved = mini.entity_state.get(&target).ok_or(())?.value().clone();
@@ -1809,7 +1931,7 @@ impl ConstraintSolver {
             mini.constraints = constraints;
             params = mini.count_degrees_of_freedom();
             let outcome = mini.run_newton();
-            if outcome.linear_solve_failed {
+            if outcome.unstable {
                 return Err(());
             }
             internal_iterations = outcome.iterations;
@@ -3702,14 +3824,17 @@ impl ConstraintSolver {
     /// under-constrained sketches (the solver advances the
     /// parameters by the smallest amount that satisfies the active
     /// constraints, leaving the residual DOFs untouched).
-    fn solve_linear_system(&self, jacobian: &[Vec<f64>], errors: &[f64]) -> Result<Vec<f64>, ()> {
-        let n = jacobian[0].len();
+    /// The weighted normal equations over the columns some row touches:
+    /// `JᵀW²J` and `−JᵀW²e`, with `W` the priority row weights. `None`
+    /// when no column is touched (nothing can move).
+    fn normal_equations(
+        &self,
+        jacobian: &[Vec<f64>],
+        errors: &[f64],
+        weights: &[f64],
+    ) -> Option<NormalEquations> {
+        let n = jacobian.first()?.len();
         let m = jacobian.len();
-
-        if m == 0 || n == 0 {
-            return Ok(vec![0.0; n]);
-        }
-
         // Apply priority weights at the linear-solve layer: each
         // row k of J and each entry k of errors carries a weight
         // w_k = priority_weight(constraint_k.priority). The
@@ -3721,7 +3846,6 @@ impl ConstraintSolver {
         // unweighted residuals; weighting only biases the Newton
         // *step direction* toward satisfying higher-priority
         // constraints first.
-        let weights = self.priority_weights();
         // Defensive: if priority_weights() yields fewer entries
         // than rows (should not happen — it iterates the same
         // constraints) fall back to a weight of 1.0 so we still
@@ -3751,7 +3875,7 @@ impl ConstraintSolver {
             .filter(|&col| jacobian.iter().any(|row| row[col] != 0.0))
             .collect();
         if involved.is_empty() {
-            return Ok(vec![0.0; n]);
+            return None;
         }
         let nr = involved.len();
 
@@ -3774,6 +3898,31 @@ impl ConstraintSolver {
                 jte[ri] -= w2 * jacobian[j][ci] * errors[j];
             }
         }
+
+        Some(NormalEquations {
+            involved,
+            a: jtj,
+            rhs: jte,
+        })
+    }
+
+    fn solve_linear_system(&self, jacobian: &[Vec<f64>], errors: &[f64]) -> Result<Vec<f64>, ()> {
+        let n = jacobian[0].len();
+        let m = jacobian.len();
+
+        if m == 0 || n == 0 {
+            return Ok(vec![0.0; n]);
+        }
+        let weights = self.priority_weights();
+        let Some(NormalEquations {
+            involved,
+            a: mut jtj,
+            rhs: jte,
+        }) = self.normal_equations(jacobian, errors, &weights)
+        else {
+            return Ok(vec![0.0; n]);
+        };
+        let nr = involved.len();
 
         // First attempt: plain Gaussian elimination on J^T·J.
         // For well- and over-determined systems this is numerically

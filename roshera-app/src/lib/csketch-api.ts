@@ -433,9 +433,11 @@ export interface SketchSolveReport {
 }
 
 /**
- * Newton-Raphson tunables. Pass `undefined` (or omit the field) to
- * use server-side defaults: `max_iterations = 100`, `tolerance =
- * 1e-10`, `damping_factor = 0.5`.
+ * Solver tunables. Pass `undefined` (or omit the field) to use
+ * server-side defaults: `max_iterations = 100`, `tolerance = 1e-10`,
+ * `damping_factor = 0.5`. The solve damps its own steps (Levenberg-
+ * Marquardt); `damping_factor` scales only the plan's rigid-cluster
+ * placement step.
  */
 export interface SolveOptions {
   max_iterations: number
