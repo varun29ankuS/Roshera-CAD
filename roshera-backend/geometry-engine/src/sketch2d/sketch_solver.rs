@@ -4906,4 +4906,148 @@ mod tests {
         let pos = sketch.points().get(&p).expect("p").value().position;
         assert!((pos.x - 1.0).abs() < 1e-9 && (pos.y - 2.0).abs() < 1e-9);
     }
+
+    // ── Round–round tangency and point–line distance ───────────────
+    // The sketch bench offered both and the kernel refused both
+    // (2026-12-13 study). Now they are kernel constraints.
+
+    fn circle_at(
+        sketch: &Sketch,
+        x: f64,
+        y: f64,
+        r: f64,
+        radius_fixed: bool,
+    ) -> (crate::sketch2d::Point2dId, crate::sketch2d::Circle2dId) {
+        let c = sketch.add_point(Point2d::new(x, y));
+        pin(sketch, c, x, y);
+        let circle = sketch.add_circle_centered(c, r).expect("circle");
+        if radius_fixed {
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Radius(r),
+                vec![EntityRef::Circle(circle)],
+                ConstraintPriority::Required,
+            ));
+        }
+        (c, circle)
+    }
+
+    fn radius_of(sketch: &Sketch, id: crate::sketch2d::Circle2dId) -> f64 {
+        sketch
+            .circles()
+            .get(&id)
+            .expect("circle")
+            .value()
+            .circle
+            .radius
+    }
+
+    #[test]
+    fn two_circles_apart_are_made_tangent_from_outside() {
+        let sketch = fresh_sketch();
+        let (_, a) = circle_at(&sketch, 0.0, 0.0, 2.0, true);
+        let (_, b) = circle_at(&sketch, 7.0, 0.0, 1.5, false);
+        sketch
+            .try_add_constraint(Constraint::new_geometric(
+                GeometricConstraint::Tangent,
+                vec![EntityRef::Circle(a), EntityRef::Circle(b)],
+                ConstraintPriority::Required,
+            ))
+            .expect("a circle pair is a defined tangency");
+        let report = solve(&sketch).expect("solve");
+        assert!(
+            report.applied && report.violations.is_empty(),
+            "{:?}",
+            report.violations
+        );
+        assert!(
+            (radius_of(&sketch, b) - 5.0).abs() < 1e-6,
+            "touches from outside: r = {}",
+            radius_of(&sketch, b)
+        );
+    }
+
+    #[test]
+    fn a_circle_inside_another_is_made_tangent_from_inside() {
+        let sketch = fresh_sketch();
+        let (_, outer) = circle_at(&sketch, 0.0, 0.0, 5.0, true);
+        let (_, inner) = circle_at(&sketch, 1.5, 0.0, 1.0, false);
+        sketch
+            .try_add_constraint(Constraint::new_geometric(
+                GeometricConstraint::Tangent,
+                vec![EntityRef::Circle(outer), EntityRef::Circle(inner)],
+                ConstraintPriority::Required,
+            ))
+            .expect("defined");
+        let report = solve(&sketch).expect("solve");
+        assert!(
+            report.applied && report.violations.is_empty(),
+            "{:?}",
+            report.violations
+        );
+        // Inside, touching: r = 5 - 1.5.
+        assert!(
+            (radius_of(&sketch, inner) - 3.5).abs() < 1e-6,
+            "touches from inside: r = {}",
+            radius_of(&sketch, inner)
+        );
+    }
+
+    #[test]
+    fn a_point_is_held_at_a_distance_from_a_line_in_either_order() {
+        for point_first in [true, false] {
+            let sketch = fresh_sketch();
+            let s0 = sketch.add_point(Point2d::new(0.0, 0.0));
+            let s1 = sketch.add_point(Point2d::new(10.0, 0.0));
+            pin(&sketch, s0, 0.0, 0.0);
+            pin(&sketch, s1, 10.0, 0.0);
+            let line = sketch.add_line(s0, s1).expect("line");
+            let q = sketch.add_point(Point2d::new(3.0, 5.0));
+            sketch.add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::XCoordinate(3.0),
+                vec![EntityRef::Point(q)],
+                ConstraintPriority::Required,
+            ));
+            let pair = if point_first {
+                vec![EntityRef::Point(q), EntityRef::Line(line)]
+            } else {
+                vec![EntityRef::Line(line), EntityRef::Point(q)]
+            };
+            sketch
+                .try_add_constraint(Constraint::new_dimensional(
+                    DimensionalConstraint::Distance(2.0),
+                    pair,
+                    ConstraintPriority::Required,
+                ))
+                .expect("a point and a line is a defined distance");
+            let report = solve(&sketch).expect("solve");
+            assert!(
+                report.applied && report.violations.is_empty(),
+                "{:?}",
+                report.violations
+            );
+            let pq = sketch.points().get(&q).expect("q").value().position;
+            assert!(
+                (pq.y - 2.0).abs() < 1e-6,
+                "2 from the line, on its side: y = {}",
+                pq.y
+            );
+        }
+    }
+
+    #[test]
+    fn a_circle_and_a_line_is_still_no_defined_distance() {
+        // Centre or rim? The kernel does not guess.
+        let sketch = fresh_sketch();
+        let (_, c) = circle_at(&sketch, 0.0, 5.0, 1.0, true);
+        let s0 = sketch.add_point(Point2d::new(0.0, 0.0));
+        let s1 = sketch.add_point(Point2d::new(10.0, 0.0));
+        let line = sketch.add_line(s0, s1).expect("line");
+        assert!(sketch
+            .try_add_constraint(Constraint::new_dimensional(
+                DimensionalConstraint::Distance(2.0),
+                vec![EntityRef::Circle(c), EntityRef::Line(line)],
+                ConstraintPriority::Required,
+            ))
+            .is_err());
+    }
 }

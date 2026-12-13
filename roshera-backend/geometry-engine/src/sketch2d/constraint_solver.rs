@@ -2245,14 +2245,13 @@ impl ConstraintSolver {
                     Self::unsupported_residual()
                 }
             }
-            GeometricConstraint::Tangent => {
-                // Line tangent to circle/arc
-                if entities.len() == 2 {
-                    self.evaluate_tangent_constraint(&entities[0], &entities[1])
-                } else {
-                    Self::unsupported_residual()
-                }
-            }
+            GeometricConstraint::Tangent => match entities {
+                // Two round curves touching.
+                [a, b] if a.is_round() && b.is_round() => self.evaluate_round_tangent(a, b),
+                // A line tangent to a circle or arc.
+                [a, b] => self.evaluate_tangent_constraint(a, b),
+                _ => Self::unsupported_residual(),
+            },
             GeometricConstraint::Concentric => {
                 // Two circles/arcs share same center
                 if entities.len() == 2 {
@@ -2409,6 +2408,21 @@ impl ConstraintSolver {
     ) -> Vec<f64> {
         match dc {
             DimensionalConstraint::Distance(target_dist) => {
+                // From a point to a line: perpendicular to the line's
+                // carrier, as a drawing dimensions it.
+                if let [a, b] = entities {
+                    let point_line = match (a, b) {
+                        (EntityRef::Point(_), EntityRef::Line(_)) => Some((a, b)),
+                        (EntityRef::Line(_), EntityRef::Point(_)) => Some((b, a)),
+                        _ => None,
+                    };
+                    if let Some((point, line)) = point_line {
+                        return match self.point_to_line_distance(point, line) {
+                            Some(d) => vec![d - target_dist],
+                            None => Self::unsupported_residual(),
+                        };
+                    }
+                }
                 // Distance between two points
                 if entities.len() == 2 {
                     if let (Some(p1), Some(p2)) = (
@@ -4015,6 +4029,44 @@ impl ConstraintSolver {
     }
 
     /// Evaluate tangent constraint between line and circle
+    /// Two circles or arcs touching: the centres' distance equals the sum
+    /// of the radii (touching from outside) or their difference (one
+    /// inside the other).
+    ///
+    /// Each evaluation takes the case the current configuration is
+    /// nearer, so a circle drawn inside another settles inside it and
+    /// one drawn apart settles outside; near a solution the nearer case
+    /// does not change, so the residual is smooth where Newton works.
+    fn evaluate_round_tangent(&self, a: &EntityRef, b: &EntityRef) -> Vec<f64> {
+        match (
+            self.get_circle_center(a),
+            self.get_circle_radius(a),
+            self.get_circle_center(b),
+            self.get_circle_radius(b),
+        ) {
+            (Some(ca), Some(ra), Some(cb), Some(rb)) => {
+                let d = ca.distance_to(&cb);
+                let outside = d - (ra + rb);
+                let inside = d - (ra - rb).abs();
+                vec![if outside.abs() <= inside.abs() {
+                    outside
+                } else {
+                    inside
+                }]
+            }
+            _ => Self::unsupported_residual(),
+        }
+    }
+
+    /// Perpendicular distance from a point to a line's carrier.
+    fn point_to_line_distance(&self, point: &EntityRef, line: &EntityRef) -> Option<f64> {
+        let p = self.get_point_position(point)?;
+        let origin = self.get_line_point(line)?;
+        let dir = self.get_line_direction(line)?.normalize().ok()?;
+        let v = Vector2d::from_points(&origin, &p);
+        Some((v.x * dir.y - v.y * dir.x).abs())
+    }
+
     fn evaluate_tangent_constraint(&self, entity1: &EntityRef, entity2: &EntityRef) -> Vec<f64> {
         // Get line point and direction
         let line_entity = if self.is_line(entity1) {
@@ -9624,7 +9676,7 @@ mod tests {
     }
 
     #[test]
-    fn tangent_of_two_circles_is_refused() {
+    fn tangent_of_two_circles_reports_the_gap_between_them() {
         let mut s = ConstraintSolver::new();
         let (c1, c2) = (circle_ref(), circle_ref());
         s.add_entity(
@@ -9635,15 +9687,20 @@ mod tests {
             c2,
             EntityState::circle(Point2d::new(5.0, 1.0), 3.0, false, false),
         );
-        // The tangency residual is |centre → line| − r: it needs a LINE.
-        // Circle-to-circle tangency has no equation here, and the old
-        // arm answered 0.0 for two circles that visibly do not touch.
-        let c = Constraint::new_geometric(
-            GeometricConstraint::Tangent,
-            vec![c1, c2],
-            ConstraintPriority::High,
+        // Two circles that visibly do not touch: the residual is the real
+        // gap, never 0 (an old arm answered 0.0 here). The centres are
+        // sqrt(26) apart; from outside they would touch at 2 + 3 = 5, from
+        // inside at 3 - 2 = 1, and the outside case is the nearer.
+        let errs = s.evaluate_geometric_constraint(&GeometricConstraint::Tangent, &[c1, c2]);
+        assert_eq!(errs.len(), 1);
+        assert!((errs[0] - (26f64.sqrt() - 5.0)).abs() < 1e-12, "{errs:?}");
+        // Same centres, one circle well inside the other: the inside case.
+        s.add_entity(
+            c2,
+            EntityState::circle(Point2d::new(0.5, 0.0), 6.0, false, false),
         );
-        assert_refused(&s, &c);
+        let errs = s.evaluate_geometric_constraint(&GeometricConstraint::Tangent, &[c1, c2]);
+        assert!((errs[0] - (0.5 - 4.0)).abs() < 1e-12, "{errs:?}");
     }
 
     #[test]

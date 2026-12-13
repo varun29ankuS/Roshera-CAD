@@ -627,13 +627,15 @@ impl Constraint {
                 GeometricConstraint::Horizontal | GeometricConstraint::Vertical => {
                     matches!(e, [EntityRef::Line(_)])
                 }
-                // Line-to-curve tangency only: the residual is the
-                // distance from a centre to a line, compared against a
-                // radius, so it needs exactly one line and one round
-                // curve. Curve-to-curve tangency has no residual here.
+                // A line and a round curve (the centre's distance to the
+                // line equals the radius), or two round curves (the
+                // centres' distance equals the sum or the difference of
+                // the radii -- outside or inside, whichever the sketch
+                // is nearer).
                 GeometricConstraint::Tangent => {
                     matches!(e, [EntityRef::Line(_), b] if b.is_round())
                         || matches!(e, [a, EntityRef::Line(_)] if a.is_round())
+                        || matches!(e, [a, b] if a.is_round() && b.is_round())
                 }
                 GeometricConstraint::Concentric => {
                     matches!(e, [a, b] if a.has_centre() && b.has_centre())
@@ -708,9 +710,14 @@ impl Constraint {
                 GeometricConstraint::ContactConstraint => true,
             },
             ConstraintType::Dimensional(d) => match d {
-                DimensionalConstraint::Distance(_)
-                | DimensionalConstraint::MinDistance(_)
-                | DimensionalConstraint::MaxDistance(_) => {
+                // Between two positions, or from a point to a line
+                // (perpendicular to the line, as a drawing dimensions it).
+                DimensionalConstraint::Distance(_) => {
+                    matches!(e, [a, b] if a.has_point_position() && b.has_point_position())
+                        || matches!(e, [EntityRef::Point(_), EntityRef::Line(_)])
+                        || matches!(e, [EntityRef::Line(_), EntityRef::Point(_)])
+                }
+                DimensionalConstraint::MinDistance(_) | DimensionalConstraint::MaxDistance(_) => {
                     matches!(e, [a, b] if a.has_point_position() && b.has_point_position())
                 }
                 DimensionalConstraint::Angle(_) => {
@@ -795,7 +802,9 @@ impl Constraint {
                     "exactly 2 lines"
                 }
                 GeometricConstraint::Horizontal | GeometricConstraint::Vertical => "exactly 1 line",
-                GeometricConstraint::Tangent => "exactly 2 entities: 1 line and 1 circle or arc",
+                GeometricConstraint::Tangent => {
+                    "exactly 2 entities: 1 line and 1 circle or arc, or 2 circles or arcs"
+                }
                 GeometricConstraint::Concentric => {
                     "exactly 2 entities with a centre (circle, arc, rectangle, ellipse)"
                 }
@@ -830,9 +839,11 @@ impl Constraint {
                 GeometricConstraint::ContactConstraint => "any entities",
             },
             ConstraintType::Dimensional(d) => match d {
-                DimensionalConstraint::Distance(_)
-                | DimensionalConstraint::MinDistance(_)
-                | DimensionalConstraint::MaxDistance(_) => {
+                DimensionalConstraint::Distance(_) => {
+                    "exactly 2 entities with a position (point, circle, arc, rectangle, ellipse), \
+                     or 1 point and 1 line"
+                }
+                DimensionalConstraint::MinDistance(_) | DimensionalConstraint::MaxDistance(_) => {
                     "exactly 2 entities with a position (point, circle, arc, rectangle, ellipse)"
                 }
                 DimensionalConstraint::Angle(_) => {
