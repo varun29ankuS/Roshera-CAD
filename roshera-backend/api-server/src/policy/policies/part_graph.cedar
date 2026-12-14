@@ -103,14 +103,17 @@ forbid (
 )
 unless { context.has_reason };
 
-// On a part whose target a person has approved, every geometry change is
-// made for a node of it: an untagged change is geometry no node accounts for
-// (unplanned, D4), and it breaks the graph's progress. A core rule (tier 1):
-// a `forbid`, so no installation permit lifts it -- a part that needs an
-// untargeted change amends its target or takes the change to a branch.
+// On a part whose target a person has approved, every geometry change the
+// AGENT makes is made for a node of it: an untagged change is geometry no
+// node accounts for (unplanned, D4), and it breaks the graph's progress. A
+// core rule (tier 1): a `forbid`, so no installation permit lifts it -- an
+// agent that needs an untargeted change amends the target or takes the
+// change to a branch. A person is never held to it: they have no node to
+// name and must not be locked out of their own part (Varun 2026-12-14); their
+// change is listed as unplanned geometry, for the agent to explain.
 @id("part_graph.targeted_part_needs_tag")
 forbid (
-    principal,
+    principal is Roshera::Agent,
     action == Roshera::Action::"build_untagged_geometry",
     resource
 )

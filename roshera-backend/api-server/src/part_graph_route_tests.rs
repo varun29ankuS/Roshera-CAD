@@ -660,6 +660,63 @@ async fn a_tag_for_an_unknown_node_is_refused() {
 }
 
 /// Audit C3: on an approved target, geometry made for no node is refused.
+/// The tagging rule is the agent's: it builds node by node so its graph
+/// stays exact. A person at the keyboard has no node to name and must never
+/// be locked out of their own part (Varun 2026-12-14, seeing "Finish &
+/// extrude" refused with the rule's id): their build goes through, and the
+/// graph says what it added -- geometry no node accounts for, listed as
+/// unplanned for the agent to explain.
+#[tokio::test]
+async fn a_persons_untagged_build_on_a_targeted_part_goes_through_and_is_listed_unplanned() {
+    let state = login_state().await;
+    let (person, agent, part) = approved_part(&state).await;
+    let (s, b) = create_box(&state, &agent, &part, Some("T1")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let plate = b["object"]["id"].as_str().unwrap().to_string();
+    let (s, c) = complete(&state, &agent, &part, "T1").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+
+    // The person drills a hole the target does not have, untagged.
+    let (s, c) = send(
+        &state,
+        Call {
+            method: Method::POST,
+            uri: "/api/geometry/cylinder",
+            who: person.clone(),
+            part: Some(&part),
+            node: None,
+            body: Some(json!({ "center": [-20.0, 10.0, -5.0], "radius": 3.0, "height": 20.0 })),
+        },
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "a person's build is never refused for a tag: {c}"
+    );
+    let tool = c["object"]["id"].as_str().unwrap().to_string();
+    let (s, d) = send(
+        &state,
+        Call {
+            method: Method::POST,
+            uri: "/api/geometry/boolean",
+            who: person.clone(),
+            part: Some(&part),
+            node: None,
+            body: Some(json!({ "object_a": plate, "object_b": tool, "operation": "difference" })),
+        },
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+
+    let g = graph(&state, &person, &part).await;
+    let unplanned = g["unplanned"].to_string();
+    assert!(
+        unplanned.contains("Ø6 hole"),
+        "the person's hole is listed: {g}"
+    );
+}
+
 #[tokio::test]
 async fn an_untagged_call_on_a_targeted_part_is_refused() {
     let state = login_state().await;
