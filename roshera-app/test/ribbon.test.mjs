@@ -28,6 +28,7 @@ test('every command has an icon from the rendered set, rendered at every size', 
       assert.match(read('components', 'sketch', 'sketch-icons.tsx'), new RegExp(`export const ${ref.sketch} =`), `${c.id}: ${ref.sketch}`)
       continue
     }
+    if ('flat' in ref || 'solid' in ref) continue // drawn glyphs: the next test
     const [family, name, names] = 'tool' in ref ? ['tools', ref.tool, TOOL_ICON_NAMES] : ['ui', ref.ui, UI_ICON_NAMES]
     assert.ok(names.includes(name), `${c.id}: ${name} is in the set`)
     for (const px of [16, 24, 32, 48, 64]) {
@@ -36,20 +37,23 @@ test('every command has an icon from the rendered set, rendered at every size', 
   }
 })
 
-test('the sketch tools draw with rendered icons, and every sketch icon exists at every size', () => {
-  // Varun 2026-12-13: our own icons, expanded to every sketch tool. The
-  // draw and modify buttons use the rendered set (an upright sketch panel,
-  // the curve in yellow); the line glyphs stay for the constraint marks.
-  for (const c of CATALOG.filter((c) => /^sketch\.(draw|modify)\./.test(c.id) || c.id === 'sketch.offset' || c.id === 'sketch.linear-pattern')) {
-    assert.ok('tool' in COMMAND_ICONS[c.id], `${c.id} uses a rendered icon`)
+test('the sketch tools draw flat and the part tools as small solids, each a glyph that exists', async () => {
+  // Varun 2026-12-14: "circle should look like circle, arc should look like
+  // arc"; "what about 3d icons? for modelling the solid"; "put the icons in".
+  const { SKETCH_GLYPHS } = await import('../src/lib/sketch-glyphs.ts')
+  const { MODEL_GLYPHS } = await import('../src/lib/model-glyphs.ts')
+  for (const c of CATALOG.filter((c) => /^sketch\.(draw|modify|constrain)\./.test(c.id) || ['sketch.offset', 'sketch.linear-pattern', 'sketch.dimension', 'sketch.fix'].includes(c.id))) {
+    const ref = COMMAND_ICONS[c.id]
+    assert.ok('flat' in ref, `${c.id} draws flat`)
+    assert.ok(SKETCH_GLYPHS[ref.flat]?.length > 0, `${c.id}: ${ref.flat} is drawn`)
   }
-  const sketchIcons = TOOL_ICON_NAMES.filter((n) => n.startsWith('sketch-'))
-  assert.ok(sketchIcons.length >= 33, `the sketch set: ${sketchIcons.length}`)
-  for (const name of sketchIcons) {
-    for (const px of [16, 24, 32, 48, 64]) {
-      assert.ok(existsSync(join(here, '..', 'public', 'icons', 'tools', `${name}-${px}.png`)), `${name}-${px}.png`)
-    }
+  for (const id of ['model.extrude', 'create.box', 'model.fillet', 'model.chamfer', 'model.shell', 'boolean.union', 'boolean.subtract', 'pattern.mirror', 'inspect.section', 'pick.face']) {
+    const ref = COMMAND_ICONS[id]
+    assert.ok('solid' in ref, `${id} is a small solid`)
+    assert.ok(MODEL_GLYPHS[ref.solid]?.length > 0, `${id}: drawn`)
   }
+  // Every tool on the Solid tab shows a solid.
+  for (const g of PART_TABS.find((t) => t.id === 'solid').groups) for (const id of g.shown) assert.ok('solid' in COMMAND_ICONS[id], `${id} on the Solid tab`)
 })
 
 const ALL_TABS = [...PART_TABS, SKETCH_TAB]
