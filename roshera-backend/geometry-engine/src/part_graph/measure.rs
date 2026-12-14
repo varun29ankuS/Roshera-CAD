@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::target::{
     required_parameters, BodyForm, CheckResult, EdgeSelector, FaceRole, FeatureKind, HoleForm,
-    PlacementAxis, PlacementDim, Reference, Relation, Size, TargetNode,
+    PatternLayout, PlacementAxis, PlacementDim, Reference, Relation, Size, TargetNode,
 };
 use crate::drawing::hole_features::recognize_hole_stacks;
 use crate::gdt::drf::{resolve_datum, DatumResolution};
@@ -209,10 +209,18 @@ fn frame_axis(axis: &PlacementAxis) -> Option<[f64; 3]> {
 }
 
 /// How a placement dimension is measured on a point of the feature's axis:
-/// the distance from the reference plane, or why it cannot be.
+/// along the normal of a reference plane, or why it cannot be.
 enum Gauge {
-    /// Distance from this plane (point, unit normal), along its normal.
-    Plane { point: [f64; 3], normal: [f64; 3] },
+    /// Along this plane's unit normal from its point. `signed`: from the
+    /// part frame a placement is a coordinate (spec §4.2), so -15 and +15
+    /// are different places; from a datum face it is a distance, and a
+    /// feature never sits on the far side of its datum face (outside the
+    /// part), so the distance is unsigned.
+    Plane {
+        point: [f64; 3],
+        normal: [f64; 3],
+        signed: bool,
+    },
 }
 
 fn gauge(dim: &PlacementDim, frame: &MeasureFrame) -> Result<Gauge, String> {
@@ -227,6 +235,7 @@ fn gauge(dim: &PlacementDim, frame: &MeasureFrame) -> Result<Gauge, String> {
             Ok(Gauge::Plane {
                 point: [0.0; 3],
                 normal,
+                signed: true,
             })
         }
         Reference::Datum(label) => match frame.datums.get(label) {
@@ -246,6 +255,7 @@ fn gauge(dim: &PlacementDim, frame: &MeasureFrame) -> Result<Gauge, String> {
                 Ok(Gauge::Plane {
                     point: *point,
                     normal,
+                    signed: false,
                 })
             }
             Some(DatumGeometry::Axis { .. }) => Err(format!(
@@ -261,7 +271,18 @@ fn gauge(dim: &PlacementDim, frame: &MeasureFrame) -> Result<Gauge, String> {
 
 fn measure_gauge(g: &Gauge, p: [f64; 3]) -> f64 {
     match g {
-        Gauge::Plane { point, normal } => dot(sub(p, *point), *normal).abs(),
+        Gauge::Plane {
+            point,
+            normal,
+            signed,
+        } => {
+            let along = dot(sub(p, *point), *normal);
+            if *signed {
+                along
+            } else {
+                along.abs()
+            }
+        }
     }
 }
 
@@ -554,11 +575,51 @@ fn measure_boss(
     Ok(NodeMeasurement::Found { checks })
 }
 
+/// The copies a pattern node places of its `seed`: the seed moved k x pitch
+/// along the pattern's axis, k = 1 .. count - 1 (the seed is copy 0).
+/// `None` when the pattern does not say where its copies sit -- a circular
+/// layout (measured from S4), a count or pitch not stated or not finite, or
+/// a seed not placed along the pattern's axis.
+fn pattern_copies(pattern: &TargetNode, seed: &TargetNode) -> Option<Vec<TargetNode>> {
+    let FeatureKind::Pattern {
+        layout: PatternLayout::Linear { along },
+        ..
+    } = &pattern.kind
+    else {
+        return None;
+    };
+    let count = pattern.parameters.get("count")?.tol.nominal;
+    let pitch = pattern.parameters.get("pitch")?.tol.nominal;
+    if !count.is_finite() || !pitch.is_finite() || count < 1.0 || count > MAX_PATTERN_COPIES {
+        return None;
+    }
+    if !seed.placement.iter().any(|d| &d.axis == along) {
+        return None;
+    }
+    let mut copies = Vec::new();
+    let mut k = 1.0;
+    while k < count.round() {
+        let mut copy = seed.clone();
+        for d in &mut copy.placement {
+            if &d.axis == along {
+                d.value.tol.nominal += k * pitch;
+            }
+        }
+        copies.push(copy);
+        k += 1.0;
+    }
+    Some(copies)
+}
+
+/// More copies than this is not a pattern a part carries; the count is not
+/// believed (and the unplanned check does not loop on it).
+const MAX_PATTERN_COPIES: f64 = 10_000.0;
+
 /// The recognised holes and bosses of `solid` that no node of `nodes` places
 /// where they are (spec D4: unplanned geometry blocks completion), in words a
 /// person reads -- "Ø6 hole at (10, 0) is in no target node" -- in a fixed
 /// order. A feature smaller than the model tolerance's feature size is noise
-/// and is not reported.
+/// and is not reported. A linear pattern accounts for the copies it places.
 pub fn unplanned_features(
     model: &BRepModel,
     solid: SolidId,
@@ -568,7 +629,7 @@ pub fn unplanned_features(
     let noise = model.tolerance.distance();
     let claims =
         |kind_is: &dyn Fn(&FeatureKind) -> bool, point: [f64; 3], dir: [f64; 3], diameter: f64| {
-            nodes.iter().filter(|n| kind_is(&n.kind)).any(|n| {
+            let located = |n: &TargetNode| {
                 let target_diameter = n
                     .parameters
                     .get("diameter")
@@ -579,6 +640,23 @@ pub fn unplanned_features(
                 locate(n, frame, vec![((), point, dir, 0)], target_diameter)
                     .map(|c| !c.is_empty())
                     .unwrap_or(true)
+            };
+            nodes.iter().any(|n| {
+                if kind_is(&n.kind) {
+                    return located(n);
+                }
+                // A pattern of a node of this kind accounts for its copies.
+                let FeatureKind::Pattern { of, .. } = &n.kind else {
+                    return false;
+                };
+                let Some(seed) = nodes.iter().find(|s| &s.id == of && kind_is(&s.kind)) else {
+                    return false;
+                };
+                match pattern_copies(n, seed) {
+                    Some(copies) => copies.iter().any(|c| located(c)),
+                    // Where its copies sit is not said: not unplanned on a guess.
+                    None => true,
+                }
             })
         };
     let mut out: Vec<(u128, String)> = Vec::new();

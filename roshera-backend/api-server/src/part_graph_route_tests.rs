@@ -782,7 +782,7 @@ async fn the_graph_shows_each_nodes_sizes_placement_intent_and_the_band_a_check_
     let plate = b["object"]["id"].as_str().unwrap().to_string();
     let (s, c) = complete(&state, &agent, &part, "T1").await;
     assert_eq!(s, StatusCode::OK, "{c}");
-    drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.2).await;
+    drill(&state, &agent, &part, "T2", &plate, 15.0, 0.0, 8.2).await;
     let (s, c) = complete(&state, &agent, &part, "T2").await;
     assert_eq!(s, StatusCode::OK, "{c}");
     // The agent's one line says the band too, rounded as a drawing writes it.
@@ -840,7 +840,7 @@ async fn a_tagged_hole_build_returns_a_delta_with_the_node_verified() {
     assert_eq!(s, StatusCode::OK, "{c}");
     assert_eq!(c["part_graph"]["progress"]["verified"], json!(1), "{c}");
     assert_eq!(c["part_graph"]["ready"], json!(["T2"]), "{c}");
-    let b = drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.0).await;
+    let b = drill(&state, &agent, &part, "T2", &plate, 15.0, 0.0, 8.0).await;
     assert_eq!(
         b["perception"]["part_graph"]["progress"]["building"],
         json!(1),
@@ -882,8 +882,8 @@ async fn unplanned_hole_is_reported_and_blocks_completion() {
     let (_, b) = create_box(&state, &agent, &part, Some("T1")).await;
     let plate = b["object"]["id"].as_str().unwrap().to_string();
     complete(&state, &agent, &part, "T1").await;
-    drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.0).await;
-    let extra = drill(&state, &agent, &part, "T2", &plate, 10.0, 0.0, 6.0).await;
+    drill(&state, &agent, &part, "T2", &plate, 15.0, 0.0, 8.0).await;
+    let extra = drill(&state, &agent, &part, "T2", &plate, -10.0, 0.0, 6.0).await;
     // The call that made it says so first.
     let alert = extra["perception"]["part_graph"]["alert"]
         .as_str()
@@ -1206,7 +1206,7 @@ async fn a_restart_finds_the_same_as_built_part() {
     let (_, b) = create_box(&state, &agent, &part, Some("T1")).await;
     let plate = b["object"]["id"].as_str().unwrap().to_string();
     complete(&state, &agent, &part, "T1").await;
-    drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.0).await;
+    drill(&state, &agent, &part, "T2", &plate, 15.0, 0.0, 8.0).await;
     complete(&state, &agent, &part, "T2").await;
     let before = graph(&state, &person, &part).await;
     assert_eq!(before["progress"]["verified"], json!(2), "{before}");
@@ -1240,4 +1240,187 @@ async fn a_restart_finds_the_same_as_built_part() {
         "the same statuses and checks"
     );
     assert_eq!(after["graph_hash"], before["graph_hash"]);
+}
+
+// ── Task 12: end to end ─────────────────────────────────────────────────
+
+/// One edge picked the way an agent picks it (`select_edge`): a straight
+/// edge along Z, the one furthest along `toward`.
+async fn vertical_edge(
+    state: &AppState,
+    who: &Who,
+    part: &str,
+    solid: u64,
+    toward: [f64; 2],
+) -> u64 {
+    let uri = format!("/api/agent/parts/{solid}/select-edge");
+    let (s, b) = send(
+        state,
+        Call {
+            method: Method::POST,
+            uri: &uri,
+            who: who.clone(),
+            part: Some(part),
+            node: None,
+            body: Some(json!({
+                "curve_kind": "line",
+                "direction": [0.0, 0.0, 1.0],
+                "extremal": "most_along",
+                "along": [toward[0], toward[1], 0.0],
+            })),
+        },
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "select-edge toward {toward:?}: {b}");
+    b["edge_id"].as_u64().expect("an edge id")
+}
+
+/// The plan's acceptance part (Task 12): a 60 x 40 x 10 plate, an Ø8
+/// through hole, a pattern of it (two holes at pitch 30 along X) and R2
+/// rounds on the plate's four vertical edges. Declared by the agent,
+/// approved by a signed-in person, built node by node through the routes
+/// the MCP uses (tagged calls, `select_edge` to pick the edges, completion
+/// per node), then rebuilt from the history alone.
+///
+/// Departures from the plan's wording, on purpose: the hole is placed
+/// from the part frame, not datums A/B (S2 measures from the frame; a
+/// datum frame needs GD&T designation, its own route family); the replay
+/// is the part document's own (`rebuild_model_from_events`, as a restart
+/// does), because the rebuild-check route compares the legacy document,
+/// not a pinned part.
+#[tokio::test]
+async fn a_plate_is_built_to_its_target_and_completes() {
+    let state = login_state().await;
+    let person = Who::Person(bearer(&state, "user_varun"));
+    let agent = Who::Agent(Some(bearer(&state, "user_varun")));
+    let part = new_part(&state, &person).await;
+
+    // T2 at X -15, so its pattern's second hole (pitch 30 along X) is at
+    // +15, on the plate.
+    let mut nodes = plate_and_hole(8.0);
+    nodes[1]["placement"][0]["value"] = mm(-15.0, 0.1);
+    nodes.push(json!({
+        "id": "T3", "name": "Second bolt hole",
+        "kind": { "kind": "pattern", "of": "T2", "layout": { "kind": "linear", "along": { "kind": "x" } } },
+        "parameters": { "count": mm(2.0, 0.0), "pitch": mm(30.0, 0.1) },
+        "placement": [], "relations": [], "requirements": [],
+        "intent": { "text": "a second bolt, the same as the first", "source": { "kind": "design_rationale" } }
+    }));
+    nodes.push(json!({
+        "id": "T4", "name": "Corner rounds",
+        "kind": { "kind": "fillet" },
+        "parameters": { "radius": mm(2.0, 0.1) },
+        "placement": [],
+        "relations": [ { "kind": "edges", "value": { "of": "T1", "selector": { "kind": "parallel_to", "value": { "kind": "z" } } } } ],
+        "requirements": [],
+        "intent": { "text": "no sharp corners to handle", "source": { "kind": "human_instruction" } }
+    }));
+    let (s, d) = declare(&state, &agent, &part, nodes).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["certificate"]["fully_defined"], json!(true), "{d}");
+    let (s, a) = approve(&state, &person, &part, d["target_hash"].as_str().unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+
+    // T1: the plate.
+    let (s, b) = create_box(&state, &agent, &part, Some("T1")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let plate = b["object"]["id"].as_str().unwrap().to_string();
+    let (s, c) = complete(&state, &agent, &part, "T1").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+
+    // T2: the hole; T3: its pattern, the second hole 30 along X.
+    drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.0).await;
+    let (s, c) = complete(&state, &agent, &part, "T2").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let drilled = drill(&state, &agent, &part, "T3", &plate, 15.0, 0.0, 8.0).await;
+    let (s, c) = complete(&state, &agent, &part, "T3").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+
+    // T4: the four vertical edges, picked as an agent picks them, rounded R2.
+    let solid = drilled["solid_id"]
+        .as_u64()
+        .expect("the drilled plate's solid id");
+    let mut edges = Vec::new();
+    for toward in [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]] {
+        edges.push(vertical_edge(&state, &agent, &part, solid, toward).await);
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    assert_eq!(edges.len(), 4, "four distinct corner edges: {edges:?}");
+    let (s, f) = send(
+        &state,
+        Call {
+            method: Method::POST,
+            uri: "/api/geometry/fillet",
+            who: agent.clone(),
+            part: Some(&part),
+            node: Some("T4"),
+            body: Some(json!({ "object": plate, "edges": edges, "radius": 2.0 })),
+        },
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{f}");
+    let (s, last) = complete(&state, &agent, &part, "T4").await;
+    assert_eq!(s, StatusCode::OK, "{last}");
+
+    let g = graph(&state, &person, &part).await;
+    for (id, kind) in [
+        ("T1", "verified"),
+        ("T2", "verified"),
+        ("T3", "not_measured"),
+        ("T4", "verified"),
+    ] {
+        assert_eq!(
+            g["nodes"][id]["status"]["kind"],
+            json!(kind),
+            "{id}: {}",
+            g["nodes"][id]
+        );
+    }
+    assert_eq!(g["progress"]["verified"], json!(3), "{g}");
+    assert_eq!(g["progress"]["total"], json!(4), "{g}");
+    assert_eq!(
+        g["unplanned"],
+        json!([]),
+        "no geometry outside the target: {g}"
+    );
+    assert_eq!(
+        g["complete"],
+        json!(false),
+        "T3 is not measured, so the part is not complete"
+    );
+
+    // The last delta tells the same story the graph does.
+    let delta = &last["part_graph"];
+    assert_eq!(delta["progress"], g["progress"], "{delta}");
+    assert_eq!(delta["unplanned"], g["unplanned"], "{delta}");
+    for line in delta["changed"].as_array().cloned().unwrap_or_default() {
+        let id = line["node"].as_str().unwrap();
+        assert_eq!(line["status"], g["nodes"][id]["status"], "{id}");
+    }
+
+    // The history alone rebuilds the same part, and the same graph.
+    let _ = state.timeline_recorder.settle().await;
+    let events =
+        crate::handlers::timeline::applied_events(&state, &state.timeline_recorder.branch_id())
+            .await
+            .unwrap();
+    let mut fresh = geometry_engine::primitives::topology_builder::BRepModel::new();
+    let outcome = timeline_engine::replay::rebuild_model_from_events(&mut fresh, &events);
+    // Document and target records have no geometry and are skipped by
+    // design; the geometry steps all replay, and the identical graph below
+    // (its hash covers every measured value) is the proof.
+    assert!(outcome.events_applied > 0, "{:?}", outcome.first_failure);
+    if let Some(f) = &outcome.first_failure {
+        assert!(f.error.starts_with("non-geometry event skipped"), "{f:?}");
+    }
+    let id = uuid::Uuid::parse_str(&part).unwrap();
+    let handle = state.parts.get(&id).expect("the part document");
+    *handle.write().await = fresh;
+    let again = graph(&state, &person, &part).await;
+    assert_eq!(
+        again["nodes"], g["nodes"],
+        "the same statuses and checks after a rebuild"
+    );
+    assert_eq!(again["graph_hash"], g["graph_hash"]);
 }

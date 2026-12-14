@@ -16,11 +16,11 @@ use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::operations::fillet::{fillet_edges, FilletOptions, FilletType};
 use geometry_engine::part_graph::measure::{
-    measure_node, DatumGeometry, MeasureFrame, NodeMeasurement,
+    measure_node, unplanned_features, DatumGeometry, MeasureFrame, NodeMeasurement,
 };
 use geometry_engine::part_graph::{
     BodyForm, EdgeSelector, FaceRole, FeatureKind, HoleForm, IntentSource, LengthOrAngle, NodeId,
-    NodeIntent, PlacementAxis, PlacementDim, Reference, Relation, Size, TargetNode,
+    NodeIntent, PatternLayout, PlacementAxis, PlacementDim, Reference, Relation, Size, TargetNode,
 };
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::solid::SolidId;
@@ -351,4 +351,108 @@ fn a_pocket_node_is_not_measurable_yet() {
         NodeMeasurement::NotMeasurable { reason: why } => assert!(why.contains("pocket"), "{why}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// From the part frame a placement is a coordinate (spec §4.2: "never a raw
+/// world coordinate, unless the reference is the part frame"): X +15 is the
+/// hole at x = +15, not also its mirror at x = -15. Measured as a distance
+/// from the frame's plane, the two mirrored holes of a symmetric plate were
+/// both "where the target places it", and the node could only read
+/// unconfirmed (found by the part-graph end-to-end test, 2026-12-14).
+#[test]
+fn a_frame_placement_is_a_signed_coordinate_so_a_mirrored_hole_is_not_a_candidate() {
+    let mut m = BRepModel::new();
+    let p = plate(&mut m);
+    // World x = -15 and x = +15 (the plate is centred on the frame).
+    let s = drill(&mut m, p, 15.0, 20.0, 8.0);
+    let s = drill(&mut m, s, 45.0, 20.0, 8.2);
+    let at = |x: f64| {
+        let mut t = hole_target(8.0, true);
+        t.placement = vec![
+            PlacementDim {
+                reference: Reference::Frame,
+                axis: PlacementAxis::X,
+                value: mm(x, 0.1),
+            },
+            PlacementDim {
+                reference: Reference::Frame,
+                axis: PlacementAxis::Y,
+                value: mm(0.0, 0.1),
+            },
+        ];
+        t
+    };
+    let frame = MeasureFrame::default();
+    let right = found(measure_node(&m, s, &at(15.0), &frame));
+    let d = right.iter().find(|c| c.check == "diameter").unwrap();
+    assert!(
+        (d.measured.unwrap() - 8.2).abs() < 1e-9,
+        "X +15 is the Ø8.2 hole: {right:?}"
+    );
+    let x = right
+        .iter()
+        .find(|c| c.check == "position X from the part frame")
+        .unwrap();
+    assert!((x.measured.unwrap() - 15.0).abs() < 1e-9, "{x:?}");
+    let left = found(measure_node(&m, s, &at(-15.0), &frame));
+    let d = left.iter().find(|c| c.check == "diameter").unwrap();
+    assert!(
+        (d.measured.unwrap() - 8.0).abs() < 1e-9,
+        "X -15 is the Ø8 hole: {left:?}"
+    );
+    let x = left
+        .iter()
+        .find(|c| c.check == "position X from the part frame")
+        .unwrap();
+    assert!(
+        (x.measured.unwrap() + 15.0).abs() < 1e-9,
+        "a coordinate keeps its sign: {x:?}"
+    );
+}
+
+/// A linear pattern says where its copies sit -- the seed's placement plus
+/// k x pitch along its axis -- so a hole there is planned, even while the
+/// pattern itself is not measured (S2). A hole elsewhere is still unplanned.
+#[test]
+fn a_hole_where_a_pattern_puts_its_copy_is_planned() {
+    let mut m = BRepModel::new();
+    let p = plate(&mut m);
+    let s = drill(&mut m, p, 15.0, 20.0, 8.0); // world (-15, 0): the seed
+    let s = drill(&mut m, s, 45.0, 20.0, 8.0); // world (+15, 0): its copy
+    let s = drill(&mut m, s, 30.0, 32.0, 6.0); // world (0, 12): nobody's
+    let mut seed = hole_target(8.0, true);
+    seed.placement = vec![
+        PlacementDim {
+            reference: Reference::Frame,
+            axis: PlacementAxis::X,
+            value: mm(-15.0, 0.1),
+        },
+        PlacementDim {
+            reference: Reference::Frame,
+            axis: PlacementAxis::Y,
+            value: mm(0.0, 0.1),
+        },
+    ];
+    let mut pattern = node(
+        "T3",
+        FeatureKind::Pattern {
+            of: NodeId::from("T2"),
+            layout: PatternLayout::Linear {
+                along: PlacementAxis::X,
+            },
+        },
+    );
+    pattern.parameters.insert("count".to_string(), mm(2.0, 0.0));
+    pattern
+        .parameters
+        .insert("pitch".to_string(), mm(30.0, 0.1));
+    let frame = MeasureFrame::default();
+    let unplanned = unplanned_features(&m, s, &[&seed, &pattern], &frame);
+    assert_eq!(
+        unplanned,
+        vec!["Ø6 hole at (0, 12) is in no target node".to_string()]
+    );
+    // Without the pattern, its copy is unplanned too.
+    let unplanned = unplanned_features(&m, s, &[&seed], &frame);
+    assert_eq!(unplanned.len(), 2, "{unplanned:?}");
 }
