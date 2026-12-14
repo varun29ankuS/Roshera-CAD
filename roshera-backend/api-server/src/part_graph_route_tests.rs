@@ -715,6 +715,60 @@ async fn an_untagged_call_on_an_untargeted_part_builds() {
 
 // ── Task 9: the graph and its delta ─────────────────────────────────────
 
+/// The Target panel shows each node as a drawing would (plan Task 11): its
+/// sizes with their tolerances, where it is placed, why it is there -- and a
+/// check out of tolerance says the band it missed, not only measured vs
+/// nominal (Ø8.20 against 7.95..8.05).
+#[tokio::test]
+async fn the_graph_shows_each_nodes_sizes_placement_intent_and_the_band_a_check_missed() {
+    let state = login_state().await;
+    let (person, agent, part) = approved_part(&state).await;
+    let (s, b) = create_box(&state, &agent, &part, Some("T1")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let plate = b["object"]["id"].as_str().unwrap().to_string();
+    let (s, c) = complete(&state, &agent, &part, "T1").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    drill(&state, &agent, &part, "T2", &plate, -15.0, 0.0, 8.2).await;
+    let (s, c) = complete(&state, &agent, &part, "T2").await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    // The agent's one line says the band too, rounded as a drawing writes it.
+    let alert = c["part_graph"]["alert"].as_str().unwrap_or_default();
+    assert!(
+        alert.contains("T2 Bolt hole deviates: diameter 8.2 vs 8 (allowed 7.95 to 8.05)"),
+        "{c}"
+    );
+
+    let g = graph(&state, &person, &part).await;
+    let declared = plate_and_hole(8.0);
+    let t2 = &g["nodes"]["T2"];
+    assert_eq!(t2["parameters"], declared[1]["parameters"], "{t2}");
+    assert_eq!(t2["placement"], declared[1]["placement"], "{t2}");
+    assert_eq!(t2["intent"], declared[1]["intent"], "{t2}");
+    assert_eq!(g["nodes"]["T1"]["parameters"], declared[0]["parameters"]);
+
+    assert_eq!(t2["status"]["kind"], json!("deviates"), "{t2}");
+    let dia = t2["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "diameter")
+        .cloned()
+        .unwrap();
+    assert!(
+        (dia["measured"].as_f64().unwrap() - 8.2).abs() < 1e-6,
+        "{dia}"
+    );
+    assert!(
+        (dia["lower"].as_f64().unwrap() - 7.95).abs() < 1e-9,
+        "{dia}"
+    );
+    assert!(
+        (dia["upper"].as_f64().unwrap() - 8.05).abs() < 1e-9,
+        "{dia}"
+    );
+    assert_eq!(dia["within"], json!(false));
+}
+
 #[tokio::test]
 async fn a_tagged_hole_build_returns_a_delta_with_the_node_verified() {
     let state = login_state().await;

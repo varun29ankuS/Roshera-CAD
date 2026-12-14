@@ -34,7 +34,8 @@ use geometry_engine::part_graph::measure::{
 };
 use geometry_engine::part_graph::{
     certify_target, depends_on, freedom_words, target_hash, CheckResult, FeatureKind, GraphKind,
-    GraphRef, NodeId, NodeStatus, Reference, Relation, TargetCertificate, TargetNode,
+    GraphRef, NodeId, NodeIntent, NodeStatus, PlacementDim, Reference, Relation, Size,
+    TargetCertificate, TargetNode,
 };
 use geometry_engine::primitives::persistent_id::PersistentId;
 use geometry_engine::primitives::topology_builder::BRepModel;
@@ -675,7 +676,10 @@ async fn tag_decision(
 
 // ── The graph (Task 9) ──────────────────────────────────────────────────
 
-/// One node of the graph as a person and an agent read it.
+/// One node of the graph as a person and an agent read it: the target's
+/// own statement of the node (its sizes with their tolerances, where it is
+/// placed, why it is there and where that came from -- a drawing callout,
+/// a rule, a person) beside where the build stands on it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeView {
     pub name: String,
@@ -683,6 +687,9 @@ pub struct NodeView {
     pub status: NodeStatus,
     pub checks: Vec<CheckResult>,
     pub depends_on: Vec<NodeId>,
+    pub parameters: BTreeMap<String, Size>,
+    pub placement: Vec<PlacementDim>,
+    pub intent: NodeIntent,
 }
 
 /// How far the build is.
@@ -912,6 +919,9 @@ pub(crate) fn build_graph(
                 status: st,
                 checks,
                 depends_on: deps,
+                parameters: node.parameters.clone(),
+                placement: node.placement.clone(),
+                intent: node.intent.clone(),
             },
         );
     }
@@ -962,15 +972,33 @@ pub(crate) fn build_graph(
     }
 }
 
+/// A measured or toleranced value as a drawing writes it: at most four
+/// decimals, no trailing zeros (8.200000000000001 reads 8.2).
+fn num(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn status_word(s: &NodeStatus) -> String {
     match s {
         NodeStatus::Deviates(checks) => format!(
             "deviates: {}",
             checks
                 .iter()
-                .map(|c| match c.measured {
-                    Some(m) => format!("{} {} vs {}", c.check, m, c.nominal),
-                    None => format!("{} not measured vs {}", c.check, c.nominal),
+                .map(|c| {
+                    let band = match (c.lower, c.upper) {
+                        (Some(lo), Some(hi)) => format!(" (allowed {} to {})", num(lo), num(hi)),
+                        _ => String::new(),
+                    };
+                    match c.measured {
+                        Some(m) => format!("{} {} vs {}{band}", c.check, num(m), num(c.nominal)),
+                        None => format!("{} not measured vs {}{band}", c.check, num(c.nominal)),
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", ")

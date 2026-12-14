@@ -136,7 +136,8 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 /// The check of a measured `value` against `size`: within when it lies in
 /// the size's limits.
 fn check(name: &str, size: &Size, measured: Option<f64>, how: &str) -> CheckResult {
-    let within = match (measured, size.tol.limit_range()) {
+    let band = size.tol.limit_range();
+    let within = match (measured, band) {
         (Some(v), Some((lower, upper))) => v.is_finite() && lower <= v && v <= upper,
         _ => false,
     };
@@ -146,6 +147,8 @@ fn check(name: &str, size: &Size, measured: Option<f64>, how: &str) -> CheckResu
         measured,
         within,
         how: how.to_string(),
+        lower: band.map(|(lower, _)| lower),
+        upper: band.map(|(_, upper)| upper),
     }
 }
 
@@ -479,6 +482,8 @@ fn measure_hole(
             measured: Some(if s.through { 1.0 } else { 0.0 }),
             within: s.through,
             how: "the drilled wall opens onto an exit face (1) or ends in a floor (0)".to_string(),
+            lower: Some(1.0),
+            upper: Some(1.0),
         });
     } else {
         let depth = the_size(node, "depth")?;

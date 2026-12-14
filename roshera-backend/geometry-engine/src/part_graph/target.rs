@@ -325,7 +325,9 @@ pub struct TargetNode {
 
 /// One acceptance check, measured: the nominal, the value measured from the
 /// geometry (none when it could not be), whether it is within tolerance,
-/// and how it was measured, in words.
+/// and how it was measured, in words. `lower` and `upper` are the limits it
+/// is judged against -- the band a person sees a deviation miss -- absent
+/// when the tolerance does not resolve (a fit class outside the tables).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub check: String,
@@ -333,6 +335,10 @@ pub struct CheckResult {
     pub measured: Option<f64>,
     pub within: bool,
     pub how: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper: Option<f64>,
 }
 
 /// Where a node stands (spec §4.2 `status`, D3, D5).
@@ -592,6 +598,8 @@ mod tests {
             measured: Some(8.2),
             within: false,
             how: "the wall cylinder's radius, doubled".to_string(),
+            lower: Some(7.95),
+            upper: Some(8.05),
         };
         let statuses = vec![
             NodeStatus::Planned,
