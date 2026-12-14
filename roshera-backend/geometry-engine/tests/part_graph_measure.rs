@@ -237,7 +237,7 @@ fn two_equal_candidates_are_unconfirmed() {
     let mut target = hole_target(8.0, false);
     target.parameters.insert("depth".to_string(), mm(3.0, 0.1));
     match measure_node(&m, s, &target, &corner_frame()) {
-        NodeMeasurement::Ambiguous(why) => assert!(why.contains('2'), "{why}"),
+        NodeMeasurement::Ambiguous { reason: why } => assert!(why.contains('2'), "{why}"),
         other => panic!("two equal candidates must be Ambiguous, got {other:?}"),
     }
 }
@@ -348,7 +348,7 @@ fn a_pocket_node_is_not_measurable_yet() {
     let mut m = BRepModel::new();
     let s = plate(&mut m);
     match measure_node(&m, s, &node("T6", FeatureKind::Pocket), &corner_frame()) {
-        NodeMeasurement::NotMeasurable(why) => assert!(why.contains("pocket"), "{why}"),
+        NodeMeasurement::NotMeasurable { reason: why } => assert!(why.contains("pocket"), "{why}"),
         other => panic!("{other:?}"),
     }
 }

@@ -111,9 +111,9 @@ pub enum NodeMeasurement {
     NotFound,
     /// More than one candidate sits where the target places the node; which
     /// one is the node is not decided by order.
-    Ambiguous(String),
+    Ambiguous { reason: String },
     /// This node cannot be measured (yet), with the reason.
-    NotMeasurable(String),
+    NotMeasurable { reason: String },
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -366,7 +366,7 @@ pub fn measure_node(
             }
         )),
     };
-    result.unwrap_or_else(NodeMeasurement::NotMeasurable)
+    result.unwrap_or_else(|reason| NodeMeasurement::NotMeasurable { reason })
 }
 
 fn placement_checks(node: &TargetNode, measured: &[f64], how: &str) -> Vec<CheckResult> {
@@ -449,10 +449,9 @@ fn measure_hole(
         [] => return Ok(NodeMeasurement::NotFound),
         [one] => one,
         many => {
-            return Ok(NodeMeasurement::Ambiguous(format!(
-                "{} holes sit where the target places it",
-                many.len()
-            )))
+            return Ok(NodeMeasurement::Ambiguous {
+                reason: format!("{} holes sit where the target places it", many.len()),
+            })
         }
     };
     let s = &stack.item;
@@ -522,10 +521,9 @@ fn measure_boss(
         [] => return Ok(NodeMeasurement::NotFound),
         [one] => one,
         many => {
-            return Ok(NodeMeasurement::Ambiguous(format!(
-                "{} bosses sit where the target places it",
-                many.len()
-            )))
+            return Ok(NodeMeasurement::Ambiguous {
+                reason: format!("{} bosses sit where the target places it", many.len()),
+            })
         }
     };
     let (radius, measured_height) = boss.item;

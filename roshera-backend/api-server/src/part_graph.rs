@@ -869,8 +869,12 @@ pub(crate) fn build_graph(
                     NodeStatus::Failed("not found where the target places it".to_string()),
                     Vec::new(),
                 ),
-                NodeMeasurement::Ambiguous(why) => (NodeStatus::Unconfirmed(why), Vec::new()),
-                NodeMeasurement::NotMeasurable(why) => (NodeStatus::NotMeasured(why), Vec::new()),
+                NodeMeasurement::Ambiguous { reason: why } => {
+                    (NodeStatus::Unconfirmed(why), Vec::new())
+                }
+                NodeMeasurement::NotMeasurable { reason: why } => {
+                    (NodeStatus::NotMeasured(why), Vec::new())
+                }
             },
         };
         measured_now.push(id.clone());
@@ -1098,14 +1102,22 @@ async fn current(
     Ok((ctx, events))
 }
 
-fn answer(ctx: &TargetContext) -> Value {
-    json!({
-        "graph": ctx.graph,
+/// A kernel value as JSON, or a typed error: `json!` would panic on a value
+/// its writer refuses (2026-12-14: three `TargetIssue` variants could not be
+/// written, and the declare answer took the server down with them).
+fn wire<T: serde::Serialize>(what: &str, v: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(v)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("{what} serialization: {e}")))
+}
+
+fn answer(ctx: &TargetContext) -> Result<Value, ApiError> {
+    Ok(json!({
+        "graph": wire("graph", &ctx.graph)?,
         "target_hash": ctx.hash,
-        "certificate": ctx.certificate,
+        "certificate": wire("certificate", &ctx.certificate)?,
         "freedoms": freedoms_in_words(ctx),
         "approved": ctx.approved,
-    })
+    }))
 }
 
 fn freedoms_in_words(ctx: &TargetContext) -> Vec<String> {
@@ -1190,7 +1202,7 @@ pub async fn declare(
             "the declare was recorded but does not project",
         )
     })?;
-    Ok(Json(answer(&ctx)))
+    Ok(Json(answer(&ctx)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1233,7 +1245,7 @@ pub async fn amend(
     let (ctx, _) = current(&state, &graph, &scope).await?;
     let ctx =
         ctx.ok_or_else(|| ApiError::new(ErrorCode::Internal, "the target does not project"))?;
-    Ok(Json(answer(&ctx)))
+    Ok(Json(answer(&ctx)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1387,15 +1399,23 @@ pub async fn approve(
         &resource_of(&graph),
         &f,
     )
-    .map_err(|e| {
-        with_more(
+    .map_err(|e| match wire("issues", &ctx.certificate.issues) {
+        Ok(issues) => with_more(
             e,
             json!({
                 "current_hash": ctx.hash,
                 "freedoms": freedoms_in_words(&ctx),
-                "issues": ctx.certificate.issues,
+                "issues": issues,
             }),
-        )
+        ),
+        // The refusal stands without them: the person is still told why.
+        Err(_) => with_more(
+            e,
+            json!({
+                "current_hash": ctx.hash,
+                "freedoms": freedoms_in_words(&ctx),
+            }),
+        ),
     })?;
     state
         .audit_log

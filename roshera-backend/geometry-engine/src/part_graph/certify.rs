@@ -113,11 +113,11 @@ pub enum TargetIssue {
     /// The node refers to a datum the target does not declare.
     UnknownDatum { node: NodeId, label: String },
     /// These nodes depend on each other in a cycle (sorted by id).
-    DependencyCycle(Vec<NodeId>),
+    DependencyCycle { nodes: Vec<NodeId> },
     /// A Freeform node with no measurable check: it could never be verified.
-    FreeformWithoutChecks(NodeId),
+    FreeformWithoutChecks { node: NodeId },
     /// Two entries of the target carry the same node id.
-    DuplicateId(NodeId),
+    DuplicateId { node: NodeId },
     /// The node is fixed more ways than it has freedoms (three positions on a
     /// face, two dimensions along one axis, polar and linear at once); `what`
     /// says how, in words. The extra dimension can contradict the others.
@@ -145,7 +145,9 @@ pub fn certify_target(
     let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
     for node in nodes.values() {
         if !seen.insert(&node.id) {
-            issues.push(TargetIssue::DuplicateId(node.id.clone()));
+            issues.push(TargetIssue::DuplicateId {
+                node: node.id.clone(),
+            });
         }
     }
 
@@ -161,7 +163,7 @@ pub fn certify_target(
     }
 
     for cycle in dependency_cycles(nodes) {
-        issues.push(TargetIssue::DependencyCycle(cycle));
+        issues.push(TargetIssue::DependencyCycle { nodes: cycle });
     }
 
     let dof = freedoms.iter().map(|f| f.free.len()).sum();
@@ -359,7 +361,7 @@ fn certify_node(
     }
     if let FeatureKind::Freeform { checks, .. } = &node.kind {
         if checks.iter().all(|c| c.trim().is_empty()) {
-            issues.push(TargetIssue::FreeformWithoutChecks(id.clone()));
+            issues.push(TargetIssue::FreeformWithoutChecks { node: id.clone() });
         }
     }
 
@@ -849,10 +851,9 @@ mod tests {
         assert!(!cert.fully_defined);
         assert_eq!(
             cert.issues,
-            vec![TargetIssue::DependencyCycle(vec![
-                NodeId::from("T2"),
-                NodeId::from("T3")
-            ])]
+            vec![TargetIssue::DependencyCycle {
+                nodes: vec![NodeId::from("T2"), NodeId::from("T3")]
+            }]
         );
     }
 
@@ -904,7 +905,9 @@ mod tests {
                     node: NodeId::from("T4"),
                     needs: "the edges it rounds (an edges relation)".to_string(),
                 },
-                TargetIssue::FreeformWithoutChecks(NodeId::from("T5")),
+                TargetIssue::FreeformWithoutChecks {
+                    node: NodeId::from("T5")
+                },
             ]
         );
         f.relations = vec![Relation::Edges {
@@ -945,9 +948,9 @@ mod tests {
         let mut nodes = target(vec![plate(), hole("T2", 15.0, 20.0)]);
         nodes.insert(NodeId::from("T3"), hole("T2", 45.0, 20.0));
         let cert = certify_target(&nodes, &datums());
-        assert!(cert
-            .issues
-            .contains(&TargetIssue::DuplicateId(NodeId::from("T2"))));
+        assert!(cert.issues.contains(&TargetIssue::DuplicateId {
+            node: NodeId::from("T2")
+        }));
     }
 
     // ── Degrees of freedom (spec §11.2 rule 1) ──────────────────────────
@@ -1126,5 +1129,111 @@ mod tests {
             .map(|s| NodeId::from(*s))
             .collect();
         assert_eq!(deps, want);
+    }
+
+    /// Every reason a target is not fully defined reaches the wire: the
+    /// declare answer, the graph and the approve refusal all carry them.
+    /// Three were tuple variants under an internal `kind` tag, which serde
+    /// cannot write (a list or a bare id has no field to put `kind` beside):
+    /// declaring a Freeform node with no checks made the graph unreadable.
+    /// The match has no wildcard, so a new variant must be added here.
+    #[test]
+    fn every_target_issue_serialises_with_its_kind() {
+        let t = || NodeId::from("T1");
+        let all = [
+            TargetIssue::MissingParameter {
+                node: t(),
+                name: "diameter".into(),
+            },
+            TargetIssue::MissingTolerance {
+                node: t(),
+                name: "diameter".into(),
+            },
+            TargetIssue::UnderPlaced {
+                node: t(),
+                free: vec![PlacementAxis::X],
+            },
+            TargetIssue::MissingRelation {
+                node: t(),
+                needs: NEEDS_FACE.into(),
+            },
+            TargetIssue::UnknownReference {
+                node: t(),
+                reference: "T9".into(),
+            },
+            TargetIssue::UnknownDatum {
+                node: t(),
+                label: "C".into(),
+            },
+            TargetIssue::DependencyCycle {
+                nodes: vec![t(), NodeId::from("T2")],
+            },
+            TargetIssue::FreeformWithoutChecks { node: t() },
+            TargetIssue::DuplicateId { node: t() },
+            TargetIssue::Overconstrained {
+                node: t(),
+                what: "three positions".into(),
+            },
+        ];
+        for issue in &all {
+            let kind = match issue {
+                TargetIssue::MissingParameter { .. } => "missing_parameter",
+                TargetIssue::MissingTolerance { .. } => "missing_tolerance",
+                TargetIssue::UnderPlaced { .. } => "under_placed",
+                TargetIssue::MissingRelation { .. } => "missing_relation",
+                TargetIssue::UnknownReference { .. } => "unknown_reference",
+                TargetIssue::UnknownDatum { .. } => "unknown_datum",
+                TargetIssue::DependencyCycle { .. } => "dependency_cycle",
+                TargetIssue::FreeformWithoutChecks { .. } => "freeform_without_checks",
+                TargetIssue::DuplicateId { .. } => "duplicate_id",
+                TargetIssue::Overconstrained { .. } => "overconstrained",
+            };
+            let wire = serde_json::to_value(issue)
+                .unwrap_or_else(|e| panic!("{kind} must serialise: {e}"));
+            assert_eq!(wire["kind"], kind, "{wire}");
+            let back: TargetIssue = serde_json::from_value(wire.clone())
+                .unwrap_or_else(|e| panic!("{kind} must read back: {e}"));
+            assert_eq!(&back, issue);
+        }
+        // The shapes the app reads (roshera-app/src/lib/part-graph.ts).
+        assert_eq!(
+            serde_json::to_value(&all[6]).ok(),
+            Some(serde_json::json!({"kind": "dependency_cycle", "nodes": ["T1", "T2"]}))
+        );
+        assert_eq!(
+            serde_json::to_value(&all[7]).ok(),
+            Some(serde_json::json!({"kind": "freeform_without_checks", "node": "T1"}))
+        );
+        assert_eq!(
+            serde_json::to_value(&all[8]).ok(),
+            Some(serde_json::json!({"kind": "duplicate_id", "node": "T1"}))
+        );
+    }
+
+    /// What measuring a node found serialises too, with its reason.
+    #[test]
+    fn every_node_measurement_serialises_with_its_kind() {
+        use crate::part_graph::measure::NodeMeasurement;
+        let all = [
+            NodeMeasurement::Found { checks: Vec::new() },
+            NodeMeasurement::NotFound,
+            NodeMeasurement::Ambiguous {
+                reason: "2 holes".into(),
+            },
+            NodeMeasurement::NotMeasurable {
+                reason: "no datum".into(),
+            },
+        ];
+        for m in &all {
+            let kind = match m {
+                NodeMeasurement::Found { .. } => "found",
+                NodeMeasurement::NotFound => "not_found",
+                NodeMeasurement::Ambiguous { .. } => "ambiguous",
+                NodeMeasurement::NotMeasurable { .. } => "not_measurable",
+            };
+            let wire =
+                serde_json::to_value(m).unwrap_or_else(|e| panic!("{kind} must serialise: {e}"));
+            assert_eq!(wire["kind"], kind, "{wire}");
+        }
     }
 }

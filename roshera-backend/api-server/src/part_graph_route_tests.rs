@@ -505,6 +505,47 @@ async fn approving_a_stale_hash_is_refused() {
     );
 }
 
+/// A Freeform node with no checks can never be verified, and the target
+/// certificate says so. That reason could not be written (a tuple variant
+/// under an internal tag): the declare answer, the graph and the approve
+/// refusal all failed, so the person was never told (2026-12-14).
+#[tokio::test]
+async fn a_freeform_node_with_no_checks_is_reported_not_a_server_error() {
+    let state = login_state().await;
+    let person = Who::Person(bearer(&state, "user_varun"));
+    let part = new_part(&state, &person).await;
+    let mut nodes = plate_and_hole(8.0);
+    nodes.push(json!({
+        "id": "T3", "name": "Lightening pocket",
+        "kind": { "kind": "freeform", "description": "a pocket to save weight", "checks": [] },
+        "parameters": {}, "placement": [], "relations": [], "requirements": [],
+        "intent": { "text": "lighter part", "source": { "kind": "design_rationale" } }
+    }));
+    let (s, d) = declare(&state, &person, &part, nodes).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let said = json!({ "kind": "freeform_without_checks", "node": "T3" });
+    let issues = d["certificate"]["issues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(issues.contains(&said), "{d}");
+
+    let g = graph(&state, &person, &part).await;
+    let issues = g["certificate"]["issues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(issues.contains(&said), "{g}");
+
+    let (s, b) = approve(&state, &person, &part, d["target_hash"].as_str().unwrap()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    let issues = b["details"]["issues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(issues.contains(&said), "the refusal says why: {b}");
+}
+
 #[tokio::test]
 async fn an_undefined_target_cannot_be_approved() {
     let state = login_state().await;
