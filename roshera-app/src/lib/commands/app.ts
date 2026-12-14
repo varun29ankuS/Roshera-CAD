@@ -10,7 +10,10 @@ import * as THREE from 'three'
 import { availability, type Context } from '@/lib/commands/core'
 import {
   CATALOG,
+  DFM_CHECKS,
+  ELSEWHERE,
   EXPORTS,
+  NOT_BUILT,
   PICKS,
   PRIMITIVES,
   SKETCH_CONSTRAINTS,
@@ -44,11 +47,12 @@ import { openGuide } from '@/lib/first-run'
 import { confirmNewDocument } from '@/lib/confirm-new-document'
 import { deleteAllParts, deleteSelectedParts } from '@/lib/delete-parts-actions'
 import { WORKSPACES } from '@/lib/workspaces'
+import { displayModeOf, displayModeSettings, type DisplayMode } from '@/lib/display-mode'
 import { useActionErrorStore } from '@/stores/action-error-store'
 import { useBlackboardStore } from '@/stores/blackboard-store'
 import { useCommandPaletteStore } from '@/stores/command-palette-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
-import { useSceneStore } from '@/stores/scene-store'
+import { FRAME_FIT, useSceneStore } from '@/stores/scene-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useThemeStore } from '@/stores/theme-store'
 
@@ -143,6 +147,22 @@ function focusSelected(): void {
 }
 
 const scene = () => useSceneStore.getState()
+
+/** The view bar's display modes, in its order: Visual style steps to the
+ *  next, as the view bar's own buttons set them. */
+const DISPLAY_ORDER: readonly DisplayMode[] = ['edges', 'shaded', 'sketch']
+function nextVisualStyle(): void {
+  const s = scene()
+  const now = displayModeOf({ edges: s.edgeSettings.visible, sketch: s.sketchStyle })
+  const next = displayModeSettings(DISPLAY_ORDER[(DISPLAY_ORDER.indexOf(now) + 1) % DISPLAY_ORDER.length])
+  s.setEdgeSettings({ visible: next.edges })
+  s.setSketchStyle(next.sketch)
+}
+
+/** A tool that cannot run here: its availability rule always gives the
+ *  reason (`NOT_YET`, or where the tool is), and `runCommand` shows that
+ *  reason before it would get here. */
+const neverRuns: Run = () => undefined
 
 /** Move and rotate act on parts: the pick mode goes to Part with them. */
 function transformTool(tool: 'select' | 'translate' | 'rotate'): void {
@@ -263,6 +283,15 @@ const RUNS: Record<CommandId, Run> = {
   'inspect.distance': () => sendDirectMeasureDistance(),
   'inspect.mass': () => sendDirectMassProperties(),
   'inspect.interference': () => sendDirectInterference(),
+
+  'view.fit': () => scene().setPendingFrameObject(FRAME_FIT),
+  'view.visual-style': () => nextVisualStyle(),
+  // The checks SolidCraft lists under Inspect are the DFM workspace's.
+  ...(Object.fromEntries(DFM_CHECKS.map(([id]) => [id, () => useDocModeStore.getState().setMode('dfm')])) as Record<(typeof DFM_CHECKS)[number][0], Run>),
+  // Contact is checked through every free motion by the Assembly
+  // workspace's Clearance.
+  'inspect.check-contact': () => useDocModeStore.getState().setMode('assembly'),
+  ...(Object.fromEntries([...NOT_BUILT, ...ELSEWHERE].map(([id]) => [id, neverRuns])) as Record<(typeof NOT_BUILT)[number][0] | (typeof ELSEWHERE)[number][0], Run>),
 
   'help.getting-started': () => openGuide(),
   'theme.toggle': () => useThemeStore.getState().toggleTheme(),

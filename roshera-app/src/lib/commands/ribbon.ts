@@ -3,15 +3,23 @@
  * (2026-12-12, `.scratch-solidcraft/study.md`); Varun: "parity is essential",
  * "it has to feel uncluttered".
  *
- * A group shows its few most used tools as buttons; the ▾ under its label
- * opens the WHOLE group, in sections -- the buttons are a subset of the menu,
- * never the other way round. Everything about a tool (label, icon, key, why it
- * cannot run now) comes from the registry command, never from here.
+ * A group shows its most used tools as buttons (up to eight; a wide tab
+ * scrolls sideways); the ▾ under its label opens the group's menu, in
+ * sections. `menu` lists the WHOLE group --
+ * the buttons are a subset of it, never the other way round. Everything
+ * about a tool (label, icon, key, why it cannot run now) comes from the
+ * registry command, never from here.
  *
- * The tabs follow where you are: the Part workspace has Solid, Inspect and
- * View; an open sketch has its own Sketch tab, ending in Finish and Cancel.
- * Tabs and menus list only commands that exist -- a tool not built yet is in
- * the parity table, not a greyed row (a greyed row means "not now").
+ * The tabs follow where you are: the Part workspace has SolidCraft's tabs in
+ * its order (Solid, Surface, Insert, Inspect, Annotate, Manage, View, Sheet
+ * Metal, Weldments; its Assemble tab is our Assembly workspace); an open
+ * sketch has its own Sketch tab, ending in Finish and Cancel. Every tool
+ * SolidCraft offers on those tabs is here (Varun 2026-12-14: "put all the
+ * icons in .. we can connect the icons slowly as we evolve ... this needs to
+ * be comprehensive on the ui"; "the number of tools are too less right
+ * now"). One we cannot run yet is greyed with the reason (catalog
+ * `NOT_BUILT`, `ELSEWHERE`), so the ribbon shows the whole product and never
+ * a button that pretends.
  *
  * Dependency free (`test/ribbon.test.mjs`).
  */
@@ -27,9 +35,9 @@ export interface MenuSection {
 
 export interface RibbonGroup {
   label: string
-  /** The buttons on the ribbon: a few, each also in `menu`. */
+  /** The buttons on the ribbon (up to eight), each also in `menu`. */
   shown: readonly CommandId[]
-  /** Everything in the group, as its ▾ lists it. */
+  /** Everything in the group, in sections. */
   menu: readonly MenuSection[]
 }
 
@@ -45,55 +53,209 @@ const CONSTRAINTS: readonly CommandId[] = SKETCH_CONSTRAINTS.map(
   ([kind]) => `sketch.constrain.${kind.toLowerCase() as Lowercase<SketchConstraint>}` as const,
 )
 
+/** A group whose buttons are all of it. */
+const whole = (label: string, ids: readonly CommandId[]): RibbonGroup => ({ label, shown: ids, menu: [{ ids }] })
+
+/** Sketch, the first group of the Solid, Surface, Sheet Metal and Weldments
+ *  tabs (SolidCraft's Create Sketch on each). */
+const SKETCH_GROUP: RibbonGroup = whole('Sketch', ['sketch.new'])
+
+/** Configure, on the Solid, Sheet Metal, Weldments and Sketch tabs. */
+const CONFIGURE_GROUP: RibbonGroup = whole('Configure', ['manage.parameters', 'manage.config-table', 'manage.configure'])
+
 export const PART_TABS: readonly RibbonTab[] = [
   {
     id: 'solid',
     label: 'Solid',
     groups: [
-      { label: 'Sketch', shown: ['sketch.new'], menu: [{ ids: ['sketch.new'] }] },
+      {
+        label: 'Sketch',
+        shown: ['sketch.new', 'model.edit-sketch', 'sketch3d.new'],
+        menu: [
+          { ids: ['sketch.new', 'model.edit-sketch'] },
+          { title: '3D sketch', ids: ['sketch3d.new', 'sketch3d.line', 'sketch3d.arc', 'sketch3d.spline', 'sketch3d.control-spline', 'sketch3d.blend', 'sketch3d.point'] },
+        ],
+      },
       {
         label: 'Create',
-        shown: ['model.extrude', 'create.box'],
+        shown: ['model.extrude', 'model.revolve', 'model.hole', 'model.sweep', 'model.loft', 'create.box', 'create.cylinder', 'model.thread'],
         menu: [
-          { ids: ['model.extrude'] },
-          { title: 'Primitives', ids: ['create.box', 'create.cylinder', 'create.sphere', 'create.cone', 'create.torus'] },
+          { ids: ['model.extrude', 'model.revolve', 'model.hole', 'model.sweep', 'model.loft', 'model.pipe', 'model.coil', 'model.thread'] },
+          { title: 'Primitives', ids: ['create.box', 'create.cylinder', 'create.sphere', 'create.cone', 'create.torus', 'create.wedge'] },
+          { title: 'From bodies', ids: ['model.bounding-solid', 'model.boundary-fill', 'model.cell-grid'] },
+          { title: 'Features', ids: ['model.rib', 'model.web', 'model.emboss', 'model.dome', 'model.boss', 'model.lip', 'model.snap-fit', 'model.rest', 'model.shaft-spline'] },
         ],
       },
       {
         label: 'Modify',
-        shown: ['model.fillet', 'model.chamfer', 'model.shell', 'model.press-pull'],
+        shown: ['model.fillet', 'model.chamfer', 'model.shell', 'model.press-pull', 'model.draft', 'model.offset-face', 'model.split-body', 'model.scale'],
         menu: [
-          { title: 'Edges', ids: ['model.fillet', 'model.fillet-variable', 'model.fillet-linear', 'model.fillet-stations', 'model.chamfer'] },
-          { title: 'Faces', ids: ['model.press-pull'] },
-          { title: 'Bodies', ids: ['model.shell'] },
+          { title: 'Edges', ids: ['model.fillet', 'model.fillet-variable', 'model.fillet-linear', 'model.fillet-stations', 'model.chamfer', 'model.vertex-chamfer'] },
+          { title: 'Faces', ids: ['model.press-pull', 'model.draft', 'model.offset-face', 'model.transform-face', 'model.replace-face', 'model.split-face', 'model.delete-face'] },
+          { title: 'Bodies', ids: ['model.shell', 'model.finger-joint', 'model.split-body', 'model.scale', 'edit.delete'] },
+          { title: 'Specialise', ids: ['sheet.convert', 'model.dogbone', 'model.tab-slot'] },
+          { ids: ['model.delete-step'] },
         ],
       },
-      {
-        label: 'Combine',
-        shown: ['boolean.union', 'boolean.subtract'],
-        menu: [{ ids: ['boolean.union', 'boolean.subtract', 'boolean.intersect'] }],
-      },
+      // SolidCraft's one Combine (Modify › Bodies), as our three buttons.
+      whole('Combine', ['boolean.union', 'boolean.subtract', 'boolean.intersect']),
       {
         label: 'Arrange',
-        shown: ['tool.move', 'pattern.mirror', 'pattern.circular'],
+        shown: ['tool.move', 'tool.rotate', 'pattern.mirror', 'pattern.linear', 'pattern.circular', 'pattern.path', 'model.align'],
         menu: [
-          { title: 'Move', ids: ['tool.move', 'tool.rotate', 'tool.transform-space'] },
-          { title: 'Copy', ids: ['pattern.mirror', 'pattern.circular', 'pattern.linear'] },
+          { title: 'Move', ids: ['tool.move', 'tool.rotate', 'tool.transform-space', 'model.align', 'model.align-scan'] },
+          { title: 'Copy', ids: ['pattern.mirror', 'pattern.linear', 'pattern.circular', 'pattern.path'] },
         ],
       },
+      CONFIGURE_GROUP,
+      {
+        label: 'Construct',
+        shown: ['construct.plane', 'construct.offset-plane', 'construct.angle-plane', 'construct.midplane', 'construct.axis', 'construct.axis-edge', 'construct.point', 'construct.point-vertex'],
+        menu: [
+          {
+            title: 'Planes',
+            ids: [
+              'construct.plane',
+              'construct.offset-plane',
+              'construct.angle-plane',
+              'construct.midplane',
+              'construct.plane-two-edges',
+              'construct.plane-axis-point',
+              'construct.plane-three-points',
+              'construct.tangent-plane',
+              'construct.plane-along-path',
+              'construct.perpendicular-plane',
+              'construct.plane-point-line',
+            ],
+          },
+          { title: 'Axes', ids: ['construct.axis', 'construct.axis-cylinder', 'construct.axis-normal', 'construct.axis-two-planes', 'construct.axis-two-points', 'construct.axis-edge'] },
+          {
+            title: 'Points',
+            ids: [
+              'construct.point',
+              'construct.point-vertex',
+              'construct.point-two-edges',
+              'construct.point-three-planes',
+              'construct.point-centre',
+              'construct.point-edge-plane',
+              'construct.point-along-path',
+              'construct.point-average',
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'surface',
+    label: 'Surface',
+    groups: [
+      SKETCH_GROUP,
+      {
+        label: 'Forms',
+        shown: ['surface.form', 'surface.form-pipe', 'surface.form-surface', 'surface.weld-forms'],
+        menu: [
+          { ids: ['surface.form', 'surface.form-pipe', 'surface.form-surface', 'surface.weld-forms'] },
+          { title: 'Blender', ids: ['surface.import-blender', 'surface.export-blender'] },
+        ],
+      },
+      {
+        label: 'Create',
+        shown: ['surface.extrude', 'surface.revolve', 'surface.sweep', 'surface.loft', 'surface.thicken', 'surface.patch', 'surface.boundary', 'surface.offset'],
+        menu: [
+          { ids: ['surface.extrude', 'surface.revolve', 'surface.sweep', 'surface.loft', 'surface.thicken'] },
+          { title: 'From edges and faces', ids: ['surface.boundary', 'surface.patch', 'surface.offset', 'surface.midsurface', 'surface.ruled', 'surface.blend'] },
+        ],
+      },
+      {
+        label: 'Edit',
+        shown: ['surface.trim', 'surface.untrim', 'surface.extend', 'surface.stitch', 'surface.unstitch', 'model.split-body', 'surface.reverse-normal', 'surface.match'],
+        menu: [
+          { ids: ['surface.trim', 'surface.untrim', 'surface.extend', 'surface.stitch', 'surface.unstitch', 'model.split-body', 'surface.reverse-normal'] },
+          { title: 'Shape', ids: ['surface.fair', 'surface.fillet', 'surface.chamfer', 'surface.match', 'surface.morph'] },
+        ],
+      },
+      whole('Mesh', ['surface.reduce-mesh', 'surface.convert-mesh', 'surface.section-stack', 'insert.mesh', 'file.export.stl']),
+    ],
+  },
+  {
+    id: 'insert',
+    label: 'Insert',
+    groups: [
+      {
+        label: 'Files',
+        shown: ['file.import-step', 'insert.mesh', 'insert.point-cloud', 'insert.design', 'file.export.stl', 'insert.pcb'],
+        menu: [
+          { title: 'Bring in', ids: ['file.import-step', 'insert.mesh', 'insert.point-cloud', 'insert.design', 'insert.pcb'] },
+          { title: 'Send out', ids: ['file.export.stl', 'insert.slicer', 'insert.app'] },
+        ],
+      },
+      whole('Images', ['insert.canvas', 'insert.decal', 'insert.edit-canvas']),
+      whole('2D', ['insert.dxf', 'insert.svg', 'insert.airfoil']),
+      {
+        label: 'Library',
+        shown: ['insert.fastener', 'insert.standard-parts', 'insert.part-size', 'insert.gear', 'insert.pulley', 'insert.part'],
+        menu: [
+          { ids: ['insert.fastener', 'insert.standard-parts', 'insert.part-size', 'insert.part', 'insert.ordering-code'] },
+          { title: 'Gears and pulleys', ids: ['insert.gear', 'insert.edit-gear', 'insert.pulley'] },
+        ],
+      },
+      whole('Links', ['insert.update-links', 'insert.break-link']),
     ],
   },
   {
     id: 'inspect',
     label: 'Inspect',
     groups: [
+      whole('Measure', ['inspect.measure', 'inspect.distance', 'inspect.dimensions', 'annotate.note', 'inspect.mass']),
+      whole('Section', ['inspect.section']),
       {
-        label: 'Measure',
-        shown: ['inspect.measure', 'inspect.distance'],
-        menu: [{ ids: ['inspect.measure', 'inspect.distance', 'inspect.dimensions'] }],
+        label: 'Check',
+        shown: ['inspect.interference', 'inspect.draft-analysis', 'inspect.access', 'inspect.check-contact', 'inspect.overhang', 'inspect.thickness', 'inspect.compare', 'inspect.bom'],
+        menu: [
+          { ids: ['inspect.interference', 'inspect.check-contact', 'inspect.compare'] },
+          { title: 'Manufacturing (DFM)', ids: ['inspect.draft-analysis', 'inspect.access', 'inspect.overhang', 'inspect.thickness', 'inspect.socket-reach'] },
+          { title: 'Report', ids: ['inspect.bom', 'inspect.colours', 'inspect.surface-types', 'inspect.review'] },
+        ],
       },
-      { label: 'Check', shown: ['inspect.mass', 'inspect.interference'], menu: [{ ids: ['inspect.mass', 'inspect.interference'] }] },
-      { label: 'Section', shown: ['inspect.section'], menu: [{ ids: ['inspect.section'] }] },
+      {
+        label: 'Surface quality',
+        shown: ['inspect.zebra', 'inspect.curvature-map', 'inspect.curvature-comb', 'inspect.isocurve', 'inspect.min-radius', 'inspect.continuity'],
+        menu: [
+          { ids: ['inspect.zebra', 'inspect.curvature-map', 'inspect.curvature-comb', 'inspect.isocurve', 'inspect.control-net'] },
+          { ids: ['inspect.min-radius', 'inspect.environment-map', 'inspect.continuity'] },
+        ],
+      },
+      whole('History', ['inspect.play-history', 'inspect.dependents', 'inspect.design']),
+    ],
+  },
+  {
+    id: 'annotate',
+    label: 'Annotate',
+    groups: [
+      whole('Plane', ['annotate.plane']),
+      whole('Measure', ['annotate.dimension']),
+      whole('GD&T', ['annotate.gdt', 'annotate.datum']),
+      whole('Notes', ['annotate.note']),
+      whole('Markup', ['annotate.brush']),
+    ],
+  },
+  {
+    id: 'manage',
+    label: 'Manage',
+    groups: [
+      whole('Parameters', ['manage.parameters', 'manage.parameter-graph', 'manage.move-parameter', 'manage.import-parameters', 'manage.export-parameters']),
+      whole('Configurations', ['manage.config-table', 'manage.configure', 'manage.config-rules', 'manage.config-preview']),
+      {
+        label: 'Materials',
+        shown: ['manage.material', 'manage.appearance', 'manage.validate-material', 'manage.local-library', 'manage.export-library', 'manage.apply-library'],
+        menu: [
+          { ids: ['manage.material', 'manage.appearance'] },
+          { title: 'Library', ids: ['manage.validate-material', 'manage.local-library', 'manage.export-library', 'manage.apply-library'] },
+        ],
+      },
+      whole('Rules', ['manage.sheet-rules', 'manage.plastic-rules', 'manage.assign-plastic']),
+      whole('Design', ['manage.units', 'manage.compute-all', 'manage.checkpoint', 'manage.restore-checkpoint']),
     ],
   },
   {
@@ -101,16 +263,61 @@ export const PART_TABS: readonly RibbonTab[] = [
     label: 'View',
     groups: [
       {
-        label: 'Orient',
-        shown: ['view.isometric', 'view.front', 'view.top', 'view.right'],
-        menu: [{ ids: ['view.isometric', 'view.front', 'view.back', 'view.left', 'view.right', 'view.top', 'view.bottom'] }],
+        label: 'Views',
+        shown: ['view.restore-named', 'view.save-named', 'view.fit', 'view.isometric', 'view.orbit'],
+        menu: [
+          { title: 'Named views', ids: ['view.restore-named', 'view.save-named', 'view.rename-named', 'view.delete-named', 'view.list-named'] },
+          { ids: ['view.fit', 'view.isometric', 'view.navigation-tool', 'view.orbit'] },
+        ],
       },
-      { label: 'Show', shown: ['view.focus', 'view.grid'], menu: [{ ids: ['view.focus', 'view.grid'] }] },
+      whole('Orient', ['view.front', 'view.back', 'view.left', 'view.right', 'view.top', 'view.bottom']),
+      {
+        label: 'Show',
+        shown: ['view.focus', 'view.visual-style', 'view.grid', 'view.ground-shadow'],
+        menu: [
+          { ids: ['view.focus', 'view.visual-style', 'view.grid', 'view.ground-shadow'] },
+          { title: 'Panels', ids: ['view.navigation-bar', 'view.browser', 'view.history', 'view.ribbon-tabs-only'] },
+        ],
+      },
       {
         label: 'Pick',
-        shown: ['pick.part', 'pick.face', 'pick.edge'],
-        menu: [{ ids: ['tool.select'] }, { title: 'What a click picks', ids: ['pick.part', 'pick.face', 'pick.edge', 'pick.vertex'] }],
+        shown: ['pick.part', 'pick.face', 'pick.edge', 'pick.vertex', 'view.box-select', 'view.lasso-select'],
+        menu: [
+          { ids: ['tool.select'] },
+          { title: 'What a click picks', ids: ['pick.part', 'pick.face', 'pick.edge', 'pick.vertex'] },
+          { title: 'Pick many', ids: ['view.box-select', 'view.lasso-select'] },
+          { title: 'In a sketch', ids: ['view.sketch-filters'] },
+        ],
       },
+    ],
+  },
+  {
+    id: 'sheet-metal',
+    label: 'Sheet Metal',
+    groups: [
+      SKETCH_GROUP,
+      {
+        label: 'Create',
+        shown: ['sheet.flange', 'sheet.path-flange', 'sheet.hem', 'sheet.fold', 'sheet.tab', 'sheet.jog', 'sheet.perforate', 'sheet.convert'],
+        menu: [
+          { ids: ['sheet.flange', 'sheet.path-flange', 'sheet.hem', 'sheet.fold', 'sheet.tab', 'sheet.perforate', 'sheet.press-in', 'sheet.jog'] },
+          { title: 'From a solid', ids: ['sheet.convert', 'sheet.recognize'] },
+        ],
+      },
+      whole('Flat', ['sheet.unfold', 'sheet.refold', 'sheet.flat-pattern', 'sheet.corner-join']),
+      whole('Output', ['sheet.export-dxf', 'sheet.bend-table']),
+      whole('Rules', ['manage.sheet-rules']),
+      CONFIGURE_GROUP,
+    ],
+  },
+  {
+    id: 'weldments',
+    label: 'Weldments',
+    groups: [
+      SKETCH_GROUP,
+      whole('Create', ['weld.frame-member', 'weld.weld', 'weld.end-cap', 'weld.plate', 'weld.endplate', 'weld.gusset']),
+      whole('Modify', ['weld.rotate-member', 'weld.trim-extend']),
+      CONFIGURE_GROUP,
     ],
   },
 ]
@@ -121,35 +328,102 @@ export const SKETCH_TAB: RibbonTab = {
   contextual: true,
   groups: [
     {
-      label: 'Draw',
-      shown: ['sketch.draw.line', 'sketch.draw.rectangle', 'sketch.draw.circle', 'sketch.draw.arc3'],
+      label: 'Create',
+      shown: ['sketch.draw.line', 'sketch.draw.rectangle', 'sketch.draw.circle', 'sketch.draw.arc3', 'sketch.draw.xline', 'sketch.draw.slot', 'sketch.draw.polygon', 'sketch.draw.spline'],
       menu: [
-        { title: 'Lines', ids: ['sketch.draw.line', 'sketch.draw.centerline', 'sketch.draw.spline'] },
-        { title: 'Shapes', ids: ['sketch.draw.rectangle', 'sketch.draw.center-rectangle', 'sketch.draw.circle', 'sketch.draw.polygon', 'sketch.draw.slot'] },
-        { title: 'Arcs', ids: ['sketch.draw.arc3', 'sketch.draw.arc-center'] },
-        { title: 'Points', ids: ['sketch.draw.point'] },
+        {
+          title: 'Construction lines',
+          ids: [
+            'sketch.draw.xline',
+            'sketch.draw.xline-horizontal',
+            'sketch.draw.xline-vertical',
+            'sketch.draw.xline-angle',
+            'sketch.draw.xline-parallel',
+            'sketch.draw.xline-perpendicular',
+            'sketch.draw.xline-tangent-point',
+            'sketch.draw.xline-tangent-curve',
+            'sketch.draw.xline-common-tangent',
+            'sketch.draw.xline-bisector',
+          ],
+        },
+        { title: 'Line', ids: ['sketch.draw.line', 'sketch.draw.midpoint-line', 'sketch.draw.centerline'] },
+        {
+          title: 'Rectangle',
+          ids: ['sketch.draw.rectangle', 'sketch.draw.rectangle-3pt', 'sketch.draw.center-rectangle', 'sketch.draw.rectangle-edge-centre', 'sketch.draw.rounded-rectangle'],
+        },
+        { title: 'Circle', ids: ['sketch.draw.circle', 'sketch.draw.circle-2pt', 'sketch.draw.circle-3pt', 'sketch.draw.circle-2tan', 'sketch.draw.circle-3tan'] },
+        { title: 'Arc', ids: ['sketch.draw.arc3', 'sketch.draw.arc-center', 'sketch.draw.arc-tangent'] },
+        { title: 'Slot', ids: ['sketch.draw.slot', 'sketch.draw.slot-overall', 'sketch.draw.slot-centre', 'sketch.draw.slot-arc3', 'sketch.draw.slot-arc-centre'] },
+        { title: 'Polygon', ids: ['sketch.draw.polygon', 'sketch.draw.polygon-circumscribed', 'sketch.draw.polygon-edge'] },
+        { title: 'Spline', ids: ['sketch.draw.spline-fit', 'sketch.draw.spline', 'sketch.draw.spline-degree5'] },
+        {
+          title: 'More',
+          ids: [
+            'sketch.draw.infinite-line',
+            'sketch.draw.point',
+            'sketch.draw.ellipse',
+            'sketch.draw.conic',
+            'sketch.draw.text',
+            'sketch.draw.crosshairs',
+            'sketch.draw.divide-curve',
+            'sketch.draw.equation-curve',
+          ],
+        },
       ],
-    },
-    {
-      label: 'Constrain',
-      shown: ['sketch.dimension'],
-      menu: [{ ids: ['sketch.dimension'] }, { title: 'Relations', ids: [...CONSTRAINTS, 'sketch.fix'] }],
     },
     {
       label: 'Modify',
-      shown: ['sketch.modify.trim', 'sketch.offset', 'sketch.modify.fillet'],
+      shown: ['sketch.modify.trim', 'sketch.offset', 'sketch.modify.fillet', 'sketch.modify.extend', 'sketch.modify.chamfer', 'sketch.modify.break', 'sketch.modify.move', 'sketch.modify.transform'],
       menu: [
-        { ids: ['sketch.modify.trim', 'sketch.modify.extend', 'sketch.offset'] },
-        { title: 'Corners', ids: ['sketch.modify.fillet', 'sketch.modify.chamfer'] },
-        { title: 'Copy', ids: ['sketch.modify.mirror', 'sketch.modify.circular-pattern', 'sketch.linear-pattern'] },
+        { ids: ['sketch.modify.trim', 'sketch.modify.extend', 'sketch.modify.break', 'sketch.offset', 'sketch.modify.merge-lines', 'sketch.modify.blend-curve'] },
+        { title: 'Corners', ids: ['sketch.modify.fillet', 'sketch.modify.chamfer', 'sketch.modify.chamfer-angle', 'sketch.modify.chamfer-two'] },
+        { title: 'Move', ids: ['sketch.modify.move', 'sketch.modify.transform', 'sketch.modify.scale', 'sketch.modify.clipboard', 'sketch.modify.group'] },
+      ],
+    },
+    whole('Pattern', ['sketch.modify.mirror', 'sketch.modify.circular-pattern', 'sketch.linear-pattern']),
+    {
+      label: 'Constrain',
+      shown: [
+        'sketch.dimension',
+        'sketch.constrain.horizontal',
+        'sketch.constrain.vertical',
+        'sketch.constrain.coincident',
+        'sketch.constrain.tangent',
+        'sketch.constrain.equal',
+        'sketch.constrain.parallel',
+        'sketch.constrain.perpendicular',
+      ],
+      menu: [
+        { ids: ['sketch.dimension'] },
+        { title: 'Relations', ids: [...CONSTRAINTS, 'sketch.constrain.collinear', 'sketch.constrain.curvature', 'sketch.constrain.polygon', 'sketch.fix'] },
+        { title: 'Automatic', ids: ['sketch.constrain.auto', 'sketch.constrain.auto-datum', 'sketch.constrain.constrainer'] },
+        { ids: ['sketch.modify.group'] },
       ],
     },
     {
-      label: 'Edit',
-      shown: ['sketch.construction'],
-      menu: [{ ids: ['sketch.select', 'sketch.construction', 'sketch.delete', 'sketch.undo'] }],
+      label: 'Reference',
+      shown: ['sketch.ref.project', 'sketch.ref.intersect', 'sketch.ref.include-3d', 'sketch.ref.intersection-curve', 'insert.dxf'],
+      menu: [
+        {
+          title: 'From the part',
+          ids: [
+            'sketch.ref.project',
+            'sketch.ref.intersect',
+            'sketch.ref.include-3d',
+            'sketch.ref.project-surface',
+            'sketch.ref.intersection-curve',
+            'sketch.ref.spun-profile',
+            'sketch.ref.isoparametric',
+            'sketch.ref.mesh-section',
+          ],
+        },
+        { title: 'From a file', ids: ['insert.dxf', 'insert.svg', 'insert.airfoil', 'insert.canvas'] },
+      ],
     },
-    { label: 'Exit', shown: ['sketch.finish', 'sketch.cancel'], menu: [{ ids: ['sketch.finish', 'sketch.cancel'] }] },
+    whole('Inspect', ['sketch.report']),
+    CONFIGURE_GROUP,
+    whole('Edit', ['sketch.select', 'sketch.construction', 'sketch.delete', 'sketch.undo']),
+    { label: 'Exit', shown: ['sketch.finish', 'sketch.cancel'], menu: [{ ids: ['sketch.finish', 'sketch.cancel', 'sketch.finish-auto'] }] },
   ],
 }
 
@@ -168,26 +442,132 @@ export function groupCommands(group: RibbonGroup): CommandId[] {
  *  button (its tooltip and the menus keep the full one). */
 export const RIBBON_LABEL: Partial<Record<CommandId, string>> = {
   'sketch.new': 'New sketch',
-  'pattern.circular': 'Pattern',
+  'model.press-pull': 'Press pull',
+  'pattern.linear': 'Linear',
+  'pattern.circular': 'Circular',
+  'pattern.path': 'On path',
+  'manage.parameters': 'Parameters',
+  'manage.config-table': 'Config table',
+  'construct.offset-plane': 'Offset',
+  'construct.angle-plane': 'At angle',
+  'construct.axis-edge': 'Edge axis',
+  'construct.point-vertex': 'At vertex',
+  'surface.extrude': 'Extrude',
+  'surface.revolve': 'Revolve',
+  'surface.sweep': 'Sweep',
+  'surface.loft': 'Loft',
+  'surface.boundary': 'Boundary',
+  'surface.offset': 'Offset',
+  'surface.trim': 'Trim',
+  'surface.extend': 'Extend',
+  'surface.reverse-normal': 'Reverse',
+  'surface.match': 'Match',
+  'surface.weld-forms': 'Weld forms',
+  'surface.reduce-mesh': 'Reduce',
+  'surface.convert-mesh': 'Convert',
+  'file.import-step': 'STEP',
+  'file.export.stl': 'Save as mesh',
+  'insert.mesh': 'Mesh',
+  'insert.point-cloud': 'Point cloud',
+  'insert.design': 'Design',
+  'insert.pcb': 'PCB',
+  'insert.dxf': 'DXF',
+  'insert.svg': 'SVG',
+  'insert.airfoil': 'Airfoil',
+  'insert.fastener': 'Fastener',
+  'insert.standard-parts': 'Parts',
+  'insert.part-size': 'Part size',
+  'insert.gear': 'Gear',
+  'insert.pulley': 'Pulley',
+  'insert.part': 'Part',
+  'insert.update-links': 'Update',
   'inspect.measure': 'Measure',
   'inspect.section': 'Section',
   'inspect.mass': 'Mass',
   'inspect.distance': 'Distance',
+  'inspect.dimensions': 'Dimensions',
   'inspect.interference': 'Interference',
-  'view.isometric': 'Iso',
+  'inspect.draft-analysis': 'Draft',
+  'inspect.access': 'Access',
+  'inspect.check-contact': 'Contact',
+  'inspect.overhang': 'Overhang',
+  'inspect.thickness': 'Thickness',
+  'inspect.compare': 'Compare',
+  'inspect.bom': 'BOM',
+  'inspect.curvature-map': 'Curvature',
+  'inspect.curvature-comb': 'Comb',
+  'inspect.min-radius': 'Min radius',
+  'inspect.continuity': 'Continuity',
+  'inspect.play-history': 'Play',
+  'inspect.dependents': 'Dependents',
+  'annotate.plane': 'Plane',
+  'annotate.dimension': 'Dimension',
+  'annotate.gdt': 'GD&T',
+  'annotate.datum': 'Datum',
+  'manage.parameter-graph': 'Graph',
+  'manage.move-parameter': 'Move',
+  'manage.import-parameters': 'Import',
+  'manage.export-parameters': 'Export',
+  'manage.config-rules': 'Rules',
+  'manage.config-preview': 'Preview',
+  'manage.material': 'Material',
+  'manage.validate-material': 'Validate',
+  'manage.local-library': 'Library',
+  'manage.export-library': 'Export library',
+  'manage.apply-library': 'Apply entry',
+  'manage.sheet-rules': 'Sheet metal',
+  'manage.plastic-rules': 'Plastic',
+  'manage.assign-plastic': 'Assign',
+  'manage.restore-checkpoint': 'Restore',
+  'view.restore-named': 'Restore view',
+  'view.save-named': 'Save view',
+  'view.fit': 'Fit',
+  'view.isometric': 'Home',
+  'view.orbit': 'Orbit',
   'view.front': 'Front',
-  'view.top': 'Top',
+  'view.back': 'Back',
+  'view.left': 'Left',
   'view.right': 'Right',
+  'view.top': 'Top',
+  'view.bottom': 'Bottom',
   'view.focus': 'Frame',
+  'view.visual-style': 'Style',
   'view.grid': 'Grid',
+  'view.ground-shadow': 'Shadow',
   'pick.part': 'Part',
   'pick.face': 'Face',
   'pick.edge': 'Edge',
+  'pick.vertex': 'Vertex',
+  'view.box-select': 'Box',
+  'view.lasso-select': 'Lasso',
+  'sheet.path-flange': 'Path',
+  'sheet.convert': 'Convert',
+  'sheet.corner-join': 'Corner',
+  'sheet.export-dxf': 'DXF',
+  'weld.frame-member': 'Member',
+  'weld.plate': 'Plate',
+  'weld.endplate': 'Endplate',
+  'weld.rotate-member': 'Rotate',
   'sketch.draw.arc3': 'Arc',
+  'sketch.draw.xline': 'X-lines',
   'sketch.dimension': 'Dimension',
   'sketch.offset': 'Offset',
   'sketch.modify.fillet': 'Fillet',
+  'sketch.modify.chamfer': 'Chamfer',
+  'sketch.modify.mirror': 'Mirror',
+  'sketch.modify.circular-pattern': 'Circular',
+  'sketch.linear-pattern': 'Linear',
+  'sketch.modify.move': 'Move',
+  'sketch.constrain.horizontal': 'Horizontal',
+  'sketch.constrain.vertical': 'Vertical',
+  'sketch.constrain.perpendicular': 'Perpendicular',
+  'sketch.ref.include-3d': 'Include 3D',
+  'sketch.ref.intersection-curve': 'Section',
+  'sketch.report': 'Report',
+  'sketch.select': 'Select',
   'sketch.construction': 'Construction',
+  'sketch.delete': 'Delete',
+  'sketch.undo': 'Undo',
   'sketch.finish': 'Finish',
   'sketch.cancel': 'Cancel',
 }

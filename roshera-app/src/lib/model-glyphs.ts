@@ -16,38 +16,38 @@
  * carry the icon's own key, so many icons can share one page.
  */
 
-type V3 = readonly [number, number, number]
-interface Palette {
+export type V3 = readonly [number, number, number]
+export interface Palette {
   top: string
   front: string
   right: string
   edge: string
 }
 
-const BLUE: Palette = { top: '#c7d8fd', front: '#82a6f3', right: '#4a78e0', edge: '#1e3a8a' }
-const AMBER: Palette = { top: '#fde68a', front: '#f8b43c', right: '#d97706', edge: '#92400e' }
-const RED: Palette = { top: '#fecaca', front: '#f87171', right: '#dc2626', edge: '#991b1b' }
-const DARK = 'currentColor' // the text colour, so it shows on light and dark
+export const BLUE: Palette = { top: '#c7d8fd', front: '#82a6f3', right: '#4a78e0', edge: '#1e3a8a' }
+export const AMBER: Palette = { top: '#fde68a', front: '#f8b43c', right: '#d97706', edge: '#92400e' }
+export const RED: Palette = { top: '#fecaca', front: '#f87171', right: '#dc2626', edge: '#991b1b' }
+export const DARK = 'currentColor' // the text colour, so it shows on light and dark
 
 // A cube 12 units on a side, with its corner at the origin, fills the square.
-const P = ([x, y, z]: V3): [number, number] => [3.5 + (x + y) * 0.7071, 16.9 + (x - y - 2 * z) * 0.4082]
-const f = (n: number) => Math.round(n * 100) / 100
-const pts = (ps: readonly V3[]) =>
+export const P = ([x, y, z]: V3): [number, number] => [3.5 + (x + y) * 0.7071, 16.9 + (x - y - 2 * z) * 0.4082]
+export const f = (n: number) => Math.round(n * 100) / 100
+export const pts = (ps: readonly V3[]) =>
   ps
     .map(P)
     .map(([a, b]) => `${f(a)},${f(b)}`)
     .join(' ')
-const poly = (ps: readonly V3[], fill: string, edge: string, extra = '') =>
+export const poly = (ps: readonly V3[], fill: string, edge: string, extra = '') =>
   `<polygon points="${pts(ps)}" fill="${fill}" stroke="${edge}" stroke-width="0.8" stroke-linejoin="round" ${extra}/>`
-const seg = (a: V3, b: V3, c: string, w = 1.4, extra = '') => {
+export const seg = (a: V3, b: V3, c: string, w = 1.4, extra = '') => {
   const [x1, y1] = P(a)
   const [x2, y2] = P(b)
   return `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${c}" stroke-width="${w}" stroke-linecap="round" ${extra}/>`
 }
-const dashed = 'stroke-dasharray="1.6 1.2"'
+export const dashed = 'stroke-dasharray="1.6 1.2"'
 
 /** A box from corner `o`, sides `a` (x), `b` (y), `c` (z): its three faces. */
-function box(o: V3, a: number, b: number, c: number, pal: Palette = BLUE, extra = ''): string {
+export function box(o: V3, a: number, b: number, c: number, pal: Palette = BLUE, extra = ''): string {
   const [x0, y0, z0] = o
   const [x1, y1, z1] = [x0 + a, y0 + b, z0 + c]
   return (
@@ -58,13 +58,13 @@ function box(o: V3, a: number, b: number, c: number, pal: Palette = BLUE, extra 
 }
 
 /** A box's outline only, dashed: a reference shape. */
-function ghostBox(o: V3, a: number, b: number, c: number, color = '#64748b'): string {
+export function ghostBox(o: V3, a: number, b: number, c: number, color = '#64748b'): string {
   return box(o, a, b, c, { top: 'none', front: 'none', right: 'none', edge: color }, dashed)
 }
 
 /** An upright cylinder: centre of its base `(cx, cy, z0)`. The side is shaded
  *  across, light on the left, by a gradient named after `id`. */
-function cylinder(id: string, cx: number, cy: number, z0: number, r: number, h: number, pal: Palette = BLUE): string {
+export function cylinder(id: string, cx: number, cy: number, z0: number, r: number, h: number, pal: Palette = BLUE): string {
   const [bx, by] = P([cx, cy, z0])
   const [tx, ty] = P([cx, cy, z0 + h])
   const rx = r * 1.0
@@ -78,13 +78,13 @@ function cylinder(id: string, cx: number, cy: number, z0: number, r: number, h: 
 }
 
 /** A flat ellipse on a horizontal plane (a hole's mouth, a circle drawn). */
-function disc(cx: number, cy: number, z: number, r: number, fill: string, stroke: string, extra = ''): string {
+export function disc(cx: number, cy: number, z: number, r: number, fill: string, stroke: string, extra = ''): string {
   const [x, y] = P([cx, cy, z])
   return `<ellipse cx="${f(x)}" cy="${f(y)}" rx="${f(r)}" ry="${f(r * 0.577)}" fill="${fill}" stroke="${stroke}" stroke-width="0.8" ${extra}/>`
 }
 
 /** A straight arrow on screen from `a` to `b` (both model points). */
-function arrow(a: V3, b: V3, c: string, w = 1.5): string {
+export function arrow(a: V3, b: V3, c: string, w = 1.5): string {
   const [x1, y1] = P(a)
   const [x2, y2] = P(b)
   const ang = Math.atan2(y2 - y1, x2 - x1)
@@ -97,7 +97,7 @@ function arrow(a: V3, b: V3, c: string, w = 1.5): string {
 }
 
 /** A box whose top-front edge is rounded (`round`) or cut flat (`cut`). */
-function edgeBox(kind: 'round' | 'cut' | 'taper', feature: Palette = AMBER): string {
+export function edgeBox(kind: 'round' | 'cut' | 'taper', feature: Palette = AMBER): string {
   const [x0, y0, z0, x1, y1, z1] = [0, 0, 0, 12, 12, 9]
   const r = 5
   // The edge's profile, from the top face down to the front face, at x.
@@ -127,7 +127,7 @@ function edgeBox(kind: 'round' | 'cut' | 'taper', feature: Palette = AMBER): str
 
 /** A cube with one face, edge or corner lit amber: the view cube's language
  *  for views and picks. */
-function litCube(lit: 'top' | 'front' | 'right' | 'corner' | 'edge' | 'vertex' | 'all' | 'face'): string {
+export function litCube(lit: 'top' | 'front' | 'right' | 'corner' | 'edge' | 'vertex' | 'all' | 'face'): string {
   const s = 11
   const o: V3 = [0.5, 0.5, 0.5]
   const pal = (face: 'top' | 'front' | 'right'): string => {

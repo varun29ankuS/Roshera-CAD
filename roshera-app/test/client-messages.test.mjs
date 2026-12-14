@@ -141,10 +141,22 @@ test('a server Error frame is shown to the user, not only logged', () => {
   assert.match(block, /addLine\(/)
 })
 
-test('there is no scale tool: the kernel transform route carries no scale', () => {
+test('there is no scale tool: the kernel transform route carries no scale', async () => {
   assert.doesNotMatch(read('stores/scene-store.ts'), /export type TransformTool = [^\n]*'scale'/)
   assert.doesNotMatch(read('lib/shortcuts.ts'), /setActiveTool\('scale'\)/)
-  assert.doesNotMatch(read('lib/commands/catalog.ts'), /scale/, 'no command scales a part')
+  // No command scales a part. Since the ribbon shows every tool SolidCraft
+  // has (2026-12-14), Scale and Sketch scale are listed -- greyed, as tools
+  // not built yet, whose availability always refuses with the reason.
+  const { CATALOG, NOT_BUILT, NOT_YET } = await import('../src/lib/commands/catalog.ts')
+  const { availability } = await import('../src/lib/commands/core.ts')
+  const scaling = CATALOG.filter((c) => /scale/i.test(c.id) || /scale/i.test(c.label))
+  assert.deepEqual(scaling.map((c) => c.id).sort(), ['model.scale', 'sketch.modify.scale'])
+  for (const c of scaling) {
+    const why = NOT_BUILT.find(([id]) => id === c.id)?.[2]
+    assert.ok(why, `${c.id} is a tool not built yet`)
+    const at = { context: c.where[0], selectedParts: 2, parts: 2, facesPicked: 2, toolOpen: true, bench: null }
+    assert.equal(availability(c, at), NOT_YET[why], `${c.id} never runs`)
+  }
   assert.doesNotMatch(read('components/CommandPalette.tsx'), /\['scale',/)
   // The properties panel shows scale but cannot set it.
   const panel = read('components/panels/PropertiesPanel.tsx')

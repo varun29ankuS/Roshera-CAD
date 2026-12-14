@@ -13,7 +13,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CATALOG } from '../src/lib/commands/catalog.ts'
 import { COMMAND_ICONS } from '../src/lib/commands/icons.ts'
-import { PART_TABS, SKETCH_TAB, groupCommands, ribbonTabs } from '../src/lib/commands/ribbon.ts'
+import { PART_TABS, RIBBON_LABEL, SKETCH_TAB, groupCommands, ribbonTabs } from '../src/lib/commands/ribbon.ts'
 import { TOOL_ICON_NAMES, UI_ICON_NAMES } from '../src/components/ui/icon-manifest.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -28,7 +28,7 @@ test('every command has an icon from the rendered set, rendered at every size', 
       assert.match(read('components', 'sketch', 'sketch-icons.tsx'), new RegExp(`export const ${ref.sketch} =`), `${c.id}: ${ref.sketch}`)
       continue
     }
-    if ('flat' in ref || 'solid' in ref) continue // drawn glyphs: the next test
+    if ('flat' in ref || 'solid' in ref || 'glyph' in ref) continue // drawn glyphs: the next tests
     const [family, name, names] = 'tool' in ref ? ['tools', ref.tool, TOOL_ICON_NAMES] : ['ui', ref.ui, UI_ICON_NAMES]
     assert.ok(names.includes(name), `${c.id}: ${name} is in the set`)
     for (const px of [16, 24, 32, 48, 64]) {
@@ -42,18 +42,24 @@ test('the sketch tools draw flat and the part tools as small solids, each a glyp
   // arc"; "what about 3d icons? for modelling the solid"; "put the icons in".
   const { SKETCH_GLYPHS } = await import('../src/lib/sketch-glyphs.ts')
   const { MODEL_GLYPHS } = await import('../src/lib/model-glyphs.ts')
+  const { TOOL_GLYPHS } = await import('../src/lib/tool-glyphs.ts')
   for (const c of CATALOG.filter((c) => /^sketch\.(draw|modify|constrain)\./.test(c.id) || ['sketch.offset', 'sketch.linear-pattern', 'sketch.dimension', 'sketch.fix'].includes(c.id))) {
     const ref = COMMAND_ICONS[c.id]
-    assert.ok('flat' in ref, `${c.id} draws flat`)
-    assert.ok(SKETCH_GLYPHS[ref.flat]?.length > 0, `${c.id}: ${ref.flat} is drawn`)
+    // The bench's own tools draw from the sketch set; the tools added to
+    // make the Sketch tab whole draw from the tool set, in the same flat
+    // language (2026-12-14).
+    assert.ok('flat' in ref || 'glyph' in ref, `${c.id} draws flat`)
+    const drawn = 'flat' in ref ? SKETCH_GLYPHS[ref.flat] : TOOL_GLYPHS[ref.glyph]
+    assert.ok(drawn?.length > 0, `${c.id} is drawn`)
   }
   for (const id of ['model.extrude', 'create.box', 'model.fillet', 'model.chamfer', 'model.shell', 'boolean.union', 'boolean.subtract', 'pattern.mirror', 'inspect.section', 'pick.face']) {
     const ref = COMMAND_ICONS[id]
     assert.ok('solid' in ref, `${id} is a small solid`)
     assert.ok(MODEL_GLYPHS[ref.solid]?.length > 0, `${id}: drawn`)
   }
-  // Every tool on the Solid tab shows a solid.
-  for (const g of PART_TABS.find((t) => t.id === 'solid').groups) for (const id of g.shown) assert.ok('solid' in COMMAND_ICONS[id], `${id} on the Solid tab`)
+  // Every tool on the Solid tab is drawn by us (a small solid, or one of the
+  // tool glyphs added with the whole ribbon), never a rendered bitmap.
+  for (const g of PART_TABS.find((t) => t.id === 'solid').groups) for (const id of g.shown) assert.ok('solid' in COMMAND_ICONS[id] || 'glyph' in COMMAND_ICONS[id], `${id} on the Solid tab`)
 })
 
 const ALL_TABS = [...PART_TABS, SKETCH_TAB]
@@ -75,8 +81,9 @@ test("a group's buttons are a few of its menu's commands, and its menu lists eac
       const all = groupCommands(g)
       assert.equal(new Set(all).size, all.length, `${g.label}: a command listed twice`)
       for (const id of g.shown) assert.ok(all.includes(id), `${tab.label} > ${g.label}: button ${id} is in its menu`)
-      // Uncluttered: no group shows more than four buttons.
-      assert.ok(g.shown.length <= 4, `${tab.label} > ${g.label} shows ${g.shown.length} buttons`)
+      // Varun 2026-12-14, "the number of tools are too less right now": a
+      // group shows SolidCraft's buttons and its next most used, up to eight.
+      assert.ok(g.shown.length <= 8, `${tab.label} > ${g.label} shows ${g.shown.length} buttons`)
     }
   }
 })
@@ -93,10 +100,10 @@ test("every model tool and every sketch tool is on the ribbon somewhere", () => 
   }
 })
 
-test('the Solid tab is Sketch, Create, Modify, Combine, Arrange; a sketch has its own tab, ending in Exit', () => {
-  assert.deepEqual(PART_TABS[0].groups.map((g) => g.label), ['Sketch', 'Create', 'Modify', 'Combine', 'Arrange'])
+test("the Solid tab is SolidCraft's Model tab (with our Combine); a sketch has its own tab, ending in Exit", () => {
+  assert.deepEqual(PART_TABS[0].groups.map((g) => g.label), ['Sketch', 'Create', 'Modify', 'Combine', 'Arrange', 'Configure', 'Construct'])
   assert.deepEqual(ribbonTabs('sketch').map((t) => t.id), ['sketch'])
-  assert.deepEqual(ribbonTabs('part').map((t) => t.id), ['solid', 'inspect', 'view'])
+  assert.deepEqual(ribbonTabs('part').map((t) => t.id), ['solid', 'surface', 'insert', 'inspect', 'annotate', 'manage', 'view', 'sheet-metal', 'weldments'])
   const exit = SKETCH_TAB.groups.at(-1)
   assert.equal(exit.label, 'Exit')
   assert.deepEqual([...exit.shown], ['sketch.finish', 'sketch.cancel'])
@@ -141,3 +148,126 @@ test('a closed group menu builds no rows, and a button redraws only when its own
   assert.match(ribbon, /const ToolButton = memo\(function ToolButton\(\{ id, reason, pressed \}/, 'a button takes its answer, not the whole state')
 })
 
+
+// ── The whole product on the ribbon (Varun 2026-12-14: "put all the icons
+// in .. we can connect the icons slowly as we evolve ... this needs to be
+// comprehensive on the ui") ─────────────────────────────────────────────────
+
+test("the Part workspace has SolidCraft's tabs, in its order (its Assemble tab is our Assembly workspace)", () => {
+  assert.deepEqual(
+    PART_TABS.map((t) => t.label),
+    ['Solid', 'Surface', 'Insert', 'Inspect', 'Annotate', 'Manage', 'View', 'Sheet Metal', 'Weldments'],
+  )
+  const groups = (id) => PART_TABS.find((t) => t.id === id).groups.map((g) => g.label)
+  assert.deepEqual(groups('surface'), ['Sketch', 'Forms', 'Create', 'Edit', 'Mesh'])
+  assert.deepEqual(groups('insert'), ['Files', 'Images', '2D', 'Library', 'Links'])
+  assert.deepEqual(groups('inspect'), ['Measure', 'Section', 'Check', 'Surface quality', 'History'])
+  assert.deepEqual(groups('annotate'), ['Plane', 'Measure', 'GD&T', 'Notes', 'Markup'])
+  assert.deepEqual(groups('manage'), ['Parameters', 'Configurations', 'Materials', 'Rules', 'Design'])
+  assert.deepEqual(groups('sheet-metal'), ['Sketch', 'Create', 'Flat', 'Output', 'Rules', 'Configure'])
+  assert.deepEqual(groups('weldments'), ['Sketch', 'Create', 'Modify', 'Configure'])
+  assert.deepEqual(SKETCH_TAB.groups.map((g) => g.label), ['Create', 'Modify', 'Pattern', 'Constrain', 'Reference', 'Inspect', 'Configure', 'Edit', 'Exit'])
+})
+
+test('every command on every tab has an icon that is drawn', async () => {
+  const { SKETCH_GLYPHS } = await import('../src/lib/sketch-glyphs.ts')
+  const { MODEL_GLYPHS } = await import('../src/lib/model-glyphs.ts')
+  const { TOOL_GLYPHS } = await import('../src/lib/tool-glyphs.ts')
+  const sketchIcons = read('components', 'sketch', 'sketch-icons.tsx')
+  for (const tab of ALL_TABS) {
+    for (const g of tab.groups) {
+      for (const id of groupCommands(g)) {
+        const ref = COMMAND_ICONS[id]
+        const where = `${tab.label} > ${g.label}: ${id}`
+        assert.ok(ref, `${where} has an icon`)
+        if ('flat' in ref) assert.ok(SKETCH_GLYPHS[ref.flat]?.length > 0, where)
+        else if ('solid' in ref) assert.ok(MODEL_GLYPHS[ref.solid]?.length > 0, where)
+        else if ('glyph' in ref) assert.ok(TOOL_GLYPHS[ref.glyph]?.length > 0, where)
+        else if ('sketch' in ref) assert.match(sketchIcons, new RegExp(`export const ${ref.sketch} =`), where)
+        else assert.ok(('tool' in ref ? TOOL_ICON_NAMES : UI_ICON_NAMES).includes('tool' in ref ? ref.tool : ref.ui), where)
+      }
+    }
+  }
+})
+
+test('a tool glyph is its own drawing: SVG markup whose gradient and clip ids carry its key', async () => {
+  const { TOOL_GLYPHS } = await import('../src/lib/tool-glyphs.ts')
+  for (const [key, inner] of Object.entries(TOOL_GLYPHS)) {
+    assert.ok(inner.length > 40, `${key} is drawn`)
+    assert.doesNotMatch(inner, /NaN|undefined/, `${key} has no broken numbers`)
+    for (const [, gid] of inner.matchAll(/\bid="([^"]+)"/g)) assert.ok(gid.startsWith(key.replace(/\./g, '-') + '-'), `${key}: id ${gid}`)
+  }
+})
+
+test('every tool not built yet is greyed with one of the two plain reasons, wherever it applies', async () => {
+  const { NOT_BUILT, NOT_YET, ELSEWHERE } = await import('../src/lib/commands/catalog.ts')
+  const { availability } = await import('../src/lib/commands/core.ts')
+  assert.equal(NOT_YET.ready, 'Not in the app yet -- Roshera can already do this; its panel is coming')
+  assert.equal(NOT_YET.missing, 'Not in Roshera yet')
+  // A state where every built tool could run: the refusal is the tool's own.
+  const bench = { selected: 3, offers: [], onePoint: true, constraintSelected: true, undoable: 1, empty: false, busy: false }
+  const ready = (context) => ({ context, selectedParts: 2, parts: 3, facesPicked: 2, toolOpen: true, bench })
+  const onRibbon = new Set(ALL_TABS.flatMap((t) => t.groups.flatMap(groupCommands)))
+  for (const [id, , why] of NOT_BUILT) {
+    const entry = CATALOG.find((c) => c.id === id)
+    assert.ok(entry, `${id} is a command`)
+    for (const where of entry.where) assert.equal(availability(entry, ready(where)), NOT_YET[why], `${id} in ${where}`)
+    assert.ok(onRibbon.has(id), `${id} is on the ribbon`)
+  }
+  // A tool reached elsewhere says where, never one of the two reasons.
+  for (const [id, , place] of ELSEWHERE) {
+    const entry = CATALOG.find((c) => c.id === id)
+    for (const where of entry.where) assert.equal(availability(entry, ready(where)), place, `${id} in ${where}`)
+    assert.ok(!Object.values(NOT_YET).includes(place), id)
+    assert.ok(onRibbon.has(id), `${id} is on the ribbon`)
+  }
+  // ... and running one does nothing: the reason is shown before it would.
+  const app = read('lib', 'commands', 'app.ts')
+  assert.match(app, /\.\.\.\(Object\.fromEntries\(\[\.\.\.NOT_BUILT, \.\.\.ELSEWHERE\]\.map\(\(\[id\]\) => \[id, neverRuns\]\)\)/)
+  assert.match(app, /const neverRuns: Run = \(\) => undefined/)
+})
+
+test('no tab and no group is empty, and every SolidCraft face tool is on our face', () => {
+  for (const tab of ALL_TABS) {
+    assert.ok(tab.groups.length > 0, tab.label)
+    for (const g of tab.groups) assert.ok(g.shown.length > 0 && groupCommands(g).length >= g.shown.length, `${tab.label} > ${g.label}`)
+  }
+  // A short ribbon name is kept only for a button that is on a face.
+  const onFace = new Set(ALL_TABS.flatMap((t) => t.groups.flatMap((g) => g.shown)))
+  assert.deepEqual(Object.keys(RIBBON_LABEL).filter((id) => !onFace.has(id)), [])
+  // SolidCraft's buttons (catalog section 1.3), as our commands.
+  const face = (tab, group) => PART_TABS.find((t) => t.id === tab).groups.find((g) => g.label === group).shown
+  const sc = {
+    'solid/Create': ['model.extrude', 'model.revolve', 'model.hole'],
+    'solid/Modify': ['model.fillet', 'model.chamfer', 'model.shell', 'model.press-pull'],
+    'solid/Arrange': ['tool.move', 'pattern.mirror', 'pattern.linear'],
+    'solid/Configure': ['manage.parameters', 'manage.config-table'],
+    'solid/Construct': ['construct.plane', 'construct.axis', 'construct.point'],
+    'surface/Forms': ['surface.form', 'surface.form-pipe', 'surface.form-surface'],
+    'surface/Create': ['surface.extrude', 'surface.revolve', 'surface.sweep', 'surface.loft'],
+    'surface/Edit': ['surface.trim', 'surface.untrim', 'surface.extend', 'surface.stitch'],
+    'surface/Mesh': ['surface.reduce-mesh', 'surface.convert-mesh'],
+    'insert/Files': ['file.import-step', 'insert.mesh', 'insert.point-cloud'],
+    'insert/Library': ['insert.fastener', 'insert.standard-parts', 'insert.part-size'],
+    'inspect/Measure': ['inspect.measure', 'annotate.note', 'inspect.mass'],
+    'inspect/Check': ['inspect.interference', 'inspect.draft-analysis', 'inspect.access', 'inspect.check-contact'],
+    'inspect/Surface quality': ['inspect.zebra', 'inspect.curvature-map', 'inspect.curvature-comb', 'inspect.isocurve'],
+    'inspect/History': ['inspect.play-history', 'inspect.dependents', 'inspect.design'],
+    'manage/Materials': ['manage.material', 'manage.appearance'],
+    'manage/Design': ['manage.units', 'manage.compute-all'],
+    'view/Views': ['view.restore-named', 'view.save-named'],
+    'sheet-metal/Create': ['sheet.flange', 'sheet.path-flange', 'sheet.hem', 'sheet.fold'],
+    'sheet-metal/Flat': ['sheet.unfold', 'sheet.refold', 'sheet.flat-pattern'],
+    'weldments/Create': ['weld.frame-member', 'weld.weld', 'weld.end-cap', 'weld.plate'],
+  }
+  for (const [where, ids] of Object.entries(sc)) {
+    const [tab, group] = where.split('/')
+    for (const id of ids) assert.ok(face(tab, group).includes(id), `${where}: ${id} on the face`)
+  }
+  const sketchFace = (group) => SKETCH_TAB.groups.find((g) => g.label === group).shown
+  for (const id of ['sketch.draw.line', 'sketch.draw.rectangle', 'sketch.draw.circle', 'sketch.draw.arc3', 'sketch.draw.xline']) assert.ok(sketchFace('Create').includes(id), id)
+  for (const id of ['sketch.modify.trim', 'sketch.offset', 'sketch.modify.fillet']) assert.ok(sketchFace('Modify').includes(id), id)
+  for (const id of ['sketch.dimension', 'sketch.constrain.horizontal', 'sketch.constrain.coincident', 'sketch.constrain.tangent', 'sketch.constrain.equal', 'sketch.constrain.parallel', 'sketch.constrain.perpendicular']) {
+    assert.ok(sketchFace('Constrain').includes(id), id)
+  }
+})

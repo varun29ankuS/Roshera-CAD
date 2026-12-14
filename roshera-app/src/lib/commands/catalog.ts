@@ -124,6 +124,338 @@ export const SKETCH_CONSTRAINTS = [
 
 export type SketchConstraint = (typeof SKETCH_CONSTRAINTS)[number][0]
 
+/** Why a tool on the ribbon cannot run yet. Varun 2026-12-14: "put all the
+ *  icons in .. we can connect the icons slowly as we evolve ... this needs to
+ *  be comprehensive on the ui". Every tool SolidCraft offers is on our ribbon
+ *  (`.scratch-solidcraft/parity-per-screen.md`); one we cannot run is greyed
+ *  with one of these, never a button that does nothing or fakes a result.
+ *  `ready`: the server or an agent tool already does it, the app has no
+ *  panel for it (◐ in the parity map); `missing`: Roshera cannot do it (✗). */
+export const NOT_YET = {
+  ready: 'Not in the app yet -- Roshera can already do this; its panel is coming',
+  missing: 'Not in Roshera yet',
+} as const
+
+export type NotYet = keyof typeof NOT_YET
+
+/** Where a ribbon-only tool applies: the Part tabs, the Sketch tab, or both
+ *  (Insert DXF and Change parameters are on both, as in SolidCraft). */
+type On = 'part' | 'sketch' | 'both'
+
+/** The tools on the ribbon that the app cannot run yet: [id, label, why, on].
+ *  Each is on the ribbon in SolidCraft's place (`./ribbon.ts`) with its own
+ *  icon (`lib/tool-glyphs`); connecting one means giving it a run and an
+ *  availability rule of its own, and moving it out of this list. */
+export const NOT_BUILT = [
+  // Solid › Sketch: 3D sketches (the sketch solver is 2D only).
+  ['sketch3d.new', '3D sketch', 'missing', 'part'],
+  ['sketch3d.line', '3D line', 'missing', 'part'],
+  ['sketch3d.arc', '3D arc', 'missing', 'part'],
+  ['sketch3d.spline', '3D spline', 'missing', 'part'],
+  ['sketch3d.control-spline', '3D control point spline', 'missing', 'part'],
+  ['sketch3d.blend', '3D blend curve', 'missing', 'part'],
+  ['sketch3d.point', '3D point', 'missing', 'part'],
+  // Solid › Create
+  ['model.hole', 'Hole', 'ready', 'part'],
+  ['model.sweep', 'Sweep', 'ready', 'part'],
+  ['model.loft', 'Loft', 'ready', 'part'],
+  ['model.pipe', 'Pipe', 'ready', 'part'],
+  ['model.coil', 'Coil', 'ready', 'part'],
+  ['model.thread', 'Thread', 'missing', 'part'],
+  ['create.wedge', 'Wedge', 'missing', 'part'],
+  ['model.bounding-solid', 'Bounding solid', 'ready', 'part'],
+  ['model.boundary-fill', 'Boundary fill', 'missing', 'part'],
+  ['model.cell-grid', 'Cell grid', 'missing', 'part'],
+  ['model.rib', 'Rib', 'missing', 'part'],
+  ['model.web', 'Web', 'missing', 'part'],
+  ['model.emboss', 'Emboss', 'missing', 'part'],
+  ['model.dome', 'Dome', 'missing', 'part'],
+  ['model.boss', 'Boss', 'missing', 'part'],
+  ['model.lip', 'Lip', 'missing', 'part'],
+  ['model.snap-fit', 'Snap fit', 'missing', 'part'],
+  ['model.rest', 'Rest', 'missing', 'part'],
+  ['model.shaft-spline', 'Shaft spline', 'missing', 'part'],
+  // Solid › Modify
+  ['model.vertex-chamfer', 'Vertex chamfer', 'missing', 'part'],
+  ['model.draft', 'Draft', 'ready', 'part'],
+  ['model.offset-face', 'Offset face', 'ready', 'part'],
+  ['model.transform-face', 'Transform face', 'ready', 'part'],
+  ['model.replace-face', 'Replace face', 'missing', 'part'],
+  ['model.split-face', 'Split face', 'ready', 'part'],
+  ['model.delete-face', 'Delete face', 'ready', 'part'],
+  ['model.split-body', 'Split body', 'missing', 'part'],
+  ['model.scale', 'Scale', 'ready', 'part'],
+  ['model.finger-joint', 'Finger joint', 'missing', 'part'],
+  ['model.dogbone', 'Dogbone', 'missing', 'part'],
+  ['model.tab-slot', 'Tab and slot', 'missing', 'part'],
+  ['sheet.convert', 'Convert to sheet metal', 'missing', 'part'],
+  // Solid › Arrange
+  ['model.align', 'Align', 'missing', 'part'],
+  ['model.align-scan', 'Align scan', 'missing', 'part'],
+  ['pattern.path', 'Pattern on path', 'ready', 'part'],
+  // Configure (Solid, Sketch, Sheet Metal, Weldments): no configurations yet.
+  ['manage.config-table', 'Configuration table', 'missing', 'both'],
+  ['manage.configure', 'Configure', 'missing', 'both'],
+  // Solid › Construct: planes, axes and points made from picks.
+  ['construct.offset-plane', 'Offset plane', 'ready', 'part'],
+  ['construct.angle-plane', 'Plane at angle', 'ready', 'part'],
+  ['construct.midplane', 'Midplane', 'ready', 'part'],
+  ['construct.plane-two-edges', 'Plane through two edges', 'missing', 'part'],
+  ['construct.plane-axis-point', 'Plane through axis and point', 'missing', 'part'],
+  ['construct.plane-three-points', 'Plane through three points', 'ready', 'part'],
+  ['construct.tangent-plane', 'Tangent plane', 'missing', 'part'],
+  ['construct.plane-along-path', 'Plane along path', 'missing', 'part'],
+  ['construct.perpendicular-plane', 'Perpendicular plane', 'missing', 'part'],
+  ['construct.plane-point-line', 'Plane through point, square to line', 'missing', 'part'],
+  ['construct.axis-cylinder', 'Axis through cylinder, cone or torus', 'missing', 'part'],
+  ['construct.axis-normal', 'Axis perpendicular to face', 'ready', 'part'],
+  ['construct.axis-two-planes', 'Axis through two planes', 'missing', 'part'],
+  ['construct.axis-two-points', 'Axis through two points', 'ready', 'part'],
+  ['construct.axis-edge', 'Axis through edge', 'ready', 'part'],
+  ['construct.point-vertex', 'Point at vertex', 'ready', 'part'],
+  ['construct.point-two-edges', 'Point through two edges', 'missing', 'part'],
+  ['construct.point-three-planes', 'Point through three planes', 'missing', 'part'],
+  ['construct.point-centre', 'Point at centre of circle or sphere', 'missing', 'part'],
+  ['construct.point-edge-plane', 'Point at edge and plane', 'missing', 'part'],
+  ['construct.point-along-path', 'Point along path', 'ready', 'part'],
+  ['construct.point-average', 'Point at average of points', 'missing', 'part'],
+  // Surface
+  ['surface.form', 'Form', 'missing', 'part'],
+  ['surface.form-pipe', 'Form pipe', 'missing', 'part'],
+  ['surface.form-surface', 'Form surface', 'missing', 'part'],
+  ['surface.weld-forms', 'Weld refined forms', 'missing', 'part'],
+  ['surface.import-blender', 'Import Blender forms', 'missing', 'part'],
+  ['surface.export-blender', 'Export Blender forms', 'missing', 'part'],
+  ['surface.extrude', 'Surface extrude', 'missing', 'part'],
+  ['surface.revolve', 'Surface revolve', 'missing', 'part'],
+  ['surface.sweep', 'Surface sweep', 'missing', 'part'],
+  ['surface.loft', 'Surface loft', 'missing', 'part'],
+  ['surface.thicken', 'Thicken', 'missing', 'part'],
+  ['surface.boundary', 'Boundary surface', 'missing', 'part'],
+  ['surface.patch', 'Patch', 'ready', 'part'],
+  ['surface.offset', 'Offset surface', 'missing', 'part'],
+  ['surface.midsurface', 'Midsurface', 'missing', 'part'],
+  ['surface.ruled', 'Ruled surface', 'missing', 'part'],
+  ['surface.blend', 'Blend surface', 'missing', 'part'],
+  ['surface.trim', 'Trim surface', 'ready', 'part'],
+  ['surface.untrim', 'Untrim', 'missing', 'part'],
+  ['surface.extend', 'Extend surface', 'missing', 'part'],
+  ['surface.stitch', 'Stitch', 'ready', 'part'],
+  ['surface.unstitch', 'Unstitch', 'missing', 'part'],
+  ['surface.reverse-normal', 'Reverse normal', 'missing', 'part'],
+  ['surface.fair', 'Fair surface', 'missing', 'part'],
+  ['surface.fillet', 'Surface fillet', 'missing', 'part'],
+  ['surface.chamfer', 'Surface chamfer', 'missing', 'part'],
+  ['surface.match', 'Match surface', 'missing', 'part'],
+  ['surface.morph', 'Morph', 'missing', 'part'],
+  ['surface.reduce-mesh', 'Reduce mesh', 'missing', 'part'],
+  ['surface.convert-mesh', 'Convert mesh', 'missing', 'part'],
+  ['surface.section-stack', 'Section stack', 'missing', 'part'],
+  // Insert
+  ['insert.mesh', 'Insert mesh', 'ready', 'part'],
+  ['insert.point-cloud', 'Insert point cloud', 'missing', 'part'],
+  ['insert.design', 'Insert design', 'ready', 'part'],
+  ['insert.slicer', 'Send to slicer', 'missing', 'part'],
+  ['insert.app', 'Send to app', 'missing', 'part'],
+  ['insert.pcb', 'Insert PCB', 'missing', 'part'],
+  ['insert.canvas', 'Canvas', 'missing', 'both'],
+  ['insert.decal', 'Decal', 'missing', 'part'],
+  ['insert.edit-canvas', 'Edit canvas', 'missing', 'part'],
+  ['insert.dxf', 'Insert DXF', 'missing', 'both'],
+  ['insert.svg', 'Insert SVG', 'missing', 'both'],
+  ['insert.airfoil', 'Insert airfoil', 'missing', 'both'],
+  ['insert.fastener', 'Insert fastener', 'missing', 'part'],
+  ['insert.standard-parts', 'Standard parts', 'missing', 'part'],
+  ['insert.part-size', 'Change part size', 'missing', 'part'],
+  ['insert.gear', 'Insert gear', 'missing', 'part'],
+  ['insert.part', 'Insert part', 'missing', 'part'],
+  ['insert.edit-gear', 'Edit gear', 'missing', 'part'],
+  ['insert.pulley', 'Insert pulley', 'missing', 'part'],
+  ['insert.ordering-code', 'Insert part from ordering code', 'missing', 'part'],
+  ['insert.update-links', 'Update links', 'missing', 'part'],
+  ['insert.break-link', 'Break link', 'missing', 'part'],
+  // Inspect
+  ['annotate.note', 'Note', 'missing', 'part'],
+  ['inspect.compare', 'Compare bodies', 'ready', 'part'],
+  ['inspect.socket-reach', 'Socket reach', 'missing', 'part'],
+  ['inspect.bom', 'Bill of materials', 'missing', 'part'],
+  ['inspect.colours', 'Part colours', 'ready', 'part'],
+  ['inspect.surface-types', 'Surface types', 'ready', 'part'],
+  ['inspect.review', 'Review', 'missing', 'part'],
+  ['inspect.zebra', 'Zebra', 'missing', 'part'],
+  ['inspect.curvature-map', 'Curvature map', 'missing', 'part'],
+  ['inspect.curvature-comb', 'Curvature comb', 'missing', 'part'],
+  ['inspect.isocurve', 'Isocurve', 'missing', 'part'],
+  ['inspect.control-net', 'Control net', 'missing', 'part'],
+  ['inspect.min-radius', 'Minimum radius', 'ready', 'part'],
+  ['inspect.environment-map', 'Environment map', 'missing', 'part'],
+  ['inspect.continuity', 'Continuity analysis', 'ready', 'part'],
+  ['inspect.design', 'Inspect design', 'ready', 'part'],
+  // Annotate: notes and tolerances on the model itself
+  ['annotate.plane', 'Annotation plane', 'missing', 'part'],
+  ['annotate.dimension', '3D dimension', 'ready', 'part'],
+  ['annotate.gdt', 'GD&T frame', 'ready', 'part'],
+  ['annotate.datum', 'Datum feature', 'ready', 'part'],
+  ['annotate.brush', '3D brush', 'missing', 'part'],
+  // Manage
+  ['manage.parameter-graph', 'Parameter graph', 'ready', 'part'],
+  ['manage.move-parameter', 'Move parameter', 'missing', 'part'],
+  ['manage.import-parameters', 'Import parameters', 'missing', 'part'],
+  ['manage.export-parameters', 'Export parameters', 'missing', 'part'],
+  ['manage.config-rules', 'Configuration rules', 'missing', 'part'],
+  ['manage.config-preview', 'Preview configuration', 'missing', 'part'],
+  ['manage.appearance', 'Appearance', 'ready', 'part'],
+  ['manage.validate-material', 'Validate material data', 'missing', 'part'],
+  ['manage.local-library', 'Local library', 'missing', 'part'],
+  ['manage.export-library', 'Export design library', 'missing', 'part'],
+  ['manage.apply-library', 'Apply library entry', 'missing', 'part'],
+  ['manage.sheet-rules', 'Sheet metal rules', 'ready', 'part'],
+  ['manage.plastic-rules', 'Plastic rules', 'ready', 'part'],
+  ['manage.assign-plastic', 'Assign plastic rule', 'missing', 'part'],
+  // View
+  ['view.restore-named', 'Restore view', 'missing', 'part'],
+  ['view.save-named', 'Save view', 'missing', 'part'],
+  ['view.rename-named', 'Rename view', 'missing', 'part'],
+  ['view.delete-named', 'Delete view', 'missing', 'part'],
+  ['view.list-named', 'Named views', 'missing', 'part'],
+  ['view.navigation-tool', 'Navigation tool', 'missing', 'part'],
+  ['view.orbit', 'Continuous orbit', 'ready', 'part'],
+  ['view.ground-shadow', 'Ground shadow', 'missing', 'part'],
+  ['view.ribbon-tabs-only', 'Ribbon tabs only', 'missing', 'part'],
+  ['view.box-select', 'Box select', 'missing', 'part'],
+  ['view.lasso-select', 'Lasso select', 'missing', 'part'],
+  ['view.sketch-filters', 'Sketch pick filters', 'missing', 'part'],
+  // Sheet Metal
+  ['sheet.flange', 'Flange', 'missing', 'part'],
+  ['sheet.path-flange', 'Path flange', 'missing', 'part'],
+  ['sheet.hem', 'Hem', 'missing', 'part'],
+  ['sheet.fold', 'Fold', 'missing', 'part'],
+  ['sheet.tab', 'Tab', 'missing', 'part'],
+  ['sheet.perforate', 'Perforate', 'missing', 'part'],
+  ['sheet.press-in', 'Press-in hardware', 'missing', 'part'],
+  ['sheet.jog', 'Jog', 'missing', 'part'],
+  ['sheet.recognize', 'Recognize sheet metal', 'ready', 'part'],
+  ['sheet.unfold', 'Unfold', 'missing', 'part'],
+  ['sheet.refold', 'Refold', 'missing', 'part'],
+  ['sheet.flat-pattern', 'Flat pattern', 'missing', 'part'],
+  ['sheet.corner-join', 'Corner join', 'missing', 'part'],
+  ['sheet.export-dxf', 'Flat pattern as DXF', 'missing', 'part'],
+  ['sheet.bend-table', 'Bend table', 'missing', 'part'],
+  // Weldments
+  ['weld.frame-member', 'Frame member', 'missing', 'part'],
+  ['weld.weld', 'Weld', 'missing', 'part'],
+  ['weld.end-cap', 'End cap', 'missing', 'part'],
+  ['weld.plate', 'Mounting plate', 'missing', 'part'],
+  ['weld.endplate', 'Endplate connector', 'missing', 'part'],
+  ['weld.gusset', 'Gusset', 'missing', 'part'],
+  ['weld.rotate-member', 'Rotate member', 'missing', 'part'],
+  ['weld.trim-extend', 'Trim / extend', 'missing', 'part'],
+  // Sketch › Create: construction lines (the solver has infinite lines)
+  ['sketch.draw.xline', 'Construction line', 'ready', 'sketch'],
+  ['sketch.draw.xline-horizontal', 'Horizontal construction line', 'ready', 'sketch'],
+  ['sketch.draw.xline-vertical', 'Vertical construction line', 'ready', 'sketch'],
+  ['sketch.draw.xline-angle', 'Construction line at angle', 'ready', 'sketch'],
+  ['sketch.draw.xline-parallel', 'Parallel construction line', 'ready', 'sketch'],
+  ['sketch.draw.xline-perpendicular', 'Perpendicular construction line', 'ready', 'sketch'],
+  ['sketch.draw.xline-tangent-point', 'Tangent through a point', 'ready', 'sketch'],
+  ['sketch.draw.xline-tangent-curve', 'Tangent at a curve point', 'ready', 'sketch'],
+  ['sketch.draw.xline-common-tangent', 'Common tangent', 'ready', 'sketch'],
+  ['sketch.draw.xline-bisector', 'Angle bisector', 'ready', 'sketch'],
+  // Sketch › Create: the other shapes
+  ['sketch.draw.rectangle-3pt', '3-point rectangle', 'ready', 'sketch'],
+  ['sketch.draw.rounded-rectangle', 'Rounded rectangle', 'ready', 'sketch'],
+  ['sketch.draw.circle-2pt', '2-point circle', 'missing', 'sketch'],
+  ['sketch.draw.circle-3pt', '3-point circle', 'ready', 'sketch'],
+  ['sketch.draw.slot-overall', 'Overall slot', 'ready', 'sketch'],
+  ['sketch.draw.slot-centre', 'Centre point slot', 'ready', 'sketch'],
+  ['sketch.draw.slot-arc3', '3-point arc slot', 'missing', 'sketch'],
+  ['sketch.draw.slot-arc-centre', 'Centre point arc slot', 'missing', 'sketch'],
+  ['sketch.draw.polygon-circumscribed', 'Circumscribed polygon', 'ready', 'sketch'],
+  ['sketch.draw.polygon-edge', 'Edge polygon', 'ready', 'sketch'],
+  ['sketch.draw.spline-fit', 'Fit point spline', 'missing', 'sketch'],
+  ['sketch.draw.spline-degree5', 'Control point spline, degree 5', 'ready', 'sketch'],
+  ['sketch.draw.infinite-line', 'Infinite line', 'ready', 'sketch'],
+  ['sketch.draw.ellipse', 'Ellipse', 'ready', 'sketch'],
+  ['sketch.draw.conic', 'Conic curve', 'missing', 'sketch'],
+  ['sketch.draw.text', 'Text', 'missing', 'sketch'],
+  ['sketch.draw.crosshairs', 'Coordinate crosshairs', 'missing', 'sketch'],
+  ['sketch.draw.divide-curve', 'Divide curve', 'missing', 'sketch'],
+  ['sketch.draw.equation-curve', 'Equation curve', 'missing', 'sketch'],
+  // Sketch › Modify
+  ['sketch.modify.transform', 'Transform', 'missing', 'sketch'],
+  ['sketch.modify.clipboard', 'Copy, cut and paste', 'missing', 'sketch'],
+  ['sketch.modify.group', 'Make group', 'missing', 'sketch'],
+  ['sketch.modify.blend-curve', 'Blend curve', 'missing', 'sketch'],
+  ['sketch.modify.merge-lines', 'Merge lines', 'missing', 'sketch'],
+  ['sketch.modify.chamfer-angle', 'Chamfer: distance and angle', 'missing', 'sketch'],
+  ['sketch.modify.chamfer-two', 'Chamfer: two distances', 'missing', 'sketch'],
+  ['sketch.modify.break', 'Break', 'missing', 'sketch'],
+  ['sketch.modify.scale', 'Sketch scale', 'missing', 'sketch'],
+  ['sketch.modify.move', 'Move / copy', 'missing', 'sketch'],
+  // Sketch › Constrain
+  ['sketch.constrain.collinear', 'Collinear', 'ready', 'sketch'],
+  ['sketch.constrain.curvature', 'Curvature', 'ready', 'sketch'],
+  ['sketch.constrain.polygon', 'Polygon', 'missing', 'sketch'],
+  ['sketch.constrain.auto', 'AutoConstrain', 'ready', 'sketch'],
+  ['sketch.constrain.auto-datum', 'AutoConstrain from datum', 'missing', 'sketch'],
+  ['sketch.constrain.constrainer', 'Sketch constrainer', 'missing', 'sketch'],
+  // Sketch › Reference: geometry brought in from the part
+  ['sketch.ref.project', 'Project', 'missing', 'sketch'],
+  ['sketch.ref.intersect', 'Intersect', 'missing', 'sketch'],
+  ['sketch.ref.include-3d', 'Include 3D geometry', 'missing', 'sketch'],
+  ['sketch.ref.project-surface', 'Project to surface', 'ready', 'sketch'],
+  ['sketch.ref.intersection-curve', 'Intersection curve', 'ready', 'sketch'],
+  ['sketch.ref.spun-profile', 'Spun profile', 'ready', 'sketch'],
+  ['sketch.ref.isoparametric', 'Isoparametric curve', 'missing', 'sketch'],
+  ['sketch.ref.mesh-section', 'Fit curves to mesh section', 'missing', 'sketch'],
+  // Sketch › Exit
+  ['sketch.finish-auto', 'Finish with AutoConstrain', 'ready', 'sketch'],
+] as const satisfies readonly (readonly [string, string, NotYet, On])[]
+
+export type NotBuiltId = (typeof NOT_BUILT)[number][0]
+
+/** Tools a person already has, in a place the ribbon cannot open for them
+ *  (the History strip's step menu, the browser's Datums row, the top bar) or
+ *  as two steps: [id, label, where it is, on]. The ribbon lists them greyed
+ *  with that place as the reason, so the whole product shows in one place
+ *  without a button that pretends. */
+export const ELSEWHERE = [
+  ['model.edit-sketch', 'Edit sketch', "On the History strip: a sketch step's menu › Edit sketch", 'part'],
+  ['model.revolve', 'Revolve', 'Draw the profile in a sketch, then Finish › Revolve', 'part'],
+  ['model.delete-step', 'Delete step', "On the History strip: a step's menu › Remove this step and the ones after it", 'part'],
+  ['construct.plane', 'Plane', "In the browser: the Datums row's + (New datum) › Plane", 'part'],
+  ['construct.axis', 'Axis', "In the browser: the Datums row's + (New datum) › Axis", 'part'],
+  ['construct.point', 'Point', "In the browser: the Datums row's + (New datum) › Point", 'part'],
+  ['manage.parameters', 'Change parameters', 'Pick a step on the History strip: its sizes open under the browser', 'both'],
+  ['inspect.play-history', 'Play history', 'Drag along the History strip to see the part at each step', 'part'],
+  ['inspect.dependents', 'Feature dependents', 'On the History strip: open the map, which links each feature to what it feeds', 'part'],
+  ['manage.material', 'Physical material', "Set per study in the Simulate workspace, or in a drawing's title block", 'part'],
+  ['manage.units', 'Units', 'In the top bar: the units menu', 'part'],
+  ['manage.compute-all', 'Compute all', 'On the History strip: open the map › Rebuild & certify', 'part'],
+  ['manage.checkpoint', 'Checkpoint', "On the History strip: the ◈ checkpoint button", 'part'],
+  ['manage.restore-checkpoint', 'Restore checkpoint', "Pick the step on the History strip, then its menu › Remove the steps after this one", 'part'],
+  ['view.navigation-bar', 'Navigation bar', 'Always on screen in Roshera: the view bar under the model', 'part'],
+  ['view.browser', 'Browser', 'Always on screen in Roshera: fold it with its own header', 'part'],
+  ['view.history', 'History timeline', 'Always on screen in Roshera: the History strip', 'part'],
+  ['sketch.draw.midpoint-line', 'Midpoint line', 'Two steps: draw a Line, then add a Midpoint constraint', 'sketch'],
+  ['sketch.draw.rectangle-edge-centre', 'Edge centre rectangle', 'Two steps: draw a Rectangle, then a Midpoint constraint on its edge', 'sketch'],
+  ['sketch.draw.circle-2tan', '2-tangent circle', 'Two steps: draw a Circle, then a Tangent constraint to each line', 'sketch'],
+  ['sketch.draw.circle-3tan', '3-tangent circle', 'Two steps: draw a Circle, then a Tangent constraint to each of the three', 'sketch'],
+  ['sketch.draw.arc-tangent', 'Tangent arc', 'Two steps: draw an Arc, then add a Tangent constraint', 'sketch'],
+  ['sketch.report', 'Sketch report', 'The sketch bar shows how many degrees of freedom are left', 'sketch'],
+] as const satisfies readonly (readonly [string, string, string, On])[]
+
+export type ElsewhereId = (typeof ELSEWHERE)[number][0]
+
+/** The DFM workspace's checks, reached from the Inspect tab as SolidCraft
+ *  lists them: [id, label, what the workspace checks]. */
+export const DFM_CHECKS = [
+  ['inspect.draft-analysis', 'Draft analysis', 'draft'],
+  ['inspect.access', 'Access analysis', 'tool access'],
+  ['inspect.overhang', 'Overhang analysis', 'overhang'],
+  ['inspect.thickness', 'Thickness analysis', 'wall thickness'],
+] as const
+
 /** The primitives Create makes, with the size it makes them (mm). */
 export const PRIMITIVES = [
   ['box', 'Box'],
@@ -195,6 +527,12 @@ export type CommandId =
   | 'sketch.escape'
   | 'sketch.finish'
   | 'sketch.cancel'
+  | 'view.fit'
+  | 'view.visual-style'
+  | (typeof DFM_CHECKS)[number][0]
+  | 'inspect.check-contact'
+  | NotBuiltId
+  | ElsewhereId
 
 export interface CatalogEntry extends CommandDef<AppState> {
   id: CommandId
@@ -208,6 +546,7 @@ const twoOrMoreParts = (s: AppState) => (s.selectedParts < 2 ? 'Select two or mo
 const twoFaces = (s: AppState) => (s.facesPicked !== 2 ? 'Pick two faces (Face pick mode, 2; Shift-click the second)' : null)
 const PART: readonly Context[] = ['part']
 const SKETCH: readonly Context[] = ['sketch']
+const ON: Record<On, readonly Context[]> = { part: PART, sketch: SKETCH, both: [...PART, ...SKETCH] }
 const benchSelection = (what: string) => (s: AppState) => (!s.bench || s.bench.selected === 0 ? `Select ${what} first` : null)
 
 export const CATALOG: readonly CatalogEntry[] = [
@@ -321,6 +660,17 @@ export const CATALOG: readonly CatalogEntry[] = [
     available: (s) => (!s.bench ? 'No sketch is open' : s.bench.busy ? 'The sketch is still updating' : s.bench.empty ? 'Draw something first' : null),
   },
   { id: 'sketch.cancel', label: 'Cancel sketch', group: 'Sketch', where: SKETCH, keywords: ['discard', 'exit', 'close'] },
+
+  // Built: View and Inspect tools SolidCraft lists, run here by the view
+  // bar's own actions and the DFM and Assembly workspaces.
+  { id: 'view.fit', label: 'Fit all', group: 'View', where: SCENE, keywords: ['zoom', 'fit', 'home', 'all'], available: needsParts },
+  { id: 'view.visual-style', label: 'Visual style', group: 'View', where: SCENE, keywords: ['display', 'shaded', 'edges', 'sketch', 'style'] },
+  ...DFM_CHECKS.map(([id, label, what]): CatalogEntry => ({ id, label, group: 'Inspect', where: PART, keywords: ['dfm', 'manufacturing', 'check', what] })),
+  { id: 'inspect.check-contact', label: 'Check contact', group: 'Inspect', where: PART, keywords: ['clearance', 'contact', 'assembly', 'motion'] },
+
+  // The rest of the product, greyed with the reason (NOT_BUILT, ELSEWHERE).
+  ...NOT_BUILT.map(([id, label, why, on]): CatalogEntry => ({ id, label, group: 'Coming', where: ON[on], available: () => NOT_YET[why] })),
+  ...ELSEWHERE.map(([id, label, place, on]): CatalogEntry => ({ id, label, group: 'Elsewhere', where: ON[on], available: () => place })),
 ]
 
 /** A command's entry by id. */

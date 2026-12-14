@@ -14,6 +14,7 @@ import type { AppState, CommandId } from '@/lib/commands/catalog'
 import { COMMAND_ICONS, type IconRef } from '@/lib/commands/icons'
 import { SKETCH_GLYPHS } from '@/lib/sketch-glyphs'
 import { MODEL_GLYPHS } from '@/lib/model-glyphs'
+import { TOOL_GLYPHS } from '@/lib/tool-glyphs'
 import type { ComponentType } from 'react'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useSceneStore } from '@/stores/scene-store'
@@ -23,9 +24,9 @@ import { useSketchBench } from '@/stores/sketch-bench-store'
  *  component per call, and one built during render would remount each time. */
 const ICON_OF = Object.fromEntries(
   (Object.entries(COMMAND_ICONS) as [CommandId, IconRef][]).map(([id, ref]): [CommandId, ComponentType<IconProps>] => {
-    if ('flat' in ref || 'solid' in ref) {
+    if ('flat' in ref || 'solid' in ref || 'glyph' in ref) {
       // Our own drawn glyphs (constants, never user text), drawn inline.
-      const inner = 'flat' in ref ? SKETCH_GLYPHS[ref.flat] : MODEL_GLYPHS[ref.solid]
+      const inner = 'flat' in ref ? SKETCH_GLYPHS[ref.flat] : 'solid' in ref ? MODEL_GLYPHS[ref.solid] : TOOL_GLYPHS[ref.glyph]
       return [
         id,
         ({ size = 24 }: IconProps) => (

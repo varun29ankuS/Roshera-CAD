@@ -6,7 +6,8 @@
  * both from our rendered set (`scripts/icons`); `sketch` names one of the
  * sketch bench's line icons (`components/sketch/sketch-icons`); `flat` and
  * `solid` the drawn sets the ribbon's sketch and part tools use
- * (`lib/sketch-glyphs`, `lib/model-glyphs`).
+ * (`lib/sketch-glyphs`, `lib/model-glyphs`); `glyph` the tools added to make
+ * the ribbon whole, drawn in the same two languages (`lib/tool-glyphs`).
  * Dependency free (types only), so the tests read it.
  */
 
@@ -14,7 +15,8 @@ import type { ToolIconName, UiIconName } from '../../components/ui/icon-manifest
 import type * as SketchIcons from '../../components/sketch/sketch-icons.tsx'
 import type { SketchGlyphName } from '../sketch-glyphs.ts'
 import type { ModelGlyphName } from '../model-glyphs.ts'
-import { SKETCH_CONSTRAINTS, SKETCH_DRAW, SKETCH_MODIFY, type CommandId, type SketchConstraint } from './catalog.ts'
+import type { ToolGlyphName } from '../tool-glyphs.ts'
+import { DFM_CHECKS, ELSEWHERE, NOT_BUILT, SKETCH_CONSTRAINTS, SKETCH_DRAW, SKETCH_MODIFY, type CommandId, type SketchConstraint } from './catalog.ts'
 
 export type SketchIconName = keyof typeof SketchIcons
 
@@ -22,13 +24,26 @@ export type SketchIconName = keyof typeof SketchIcons
  *  tool's small solid (`lib/model-glyphs`) -- Varun 2026-12-14: "circle
  *  should look like circle ... look at the icons on solidcraft", "what about
  *  3d icons? for modelling the solid", "put the icons in". */
-export type IconRef = { tool: ToolIconName } | { ui: UiIconName } | { sketch: SketchIconName } | { flat: SketchGlyphName } | { solid: ModelGlyphName }
+export type IconRef = { tool: ToolIconName } | { ui: UiIconName } | { sketch: SketchIconName } | { flat: SketchGlyphName } | { solid: ModelGlyphName } | { glyph: ToolGlyphName }
 
 const t = (tool: ToolIconName): IconRef => ({ tool })
 const u = (ui: UiIconName): IconRef => ({ ui })
 const k = (sketch: SketchIconName): IconRef => ({ sketch })
 const fl = (flat: SketchGlyphName): IconRef => ({ flat })
 const so = (solid: ModelGlyphName): IconRef => ({ solid })
+
+/** The tools added to make the ribbon whole each draw the glyph named by
+ *  their id: an id with no glyph in `lib/tool-glyphs` does not compile. */
+type GlyphId = (typeof NOT_BUILT)[number][0] | (typeof ELSEWHERE)[number][0] | (typeof DFM_CHECKS)[number][0] | 'view.fit' | 'view.visual-style' | 'inspect.check-contact'
+const GLYPH_IDS: readonly (GlyphId & ToolGlyphName)[] = [
+  ...NOT_BUILT.map(([id]) => id),
+  ...ELSEWHERE.map(([id]) => id),
+  ...DFM_CHECKS.map(([id]) => id),
+  'view.fit',
+  'view.visual-style',
+  'inspect.check-contact',
+]
+const GLYPH_ICON = Object.fromEntries(GLYPH_IDS.map((id): [GlyphId, IconRef] => [id, { glyph: id }])) as Record<GlyphId, IconRef>
 
 // The sketch tools draw with flat glyphs: the shape itself, big and bold.
 const DRAW_ICON: Record<(typeof SKETCH_DRAW)[number][0], IconRef> = {
@@ -156,4 +171,6 @@ export const COMMAND_ICONS: Record<CommandId, IconRef> = {
   'sketch.escape': u('x'),
   'sketch.finish': u('check'),
   'sketch.cancel': u('x'),
+
+  ...GLYPH_ICON,
 }
