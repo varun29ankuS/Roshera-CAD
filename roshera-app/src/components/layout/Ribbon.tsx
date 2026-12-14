@@ -18,7 +18,7 @@
  * (`SketchBenchRail`), which each defined their tools a second time.
  */
 
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,7 +31,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { ChevronDown } from '@/components/ui/icons'
 import { availability } from '@/lib/commands/core'
-import { catalogEntry, type AppState, type CommandId } from '@/lib/commands/catalog'
+import { catalogEntry, type CommandId } from '@/lib/commands/catalog'
 import { runCommand } from '@/lib/commands/app'
 import { groupCommands, ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
 import { cn } from '@/lib/utils'
@@ -53,11 +53,14 @@ function buttonLabel(id: CommandId): string {
 /** Rows that remove something read red, as SolidCraft's Delete and Remove do. */
 const destructive = (id: CommandId) => id.endsWith('.delete') || id === 'file.delete-all-parts'
 
-function ToolButton({ id, state, on }: { id: CommandId; state: AppState; on: (id: CommandId) => boolean }) {
-  const entry = catalogEntry(id)
-  if (!entry) return null
-  const reason = availability(entry, state)
-  const pressed = on(id)
+/**
+ * One ribbon button. It redraws only when its own answer changes -- whether
+ * it can run, and whether it is the tool in force -- not on every change to
+ * the app state: a sketch click changes that state several times, and every
+ * button redrawn each time made the click stall (2026-12-14, Varun: "ours
+ * feels laggy").
+ */
+const ToolButton = memo(function ToolButton({ id, reason, pressed }: { id: CommandId; reason: string | null; pressed: boolean }) {
   return (
     <button
       type="button"
@@ -76,12 +79,15 @@ function ToolButton({ id, state, on }: { id: CommandId; state: AppState; on: (id
       <span className="whitespace-nowrap text-center">{buttonLabel(id)}</span>
     </button>
   )
-}
+})
 
-/** The group's whole list, in sections: the ▾ beside its label. */
-function GroupMenu({ group, state }: { group: RibbonGroup; state: AppState }) {
+/** The group's whole list, in sections: the ▾ beside its label. The list
+ *  is built only while it is open: a closed menu redrawn on every state
+ *  change was most of a sketch click's stall. */
+const GroupMenu = memo(function GroupMenu({ group }: { group: RibbonGroup }) {
+  const [open, setOpen] = useState(false)
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={(next) => setOpen(next)}>
       <DropdownMenuTrigger
         aria-label={`All ${group.label} tools`}
         className="cad-focus flex items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground"
@@ -90,36 +96,46 @@ function GroupMenu({ group, state }: { group: RibbonGroup; state: AppState }) {
         <ChevronDown size={10} />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-60">
-        {group.menu.map((section, i) => (
-          <DropdownMenuGroup key={section.title ?? i}>
-            {i > 0 && <DropdownMenuSeparator />}
-            {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
-            {section.ids.map((id) => {
-              const entry = catalogEntry(id)
-              if (!entry) return null
-              const reason = availability(entry, state)
-              return (
-                <DropdownMenuItem
-                  key={id}
-                  variant={destructive(id) ? 'destructive' : 'default'}
-                  aria-disabled={reason !== null || undefined}
-                  title={reason ?? undefined}
-                  onClick={() => void runCommand(id)}
-                  className={cn('gap-2', reason !== null && 'opacity-60')}
-                >
-                  <CommandIcon id={id} size={18} />
-                  <span className="flex min-w-0 flex-col">
-                    <span>{entry.label}</span>
-                    {reason && <span className="text-[11px] text-muted-foreground">{reason}</span>}
-                  </span>
-                  {entry.shortcuts?.[0] && <DropdownMenuShortcut>{entry.shortcuts[0]}</DropdownMenuShortcut>}
-                </DropdownMenuItem>
-              )
-            })}
-          </DropdownMenuGroup>
-        ))}
+        {open && <GroupMenuItems group={group} />}
       </DropdownMenuContent>
     </DropdownMenu>
+  )
+})
+
+/** An open group menu's rows, each with why it cannot run now. */
+function GroupMenuItems({ group }: { group: RibbonGroup }) {
+  const state = useAppState()
+  return (
+    <>
+      {group.menu.map((section, i) => (
+      <DropdownMenuGroup key={section.title ?? i}>
+        {i > 0 && <DropdownMenuSeparator />}
+        {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
+        {section.ids.map((id) => {
+          const entry = catalogEntry(id)
+          if (!entry) return null
+          const reason = availability(entry, state)
+          return (
+            <DropdownMenuItem
+              key={id}
+              variant={destructive(id) ? 'destructive' : 'default'}
+              aria-disabled={reason !== null || undefined}
+              title={reason ?? undefined}
+              onClick={() => void runCommand(id)}
+              className={cn('gap-2', reason !== null && 'opacity-60')}
+            >
+              <CommandIcon id={id} size={18} />
+              <span className="flex min-w-0 flex-col">
+                <span>{entry.label}</span>
+                {reason && <span className="text-[11px] text-muted-foreground">{reason}</span>}
+              </span>
+              {entry.shortcuts?.[0] && <DropdownMenuShortcut>{entry.shortcuts[0]}</DropdownMenuShortcut>}
+            </DropdownMenuItem>
+          )
+        })}
+      </DropdownMenuGroup>
+    ))}
+    </>
   )
 }
 
@@ -167,11 +183,12 @@ export function Ribbon() {
               className={cn('flex shrink-0 flex-col items-center border-border px-1.5', exit ? 'ml-auto border-l' : 'border-r')}
             >
               <div className="flex flex-1 items-start gap-0.5 pt-1">
-                {g.shown.map((id) => (
-                  <ToolButton key={id} id={id} state={state} on={on} />
-                ))}
+                {g.shown.map((id) => {
+                  const entry = catalogEntry(id)
+                  return entry ? <ToolButton key={id} id={id} reason={availability(entry, state)} pressed={on(id)} /> : null
+                })}
               </div>
-              {more ? <GroupMenu group={g} state={state} /> : <span className="px-1 text-[11px] text-muted-foreground">{g.label}</span>}
+              {more ? <GroupMenu group={g} /> : <span className="px-1 text-[11px] text-muted-foreground">{g.label}</span>}
             </section>
           )
         })}

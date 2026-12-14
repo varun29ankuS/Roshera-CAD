@@ -123,6 +123,17 @@ test('Import STEP is its own File item, before Export', () => {
 test("a group's menu is a menu (Escape closes it); the ribbon goes with the Part workspace", () => {
   // The old rail's flyout stayed open after Escape and over the Drawing
   // workspace (2026-11-19).
-  assert.match(read('components', 'layout', 'Ribbon.tsx'), /<DropdownMenu>/)
+  assert.match(read('components', 'layout', 'Ribbon.tsx'), /<DropdownMenu[ >]/)
   assert.match(read('App.tsx'), /\{docMode === 'part' && <Ribbon \/>\}/)
 })
+
+// Varun 2026-12-14: "ours feels laggy". Each sketch click changed the app
+// state several times, and every ribbon button and every CLOSED group menu's
+// rows were rebuilt each time: about 160 ms of a rectangle's 330 ms blocked.
+test('a closed group menu builds no rows, and a button redraws only when its own answer changes', () => {
+  const ribbon = read('components', 'layout', 'Ribbon.tsx')
+  assert.match(ribbon, /\{open && <GroupMenuItems group=\{group\} \/>\}/, 'rows only while open')
+  assert.match(ribbon, /const GroupMenu = memo\(/, 'the menu itself is not redrawn with the ribbon')
+  assert.match(ribbon, /const ToolButton = memo\(function ToolButton\(\{ id, reason, pressed \}/, 'a button takes its answer, not the whole state')
+})
+
