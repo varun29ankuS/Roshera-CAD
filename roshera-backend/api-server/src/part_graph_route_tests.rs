@@ -715,11 +715,13 @@ async fn an_untagged_call_on_an_untargeted_part_builds() {
 
 // ── Task 9: the graph and its delta ─────────────────────────────────────
 
-/// The JSON the app's Target panel reads, as literals: the same literals sit
-/// in `roshera-app/test/part-graph-api.test.mjs` (MM, DIA_CHECK, the intent
-/// sources), so a shape changed on either side fails a test, not the panel.
+/// The JSON an agent reads from the graph, as literals: sizes with their
+/// tolerances, a check with its band, where a requirement came from. The
+/// agent writes the target and its progress to the Blackboard in its own
+/// words (Varun 2026-12-14: no separate Target card), so these shapes are
+/// the contract it reads them from.
 #[test]
-fn the_wire_shapes_the_panel_reads_are_pinned() {
+fn the_wire_shapes_an_agent_reads_are_pinned() {
     use geometry_engine::part_graph::{CheckResult, IntentSource, NodeIntent};
     assert_eq!(
         mm(8.0, 0.05),
