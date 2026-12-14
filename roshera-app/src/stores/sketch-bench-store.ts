@@ -31,6 +31,14 @@ import {
   isCorner,
   nearerEnd,
   planShape,
+  applyTyped,
+  typeableSizes,
+  typingStart,
+  typedKey,
+  parseTyped,
+  typedDimensions,
+  type TypedSizes,
+  type LiveSize,
   sameRef,
   TOOL_CLICKS,
   type ConstraintOffer,
@@ -128,7 +136,12 @@ interface BenchState {
   setSides: (n: number) => void
   setGrid: (g: number) => void
   setFinish: (f: Partial<BenchState['finish']>) => void
-  click: (c: Click) => void
+  /** A click of the drawing tool; `typed` sizes, when the click was placed
+   *  by them, stay on the shape as dimensions. */
+  click: (c: Click, typed?: TypedSizes) => void
+  /** Enter in a typed size: place the next point where the typed sizes put
+   *  it (the cursor gives the direction). */
+  placeTyped: () => void
   /** Enter / double-click: end a line chain or place a spline. */
   endChain: () => void
   /** Esc: drop the clicks in progress, else the tool, else the selection. */
@@ -150,6 +163,30 @@ export const useBenchCursor = create<{
   set: (at: (Click & { kind: SnapKind }) | null) => void
   setStep: (step: number) => void
 }>((set) => ({ at: null, step: 0, set: (at) => set({ at }), setStep: (step) => set({ step }) }))
+
+/** Sizes typed while a shape is drawn (Varun 2026-12-14: "the dimensions
+ *  are editable even while drawing"): the locked ones, and the one being
+ *  typed. Cleared when the shape is placed or the tool changes. */
+export const useTypedSizes = create<{
+  typed: TypedSizes
+  /** The size being typed, and its text so far. */
+  active: LiveSize['key'] | null
+  text: string
+  start: (key: LiveSize['key'], text: string) => void
+  setText: (text: string) => void
+  lock: (key: LiveSize['key'], value: number) => void
+  stop: () => void
+  clear: () => void
+}>((set) => ({
+  typed: {},
+  active: null,
+  text: '',
+  start: (active, text) => set({ active, text }),
+  setText: (text) => set({ text }),
+  lock: (key, value) => set((s) => ({ typed: { ...s.typed, [key]: value } })),
+  stop: () => set({ active: null, text: '' }),
+  clear: () => set({ typed: {}, active: null, text: '' }),
+}))
 
 /** Shortest gap between a live drag's frames (ms): smooth to the eye, and
  *  a rate the server's drag budget is sized for. */
@@ -519,11 +556,25 @@ export const useSketchBench = create<BenchState>((set, get) => {
     setGrid: (g) => set({ grid: Math.max(0, g) }),
     setFinish: (f) => set((s) => ({ finish: { ...s.finish, ...f } })),
 
-    click: (c) => {
+    click: (c, typed) => {
       const { tool, clicks, sides } = get()
       if (tool === 'select') return
       const next = [...clicks, c]
       const need = TOOL_CLICKS[tool]
+      // Typed sizes stay on the shape as dimensions once it exists.
+      const keepTyped = (plan: PlanOp[], ids: Map<string, string> | null) => {
+        if (!typed || !ids) return
+        const dims = typedDimensions(tool, plan, typed)
+        void (async () => {
+          for (const d of dims) {
+            const key = 'Line' in d.ref ? d.ref.Line : d.ref.Circle
+            const id = ids.get(key)
+            if (!id) continue
+            const entity: EntityRef = 'Line' in d.ref ? { Line: id } : { Circle: id }
+            await get().addDimension({ kind: d.kind, entities: [entity], value: d.value, unit: 'mm' }, d.value)
+          }
+        })()
+      }
       if (tool === 'line' && next.length === 2) {
         // A line chain: each click ends one line and starts the next ON
         // the point it just made, so the chain stays joined.
@@ -533,6 +584,7 @@ export const useSketchBench = create<BenchState>((set, get) => {
         const endAt: Vec2 = end && end.op === 'point' ? end.at : c.at
         set({ clicks: [{ at: endAt, pointId: c.pointId }] })
         void commit(plan).then((ids) => {
+          keepTyped(plan, ids)
           // Continue from the real point id once it exists.
           if (ids && endKey && !c.pointId) {
             const pid = ids.get(endKey)
@@ -547,7 +599,16 @@ export const useSketchBench = create<BenchState>((set, get) => {
         return
       }
       set({ clicks: [] })
-      void commit(planShape(tool, next, { sides }))
+      const plan = planShape(tool, next, { sides })
+      void commit(plan).then((ids) => keepTyped(plan, ids))
+    },
+
+    placeTyped: () => {
+      const { tool, clicks } = get()
+      const cursor = useBenchCursor.getState().at
+      if (!cursor || clicks.length === 0) return
+      const { typed } = useTypedSizes.getState()
+      get().click(applyTyped(tool, clicks, cursor.at, typed), typed)
     },
 
     endChain: () => {
@@ -759,3 +820,60 @@ useSketchBench.subscribe((now, before) => {
     projectionBefore = null
   }
 })
+
+// A new click or another tool starts a new shape: its typed sizes go.
+useSketchBench.subscribe((now, before) => {
+  if (now.clicks !== before.clicks || now.tool !== before.tool || now.sketchId !== before.sketchId) {
+    const t = useTypedSizes.getState()
+    if (t.active !== null || Object.keys(t.typed).length > 0) t.clear()
+  }
+})
+
+/** The key dispatcher's question (`lib/shortcuts`): does this key start
+ *  typing a size of the shape being drawn? If so it has started, and the key
+ *  is not a shortcut. */
+export function startTypingSize(e: KeyboardEvent): boolean {
+  const { sketchId, tool, clicks } = useSketchBench.getState()
+  if (!sketchId) return false
+  const t = useTypedSizes.getState()
+  // A size is open but its box does not have the focus (yet): the key is
+  // still the size's.
+  if (t.active !== null) return typeSizeKey(e.key, e.shiftKey)
+  const start = typingStart(e, typeableSizes(tool, clicks.length), t.typed)
+  if (!start) return false
+  t.start(start.key, start.text)
+  return true
+}
+
+/** A key while a size is open (`lib/sketch-bench` typedKey), from the size's
+ *  box or from the dispatcher: true when it was the size's. */
+export function typeSizeKey(key: string, shift: boolean): boolean {
+  const t = useTypedSizes.getState()
+  const active = t.active
+  if (active === null) return false
+  const act = typedKey(key, t.text, shift)
+  if (!act) return false
+  if (act.kind === 'text') {
+    t.setText(act.text)
+    return true
+  }
+  if (act.kind === 'stop') {
+    t.stop()
+    return true
+  }
+  const v = parseTyped(active, t.text)
+  // Not a size: stay on it (the box shows it red).
+  if (v === null && t.text.trim() !== '') return true
+  if (v !== null) t.lock(active, v)
+  if (act.kind === 'next') {
+    const { tool, clicks } = useSketchBench.getState()
+    const keys = typeableSizes(tool, clicks.length)
+    const next = keys[(keys.indexOf(active) + (act.back ? keys.length - 1 : 1)) % keys.length]
+    const held = useTypedSizes.getState().typed[next]
+    t.start(next, held !== undefined ? String(held) : '')
+    return true
+  }
+  t.stop()
+  useSketchBench.getState().placeTyped()
+  return true
+}

@@ -13,7 +13,7 @@ import { useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
 import { useThemeStore } from '@/stores/theme-store'
 import { cn } from '@/lib/utils'
-import { useBenchCursor, useSketchBench } from '@/stores/sketch-bench-store'
+import { typeSizeKey, useBenchCursor, useSketchBench, useTypedSizes } from '@/stores/sketch-bench-store'
 import { useSceneStore } from '@/stores/scene-store'
 import {
   anchorOf,
@@ -39,7 +39,13 @@ import {
   sketchSnapStep,
   snapGlyph,
   liveSizes,
+  applyTyped,
+  parseTyped,
   type LiveSize,
+  type BenchTool,
+  type Click,
+  type SnapKind,
+  type TypedSizes,
   type Vec2,
 } from '@/lib/sketch-bench'
 import type { CSketchPlane, EntityRef } from '@/lib/csketch-api'
@@ -225,6 +231,12 @@ function BenchSurface() {
           return
         }
         const snapped = useBenchCursor.getState().at ?? snap(uv, targets, { reach: reachRef.current, grid: useBenchCursor.getState().step, axes: true })
+        // Sizes typed for this shape hold; the click gives the direction.
+        const { typed } = useTypedSizes.getState()
+        if (Object.keys(typed).length > 0) {
+          bench.click(applyTyped(bench.tool, bench.clicks, snapped.at, typed), typed)
+          return
+        }
         bench.click({ at: snapped.at, ...(snapped.pointId ? { pointId: snapped.pointId } : {}) })
       }
       window.addEventListener('pointerup', onUp)
@@ -398,10 +410,13 @@ function RubberBand({ colors, known, mark }: { colors: ReturnType<typeof palette
   const tool = useSketchBench((s) => s.tool)
   const clicks = useSketchBench((s) => s.clicks)
   const sides = useSketchBench((s) => s.sides)
-  const cursor = useBenchCursor((s) => s.at)
+  const snapped = useBenchCursor((s) => s.at)
+  const typed = useTypedSizes((s) => s.typed)
+  // Typed sizes hold the preview; the cursor gives the direction.
+  const cursor = useMemo(() => effectiveCursor(tool, clicks, snapped, typed), [tool, clicks, snapped, typed])
   const band = useMemo(() => {
     if (!cursor || tool === 'select' || clicks.length === 0) return []
-    const all = [...clicks, { at: cursor.at, ...(cursor.pointId ? { pointId: cursor.pointId } : {}) }]
+    const all = [...clicks, { at: cursor.at, ...(cursor.pointId ? { pointId: cursor.pointId } : {}), ...(cursor.exact ? { exact: true } : {}) }]
     const need = TOOL_CLICKS[tool]
     // Two-step tools whose last click is a direction (arcs, slot) preview
     // the first stretch as a straight line until the last click is due.
@@ -437,37 +452,93 @@ function sizeText(f: LiveSize): string {
   return f.unit === 'deg' ? `${v}°` : `${f.prefix ?? ''}${v} mm`
 }
 
+/** The cursor the preview and the sizes read: where typed sizes put the
+ *  next click, else the snapped cursor. */
+function effectiveCursor(
+  tool: BenchTool,
+  clicks: Click[],
+  snapped: (Click & { kind: SnapKind }) | null,
+  typed: TypedSizes,
+): (Click & { kind: SnapKind }) | null {
+  if (!snapped || clicks.length === 0 || Object.keys(typed).length === 0) return snapped
+  return { ...applyTyped(tool, clicks, snapped.at, typed), kind: 'none' }
+}
+
 /** The sizes of the shape being drawn, at its geometry, as it is drawn
  *  (Varun 2026-12-14: "the dimensions are visible even when one is drawing
  *  ... not only after its drawn"); before the first click, the cursor's X and
- *  Y beside it. Its own component: a mouse move redraws these tags only. */
+ *  Y beside it. While a shape is drawn a size can be typed ("the dimensions
+ *  are editable even while drawing the circle or rectangle"): a digit opens
+ *  the first size for typing, Tab moves to the next, Enter places the shape
+ *  with them (they stay on it as dimensions), Esc stops typing. A typed size
+ *  is held, in amber; the cursor still gives the direction. Its own
+ *  component: a mouse move redraws these tags only. */
 function LiveSizeTags() {
   const plane = useSketchBench((s) => s.plane)
   const tool = useSketchBench((s) => s.tool)
   const clicks = useSketchBench((s) => s.clicks)
-  const cursor = useBenchCursor((s) => s.at)
+  const snapped = useBenchCursor((s) => s.at)
+  const typed = useTypedSizes((s) => s.typed)
+  const active = useTypedSizes((s) => s.active)
+  const text = useTypedSizes((s) => s.text)
+  const cursor = useMemo(() => effectiveCursor(tool, clicks, snapped, typed), [tool, clicks, snapped, typed])
   const sizes = useMemo(() => liveSizes(tool, clicks, cursor), [tool, clicks, cursor])
+
   if (sizes.length === 0) return null
-  const tag = 'whitespace-nowrap rounded border border-border bg-card/95 px-1.5 font-mono text-[11.5px] leading-5 tabular-nums text-foreground shadow-sm'
+  const tag = 'whitespace-nowrap rounded border bg-card/95 px-1.5 font-mono text-[11.5px] leading-5 tabular-nums shadow-sm'
   if (sizes[0].key === 'x') {
     const [x, y] = sizes
     return (
       <Html position={uvToWorld(x.at, plane)} zIndexRange={[30, 0]} style={{ pointerEvents: 'none' }}>
-        <div className={tag} style={{ transform: 'translate(14px, 12px)' }}>
+        <div className={cn(tag, 'border-border text-foreground')} style={{ transform: 'translate(14px, 12px)' }}>
           X {Number(x.value.toFixed(2))} Y {Number(y.value.toFixed(2))}
         </div>
       </Html>
     )
   }
+
+  // Every key in the box goes to the one rule for a size's keys
+  // (`typeSizeKey`), and the box shows the stored text: it never edits its
+  // own text. drei's <Html> draws its contents a render behind, so a box
+  // that edited itself built on a stale value -- Tab then "25" typed fast
+  // stored "5" (found live 2026-12-14).
+  const onFieldKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!typeSizeKey(e.key, e.shiftKey)) return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+
   return (
     <>
-      {sizes.map((f) => (
-        <Html key={f.key} position={uvToWorld(f.at, plane)} center zIndexRange={[30, 0]} style={{ pointerEvents: 'none' }}>
-          <div className={cn(tag, 'text-sky-700 dark:text-sky-300')} style={{ transform: TAG_OFFSET[f.key] ?? 'translate(0, -120%)' }}>
-            {sizeText(f)}
-          </div>
-        </Html>
-      ))}
+      {sizes.map((f) => {
+        const held = typed[f.key] !== undefined
+        const typing = active === f.key
+        const bad = typing && text.trim() !== '' && parseTyped(f.key, text) === null
+        return (
+          <Html key={f.key} position={uvToWorld(f.at, plane)} center zIndexRange={[30, 0]} style={{ pointerEvents: typing ? 'auto' : 'none' }}>
+            <div style={{ transform: TAG_OFFSET[f.key] ?? 'translate(0, -120%)' }}>
+              {typing ? (
+                <input
+                  autoFocus
+                  aria-label={`Type the ${f.key}`}
+                  value={text}
+                  readOnly
+                  onKeyDown={onFieldKey}
+                  className={cn(
+                    tag,
+                    'w-20 text-foreground outline-none ring-2',
+                    bad ? 'border-destructive ring-destructive/40' : 'border-amber-500 ring-amber-400/40',
+                  )}
+                />
+              ) : (
+                <div className={cn(tag, held ? 'border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'border-border text-sky-700 dark:text-sky-300')}>
+                  {sizeText(f)}
+                </div>
+              )}
+            </div>
+          </Html>
+        )
+      })}
     </>
   )
 }

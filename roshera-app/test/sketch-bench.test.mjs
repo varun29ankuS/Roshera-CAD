@@ -540,3 +540,119 @@ test('before the first click the cursor shows where it is; other tools show noth
   assert.deepEqual(liveSizes('trim', [], { at: [3, -4] }), [])
   assert.deepEqual(liveSizes('line', [{ at: [0, 0] }], null), [])
 })
+
+// Varun 2026-12-14: "the dimensions are editable even while drawing the
+// circle or rectangle". A typed size locks that size; the cursor still gives
+// the direction; Enter places the shape and the typed sizes stay on it as
+// dimensions.
+test('what can be typed at each stage of a shape', async () => {
+  const { typeableSizes } = await lib()
+  assert.deepEqual(typeableSizes('line', 1), ['length', 'angle'])
+  assert.deepEqual(typeableSizes('rectangle', 1), ['width', 'height'])
+  assert.deepEqual(typeableSizes('center-rectangle', 1), ['width', 'height'])
+  assert.deepEqual(typeableSizes('circle', 1), ['diameter'])
+  assert.deepEqual(typeableSizes('line', 0), [], 'nothing before the first click')
+  assert.deepEqual(typeableSizes('select', 1), [])
+})
+
+test('typed sizes lock the shape; the cursor gives the direction', async () => {
+  const { applyTyped } = await lib()
+  const near = (a, b) => assert.ok(Math.abs(a[0] - b[0]) < 1e-9 && Math.abs(a[1] - b[1]) < 1e-9, `${a} vs ${b}`)
+  // A line 40 long toward the cursor; then also at 90 degrees.
+  near(applyTyped('line', [{ at: [0, 0] }], [3, 4], { length: 40 }).at, [24, 32])
+  near(applyTyped('line', [{ at: [10, 0] }], [3, 4], { length: 40, angle: 90 }).at, [10, 40])
+  // A rectangle 40 x 25, on the cursor's side of the first corner.
+  near(applyTyped('rectangle', [{ at: [0, 0] }], [-3, 2], { width: 40, height: 25 }).at, [-40, 25])
+  near(applyTyped('rectangle', [{ at: [0, 0] }], [-3, 2], { width: 40 }).at, [-40, 2], 'height still follows the cursor')
+  near(applyTyped('center-rectangle', [{ at: [5, 5] }], [9, 1], { width: 40, height: 20 }).at, [25, -5])
+  // A circle of diameter 30 toward the cursor.
+  near(applyTyped('circle', [{ at: [0, 0] }], [0, 2], { diameter: 30 }).at, [0, 15])
+  // A typed point is exact: never nudged level, never a snapped-to point.
+  const typed = applyTyped('line', [{ at: [0, 0] }], [3, 0.1], { angle: 2 })
+  assert.equal(typed.exact, true)
+  assert.equal(typed.pointId, undefined)
+  // Nothing typed: the cursor as it was.
+  assert.deepEqual(applyTyped('line', [{ at: [0, 0] }], [3, 4], {}), { at: [3, 4] })
+})
+
+test('a typed line angle is kept, not nudged level', async () => {
+  const { planShape } = await lib()
+  const plan = planShape('line', [{ at: [0, 0] }, { at: [20, 0.7], exact: true }])
+  const end = plan.filter((o) => o.op === 'point')[1]
+  assert.deepEqual(end.at, [20, 0.7])
+  assert.ok(!plan.some((o) => o.op === 'constrain'), 'no Horizontal added')
+})
+
+test('typed sizes become dimensions on the shape they placed', async () => {
+  const { planShape, typedDimensions } = await lib()
+  const line = planShape('line', [{ at: [0, 0] }, { at: [40, 0], exact: true }])
+  const lkey = line.find((o) => o.op === 'line').key
+  assert.deepEqual(typedDimensions('line', line, { length: 40 }), [{ kind: 'Length', ref: { Line: lkey }, value: 40 }])
+  const rect = planShape('rectangle', [{ at: [0, 0] }, { at: [40, 25], exact: true }])
+  const [l0, l1] = rect.filter((o) => o.op === 'line').map((o) => o.key)
+  assert.deepEqual(typedDimensions('rectangle', rect, { width: 40, height: 25 }), [
+    { kind: 'Length', ref: { Line: l0 }, value: 40 },
+    { kind: 'Length', ref: { Line: l1 }, value: 25 },
+  ])
+  const circ = planShape('circle', [{ at: [0, 0] }, { at: [15, 0], exact: true }])
+  const ckey = circ.find((o) => o.op === 'circle').key
+  assert.deepEqual(typedDimensions('circle', circ, { diameter: 30 }), [{ kind: 'Diameter', ref: { Circle: ckey }, value: 30 }])
+  assert.deepEqual(typedDimensions('line', line, {}), [], 'nothing typed, nothing added')
+})
+
+test('a typed line at exactly 0 or 90 degrees is held level or plumb', async () => {
+  const { planShape } = await lib()
+  const level = planShape('line', [{ at: [0, 0] }, { at: [20, 0], exact: true }])
+  assert.ok(level.some((o) => o.op === 'constrain' && o.kind === 'Horizontal'))
+  const plumb = planShape('line', [{ at: [3, 0] }, { at: [3, 15], exact: true }])
+  assert.ok(plumb.some((o) => o.op === 'constrain' && o.kind === 'Vertical'))
+})
+
+test('a digit while a shape is drawn starts typing its first size not yet held; Tab opens it', async () => {
+  const { typingStart } = await lib()
+  const plain = { ctrlKey: false, metaKey: false, altKey: false }
+  assert.deepEqual(typingStart({ key: '4', ...plain }, ['width', 'height'], {}), { key: 'width', text: '4' })
+  assert.deepEqual(typingStart({ key: '2', ...plain }, ['width', 'height'], { width: 40 }), { key: 'height', text: '2' })
+  assert.deepEqual(typingStart({ key: 'Tab', ...plain }, ['width', 'height'], { width: 40 }), { key: 'height', text: '' })
+  assert.deepEqual(typingStart({ key: 'Tab', ...plain }, ['width', 'height'], { width: 40, height: 25 }), { key: 'width', text: '40' })
+  assert.equal(typingStart({ key: 'l', ...plain }, ['width', 'height'], {}), null, 'a letter is still a tool key')
+  assert.equal(typingStart({ key: '4', ...plain, ctrlKey: true }, ['width'], {}), null)
+  assert.equal(typingStart({ key: '4', ...plain }, [], {}), null, 'no shape started: digits are not sizes')
+})
+
+test('the one key dispatcher hands size typing to the sketch', async () => {
+  const { readFileSync } = await import('node:fs')
+  const dispatcher = readFileSync(new URL('../src/lib/shortcuts.ts', import.meta.url), 'utf8')
+  assert.match(dispatcher, /startTypingSize\(e\)/)
+})
+
+// Found live 2026-12-14: Tab then "25" typed fast placed a 5 mm height -- the
+// "2" landed on the page between one size's box closing and the next one
+// taking the focus. Every key while a size is open goes through one rule,
+// wherever the focus is.
+test('keys while a size is open: digits edit, Tab moves, Enter places, Esc stops', async () => {
+  const { typedKey, parseTyped } = await lib()
+  assert.deepEqual(typedKey('2', '', false), { kind: 'text', text: '2' })
+  assert.deepEqual(typedKey('5', '2', false), { kind: 'text', text: '25' })
+  assert.deepEqual(typedKey('.', '2', false), { kind: 'text', text: '2.' })
+  assert.deepEqual(typedKey('Backspace', '25', false), { kind: 'text', text: '2' })
+  assert.deepEqual(typedKey('Tab', '25', false), { kind: 'next', back: false })
+  assert.deepEqual(typedKey('Tab', '25', true), { kind: 'next', back: true })
+  assert.deepEqual(typedKey('Enter', '25', false), { kind: 'place' })
+  assert.deepEqual(typedKey('Escape', '25', false), { kind: 'stop' })
+  assert.equal(typedKey('l', '25', false), null, 'not a size key')
+  assert.equal(parseTyped('width', '25'), 25)
+  assert.equal(parseTyped('width', '2,5'), 2.5)
+  assert.equal(parseTyped('width', '-3'), null, 'a size is above zero')
+  assert.equal(parseTyped('angle', '-30'), -30)
+  assert.equal(parseTyped('width', ''), null)
+})
+
+test('a size box never edits its own text: every key goes through the one rule', async () => {
+  const { readFileSync } = await import('node:fs')
+  const canvas = readFileSync(new URL('../src/components/viewport/SketchBenchCanvas.tsx', import.meta.url), 'utf8')
+  const box = canvas.slice(canvas.indexOf('aria-label={`Type the ${f.key}`}'), canvas.indexOf('onKeyDown={onFieldKey}') + 30)
+  assert.match(box, /readOnly/)
+  assert.doesNotMatch(box, /onChange=/, 'the stale box text is never read')
+  assert.match(canvas, /if \(!typeSizeKey\(e\.key, e\.shiftKey\)\) return/)
+})

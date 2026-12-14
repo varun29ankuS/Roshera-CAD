@@ -78,6 +78,8 @@ export const TOOL_CLICKS: Record<BenchTool, number | 'chain'> = {
 export interface Click {
   at: Vec2
   pointId?: string
+  /** Placed by typed sizes: exactly here, never nudged level or plumb. */
+  exact?: boolean
 }
 
 /** A reference to a sketch point: a step's key, or `id:<existing uuid>`. */
@@ -202,7 +204,15 @@ export function planShape(tool: BenchTool, clicks: Click[], opts: { sides?: numb
     case 'centerline': {
       const [c0, c1] = clicks
       if (!c0 || !c1) return []
-      const axis = inferAxis(c0.at, c1.at)
+      // A typed end is where the sizes put it: held level / plumb only when
+      // it is exactly so, never nudged there.
+      const axis = c1.exact
+        ? Math.abs(c1.at[1] - c0.at[1]) < EPS
+          ? 'Horizontal'
+          : Math.abs(c1.at[0] - c0.at[0]) < EPS
+            ? 'Vertical'
+            : null
+        : inferAxis(c0.at, c1.at)
       let end = c1
       // Drawn level / plumb, unless it ends ON an existing point.
       if (axis && !c1.pointId) {
@@ -421,6 +431,145 @@ export function liveSizes(tool: BenchTool, clicks: Click[], cursor: Click | null
     default:
       return []
   }
+}
+
+/** Sizes typed while drawing, by `LiveSize` key (millimetres, degrees). */
+export type TypedSizes = Partial<Record<LiveSize['key'], number>>
+
+/** The sizes that can be typed while `tool` has `placed` clicks: the ones
+ *  that fix the click to come. */
+export function typeableSizes(tool: BenchTool, placed: number): LiveSize['key'][] {
+  if (placed !== 1) return []
+  switch (tool) {
+    case 'line':
+    case 'centerline':
+      return ['length', 'angle']
+    case 'rectangle':
+    case 'center-rectangle':
+      return ['width', 'height']
+    case 'circle':
+      return ['diameter']
+    case 'polygon':
+    case 'arc-center':
+      return ['radius']
+    default:
+      return []
+  }
+}
+
+/**
+ * Where the next click lands once sizes are typed: a typed size is kept
+ * exactly; what is not typed still follows the cursor, which also gives the
+ * direction (the side of a rectangle, the way a line points). With nothing
+ * typed, the cursor as it is. A typed click is `exact` -- never nudged level
+ * -- and never reuses a snapped point.
+ */
+export function applyTyped(tool: BenchTool, clicks: Click[], cursor: Vec2, typed: TypedSizes): Click {
+  const keys = typeableSizes(tool, clicks.length).filter((k) => typed[k] !== undefined)
+  if (keys.length === 0) return { at: cursor }
+  const a = clicks[0].at
+  const dx = cursor[0] - a[0]
+  const dy = cursor[1] - a[1]
+  const sx = dx < 0 ? -1 : 1
+  const sy = dy < 0 ? -1 : 1
+  const along = (len: number, ang: number): Vec2 => [a[0] + len * Math.cos(ang), a[1] + len * Math.sin(ang)]
+  const toward = Math.hypot(dx, dy) < EPS ? 0 : Math.atan2(dy, dx)
+  let at: Vec2
+  switch (tool) {
+    case 'line':
+    case 'centerline': {
+      const ang = typed.angle !== undefined ? (typed.angle * Math.PI) / 180 : toward
+      at = along(typed.length ?? Math.hypot(dx, dy), ang)
+      break
+    }
+    case 'rectangle':
+      at = [a[0] + (typed.width !== undefined ? sx * typed.width : dx), a[1] + (typed.height !== undefined ? sy * typed.height : dy)]
+      break
+    case 'center-rectangle':
+      at = [a[0] + (typed.width !== undefined ? (sx * typed.width) / 2 : dx), a[1] + (typed.height !== undefined ? (sy * typed.height) / 2 : dy)]
+      break
+    case 'circle':
+      at = along((typed.diameter ?? 2 * Math.hypot(dx, dy)) / 2, toward)
+      break
+    default:
+      at = along(typed.radius ?? Math.hypot(dx, dy), toward)
+  }
+  return { at: [clean(at[0]), clean(at[1])], exact: true }
+}
+
+/** Whether a key press starts typing a size, and which: a digit (or a
+ *  point, comma or minus) types into the first size not yet held; Tab opens
+ *  the first not yet held -- or, all held, the first -- with its value. A
+ *  letter stays a tool key; nothing is typed before a shape is started. */
+export function typingStart(
+  e: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean },
+  typeable: readonly LiveSize['key'][],
+  typed: TypedSizes,
+): { key: LiveSize['key']; text: string } | null {
+  if (typeable.length === 0 || e.ctrlKey || e.metaKey || e.altKey) return null
+  const open = typeable.find((k) => typed[k] === undefined)
+  if (/^[0-9.,-]$/.test(e.key)) return { key: open ?? typeable[0], text: e.key }
+  if (e.key === 'Tab') {
+    const key = open ?? typeable[0]
+    const held = typed[key]
+    return { key, text: held !== undefined ? String(held) : '' }
+  }
+  return null
+}
+
+/** A typed size's text as a number, or null when it is not one (a size is
+ *  above zero; an angle may be anything). A comma reads as a point. */
+export function parseTyped(key: LiveSize['key'], text: string): number | null {
+  const t = text.trim().replace(',', '.')
+  if (t === '') return null
+  const v = Number(t)
+  if (!Number.isFinite(v)) return null
+  return key === 'angle' ? v : v > 0 ? v : null
+}
+
+/** What a key does while a size is open, wherever the focus is (a key typed
+ *  between one size's box closing and the next taking the focus must not be
+ *  lost): digits, a point, comma or minus and Backspace edit the text; Tab
+ *  moves on (Shift+Tab back); Enter places the shape; Esc stops typing. */
+export function typedKey(
+  key: string,
+  text: string,
+  shift: boolean,
+): { kind: 'text'; text: string } | { kind: 'next'; back: boolean } | { kind: 'place' } | { kind: 'stop' } | null {
+  if (/^[0-9.,-]$/.test(key)) return { kind: 'text', text: text + key }
+  if (key === 'Backspace') return { kind: 'text', text: text.slice(0, -1) }
+  if (key === 'Tab') return { kind: 'next', back: shift }
+  if (key === 'Enter') return { kind: 'place' }
+  if (key === 'Escape') return { kind: 'stop' }
+  return null
+}
+
+/** The dimensions typed sizes leave on the shape `plan` builds: a line's
+ *  length, a rectangle's width (its first, level side) and height (its
+ *  second), a circle's diameter. Refs are the plan's keys. */
+export function typedDimensions(
+  tool: BenchTool,
+  plan: PlanOp[],
+  typed: TypedSizes,
+): { kind: 'Length' | 'Diameter' | 'Radius'; ref: { Line: Ref } | { Circle: Ref }; value: number }[] {
+  const lines = plan.filter((o) => o.op === 'line').map((o) => o.key)
+  const circle = plan.find((o) => o.op === 'circle')?.key
+  const out: ReturnType<typeof typedDimensions> = []
+  switch (tool) {
+    case 'line':
+    case 'centerline':
+      if (typed.length !== undefined && lines[0]) out.push({ kind: 'Length', ref: { Line: lines[0] }, value: typed.length })
+      break
+    case 'rectangle':
+    case 'center-rectangle':
+      if (typed.width !== undefined && lines[0]) out.push({ kind: 'Length', ref: { Line: lines[0] }, value: typed.width })
+      if (typed.height !== undefined && lines[1]) out.push({ kind: 'Length', ref: { Line: lines[1] }, value: typed.height })
+      break
+    case 'circle':
+      if (typed.diameter !== undefined && circle) out.push({ kind: 'Diameter', ref: { Circle: circle }, value: typed.diameter })
+      break
+  }
+  return out
 }
 
 // ── Snapping ─────────────────────────────────────────────────────────
