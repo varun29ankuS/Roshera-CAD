@@ -541,6 +541,20 @@ export function pickEntity(cursor: Vec2, paths: EntityPath[], s: CSketchSummary,
   return best
 }
 
+/** What a click would pick, for the hover highlight: with a tool that picks
+ *  (select, dimension, the modify tools), the entity under the cursor; while
+ *  drawing, nothing (the snap marker says what a click lands on). */
+export function hoverPick(
+  tool: BenchTool,
+  cursor: Vec2,
+  paths: EntityPath[],
+  s: CSketchSummary,
+  reach: number,
+): EntityRef | null {
+  if (tool !== 'select' && tool !== 'dimension' && !PICK_TOOLS.has(tool)) return null
+  return pickEntity(cursor, paths, s, reach)
+}
+
 /** Two references to the same entity? */
 export function sameRef(a: EntityRef, b: EntityRef): boolean {
   const [ka, va] = Object.entries(a)[0]

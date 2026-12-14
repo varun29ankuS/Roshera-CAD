@@ -376,3 +376,21 @@ test('a document switch closes the sketch tool -- the sketch was the other docum
   assert.ok(store.includes('onDocumentChange('), 'the store hears document changes')
   assert.match(hook.slice(0, 400), /'switched'[\s\S]*\.close\(\)/, 'a switch closes the tool')
 })
+
+test('hovering shows what a click would pick -- with a tool that picks, not while drawing', async () => {
+  // Varun 2026-12-14: "I am unable to select a particular part of sketch
+  // since it doesnt highlight when hovering".
+  const { hoverPick, entityPaths } = await lib()
+  const s = {
+    id: 's', points: [{ id: 'a', x: 0, y: 0, is_fixed: false }, { id: 'b', x: 10, y: 0, is_fixed: false }],
+    lines: [{ id: 'l', geometry: { Segment: { start: { x: 0, y: 0 }, end: { x: 10, y: 0 } } }, is_construction: false }],
+    circles: [], splines: [], arcs: [], rectangles: [], ellipses: [], polylines: [], constraint_count: 0,
+  }
+  const paths = entityPaths(s)
+  assert.deepEqual(hoverPick('select', [5, 0.2], paths, s, 0.5), { Line: 'l' })
+  assert.deepEqual(hoverPick('select', [10.1, 0], paths, s, 0.5), { Point: 'b' }, 'a point before the line it ends')
+  assert.deepEqual(hoverPick('dimension', [5, 0.2], paths, s, 0.5), { Line: 'l' })
+  assert.deepEqual(hoverPick('trim', [5, 0.2], paths, s, 0.5), { Line: 'l' })
+  assert.equal(hoverPick('line', [5, 0.2], paths, s, 0.5), null, 'drawing: the snap marker says it')
+  assert.equal(hoverPick('select', [5, 3], paths, s, 0.5), null, 'nothing in reach')
+})

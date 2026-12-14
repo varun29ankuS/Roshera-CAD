@@ -6,7 +6,7 @@
  * (`useBenchCursor`); the sketch itself re-renders when the sketch changes.
  */
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Html, Line } from '@react-three/drei'
 import { useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
@@ -32,11 +32,12 @@ import {
   sketchCentroid,
   snap,
   snapWhileDragging,
+  hoverPick,
   snapTargets,
   TOOL_CLICKS,
   type Vec2,
 } from '@/lib/sketch-bench'
-import type { CSketchPlane } from '@/lib/csketch-api'
+import type { CSketchPlane, EntityRef } from '@/lib/csketch-api'
 import { planeMeshPosition, planeMeshQuaternion, pointToPlaneUV, uvToWorld } from './sketch-plane-uv'
 import { DrawnDimensions, type DrawnDimension, type GlyphMark } from './DrawnDimensions'
 
@@ -56,6 +57,8 @@ function palette(dark: boolean) {
     bad: '#e5484d',
     cross: dark ? '#c084fc' : '#9333ea',
     tint: dark ? '#3b82f6' : '#2563eb',
+    /** What a click would pick, under the cursor. */
+    hover: dark ? '#60a5fa' : '#2563eb',
   }
 }
 
@@ -107,6 +110,17 @@ function BenchSurface() {
   // cursor only once the mouse has moved past a click.
   const dragFromRef = useRef<{ x: number; y: number; live: boolean } | null>(null)
   const known = useMemo(() => new Map<string, Vec2>((summary?.points ?? []).map((p) => [p.id, [p.x, p.y]])), [summary])
+  // What a click would pick (Varun 2026-12-14: nothing highlighted on hover,
+  // so a person could not tell which line a click would take).
+  const [hover, setHover] = useState<EntityRef | null>(null)
+  // A hand over what a click would pick.
+  useEffect(() => {
+    if (!hover) return
+    document.body.style.cursor = 'pointer'
+    return () => {
+      document.body.style.cursor = ''
+    }
+  }, [hover])
 
   const toUv = useCallback(
     (e: ThreeEvent<PointerEvent>): Vec2 => {
@@ -127,6 +141,10 @@ function BenchSurface() {
         ? snapWhileDragging(uv, targets, dragging.id, { reach: reachRef.current, grid })
         : snap(uv, targets, { reach: reachRef.current, grid })
       useBenchCursor.getState().set(snapped)
+      if (!dragging && summary) {
+        const under = hoverPick(useSketchBench.getState().tool, uv, paths, summary, reachRef.current)
+        setHover((h) => (h === under || (h && under && sameRef(h, under)) ? h : under))
+      }
       if (dragRef.current) {
         dragRef.current = { id: dragRef.current.id, at: snapped.at }
         setDrag(dragRef.current)
@@ -139,7 +157,7 @@ function BenchSurface() {
         if (from?.live) useSketchBench.getState().dragMove(dragRef.current.id, snapped.at)
       }
     },
-    [toUv, targets, mark],
+    [toUv, targets, mark, summary, paths],
   )
 
   // Click vs. drag: orbiting the view over the plane must not place points.
@@ -194,7 +212,10 @@ function BenchSurface() {
   )
 
   const onDouble = useCallback(() => useSketchBench.getState().endChain(), [])
-  const onOut = useCallback(() => useBenchCursor.getState().set(null), [])
+  const onOut = useCallback(() => {
+    useBenchCursor.getState().set(null)
+    setHover(null)
+  }, [])
 
   const isSelected = (ref: Parameters<typeof sameRef>[0]) => selection.some((r) => sameRef(r, ref))
   const ghostPaths = useMemo(() => planPaths(ghost, known), [ghost, known])
@@ -217,12 +238,13 @@ function BenchSurface() {
       {paths.map((p) => {
         const sel = isSelected(p.ref)
         const bad = overlapping.some((r) => sameRef(r, p.ref))
+        const hot = !sel && hover !== null && sameRef(hover, p.ref)
         return (
           <Line
             key={JSON.stringify(p.ref)}
             points={lift(p.pts, plane)}
-            color={sel ? colors.selected : bad ? colors.bad : p.construction ? colors.construction : colors.ink}
-            lineWidth={sel ? 3 : 2}
+            color={sel ? colors.selected : hot ? colors.hover : bad ? colors.bad : p.construction ? colors.construction : colors.ink}
+            lineWidth={sel ? 3 : hot ? 3.5 : 2}
             dashed={p.construction}
             dashSize={1.2}
             gapSize={0.8}
@@ -272,6 +294,25 @@ function BenchSurface() {
           />
         )
       })}
+
+      {/* A hovered point: a ring round it, as the drag ring. */}
+      {hover && 'Point' in hover && !drag && known.has(hover.Point) && (
+        <Line
+          points={lift(
+            Array.from({ length: 17 }, (_, i) => {
+              const t = (i / 16) * 2 * Math.PI
+              const at = known.get(hover.Point) as Vec2
+              const r = mark * 1.2
+              return [at[0] + r * Math.cos(t), at[1] + r * Math.sin(t)] as Vec2
+            }),
+            plane,
+          )}
+          color={colors.hover}
+          lineWidth={2}
+          depthTest={false}
+          renderOrder={9}
+        />
+      )}
 
       {drag && (
         <Line
