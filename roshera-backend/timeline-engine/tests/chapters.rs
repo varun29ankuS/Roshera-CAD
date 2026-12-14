@@ -361,3 +361,33 @@ fn sketch_edits_fold_into_the_revolve_their_sketch_became() {
     assert_eq!(cs[1].events, vec![1, 2, 3]);
     assert_eq!(cs[1].sketch.as_deref(), Some("R2"));
 }
+
+/// A finished sketch's chapter carries the sketch's own name (sketch audit
+/// 2026-12-14: every sketch step read "Sketch" -- its chapter's name was
+/// null although the step records "Sketch 2"). A sketch step recorded
+/// before sketches were named keeps no name.
+#[test]
+fn a_finished_sketch_chapter_carries_the_sketchs_name() {
+    let sketch = |seq: u64, name: Value| {
+        ev(
+            seq,
+            "sketch_create",
+            json!({ "inputs": [], "outputs": [], "params": {
+                "origin": [0.0, 0.0, 0.0], "u_axis": [1.0, 0.0, 0.0], "v_axis": [0.0, 1.0, 0.0],
+                "regions": [], "name": name, "csketch_id": Uuid::new_v4().to_string()
+            } }),
+        )
+    };
+    let cs = chapters(&[sketch(0, json!("Sketch 1")), sketch(1, Value::Null)]);
+    let names: Vec<(String, Option<String>)> = cs
+        .iter()
+        .map(|c: &Chapter| (c.kind.clone(), c.name.clone()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("sketch".to_string(), Some("Sketch 1".to_string())),
+            ("sketch".to_string(), None),
+        ]
+    );
+}

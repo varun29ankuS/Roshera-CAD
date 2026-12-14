@@ -85,6 +85,23 @@ test('what a finished sketch draws is the shapes the sketch tool drew', async ()
   assert.deepEqual(sketchPaths(sketch({ summary: null })), [])
 })
 
+test('a sketch step\'s picture is the sketch itself, fitted to the tile, y up', async () => {
+  // The history pictured a sketch step with a render of the part, which
+  // has nothing of a sketch in it (it failed: "no picture").
+  const { sketchThumb } = await lib()
+  const lines = sketchThumb(sketch(), 44, 4)
+  assert.equal(lines.length, 4)
+  const pts = lines.flatMap((l) => l.points)
+  for (const [x, y] of pts) {
+    assert.ok(x >= 4 - 1e-9 && x <= 40 + 1e-9 && y >= 4 - 1e-9 && y <= 40 + 1e-9, `${x},${y} inside the tile`)
+  }
+  // 50 wide x 33 high: the width fills the tile, the height is centred.
+  const [x0, y0] = lines[0].points[0] // the bottom-left corner (-25, -16.5)
+  assert.ok(Math.abs(x0 - 4) < 1e-9, `left edge at the padding: ${x0}`)
+  assert.ok(Math.abs(y0 - (22 + ((33 / 50) * 36) / 2)) < 1e-9, `bottom edge, centred, y up: ${y0}`)
+  assert.deepEqual(sketchThumb(sketch({ summary: null }), 44, 4), [])
+})
+
 // Disconnection gate: the browser, the view and the history must read it.
 test('the browser and the view read the finished sketches', () => {
   const tree = src('components/panels/ChapterList.tsx')
@@ -95,4 +112,20 @@ test('the browser and the view read the finished sketches', () => {
   const view = src('components/viewport/FinishedSketches.tsx')
   assert.match(view, /sketchPaths\(/, 'the view draws them')
   assert.match(src('components/viewport/CADViewport.tsx'), /<FinishedSketches\b/, 'the view mounts it')
+  const strip = src('components/panels/FilmStrip.tsx')
+  assert.match(strip, /sketchThumb\(/, 'a sketch step shows the sketch')
+  assert.match(strip, /onDoubleClick/, 'a sketch step opens on double-click')
+})
+
+test('a history step\'s menu speaks a person\'s words: Edit sketch, copy details, remove steps', () => {
+  // Sketch audit item 6: the menu read "id · 140a9e6e…", "kind ·
+  // sketch_create", "json · full event" -- a developer's, with no Edit.
+  const menu = src('components/panels/Timeline.tsx')
+  const body = menu.slice(menu.indexOf('function EventContextMenu('))
+  assert.match(body, />\s*Edit sketch\s*</, 'a sketch step offers Edit sketch')
+  assert.match(body, /Copy step details/, 'one plain item copies the details for a report')
+  for (const jargon of ['id ·', 'kind ·', 'json ·', 'rewind to here', 'delete from here']) {
+    assert.ok(!body.includes(jargon), `no "${jargon}" in the menu`)
+  }
+  assert.match(menu, /onEditSketch=/, 'the strip wires the action')
 })

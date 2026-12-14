@@ -110,3 +110,30 @@ export function sketchShown(s: FinishedSketch, toggled: Set<string>): boolean {
   const standsAlone = s.used_by.length === 0
   return standsAlone !== toggled.has(finishedSketchId(s.sequence))
 }
+
+/**
+ * A sketch step's picture: the sketch's own lines fitted into a `px` square
+ * tile with `pad` around them, y up (a drawing's sense), aspect kept and
+ * centred. Empty when nothing was saved to draw.
+ */
+export function sketchThumb(
+  s: FinishedSketch,
+  px: number,
+  pad: number,
+): { points: Vec2[]; construction: boolean }[] {
+  const paths = sketchPaths(s).filter((p) => p.pts.length > 1)
+  const all = paths.flatMap((p) => p.pts)
+  if (all.length === 0) return []
+  const xs = all.map((p) => p[0])
+  const ys = all.map((p) => p[1])
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
+  const inner = px - 2 * pad
+  const span = Math.max(x1 - x0, y1 - y0) || 1
+  const k = inner / span
+  const ox = pad + (inner - (x1 - x0) * k) / 2
+  const oy = pad + (inner - (y1 - y0) * k) / 2
+  return paths.map((p) => ({
+    points: p.pts.map(([x, y]) => [ox + (x - x0) * k, oy + (y1 - y) * k] as Vec2),
+    construction: p.construction,
+  }))
+}

@@ -134,6 +134,7 @@ pub fn chapters(events: &[TimelineEvent]) -> Vec<Chapter> {
     let mut out = fold_sketch_edits(events, all_chapters(events));
     assign_parts(events, &mut out);
     assign_sketches(events, &mut out);
+    name_finished_sketches(events, &mut out);
     for c in &mut out {
         c.instances.retain(|i| !gone(i));
     }
@@ -188,6 +189,34 @@ fn assign_parts(events: &[TimelineEvent], chapters: &mut [Chapter]) {
             i.part = part_of(i);
         }
         c.part = part_of(c);
+    }
+}
+
+/// A finished sketch's chapter takes the name its `sketch_create` step
+/// records ("Sketch 2"): the history and the browser call it what the
+/// person and the agent call it. A name a `set_name` already gave wins; a
+/// step recorded before sketches were named keeps none.
+fn name_finished_sketches(events: &[TimelineEvent], chapters: &mut [Chapter]) {
+    for c in chapters
+        .iter_mut()
+        .filter(|c| c.kind == "sketch" && c.name.is_none())
+    {
+        c.name = events
+            .iter()
+            .find(|e| e.sequence_number == c.anchor)
+            .and_then(|e| match &e.operation {
+                Operation::Generic {
+                    command_type,
+                    parameters,
+                } if command_type == "sketch_create" => parameters
+                    .get("params")
+                    .unwrap_or(parameters)
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|n| !n.trim().is_empty())
+                    .map(str::to_string),
+                _ => None,
+            });
     }
 }
 

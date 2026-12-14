@@ -3,6 +3,7 @@ import { shortcutOf } from '@/lib/commands/catalog'
 import { HISTORY_CHANGED_EVENT } from '@/lib/history'
 import { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { useWSStore } from '@/stores/ws-store'
+import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useActionErrorStore } from '@/stores/action-error-store'
 import { useDocumentStore } from '@/stores/document-store'
 import { isCurrentScope, scopeToken } from '@/lib/document-scope'
@@ -15,7 +16,6 @@ import {
   durabilityNotice,
   parseDurabilityStatus,
   checkpointNameRefusal,
-  normalizeKind,
   symbolForOperation,
   shortLabel,
   truncateRequestBody,
@@ -1596,6 +1596,20 @@ export function Timeline() {
         <EventContextMenu
           menu={menu}
           onClose={closeMenu}
+          onEditSketch={
+            SKETCH_STEPS.has(menu.event.operation_type)
+              ? () => {
+                  closeMenu()
+                  const name = stepName(menu.event) ?? 'the sketch'
+                  void useSketchBench
+                    .getState()
+                    .editFeatureSketch([menu.event.sequence_number], name)
+                    .then((r) => {
+                      if (!r.ok) flashActionError(`${name} cannot be opened: ${r.reason}`)
+                    })
+                }
+              : undefined
+          }
           onTruncate={async (mode) => {
             const sessionId = useWSStore.getState().sessionId
             if (!sessionId) {
@@ -1645,15 +1659,29 @@ export function Timeline() {
   )
 }
 
-// ─── Per-event context menu (right-click → copy id / kind / json) ───
+// ─── Per-step context menu (right-click a step of the history) ───
+
+/** Steps whose sketch can be opened again: a finished sketch, and a feature
+ *  built from one (the server finds the sketch among the steps). */
+const SKETCH_STEPS = new Set(['sketch_create', 'sketch_extrude', 'sketch_revolve'])
+
+/** The name a step records ("Sketch 2"), when it records one. */
+function stepName(e: EventSummary): string | null {
+  const op = e.operation as { parameters?: { params?: { name?: unknown } } } | undefined
+  const name = op?.parameters?.params?.name
+  return typeof name === 'string' && name.trim() ? name : null
+}
 
 function EventContextMenu({
   menu,
   onClose,
+  onEditSketch,
   onTruncate,
 }: {
   menu: EventContextMenuState
   onClose: () => void
+  /** Open the step's sketch in the sketch tool (sketch steps only). */
+  onEditSketch?: () => void
   onTruncate: (mode: 'from_here' | 'after_here') => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -1731,7 +1759,6 @@ function EventContextMenu({
     2,
   )
 
-  const kind = normalizeKind(menu.event.operation_type)
 
   return (
     <div
@@ -1740,22 +1767,19 @@ function EventContextMenu({
       style={{ left: pos.x, top: pos.y, visibility: pos.ready ? 'visible' : 'hidden' }}
       role="menu"
     >
-      <TimelineMenuItem onClick={() => copy(menu.event.id)}>
-        <span className="text-muted-foreground">id ·</span> {menu.event.id.slice(0, 8)}…
-      </TimelineMenuItem>
-      <TimelineMenuItem onClick={() => copy(kind)}>
-        <span className="text-muted-foreground">kind ·</span> {kind}
-      </TimelineMenuItem>
-      <TimelineMenuItem onClick={() => copy(fullJson)}>
-        <span className="text-muted-foreground">json ·</span> full event
+      {onEditSketch && (
+        <>
+          <TimelineMenuItem onClick={onEditSketch}>Edit sketch</TimelineMenuItem>
+          <div className="my-1 border-t border-border/40" />
+        </>
+      )}
+      <TimelineMenuItem onClick={() => onTruncate('after_here')}>Remove the steps after this one</TimelineMenuItem>
+      <TimelineMenuItem onClick={() => onTruncate('from_here')} danger>
+        Remove this step and the ones after it
       </TimelineMenuItem>
       <div className="my-1 border-t border-border/40" />
-      <TimelineMenuItem onClick={() => onTruncate('after_here')}>
-        <span className="text-muted-foreground">↺ ·</span> rewind to here
-      </TimelineMenuItem>
-      <TimelineMenuItem onClick={() => onTruncate('from_here')} danger>
-        <span className="text-muted-foreground">✕ ·</span> delete from here
-      </TimelineMenuItem>
+      {/* For a bug report: the step as recorded (its kind is in it). */}
+      <TimelineMenuItem onClick={() => copy(fullJson)}>Copy step details</TimelineMenuItem>
     </div>
   )
 }

@@ -26,6 +26,11 @@ import { DocumentScopedCache, scopeToken } from '@/lib/document-scope'
 import { shareInFlight } from '@/lib/in-flight'
 import { createLimiter } from '@/lib/request-limiter'
 import { useDocumentStore } from '@/stores/document-store'
+import { useFinishedSketches } from '@/hooks/use-finished-sketches'
+import { sketchThumb, sketchWords } from '@/lib/finished-sketches'
+import type { FinishedSketch } from '@/lib/csketch-api'
+import { useSketchBench } from '@/stores/sketch-bench-store'
+import { alertDialog } from '@/lib/app-dialog'
 
 // Compact clips (Varun 2026-11-13): the viewport is the viewer; the track is
 // an index.
@@ -58,14 +63,11 @@ const pictureSlots = createLimiter(6)
  *  then on): a step's picture is fetched when it can be seen, not because
  *  the strip has a row for it. */
 function useSeen(ref: React.RefObject<HTMLElement | null>): boolean {
-  const [seen, setSeen] = useState(false)
+  // Without an IntersectionObserver there is no way to tell: seen at once.
+  const [seen, setSeen] = useState(() => typeof IntersectionObserver === 'undefined')
   useEffect(() => {
     const el = ref.current
     if (seen || !el) return
-    if (typeof IntersectionObserver === 'undefined') {
-      setSeen(true)
-      return
-    }
     const watch = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) setSeen(true)
@@ -159,6 +161,27 @@ export function FramePicture({
   )
 }
 
+/** A sketch step's picture: the sketch itself (a render of the part has
+ *  nothing of a sketch in it). */
+function SketchThumb({ sketch }: { sketch: FinishedSketch }) {
+  const lines = sketchThumb(sketch, FRAME_PX, 5)
+  return (
+    <svg width={FRAME_PX} height={FRAME_PX} viewBox={`0 0 ${FRAME_PX} ${FRAME_PX}`} aria-hidden className="block">
+      {lines.map((l, i) => (
+        <polyline
+          key={i}
+          points={l.points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(' ')}
+          fill="none"
+          stroke="#3498db"
+          strokeWidth={l.construction ? 0.8 : 1.4}
+          strokeDasharray={l.construction ? '2 1.5' : undefined}
+          strokeLinejoin="round"
+        />
+      ))}
+    </svg>
+  )
+}
+
 function TransportButton({
   label,
   onClick,
@@ -193,6 +216,9 @@ export function FilmStrip({
   const viewing = useHistoryView((s) => s.step)
   const selectedChapter = useHistoryView((s) => s.selectedChapter)
   const view = useHistoryView((s) => s.view)
+  // A finished sketch's step shows the sketch, and opens on double-click.
+  const finished = useFinishedSketches()
+  const sketchAt = new Map(finished.map((s) => [s.sequence, s]))
   const scroller = useRef<HTMLDivElement>(null)
   const dragRef = useRef(false)
   const [dragging, setDragging] = useState(false)
@@ -340,12 +366,26 @@ export function FilmStrip({
             const current = i === at
             const ahead = i > at
             const title = chapterTitle(c)
+            const sketch = c.kind === 'sketch' ? sketchAt.get(c.anchor) : undefined
+            const hover = sketch ? `${sketchWords(sketch)} -- double-click to edit` : title
             return (
               <li
                 key={c.anchor}
                 data-frame={i}
                 onContextMenu={onFrameContextMenu ? (e) => onFrameContextMenu(e, c.anchor) : undefined}
-                title={c.sound ? title : `${title} — not sound: ${c.refusals[0]?.reason ?? c.refusals[0]?.status ?? ''}`}
+                onDoubleClick={
+                  sketch
+                    ? () => {
+                        void useSketchBench
+                          .getState()
+                          .editFeatureSketch([c.anchor], title)
+                          .then((r) => {
+                            if (!r.ok) void alertDialog({ title: `${title} cannot be opened`, body: r.reason })
+                          })
+                      }
+                    : undefined
+                }
+                title={c.sound ? hover : `${hover} — not sound: ${c.refusals[0]?.reason ?? c.refusals[0]?.status ?? ''}`}
                 className="flex w-[52px] shrink-0 flex-col items-center gap-0.5"
                 style={{
                   opacity: ahead ? 0.42 : 1,
@@ -366,7 +406,11 @@ export function FilmStrip({
                     transition: reduced ? 'none' : 'box-shadow 260ms ease-out, border-color 200ms ease-out',
                   }}
                 >
-                  <FramePicture key={`${branch}:${c.anchor}`} branch={branch} seq={c.anchor} alt={`The part after ${title}`} />
+                  {sketch ? (
+                    <SketchThumb sketch={sketch} />
+                  ) : (
+                    <FramePicture key={`${branch}:${c.anchor}`} branch={branch} seq={c.anchor} alt={`The part after ${title}`} />
+                  )}
                   <span className="absolute left-0 top-0">
                     <Icon size={14} />
                   </span>
