@@ -953,6 +953,14 @@ function segOf(s: CSketchSummary, id: string): [Vec2, Vec2] | null {
   ]
 }
 
+/** The sketch's origin point -- a point at 0,0, a fixed one first -- or
+ *  null when it has none yet (the dimension tool makes one when the origin
+ *  is picked). */
+export function originPointOf(s: CSketchSummary): string | null {
+  const at0 = s.points.filter((p) => Math.abs(p.x) < 1e-9 && Math.abs(p.y) < 1e-9)
+  return (at0.find((p) => p.is_fixed) ?? at0[0])?.id ?? null
+}
+
 export function dimensionFor(sel: EntityRef[], s: CSketchSummary): DimensionOffer | null {
   if (sel.length === 1) {
     const r = sel[0]

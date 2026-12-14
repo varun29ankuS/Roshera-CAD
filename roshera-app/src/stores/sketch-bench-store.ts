@@ -32,6 +32,7 @@ import {
   nearerEnd,
   planShape,
   applyTyped,
+  originPointOf,
   typeableSizes,
   typingStart,
   typedKey,
@@ -109,6 +110,10 @@ interface BenchState {
   applyConstraint: (offer: ConstraintOffer) => Promise<void>
   /** Pin a point where it is (its X and Y held): how a sketch stops sliding. */
   fixPoint: (pointId: string) => Promise<void>
+  /** Pick the sketch's origin (dimension / select tools): its point at 0,0,
+   *  made and fixed there the first time. "A vertical line 10 mm from 0,0"
+   *  is then the origin and the line, dimensioned. */
+  pickOrigin: (additive: boolean) => Promise<void>
   addDimension: (offer: DimensionOffer, value: number) => Promise<void>
   editDimension: (cid: string, value: number) => Promise<void>
   selectConstraint: (cid: string | null) => void
@@ -377,6 +382,32 @@ export const useSketchBench = create<BenchState>((set, get) => {
         await csketchApi.solve(id)
         set({ selection: [] })
       }),
+
+    pickOrigin: async (additive) => {
+      const summary = get().summary
+      if (!summary || !get().sketchId) return
+      let pid = originPointOf(summary)
+      if (!pid) {
+        const ids = await commit([{ op: 'point', key: 'origin', at: [0, 0] }])
+        pid = ids?.get('origin') ?? null
+        if (!pid) return
+        const made = pid
+        await op(async (id) => {
+          for (const d of [{ XCoordinate: 0 }, { YCoordinate: 0 }] as DimensionalConstraint[]) {
+            await csketchApi.addConstraint(id, {
+              id: crypto.randomUUID(),
+              constraint_type: { Dimensional: d },
+              entities: [{ Point: made }],
+              priority: 'Required',
+              status: 'Satisfied',
+              name: null,
+            })
+          }
+          await csketchApi.solve(id)
+        })
+      }
+      get().select({ Point: pid }, additive)
+    },
 
     addDimension: (offer, value) =>
       op(async (id) => {

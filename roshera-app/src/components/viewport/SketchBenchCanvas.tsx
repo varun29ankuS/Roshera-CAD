@@ -127,25 +127,26 @@ function BenchSurface() {
   // What a click would pick (Varun 2026-12-14: nothing highlighted on hover,
   // so a person could not tell which line a click would take).
   const [hover, setHover] = useState<EntityRef | null>(null)
+  const [originHot, setOriginHot] = useState(false)
   // A drawing tool's cursor is a crosshair over the sketch (a hand over what
   // a pick tool would take, below).
   const tool = useSketchBench((s) => s.tool)
   const [over, setOver] = useState(false)
   useEffect(() => {
-    if (!over || hover || tool === 'select') return
+    if (!over || hover || originHot || tool === 'select') return
     document.body.style.cursor = 'crosshair'
     return () => {
       document.body.style.cursor = ''
     }
-  }, [over, hover, tool])
+  }, [over, hover, originHot, tool])
   // A hand over what a click would pick.
   useEffect(() => {
-    if (!hover) return
+    if (!hover && !originHot) return
     document.body.style.cursor = 'pointer'
     return () => {
       document.body.style.cursor = ''
     }
-  }, [hover])
+  }, [hover, originHot])
 
   const toUv = useCallback(
     (e: ThreeEvent<PointerEvent>): Vec2 => {
@@ -172,8 +173,11 @@ function BenchSurface() {
         : snap(uv, targets, { reach: reachRef.current, grid, axes: true })
       cursor.set(snapped)
       if (!dragging && summary) {
-        const under = hoverPick(useSketchBench.getState().tool, uv, paths, summary, reachRef.current)
+        const tool = useSketchBench.getState().tool
+        const under = hoverPick(tool, uv, paths, summary, reachRef.current)
         setHover((h) => (h === under || (h && under && sameRef(h, under)) ? h : under))
+        // The origin lights up where a click would pick it.
+        setOriginHot(!under && (tool === 'select' || tool === 'dimension') && Math.hypot(uv[0], uv[1]) < reachRef.current)
       }
       if (dragRef.current) {
         dragRef.current = { id: dragRef.current.id, at: snapped.at }
@@ -225,6 +229,11 @@ function BenchSurface() {
         const hit = s ? pickEntity(uv, paths, s, reachRef.current) : null
         if (bench.tool === 'select' || bench.tool === 'dimension') {
           bench.selectConstraint(null)
+          // The origin is pickable: dimension a line or point to it.
+          if (!hit && Math.hypot(uv[0], uv[1]) < reachRef.current) {
+            void bench.pickOrigin(additive || bench.tool === 'dimension')
+            return
+          }
           bench.select(hit, additive || bench.tool === 'dimension')
           return
         }
@@ -252,6 +261,7 @@ function BenchSurface() {
     useBenchCursor.getState().set(null)
     setHover(null)
     setOver(false)
+    setOriginHot(false)
   }, [])
 
   const isSelected = (ref: Parameters<typeof sameRef>[0]) => selection.some((r) => sameRef(r, ref))
@@ -331,6 +341,24 @@ function BenchSurface() {
           />
         )
       })}
+
+      {/* The origin, where a click would pick it: a ring, as a point's. */}
+      {originHot && !drag && (
+        <LiveLine
+          points={lift(
+            Array.from({ length: 17 }, (_, i) => {
+              const t = (i / 16) * 2 * Math.PI
+              const r = mark * 1.4
+              return [r * Math.cos(t), r * Math.sin(t)] as Vec2
+            }),
+            plane,
+          )}
+          color={colors.hover}
+          lineWidth={2.5}
+          depthTest={false}
+          renderOrder={9}
+        />
+      )}
 
       {/* A hovered point: a ring round it, as the drag ring. */}
       {hover && 'Point' in hover && !drag && known.has(hover.Point) && (
@@ -632,6 +660,9 @@ function ConstraintMarks({ dark, ink }: { dark: boolean; ink: string }) {
         return []
       }
       const [kind, raw] = Object.entries(t.Dimensional)[0] as [string, number]
+      // The origin point's own X = 0 / Y = 0 locks: its amber dot says it is
+      // fixed; two "0" tags at the origin are noise.
+      if ((kind === 'XCoordinate' || kind === 'YCoordinate') && raw === 0 && Math.hypot(at[0], at[1]) < 1e-9) return []
       const deg = kind === 'Angle'
       const value = deg ? (raw * 180) / Math.PI : raw
       const prefix = kind === 'Diameter' ? 'Ø' : kind === 'Radius' ? 'R' : ''

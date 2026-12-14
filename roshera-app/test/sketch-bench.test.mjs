@@ -669,3 +669,24 @@ test('a size tag stays in the visible part of the view', async () => {
   assert.deepEqual(keepInView([-50, 900], view, { right: 0 }), [60, 700 - 30], 'past the left and the bottom')
   assert.deepEqual(keepInView([400, -20], view, { right: 0 }), [400, 30])
 })
+
+// Varun 2026-12-14: "the dimensioning should be done to be able to place the
+// sketch properly ... What if I want to place a vertical line 10 mm from 0,0?"
+// The origin is pickable by the dimension and select tools: the sketch's
+// point at 0,0, made (and fixed there) the first time it is picked.
+test('the origin point of a sketch: a point at 0,0, a fixed one first', async () => {
+  const { originPointOf } = await lib()
+  const s = (points) => ({ points, lines: [], circles: [], arcs: [] })
+  assert.equal(originPointOf(s([{ id: 'a', x: 1, y: 0, is_fixed: false }])), null)
+  assert.equal(originPointOf(s([{ id: 'a', x: 0, y: 0, is_fixed: false }])), 'a')
+  assert.equal(originPointOf(s([{ id: 'a', x: 0, y: 0, is_fixed: false }, { id: 'b', x: 0, y: 1e-12, is_fixed: true }])), 'b')
+})
+
+test('a click on the origin picks it in the dimension and select tools', async () => {
+  const { readFileSync } = await import('node:fs')
+  const canvas = readFileSync(new URL('../src/components/viewport/SketchBenchCanvas.tsx', import.meta.url), 'utf8')
+  assert.match(canvas, /bench\.pickOrigin\(/)
+  const store = readFileSync(new URL('../src/stores/sketch-bench-store.ts', import.meta.url), 'utf8')
+  assert.match(store, /pickOrigin: async \(additive\)/)
+  assert.match(store, /\{ XCoordinate: 0 \}, \{ YCoordinate: 0 \}/, 'made at the origin, it is fixed there')
+})
