@@ -35,6 +35,7 @@ import { LensStoryCard } from './LensStoryCard'
 import { SketchOverlay } from './SketchOverlay'
 import { ServerSketches } from './ServerSketches'
 import { FinishedSketches } from './FinishedSketches'
+import { OriginPlanes } from './OriginPlanes'
 import { SketchPanel } from '@/components/panels/SketchPanel'
 import { SketchBenchBar } from '@/components/sketch/SketchBenchBar'
 import { SketchBenchCanvas } from './SketchBenchCanvas'
@@ -213,6 +214,8 @@ export function CADViewport() {
         <ServerSketches />
         {/* The finished sketches of the history, on their planes. */}
         <FinishedSketches />
+        {/* New sketch: the origin planes, picked in the view. */}
+        <OriginPlanes />
         <PartLabels />
         <PartDimensions />
         <GdtAnnotations />

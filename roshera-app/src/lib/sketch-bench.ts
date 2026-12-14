@@ -13,7 +13,7 @@
  *  - `entityPaths`, `pickEntity`: what to draw, and what a click hits.
  */
 
-import type { CSketchSummary, EntityRef, GeometricConstraint, SketchSolveReport } from './csketch-api'
+import type { CSketchPlane, CSketchSummary, EntityRef, GeometricConstraint, SketchSolveReport } from './csketch-api'
 
 export type Vec2 = [number, number]
 
@@ -1131,4 +1131,26 @@ export function latestWins<T>(
       while (running) await running
     },
   }
+}
+
+/**
+ * How a sketch is looked at: straight at its plane (Varun 2026-12-14: "why
+ * do I see the 3rd dimension when I am looking at a 2d plane?"). A standard
+ * plane by its view preset; a face's frame along its normal (u x v, toward
+ * the viewer) with its v axis up.
+ */
+export function sketchViewOf(
+  plane: CSketchPlane,
+): { preset: string } | { direction: [number, number, number]; up: [number, number, number] } {
+  if (plane === 'xy') return { preset: 'top' }
+  if (plane === 'xz') return { preset: 'front' }
+  if (plane === 'yz') return { preset: 'right' }
+  const [u, w] = [plane.u_axis, plane.v_axis]
+  // `+ 0` turns a -0 into 0, so a direction compares (and prints) cleanly.
+  const direction: [number, number, number] = [
+    u[1] * w[2] - u[2] * w[1] + 0,
+    u[2] * w[0] - u[0] * w[2] + 0,
+    u[0] * w[1] - u[1] * w[0] + 0,
+  ]
+  return { direction, up: [w[0] + 0, w[1] + 0, w[2] + 0] }
 }

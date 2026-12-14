@@ -16,6 +16,7 @@
 import { create } from 'zustand'
 import { HISTORY_CHANGED_EVENT, timelineAction } from '@/lib/history'
 import { onDocumentChange } from '@/lib/document-scope'
+import { useSceneStore, type CameraProjection } from '@/stores/scene-store'
 import {
   csketchApi,
   type Constraint,
@@ -41,6 +42,7 @@ import {
   type Vec2,
   dragHeldBackNote,
   latestWins,
+  sketchViewOf,
 } from '@/lib/sketch-bench'
 
 const API_BASE = `${(import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL ?? ''}/api`
@@ -734,4 +736,23 @@ export const useSketchBench = create<BenchState>((set, get) => {
 // 2026-12-14, item 18: reads 400, Apply 422 after a switch).
 onDocumentChange((_documentId, entry) => {
   if (entry === 'switched' && useSketchBench.getState().sketchId) useSketchBench.getState().close()
+})
+
+// A sketch is looked at straight on (Varun 2026-12-14: "why do I see the 3rd
+// dimension when I am looking at a 2d plane?"): opening one -- New sketch or
+// a finished one reopened -- turns the view orthographic and faces its
+// plane; closing gives back the projection the person had.
+let projectionBefore: CameraProjection | null = null
+useSketchBench.subscribe((now, before) => {
+  const scene = useSceneStore.getState()
+  if (now.sketchId && !before.sketchId) {
+    projectionBefore = scene.cameraProjection
+    scene.setCameraProjection('orthographic')
+    const view = sketchViewOf(now.plane)
+    if ('preset' in view) scene.setCameraPreset(view.preset)
+    else scene.setCameraView(view)
+  } else if (!now.sketchId && before.sketchId && projectionBefore) {
+    scene.setCameraProjection(projectionBefore)
+    projectionBefore = null
+  }
 })

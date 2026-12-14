@@ -394,3 +394,41 @@ test('hovering shows what a click would pick -- with a tool that picks, not whil
   assert.equal(hoverPick('line', [5, 0.2], paths, s, 0.5), null, 'drawing: the snap marker says it')
   assert.equal(hoverPick('select', [5, 3], paths, s, 0.5), null, 'nothing in reach')
 })
+
+test('a sketch is looked at straight on: the view faces its plane', async () => {
+  // Varun 2026-12-14: "why do I see the 3rd dimension when I am looking at a
+  // 2d plane?" -- the sketch opened in a perspective view, and a reopened
+  // sketch did not turn the camera at all.
+  const { sketchViewOf } = await lib()
+  assert.deepEqual(sketchViewOf('xy'), { preset: 'top' })
+  assert.deepEqual(sketchViewOf('xz'), { preset: 'front' })
+  assert.deepEqual(sketchViewOf('yz'), { preset: 'right' })
+  // A face's frame: look along its normal (u x v), its v up.
+  assert.deepEqual(sketchViewOf({ origin: [0, 0, 10], u_axis: [0, 1, 0], v_axis: [-1, 0, 0] }), {
+    direction: [0, 0, 1],
+    up: [-1, 0, 0],
+  })
+})
+
+test('opening a sketch turns the view flat and straight on; closing gives the old projection back', async () => {
+  const { readFileSync } = await import('node:fs')
+  const store = readFileSync(new URL('../src/stores/sketch-bench-store.ts', import.meta.url), 'utf8')
+  assert.match(store, /useSketchBench\.subscribe\(/, 'the store watches its own open and close')
+  assert.match(store, /setCameraProjection\('orthographic'\)/, 'a sketch is drawn in an orthographic view')
+  assert.match(store, /sketchViewOf\(/, 'and faces its plane')
+})
+
+test('New sketch shows the three origin planes in the view: hover tints one, a click starts the sketch on it', async () => {
+  // Varun 2026-12-14: "when selecting xy, yz, or xz, there should be small
+  // planes highlighted which should show plane when hovered ... and user
+  // must be able to select the plane through clicking".
+  const { readFileSync } = await import('node:fs')
+  const read = (rel) => readFileSync(new URL(`../src/${rel}`, import.meta.url), 'utf8')
+  const planes = read('components/viewport/OriginPlanes.tsx')
+  assert.match(planes, /useToolStore\(\(s\) => s\.id\) === 'new-sketch'/, 'shown only while New sketch is open')
+  assert.match(planes, /onPointerOver/, 'hover is seen')
+  assert.match(planes, /setText\('plane'/, 'a click sets the plane')
+  assert.match(planes, /commitTool\(\)/, 'and starts the sketch')
+  assert.match(planes, /intersections\[0\]/, 'only the nearest thing under the cursor -- a part face in front still gets the click')
+  assert.match(read('components/viewport/CADViewport.tsx'), /<OriginPlanes\b/, 'the view mounts it')
+})
