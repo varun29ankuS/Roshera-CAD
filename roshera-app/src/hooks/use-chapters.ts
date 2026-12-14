@@ -11,12 +11,15 @@ import { useSceneStore } from '@/stores/scene-store'
 import { forgetKeptSteps } from '@/stores/history-view-store'
 import { useDocumentStore } from '@/stores/document-store'
 import { isCurrentScope, scopeToken } from '@/lib/document-scope'
-import { createCoalescer } from '@/lib/shared-fetch'
+import { createCoalescer, newerAnswer, settleDelay } from '@/lib/shared-fetch'
 import { useBranchStore } from '@/stores/branch-store'
 
 /** Every `useChapters` reader shares one in-flight request per branch and
  *  document (`lib/shared-fetch.ts`): four or five panels react to the same
  *  change, and the route replays and certifies the history each time. */
+/** Changes this close together load together (`settleDelay`). */
+const SETTLE_MS = 150
+
 const shareChapters = createCoalescer<Awaited<ReturnType<typeof fetchChapters>>>()
 
 export interface ChaptersState {
@@ -49,6 +52,9 @@ export function useChapters(branchOverride?: string): ChaptersState {
   // previous document's history under the new tab is a wrong answer.
   const documentEpoch = useDocumentStore((s) => s.epoch)
   const request = useRef(0)
+  // The newest reload whose answer is on screen, and when the last one started.
+  const shown = useRef(0)
+  const lastStart = useRef<number | null>(null)
   const lastShape = useRef('')
   const shapeEpoch = useRef(documentEpoch)
 
@@ -80,12 +86,15 @@ export function useChapters(branchOverride?: string): ChaptersState {
       shapeEpoch.current = documentEpoch
       lastShape.current = ''
     }
-    // A short settle so a burst of edits (a pattern's instances) loads once.
+    // At once after a quiet spell (an undo shows now); a burst of edits (a
+    // pattern's instances) waits for the settle window and loads once more.
     const t = window.setTimeout(() => {
+      lastStart.current = performance.now()
       shareChapters(`${token.generation}:${branch}`, changedAt, () => fetchChapters(branch))
         .then((r) => {
-          // A newer request, or an answer about a document no longer open.
-          if (id !== request.current || !isCurrentScope(token)) return
+          // A newer answer already shown, or a document no longer open.
+          if (!newerAnswer(id, shown.current) || !isCurrentScope(token)) return
+          shown.current = id
           // The history changed shape (undo, redo, an edited chapter): a
           // kept step may now mean a different state -- forget them all.
           const shape = JSON.stringify(r.chapters.map((c) => [c.anchor, c.events]))
@@ -95,10 +104,10 @@ export function useChapters(branchOverride?: string): ChaptersState {
           setState({ chapters: part, documents, isSound: r.is_sound, loading: false, error: null })
         })
         .catch((e: unknown) => {
-          if (id !== request.current) return
+          if (!newerAnswer(id, shown.current)) return
           setState((s) => ({ ...s, loading: false, error: e instanceof Error ? e.message : String(e) }))
         })
-    }, 150)
+    }, settleDelay(changedAt, lastStart.current, SETTLE_MS))
     return () => window.clearTimeout(t)
   }, [branch, objects, historyTick, documentEpoch])
 

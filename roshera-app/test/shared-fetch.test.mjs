@@ -79,3 +79,28 @@ test('a failed request fails every reader sharing it, and the next one retries',
   await assert.rejects(share('main', 0, boom), /HTTP 500/)
   assert.equal(started, 2)
 })
+
+// Varun 2026-12-14: "ctrl+z, undo is instant on solidcraft ... on ours it's
+// super slow". Undo answered in 14 ms, yet the history showed it 330 ms later:
+// every change waited out a 150 ms settle, and the scene update plus the
+// undo's own signal started that wait twice. The first change after a quiet
+// spell loads at once; only changes inside the window wait for it to close.
+import { settleDelay, newerAnswer } from '../src/lib/shared-fetch.ts'
+
+test('the first change after a quiet spell reloads at once', () => {
+  assert.equal(settleDelay(1000, null, 150), 0)
+  assert.equal(settleDelay(1000, 700, 150), 0) // the last load started long ago
+})
+
+test('a change inside the window waits only until the window closes', () => {
+  assert.equal(settleDelay(1040, 1000, 150), 110)
+  assert.equal(settleDelay(1150, 1000, 150), 0)
+})
+
+test('an answer is shown unless a newer one is already on screen', () => {
+  // A reload superseded by a change whose own reload has not landed yet still
+  // shows: it is newer than what is on screen, and the next one replaces it.
+  assert.equal(newerAnswer(3, 2), true)
+  assert.equal(newerAnswer(3, 4), false) // a later answer landed first
+  assert.equal(newerAnswer(3, 3), false)
+})
