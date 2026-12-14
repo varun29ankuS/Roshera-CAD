@@ -16524,6 +16524,80 @@ async fn preview_of_a_sketch_extrude_shows_the_body_and_makes_none() {
     );
 }
 
+/// Live check 2026-12-14: a finished sketch was in no tree and no view,
+/// every history step read "Sketch" (the step's name was null), and the tree
+/// had nothing to draw. A sketch finished without a name is numbered as CAD
+/// trees number them, the list carries what it draws (the same summary the
+/// sketch tool draws), and an undone sketch is not listed -- the list is the
+/// part as it is, not every step ever recorded.
+#[tokio::test]
+async fn a_finished_sketch_is_numbered_listed_with_its_drawing_and_gone_when_undone() {
+    let state = make_test_state().await;
+    let first = drawn_rectangle(&state).await;
+    let (s, a) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{first}/finish"), json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["name"], "Sketch 1", "{a}");
+    let second = drawn_rectangle(&state).await;
+    let (_, b) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{second}/finish"), json!({})),
+    )
+    .await;
+    assert_eq!(b["name"], "Sketch 2", "{b}");
+
+    let (s, list) = dispatch(&state, json_get("/api/timeline/sketches")).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let sketches = list["sketches"].as_array().cloned().unwrap_or_default();
+    assert_eq!(sketches.len(), 2, "{list}");
+    assert_eq!(sketches[0]["name"], "Sketch 1");
+    let drawing = &sketches[0]["summary"];
+    // `drawn_rectangle` draws one rectangle entity, 10 x 6 at (5, 3).
+    let rects = drawing["rectangles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(rects.len(), 1, "the rectangle it draws: {drawing}");
+    assert_eq!(rects[0]["width"], 10.0, "{drawing}");
+    assert_eq!(rects[0]["height"], 6.0, "{drawing}");
+
+    let (us, ubody) = dispatch(
+        &state,
+        json_post(
+            "/api/timeline/undo",
+            json!({ "session_id": uuid::Uuid::new_v4().to_string() }),
+        ),
+    )
+    .await;
+    assert_eq!(us, StatusCode::OK, "undo; body = {ubody}");
+    let (_, list) = dispatch(&state, json_get("/api/timeline/sketches")).await;
+    let names: Vec<String> = list["sketches"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["Sketch 1".to_string()],
+        "the undone sketch is gone: {list}"
+    );
+
+    // Finished again after the undo, the next sketch does not take the
+    // undone one's number twice in a way that clashes with a live sketch.
+    let third = drawn_rectangle(&state).await;
+    let (_, c) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{third}/finish"), json!({})),
+    )
+    .await;
+    assert_ne!(c["name"], "Sketch 1", "{c}");
+}
+
 #[tokio::test]
 async fn the_finished_sketches_are_listed_with_what_was_built_from_them() {
     let state = make_test_state().await;

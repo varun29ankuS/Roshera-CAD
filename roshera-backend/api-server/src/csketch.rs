@@ -5569,6 +5569,13 @@ pub async fn finish_csketch(
     let plane = req.plane.unwrap_or(crate::sketch::SketchPlane::XY);
     validate_wire_plane(&plane)?;
     let sketch = require_sketch(&state, id)?;
+    // Unnamed, it is numbered as CAD trees number sketches: the next
+    // "Sketch N" no step of the history (undone ones included) already has,
+    // so the history, the browser and the agent all call it the same.
+    let name = match req.name.clone().filter(|n| !n.trim().is_empty()) {
+        Some(n) => n,
+        None => next_sketch_name(&live_events(&state).await),
+    };
     let origin = plane.lift(0.0, 0.0);
     let u = plane.lift(1.0, 0.0);
     let v = plane.lift(0.0, 1.0);
@@ -5584,7 +5591,7 @@ pub async fn finish_csketch(
             "regions": regions,
             "profile_note": profile_note,
             "source": sketch.to_source(),
-            "name": req.name,
+            "name": name,
             // Its drawing (csketch_* steps) folds into this step.
             "csketch_id": id,
         }));
@@ -5616,8 +5623,28 @@ pub async fn finish_csketch(
         "success": true,
         "sequence": sequence,
         "csketch_id": id,
-        "name": req.name,
+        "name": name,
     })))
+}
+
+/// The next free "Sketch N": one past the highest N any sketch step of
+/// `events` was given, and past their count (steps recorded before sketches
+/// were named still took a number in the browser's order).
+fn next_sketch_name(events: &[timeline_engine::TimelineEvent]) -> String {
+    let steps: Vec<&timeline_engine::TimelineEvent> = events
+        .iter()
+        .filter(|e| step_command(e) == Some("sketch_create"))
+        .collect();
+    let highest = steps
+        .iter()
+        .filter_map(|e| step_params(e).get("name").and_then(|n| n.as_str()))
+        .filter_map(|n| {
+            n.strip_prefix("Sketch ")
+                .and_then(|k| k.trim().parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    format!("Sketch {}", highest.max(steps.len() as u64) + 1)
 }
 
 /// The live branch's events in order, once the recorder has settled.
@@ -6057,15 +6084,20 @@ pub async fn sketch_extrude_from_step(
     })))
 }
 
-/// `GET /api/timeline/sketches` -- the finished sketches of the live
-/// history, in order, as the history now has them (an edit applied, a
-/// deleted one gone): each one's step, name, plane, whether it has a closed
-/// outline to extrude, and the features built from it. The Extrude tool
-/// lists these (SolidCraft picks the only one by itself, study step 12).
+/// `GET /api/timeline/sketches` -- the finished sketches of the part as it
+/// is (an undone tail left out, an edit applied, a deleted one gone), in
+/// order: each one's step, name, plane, whether it has a closed outline to
+/// extrude, the features built from it, and what it draws (`summary`, the
+/// shape the sketch tool draws). The Extrude tool, the browser, the view and
+/// the history's pictures all read it, so they agree.
 pub async fn list_sketches(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let events = live_events(&state).await;
+    let _ = state.timeline_recorder.settle().await;
+    let branch = state.timeline_recorder.branch_id();
+    let events = crate::handlers::timeline::applied_events(&state, &branch)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "the history could not be read"))?;
     let overrides = timeline_engine::OverrideSet::collect(&events);
     let live = |e: &&timeline_engine::TimelineEvent| !overrides.is_suppressed(e.sequence_number);
     let used_by = |seq: u64| -> Vec<u64> {
@@ -6081,16 +6113,44 @@ pub async fn list_sketches(
         .iter()
         .filter(live)
         .filter(|e| step_command(e) == Some("sketch_create"))
-        .map(|e| {
+        .enumerate()
+        .map(|(i, e)| {
             let effective = overrides.overridden_event(e).unwrap_or_else(|| e.clone());
             let p = step_params(&effective);
             let profiles = p
                 .get("regions")
                 .and_then(|r| r.as_array())
                 .map_or(0, Vec::len);
+            // A step recorded before sketches were named reads in browser order.
+            let name = p
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Sketch {}", i + 1));
+            // What it draws: the saved sketch rebuilt, summarised exactly as
+            // the sketch tool summarises a live one. A step with no saved
+            // sketch has nothing to draw (null), never a guess.
+            let summary = p
+                .get(timeline_engine::mould::SKETCH_SOURCE_KEY)
+                .and_then(|src| {
+                    serde_json::from_value::<
+                            geometry_engine::sketch2d::sketch_source::SketchSource,
+                        >(src.clone())
+                        .ok()
+                })
+                .and_then(|src| {
+                    geometry_engine::sketch2d::sketch::Sketch::from_source(
+                        &src,
+                        geometry_engine::sketch2d::sketch::SketchAnchor::xy(),
+                    )
+                    .ok()
+                })
+                .and_then(|sk| serde_json::to_value(summarise(&sk)).ok())
+                .unwrap_or(serde_json::Value::Null);
             serde_json::json!({
                 "sequence": e.sequence_number,
-                "name": p.get("name"),
+                "name": name,
+                "summary": summary,
                 "origin": p.get("origin"),
                 "u_axis": p.get("u_axis"),
                 "v_axis": p.get("v_axis"),
