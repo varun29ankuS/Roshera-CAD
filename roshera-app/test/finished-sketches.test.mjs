@@ -129,3 +129,11 @@ test('a history step\'s menu speaks a person\'s words: Edit sketch, copy details
   }
   assert.match(menu, /onEditSketch=/, 'the strip wires the action')
 })
+
+test('a feature built from a sketch shows it: its row starts open once the sketch is known', () => {
+  // Varun 2026-12-14: "when I delete a extrusion, only then sketch shows ...
+  // every extrusion should show the sketch that caused it ... within it".
+  const tree = src('components/panels/ChapterList.tsx')
+  assert.match(tree, /folded === null \? sketch !== undefined : !folded/, 'open by default while it holds a sketch; the person\'s fold wins')
+  assert.match(tree, /partLabel\(g\.part, g\.features, /, 'parts are numbered in tree order')
+})

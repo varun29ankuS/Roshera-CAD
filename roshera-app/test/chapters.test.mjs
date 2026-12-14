@@ -122,3 +122,17 @@ test('an unnamed part reads as its first feature, not its internal id', async ()
   assert.equal(partLabel({ id: 'u', solidId: 13, name: 'Shaft' }, [f('Shaft body', 'cylinder')]), 'Shaft', 'a chosen name stands')
   assert.equal(partLabel({ id: 'u', solidId: 20, name: 'solid_20' }, []), 'Part 20', 'nothing to go by: a readable fallback')
 })
+
+test('a part named only for the tool that made it reads "Part N", so the tree reads Part 1 > Extrude 1 > Sketch 2', async () => {
+  // Varun 2026-12-14: "the tree heirarchy needs work" -- the part, its
+  // feature and the next extrude all read "Extrude".
+  const { partLabel } = await import('../src/lib/chapters-api.ts')
+  const f = (name, kind) => ({ kind, name, events: [1], anchor: 1, sound: true, refusals: [], author: 'user', author_detail: { kind: 'user' }, intent: null, instances: [] })
+  assert.equal(partLabel({ id: 'u', solidId: 0, name: 'Extrude 1' }, [f('Extrude 1', 'extrude')], 1), 'Part 1')
+  assert.equal(partLabel({ id: 'u', solidId: 4, name: 'Revolve 2' }, [f('Revolve 2', 'revolve')], 3), 'Part 3')
+  assert.equal(partLabel({ id: 'u', solidId: 2, name: 'Box' }, [f('Box', 'box')], 2), 'Part 2')
+  assert.equal(partLabel({ id: 'u', solidId: 7, name: 'solid_7' }, [f('Extrude', 'extrude')], 4), 'Part 4')
+  // A name that says what the part is stands.
+  assert.equal(partLabel({ id: 'u', solidId: 12, name: 'solid_12' }, [f('Flange', 'cylinder')], 1), 'Flange')
+  assert.equal(partLabel({ id: 'u', solidId: 13, name: 'Bracket' }, [f('Extrude 1', 'extrude')], 2), 'Bracket')
+})

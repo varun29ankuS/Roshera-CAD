@@ -16486,6 +16486,97 @@ async fn a_sketch_with_nothing_closed_has_nothing_to_extrude() {
     );
 }
 
+/// Varun 2026-12-14: "why is the cylinder extrude showing polygon instead
+/// of a cylinder?" -- "the preview of extrusion". The preview tessellated at
+/// realtime quality (at most 8 segments a curve): a Ø45 circle previewed as
+/// an octagon while OK made a round cylinder. The preview shows what OK
+/// makes, so it goes round a circle as finely as the part does.
+/// Varun 2026-12-14: "the tree heirarchy needs work" -- every extrude of a
+/// sketch was called "Extrude", so two extrudes and their parts read the
+/// same. An unnamed extrude is numbered as CAD trees number features.
+#[tokio::test]
+async fn unnamed_sketch_extrudes_are_numbered() {
+    let state = make_test_state().await;
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        let sk = drawn_rectangle(&state).await;
+        let (_, fin) = dispatch(
+            &state,
+            json_post(&format!("/api/csketch/{sk}/finish"), json!({})),
+        )
+        .await;
+        let (s, b) = dispatch(
+            &state,
+            json_post(
+                "/api/geometry/sketch-extrude",
+                json!({"from_sketch": fin["sequence"], "distance": 2.0}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let (_, body) = dispatch(&state, json_get("/api/timeline/chapters/main")).await;
+    for c in body["chapters"].as_array().cloned().unwrap_or_default() {
+        if c["kind"] == "extrude" {
+            names.push(c["name"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(
+        names,
+        vec!["Extrude 1".to_string(), "Extrude 2".to_string()],
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_preview_of_a_circle_extrude_is_as_round_as_the_part_it_makes() {
+    let state = make_test_state().await;
+    let (_, body) = dispatch(&state, json_post("/api/csketch", json!({}))).await;
+    let sk = body["id"].as_str().expect("sketch id").to_string();
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{sk}/circle"),
+            json!({"cx": 0.0, "cy": 0.0, "radius": 22.5}),
+        ),
+    )
+    .await;
+    assert!(s.is_success(), "{b}");
+    let (_, fin) = dispatch(
+        &state,
+        json_post(&format!("/api/csketch/{sk}/finish"), json!({})),
+    )
+    .await;
+    let seq = fin["sequence"].as_u64().expect("sketch step");
+    let (s, p) = dispatch(
+        &state,
+        preview_post(json!({"op": "sketch_extrude", "from_sketch": seq, "distance": 30.0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    // Distinct directions round the axis among the mesh's vertices: an
+    // octagon has 8, the part's own mesh about a hundred.
+    let v: Vec<f64> = p["mesh"]["vertices"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.as_f64())
+        .collect();
+    let mut angles: Vec<i64> = v
+        .chunks(3)
+        .filter(|c| c[0].hypot(c[1]) > 1.0)
+        .map(|c| (c[1].atan2(c[0]) * 1000.0).round() as i64)
+        .collect();
+    angles.sort_unstable();
+    angles.dedup();
+    assert!(
+        angles.len() >= 48,
+        "the preview goes round in {} steps -- a polygon, not a cylinder",
+        angles.len()
+    );
+}
+
 #[tokio::test]
 async fn preview_of_a_sketch_extrude_shows_the_body_and_makes_none() {
     let state = make_test_state().await;

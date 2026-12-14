@@ -3785,7 +3785,10 @@ pub async fn revolve_csketch(
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
     state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-    let display_name = req.name.clone().unwrap_or_else(|| "Revolve".to_string());
+    let display_name = match req.name.clone() {
+        Some(n) if !n.trim().is_empty() => n,
+        _ => next_feature_name(&live_events(&state).await, "Revolve"),
+    };
     crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
 
     let parameters = serde_json::json!({
@@ -5627,6 +5630,29 @@ pub async fn finish_csketch(
     })))
 }
 
+/// The next free "`base` N" ("Extrude 3"): one past the highest N any name
+/// step (`set_name`) of `events` gave, undone ones included, and past the
+/// count of steps named `base` alone (features named before features were
+/// numbered still took a place in the browser's order).
+fn next_feature_name(events: &[timeline_engine::TimelineEvent], base: &str) -> String {
+    let names: Vec<&str> = events
+        .iter()
+        .filter(|e| step_command(e) == Some("set_name"))
+        .filter_map(|e| step_params(e).get("name").and_then(|n| n.as_str()))
+        .collect();
+    let prefix = format!("{base} ");
+    let highest = names
+        .iter()
+        .filter_map(|n| {
+            n.strip_prefix(&prefix)
+                .and_then(|k| k.trim().parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    let bare = names.iter().filter(|n| **n == base).count() as u64;
+    format!("{base} {}", highest.max(bare) + 1)
+}
+
 /// The next free "Sketch N": one past the highest N any sketch step of
 /// `events` was given, and past their count (steps recorded before sketches
 /// were named still took a number in the browser's order).
@@ -5839,7 +5865,10 @@ pub(crate) async fn build_sketch_extrude(
     let result_uuid = Uuid::new_v4();
     let result_id_str = result_uuid.to_string();
     state.register_id_mapping_in(model_handle, result_uuid, result_solid_id);
-    let display_name = input.name.unwrap_or_else(|| "Extrude".to_string());
+    let display_name = match input.name {
+        Some(n) if !n.trim().is_empty() => n,
+        _ => next_feature_name(&live_events(state).await, "Extrude"),
+    };
     crate::persist_display_name(state, model_handle, result_solid_id, &display_name).await;
 
     let parameters = input.broadcast;

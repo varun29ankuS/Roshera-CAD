@@ -171,11 +171,18 @@ function Row({
   /** After the slider's position: not applied in what the viewport shows. */
   ahead?: boolean
 }) {
-  const [open, setOpen] = useState(false)
   const isPattern = c.instances.length > 0
   // A feature made from a sketch owns it, as in every CAD tree
-  // (Extrude1 > Sketch1); it folds open like a pattern.
+  // (Extrude 1 > Sketch 1), and shows it: such a row starts open (Varun
+  // 2026-12-14: the sketch showed only once its extrude was deleted). A
+  // pattern starts folded -- its instances can be many.
   const sketch = sketchOf(c)
+  // Open by default once its sketch is known (the list loads after the
+  // chapters); the person's own fold or unfold wins from then on.
+  const [folded, setFolded] = useState<boolean | null>(null)
+  const open = folded === null ? sketch !== undefined : !folded
+  const setOpen = (next: boolean | ((o: boolean) => boolean)) =>
+    setFolded(!(typeof next === 'function' ? next(open) : next))
   const opens = isPattern || sketch !== undefined
   return (
     <li>
@@ -483,11 +490,11 @@ export function ChapterList({
     ))
   return (
     <ul role="tree" aria-label="Parts and features" className="px-1 py-1">
-      {groups.map((g) =>
+      {groups.map((g, gi) =>
         g.part ? (
           <li key={g.part.id}>
             <PartRow
-              part={{ ...g.part, name: partLabel(g.part, g.features) }}
+              part={{ ...g.part, name: partLabel(g.part, g.features, groups.slice(0, gi + 1).filter((x) => x.part).length) }}
               count={g.features.length}
               open={!folded.has(g.part.id)}
               onFold={() =>

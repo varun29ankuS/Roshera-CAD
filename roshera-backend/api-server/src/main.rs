@@ -7432,7 +7432,10 @@ async fn preview_face_extrude(
                     }
                 };
                 let tess_start = Instant::now();
-                let mesh = tessellate_solid(solid, &model, &TessellationParams::realtime());
+                // As finely as the committed part is shown: a preview at
+                // realtime quality (8 segments a curve) drew a round face
+                // as a polygon (Varun 2026-12-14).
+                let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
                 let elapsed = tess_start.elapsed().as_millis() as u64;
                 Ok((mesh, elapsed, preview_solid_id))
             }
@@ -7526,8 +7529,10 @@ impl PreviewPlan {
 /// `"op"`: `fillet`, `chamfer`, `shell`, `mirror`, `pattern/linear` or
 /// `pattern/circular`. It is read into the SAME plan and run through the
 /// SAME kernel step as the commit, against a snapshot of the model with the
-/// history recorder detached; the result is tessellated at realtime quality
-/// and the snapshot restored on every exit. No id is mapped, no frame is
+/// history recorder detached; the result is tessellated as finely as the
+/// committed part is shown (`TessellationParams::default()` -- realtime
+/// quality, 8 segments a curve, drew a cylinder as an octagon, Varun
+/// 2026-12-14) and the snapshot restored on every exit. No id is mapped, no frame is
 /// broadcast, no event is recorded -- the model is identical after.
 ///
 /// The unsound-base gate is the commit's: an operation its commit would
@@ -7591,7 +7596,7 @@ async fn preview_operation(
                         .solids
                         .get(id)
                         .map(|solid| {
-                            tessellate_solid(solid, &model, &TessellationParams::realtime())
+                            tessellate_solid(solid, &model, &TessellationParams::default())
                         })
                         .ok_or_else(|| ApiError::solid_not_found(id))
                 })

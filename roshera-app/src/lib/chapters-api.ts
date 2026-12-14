@@ -291,12 +291,31 @@ export function partChapters(cs: Chapter[]): { part: Chapter[]; documents: Chapt
 /** A part's name in the tree: the one it was given, else -- as established
  *  CAD trees name a body -- its first feature's ("Flange"), never an
  *  internal id ("solid_12"). */
-export function partLabel(part: TreePart, features: Chapter[]): string {
-  if (!/^solid[_ ]?\d+$/i.test(part.name.trim()) && part.name.trim() !== '') return part.name
+/** A name that only says which tool made something ("Extrude 1", "Revolve",
+ *  "Box"): a feature's name, not a part's. */
+const TOOL_NAME = /^(extrude|revolve|sweep|loft|box|cylinder|sphere|cone|torus|part|solid)[_ ]?\d*$/i
+
+/**
+ * The part row's name. A name that says what the part is stands ("Flange",
+ * "Bracket"); a part named only for the tool that made it ("Extrude 1", or
+ * an internal "solid_7") reads "Part N", N its place in the tree -- so the
+ * tree reads Part 1 > Extrude 1 > Sketch 2, not Extrude > Extrude (Varun
+ * 2026-12-14). Without `ordinal`, an unnamed part reads as its first
+ * feature, as before.
+ */
+export function partLabel(part: TreePart, features: Chapter[], ordinal?: number): string {
+  const name = part.name.trim()
+  const internal = name === '' || /^solid[_ ]?\d+$/i.test(name)
+  // A chosen name stands ("Shaft", "Bracket").
+  if (!internal && !TOOL_NAME.test(name)) return part.name
   const first = features[0]
-  if (first) {
-    const t = chapterTitle(first)
-    return t.charAt(0).toUpperCase() + t.slice(1)
-  }
+  const firstTitle = first ? chapterTitle(first) : ''
+  const capital = (t: string) => t.charAt(0).toUpperCase() + t.slice(1)
+  // Its first feature says what it is ("Flange").
+  if (firstTitle && !TOOL_NAME.test(firstTitle.trim())) return capital(firstTitle)
+  // Named only for a tool: its place in the tree.
+  if (ordinal !== undefined) return `Part ${ordinal}`
+  if (!internal) return part.name
+  if (firstTitle) return capital(firstTitle)
   return `Part ${part.solidId}`
 }
