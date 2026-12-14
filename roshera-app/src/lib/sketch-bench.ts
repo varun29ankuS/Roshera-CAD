@@ -572,6 +572,16 @@ export function typedDimensions(
   return out
 }
 
+/** A size tag's screen point (px from the view's top left), kept inside the
+ *  part of the view a person sees: `right` px are covered by a docked panel;
+ *  the tag keeps 60 px from the sides and 30 px from the top and bottom, so
+ *  a shape running past the view still shows the size being typed. */
+export function keepInView(p: readonly [number, number], view: { width: number; height: number }, cover: { right: number }): [number, number] {
+  const x = Math.min(Math.max(p[0], 60), view.width - cover.right - 60)
+  const y = Math.min(Math.max(p[1], 30), view.height - 30)
+  return [x, y]
+}
+
 // ── Snapping ─────────────────────────────────────────────────────────
 
 export type SnapKind = 'endpoint' | 'midpoint' | 'center' | 'origin' | 'axis' | 'grid' | 'none'

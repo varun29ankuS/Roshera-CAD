@@ -14,6 +14,8 @@ import * as THREE from 'three'
 import { useThemeStore } from '@/stores/theme-store'
 import { cn } from '@/lib/utils'
 import { typeSizeKey, useBenchCursor, useSketchBench, useTypedSizes } from '@/stores/sketch-bench-store'
+import { useDockWidth } from '@/stores/dock-store'
+import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useSceneStore } from '@/stores/scene-store'
 import {
   anchorOf,
@@ -39,6 +41,7 @@ import {
   sketchSnapStep,
   snapGlyph,
   liveSizes,
+  keepInView,
   applyTyped,
   parseTyped,
   type LiveSize,
@@ -452,6 +455,18 @@ function sizeText(f: LiveSize): string {
   return f.unit === 'deg' ? `${v}°` : `${f.prefix ?? ''}${v} mm`
 }
 
+const tagAt = new THREE.Vector3()
+
+/** Where a size tag goes on screen: its point, kept in the visible part of
+ *  the view (`keepInView`) -- a shape running past the view, or under the
+ *  docked Blackboard, still shows the size being typed. */
+function tagPosition(cover: number) {
+  return (el: THREE.Object3D, camera: THREE.Camera, size: { width: number; height: number }): number[] => {
+    const p = tagAt.setFromMatrixPosition(el.matrixWorld).project(camera)
+    return keepInView([(p.x + 1) * (size.width / 2), (1 - p.y) * (size.height / 2)], size, { right: cover })
+  }
+}
+
 /** The cursor the preview and the sizes read: where typed sizes put the
  *  next click, else the snapped cursor. */
 function effectiveCursor(
@@ -483,6 +498,10 @@ function LiveSizeTags() {
   const text = useTypedSizes((s) => s.text)
   const cursor = useMemo(() => effectiveCursor(tool, clicks, snapped, typed), [tool, clicks, snapped, typed])
   const sizes = useMemo(() => liveSizes(tool, clicks, cursor), [tool, clicks, cursor])
+  // The Blackboard docks over the view's right side except in Assembly.
+  const dockPx = useDockWidth()
+  const overlaid = useDocModeStore((s) => s.mode) !== 'assembly'
+  const placeTag = useMemo(() => tagPosition(overlaid ? dockPx : 0), [overlaid, dockPx])
 
   if (sizes.length === 0) return null
   const tag = 'whitespace-nowrap rounded border bg-card/95 px-1.5 font-mono text-[11.5px] leading-5 tabular-nums shadow-sm'
@@ -515,7 +534,14 @@ function LiveSizeTags() {
         const typing = active === f.key
         const bad = typing && text.trim() !== '' && parseTyped(f.key, text) === null
         return (
-          <Html key={f.key} position={uvToWorld(f.at, plane)} center zIndexRange={[30, 0]} style={{ pointerEvents: typing ? 'auto' : 'none' }}>
+          <Html
+            key={f.key}
+            position={uvToWorld(f.at, plane)}
+            calculatePosition={placeTag}
+            center
+            zIndexRange={[30, 0]}
+            style={{ pointerEvents: typing ? 'auto' : 'none' }}
+          >
             <div style={{ transform: TAG_OFFSET[f.key] ?? 'translate(0, -120%)' }}>
               {typing ? (
                 <input

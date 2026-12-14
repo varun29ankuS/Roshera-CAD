@@ -1,0 +1,41 @@
+// Run: node --experimental-strip-types --test test/ribbon-menu.test.mjs
+//
+// Varun 2026-12-14: "why does clicking the arrow to expand a tool group just
+// open the same list again instead of showing the remaining tools?" The ▾
+// listed the whole group, the buttons on the ribbon included. It lists only
+// the tools NOT on the ribbon; a group with none has no ▾.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { menuBeyondFace } from '../src/lib/commands/group-menu.ts'
+
+const group = {
+  label: 'Modify',
+  shown: ['model.fillet', 'model.chamfer'],
+  menu: [
+    { title: 'Edges', ids: ['model.fillet', 'model.fillet-variable', 'model.chamfer'] },
+    { title: 'Faces', ids: ['model.press-pull'] },
+    { title: 'Bodies', ids: ['model.shell'] },
+  ],
+}
+
+test('the arrow lists only the tools that are not on the ribbon, in their sections', () => {
+  assert.deepEqual(menuBeyondFace(group), [
+    { title: 'Edges', ids: ['model.fillet-variable'] },
+    { title: 'Faces', ids: ['model.press-pull'] },
+    { title: 'Bodies', ids: ['model.shell'] },
+  ])
+})
+
+test('a section left empty goes, and a group with nothing more has no list', () => {
+  const g = { label: 'Sketch', shown: ['sketch.new'], menu: [{ ids: ['sketch.new'] }] }
+  assert.deepEqual(menuBeyondFace(g), [])
+  const h = { ...group, shown: ['model.fillet', 'model.fillet-variable', 'model.chamfer'] }
+  assert.deepEqual(menuBeyondFace(h).map((s) => s.title), ['Faces', 'Bodies'])
+})
+
+test('the ribbon draws the arrow from what is beyond the face', async () => {
+  const { readFileSync } = await import('node:fs')
+  const ribbon = readFileSync(new URL('../src/components/layout/Ribbon.tsx', import.meta.url), 'utf8')
+  assert.match(ribbon, /menuBeyondFace\(group\)/, 'the open menu lists the rest only')
+  assert.match(ribbon, /menuBeyondFace\(g\)\.length > 0/, 'no arrow when nothing is beyond the face')
+})

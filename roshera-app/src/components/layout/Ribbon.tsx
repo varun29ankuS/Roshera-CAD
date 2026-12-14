@@ -5,8 +5,8 @@
  *
  * Behaviour, from operating SolidCraft 0.62 (2026-12-12,
  * `.scratch-solidcraft/study.md` + `catalog.md`), kept uncluttered:
- *  - a group shows a few buttons; the ▾ beside its label opens the whole
- *    group, in sections, every row with its key and -- when it cannot run --
+ *  - a group shows its buttons; the ▾ beside its label opens the rest of
+ *    the group (only what is not on the ribbon), in sections, every row with its key and -- when it cannot run --
  *    why (an unavailable command is `aria-disabled` with its reason, never a
  *    native `disabled`, which would drop the reason);
  *  - a sketch brings its own coloured tab, ending in an Exit group pinned at
@@ -33,7 +33,8 @@ import { ChevronDown } from '@/components/ui/icons'
 import { availability } from '@/lib/commands/core'
 import { catalogEntry, type CommandId } from '@/lib/commands/catalog'
 import { runCommand } from '@/lib/commands/app'
-import { groupCommands, ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
+import { ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
+import { menuBeyondFace } from '@/lib/commands/group-menu'
 import { cn } from '@/lib/utils'
 import { CommandIcon, useAppState, useCommandOn } from '@/components/commands/command-ui'
 
@@ -81,9 +82,10 @@ const ToolButton = memo(function ToolButton({ id, reason, pressed }: { id: Comma
   )
 })
 
-/** The group's whole list, in sections: the ▾ beside its label. The list
- *  is built only while it is open: a closed menu redrawn on every state
- *  change was most of a sketch click's stall. */
+/** The ▾ beside a group's label: the group's tools NOT on the ribbon, in
+ *  sections (`lib/commands/group-menu`). The list is built only while it is
+ *  open: a closed menu redrawn on every state change was most of a sketch
+ *  click's stall. */
 const GroupMenu = memo(function GroupMenu({ group }: { group: RibbonGroup }) {
   const [open, setOpen] = useState(false)
   return (
@@ -102,12 +104,13 @@ const GroupMenu = memo(function GroupMenu({ group }: { group: RibbonGroup }) {
   )
 })
 
-/** An open group menu's rows, each with why it cannot run now. */
+/** An open group menu's rows -- the tools beyond the ribbon -- each with why
+ *  it cannot run now. */
 function GroupMenuItems({ group }: { group: RibbonGroup }) {
   const state = useAppState()
   return (
     <>
-      {group.menu.map((section, i) => (
+      {menuBeyondFace(group).map((section, i) => (
       <DropdownMenuGroup key={section.title ?? i}>
         {i > 0 && <DropdownMenuSeparator />}
         {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
@@ -175,7 +178,8 @@ export function Ribbon() {
         {tab.groups.map((g) => {
           // The Exit group (Finish, Cancel) keeps its place at the right.
           const exit = g.label === 'Exit'
-          const more = groupCommands(g).length > g.shown.length
+          // The ▾ lists only what is not on the ribbon; none, no ▾.
+          const more = menuBeyondFace(g).length > 0
           return (
             <section
               key={g.label}

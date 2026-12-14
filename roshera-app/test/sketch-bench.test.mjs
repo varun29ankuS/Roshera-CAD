@@ -656,3 +656,16 @@ test('a size box never edits its own text: every key goes through the one rule',
   assert.doesNotMatch(box, /onChange=/, 'the stale box text is never read')
   assert.match(canvas, /if \(!typeSizeKey\(e\.key, e\.shiftKey\)\) return/)
 })
+
+// Found live 2026-12-14: a 40 mm rectangle ran past the view and its height
+// box sat off screen, behind the Blackboard -- typing still went to it, but
+// you could not see what you typed. A size tag stays inside the visible part
+// of the view.
+test('a size tag stays in the visible part of the view', async () => {
+  const { keepInView } = await lib()
+  const view = { width: 1800, height: 700 }
+  assert.deepEqual(keepInView([900, 300], view, { right: 440 }), [900, 300], 'inside: where it is')
+  assert.deepEqual(keepInView([2100, 300], view, { right: 440 }), [1800 - 440 - 60, 300], 'past the right: beside the docked panel')
+  assert.deepEqual(keepInView([-50, 900], view, { right: 0 }), [60, 700 - 30], 'past the left and the bottom')
+  assert.deepEqual(keepInView([400, -20], view, { right: 0 }), [400, 30])
+})
