@@ -15,6 +15,7 @@
 
 import { create } from 'zustand'
 import { HISTORY_CHANGED_EVENT, timelineAction } from '@/lib/history'
+import { onDocumentChange } from '@/lib/document-scope'
 import {
   csketchApi,
   type Constraint,
@@ -725,4 +726,12 @@ export const useSketchBench = create<BenchState>((set, get) => {
 
     refresh,
   }
+})
+
+// Another document: the sketch open in the tool belongs to the document it
+// was opened in (the server drops it on a switch), so the tool closes rather
+// than keep editing a sketch every call about would refuse (sketch audit
+// 2026-12-14, item 18: reads 400, Apply 422 after a switch).
+onDocumentChange((_documentId, entry) => {
+  if (entry === 'switched' && useSketchBench.getState().sketchId) useSketchBench.getState().close()
 })

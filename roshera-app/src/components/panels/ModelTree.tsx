@@ -18,6 +18,10 @@ import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useWSStore } from '@/stores/ws-store'
 import { useDocumentStore } from '@/stores/document-store'
 import { sketchApi } from '@/lib/sketch-api'
+import { sequenceOfSketchId } from '@/lib/finished-sketches'
+import { deleteFeature } from '@/lib/feature-edit'
+import { HISTORY_CHANGED_EVENT } from '@/lib/history'
+import { useSketchBench } from '@/stores/sketch-bench-store'
 import { createPartDrawing } from '@/lib/drawings-api'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
@@ -810,10 +814,18 @@ function TreeContextMenu({
     })()
   }, [localObj, updateObject, onClose])
 
-  const handleEditSketch = useCallback(() => {
+  const handleEditSketch = useCallback(async () => {
     onClose()
+    // A finished sketch (a step of the history) reopens in the sketch tool;
+    // the kernel refuses in its own words when it cannot.
+    const seq = sequenceOfSketchId(menu.node.id)
+    if (seq !== null) {
+      const r = await useSketchBench.getState().editFeatureSketch([seq], menu.node.name)
+      if (!r.ok) await alertDialog({ title: `${menu.node.name} cannot be opened`, body: r.reason })
+      return
+    }
     editServerSketch(menu.node.id)
-  }, [editServerSketch, menu.node.id, onClose])
+  }, [editServerSketch, menu.node.id, menu.node.name, onClose])
 
   const handleToggleVisibility = useCallback(() => {
     onClose()
@@ -837,6 +849,18 @@ function TreeContextMenu({
 
   const handleDeleteSketch = useCallback(async () => {
     onClose()
+    // A finished sketch is a step of the history: deleting it is a feature
+    // delete, refused in the kernel's words while a feature is built on it.
+    const seq = sequenceOfSketchId(menu.node.id)
+    if (seq !== null) {
+      const r = await deleteFeature({ target_sequences: [seq] })
+      if (!r.ok) {
+        await alertDialog({ title: `${menu.node.name} was not deleted`, body: r.reason })
+        return
+      }
+      window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT, { detail: { action: 'delete' } }))
+      return
+    }
     try {
       // Optimistically drop locally so the tree updates immediately;
       // the backend `SketchDeleted` broadcast (if/when wired) would
@@ -846,7 +870,7 @@ function TreeContextMenu({
     } catch (err) {
       console.error('[browser] sketch delete failed:', err)
     }
-  }, [menu.node.id, clearServerSketchId, onClose])
+  }, [menu.node.id, menu.node.name, clearServerSketchId, onClose])
 
   const handleDeleteObject = useCallback(async () => {
     onClose()

@@ -17,6 +17,11 @@ import { Box, ChevronDown, ChevronRight, Eye, EyeOff, X, ToolIcons } from '@/com
 import { PartVerdictMark } from '@/components/ui/part-verdict'
 import { isStandardPlane, type SketchPlane } from '@/stores/scene-store'
 import type { ServerSketchSession } from '@/lib/sketch-api'
+import type { FinishedSketch } from '@/lib/csketch-api'
+import { useFinishedSketches } from '@/hooks/use-finished-sketches'
+import { finishedSketchId, looseSketches, planeWords, sketchOfChapter, sketchShown, sketchWords } from '@/lib/finished-sketches'
+import { useSketchBench } from '@/stores/sketch-bench-store'
+import { alertDialog } from '@/lib/app-dialog'
 
 /** A sketch as the tree lists it. */
 export interface TreeSketch {
@@ -25,6 +30,15 @@ export interface TreeSketch {
   name: string
   /** The plane it is drawn on, for the row's detail column. */
   plane: string
+  /** A finished sketch's step in the history (absent for a legacy session). */
+  sequence?: number
+  /** Its words for the row's hover ("Sketch 2 · XY · 4 lines · 50 × 33 mm"). */
+  detail?: string
+}
+
+/** A finished sketch as the tree lists it. */
+function finishedTreeSketch(s: FinishedSketch): TreeSketch {
+  return { id: finishedSketchId(s.sequence), name: s.name, plane: planeWords(s), sequence: s.sequence, detail: sketchWords(s) }
 }
 
 function planeLabel(plane: SketchPlane): string {
@@ -33,7 +47,7 @@ function planeLabel(plane: SketchPlane): string {
 }
 
 /** The document's sketches, numbered in creation order. */
-export function treeSketches(sessions: Map<string, ServerSketchSession>): TreeSketch[] {
+function treeSketches(sessions: Map<string, ServerSketchSession>): TreeSketch[] {
   return Array.from(sessions.values())
     .sort((a, b) => a.created_at - b.created_at)
     .map((s, i) => ({ id: s.id, name: `Sketch ${i + 1}`, plane: planeLabel(s.plane) }))
@@ -46,11 +60,15 @@ export interface SketchRowActions {
   onSelect: (id: string, additive: boolean) => void
   onToggleVisible: (id: string) => void
   onContextMenu?: (e: React.MouseEvent, sketch: TreeSketch) => void
+  /** Whether the view draws it (default: not hidden). */
+  isVisible?: (sketch: TreeSketch) => boolean
+  /** Double-click: open it in the sketch tool. */
+  onOpen?: (sketch: TreeSketch) => void
 }
 
 /** A sketch row: the same row, font and icon family as a feature. */
 function SketchRow({ sketch, depth, actions }: { sketch: TreeSketch; depth: number; actions: SketchRowActions }) {
-  const visible = !actions.hidden.has(sketch.id)
+  const visible = actions.isVisible ? actions.isVisible(sketch) : !actions.hidden.has(sketch.id)
   const selected = actions.selectedIds.has(sketch.id)
   return (
     <li>
@@ -62,8 +80,13 @@ function SketchRow({ sketch, depth, actions }: { sketch: TreeSketch; depth: numb
         onKeyDown={(e) => {
           if (e.key === 'Enter') actions.onSelect(sketch.id, false)
         }}
+        onDoubleClick={actions.onOpen ? () => actions.onOpen?.(sketch) : undefined}
         onContextMenu={actions.onContextMenu ? (e) => actions.onContextMenu?.(e, sketch) : undefined}
-        title={`${sketch.name} -- on the ${sketch.plane} plane`}
+        title={
+          sketch.detail
+            ? `${sketch.detail} -- double-click to edit`
+            : `${sketch.name} -- on the ${sketch.plane} plane`
+        }
         className={cn(
           'group flex h-6 items-center gap-1.5 rounded px-1.5 cursor-default outline-none',
           'cad-row-hover focus-visible:ring-1 focus-visible:ring-ring',
@@ -373,17 +396,46 @@ export function ChapterList({
     return sketchOwners(chapters, sketches.map((s) => s.id), bodies)
   }, [chapters, sketches, objects])
   const sketchById = new Map(sketches.map((s) => [s.id, s]))
+  // The finished sketches of the history (the sketch tool's): the feature
+  // built from one holds it, the rest stand in the Sketches folder.
+  const finished = useFinishedSketches()
+  const finishedById = new Map(finished.map((s) => [finishedSketchId(s.sequence), s]))
   const sketchOf = (c: Chapter) => {
     const id = sketchOwner.owner.get(c.anchor)
-    return id ? sketchById.get(id) : undefined
+    if (id) return sketchById.get(id)
+    const from = sketchOfChapter(c, finished)
+    return from ? finishedTreeSketch(from) : undefined
   }
-  const looseSketches = sketchOwner.loose.flatMap((id) => sketchById.get(id) ?? [])
+  const loose = [
+    ...sketchOwner.loose.flatMap((id) => sketchById.get(id) ?? []),
+    ...looseSketches(finished).map(finishedTreeSketch),
+  ]
+  const [sketchesOpen, setSketchesOpen] = useState(true)
   const sketchActions: SketchRowActions = {
     selectedIds,
     hidden: hiddenSketchIds,
-    onSelect: (id, additive) => selectObject(id, additive),
+    // A finished sketch is a step of the history: selecting it selects that
+    // step (its panel offers Edit sketch); a legacy session is an object.
+    onSelect: (id, additive) => {
+      const fs = finishedById.get(id)
+      if (fs) select(fs.sequence)
+      else selectObject(id, additive)
+    },
     onToggleVisible: toggleSketchVisibility,
     onContextMenu: onSketchContextMenu,
+    isVisible: (sk) => {
+      const fs = finishedById.get(sk.id)
+      return fs ? sketchShown(fs, hiddenSketchIds) : !hiddenSketchIds.has(sk.id)
+    },
+    onOpen: (sk) => {
+      if (sk.sequence === undefined) return
+      void useSketchBench
+        .getState()
+        .editFeatureSketch([sk.sequence], sk.name)
+        .then((r) => {
+          if (!r.ok) void alertDialog({ title: `${sk.name} cannot be opened`, body: r.reason })
+        })
+    },
   }
   const [folded, setFolded] = useState<Set<string>>(new Set())
   // Selecting a feature highlights it, as in a feature tree. It never
@@ -408,7 +460,7 @@ export function ChapterList({
   if (error && chapters.length === 0 && parts.length === 0) {
     return <div className="px-3 py-2 text-[11px] text-destructive">history unavailable — {error}</div>
   }
-  if (chapters.length === 0 && parts.length === 0 && sketches.length === 0) {
+  if (chapters.length === 0 && parts.length === 0 && sketches.length === 0 && finished.length === 0) {
     return (
       <div className="px-3 py-2 text-[11px] text-muted-foreground">
         {loading ? '⋯ loading history' : '∅ no parts yet — build something and it appears here'}
@@ -467,10 +519,38 @@ export function ChapterList({
           featureRows(g.features, 0)
         ),
       )}
-      {/* Sketches no feature has used yet: after the parts, in the same rows. */}
-      {looseSketches.map((sk) => (
-        <SketchRow key={sk.id} sketch={sk} depth={0} actions={sketchActions} />
-      ))}
+      {/* Sketches no feature has used yet: the Sketches folder, after the
+          parts, as CAD browsers keep them (SolidCraft: Sketches > Sketch1). */}
+      {loose.length > 0 && (
+        <li>
+          <div
+            role="treeitem"
+            aria-expanded={sketchesOpen}
+            aria-selected={false}
+            tabIndex={0}
+            onClick={() => setSketchesOpen((o) => !o)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') setSketchesOpen(e.key === 'ArrowRight')
+            }}
+            title={`${loose.length} sketch${loose.length === 1 ? '' : 'es'} no feature is built from yet`}
+            className="flex h-6 items-center gap-1.5 rounded px-1.5 cursor-default outline-none cad-row-hover focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <span className="w-3 shrink-0 text-muted-foreground">
+              {sketchesOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            </span>
+            <ToolIcons.sketch size={16} />
+            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">Sketches</span>
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{loose.length}</span>
+          </div>
+          {sketchesOpen && (
+            <ul role="group">
+              {loose.map((sk) => (
+                <SketchRow key={sk.id} sketch={sk} depth={1} actions={sketchActions} />
+              ))}
+            </ul>
+          )}
+        </li>
+      )}
     </ul>
   )
 }

@@ -34,6 +34,7 @@ import { LensFaceTints } from './LensFaceTints'
 import { LensStoryCard } from './LensStoryCard'
 import { SketchOverlay } from './SketchOverlay'
 import { ServerSketches } from './ServerSketches'
+import { FinishedSketches } from './FinishedSketches'
 import { SketchPanel } from '@/components/panels/SketchPanel'
 import { SketchBenchBar } from '@/components/sketch/SketchBenchBar'
 import { SketchBenchCanvas } from './SketchBenchCanvas'
@@ -210,6 +211,8 @@ export function CADViewport() {
         <SketchOverlay />
         <SketchBenchCanvas />
         <ServerSketches />
+        {/* The finished sketches of the history, on their planes. */}
+        <FinishedSketches />
         <PartLabels />
         <PartDimensions />
         <GdtAnnotations />

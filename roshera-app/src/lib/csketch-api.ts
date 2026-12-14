@@ -197,7 +197,8 @@ export interface CSketchPolylineSummary {
 /** A finished sketch, as `GET /api/timeline/sketches` lists it. */
 export interface FinishedSketch {
   sequence: number
-  name: string | null
+  /** "Sketch 2": the server names an unnamed sketch when it is finished. */
+  name: string
   origin: [number, number, number]
   u_axis: [number, number, number]
   v_axis: [number, number, number]
@@ -206,6 +207,9 @@ export interface FinishedSketch {
   profile_note: string | null
   /** The features built from it. */
   used_by: number[]
+  /** What it draws: the saved sketch, summarised as the sketch tool
+   *  summarises a live one. Null when no sketch was saved with the step. */
+  summary: CSketchSummary | null
 }
 
 export type CSketchPlane =

@@ -365,3 +365,14 @@ test('a live drag sends at most one frame per interval, however fast the server 
   assert.equal(at.length, 2)
   assert.ok(at[1] - at[0] >= 35, `second frame ${at[1] - at[0]} ms after the first`)
 })
+
+test('a document switch closes the sketch tool -- the sketch was the other document\'s', async () => {
+  // Sketch audit item 18 (2026-12-14): the tool stayed open on the old
+  // document's sketch after a switch, and every call it made then failed
+  // (reads 400, Apply 422). The server drops the sketch on a switch.
+  const { readFileSync } = await import('node:fs')
+  const store = readFileSync(new URL('../src/stores/sketch-bench-store.ts', import.meta.url), 'utf8')
+  const hook = store.slice(store.indexOf('onDocumentChange('))
+  assert.ok(store.includes('onDocumentChange('), 'the store hears document changes')
+  assert.match(hook.slice(0, 400), /'switched'[\s\S]*\.close\(\)/, 'a switch closes the tool')
+})
