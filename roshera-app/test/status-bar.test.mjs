@@ -35,3 +35,15 @@ test('only the nearest part under the cursor reports (a part behind never overwr
 test('an empty history is neither sound nor unsound: it says there is nothing yet', () => {
   assert.deepEqual(soundLabel({ loaded: true, sound: false, empty: true }), { text: 'no features yet', tone: 'muted' })
 })
+
+// Varun 2026-12-14: "the location of mouse is clear" in SolidCraft. While a
+// sketch is open the bar reads the cursor in the sketch's own X and Y, and
+// what it snapped to.
+test('the sketch cursor reads in sketch coordinates, with what it snapped to', async () => {
+  const { formatSketchPoint } = await import('../src/lib/status-bar.ts')
+  assert.equal(formatSketchPoint(null), '—')
+  assert.equal(formatSketchPoint({ at: [12, -3.5], kind: 'grid' }), 'X 12.00  Y −3.50 · grid')
+  assert.equal(formatSketchPoint({ at: [0, 0], kind: 'origin' }), 'X 0.00  Y 0.00 · origin')
+  assert.equal(formatSketchPoint({ at: [4, 2], kind: 'endpoint' }), 'X 4.00  Y 2.00 · end point')
+  assert.equal(formatSketchPoint({ at: [4, 2], kind: 'none' }), 'X 4.00  Y 2.00')
+})

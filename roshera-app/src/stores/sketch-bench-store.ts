@@ -145,8 +145,11 @@ interface BenchState {
 /** The cursor, snapped -- its own store so mouse moves stay cheap. */
 export const useBenchCursor = create<{
   at: (Click & { kind: SnapKind }) | null
+  /** The grid step the cursor snaps to now (it follows the zoom); 0 = off. */
+  step: number
   set: (at: (Click & { kind: SnapKind }) | null) => void
-}>((set) => ({ at: null, set: (at) => set({ at }) }))
+  setStep: (step: number) => void
+}>((set) => ({ at: null, step: 0, set: (at) => set({ at }), setStep: (step) => set({ step }) }))
 
 /** Shortest gap between a live drag's frames (ms): smooth to the eye, and
  *  a rate the server's drag budget is sized for. */

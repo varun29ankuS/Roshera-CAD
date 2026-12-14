@@ -4,7 +4,8 @@ import { useWSStore } from '@/stores/ws-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useCursorStore } from '@/stores/cursor-store'
 import { useChapters } from '@/hooks/use-chapters'
-import { formatPoint, soundLabel, underCursorLabel } from '@/lib/status-bar'
+import { formatPoint, formatSketchPoint, soundLabel, underCursorLabel } from '@/lib/status-bar'
+import { useBenchCursor, useSketchBench } from '@/stores/sketch-bench-store'
 import { formatSheetPoint } from '@/lib/sheet-cursor'
 import { useSheetCursorStore } from '@/stores/sheet-cursor-store'
 import { AgentSeesChip } from '@/components/layout/AgentSeesChip'
@@ -46,6 +47,10 @@ export function StatusBar() {
   const sheet = useSheetCursorStore((s) => s.sheet)
   const hitName = useSceneStore((s) => (hit ? (s.objects.get(hit.objectId)?.name ?? 'part') : null))
   const { chapters, loading, error, isSound } = useChapters()
+  // While a sketch is open, snap and the cursor are the sketch's.
+  const sketching = useSketchBench((s) => s.sketchId !== null)
+  const sketchGrid = useSketchBench((s) => s.grid)
+  const sketchStep = useBenchCursor((s) => s.step)
 
   const verdict = soundLabel({ loaded: !loading && !error, sound: isSound, empty: chapters.length === 0 })
   const ping = lastPing !== null && (
@@ -103,20 +108,36 @@ export function StatusBar() {
       </div>
 
       <Divider />
-      <button
-        type="button"
-        aria-pressed={snapMode !== 'none'}
-        onClick={() => setSnapMode(snapMode === 'none' ? 'grid' : 'none')}
-        title="Snap moves to the grid"
-        className="cad-focus h-6 rounded px-1.5 leading-none hover:bg-accent hover:text-foreground"
-      >
-        Snap <span className="text-foreground">{snapMode !== 'none' ? `${snapValue} mm` : 'off'}</span>
-      </button>
+      {sketching ? (
+        <button
+          type="button"
+          aria-pressed={sketchGrid > 0}
+          onClick={() => useSketchBench.getState().setGrid(sketchGrid > 0 ? 0 : 1)}
+          title="Sketch clicks snap to the grid on screen (its step follows the zoom)"
+          className="cad-focus h-6 rounded px-1.5 leading-none hover:bg-accent hover:text-foreground"
+        >
+          Snap <span className="text-foreground">{sketchGrid > 0 ? (sketchStep > 0 ? `${sketchStep} mm` : 'grid') : 'off'}</span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          aria-pressed={snapMode !== 'none'}
+          onClick={() => setSnapMode(snapMode === 'none' ? 'grid' : 'none')}
+          title="Snap moves to the grid"
+          className="cad-focus h-6 rounded px-1.5 leading-none hover:bg-accent hover:text-foreground"
+        >
+          Snap <span className="text-foreground">{snapMode !== 'none' ? `${snapValue} mm` : 'off'}</span>
+        </button>
+      )}
 
       <Divider />
-      <span className="w-[13.5rem] font-mono tabular-nums text-foreground/80" title="The cursor's point on the part">
-        {formatPoint(hit?.point ?? null)}
-      </span>
+      {sketching ? (
+        <SketchCursorPoint />
+      ) : (
+        <span className="w-[13.5rem] font-mono tabular-nums text-foreground/80" title="The cursor's point on the part">
+          {formatPoint(hit?.point ?? null)}
+        </span>
+      )}
       <Divider />
       <span className="min-w-0 truncate">
         Under cursor:{' '}
@@ -139,5 +160,16 @@ export function StatusBar() {
       </span>
       {ping}
     </div>
+  )
+}
+
+/** The sketch cursor, in the sketch's X and Y: its own component, so a mouse
+ *  move redraws this line and not the whole bar. */
+function SketchCursorPoint() {
+  const at = useBenchCursor((s) => s.at)
+  return (
+    <span className="w-[16rem] font-mono tabular-nums text-foreground/80" title="The cursor in the sketch, and what it snapped to">
+      {formatSketchPoint(at)}
+    </span>
   )
 }

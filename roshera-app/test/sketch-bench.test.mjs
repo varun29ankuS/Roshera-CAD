@@ -432,3 +432,60 @@ test('New sketch shows the three origin planes in the view: hover tints one, a c
   assert.match(planes, /intersections\[0\]/, 'only the nearest thing under the cursor -- a part face in front still gets the click')
   assert.match(read('components/viewport/CADViewport.tsx'), /<OriginPlanes\b/, 'the view mounts it')
 })
+
+// Varun 2026-12-14: "the mouse snaps to grid ... the location of mouse is
+// clear ... along with local snapping". Ours snapped to a 1 mm grid -- a
+// fraction of a pixel at a normal zoom, so it read as no snapping -- and the
+// snap marker was a 0.8 mm ring that a grid snap did not even draw.
+test('the sketch snaps to the grid lines on screen, at every zoom', async () => {
+  const { sketchSnapStep } = await lib()
+  assert.equal(sketchSnapStep(100, true), 10, 'the minor step of the visible grid')
+  assert.equal(sketchSnapStep(1000, true), 100)
+  assert.equal(sketchSnapStep(30, true), 2)
+  assert.equal(sketchSnapStep(100, false), 0, 'grid snapping off')
+})
+
+test('the origin and the two axes catch the cursor', async () => {
+  const { snap } = await lib()
+  const o = snap([0.3, -0.2], [], { reach: 0.5, grid: 1, axes: true })
+  assert.deepEqual(o.at, [0, 0])
+  assert.equal(o.kind, 'origin')
+  const x = snap([7.4, 0.3], [], { reach: 0.5, grid: 1, axes: true })
+  assert.deepEqual(x.at, [7, 0], 'on the X axis, at a grid step along it')
+  assert.equal(x.kind, 'axis')
+  const y = snap([-0.2, 12.6], [], { reach: 0.5, grid: 1, axes: true })
+  assert.deepEqual(y.at, [0, 13])
+  assert.equal(y.kind, 'axis')
+  // A sketch point near the axis still wins.
+  const p = snap([4.1, 0.2], [{ at: [4, 0.3], kind: 'endpoint', pointId: 'p' }], { reach: 0.5, grid: 1, axes: true })
+  assert.equal(p.kind, 'endpoint')
+  // Without axes, the grid.
+  assert.equal(snap([7.4, 0.3], [], { reach: 0.5, grid: 1 }).kind, 'grid')
+})
+
+test('each kind of snap has its own marker', async () => {
+  const { snapGlyph } = await lib()
+  const shapes = ['endpoint', 'midpoint', 'center', 'origin', 'axis', 'grid'].map((k) => JSON.stringify(snapGlyph(k, [0, 0], 1)))
+  assert.equal(new Set(shapes).size, shapes.length, 'no two kinds look the same')
+  assert.deepEqual(snapGlyph('none', [0, 0], 1), [], 'a free cursor has no marker')
+  // The marker is as big as asked (the caller passes a few pixels' worth).
+  const pts = snapGlyph('endpoint', [10, 10], 2).flat()
+  const span = Math.max(...pts.map((p) => p[0])) - Math.min(...pts.map((p) => p[0]))
+  assert.ok(span >= 3.9 && span <= 4.1, `square spans 2 r: ${span}`)
+})
+
+// 2026-12-14, measured: drawing a line cost ~100 ms a mouse move. drei's
+// <Line> disposes its MATERIAL whenever its points change; the dashed rubber
+// band was the only dashed line, so its shader was deleted and compiled again
+// every frame. The sketch draws its lines with LiveLine, which keeps the
+// material and frees only the old geometry.
+test('the sketch canvas draws with LiveLine, which keeps its material when the points move', async () => {
+  const { readFileSync } = await import('node:fs')
+  const read = (p) => readFileSync(new URL(`../src/${p}`, import.meta.url), 'utf8')
+  const canvas = read('components/viewport/SketchBenchCanvas.tsx')
+  assert.doesNotMatch(canvas, /import \{[^}]*\bLine\b[^}]*\} from '@react-three\/drei'/, "no drei <Line> in the sketch canvas")
+  assert.match(canvas, /<LiveLine\b/)
+  const live = read('components/viewport/LiveLine.tsx')
+  assert.match(live, /useMemo\(\(\) => new LineMaterial\(\{ dashed \}\), \[dashed\]\)/, 'the material changes only with dashing')
+  assert.match(live, /useEffect\(\(\) => \(\) => line\.geometry\.dispose\(\), \[line\]\)/, 'new points free the old geometry only')
+})

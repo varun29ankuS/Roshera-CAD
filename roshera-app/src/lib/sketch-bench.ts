@@ -14,6 +14,7 @@
  */
 
 import type { CSketchPlane, CSketchSummary, EntityRef, GeometricConstraint, SketchSolveReport } from './csketch-api'
+import { gridStep } from './grid-rule.ts'
 
 export type Vec2 = [number, number]
 
@@ -341,18 +342,34 @@ export function planShape(tool: BenchTool, clicks: Click[], opts: { sides?: numb
 
 // ── Snapping ─────────────────────────────────────────────────────────
 
-export type SnapKind = 'endpoint' | 'midpoint' | 'center' | 'grid' | 'none'
+export type SnapKind = 'endpoint' | 'midpoint' | 'center' | 'origin' | 'axis' | 'grid' | 'none'
 
 export interface SnapTarget {
   at: Vec2
-  kind: Exclude<SnapKind, 'grid' | 'none'>
+  kind: Exclude<SnapKind, 'axis' | 'grid' | 'none'>
   /** The point entity, when the target IS one (a click there reuses it). */
   pointId?: string
 }
 
-/** Where a cursor lands: the nearest target within `reach`, else the grid
+/** The grid step a sketch snaps to: the minor step of the grid drawn on
+ *  screen (`lib/grid-rule` gridStep, from the view's half height), so a
+ *  click lands on a line the person can see -- a fixed 1 mm step was a
+ *  fraction of a pixel at a normal zoom and read as no snapping (Varun
+ *  2026-12-14). 0 when grid snapping is off. */
+export function sketchSnapStep(halfHeight: number, on: boolean): number {
+  return on ? gridStep(halfHeight).minor : 0
+}
+
+const onGrid = (v: number, g: number) => (g > 0 ? Math.round(v / g) * g : v)
+
+/** Where a cursor lands: the nearest target within `reach`; else, with
+ *  `axes`, the origin or a grid step along the X or Y axis; else the grid
  *  (`grid` = 0 turns grid snapping off). */
-export function snap(cursor: Vec2, targets: SnapTarget[], opts: { reach: number; grid: number }): Click & { kind: SnapKind } {
+export function snap(
+  cursor: Vec2,
+  targets: SnapTarget[],
+  opts: { reach: number; grid: number; axes?: boolean },
+): Click & { kind: SnapKind } {
   let best: SnapTarget | null = null
   let bestD = opts.reach
   for (const t of targets) {
@@ -364,11 +381,50 @@ export function snap(cursor: Vec2, targets: SnapTarget[], opts: { reach: number;
     }
   }
   if (best) return { at: best.at, kind: best.kind, ...(best.pointId ? { pointId: best.pointId } : {}) }
-  if (opts.grid > 0) {
-    const g = opts.grid
-    return { at: [Math.round(cursor[0] / g) * g, Math.round(cursor[1] / g) * g], kind: 'grid' }
+  const g = opts.grid
+  if (opts.axes) {
+    const [x, y] = cursor
+    if (Math.hypot(x, y) < opts.reach) return { at: [0, 0], kind: 'origin' }
+    const nearX = Math.abs(y) < opts.reach
+    const nearY = Math.abs(x) < opts.reach
+    if (nearX && (!nearY || Math.abs(y) <= Math.abs(x))) return { at: [onGrid(x, g) + 0, 0], kind: 'axis' }
+    if (nearY) return { at: [0, onGrid(y, g) + 0], kind: 'axis' }
   }
+  if (g > 0) return { at: [onGrid(cursor[0], g), onGrid(cursor[1], g)], kind: 'grid' }
   return { at: cursor, kind: 'none' }
+}
+
+/**
+ * The marker for a snap of `kind` at `at`, `r` across from its middle (the
+ * caller passes a few screen pixels' worth): polylines in sketch units.
+ * Each kind has its own shape, as established sketchers draw them: a square
+ * on an end point, a triangle on a midpoint, a ring with a dot on a centre,
+ * a ring with a cross at the origin, a diamond on an axis, a small cross on
+ * a grid crossing. A free cursor has none.
+ */
+export function snapGlyph(kind: SnapKind, at: Vec2, r: number): Vec2[][] {
+  const [x, y] = at
+  const ring = (rr: number, n = 20): Vec2[] =>
+    Array.from({ length: n + 1 }, (_, i) => {
+      const t = (i / n) * TAU
+      return [x + rr * Math.cos(t), y + rr * Math.sin(t)] as Vec2
+    })
+  switch (kind) {
+    case 'endpoint':
+      return [[[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]]]
+    case 'midpoint':
+      return [[[x - r, y - r * 0.8], [x + r, y - r * 0.8], [x, y + r], [x - r, y - r * 0.8]]]
+    case 'center':
+      return [ring(r), ring(r * 0.25, 8)]
+    case 'origin':
+      return [ring(r), [[x - r * 1.4, y], [x + r * 1.4, y]], [[x, y - r * 1.4], [x, y + r * 1.4]]]
+    case 'axis':
+      return [[[x - r, y], [x, y + r], [x + r, y], [x, y - r], [x - r, y]]]
+    case 'grid':
+      return [[[x - r * 0.6, y], [x + r * 0.6, y]], [[x, y - r * 0.6], [x, y + r * 0.6]]]
+    case 'none':
+      return []
+  }
 }
 
 /** Snap while a point is dragged: everything but the point itself. The

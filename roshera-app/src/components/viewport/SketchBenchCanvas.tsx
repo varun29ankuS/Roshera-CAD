@@ -7,7 +7,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Html, Line } from '@react-three/drei'
+import { Html } from '@react-three/drei'
+import { LiveLine } from './LiveLine'
 import { useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
 import { useThemeStore } from '@/stores/theme-store'
@@ -35,6 +36,8 @@ import {
   hoverPick,
   snapTargets,
   TOOL_CLICKS,
+  sketchSnapStep,
+  snapGlyph,
   type Vec2,
 } from '@/lib/sketch-bench'
 import type { CSketchPlane, EntityRef } from '@/lib/csketch-api'
@@ -113,6 +116,17 @@ function BenchSurface() {
   // What a click would pick (Varun 2026-12-14: nothing highlighted on hover,
   // so a person could not tell which line a click would take).
   const [hover, setHover] = useState<EntityRef | null>(null)
+  // A drawing tool's cursor is a crosshair over the sketch (a hand over what
+  // a pick tool would take, below).
+  const tool = useSketchBench((s) => s.tool)
+  const [over, setOver] = useState(false)
+  useEffect(() => {
+    if (!over || hover || tool === 'select') return
+    document.body.style.cursor = 'crosshair'
+    return () => {
+      document.body.style.cursor = ''
+    }
+  }, [over, hover, tool])
   // A hand over what a click would pick.
   useEffect(() => {
     if (!hover) return
@@ -133,14 +147,19 @@ function BenchSurface() {
   const onMove = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
       const uv = toUv(e)
+      setOver(true)
       const m = reachRef.current * 0.5
       if (Math.abs(m - mark) > mark * 0.15) setMark(m)
-      const grid = useSketchBench.getState().grid
+      // The grid the cursor snaps to is the grid drawn on screen.
+      const halfHeight = (reachRef.current / REACH_PX) * size.height * 0.5
+      const grid = sketchSnapStep(halfHeight, useSketchBench.getState().grid > 0)
+      const cursor = useBenchCursor.getState()
+      if (cursor.step !== grid) cursor.setStep(grid)
       const dragging = dragRef.current
       const snapped = dragging
         ? snapWhileDragging(uv, targets, dragging.id, { reach: reachRef.current, grid })
-        : snap(uv, targets, { reach: reachRef.current, grid })
-      useBenchCursor.getState().set(snapped)
+        : snap(uv, targets, { reach: reachRef.current, grid, axes: true })
+      cursor.set(snapped)
       if (!dragging && summary) {
         const under = hoverPick(useSketchBench.getState().tool, uv, paths, summary, reachRef.current)
         setHover((h) => (h === under || (h && under && sameRef(h, under)) ? h : under))
@@ -157,7 +176,7 @@ function BenchSurface() {
         if (from?.live) useSketchBench.getState().dragMove(dragRef.current.id, snapped.at)
       }
     },
-    [toUv, targets, mark, summary, paths],
+    [toUv, targets, mark, summary, paths, size.height],
   )
 
   // Click vs. drag: orbiting the view over the plane must not place points.
@@ -203,7 +222,7 @@ function BenchSurface() {
           void bench.pick(at?.at ?? uv, hit, at?.pointId)
           return
         }
-        const snapped = useBenchCursor.getState().at ?? snap(uv, targets, { reach: reachRef.current, grid: bench.grid })
+        const snapped = useBenchCursor.getState().at ?? snap(uv, targets, { reach: reachRef.current, grid: useBenchCursor.getState().step, axes: true })
         bench.click({ at: snapped.at, ...(snapped.pointId ? { pointId: snapped.pointId } : {}) })
       }
       window.addEventListener('pointerup', onUp)
@@ -215,6 +234,7 @@ function BenchSurface() {
   const onOut = useCallback(() => {
     useBenchCursor.getState().set(null)
     setHover(null)
+    setOver(false)
   }, [])
 
   const isSelected = (ref: Parameters<typeof sameRef>[0]) => selection.some((r) => sameRef(r, ref))
@@ -240,7 +260,7 @@ function BenchSurface() {
         const bad = overlapping.some((r) => sameRef(r, p.ref))
         const hot = !sel && hover !== null && sameRef(hover, p.ref)
         return (
-          <Line
+          <LiveLine
             key={JSON.stringify(p.ref)}
             points={lift(p.pts, plane)}
             color={sel ? colors.selected : hot ? colors.hover : bad ? colors.bad : p.construction ? colors.construction : colors.ink}
@@ -255,7 +275,7 @@ function BenchSurface() {
       })}
 
       {(summary ? controlPolygons(summary) : []).map((pts, i) => (
-        <Line
+        <LiveLine
           key={`hull-${i}`}
           points={lift(pts, plane)}
           color={colors.construction}
@@ -269,13 +289,13 @@ function BenchSurface() {
       ))}
 
       {ghostPaths.map((pts, i) => (
-        <Line key={`ghost-${i}`} points={lift(pts, plane)} color={colors.ink} lineWidth={2} depthTest={false} renderOrder={5} />
+        <LiveLine key={`ghost-${i}`} points={lift(pts, plane)} color={colors.ink} lineWidth={2} depthTest={false} renderOrder={5} />
       ))}
 
       {cross.map((c, i) => {
         const r = mark
         return (
-          <Line
+          <LiveLine
             key={`x-${i}`}
             points={lift(
               [
@@ -297,7 +317,7 @@ function BenchSurface() {
 
       {/* A hovered point: a ring round it, as the drag ring. */}
       {hover && 'Point' in hover && !drag && known.has(hover.Point) && (
-        <Line
+        <LiveLine
           points={lift(
             Array.from({ length: 17 }, (_, i) => {
               const t = (i / 16) * 2 * Math.PI
@@ -315,7 +335,7 @@ function BenchSurface() {
       )}
 
       {drag && (
-        <Line
+        <LiveLine
           points={lift(
             Array.from({ length: 13 }, (_, i) => {
               const t = (i / 12) * 2 * Math.PI
@@ -333,7 +353,7 @@ function BenchSurface() {
 
       <BenchPoints colors={colors} />
       <ConstraintMarks dark={dark} ink={colors.ink} />
-      <RubberBand colors={colors} known={known} />
+      <RubberBand colors={colors} known={known} mark={mark} />
     </group>
   )
 }
@@ -370,7 +390,7 @@ function BenchPoints({ colors }: { colors: ReturnType<typeof palette> }) {
 }
 
 /** What the tool would build from the clicks so far plus the cursor, and the snap marker. */
-function RubberBand({ colors, known }: { colors: ReturnType<typeof palette>; known: Map<string, Vec2> }) {
+function RubberBand({ colors, known, mark }: { colors: ReturnType<typeof palette>; known: Map<string, Vec2>; mark: number }) {
   const plane = useSketchBench((s) => s.plane)
   const tool = useSketchBench((s) => s.tool)
   const clicks = useSketchBench((s) => s.clicks)
@@ -386,20 +406,17 @@ function RubberBand({ colors, known }: { colors: ReturnType<typeof palette>; kno
     const kind = tool === 'line' ? 'line' : tool
     return planPaths(planShape(kind, all, { sides }), known)
   }, [cursor, tool, clicks, sides, known])
-  const marker = useMemo(() => {
-    if (!cursor || cursor.kind === 'none' || cursor.kind === 'grid') return null
-    const r = 0.8
-    return Array.from({ length: 17 }, (_, i) => {
-      const t = (i / 16) * 2 * Math.PI
-      return [cursor.at[0] + r * Math.cos(t), cursor.at[1] + r * Math.sin(t)] as Vec2
-    })
-  }, [cursor])
+  // What the cursor snapped to, in that kind's own mark, a few pixels across
+  // whatever the zoom (`mark` follows it).
+  const marker = useMemo(() => (cursor && tool !== 'select' ? snapGlyph(cursor.kind, cursor.at, mark * 1.3) : []), [cursor, tool, mark])
   return (
     <>
       {band.map((pts, i) => (
-        <Line key={`band-${i}`} points={lift(pts, plane)} color={colors.ghost} lineWidth={1.5} dashed dashSize={0.8} gapSize={0.5} depthTest={false} renderOrder={7} />
+        <LiveLine key={`band-${i}`} points={lift(pts, plane)} color={colors.ghost} lineWidth={1.5} dashed dashSize={0.8} gapSize={0.5} depthTest={false} renderOrder={7} />
       ))}
-      {marker && <Line points={lift(marker, plane)} color={colors.snap} lineWidth={2} depthTest={false} renderOrder={8} />}
+      {marker.map((pts, i) => (
+        <LiveLine key={`snap-${i}`} points={lift(pts, plane)} color={colors.snap} lineWidth={2} depthTest={false} renderOrder={8} />
+      ))}
     </>
   )
 }
