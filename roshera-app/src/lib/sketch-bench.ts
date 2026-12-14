@@ -340,6 +340,89 @@ export function planShape(tool: BenchTool, clicks: Click[], opts: { sides?: numb
   }
 }
 
+// ── Sizes while drawing ──────────────────────────────────────────────
+
+/** A size of the shape being drawn, shown at the geometry while it is drawn
+ *  (and, typed, what fixes it). */
+export interface LiveSize {
+  key: 'x' | 'y' | 'length' | 'angle' | 'width' | 'height' | 'diameter' | 'radius'
+  value: number
+  unit: 'mm' | 'deg'
+  /** Where it reads, in sketch units. */
+  at: Vec2
+  prefix?: string
+}
+
+const clean = (v: number) => Number(v.toFixed(6)) + 0
+const mid = (a: Vec2, b: Vec2): Vec2 => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+const dist = (a: Vec2, b: Vec2) => Math.hypot(b[0] - a[0], b[1] - a[1])
+const degreesOf = (a: Vec2, b: Vec2) => clean(((Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI + 360) % 360)
+
+/**
+ * The sizes of what `tool` would build from `clicks` and the cursor, where
+ * they read (Varun 2026-12-14: "the dimensions are visible even when one is
+ * drawing ... not only after its drawn"). The same geometry the preview is
+ * drawn from: a line within a few degrees of level reads level. Before the
+ * first click, a drawing tool reads the cursor's X and Y.
+ */
+export function liveSizes(tool: BenchTool, clicks: Click[], cursor: Click | null): LiveSize[] {
+  if (!cursor) return []
+  const need = TOOL_CLICKS[tool]
+  if (tool === 'select' || need === 0) return []
+  const c = cursor.at
+  if (clicks.length === 0) {
+    return [
+      { key: 'x', value: clean(c[0]), unit: 'mm', at: c },
+      { key: 'y', value: clean(c[1]), unit: 'mm', at: c },
+    ]
+  }
+  const a = clicks[0].at
+  const size = (key: LiveSize['key'], value: number, at: Vec2, prefix?: string): LiveSize => ({
+    key,
+    value: clean(value),
+    unit: key === 'angle' ? 'deg' : 'mm',
+    at,
+    ...(prefix ? { prefix } : {}),
+  })
+  switch (tool) {
+    case 'line':
+    case 'centerline':
+    case 'spline': {
+      const from = clicks[clicks.length - 1].at
+      const axis = cursor.pointId ? null : inferAxis(from, c)
+      const end: Vec2 = axis === 'Horizontal' ? [c[0], from[1]] : axis === 'Vertical' ? [from[0], c[1]] : c
+      return [size('length', dist(from, end), mid(from, end)), size('angle', degreesOf(from, end), from)]
+    }
+    case 'rectangle':
+      return [size('width', Math.abs(c[0] - a[0]), [(a[0] + c[0]) / 2, c[1]]), size('height', Math.abs(c[1] - a[1]), [c[0], (a[1] + c[1]) / 2])]
+    case 'center-rectangle':
+      return [size('width', 2 * Math.abs(c[0] - a[0]), [a[0], c[1]]), size('height', 2 * Math.abs(c[1] - a[1]), [c[0], a[1]])]
+    case 'circle':
+      return [size('diameter', 2 * dist(a, c), mid(a, c), 'Ø')]
+    case 'polygon':
+      return [size('radius', dist(a, c), mid(a, c), 'R')]
+    case 'arc-center':
+      if (clicks.length === 1) return [size('radius', dist(a, c), mid(a, c), 'R')]
+      return [size('angle', (degreesOf(a, c) - degreesOf(a, clicks[1].at) + 360) % 360, a)]
+    case 'arc3': {
+      if (clicks.length === 1) return [size('length', dist(a, c), mid(a, c))]
+      const arc = arcThrough(a, c, clicks[1].at)
+      return arc ? [size('radius', arc.r, c, 'R')] : []
+    }
+    case 'slot': {
+      if (clicks.length === 1) return [size('length', dist(a, c), mid(a, c))]
+      const b = clicks[1].at
+      const len = dist(a, b)
+      if (len < EPS) return []
+      // Twice the cursor's distance from the slot's axis.
+      const off = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / len
+      return [size('width', 2 * off, c)]
+    }
+    default:
+      return []
+  }
+}
+
 // ── Snapping ─────────────────────────────────────────────────────────
 
 export type SnapKind = 'endpoint' | 'midpoint' | 'center' | 'origin' | 'axis' | 'grid' | 'none'

@@ -38,6 +38,8 @@ import {
   TOOL_CLICKS,
   sketchSnapStep,
   snapGlyph,
+  liveSizes,
+  type LiveSize,
   type Vec2,
 } from '@/lib/sketch-bench'
 import type { CSketchPlane, EntityRef } from '@/lib/csketch-api'
@@ -354,6 +356,7 @@ function BenchSurface() {
       <BenchPoints colors={colors} />
       <ConstraintMarks dark={dark} ink={colors.ink} />
       <RubberBand colors={colors} known={known} mark={mark} />
+      <LiveSizeTags />
     </group>
   )
 }
@@ -416,6 +419,54 @@ function RubberBand({ colors, known, mark }: { colors: ReturnType<typeof palette
       ))}
       {marker.map((pts, i) => (
         <LiveLine key={`snap-${i}`} points={lift(pts, plane)} color={colors.snap} lineWidth={2} depthTest={false} renderOrder={8} />
+      ))}
+    </>
+  )
+}
+
+/** Where a size's tag sits from its point: beside a vertical edge, under
+ *  the start of a line for its angle, above everything else. */
+const TAG_OFFSET: Partial<Record<LiveSize['key'], string>> = {
+  height: 'translate(75%, 0)',
+  angle: 'translate(-120%, 60%)',
+}
+
+/** A size's text: "40 mm", "53.13°", "Ø10 mm". */
+function sizeText(f: LiveSize): string {
+  const v = Number(f.value.toFixed(2))
+  return f.unit === 'deg' ? `${v}°` : `${f.prefix ?? ''}${v} mm`
+}
+
+/** The sizes of the shape being drawn, at its geometry, as it is drawn
+ *  (Varun 2026-12-14: "the dimensions are visible even when one is drawing
+ *  ... not only after its drawn"); before the first click, the cursor's X and
+ *  Y beside it. Its own component: a mouse move redraws these tags only. */
+function LiveSizeTags() {
+  const plane = useSketchBench((s) => s.plane)
+  const tool = useSketchBench((s) => s.tool)
+  const clicks = useSketchBench((s) => s.clicks)
+  const cursor = useBenchCursor((s) => s.at)
+  const sizes = useMemo(() => liveSizes(tool, clicks, cursor), [tool, clicks, cursor])
+  if (sizes.length === 0) return null
+  const tag = 'whitespace-nowrap rounded border border-border bg-card/95 px-1.5 font-mono text-[11.5px] leading-5 tabular-nums text-foreground shadow-sm'
+  if (sizes[0].key === 'x') {
+    const [x, y] = sizes
+    return (
+      <Html position={uvToWorld(x.at, plane)} zIndexRange={[30, 0]} style={{ pointerEvents: 'none' }}>
+        <div className={tag} style={{ transform: 'translate(14px, 12px)' }}>
+          X {Number(x.value.toFixed(2))} Y {Number(y.value.toFixed(2))}
+        </div>
+      </Html>
+    )
+  }
+  return (
+    <>
+      {sizes.map((f) => (
+        <Html key={f.key} position={uvToWorld(f.at, plane)} center zIndexRange={[30, 0]} style={{ pointerEvents: 'none' }}>
+          <div className={cn(tag, 'text-sky-700 dark:text-sky-300')} style={{ transform: TAG_OFFSET[f.key] ?? 'translate(0, -120%)' }}>
+            {sizeText(f)}
+          </div>
+        </Html>
       ))}
     </>
   )

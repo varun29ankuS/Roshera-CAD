@@ -489,3 +489,54 @@ test('the sketch canvas draws with LiveLine, which keeps its material when the p
   assert.match(live, /useMemo\(\(\) => new LineMaterial\(\{ dashed \}\), \[dashed\]\)/, 'the material changes only with dashing')
   assert.match(live, /useEffect\(\(\) => \(\) => line\.geometry\.dispose\(\), \[line\]\)/, 'new points free the old geometry only')
 })
+
+// Varun 2026-12-14: "the dimensions are visible even when one is drawing ...
+// not only after its drawn". While a shape is being drawn its sizes show at
+// the geometry, from the same clicks and cursor the preview is drawn from.
+test('a line being drawn shows its length and angle', async () => {
+  const { liveSizes } = await lib()
+  const f = liveSizes('line', [{ at: [0, 0] }], { at: [30, 40] })
+  const len = f.find((x) => x.key === 'length')
+  const ang = f.find((x) => x.key === 'angle')
+  assert.equal(len.value, 50)
+  assert.equal(len.unit, 'mm')
+  assert.deepEqual(len.at, [15, 20], 'at the middle of the line')
+  assert.ok(Math.abs(ang.value - 53.1301) < 1e-3)
+  assert.equal(ang.unit, 'deg')
+  // Drawn level within a few degrees, so its length is the level one.
+  const level = liveSizes('line', [{ at: [0, 0] }], { at: [20, 0.5] })
+  assert.equal(level.find((x) => x.key === 'length').value, 20)
+  assert.equal(level.find((x) => x.key === 'angle').value, 0)
+})
+
+test('a rectangle shows width and height, a centre rectangle its whole size', async () => {
+  const { liveSizes } = await lib()
+  const r = liveSizes('rectangle', [{ at: [0, 0] }], { at: [40, -25] })
+  assert.equal(r.find((x) => x.key === 'width').value, 40)
+  assert.equal(r.find((x) => x.key === 'height').value, 25)
+  // On the edges at the cursor's side: the width on y = -25, the height on x = 40.
+  assert.deepEqual(r.find((x) => x.key === 'width').at, [20, -25])
+  assert.deepEqual(r.find((x) => x.key === 'height').at, [40, -12.5])
+  const c = liveSizes('center-rectangle', [{ at: [10, 10] }], { at: [30, 20] })
+  assert.equal(c.find((x) => x.key === 'width').value, 40)
+  assert.equal(c.find((x) => x.key === 'height').value, 20)
+})
+
+test('a circle shows its diameter; arcs, a slot and a polygon their sizes', async () => {
+  const { liveSizes } = await lib()
+  const c = liveSizes('circle', [{ at: [5, 5] }], { at: [8, 9] })
+  assert.deepEqual(c.map((x) => [x.key, x.value]), [['diameter', 10]])
+  assert.equal(c[0].prefix, 'Ø')
+  assert.deepEqual(liveSizes('polygon', [{ at: [0, 0] }], { at: [0, 12] }).map((x) => [x.key, x.value]), [['radius', 12]])
+  assert.deepEqual(liveSizes('arc-center', [{ at: [0, 0] }], { at: [7, 0] }).map((x) => [x.key, x.value]), [['radius', 7]])
+  assert.deepEqual(liveSizes('slot', [{ at: [0, 0] }], { at: [24, 0] }).map((x) => [x.key, x.value]), [['length', 24]])
+  assert.deepEqual(liveSizes('slot', [{ at: [0, 0] }, { at: [24, 0] }], { at: [12, 4] }).map((x) => [x.key, x.value]), [['width', 8]])
+})
+
+test('before the first click the cursor shows where it is; other tools show nothing', async () => {
+  const { liveSizes } = await lib()
+  assert.deepEqual(liveSizes('line', [], { at: [3, -4] }).map((x) => [x.key, x.value]), [['x', 3], ['y', -4]])
+  assert.deepEqual(liveSizes('select', [], { at: [3, -4] }), [])
+  assert.deepEqual(liveSizes('trim', [], { at: [3, -4] }), [])
+  assert.deepEqual(liveSizes('line', [{ at: [0, 0] }], null), [])
+})
