@@ -36,6 +36,9 @@ import { alertDialog, confirmDialog } from '@/lib/app-dialog'
 // pulls in `@xyflow/react`, which has no reason to sit in the initial
 // bundle for the ~everyday case of never opening the map.
 const FeatureMap = lazy(() => import('./FeatureMap'))
+// The part's target (the part graph): what the part must be, each node's
+// status, approve and waive. Lazy, opened from the bar's Target button.
+const TargetPanel = lazy(() => import('./TargetPanel'))
 
 // NOTE: these helpers + types are NOT re-exported from here. Consumers must
 // import them directly from `@/lib/timeline-events` (the source of truth).
@@ -762,6 +765,8 @@ export function Timeline() {
   // The Map: how this part was made, as one feature graph (FeatureMap).
   // Closed by default; a lazy chunk, opened from the bar's Map button.
   const [graphOpen, setGraphOpen] = useState(false)
+  // The Target panel (TargetPanel): closed by default, opened from the bar.
+  const [targetOpen, setTargetOpen] = useState(false)
   // Collapse the event body to just the controls row, reclaiming the dock's
   // vertical space for the viewport. Remembered across sessions.
   const [bodyCollapsed, setBodyCollapsed] = useState<boolean>(() => {
@@ -1537,15 +1542,30 @@ export function Timeline() {
         })()}
 
         <div className="flex shrink-0 flex-col items-stretch gap-0.5">
-          {/* Map: the same history grouped by structure (TimelineGraph). */}
-          <button
-            type="button"
-            onClick={() => setGraphOpen(true)}
-            title="Open the history as a map: features, their links and branches"
-            className="cad-focus min-h-6 rounded px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/40 hover:text-foreground"
-          >
-            Map
-          </button>
+          <div className="flex items-stretch gap-0.5">
+            {/* Map: the same history grouped by structure (TimelineGraph). */}
+            <button
+              type="button"
+              onClick={() => setGraphOpen(true)}
+              title="Open the history as a map: features, their links and branches"
+              className="cad-focus min-h-6 flex-1 rounded px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+            >
+              Map
+            </button>
+            {/* Target: what the part must be, and how far the build is. */}
+            <button
+              type="button"
+              onClick={() => setTargetOpen((v) => !v)}
+              aria-pressed={targetOpen}
+              title="The part's target: what it must be, what is verified, approve it or waive a node"
+              className={cn(
+                'cad-focus min-h-6 flex-1 rounded px-2 py-0.5 text-[11px] hover:bg-accent/40 hover:text-foreground',
+                targetOpen ? 'text-foreground' : 'text-muted-foreground',
+              )}
+            >
+              Target
+            </button>
+          </div>
           {/* Branch chip: opens the branch graph. */}
           <button
             type="button"
@@ -1639,6 +1659,18 @@ export function Timeline() {
           }
         >
           <FeatureMap branch={activeBranchId} onClose={() => setGraphOpen(false)} />
+        </Suspense>
+      )}
+
+      {targetOpen && (
+        <Suspense fallback={null}>
+          {/* Re-read whenever the history moves (a build step, a completed
+              node, an amendment) or the document changes: the history poll
+              above is the one clock, so the panel adds no poll of its own. */}
+          <TargetPanel
+            refreshKey={`${documentEpoch}:${events.length}:${events[events.length - 1]?.sequence_number ?? -1}`}
+            onClose={() => setTargetOpen(false)}
+          />
         </Suspense>
       )}
     </div>

@@ -715,6 +715,60 @@ async fn an_untagged_call_on_an_untargeted_part_builds() {
 
 // ── Task 9: the graph and its delta ─────────────────────────────────────
 
+/// The JSON the app's Target panel reads, as literals: the same literals sit
+/// in `roshera-app/test/part-graph-api.test.mjs` (MM, DIA_CHECK, the intent
+/// sources), so a shape changed on either side fails a test, not the panel.
+#[test]
+fn the_wire_shapes_the_panel_reads_are_pinned() {
+    use geometry_engine::part_graph::{CheckResult, IntentSource, NodeIntent};
+    assert_eq!(
+        mm(8.0, 0.05),
+        json!({ "tol": { "nominal": 8.0, "bound": { "PlusMinus": { "plus": 0.05, "minus": 0.05 } } }, "unit": "millimetre" })
+    );
+    let fit = geometry_engine::part_graph::Size {
+        tol: geometry_engine::gdt::model::DimensionalTolerance::fit(8.0, "H7"),
+        unit: geometry_engine::part_graph::LengthOrAngle::Millimetre,
+    };
+    assert_eq!(
+        serde_json::to_value(&fit).unwrap(),
+        json!({ "tol": { "nominal": 8.0, "bound": { "Fit": { "designation": "H7" } } }, "unit": "millimetre" })
+    );
+    let check = CheckResult {
+        check: "diameter".into(),
+        nominal: 8.0,
+        measured: Some(8.2),
+        within: false,
+        how: "the wall cylinder radius, doubled".into(),
+        lower: Some(7.95),
+        upper: Some(8.05),
+    };
+    assert_eq!(
+        serde_json::to_value(&check).unwrap(),
+        json!({ "check": "diameter", "nominal": 8.0, "measured": 8.2, "within": false,
+                "how": "the wall cylinder radius, doubled", "lower": 7.95, "upper": 8.05 })
+    );
+    let intent = NodeIntent {
+        text: "clearance for an M8 bolt".into(),
+        source: IntentSource::DrawingCallout {
+            sheet: "1".into(),
+            callout: "Ø8 THRU".into(),
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&intent).unwrap(),
+        json!({ "text": "clearance for an M8 bolt",
+                "source": { "kind": "drawing_callout", "value": { "sheet": "1", "callout": "Ø8 THRU" } } })
+    );
+    assert_eq!(
+        serde_json::to_value(IntentSource::PolicyRule("std.edges.break".into())).unwrap(),
+        json!({ "kind": "policy_rule", "value": "std.edges.break" })
+    );
+    assert_eq!(
+        serde_json::to_value(IntentSource::DesignRationale).unwrap(),
+        json!({ "kind": "design_rationale" })
+    );
+}
+
 /// The Target panel shows each node as a drawing would (plan Task 11): its
 /// sizes with their tolerances, where it is placed, why it is there -- and a
 /// check out of tolerance says the band it missed, not only measured vs
