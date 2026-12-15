@@ -560,6 +560,40 @@
   animation-timing-function: linear;
 }
 
+/* Feedback motion (Varun 2026-12-15: "what about animation when screens
+   change? or when the tool is selected?"), in the same mechanical language:
+   short, constant speed, no overshoot; cut to nothing under reduced motion
+   (below).
+   - cad-fade: a ribbon tab or workspace changing its tools (150 ms);
+   - cad-enter: a tool's panel arriving (120 ms, a short rise);
+   - cad-flash: a step a tool just made, washed amber once (600 ms). */
+.cad-fade {
+  animation: cad-fade 150ms linear both;
+}
+@keyframes cad-fade {
+  from {
+    opacity: 0;
+  }
+}
+.cad-enter {
+  animation: cad-enter 120ms linear both;
+}
+@keyframes cad-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.cad-flash {
+  animation: cad-flash 600ms linear both;
+}
+@keyframes cad-flash {
+  from {
+    background-color: var(--cad-selected-wash);
+    box-shadow: inset 0 0 0 1px var(--cad-selected);
+  }
+}
+
 /* Reduced motion, app-wide: someone who has asked the OS for less motion gets
    state changes without the travel -- no slides, zooms, pulses or spinners
    in motion. Durations are cut to (almost) nothing rather than removed, so

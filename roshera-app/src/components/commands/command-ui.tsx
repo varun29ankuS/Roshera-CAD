@@ -12,6 +12,8 @@ import * as SketchIcons from '@/components/sketch/sketch-icons'
 import { appState } from '@/lib/commands/app'
 import type { AppState, CommandId } from '@/lib/commands/catalog'
 import { COMMAND_ICONS, type IconRef } from '@/lib/commands/icons'
+import { commandOfTool } from '@/lib/commands/tool-commands'
+import { useToolStore } from '@/stores/tool-store'
 import { SKETCH_GLYPHS } from '@/lib/sketch-glyphs'
 import { MODEL_GLYPHS } from '@/lib/model-glyphs'
 import { TOOL_GLYPHS } from '@/lib/tool-glyphs'
@@ -111,7 +113,11 @@ export function useCommandOn(): (id: CommandId) => boolean {
   const pack = useDfmToolsStore((s) => s.pack)
   const focusRule = useDfmStore((s) => s.focusRule)
   const playing = useDfmStore((s) => s.playingRule !== null)
+  // The tool whose panel is open shows its button pressed until it is done
+  // (Varun 2026-12-15: "whats the visual feedback for the user?").
+  const openToolId = useToolStore((s) => s.id)
   return (id) => {
+    if (commandOfTool(openToolId) === id) return true
     if (id.startsWith('asm.')) {
       if (id.startsWith('asm.mate.')) return mateTool !== null && id === `asm.mate.${mateTool}`
       if (id === 'asm.move') return tool === 'translate'

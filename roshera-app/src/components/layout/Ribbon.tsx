@@ -192,7 +192,13 @@ export function Ribbon() {
           </button>
         ))}
       </div>
-      <div role="tabpanel" aria-label={tab.label} className="flex h-[98px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
+      <div
+        key={`${state.context}:${tab.id}`}
+        role="tabpanel"
+        aria-label={tab.label}
+        // A tab or workspace change fades its tools in (index.css cad-fade).
+        className="cad-fade flex h-[98px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]"
+      >
         {tab.groups.map((g) => {
           // The Exit group (Finish, Cancel) keeps its place at the right.
           const exit = g.label === 'Exit'

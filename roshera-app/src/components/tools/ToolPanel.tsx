@@ -110,8 +110,10 @@ export function ToolPanel() {
           : blocker ?? (def.preview ? 'The ghost shows the result. Enter applies it.' : 'No preview for this tool yet. Enter applies it.'))
   return (
     <section
+      key={id}
       aria-label={def.title}
-      className="pointer-events-auto w-64 shrink-0 overflow-hidden rounded-lg border border-border bg-card/95 text-xs shadow-md"
+      // A tool's panel rises in when it opens (index.css cad-enter).
+      className="cad-enter pointer-events-auto w-64 shrink-0 overflow-hidden rounded-lg border border-border bg-card/95 text-xs shadow-md"
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.stopPropagation()

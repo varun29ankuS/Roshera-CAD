@@ -1,4 +1,5 @@
 import { HistoryViewBanner } from './HistoryViewBanner'
+import { useToolStore } from '@/stores/tool-store'
 import { SketchStyleController } from './SketchStyleController'
 import { AgentFacesHighlight } from './AgentFacesHighlight'
 import { FeatureHighlight } from './FeatureHighlight'
@@ -579,36 +580,38 @@ function sketchUvToWorldXYZ(
 }
 
 /**
- * Top-center banner that becomes visible whenever the user is in a
- * sub-element selection mode. Hidden in object mode so the viewport stays
- * clean. Tells the user exactly what they will pick on the next click.
+ * Top-centre banner while a click picks faces, edges or corners rather than
+ * parts: what the next click picks, and how to go back. Hidden in part
+ * picking, and while a tool's panel is open -- the panel already says what
+ * to pick, and the banner repeated it in capitals ("EDGE MODE  CLICK AN EDGE
+ * TO SELECT", Varun 2026-12-15: "whats the visual feedback for the user?").
  */
 function ModeBanner() {
   const selectionMode = useSceneStore((s) => s.selectionMode)
   const setSelectionMode = useSceneStore((s) => s.setSelectionMode)
+  const toolOpen = useToolStore((s) => s.id !== null)
 
-  if (selectionMode === 'object') return null
+  if (selectionMode === 'object' || toolOpen) return null
 
   const labels: Record<'face' | 'edge' | 'vertex', { title: string; hint: string }> = {
-    face:   { title: 'FACE MODE',   hint: 'Click a face to select · Press 1 to exit' },
-    edge:   { title: 'EDGE MODE',   hint: 'Click an edge to select · Press 1 to exit' },
-    vertex: { title: 'VERTEX MODE', hint: 'Click a vertex to select · Press 1 to exit' },
+    face: { title: 'Picking faces', hint: 'click a face · 1 goes back to parts' },
+    edge: { title: 'Picking edges', hint: 'click an edge · 1 goes back to parts' },
+    vertex: { title: 'Picking corners', hint: 'click a corner · 1 goes back to parts' },
   }
   const { title, hint } = labels[selectionMode]
 
   return (
     <InSlot name="top">
-      <div className="pointer-events-auto cad-panel px-4 py-2 flex items-center gap-3 text-[11px] uppercase tracking-wider">
-        <span className="w-2 h-2 rounded-full bg-foreground animate-pulse" />
-        <span className="text-foreground font-semibold">{title}</span>
+      <div className="pointer-events-auto cad-panel flex items-center gap-2.5 px-3 py-1.5 text-[12px]">
+        <span className="font-medium text-foreground">{title}</span>
         <span className="text-muted-foreground">{hint}</span>
         <button
           type="button"
           onClick={() => setSelectionMode('object')}
-          className="ml-2 px-2 py-0.5 border border-border/60 hover:border-border text-muted-foreground hover:text-foreground transition-colors"
-          title="Exit to object mode"
+          className="ml-1 rounded border border-border/60 px-2 py-0.5 text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+          title="Go back to picking parts"
         >
-          Exit
+          Done
         </button>
       </div>
     </InSlot>

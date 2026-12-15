@@ -7,6 +7,7 @@
  */
 import { useBranchStore } from '@/stores/branch-store'
 import { useEffect, useMemo, useState } from 'react'
+import { freshAnchors } from '@/lib/fresh-rows'
 import { cn } from '@/lib/utils'
 import { chapterIconKey, chapterTitle, groupByPart, inFeatureTree, partLabel, sketchOwners, type Chapter, type TreePart } from '@/lib/chapters-api'
 import { useSceneStore } from '@/stores/scene-store'
@@ -155,11 +156,14 @@ function Row({
   selected,
   onSelect,
   ahead = false,
+  fresh = false,
   params,
   sketchOf,
   sketchActions,
 }: {
   c: Chapter
+  /** A step a tool just made: washed amber once (index.css cad-flash). */
+  fresh?: boolean
   depth: number
   /** The sketch a chapter was made from, when the tree knows it. */
   sketchOf: (c: Chapter) => TreeSketch | undefined
@@ -202,6 +206,7 @@ function Row({
           'cad-row-hover focus-visible:ring-1 focus-visible:ring-ring',
           selected === c.anchor && 'cad-row-selected',
           ahead && 'opacity-45',
+          fresh && 'cad-flash',
         )}
         style={{ paddingLeft: 6 + depth * 14 }}
       >
@@ -369,6 +374,21 @@ export function ChapterList({
   const activeBranch = useBranchStore((s) => s.activeBranchId)
   const branch = branchOverride ?? activeBranch
   const { chapters: all, loading, error } = useChapters(branch)
+  // The steps that just appeared flash once (lib/fresh-rows): what a tool
+  // made, never a document's history as it opens. What was seen last is kept
+  // as state and moved on when the chapters change; one recorded while
+  // loading counts as nothing seen.
+  const anchorsNow = all.map((c) => c.anchor)
+  const anchorsKey = anchorsNow.join(',')
+  const [seen, setSeen] = useState<{ key: string; loaded: boolean; anchors: number[]; fresh: Set<number> }>(() => ({
+    key: anchorsKey,
+    loaded: !loading,
+    anchors: anchorsNow,
+    fresh: new Set(),
+  }))
+  if (seen.key !== anchorsKey || seen.loaded !== !loading) {
+    setSeen({ key: anchorsKey, loaded: !loading, anchors: anchorsNow, fresh: freshAnchors(seen.loaded && !loading ? seen.anchors : null, anchorsNow) })
+  }
   // Features only: a size edit is history (it stays on the slider), not a
   // row -- the edited feature shows its new size itself.
   const chapters = useMemo(() => all.filter(inFeatureTree), [all])
@@ -483,6 +503,7 @@ export function ChapterList({
         selected={selected}
         onSelect={select}
         ahead={viewing !== null && c.anchor > viewing}
+        fresh={seen.fresh.has(c.anchor)}
         params={params}
         sketchOf={sketchOf}
         sketchActions={sketchActions}
