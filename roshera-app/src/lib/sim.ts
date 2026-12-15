@@ -196,6 +196,20 @@ export const DENSITY: { label: string; divisor: number }[] = [
   { label: 'Very fine', divisor: 40 },
 ]
 
+/** The checking and proving mesh sizes the settings ask for (mm): the
+ *  typed size, else the standard density of the part's largest extent; the
+ *  proving mesh is 0.6 of it. Null before either is known. */
+export function meshSizes(setup: Pick<Setup, 'meshSizeMm'>, extent: number | null): { coarse: number; fine: number } | null {
+  const typed = Number(setup.meshSizeMm)
+  const coarse = setup.meshSizeMm.trim() !== '' && typed > 0 ? typed : extent ? extent / DENSITY[2].divisor : null
+  return coarse === null ? null : { coarse, fine: coarse * 0.6 }
+}
+
+/** A new finer-here region's size: 0.4 of the proving mesh, or 1 mm. */
+export function localSizeFor(sizes: { fine: number } | null): string {
+  return sizes ? (Math.round(sizes.fine * 0.4 * 100) / 100).toString() : '1'
+}
+
 /** The kernel's mesh settings for a set-up ('' fields left to their
  *  defaults), or null with the reason when one is not valid. */
 export function meshControlOf(setup: Setup): { control: MeshControl } | { error: string } {

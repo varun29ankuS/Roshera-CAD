@@ -18,6 +18,9 @@
 import type { CommandDef, CommandState, Context } from './core.ts'
 import { WORKSPACES, type WorkspaceId } from '../workspaces.ts'
 import { viewShortcuts, type StandardView } from '../view-shortcuts.ts'
+import { MATE_TOOLS, couplingRefusal, type MateToolId, type PlacedRole } from '../assembly-tools.ts'
+import { DFM_CHECK_LIST, checkRefusal, type DfmCheck } from '../dfm-checks.ts'
+import type { DfmReport } from '../dfm.ts'
 
 /** What the availability rules read: a snapshot of the app. */
 export interface AppState extends CommandState {
@@ -34,6 +37,58 @@ export interface AppState extends CommandState {
   /** The open drawing sheet, as the Drawing workspace's tools read it; null
    *  (or absent) when no sheet is open. */
   drawing?: DrawingState | null
+  /** The Assembly workspace, as its tools read it; absent outside it. */
+  assembly?: AssemblyToolState | null
+  /** The Simulate workspace's study, as its tools read it. */
+  sim?: SimToolState | null
+  /** The DFM workspace's check, as its tools read it. */
+  dfm?: DfmToolState | null
+}
+
+/** What the Assembly workspace's commands read (`stores/assembly-tools-store`). */
+export interface AssemblyToolState {
+  /** An assembly is open. */
+  open: boolean
+  /** Parts placed in it. */
+  instances: number
+  /** The kind names of its mates (`Revolute`, `Slider` ...). */
+  mateKinds: readonly string[]
+  /** The one placed part selected, and what it may do by hand
+   *  (`lib/assembly-tools` placedRole); null for none or several. */
+  selected: PlacedRole | null
+  /** Joints the drive can move (Revolute, Slider, Cylindrical). */
+  driveable: number
+  /** The Assembly card has registered its handlers (it is on screen). */
+  ready: boolean
+}
+
+/** What the Simulate workspace's commands read (`stores/sim-tools-store`). */
+export interface SimToolState {
+  /** The study has a part. */
+  part: boolean
+  /** The mesh on screen matches the settings. */
+  meshed: boolean
+  /** The first thing the set-up still lacks, in words; null when complete. */
+  gap: string | null
+  /** A result is on screen. */
+  result: boolean
+  /** A mesh or a run is under way. */
+  busy: boolean
+}
+
+/** What the DFM workspace's commands read (`stores/dfm-tools-store`). */
+export interface DfmToolState {
+  /** A part to check. */
+  part: boolean
+  /** The report on screen for that part, or null. */
+  report: Pick<DfmReport, 'pack' | 'verdicts'> | null
+  /** The finding picked, and whether the kernel explained it with an
+   *  animation. */
+  focused: string | null
+  animated: boolean
+  running: boolean
+  /** The process's settings in the panel are complete. */
+  settingsOk: boolean
 }
 
 /** What the Drawing workspace's commands read (`stores/drawing-sheet-store`). */
@@ -153,8 +208,8 @@ export type NotYet = keyof typeof NOT_YET
 
 /** Where a ribbon-only tool applies: the Part tabs, the Sketch tab, or both
  *  (Insert DXF and Change parameters are on both, as in SolidCraft), or the
- *  Drawing workspace's tabs. */
-type On = 'part' | 'sketch' | 'both' | 'drawing'
+ *  Drawing, Assembly, Simulate or DFM workspace's tabs. */
+type On = 'part' | 'sketch' | 'both' | 'drawing' | 'assembly' | 'simulate' | 'dfm'
 
 /** The tools on the ribbon that the app cannot run yet: [id, label, why, on].
  *  Each is on the ribbon in SolidCraft's place (`./ribbon.ts`) with its own
@@ -498,6 +553,96 @@ export const NOT_BUILT = [
   ['drawing.revise', 'Revise', 'missing', 'drawing'],
   ['drawing.revision-tag', 'Revision tag', 'missing', 'drawing'],
   ['drawing.print', 'Print', 'missing', 'drawing'],
+  // Assembly (.scratch-solidcraft/parity-per-screen.md section 6): another
+  // document's design comes in through `/api/documents/import_ros`; the
+  // ground is the solver's `ground` (the first part until then); joints'
+  // limits and edits go through `/api/assembly/{id}/mate` and its PATCH;
+  // connectors are placed by `/api/assembly/{id}/connector` (the card makes
+  // them from face picks only); motion studies and exploded views are on the
+  // retiring `/api/assemblies` namespace; the certificate is
+  // `/api/assembly/{id}/certify`. Cam, Path and Symmetric are typed in the
+  // kernel and refused by its solver (assembly-engine types.rs).
+  ['asm.insert-design', 'Insert design', 'ready', 'assembly'],
+  ['asm.standard-parts', 'Standard parts', 'missing', 'assembly'],
+  ['asm.new-component', 'New component', 'missing', 'assembly'],
+  ['asm.pattern', 'Pattern components', 'missing', 'assembly'],
+  ['asm.mirror', 'Mirror components', 'missing', 'assembly'],
+  ['asm.replace', 'Replace component', 'missing', 'assembly'],
+  ['asm.ground', 'Ground', 'ready', 'assembly'],
+  ['asm.align', 'Align', 'missing', 'assembly'],
+  ['asm.capture-position', 'Capture position', 'missing', 'assembly'],
+  ['asm.revert-position', 'Revert position', 'missing', 'assembly'],
+  ['asm.rigid-group', 'Rigid group', 'missing', 'assembly'],
+  ['asm.as-built', 'As-built joint', 'missing', 'assembly'],
+  ['asm.joint-origin', 'Joint origin', 'ready', 'assembly'],
+  ['asm.mate.limits', 'Joint limits', 'ready', 'assembly'],
+  ['asm.mate.edit', 'Edit mate', 'ready', 'assembly'],
+  ['asm.mate.cam', 'Cam', 'missing', 'assembly'],
+  ['asm.mate.path', 'Path', 'missing', 'assembly'],
+  ['asm.mate.symmetric', 'Symmetric', 'missing', 'assembly'],
+  ['asm.motion-study', 'Motion study', 'ready', 'assembly'],
+  ['asm.explode', 'Exploded view', 'ready', 'assembly'],
+  ['asm.motion-trace', 'Motion trace', 'missing', 'assembly'],
+  ['asm.certify', 'Certify the assembly', 'ready', 'assembly'],
+  ['asm.contact.enable', 'Enable contact sets', 'missing', 'assembly'],
+  ['asm.contact.new-set', 'New contact set', 'missing', 'assembly'],
+  ['asm.contact.edit-set', 'Edit contact set', 'missing', 'assembly'],
+  ['asm.contact.list-sets', 'List contact sets', 'missing', 'assembly'],
+  ['asm.contact.disable', 'Disable contact', 'missing', 'assembly'],
+  ['asm.bom', 'Bill of materials', 'missing', 'assembly'],
+  ['asm.mass', 'Assembly mass properties', 'missing', 'assembly'],
+  // Simulate: the kernel solves a linear static study on one part (sim-engine
+  // study.rs: supports on faces, forces on faces spread evenly or as a pin
+  // bearing). Every other study, load, support, contact and result is not in
+  // Roshera yet.
+  ['sim.study.frequency', 'Frequency (modal)', 'missing', 'simulate'],
+  ['sim.study.buckling', 'Buckling', 'missing', 'simulate'],
+  ['sim.study.thermal', 'Thermal', 'missing', 'simulate'],
+  ['sim.study.fatigue', 'Fatigue', 'missing', 'simulate'],
+  ['sim.study.drop', 'Drop test', 'missing', 'simulate'],
+  ['sim.study.nonlinear', 'Nonlinear', 'missing', 'simulate'],
+  ['sim.study.assembly', 'Assembly study', 'missing', 'simulate'],
+  ['sim.support.elastic', 'Elastic support', 'missing', 'simulate'],
+  ['sim.support.symmetry', 'Symmetry', 'missing', 'simulate'],
+  ['sim.support.displacement', 'Prescribed displacement', 'missing', 'simulate'],
+  ['sim.load.pressure', 'Pressure', 'missing', 'simulate'],
+  ['sim.load.gravity', 'Gravity', 'missing', 'simulate'],
+  ['sim.load.torque', 'Torque', 'missing', 'simulate'],
+  ['sim.load.remote', 'Remote load', 'missing', 'simulate'],
+  ['sim.load.centrifugal', 'Centrifugal', 'missing', 'simulate'],
+  ['sim.load.thermal', 'Thermal load', 'missing', 'simulate'],
+  ['sim.contact.bonded', 'Bonded contact', 'missing', 'simulate'],
+  ['sim.contact.touching', 'Contact', 'missing', 'simulate'],
+  // The result carries von Mises stress and displacement at every surface
+  // node (lib/sim SurfaceField): a safety factor at each node (yield over
+  // stress), a probe and an animation of the bent shape are the app's to
+  // draw. Strain is not returned.
+  ['sim.result.safety-factor', 'Safety factor plot', 'ready', 'simulate'],
+  ['sim.result.strain', 'Strain', 'missing', 'simulate'],
+  ['sim.result.probe', 'Probe', 'ready', 'simulate'],
+  ['sim.result.animate', 'Animate', 'ready', 'simulate'],
+  ['sim.report', 'Study report', 'missing', 'simulate'],
+  ['sim.export', 'Export results', 'missing', 'simulate'],
+  ['sim.compare', 'Compare studies', 'missing', 'simulate'],
+  // DFM: the kernel's rule packs are the six processes the panel runs; each
+  // takes every threshold as an optional field (lib/dfm DfmPackParams), the
+  // panel offers a few of them.
+  ['dfm.process.cnc-5axis', 'CNC milling (5-axis)', 'missing', 'dfm'],
+  ['dfm.process.edm', 'Wire EDM', 'missing', 'dfm'],
+  ['dfm.process.forging', 'Forging', 'missing', 'dfm'],
+  ['dfm.process.extrusion', 'Extrusion', 'missing', 'dfm'],
+  ['dfm.process.laser', 'Laser and waterjet cutting', 'missing', 'dfm'],
+  ['dfm.process.welding', 'Welding', 'missing', 'dfm'],
+  ['dfm.process.sla', '3D printing (SLA resin)', 'missing', 'dfm'],
+  ['dfm.process.sls', '3D printing (SLS powder)', 'missing', 'dfm'],
+  ['dfm.process.metal-am', '3D printing (metal)', 'missing', 'dfm'],
+  ['dfm.check.rib', 'Rib thickness', 'missing', 'dfm'],
+  ['dfm.check.boss', 'Boss design', 'missing', 'dfm'],
+  ['dfm.check.thread', 'Threads', 'missing', 'dfm'],
+  ['dfm.thresholds', 'Rule limits', 'ready', 'dfm'],
+  ['dfm.report', 'DFM report', 'missing', 'dfm'],
+  ['dfm.cost', 'Cost estimate', 'missing', 'dfm'],
+  ['dfm.compare', 'Compare processes', 'missing', 'dfm'],
 ] as const satisfies readonly (readonly [string, string, NotYet, On])[]
 
 export type NotBuiltId = (typeof NOT_BUILT)[number][0]
@@ -536,6 +681,19 @@ export const ELSEWHERE = [
   ['drawing.view.scale', 'View scale', 'Right-click a view › Scale', 'drawing'],
   ['drawing.dimension.from-model', 'Dimensions from the model', 'Made with the sheet: a new drawing is dimensioned from the part', 'drawing'],
   ['drawing.dimension.change-part', 'Change the part from a dimension', 'Click a dimension on the sheet and type its new size', 'drawing'],
+  // Assembly: the two mates SolidWorks users reach for first are joints here
+  // (the same constraint, named by the motion it leaves).
+  ['asm.mate.coincident', 'Coincident', 'Use Planar: the two faces sit flush and can still slide and turn on each other', 'assembly'],
+  ['asm.mate.concentric', 'Concentric', 'Use Cylindrical: the two axes line up and the part can still turn and slide on them', 'assembly'],
+  ['asm.open', 'Open an assembly', "In the Assembly card: click the assembly's name for the list", 'assembly'],
+  ['asm.mate.delete', 'Delete a mate', "In the Assembly card: a mate's ✕", 'assembly'],
+  ['asm.dof', 'Degrees of freedom', 'Always on screen: the Assembly card says what each part can still do', 'assembly'],
+  // Simulate: set in the study's own steps.
+  ['sim.accuracy', 'Accuracy', 'Run step: Accuracy, under the safety factor', 'simulate'],
+  ['sim.mesh.quality', 'Mesh quality', 'Mesh step: shown under the mesh once it is made', 'simulate'],
+  ['sim.assumptions', 'Assumptions', 'Under the result: Show the assumptions', 'simulate'],
+  // DFM
+  ['dfm.part', 'Part to check', 'The Manufacturability card: Part', 'dfm'],
 ] as const satisfies readonly (readonly [string, string, string, On])[]
 
 export type ElsewhereId = (typeof ELSEWHERE)[number][0]
@@ -591,6 +749,43 @@ export const DRAWING_EXPORTS = [
   ['dxf', 'DXF', 'to edit in another CAD tool'],
   ['svg', 'SVG', 'for the web'],
 ] as const
+
+/** The Assembly workspace's mate tools: each starts adding that mate (a
+ *  face on each part, then its value or the joints it couples). */
+export const ASM_MATES = MATE_TOOLS.map((t) => [`asm.mate.${t.id}` as const, t.label, t.id] as const)
+
+/** The Simulate workspace's supports: [id, the kernel's kind, label]. */
+export const SIM_SUPPORTS = [
+  ['sim.support.fixed', 'fixed', 'Fixed support'],
+  ['sim.support.bolted', 'bolt_clamp', 'Bolted'],
+  ['sim.support.pin', 'pin', 'Pin in hole'],
+  ['sim.support.slider', 'slider', 'Slider (on a surface)'],
+] as const
+
+/** Its forces: [id, how the force spreads over its faces, label]. */
+export const SIM_LOADS = [
+  ['sim.load.force', 'even', 'Force'],
+  ['sim.load.bearing', 'bearing', 'Bearing load (pin in hole)'],
+] as const
+
+/** Its result views: [id, label]. */
+export const SIM_RESULTS = [
+  ['sim.result.stress', 'Stress'],
+  ['sim.result.displacement', 'Displacement'],
+] as const
+
+/** The DFM workspace's processes: [id, the kernel's pack, label]. */
+export const DFM_PROCESS_TOOLS = [
+  ['dfm.process.cnc-milling', 'cnc_3_axis', 'CNC milling (3-axis)'],
+  ['dfm.process.cnc-turning', 'cnc_turning', 'CNC turning'],
+  ['dfm.process.sheet-metal', 'sheet_metal', 'Sheet metal'],
+  ['dfm.process.casting', 'casting', 'Die casting'],
+  ['dfm.process.injection', 'injection_molding', 'Injection moulding'],
+  ['dfm.process.fdm', 'fdm', '3D printing (FDM)'],
+] as const
+
+/** Its checks (`lib/dfm-checks`): each shows its finding on the part. */
+export const DFM_CHECK_TOOLS = DFM_CHECK_LIST.map(([check, label]) => [`dfm.check.${check}` as const, label, check] as const)
 
 /** The primitives Create makes, with the size it makes them (mm). */
 export const PRIMITIVES = [
@@ -669,8 +864,43 @@ export type CommandId =
   | 'inspect.check-contact'
   | `drawing.view.${(typeof DRAWING_VIEWS)[number][0]}`
   | DrawingToolId
+  | AssemblyToolId
+  | SimToolId
+  | DfmToolId
   | NotBuiltId
   | ElsewhereId
+
+/** The Assembly workspace's built tools. */
+export type AssemblyToolId =
+  | 'asm.new'
+  | 'asm.add-part'
+  | 'asm.remove-part'
+  | 'asm.move'
+  | 'asm.rotate'
+  | `asm.mate.${MateToolId}`
+  | 'asm.solve'
+  | 'asm.drive'
+  | 'asm.clearance'
+
+/** The Simulate workspace's built tools. */
+export type SimToolId =
+  | 'sim.study.static'
+  | 'sim.part'
+  | (typeof SIM_SUPPORTS)[number][0]
+  | (typeof SIM_LOADS)[number][0]
+  | 'sim.material'
+  | 'sim.mesh.settings'
+  | 'sim.mesh.make'
+  | 'sim.mesh.local'
+  | 'sim.mesh.refine'
+  | 'sim.goal'
+  | 'sim.run'
+  | (typeof SIM_RESULTS)[number][0]
+  | 'sim.result.deformed'
+  | 'sim.change-setup'
+
+/** The DFM workspace's built tools. */
+export type DfmToolId = (typeof DFM_PROCESS_TOOLS)[number][0] | 'dfm.run' | `dfm.check.${DfmCheck}` | 'dfm.why' | 'dfm.show-all'
 
 /** The Drawing workspace's built tools other than adding a projected view. */
 export type DrawingToolId =
@@ -701,7 +931,28 @@ const twoFaces = (s: AppState) => (s.facesPicked !== 2 ? 'Pick two faces (Face p
 const PART: readonly Context[] = ['part']
 const SKETCH: readonly Context[] = ['sketch']
 const DRAWING: readonly Context[] = ['drawing']
-const ON: Record<On, readonly Context[]> = { part: PART, sketch: SKETCH, both: [...PART, ...SKETCH], drawing: DRAWING }
+const ASSEMBLY: readonly Context[] = ['assembly']
+const SIMULATE: readonly Context[] = ['simulate']
+const DFM: readonly Context[] = ['dfm']
+const ON: Record<On, readonly Context[]> = { part: PART, sketch: SKETCH, both: [...PART, ...SKETCH], drawing: DRAWING, assembly: ASSEMBLY, simulate: SIMULATE, dfm: DFM }
+
+// The Assembly workspace's rules.
+const needsAssembly = (s: AppState) => (s.assembly?.open ? null : 'Make or open an assembly first (the + in the Assembly card)')
+const needsTwoPlaced = (s: AppState) => needsAssembly(s) ?? ((s.assembly?.instances ?? 0) >= 2 ? null : 'Place two parts first (Add part)')
+const needsPlaced = (s: AppState) => needsAssembly(s) ?? (s.assembly?.selected ? null : 'Click one placed part first')
+const needsMovable = (s: AppState) =>
+  needsPlaced(s) ??
+  (s.assembly?.selected === 'ground'
+    ? 'The first part placed is the ground: it never moves (move another part)'
+    : s.assembly?.selected === 'held'
+      ? 'Its mates hold it in place: drive a joint, or change a mate'
+      : null)
+// The Simulate workspace's rules.
+const needsSimPart = (s: AppState) => (s.sim?.part ? null : 'This document has no parts yet')
+const simIdle = (s: AppState) => needsSimPart(s) ?? (s.sim?.busy ? 'The study is busy (a mesh or a run is under way)' : null)
+const needsResult = (s: AppState) => (s.sim?.result ? null : 'Run the study first (Run › Run study)')
+// The DFM workspace's rules.
+const needsDfmPart = (s: AppState) => (s.dfm?.part ? null : 'This document has no parts yet')
 const needsSheet = (s: AppState) => (s.drawing ? null : 'Open a drawing first (the drawing menu at the top left)')
 const needsViews = (s: AppState) => needsSheet(s) ?? (s.drawing && s.drawing.views > 0 ? null : 'The sheet has no views yet')
 const needsView = (s: AppState) => needsSheet(s) ?? (s.drawing?.viewSelected ? null : 'Click a view on the sheet first')
@@ -844,6 +1095,66 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'drawing.check', label: 'Check the sheet', group: 'Drawing', where: DRAWING, keywords: ['check', 'verify', 'overlap', 'quality'], available: needsSheet },
   { id: 'drawing.revision', label: 'Revision (in the title block)', group: 'Drawing', where: DRAWING, keywords: ['revision', 'rev'], available: needsSheet },
   ...DRAWING_EXPORTS.map(([fmt, name]): CatalogEntry => ({ id: `drawing.export.${fmt}`, label: `Export the drawing as ${name}`, group: 'Drawing', where: DRAWING, keywords: ['download', 'export', fmt], available: needsSheet })),
+
+  // The Assembly workspace: the Assembly card's own actions, a mate tool per
+  // kind the kernel enforces, Move and Rotate by hand, and driving a joint.
+  { id: 'asm.new', label: 'New assembly', group: 'Assembly', where: ASSEMBLY, keywords: ['assembly', 'new', 'create'], available: (s) => (s.assembly?.ready ? null : 'The Assembly card is not open yet') },
+  { id: 'asm.add-part', label: 'Add a part', group: 'Assembly', where: ASSEMBLY, keywords: ['insert', 'component', 'instance', 'place'], available: (s) => needsAssembly(s) ?? needsParts(s) },
+  { id: 'asm.remove-part', label: 'Remove the part', group: 'Assembly', where: ASSEMBLY, keywords: ['delete', 'component', 'instance'], available: needsPlaced },
+  { id: 'asm.move', label: 'Move a part by hand', group: 'Assembly', where: ASSEMBLY, keywords: ['move', 'drag', 'translate', 'occurrence', 'position'], available: needsMovable },
+  { id: 'asm.rotate', label: 'Rotate a part by hand', group: 'Assembly', where: ASSEMBLY, keywords: ['rotate', 'turn', 'occurrence', 'position'], available: needsMovable },
+  ...ASM_MATES.map(
+    ([id, label, tool]): CatalogEntry => ({
+      id,
+      label: `${label} mate`,
+      group: 'Assembly: mates',
+      where: ASSEMBLY,
+      keywords: ['mate', 'joint', 'constraint', tool],
+      available: (s) => needsTwoPlaced(s) ?? couplingRefusal(tool, s.assembly?.mateKinds ?? []),
+    }),
+  ),
+  { id: 'asm.solve', label: 'Solve the mates', group: 'Assembly', where: ASSEMBLY, keywords: ['solve', 'rebuild', 'update', 'place'], available: needsAssembly },
+  {
+    id: 'asm.drive',
+    label: 'Drive a joint',
+    group: 'Assembly: motion',
+    where: ASSEMBLY,
+    keywords: ['drive', 'motion', 'turn', 'slide', 'joint', 'drag'],
+    available: (s) => needsAssembly(s) ?? ((s.assembly?.driveable ?? 0) > 0 ? null : 'Add a Revolute, Slider or Cylindrical joint first'),
+  },
+  { id: 'asm.clearance', label: 'Clearance through every motion', group: 'Assembly: check', where: ASSEMBLY, keywords: ['interference', 'clash', 'contact', 'clearance', 'collision'], available: needsTwoPlaced },
+
+  // The Simulate workspace: each opens its step in the study's panel and
+  // does what that step's own button does.
+  { id: 'sim.study.static', label: 'Static strength study', group: 'Simulate', where: SIMULATE, keywords: ['static', 'stress', 'fea', 'strength', 'linear'] },
+  { id: 'sim.part', label: 'Part to study', group: 'Simulate', where: SIMULATE, keywords: ['part', 'body'], available: needsSimPart },
+  ...SIM_SUPPORTS.map(([id, , label]): CatalogEntry => ({ id, label, group: 'Simulate: supports', where: SIMULATE, keywords: ['fixture', 'support', 'restraint', 'boundary condition'], available: simIdle })),
+  ...SIM_LOADS.map(([id, , label]): CatalogEntry => ({ id, label, group: 'Simulate: loads', where: SIMULATE, keywords: ['load', 'force', 'newton'], available: simIdle })),
+  { id: 'sim.material', label: 'Material', group: 'Simulate', where: SIMULATE, keywords: ['material', 'steel', 'aluminium', 'modulus', 'yield'], available: needsSimPart },
+  { id: 'sim.mesh.settings', label: 'Mesh settings', group: 'Simulate: mesh', where: SIMULATE, keywords: ['mesh', 'element size', 'density'], available: needsSimPart },
+  { id: 'sim.mesh.make', label: 'Make the mesh', group: 'Simulate: mesh', where: SIMULATE, keywords: ['mesh', 'generate'], available: simIdle },
+  { id: 'sim.mesh.local', label: 'Finer mesh on faces', group: 'Simulate: mesh', where: SIMULATE, keywords: ['mesh', 'local', 'refine', 'control'], available: simIdle },
+  { id: 'sim.mesh.refine', label: 'Refine at the peak', group: 'Simulate: mesh', where: SIMULATE, keywords: ['adaptive', 'refine', 'convergence'], available: needsSimPart },
+  { id: 'sim.goal', label: 'Safety factor goal', group: 'Simulate', where: SIMULATE, keywords: ['safety factor', 'goal', 'fos'], available: needsSimPart },
+  {
+    id: 'sim.run',
+    label: 'Run the study',
+    group: 'Simulate',
+    where: SIMULATE,
+    keywords: ['run', 'solve', 'analyse'],
+    available: (s) => simIdle(s) ?? (s.sim?.meshed ? null : 'Make the mesh first (Mesh › Make mesh)') ?? (s.sim?.gap ? `First: ${s.sim.gap}` : null),
+  },
+  ...SIM_RESULTS.map(([id, label]): CatalogEntry => ({ id, label: `Show ${label.toLowerCase()}`, group: 'Simulate: results', where: SIMULATE, keywords: ['result', 'plot', 'colour', label.toLowerCase()], available: needsResult })),
+  { id: 'sim.result.deformed', label: 'Show the bent shape', group: 'Simulate: results', where: SIMULATE, keywords: ['deformed', 'deflection', 'displaced'], available: needsResult },
+  { id: 'sim.change-setup', label: 'Change the set-up', group: 'Simulate', where: SIMULATE, keywords: ['edit', 'setup', 'again'], available: needsResult },
+
+  // The DFM workspace: choose the process, run its rules, look at a finding.
+  ...DFM_PROCESS_TOOLS.map(([id, , label]): CatalogEntry => ({ id, label, group: 'DFM: process', where: DFM, keywords: ['process', 'manufacturing', 'dfm', label.toLowerCase()] })),
+  { id: 'dfm.run', label: 'Run the check', group: 'DFM', where: DFM, keywords: ['run', 'check', 'dfm', 'manufacturability'], available: (s) =>
+      needsDfmPart(s) ?? (s.dfm?.running ? 'The check is running' : s.dfm?.settingsOk === false ? 'A setting of the process is not a number (the Manufacturability card)' : null) },
+  ...DFM_CHECK_TOOLS.map(([id, label, check]): CatalogEntry => ({ id, label, group: 'DFM: checks', where: DFM, keywords: ['dfm', 'finding', 'rule', check], available: (s) => checkRefusal(s.dfm?.report ?? null, check) })),
+  { id: 'dfm.why', label: 'Show why (the kernel’s explanation)', group: 'DFM', where: DFM, keywords: ['explain', 'animation', 'why'], available: (s) => (s.dfm?.focused && s.dfm.animated ? null : 'Pick a finding to fix (a red one) first') },
+  { id: 'dfm.show-all', label: 'Show every finding', group: 'DFM', where: DFM, keywords: ['all', 'clear', 'findings'], available: (s) => (s.dfm?.focused ? null : 'Every finding is already shown') },
 
   // The rest of the product, greyed with the reason (NOT_BUILT, ELSEWHERE).
   ...NOT_BUILT.map(([id, label, why, on]): CatalogEntry => ({ id, label, group: 'Coming', where: ON[on], available: () => NOT_YET[why] })),

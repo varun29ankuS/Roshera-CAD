@@ -183,13 +183,18 @@ export const addInstance = (id: string, partId: string, name: string) =>
   call<{ instance_id: string }>('POST', `/api/assembly/${id}/instance`, { part_id: partId, name })
 export const removeInstance = (id: string, instanceId: string) =>
   call<unknown>('DELETE', `/api/assembly/${id}/instance/${instanceId}`)
+/** Place a part by hand: its whole 4×4 row-major transform. */
+export const transformInstance = (id: string, instanceId: string, transform: Mat4) =>
+  call<AssemblySummary>('PATCH', `/api/assembly/${id}/instance/${instanceId}`, { transform })
 export const addFaceConnector = (id: string, instanceId: string, faceId: number) =>
   call<{ connector_id: string; provenance: string }>('POST', `/api/assembly/${id}/connector`, {
     instance_id: instanceId,
     face: { face_id: faceId },
   })
-export const addMate = (id: string, kind: MateKind, a: string, b: string) =>
-  call<{ mate_id: string }>('POST', `/api/assembly/${id}/mate`, { kind, a, b })
+/** A mate between two connectors; a coupling (GearRatio, RackPinion, Screw)
+ *  also names the mates whose joints it couples. */
+export const addMate = (id: string, kind: MateKind, a: string, b: string, couples?: readonly string[]) =>
+  call<{ mate_id: string }>('POST', `/api/assembly/${id}/mate`, couples && couples.length > 0 ? { kind, a, b, couples } : { kind, a, b })
 export const removeMate = (id: string, mateId: string) => call<unknown>('DELETE', `/api/assembly/${id}/mate/${mateId}`)
 export const solveAssembly = (id: string) =>
   call<{ solved: boolean; refused_reason: string | null; poses: { instance_id: string; transform: Mat4 }[] }>(
@@ -199,3 +204,18 @@ export const solveAssembly = (id: string) =>
   )
 export const getDof = (id: string) => call<DofReport>('GET', `/api/assembly/${id}/dof`)
 export const getInterference = (id: string) => call<InterferenceReport>('GET', `/api/assembly/${id}/interference`)
+
+/** What driving a joint came to (`POST /api/assembly/{id}/drag`). */
+export interface DragOutcome {
+  dragged: boolean
+  refused_reason: string | null
+  /** The value driven to (radians or mm), after the joint's limits. */
+  applied: number | null
+  /** Re-measured at the pose reached. */
+  converged: boolean
+  /** Present when the joint's limits stopped the drive. */
+  limit: unknown
+}
+/** Drive one joint's motion to a value (radians or mm). */
+export const dragJoint = (id: string, body: { mate_id: string; param: 'rotation' | 'translation'; value: number }) =>
+  call<DragOutcome>('POST', `/api/assembly/${id}/drag`, body)

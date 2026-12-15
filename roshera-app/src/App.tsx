@@ -34,6 +34,7 @@ import { useKeyboardShortcuts } from '@/lib/shortcuts'
 import { useUserContextPublisher } from '@/hooks/use-user-context-publisher'
 import { useSceneStore } from '@/stores/scene-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
+import { useCheckPanelStore } from '@/stores/check-panel-store'
 import { partWorkspaceParked } from '@/lib/workspaces'
 import { initWebSocket, teardownWebSocket } from '@/lib/ws-bridge'
 import { installBackendBlackboard } from '@/lib/blackboard-api'
@@ -75,8 +76,10 @@ export function App() {
   // DFM and Simulate are checks ON the part: its model and history stay, the
   // modelling tools go, and the check's panel takes the left column.
   const checkWorkspace = docMode === 'dfm' || docMode === 'simulate'
-  // The check's panel (DFM, Simulate) can be closed like any other overlay.
-  const [checkOpen, setCheckOpen] = useState(true)
+  // The check's panel (DFM, Simulate) can be closed like any other overlay;
+  // the ribbon's DFM and Simulate commands open it (they act in it).
+  const checkOpen = useCheckPanelStore((s) => s.open)
+  const setCheckOpen = useCheckPanelStore((s) => s.setOpen)
   const checkName = docMode === 'simulate' ? 'Static strength' : 'Manufacturability'
   const leftInset =
     checkWorkspace && !checkOpen
@@ -220,16 +223,16 @@ export function App() {
       <div className="pointer-events-none relative z-50 h-0">
         <AgentShowBar />
       </div>
-      {/* The workspace rail on the left; the ribbon over the Part and
-          Drawing workspaces -- both generated from the command registry
-          (U1, the approved screens artifact). The Drawing workspace has
-          its own tabs (lib/commands/ribbon DRAWING_TABS; Varun 2026-12-15:
-          "even in drawing ... there are no annotate tools, no measuring
-          tools"). */}
+      {/* The workspace rail on the left; the ribbon over every workspace --
+          both generated from the command registry (U1, the approved
+          screens artifact). Each workspace has its own tabs
+          (lib/commands/ribbon ribbonTabs: Part, Drawing, Assembly,
+          Simulate, DFM; Varun 2026-12-15: "no ribbons for assembly /
+          drawing / simulation / DFM?"). */}
       <div className="relative flex flex-1 min-h-0">
         <WorkspaceRail />
         <div className="relative flex min-w-0 flex-1 flex-col">
-        {(docMode === 'part' || docMode === 'drawing') && <Ribbon />}
+        <Ribbon />
         <div className="relative flex flex-1 min-h-0">
         {/* The Drawing workspace replaces the 3D pipeline entirely:
             no ToolBar (modelling primitives are irrelevant in a 2D

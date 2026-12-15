@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, CircleHelp, Play, Plus, Trash2, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSceneStore, type CADObject } from '@/stores/scene-store'
 import { useSimStore } from '@/stores/sim-store'
+import { useSimToolsStore, type SimHandlers } from '@/stores/sim-tools-store'
 import { verifyPart } from '@/lib/dfm'
 import { faceNormal } from '@/lib/face-normal'
 import {
@@ -21,6 +22,8 @@ import {
   meshControlOf,
   DENSITY,
   estimateNodes,
+  localSizeFor,
+  meshSizes,
   runApproved,
   setupGaps,
   stressColor,
@@ -29,6 +32,7 @@ import {
   verdictView,
   type LibraryMaterial,
   type LoadDirection,
+  type SupportKind,
   type SimState,
   type Spread,
   type StepId,
@@ -255,6 +259,65 @@ export function SimPanel() {
     setPhase({ kind: 'idle' })
   }
 
+  // What the step buttons do, shared with the ribbon's Simulate commands.
+  const addSupportOf = (kind: SupportKind) => {
+    sim.addSupport({ kind, faces: [] })
+    sim.setStep('supports')
+    startPicking('support', setup.supports.length, [])
+  }
+  const addLoadOf = (spread: Spread) => {
+    sim.addLoad({ faces: [], direction: 'into', newtons: 100, spread, normal: null })
+    sim.setStep('loads')
+    startPicking('load', setup.loads.length, [])
+  }
+  const addFiner = () => {
+    const n = setup.local.length
+    sim.addLocal({ faces: [], sizeMm: localSizeFor(meshSizes(setup, partExtent)) })
+    sim.setStep('mesh')
+    startPicking('local', n, [])
+  }
+  const changeSetup = () => {
+    sim.setReport(null)
+    sim.setStep('supports')
+  }
+  // The ribbon runs these (stores/sim-tools-store), registered while the
+  // panel is mounted; they always run the panel's latest.
+  const actions = useRef<SimHandlers | null>(null)
+  useEffect(() => {
+    actions.current = {
+      addSupport: addSupportOf,
+      addLoad: addLoadOf,
+      addFiner,
+      makeMesh: () => {
+        sim.setStep('mesh')
+        void mesh()
+      },
+      run: () => {
+        sim.setStep('run')
+        void run()
+      },
+      changeSetup,
+    }
+  })
+  useEffect(() => {
+    const store = useSimToolsStore.getState()
+    store.setHandlers({
+      addSupport: (k) => actions.current?.addSupport(k),
+      addLoad: (sp) => actions.current?.addLoad(sp),
+      addFiner: () => actions.current?.addFiner(),
+      makeMesh: () => actions.current?.makeMesh(),
+      run: () => actions.current?.run(),
+      changeSetup: () => actions.current?.changeSetup(),
+    })
+    return () => {
+      store.setHandlers(null)
+      store.setBusy(false)
+    }
+  }, [])
+  useEffect(() => {
+    useSimToolsStore.getState().setBusy(phase.kind === 'busy')
+  }, [phase.kind])
+
   // ── What each step needs, and its one-line summary once done ──────────
   const supportsDone = setup.supports.some((s) => s.faces.length > 0)
   const loadsDone = setup.loads.length > 0 && setup.loads.every((l) => l.faces.length > 0 && forceOf(l) !== null)
@@ -380,6 +443,7 @@ export function SimPanel() {
               onMesh={() => void mesh()}
               picking={picking}
               onPick={(index, faces) => startPicking('local', index, faces)}
+              onFiner={addFiner}
               onStopPicking={stopPicking}
             />
           )}
@@ -419,10 +483,7 @@ export function SimPanel() {
                     type="button"
                     title={k.hint}
                     className={btn}
-                    onClick={() => {
-                      sim.addSupport({ kind: k.id, faces: [] })
-                      startPicking('support', setup.supports.length, [])
-                    }}
+                    onClick={() => addSupportOf(k.id)}
                   >
                     <Plus size={11} aria-hidden /> {k.label}
                     {!k.solved && <span className="text-[11px] text-muted-foreground"> (check only)</span>}
@@ -513,10 +574,7 @@ export function SimPanel() {
               <button
                 type="button"
                 className={btn}
-                onClick={() => {
-                  sim.addLoad({ faces: [], direction: 'into', newtons: 100, spread: 'even', normal: null })
-                  startPicking('load', setup.loads.length, [])
-                }}
+                onClick={() => addLoadOf('even')}
               >
                 <Plus size={11} aria-hidden /> Force
               </button>
@@ -618,7 +676,7 @@ export function SimPanel() {
           )}
         </div>
 
-        {step === 'run' && report && <Results onEdit={() => { sim.setReport(null); sim.setStep('supports') }} />}
+        {step === 'run' && report && <Results onEdit={changeSetup} />}
       </div>
     </section>
   )
@@ -735,6 +793,7 @@ function MeshStep({
   onMesh,
   picking,
   onPick,
+  onFiner,
   onStopPicking,
 }: {
   extent: number | null
@@ -743,12 +802,13 @@ function MeshStep({
   onMesh: () => void
   picking: { kind: 'support' | 'load' | 'local'; index: number } | null
   onPick: (index: number, faces: number[]) => void
+  /** Add a region meshed finer, and start picking its faces. */
+  onFiner: () => void
   onStopPicking: () => void
 }) {
   const setup = useSimStore((s) => s.setup)
   const mesh = useSimStore((s) => s.mesh)
   const setMesh = useSimStore((s) => s.setMesh)
-  const addLocal = useSimStore((s) => s.addLocal)
   const updateLocal = useSimStore((s) => s.updateLocal)
   const removeLocal = useSimStore((s) => s.removeLocal)
   const lastMade = useSimStore((s) => s.mesh?.fine ?? s.lastMeshFine)
@@ -758,8 +818,9 @@ function MeshStep({
   const stop = extent && setup.meshSizeMm.trim() !== '' && typed > 0
     ? DENSITY.reduce((best, d, i) => (Math.abs(extent / d.divisor - typed) < Math.abs(extent / DENSITY[best].divisor - typed) ? i : best), 0)
     : 2
-  const coarseSize = setup.meshSizeMm.trim() !== '' && typed > 0 ? typed : extent ? extent / DENSITY[2].divisor : null
-  const fineSize = coarseSize ? coarseSize * 0.6 : null
+  const sizes = meshSizes(setup, extent)
+  const coarseSize = sizes?.coarse ?? null
+  const fineSize = sizes?.fine ?? null
   const estimate = lastMade && fineSize ? estimateNodes(lastMade, fineSize) : null
   const quality = mesh?.fine
   const verdict = (q: number | undefined) =>
@@ -865,11 +926,7 @@ function MeshStep({
         <button
           type="button"
           className={btn}
-          onClick={() => {
-            const n = setup.local.length
-            addLocal({ faces: [], sizeMm: fineSize ? (Math.round(fineSize * 0.4 * 100) / 100).toString() : '1' })
-            onPick(n, [])
-          }}
+          onClick={onFiner}
         >
           <Plus size={11} aria-hidden /> Finer on faces
         </button>

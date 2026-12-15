@@ -17,7 +17,10 @@ import type { SketchGlyphName } from '../sketch-glyphs.ts'
 import type { ModelGlyphName } from '../model-glyphs.ts'
 import type { ToolGlyphName } from '../tool-glyphs.ts'
 import {
+  ASM_MATES,
   DFM_CHECKS,
+  DFM_CHECK_TOOLS,
+  DFM_PROCESS_TOOLS,
   DRAWING_DIMENSION_EDITS,
   DRAWING_DIMENSIONS,
   DRAWING_EXPORTS,
@@ -28,8 +31,14 @@ import {
   SKETCH_CONSTRAINTS,
   SKETCH_DRAW,
   SKETCH_MODIFY,
+  SIM_LOADS,
+  SIM_RESULTS,
+  SIM_SUPPORTS,
+  type AssemblyToolId,
   type CommandId,
+  type DfmToolId,
   type DrawingToolId,
+  type SimToolId,
   type SketchConstraint,
 } from './catalog.ts'
 
@@ -58,6 +67,9 @@ type GlyphId =
   | 'inspect.check-contact'
   | `drawing.view.${(typeof DRAWING_VIEWS)[number][0]}`
   | DrawingToolId
+  | AssemblyToolId
+  | SimToolId
+  | DfmToolId
 const GLYPH_IDS: readonly (GlyphId & ToolGlyphName)[] = [
   ...NOT_BUILT.map(([id]) => id),
   ...ELSEWHERE.map(([id]) => id),
@@ -81,6 +93,37 @@ const GLYPH_IDS: readonly (GlyphId & ToolGlyphName)[] = [
   'drawing.check',
   'drawing.revision',
   ...DRAWING_EXPORTS.map(([fmt]) => `drawing.export.${fmt}` as const),
+  // The Assembly, Simulate and DFM workspaces' tools (`lib/workspace-glyphs`):
+  // two parts and the joint between them; the part held, loaded and
+  // coloured by its result; the part with the problem area marked.
+  'asm.new',
+  'asm.add-part',
+  'asm.remove-part',
+  'asm.move',
+  'asm.rotate',
+  ...ASM_MATES.map(([id]) => id),
+  'asm.solve',
+  'asm.drive',
+  'asm.clearance',
+  'sim.study.static',
+  'sim.part',
+  ...SIM_SUPPORTS.map(([id]) => id),
+  ...SIM_LOADS.map(([id]) => id),
+  'sim.material',
+  'sim.mesh.settings',
+  'sim.mesh.make',
+  'sim.mesh.local',
+  'sim.mesh.refine',
+  'sim.goal',
+  'sim.run',
+  ...SIM_RESULTS.map(([id]) => id),
+  'sim.result.deformed',
+  'sim.change-setup',
+  ...DFM_PROCESS_TOOLS.map(([id]) => id),
+  'dfm.run',
+  ...DFM_CHECK_TOOLS.map(([id]) => id),
+  'dfm.why',
+  'dfm.show-all',
 ]
 const GLYPH_ICON = Object.fromEntries(GLYPH_IDS.map((id): [GlyphId, IconRef] => [id, { glyph: id }])) as Record<GlyphId, IconRef>
 

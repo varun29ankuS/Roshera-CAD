@@ -7,20 +7,37 @@
  * is the work; one floating card holds the assembly; the Blackboard is the
  * column on the right.
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, Plus, RefreshCw, Shield, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { CADViewport } from '@/components/viewport/CADViewport'
 import { ViewBar } from '@/components/viewport/ViewBar'
 import { useSceneStore } from '@/stores/scene-store'
 import { useAssemblyDocStore } from '@/stores/assembly-doc-store'
-import { INSTANCE_PREFIX } from '@/lib/assembly-pose'
+import { useAssemblyToolsStore, type AssemblyHandlers } from '@/stores/assembly-tools-store'
+import { CommandIcon } from '@/components/commands/command-ui'
+import {
+  INSTANCE_PREFIX,
+  MATE_TOOLS,
+  afterKind,
+  afterPick,
+  coupleChoices,
+  couplingRefusal,
+  dragRequest,
+  driveChoices,
+  mateRequest,
+  mateTool,
+  startMate,
+  type FacePick,
+  type MateToolId,
+} from '@/lib/assembly-tools'
 import {
   addFaceConnector,
   addInstance,
   addMate,
   assemblyStatus,
   createAssembly,
+  dragJoint,
   freedomLabel,
   mateGlyph,
   mateKindName,
@@ -28,7 +45,7 @@ import {
   removeMate,
   solveAssembly,
   type Constrainment,
-  type MateKind,
+  type MateListing,
 } from '@/lib/assembly-doc'
 
 const TONE = {
@@ -38,19 +55,6 @@ const TONE = {
   negative: 'border-red-500/50 text-red-700 dark:text-red-400',
   muted: 'border-border text-muted-foreground',
 } as const
-
-/** The joints the mate tool offers, as icons (the kernel's mate kinds). */
-const JOINTS: { kind: MateKind; label: string; hint: string }[] = [
-  { kind: 'Fastened', label: 'Fastened', hint: 'Locked together: no motion' },
-  { kind: { Revolute: { limits: null } }, label: 'Revolute', hint: 'Turns about the axis' },
-  { kind: { Slider: { limits: null } }, label: 'Slider', hint: 'Slides along the axis' },
-  { kind: { Cylindrical: { rot_limits: null, trans_limits: null } }, label: 'Cylindrical', hint: 'Turns and slides on the axis' },
-  { kind: 'Planar', label: 'Planar', hint: 'Slides and turns on the face' },
-  { kind: 'Ball', label: 'Ball', hint: 'Turns about a point' },
-]
-
-type Pick = { instanceId: string; faceId: number }
-type MateStep = { step: 'a' } | { step: 'b'; a: Pick } | { step: 'kind'; a: Pick; b: Pick } | { step: 'busy' }
 
 function Section({ title, count, action, children }: { title: string; count?: number; action?: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -88,7 +92,11 @@ export function AssemblyWorkspace() {
   const subSelections = useSceneStore((s) => s.subElementSelections)
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
-  const [mate, setMate] = useState<MateStep | null>(null)
+  // The mate being added and the joint drive live in the tools store, so
+  // the ribbon shows its tool pressed and can start either.
+  const mate = useAssemblyToolsStore((s) => s.mate)
+  const drive = useAssemblyToolsStore((s) => s.drive)
+  const { setMate, setDrive } = useAssemblyToolsStore.getState()
   const [busy, setBusy] = useState(false)
 
   // The list on entry; open the first assembly when none is open.
@@ -122,39 +130,135 @@ export function AssemblyWorkspace() {
     }
   }
 
-  // The mate tool: pick a face on one part, then on another, then a joint.
-  useEffect(() => {
-    if (!mate || (mate.step !== 'a' && mate.step !== 'b')) return
-    const pick = subSelections.find((s) => s.type === 'face' && s.objectId.startsWith(INSTANCE_PREFIX))
-    if (!pick) return
-    const p: Pick = { instanceId: pick.objectId.slice(INSTANCE_PREFIX.length), faceId: pick.index }
-    useSceneStore.getState().clearSubElementSelections?.()
-    if (mate.step === 'a') setMate({ step: 'b', a: p })
-    else if (p.instanceId !== mate.a.instanceId) setMate({ step: 'kind', a: mate.a, b: p })
-  }, [mate, subSelections])
-
-  const startMate = () => {
+  // Adding a mate (lib/assembly-tools): a face on one part, then on
+  // another, then the kind (from the card's +), a value, or the joints it
+  // couples -- whether started here or from the ribbon.
+  const beginMate = (tool: MateToolId | null) => {
+    setDrive(false)
     useSceneStore.getState().setSelectionMode('face')
     useSceneStore.getState().clearSubElementSelections?.()
-    setMate({ step: 'a' })
+    setMate(startMate(tool))
   }
   const endMate = () => {
     setMate(null)
     useSceneStore.getState().setSelectionMode('object')
   }
-  const makeMate = async (kind: MateKind) => {
-    if (!activeId || !mate || mate.step !== 'kind') return
-    const { a, b } = mate
+  const makeMate = async (tool: MateToolId, a: FacePick, b: FacePick, valueText: string, couples: readonly (string | null)[]) => {
+    if (!activeId) return
+    const body = mateRequest(tool, valueText, couples)
+    if ('error' in body) {
+      setError(body.error)
+      return
+    }
     setMate({ step: 'busy' })
     await act(async () => {
       const ca = await addFaceConnector(activeId, a.instanceId, a.faceId)
       const cb = await addFaceConnector(activeId, b.instanceId, b.faceId)
-      await addMate(activeId, kind, ca.connector_id, cb.connector_id)
+      await addMate(activeId, body.kind, ca.connector_id, cb.connector_id, body.couples)
       await solveAssembly(activeId)
     })
     endMate()
     void check()
   }
+  // A kind that needs nothing more is made the moment it is known.
+  const makeRef = useRef(makeMate)
+  useEffect(() => {
+    makeRef.current = makeMate
+  })
+  useEffect(() => {
+    if (mate?.step === 'ready') void makeRef.current(mate.tool, mate.a, mate.b, '', [])
+  }, [mate])
+  useEffect(() => {
+    if (!mate || (mate.step !== 'a' && mate.step !== 'b')) return
+    const pick = subSelections.find((s) => s.type === 'face' && s.objectId.startsWith(INSTANCE_PREFIX))
+    if (!pick) return
+    useSceneStore.getState().clearSubElementSelections?.()
+    setMate(afterPick(mate, { instanceId: pick.objectId.slice(INSTANCE_PREFIX.length), faceId: pick.index }))
+  }, [mate, subSelections, setMate])
+
+  // Driving a joint (POST /drag): the kernel moves the chain the joint
+  // carries and re-measures where it got to.
+  const [driveNote, setDriveNote] = useState<{ tone: 'positive' | 'negative' | 'caution'; text: string } | null>(null)
+  const driveJoint = async (body: { mate_id: string; param: 'rotation' | 'translation'; value: number }) => {
+    if (!activeId) return
+    setBusy(true)
+    setDriveNote(null)
+    try {
+      const out = await dragJoint(activeId, body)
+      if (!out.dragged) {
+        setDriveNote({ tone: 'negative', text: out.refused_reason ?? 'The kernel did not drive the joint' })
+        return
+      }
+      // Parts moved: the clearance answer was for where they were.
+      useAssemblyDocStore.getState().forgetCheck()
+      await reload()
+      const applied = out.applied ?? body.value
+      const where = body.param === 'rotation' ? `${Number(((applied * 180) / Math.PI).toFixed(2))}°` : `${Number(applied.toFixed(3))} mm`
+      setDriveNote(
+        !out.converged
+          ? { tone: 'caution', text: `Driven toward ${where}, but the joints did not settle there` }
+          : { tone: 'positive', text: `Driven to ${where}${out.limit ? ' (stopped at its limit)' : ''}. Run Clearance for the new place.` },
+      )
+    } catch (e) {
+      setDriveNote({ tone: 'negative', text: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Solving can move parts: a clearance answer was for where they were.
+  const solve = () => {
+    if (!summary) return
+    void act(async () => {
+      await solveAssembly(summary.id)
+      useAssemblyDocStore.getState().forgetCheck()
+    })
+  }
+
+  const newAssembly = () =>
+    void act(async () => {
+      const { id } = await createAssembly(`Assembly ${ids.length + 1}`)
+      await refreshList()
+      await open(id)
+    })
+
+  // The ribbon's Assembly commands run these -- the card's own actions
+  // (stores/assembly-tools-store) -- registered while the card is mounted.
+  const actions = useRef<AssemblyHandlers | null>(null)
+  useEffect(() => {
+    actions.current = {
+      newAssembly,
+      openAddPart: () => setAddOpen(true),
+      removeInstance: (iid) => {
+        if (summary) void act(() => removeInstance(summary.id, iid))
+      },
+      startMate: (tool) => beginMate(tool),
+      openDrive: () => {
+        endMate()
+        setDriveNote(null)
+        setDrive(true)
+      },
+      solve,
+      check: () => void check(),
+    }
+  })
+  useEffect(() => {
+    const store = useAssemblyToolsStore.getState()
+    store.setHandlers({
+      newAssembly: () => actions.current?.newAssembly(),
+      openAddPart: () => actions.current?.openAddPart(),
+      removeInstance: (iid) => actions.current?.removeInstance(iid),
+      startMate: (tool) => actions.current?.startMate(tool),
+      openDrive: () => actions.current?.openDrive(),
+      solve: () => actions.current?.solve(),
+      check: () => actions.current?.check(),
+    })
+    return () => {
+      store.setHandlers(null)
+      store.setMate(null)
+      store.setDrive(false)
+    }
+  }, [])
 
   const clearance = (() => {
     if (!interference) return null
@@ -198,13 +302,7 @@ export function AssemblyWorkspace() {
           <IconButton
             label="New assembly"
             disabled={busy}
-            onClick={() =>
-              void act(async () => {
-                const { id } = await createAssembly(`Assembly ${ids.length + 1}`)
-                await refreshList()
-                await open(id)
-              })
-            }
+            onClick={newAssembly}
           >
             <Plus size={13} />
           </IconButton>
@@ -304,7 +402,7 @@ export function AssemblyWorkspace() {
               title="Mates"
               count={summary.mates?.length ?? 0}
               action={
-                <IconButton label="Add a mate: pick a face on each part" disabled={busy || summary.instances.length < 2} onClick={startMate}>
+                <IconButton label="Add a mate: pick a face on each part" disabled={busy || summary.instances.length < 2} onClick={() => beginMate(null)}>
                   <Plus size={13} />
                 </IconButton>
               }
@@ -336,20 +434,39 @@ export function AssemblyWorkspace() {
                     <>
                       <div className="mb-1.5">③ How do {instanceName(mate.a.instanceId)} and {instanceName(mate.b.instanceId)} move?</div>
                       <div className="grid grid-cols-3 gap-1">
-                        {JOINTS.map((j) => (
-                          <button
-                            key={j.label}
-                            type="button"
-                            title={j.hint}
-                            onClick={() => void makeMate(j.kind)}
-                            className="cad-focus flex flex-col items-center rounded border border-border bg-card py-1 hover:border-[var(--cad-selected)]"
-                          >
-                            <span className="text-[15px] leading-none">{mateGlyph(j.kind)}</span>
-                            <span className="mt-0.5 text-[11px]">{j.label}</span>
-                          </button>
-                        ))}
+                        {MATE_TOOLS.map((t) => {
+                          const refused = couplingRefusal(t.id, (summary.mates ?? []).map((m) => mateKindName(m.kind)))
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              title={refused ?? t.hint}
+                              aria-disabled={refused !== null || undefined}
+                              onClick={() => {
+                                if (refused) setError(`${t.label}: ${refused}`)
+                                else setMate(afterKind(mate, t.id))
+                              }}
+                              className={cn(
+                                'cad-focus flex flex-col items-center rounded border border-border bg-card py-1 hover:border-[var(--cad-selected)]',
+                                refused && 'opacity-45',
+                              )}
+                            >
+                              <CommandIcon id={`asm.mate.${t.id}`} size={20} />
+                              <span className="mt-0.5 text-[11px]">{t.label}</span>
+                            </button>
+                          )
+                        })}
                       </div>
                     </>
+                  )}
+                  {mate.step === 'value' && (
+                    <MateInput
+                      key={mate.tool}
+                      tool={mate.tool}
+                      mates={summary.mates ?? []}
+                      nameOf={instanceName}
+                      onMake={(value, couples) => void makeMate(mate.tool, mate.a, mate.b, value, couples)}
+                    />
                   )}
                   {mate.step === 'busy' && <div>Solving…</div>}
                   {mate.step !== 'busy' && (
@@ -361,13 +478,26 @@ export function AssemblyWorkspace() {
               )}
             </Section>
 
+            {drive && (
+              <Section title="Drive a joint">
+                <DriveBox
+                  mates={summary.mates ?? []}
+                  nameOf={instanceName}
+                  busy={busy}
+                  note={driveNote}
+                  onDrive={(body) => void driveJoint(body)}
+                  onClose={() => setDrive(false)}
+                />
+              </Section>
+            )}
+
             {/* The kernel's checks, one click each. */}
             <Section title="Checks">
               <div className="flex items-center gap-2 px-3">
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void act(() => solveAssembly(summary.id))}
+                  onClick={solve}
                   className="cad-focus flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-accent"
                   title="Solve the mates and place the parts"
                 >
@@ -399,6 +529,131 @@ export function AssemblyWorkspace() {
           </button>
         </div>
       )}
+    </div>
+  )
+}
+
+const field = 'cad-focus h-6 rounded border border-border/70 bg-background/70 px-1.5'
+const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1)
+/** A joint in a list: its kind and the two parts it joins. */
+const jointName = (m: MateListing, nameOf: (id: string) => string) => `${mateKindName(m.kind)}: ${nameOf(m.a_instance)} · ${nameOf(m.b_instance)}`
+
+/** The last step of a mate that needs more than two faces: its value (a
+ *  distance, an angle, a ratio) and, for a coupling, the joints it couples. */
+function MateInput({
+  tool,
+  mates,
+  nameOf,
+  onMake,
+}: {
+  tool: MateToolId
+  mates: readonly MateListing[]
+  nameOf: (id: string) => string
+  onMake: (value: string, couples: (string | null)[]) => void
+}) {
+  const t = mateTool(tool)
+  const slots = coupleChoices(tool, mates)
+  const [value, setValue] = useState(t.value?.initial ?? '')
+  const [couples, setCouples] = useState<(string | null)[]>(() => slots.map((choices, i) => choices[Math.min(i, choices.length - 1)]?.id ?? null))
+  const request = mateRequest(tool, value, couples)
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div>③ {t.label}: {t.hint.charAt(0).toLowerCase() + t.hint.slice(1)}.</div>
+      {t.value && (
+        <label className="flex items-center gap-1.5">
+          <span className="w-24 text-muted-foreground">{cap(t.value.label)}</span>
+          <input name={`mate-${t.value.label}`} className={cn(field, 'w-20 font-mono')} value={value} onChange={(e) => setValue(e.target.value)} inputMode="decimal" aria-label={cap(t.value.label)} />
+          <span className="text-muted-foreground">{t.value.unit}</span>
+        </label>
+      )}
+      {slots.map((choices, i) => (
+        <label key={i} className="flex items-center gap-1.5">
+          <span className="w-24 shrink-0 text-muted-foreground">{slots.length === 1 ? 'Joint' : i === 0 ? 'First joint' : 'Second joint'}</span>
+          <select
+            name={`mate-couple-${i}`}
+            className={cn(field, 'min-w-0 flex-1')}
+            value={couples[i] ?? ''}
+            onChange={(e) => setCouples(couples.map((c, j) => (j === i ? e.target.value || null : c)))}
+          >
+            {choices.map((m) => (
+              <option key={m.id} value={m.id}>
+                {jointName(m, nameOf)}
+              </option>
+            ))}
+          </select>
+        </label>
+      ))}
+      {'error' in request && <span className="text-[11px] text-amber-700 dark:text-amber-300">{request.error}</span>}
+      <button
+        type="button"
+        aria-disabled={'error' in request || undefined}
+        onClick={() => {
+          if (!('error' in request)) onMake(value, couples)
+        }}
+        className={cn('cad-focus self-start rounded border border-border bg-card px-2 py-1 font-medium hover:border-[var(--cad-selected)]', 'error' in request && 'opacity-45')}
+      >
+        Add the mate
+      </button>
+    </div>
+  )
+}
+
+/** Drive one joint to an angle or a distance: the kernel moves what the
+ *  joint carries and says where it got to. */
+function DriveBox({
+  mates,
+  nameOf,
+  busy,
+  note,
+  onDrive,
+  onClose,
+}: {
+  mates: readonly MateListing[]
+  nameOf: (id: string) => string
+  busy: boolean
+  note: { tone: 'positive' | 'negative' | 'caution'; text: string } | null
+  onDrive: (body: { mate_id: string; param: 'rotation' | 'translation'; value: number }) => void
+  onClose: () => void
+}) {
+  const choices = driveChoices(mates)
+  const [index, setIndex] = useState(0)
+  const [value, setValue] = useState('')
+  const choice = choices[Math.min(index, choices.length - 1)]
+  const request = choice ? dragRequest(choice, value) : { error: 'Add a Revolute, Slider or Cylindrical joint first' }
+  const byId = new Map(mates.map((m) => [m.id, m]))
+  return (
+    <div className="flex flex-col gap-1.5 px-3">
+      <select name="drive-joint" className={cn(field, 'min-w-0')} value={index} onChange={(e) => setIndex(Number(e.target.value))} aria-label="Joint to drive">
+        {choices.map((c, i) => {
+          const m = byId.get(c.mateId)
+          return (
+            <option key={`${c.mateId}-${c.param}`} value={i}>
+              {m ? jointName(m, nameOf) : 'Joint'} — {c.param === 'rotation' ? 'turn' : 'slide'}
+            </option>
+          )
+        })}
+      </select>
+      <label className="flex items-center gap-1.5">
+        <span className="w-14 text-muted-foreground">{choice?.param === 'translation' ? 'Slide to' : 'Turn to'}</span>
+        <input name="drive-value" className={cn(field, 'w-20 font-mono')} value={value} onChange={(e) => setValue(e.target.value)} inputMode="decimal" aria-label="Drive to" />
+        <span className="text-muted-foreground">{choice?.param === 'translation' ? 'mm' : '°'}</span>
+        <span className="flex-1" />
+        <button
+          type="button"
+          aria-disabled={busy || 'error' in request || undefined}
+          title={'error' in request ? request.error : 'Drive the joint there'}
+          onClick={() => {
+            if (!busy && !('error' in request)) onDrive(request)
+          }}
+          className={cn('cad-focus rounded border border-border bg-card px-2 py-0.5 font-medium hover:border-[var(--cad-selected)]', (busy || 'error' in request) && 'opacity-45')}
+        >
+          Drive
+        </button>
+      </label>
+      {note && <div className={cn('rounded border px-2 py-1 text-[11px]', TONE[note.tone])}>{note.text}</div>}
+      <button type="button" onClick={onClose} className="cad-focus self-start text-[11px] text-muted-foreground hover:text-foreground">
+        Close
+      </button>
     </div>
   )
 }

@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, CircleHelp, Clapperboard, Play, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSceneStore, type CADObject } from '@/stores/scene-store'
 import { useDfmStore } from '@/stores/dfm-store'
+import { useDfmToolsStore } from '@/stores/dfm-tools-store'
 import {
   DFM_PROCESSES,
   dfmRows,
@@ -76,7 +77,9 @@ export function DfmPanel() {
   const partId = chosenId && objects.has(chosenId) ? chosenId : (firstSelected ?? parts[0])?.id ?? null
   const part = partId ? objects.get(partId) : undefined
 
-  const [pack, setPack] = useState<DfmPackParams['pack']>('cnc_3_axis')
+  // The process is shared with the ribbon's Process tab (stores/dfm-tools-store).
+  const pack = useDfmToolsStore((s) => s.pack)
+  const setPack = useDfmToolsStore((s) => s.setPack)
   const [toolDia, setToolDia] = useState('3')
   const [planIndex, setPlanIndex] = useState(0)
   const [gauge, setGauge] = useState('')
@@ -137,6 +140,26 @@ export function DfmPanel() {
       setPhase({ kind: 'refused', reason: e instanceof Error ? e.message : String(e) })
     }
   }
+
+  // The ribbon's Run check runs this panel's run (stores/dfm-tools-store),
+  // with the settings on screen; it reads which part is shown and whether a
+  // check is running.
+  const runRef = useRef(run)
+  useEffect(() => {
+    runRef.current = run
+  })
+  useEffect(() => {
+    const store = useDfmToolsStore.getState()
+    store.setHandlers({ run: () => void runRef.current(false) })
+    return () => {
+      store.setHandlers(null)
+      store.setStatus(null, false, true)
+    }
+  }, [])
+  const settingsOk = params() !== null
+  useEffect(() => {
+    useDfmToolsStore.getState().setStatus(partId, phase.kind === 'running', settingsOk)
+  }, [partId, phase.kind, settingsOk])
 
   const shown = report && reportFor === partId ? report : null
   const rows = shown ? dfmRows(shown) : []

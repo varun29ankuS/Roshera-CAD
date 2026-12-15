@@ -15,6 +15,7 @@ import { SceneObjects } from './SceneObjects'
 import { SectionCaps } from './SectionCaps'
 import { TransformGizmo } from './TransformGizmo'
 import { AssemblyTransformGizmo } from './AssemblyTransformGizmo'
+import { AssemblyInstanceGizmo } from './AssemblyInstanceGizmo'
 import { ToolValueBox } from '@/components/viewport/ToolValueBox'
 import { ToolGhost } from '@/components/viewport/ToolGhost'
 import { ExtrudeGizmo } from './ExtrudeGizmo'
@@ -201,6 +202,8 @@ export function CADViewport() {
         <SectionCaps />
         <TransformGizmo />
         <AssemblyTransformGizmo />
+        {/* A placed part of the certified assembly, moved by hand. */}
+        <AssemblyInstanceGizmo />
         <SubElementHighlight />
         <ModifyPreview />
         <ExtrudeGizmo />

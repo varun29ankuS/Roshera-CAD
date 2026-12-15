@@ -20,6 +20,7 @@
 
 import { AMBER, BLUE, DARK, P, RED, arrow, box, cylinder, disc, f, ghostBox, type Palette, type V3 } from './model-glyphs.ts'
 import { DRAWING_GLYPHS } from './drawing-glyphs.ts'
+import { WORKSPACE_GLYPHS } from './workspace-glyphs.ts'
 
 // ── The solid kit ────────────────────────────────────────────────────────
 
@@ -272,6 +273,10 @@ export const TOOL_GLYPHS = {
   // The Drawing workspace's tools: a sheet, the part drawn in blue, the
   // annotation in amber (`./drawing-glyphs`).
   ...DRAWING_GLYPHS,
+  // The Assembly, Simulate and DFM workspaces' tools: two parts and their
+  // joint; a held, loaded, coloured beam; the part with its problem in red
+  // (`./workspace-glyphs`).
+  ...WORKSPACE_GLYPHS,
   // ── Solid › Sketch ──────────────────────────────────────────────────────
   'model.edit-sketch': sketchPlane() + face(ring(7, 7, 2, 3.6), 'none', GREEN, 1.4) + line3([[3, 3, 2], [11, 3, 2]], GREEN, 1.4) + pencil,
   'sketch3d.new':

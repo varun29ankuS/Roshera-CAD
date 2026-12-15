@@ -154,3 +154,17 @@ test('the node estimate scales with the cube of 1 / element size, from a mesh ac
   assert.equal(estimateNodes({ nodes: 40000, size_mm: 1.8 }, 0.9), 320000)
   assert.equal(estimateNodes({ nodes: 40000, size_mm: 1.8 }, 3.6), 5000)
 })
+// The mesh step's sizes and its "Finer on faces" first size, shared with the
+// ribbon's Mesh › Finer here (one rule, not two copies).
+test('the mesh sizes follow the typed size, else the standard density of the part', async () => {
+  const { meshSizes, localSizeFor } = await import('../src/lib/sim.ts')
+  const setup = (meshSizeMm) => ({ meshSizeMm })
+  assert.deepEqual(meshSizes(setup('5'), 200), { coarse: 5, fine: 3 })
+  assert.deepEqual(meshSizes(setup(''), 200), { coarse: 10, fine: 6 }, 'standard: a twentieth of the largest extent')
+  assert.equal(meshSizes(setup(''), null), null, 'no extent, no typed size: not known yet')
+  const typed = meshSizes(setup('4'), null)
+  assert.equal(typed.coarse, 4)
+  assert.ok(Math.abs(typed.fine - 2.4) < 1e-12, 'the proving mesh is 0.6 of the checking mesh')
+  assert.equal(localSizeFor({ coarse: 10, fine: 6 }), '2.4', 'finer here: 0.4 of the proving mesh')
+  assert.equal(localSizeFor(null), '1')
+})

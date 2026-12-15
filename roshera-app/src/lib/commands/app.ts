@@ -9,8 +9,11 @@ import { invalidate } from '@react-three/fiber'
 import * as THREE from 'three'
 import { availability, type Context } from '@/lib/commands/core'
 import {
+  ASM_MATES,
   CATALOG,
+  DFM_CHECK_TOOLS,
   DFM_CHECKS,
+  DFM_PROCESS_TOOLS,
   DRAWING_DIMENSION_EDITS,
   DRAWING_DIMENSIONS,
   DRAWING_EXPORTS,
@@ -24,6 +27,9 @@ import {
   SKETCH_CONSTRAINTS,
   SKETCH_DRAW,
   SKETCH_MODIFY,
+  SIM_LOADS,
+  SIM_RESULTS,
+  SIM_SUPPORTS,
   VIEWS,
   type AppState,
   type BenchState,
@@ -61,6 +67,18 @@ import { FRAME_FIT, useSceneStore } from '@/stores/scene-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useThemeStore } from '@/stores/theme-store'
 import { toggleSheetTool, useDrawingSheetStore, type SheetHandlers } from '@/stores/drawing-sheet-store'
+import { useAssemblyDocStore } from '@/stores/assembly-doc-store'
+import { useAssemblyToolsStore, type AssemblyHandlers } from '@/stores/assembly-tools-store'
+import { useSimStore } from '@/stores/sim-store'
+import { useSimToolsStore, type SimHandlers } from '@/stores/sim-tools-store'
+import { useDfmStore } from '@/stores/dfm-store'
+import { useDfmToolsStore } from '@/stores/dfm-tools-store'
+import { useCheckPanelStore } from '@/stores/check-panel-store'
+import { driveChoices, placedRole, selectedInstance } from '@/lib/assembly-tools'
+import { mateKindName } from '@/lib/assembly-doc'
+import { setupGaps, type StepId } from '@/lib/sim'
+import { animationFor } from '@/lib/dfm-animation'
+import { checkFinding } from '@/lib/dfm-checks'
 
 type Run = () => void | Promise<unknown>
 
@@ -79,7 +97,75 @@ export function appState(): AppState {
     toolOpen: useToolStore.getState().id !== null,
     bench: bench.sketchId === null ? null : benchState(),
     drawing: drawingState(),
+    assembly: context === 'assembly' ? assemblyState() : null,
+    sim: context === 'simulate' ? simState() : null,
+    dfm: context === 'dfm' ? dfmState() : null,
   }
+}
+
+/** The open assembly as the Assembly tools read it. */
+function assemblyState(): AppState['assembly'] {
+  const { summary, dof } = useAssemblyDocStore.getState()
+  const mates = summary?.mates ?? []
+  const inst = selectedInstance(useSceneStore.getState().selectedIds, summary)
+  return {
+    open: summary !== null,
+    instances: summary?.instances.length ?? 0,
+    mateKinds: mates.map((m) => mateKindName(m.kind)),
+    selected: placedRole(inst, mates, dof),
+    driveable: driveChoices(mates).length,
+    ready: useAssemblyToolsStore.getState().handlers !== null,
+  }
+}
+
+/** The study as the Simulate tools read it. */
+function simState(): AppState['sim'] {
+  const s = useSimStore.getState()
+  return {
+    part: s.objectId !== null,
+    meshed: s.mesh !== null,
+    gap: setupGaps(s.setup)[0] ?? null,
+    result: s.report !== null,
+    busy: useSimToolsStore.getState().busy,
+  }
+}
+
+/** The check as the DFM tools read it: the report on screen is the one for
+ *  the part the panel shows. */
+function dfmState(): AppState['dfm'] {
+  const { report, objectId, focusRule } = useDfmStore.getState()
+  const { partId, running, settingsOk } = useDfmToolsStore.getState()
+  const shown = report && objectId === partId ? report : null
+  return {
+    part: partId !== null,
+    report: shown,
+    focused: shown ? focusRule : null,
+    animated: !!(shown && focusRule && animationFor(shown.animations, focusRule)),
+    running,
+    settingsOk,
+  }
+}
+
+/** Run one of the Assembly card's own handlers. */
+function onAssembly(run: (h: AssemblyHandlers) => void): void {
+  const h = useAssemblyToolsStore.getState().handlers
+  if (h) run(h)
+}
+
+/** The DFM and Simulate commands act in the workspace's panel: open it. */
+const showPanel = () => useCheckPanelStore.getState().setOpen(true)
+
+/** Run one of the study panel's own handlers. */
+function onSim(run: (h: SimHandlers) => void): void {
+  showPanel()
+  const h = useSimToolsStore.getState().handlers
+  if (h) run(h)
+}
+
+/** Open the study at a step. */
+function simStep(step: StepId): void {
+  showPanel()
+  useSimStore.getState().setStep(step)
 }
 
 /** The open drawing sheet as its commands read it; null when none is open. */
@@ -330,6 +416,87 @@ const RUNS: Record<CommandId, Run> = {
   ...(Object.fromEntries(DRAWING_DIMENSION_EDITS.map(([id, , how]) => [id, () => onSheet((h) => h.hint(how))])) as Record<(typeof DRAWING_DIMENSION_EDITS)[number][0], Run>),
   'drawing.check': () => onSheet((h) => h.check()),
   ...(Object.fromEntries(DRAWING_EXPORTS.map(([fmt]) => [`drawing.export.${fmt}`, () => onSheet((h) => h.download(fmt))])) as Record<`drawing.export.${(typeof DRAWING_EXPORTS)[number][0]}`, Run>),
+
+  // The Assembly workspace: the Assembly card's own handlers; Move and
+  // Rotate are the move tool on a placed part (its gizmo commits through
+  // the instance route, components/viewport/AssemblyInstanceGizmo).
+  'asm.new': () => onAssembly((h) => h.newAssembly()),
+  'asm.add-part': () => onAssembly((h) => h.openAddPart()),
+  'asm.remove-part': () => {
+    const inst = selectedInstance(scene().selectedIds, useAssemblyDocStore.getState().summary)
+    if (inst) onAssembly((h) => h.removeInstance(inst.id))
+  },
+  'asm.move': () => transformTool('translate'),
+  'asm.rotate': () => transformTool('rotate'),
+  ...(Object.fromEntries(ASM_MATES.map(([id, , tool]) => [id, () => onAssembly((h) => h.startMate(tool))])) as Record<(typeof ASM_MATES)[number][0], Run>),
+  'asm.solve': () => onAssembly((h) => h.solve()),
+  'asm.drive': () => onAssembly((h) => h.openDrive()),
+  'asm.clearance': () => onAssembly((h) => h.check()),
+
+  // The Simulate workspace: open the study at its step, or run the panel's
+  // own handler for that step's button.
+  'sim.study.static': () => simStep('part'),
+  'sim.part': () => simStep('part'),
+  ...(Object.fromEntries(SIM_SUPPORTS.map(([id, kind]) => [id, () => onSim((h) => h.addSupport(kind))])) as Record<(typeof SIM_SUPPORTS)[number][0], Run>),
+  ...(Object.fromEntries(SIM_LOADS.map(([id, spread]) => [id, () => onSim((h) => h.addLoad(spread))])) as Record<(typeof SIM_LOADS)[number][0], Run>),
+  'sim.material': () => simStep('material'),
+  'sim.mesh.settings': () => simStep('mesh'),
+  'sim.mesh.make': () => onSim((h) => h.makeMesh()),
+  'sim.mesh.local': () => onSim((h) => h.addFiner()),
+  // The Run step's "Refine at the peak" (a mesh setting: the mesh is made again).
+  'sim.mesh.refine': () => {
+    simStep('run')
+    const s = useSimStore.getState()
+    s.setMesh({ refineAtPeak: !s.setup.refineAtPeak })
+  },
+  'sim.goal': () => simStep('run'),
+  'sim.run': () => onSim((h) => h.run()),
+  ...(Object.fromEntries(
+    SIM_RESULTS.map(([id]) => [
+      id,
+      () => {
+        simStep('run')
+        useSimStore.getState().show(id === 'sim.result.stress' ? 'stress' : 'displacement')
+      },
+    ]),
+  ) as Record<(typeof SIM_RESULTS)[number][0], Run>),
+  'sim.result.deformed': () => {
+    simStep('run')
+    const s = useSimStore.getState()
+    s.setDeformed(!s.deformed)
+  },
+  'sim.change-setup': () => onSim((h) => h.changeSetup()),
+
+  // The DFM workspace: the process is the panel's choice; a check shows its
+  // finding (the same focus a row in the panel gives).
+  ...(Object.fromEntries(
+    DFM_PROCESS_TOOLS.map(([id, pack]) => [
+      id,
+      () => {
+        showPanel()
+        useDfmToolsStore.getState().setPack(pack)
+      },
+    ]),
+  ) as Record<(typeof DFM_PROCESS_TOOLS)[number][0], Run>),
+  'dfm.run': () => {
+    showPanel()
+    useDfmToolsStore.getState().handlers?.run()
+  },
+  ...(Object.fromEntries(
+    DFM_CHECK_TOOLS.map(([id, , check]) => [
+      id,
+      () => {
+        showPanel()
+        const rule = checkFinding(dfmState()?.report ?? null, check)
+        if (rule) useDfmStore.getState().focus(rule)
+      },
+    ]),
+  ) as Record<(typeof DFM_CHECK_TOOLS)[number][0], Run>),
+  'dfm.why': () => {
+    const { focusRule, playingRule, play } = useDfmStore.getState()
+    if (focusRule) play(playingRule === focusRule ? null : focusRule)
+  },
+  'dfm.show-all': () => useDfmStore.getState().focus(null),
 
   'help.getting-started': () => openGuide(),
   'theme.toggle': () => useThemeStore.getState().toggleTheme(),

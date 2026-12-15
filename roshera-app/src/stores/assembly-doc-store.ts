@@ -30,6 +30,8 @@ interface AssemblyDocState {
   reload: () => Promise<void>
   /** Run the clearance check through the free motions. */
   check: () => Promise<void>
+  /** A part moved: the clearance answer was for where it was. */
+  forgetCheck: () => void
   setError: (e: string | null) => void
 }
 
@@ -86,5 +88,6 @@ export const useAssemblyDocStore = create<AssemblyDocState>((set, get) => ({
       set({ checking: false })
     }
   },
+  forgetCheck: () => set({ interference: null }),
   setError: (error) => set({ error }),
 }))

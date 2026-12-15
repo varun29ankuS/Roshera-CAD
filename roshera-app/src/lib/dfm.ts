@@ -66,8 +66,9 @@ export const DFM_PROCESSES = [
 ] as const
 
 /** How each rule reads: its name, its unit, and whether the limit is a
- *  ceiling (≤) or a floor (≥). */
-const RULES: Record<string, { title: string; unit: string; cmp: '≤' | '≥' }> = {
+ *  ceiling (≤) or a floor (≥). Every rule the kernel's packs report is
+ *  here; each belongs to one check on the DFM ribbon (`./dfm-checks`). */
+export const RULES: Record<string, { title: string; unit: string; cmp: '≤' | '≥' }> = {
   'fdm.overhang': { title: 'Overhang', unit: '°', cmp: '≤' },
   'fdm.min_wall': { title: 'Wall thickness', unit: ' mm', cmp: '≥' },
   'fdm.min_bore': { title: 'Hole size', unit: ' mm', cmp: '≥' },

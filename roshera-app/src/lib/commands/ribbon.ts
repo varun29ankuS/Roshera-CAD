@@ -26,6 +26,8 @@
 
 import type { Context } from './core.ts'
 import { SKETCH_CONSTRAINTS, type CommandId, type SketchConstraint } from './catalog.ts'
+import type { MateToolId } from '../assembly-tools.ts'
+import type { DfmCheck } from '../dfm-checks.ts'
 
 /** One section of a group's menu: an optional heading and its commands. */
 export interface MenuSection {
@@ -520,11 +522,237 @@ export const DRAWING_TABS: readonly RibbonTab[] = [
   },
 ]
 
+const MATE = (id: MateToolId) => `asm.mate.${id}` as const
+
+/**
+ * The Assembly workspace's tabs (Varun 2026-12-15: "no ribbons for assembly /
+ * drawing / simulation / DFM?"). SolidCraft's ASSEMBLE tab and its Assemble
+ * mode (`.scratch-solidcraft/parity-per-screen.md` section 6) split as a
+ * mechanical engineer works: place the parts, join them, move them, check
+ * them. Every mate kind the kernel enforces is a tool; the kinds it types but
+ * refuses (Cam, Path, Symmetric) are greyed with the shared reason.
+ */
+export const ASSEMBLY_TABS: readonly RibbonTab[] = [
+  {
+    id: 'asm-assemble',
+    label: 'Assemble',
+    groups: [
+      { label: 'Assembly', shown: ['asm.new'], menu: [{ ids: ['asm.new', 'asm.open'] }] },
+      {
+        label: 'Components',
+        shown: ['asm.add-part', 'asm.remove-part', 'asm.insert-design', 'asm.standard-parts', 'asm.new-component', 'asm.pattern', 'asm.mirror', 'asm.replace'],
+        menu: [
+          { ids: ['asm.add-part', 'asm.remove-part', 'asm.replace'] },
+          { title: 'Bring in', ids: ['asm.insert-design', 'asm.standard-parts', 'asm.new-component'] },
+          { title: 'Copy', ids: ['asm.pattern', 'asm.mirror'] },
+        ],
+      },
+      {
+        label: 'Position',
+        shown: ['asm.move', 'asm.rotate', 'asm.ground', 'asm.align', 'asm.capture-position', 'asm.revert-position'],
+        menu: [
+          { ids: ['asm.move', 'asm.rotate', 'asm.ground', 'asm.align'] },
+          { title: 'Positions', ids: ['asm.capture-position', 'asm.revert-position'] },
+        ],
+      },
+      whole('Solve', ['asm.solve', 'asm.dof']),
+    ],
+  },
+  {
+    id: 'asm-joints',
+    label: 'Joints',
+    groups: [
+      {
+        label: 'Joints',
+        shown: [MATE('fastened'), MATE('revolute'), MATE('slider'), MATE('cylindrical'), MATE('planar'), MATE('ball'), MATE('pin-slot')],
+        menu: [
+          { ids: [MATE('fastened'), MATE('revolute'), MATE('slider'), MATE('cylindrical'), MATE('planar'), MATE('ball'), MATE('pin-slot')] },
+          { title: 'Also called', ids: ['asm.mate.coincident', 'asm.mate.concentric'] },
+          { title: 'More', ids: ['asm.rigid-group', 'asm.as-built', 'asm.joint-origin'] },
+        ],
+      },
+      whole('Constrain', [MATE('distance'), MATE('angle'), MATE('parallel'), MATE('tangent')]),
+      {
+        label: 'Couple',
+        shown: [MATE('gear'), MATE('rack-pinion'), MATE('screw'), 'asm.mate.cam'],
+        menu: [
+          { ids: [MATE('gear'), MATE('rack-pinion'), MATE('screw')] },
+          { title: 'Not enforced yet', ids: ['asm.mate.cam', 'asm.mate.path', 'asm.mate.symmetric'] },
+        ],
+      },
+      whole('Edit', ['asm.mate.limits', 'asm.mate.edit', 'asm.mate.delete']),
+    ],
+  },
+  {
+    id: 'asm-motion',
+    label: 'Motion',
+    groups: [
+      whole('Drive', ['asm.drive']),
+      whole('Study', ['asm.motion-study', 'asm.explode', 'asm.motion-trace']),
+    ],
+  },
+  {
+    id: 'asm-check',
+    label: 'Check',
+    groups: [
+      whole('Clearance', ['asm.clearance', 'asm.certify']),
+      {
+        label: 'Contact',
+        shown: ['asm.contact.enable', 'asm.contact.new-set', 'asm.contact.disable'],
+        menu: [{ ids: ['asm.contact.enable', 'asm.contact.new-set', 'asm.contact.edit-set', 'asm.contact.list-sets', 'asm.contact.disable'] }],
+      },
+      whole('Report', ['asm.bom', 'asm.mass']),
+    ],
+  },
+]
+
+/**
+ * The Simulate workspace's tabs: a study as an analyst sets one up in any
+ * FEA tool (SolidWorks Simulation, Fusion Simulation) -- the study type, the
+ * set-up (supports, loads, material, contacts), the mesh, the run, the
+ * results. Each built tool opens its step in the study's panel and does what
+ * that step's button does. The kernel solves a linear static study on one
+ * part; every other study type, load and result is greyed with the shared
+ * reason.
+ */
+export const SIMULATE_TABS: readonly RibbonTab[] = [
+  {
+    id: 'sim-study',
+    label: 'Study',
+    groups: [
+      {
+        label: 'Study',
+        shown: ['sim.study.static', 'sim.study.frequency', 'sim.study.buckling', 'sim.study.thermal', 'sim.study.fatigue', 'sim.study.drop', 'sim.study.nonlinear'],
+        menu: [
+          { ids: ['sim.study.static', 'sim.study.frequency', 'sim.study.buckling', 'sim.study.thermal'] },
+          { title: 'More', ids: ['sim.study.fatigue', 'sim.study.drop', 'sim.study.nonlinear', 'sim.study.assembly'] },
+        ],
+      },
+      whole('Part', ['sim.part']),
+    ],
+  },
+  {
+    id: 'sim-setup',
+    label: 'Set up',
+    groups: [
+      {
+        label: 'Supports',
+        shown: ['sim.support.fixed', 'sim.support.bolted', 'sim.support.pin', 'sim.support.slider', 'sim.support.elastic', 'sim.support.symmetry'],
+        menu: [
+          { ids: ['sim.support.fixed', 'sim.support.bolted', 'sim.support.pin', 'sim.support.slider'] },
+          { title: 'More', ids: ['sim.support.elastic', 'sim.support.symmetry', 'sim.support.displacement'] },
+        ],
+      },
+      {
+        label: 'Loads',
+        shown: ['sim.load.force', 'sim.load.bearing', 'sim.load.pressure', 'sim.load.gravity', 'sim.load.torque', 'sim.load.remote'],
+        menu: [
+          { ids: ['sim.load.force', 'sim.load.bearing', 'sim.load.pressure', 'sim.load.torque', 'sim.load.remote'] },
+          { title: 'Body loads', ids: ['sim.load.gravity', 'sim.load.centrifugal', 'sim.load.thermal'] },
+        ],
+      },
+      whole('Material', ['sim.material']),
+      whole('Contacts', ['sim.contact.bonded', 'sim.contact.touching']),
+    ],
+  },
+  {
+    id: 'sim-mesh',
+    label: 'Mesh',
+    groups: [
+      whole('Mesh', ['sim.mesh.settings', 'sim.mesh.make', 'sim.mesh.quality']),
+      whole('Control', ['sim.mesh.local', 'sim.mesh.refine']),
+    ],
+  },
+  {
+    id: 'sim-run',
+    label: 'Run',
+    groups: [whole('Run', ['sim.goal', 'sim.accuracy', 'sim.run'])],
+  },
+  {
+    id: 'sim-results',
+    label: 'Results',
+    groups: [
+      {
+        label: 'Show',
+        shown: ['sim.result.stress', 'sim.result.displacement', 'sim.result.deformed', 'sim.result.safety-factor', 'sim.result.strain'],
+        menu: [{ ids: ['sim.result.stress', 'sim.result.displacement', 'sim.result.deformed', 'sim.result.safety-factor', 'sim.result.strain'] }],
+      },
+      whole('Explore', ['sim.result.probe', 'sim.result.animate', 'sim.assumptions']),
+      whole('Report', ['sim.report', 'sim.export', 'sim.compare']),
+      whole('Study', ['sim.change-setup']),
+    ],
+  },
+]
+
+const CHECK = (id: DfmCheck) => `dfm.check.${id}` as const
+
+/**
+ * The DFM workspace's tabs: the process, its checks, the review -- what a
+ * manufacturing engineer expects of a DFM tool (DFMPro, DFMXpress). The
+ * kernel's rule packs are six processes; each check on the Checks tab is one
+ * or more of their rules (`lib/dfm-checks`) and shows its finding on the
+ * part, or says which process checks it.
+ */
+export const DFM_TABS: readonly RibbonTab[] = [
+  {
+    id: 'dfm-process',
+    label: 'Process',
+    groups: [
+      whole('Machining', ['dfm.process.cnc-milling', 'dfm.process.cnc-turning', 'dfm.process.cnc-5axis', 'dfm.process.edm']),
+      whole('Moulding and casting', ['dfm.process.injection', 'dfm.process.casting', 'dfm.process.forging', 'dfm.process.extrusion']),
+      whole('Sheet and fabrication', ['dfm.process.sheet-metal', 'dfm.process.laser', 'dfm.process.welding']),
+      whole('3D printing', ['dfm.process.fdm', 'dfm.process.sla', 'dfm.process.sls', 'dfm.process.metal-am']),
+      whole('Run', ['dfm.part', 'dfm.thresholds', 'dfm.run']),
+    ],
+  },
+  {
+    id: 'dfm-checks',
+    label: 'Checks',
+    groups: [
+      {
+        label: 'Moulding',
+        shown: [CHECK('draft'), CHECK('undercut'), CHECK('side-action'), CHECK('trapped-core'), 'dfm.check.rib', 'dfm.check.boss'],
+        menu: [{ ids: [CHECK('draft'), CHECK('undercut'), CHECK('side-action'), CHECK('trapped-core'), 'dfm.check.rib', 'dfm.check.boss'] }],
+      },
+      whole('Walls and corners', [CHECK('wall'), CHECK('sharp-corner'), CHECK('corner-radius')]),
+      {
+        label: 'Holes',
+        shown: [CHECK('hole-depth'), CHECK('hole-size'), CHECK('drill-size'), CHECK('tool-access'), CHECK('blind-floor'), 'dfm.check.thread'],
+        menu: [{ ids: [CHECK('hole-depth'), CHECK('hole-size'), CHECK('drill-size'), CHECK('tool-access'), CHECK('blind-floor'), 'dfm.check.thread'] }],
+      },
+      whole('Turning', [CHECK('turnable')]),
+      whole('Printing', [CHECK('overhang'), CHECK('trapped-volume')]),
+      whole('Sheet', [CHECK('bend-radius'), CHECK('hole-edge'), CHECK('flange'), CHECK('unfold')]),
+    ],
+  },
+  {
+    id: 'dfm-review',
+    label: 'Review',
+    groups: [
+      whole('Findings', ['dfm.show-all', 'dfm.why']),
+      whole('Report', ['dfm.report', 'dfm.cost', 'dfm.compare']),
+    ],
+  },
+]
+
 /** The tabs where you are: the sketch's own while sketching (nothing else
- *  runs then), the Drawing workspace's in it, the Part workspace's
- *  otherwise. */
+ *  runs then), each workspace's own in it (Drawing, Assembly, Simulate,
+ *  DFM), the Part workspace's otherwise. */
 export function ribbonTabs(context: Context): readonly RibbonTab[] {
-  return context === 'sketch' ? [SKETCH_TAB] : context === 'drawing' ? DRAWING_TABS : PART_TABS
+  switch (context) {
+    case 'sketch':
+      return [SKETCH_TAB]
+    case 'drawing':
+      return DRAWING_TABS
+    case 'assembly':
+      return ASSEMBLY_TABS
+    case 'simulate':
+      return SIMULATE_TABS
+    case 'dfm':
+      return DFM_TABS
+    default:
+      return PART_TABS
+  }
 }
 
 /** Every command a group's menu lists, in order. */
@@ -730,4 +958,111 @@ export const RIBBON_LABEL: Partial<Record<CommandId, string>> = {
   'drawing.export.pdf': 'PDF',
   'drawing.export.dxf': 'DXF',
   'drawing.export.svg': 'SVG',
+  'asm.new': 'New',
+  'asm.add-part': 'Add part',
+  'asm.remove-part': 'Remove',
+  'asm.insert-design': 'Design',
+  'asm.standard-parts': 'Standard',
+  'asm.new-component': 'New part',
+  'asm.pattern': 'Pattern',
+  'asm.mirror': 'Mirror',
+  'asm.replace': 'Replace',
+  'asm.move': 'Move',
+  'asm.rotate': 'Rotate',
+  'asm.capture-position': 'Capture',
+  'asm.revert-position': 'Revert',
+  'asm.solve': 'Solve',
+  'asm.dof': 'Freedom',
+  'asm.mate.fastened': 'Fastened',
+  'asm.mate.revolute': 'Revolute',
+  'asm.mate.slider': 'Slider',
+  'asm.mate.cylindrical': 'Cylindrical',
+  'asm.mate.planar': 'Planar',
+  'asm.mate.ball': 'Ball',
+  'asm.mate.pin-slot': 'Pin slot',
+  'asm.mate.distance': 'Distance',
+  'asm.mate.angle': 'Angle',
+  'asm.mate.parallel': 'Parallel',
+  'asm.mate.tangent': 'Tangent',
+  'asm.mate.gear': 'Gear',
+  'asm.mate.rack-pinion': 'Rack',
+  'asm.mate.screw': 'Screw',
+  'asm.mate.limits': 'Limits',
+  'asm.mate.edit': 'Edit',
+  'asm.mate.delete': 'Delete',
+  'asm.drive': 'Drive',
+  'asm.motion-study': 'Motion',
+  'asm.explode': 'Explode',
+  'asm.motion-trace': 'Trace',
+  'asm.clearance': 'Clearance',
+  'asm.certify': 'Certify',
+  'asm.contact.enable': 'Enable',
+  'asm.contact.new-set': 'New set',
+  'asm.contact.disable': 'Disable',
+  'asm.bom': 'BOM',
+  'asm.mass': 'Mass',
+  'sim.study.static': 'Static',
+  'sim.study.frequency': 'Frequency',
+  'sim.study.drop': 'Drop test',
+  'sim.part': 'Part',
+  'sim.support.fixed': 'Fixed',
+  'sim.support.pin': 'Pin',
+  'sim.support.slider': 'Slider',
+  'sim.support.elastic': 'Elastic',
+  'sim.load.bearing': 'Bearing',
+  'sim.load.remote': 'Remote',
+  'sim.contact.bonded': 'Bonded',
+  'sim.contact.touching': 'Contact',
+  'sim.mesh.settings': 'Settings',
+  'sim.mesh.make': 'Make mesh',
+  'sim.mesh.quality': 'Quality',
+  'sim.mesh.local': 'Finer here',
+  'sim.mesh.refine': 'Refine',
+  'sim.goal': 'Goal',
+  'sim.run': 'Run',
+  'sim.result.stress': 'Stress',
+  'sim.result.displacement': 'Displacement',
+  'sim.result.deformed': 'Bent shape',
+  'sim.result.safety-factor': 'Safety factor',
+  'sim.report': 'Report',
+  'sim.export': 'Export',
+  'sim.compare': 'Compare',
+  'sim.change-setup': 'Change set-up',
+  'dfm.process.cnc-milling': 'Milling',
+  'dfm.process.cnc-turning': 'Turning',
+  'dfm.process.cnc-5axis': '5-axis',
+  'dfm.process.edm': 'EDM',
+  'dfm.process.injection': 'Moulding',
+  'dfm.process.casting': 'Casting',
+  'dfm.process.sheet-metal': 'Sheet metal',
+  'dfm.process.laser': 'Laser',
+  'dfm.process.fdm': 'FDM',
+  'dfm.process.sla': 'SLA',
+  'dfm.process.sls': 'SLS',
+  'dfm.process.metal-am': 'Metal',
+  'dfm.part': 'Part',
+  'dfm.thresholds': 'Limits',
+  'dfm.run': 'Run',
+  'dfm.check.side-action': 'Side action',
+  'dfm.check.trapped-core': 'Trapped core',
+  'dfm.check.rib': 'Ribs',
+  'dfm.check.boss': 'Bosses',
+  'dfm.check.wall': 'Walls',
+  'dfm.check.sharp-corner': 'Sharp corners',
+  'dfm.check.corner-radius': 'Corner radius',
+  'dfm.check.hole-depth': 'Hole depth',
+  'dfm.check.hole-size': 'Small holes',
+  'dfm.check.drill-size': 'Drill sizes',
+  'dfm.check.blind-floor': 'Blind floor',
+  'dfm.check.turnable': 'Turnable',
+  'dfm.check.trapped-volume': 'Trapped volume',
+  'dfm.check.bend-radius': 'Bend radius',
+  'dfm.check.hole-edge': 'Hole to edge',
+  'dfm.check.flange': 'Flange',
+  'dfm.check.unfold': 'Unfold',
+  'dfm.show-all': 'Show all',
+  'dfm.why': 'Why',
+  'dfm.report': 'Report',
+  'dfm.cost': 'Cost',
+  'dfm.compare': 'Compare',
 }

@@ -20,7 +20,14 @@ import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useSceneStore } from '@/stores/scene-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useDrawingSheetStore } from '@/stores/drawing-sheet-store'
-import { DRAWING_DIMENSIONS, DRAWING_MEASURES } from '@/lib/commands/catalog'
+import { DFM_CHECK_TOOLS, DFM_PROCESS_TOOLS, DRAWING_DIMENSIONS, DRAWING_MEASURES } from '@/lib/commands/catalog'
+import { useAssemblyDocStore } from '@/stores/assembly-doc-store'
+import { mateToolOf, useAssemblyToolsStore } from '@/stores/assembly-tools-store'
+import { useSimStore } from '@/stores/sim-store'
+import { useSimToolsStore } from '@/stores/sim-tools-store'
+import { useDfmStore } from '@/stores/dfm-store'
+import { useDfmToolsStore } from '@/stores/dfm-tools-store'
+import { rulesOf } from '@/lib/dfm-checks'
 
 /** Every command's icon component, made once: `toolIcon` / `uiIcon` build a
  *  component per call, and one built during render would remount each time. */
@@ -66,6 +73,21 @@ export function useAppState(): AppState {
   useSketchBench((s) => s.busy)
   useDrawingSheetStore((s) => s.sheet)
   useDrawingSheetStore((s) => s.handlers)
+  // The Assembly, Simulate and DFM workspaces' tools.
+  useAssemblyDocStore((s) => s.summary)
+  useAssemblyDocStore((s) => s.dof)
+  useAssemblyToolsStore((s) => s.handlers)
+  useSimStore((s) => s.objectId)
+  useSimStore((s) => s.mesh)
+  useSimStore((s) => s.setup)
+  useSimStore((s) => s.report)
+  useSimToolsStore((s) => s.busy)
+  useDfmStore((s) => s.report)
+  useDfmStore((s) => s.objectId)
+  useDfmStore((s) => s.focusRule)
+  useDfmToolsStore((s) => s.partId)
+  useDfmToolsStore((s) => s.running)
+  useDfmToolsStore((s) => s.settingsOk)
   return appState()
 }
 
@@ -81,7 +103,34 @@ export function useCommandOn(): (id: CommandId) => boolean {
   const sheetTool = useDrawingSheetStore((s) => s.tool)
   const sheet = useDrawingSheetStore((s) => s.sheet)
   const sizeOpen = useDrawingSheetStore((s) => s.sizeOpen)
+  const mateTool = useAssemblyToolsStore((s) => mateToolOf(s.mate))
+  const drive = useAssemblyToolsStore((s) => s.drive)
+  const simShown = useSimStore((s) => (s.report ? s.shown : null))
+  const simDeformed = useSimStore((s) => s.report !== null && s.deformed)
+  const refine = useSimStore((s) => s.setup.refineAtPeak)
+  const pack = useDfmToolsStore((s) => s.pack)
+  const focusRule = useDfmStore((s) => s.focusRule)
+  const playing = useDfmStore((s) => s.playingRule !== null)
   return (id) => {
+    if (id.startsWith('asm.')) {
+      if (id.startsWith('asm.mate.')) return mateTool !== null && id === `asm.mate.${mateTool}`
+      if (id === 'asm.move') return tool === 'translate'
+      if (id === 'asm.rotate') return tool === 'rotate'
+      return id === 'asm.drive' && drive
+    }
+    if (id.startsWith('sim.')) {
+      if (id === 'sim.result.stress') return simShown === 'stress'
+      if (id === 'sim.result.displacement') return simShown === 'displacement'
+      if (id === 'sim.result.deformed') return simDeformed
+      return id === 'sim.mesh.refine' && refine
+    }
+    if (id.startsWith('dfm.')) {
+      const process = DFM_PROCESS_TOOLS.find(([p]) => p === id)
+      if (process) return pack === process[1]
+      const check = DFM_CHECK_TOOLS.find(([c]) => c === id)
+      if (check) return focusRule !== null && rulesOf(check[2]).includes(focusRule)
+      return id === 'dfm.why' && playing
+    }
     if (id.startsWith('drawing.')) {
       const measure = DRAWING_MEASURES.find(([m]) => m === id)
       if (measure) return sheetTool?.kind === 'measure' && sheetTool.mode === measure[1]

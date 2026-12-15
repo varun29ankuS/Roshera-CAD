@@ -21,5 +21,6 @@ export function poseOf(m: number[][]): {
   return { position: [p.x, p.y, p.z], rotation: [e.x, e.y, e.z], scale: [s.x, s.y, s.z] }
 }
 
-/** The scene id an instance is drawn under (never a part's own id). */
-export const INSTANCE_PREFIX = 'asmi:'
+/** The scene id an instance is drawn under; kept with the Assembly tools,
+ *  which are dependency free (`./assembly-tools`). */
+export { INSTANCE_PREFIX } from './assembly-tools.ts'
