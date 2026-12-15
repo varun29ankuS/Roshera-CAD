@@ -23,3 +23,13 @@ export function faceLayout<T>(shown: readonly T[]): { large: T[]; small: T[] } {
   if (shown.length <= 3) return { large: [...shown], small: [] }
   return { large: shown.slice(0, 2), small: shown.slice(2) }
 }
+
+/** A group's face when space is short: its first two tools and up to `cap`
+ *  small ones (`cap` < 0: only the first). What leaves the face is in the
+ *  group's arrow (`menuBeyondFace` of the capped group). The ribbon lowers the
+ *  cap until the tab fits the screen -- no sideways scroll (Varun
+ *  2026-12-15: "make sure everything is available in single screen"). */
+export function capFace<T>(shown: readonly T[], cap: number): T[] {
+  if (cap < 0) return shown.slice(0, 1)
+  return shown.slice(0, 2 + cap)
+}

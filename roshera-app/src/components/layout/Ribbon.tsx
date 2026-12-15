@@ -18,7 +18,7 @@
  * (`SketchBenchRail`), which each defined their tools a second time.
  */
 
-import { memo, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,7 +33,7 @@ import { availability } from '@/lib/commands/core'
 import { catalogEntry, type CommandId } from '@/lib/commands/catalog'
 import { runCommand } from '@/lib/commands/app'
 import { ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
-import { faceLayout, menuBeyondFace } from '@/lib/commands/group-menu'
+import { capFace, faceLayout, menuBeyondFace } from '@/lib/commands/group-menu'
 import { cn } from '@/lib/utils'
 import { CommandIcon, useAppState, useCommandOn } from '@/components/commands/command-ui'
 
@@ -160,6 +160,28 @@ function GroupMenuItems({ group }: { group: RibbonGroup }) {
   )
 }
 
+/** No cap: every group shows its whole face. */
+const FULL_FACE = 99
+
+/** A group with its face capped (capFace), the same object each time for the
+ *  same group and cap, so a group's arrow (memo) is not redrawn on every
+ *  change to the app state. The Exit group (Finish, Cancel) is never capped. */
+const CAPPED = new WeakMap<RibbonGroup, Map<number, RibbonGroup>>()
+function cappedGroup(g: RibbonGroup, cap: number): RibbonGroup {
+  if (g.label === 'Exit' || cap >= FULL_FACE) return g
+  let byCap = CAPPED.get(g)
+  if (!byCap) {
+    byCap = new Map()
+    CAPPED.set(g, byCap)
+  }
+  let out = byCap.get(cap)
+  if (!out) {
+    out = { ...g, shown: capFace(g.shown, cap) }
+    byCap.set(cap, out)
+  }
+  return out
+}
+
 export function Ribbon() {
   const state = useAppState()
   const on = useCommandOn()
@@ -168,6 +190,46 @@ export function Ribbon() {
   // it while the sketch is open, and this one is there again after.
   const [chosen, setChosen] = useState(tabs[0].id)
   const tab = tabs.find((t) => t.id === chosen) ?? tabs[0]
+
+  // Everything on one screen, no sideways scroll (Varun 2026-12-15): when a
+  // tab's tools do not fit, each group keeps fewer small buttons on the face
+  // (capFace) -- the rest are in its arrow -- one step at a time until the row
+  // fits. Measured by a resize observer on the row and its content; it starts
+  // over when the tab, the workspace or the window width changes.
+  const [width, setWidth] = useState(() => (typeof window === 'undefined' ? 0 : window.innerWidth))
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const fitKey = `${state.context}:${tab.id}:${width}`
+  const [fit, setFit] = useState<{ key: string; cap: number }>({ key: '', cap: FULL_FACE })
+  const cap = fit.key === fitKey ? fit.cap : FULL_FACE
+  const tabGroups = tab.groups
+  const groups = tabGroups.map((g) => cappedGroup(g, cap))
+  const rowRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const row = rowRef.current
+    const content = contentRef.current
+    if (!row || !content || typeof ResizeObserver === 'undefined') return
+    const check = () => {
+      if (content.scrollWidth > row.clientWidth + 1) {
+        setFit((f) => {
+          const now = f.key === fitKey ? f.cap : FULL_FACE
+          const most = Math.max(0, ...tabGroups.map((g) => g.shown.length - 2))
+          const next = now >= most ? most - 1 : now - 1
+          return next < -1 ? f : { key: fitKey, cap: next }
+        })
+      }
+    }
+    const ro = new ResizeObserver(check)
+    ro.observe(row)
+    ro.observe(content)
+    check()
+    return () => ro.disconnect()
+  }, [fitKey, tabGroups])
+
   return (
     <div className="border-b border-border bg-card" role="toolbar" aria-label="Tools">
       <div role="tablist" aria-label="Tool tabs" className="flex h-8 items-end gap-1 px-3">
@@ -196,10 +258,12 @@ export function Ribbon() {
         key={`${state.context}:${tab.id}`}
         role="tabpanel"
         aria-label={tab.label}
+        ref={rowRef}
         // A tab or workspace change fades its tools in (index.css cad-fade).
-        className="cad-fade flex h-[98px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]"
+        className="cad-fade h-[98px] overflow-hidden px-2 pb-1"
       >
-        {tab.groups.map((g) => {
+        <div ref={contentRef} className="flex h-full w-max min-w-full items-stretch">
+        {groups.map((g) => {
           // The Exit group (Finish, Cancel) keeps its place at the right.
           const exit = g.label === 'Exit'
           // The ▾ lists only what is not on the ribbon; none, no ▾.
@@ -230,6 +294,7 @@ export function Ribbon() {
             </section>
           )
         })}
+        </div>
       </div>
     </div>
   )

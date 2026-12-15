@@ -58,3 +58,29 @@ test('the open arrow shows the rest as a grid of tiles, in sections', async () =
   assert.match(ribbon, /faceLayout\(g\.shown\)/)
   assert.match(ribbon, /grid-cols-4/, 'tiles, not a list')
 })
+
+// Varun 2026-12-15: "sketching tools need to scroll horizontally ... no
+// horizontal scrolls please .. make sure everything is available in single
+// screen". When a tab does not fit, each group keeps fewer small buttons on
+// the face (the rest move to its arrow) until it fits; everything stays one
+// click away.
+test('a group keeps its first tools on the face and the rest go to its arrow when space runs out', async () => {
+  const { capFace, menuBeyondFace } = await import('../src/lib/commands/group-menu.ts')
+  const shown = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+  assert.deepEqual(capFace(shown, 99), shown, 'room for all')
+  assert.deepEqual(capFace(shown, 3), ['a', 'b', 'c', 'd', 'e'], 'two large and three small')
+  assert.deepEqual(capFace(shown, 0), ['a', 'b'], 'just the two large')
+  assert.deepEqual(capFace(shown, -1), ['a'], 'at the narrowest, one')
+  assert.deepEqual(capFace(['a', 'b', 'c'], 0), ['a', 'b'], 'a short group shrinks too')
+  // What leaves the face is in the arrow.
+  const g = { label: 'Draw', shown: capFace(shown, 1), menu: [{ ids: shown }] }
+  assert.deepEqual(menuBeyondFace(g), [{ ids: ['d', 'e', 'f', 'g', 'h'] }])
+})
+
+test('the ribbon fits its tabs to the screen instead of scrolling', async () => {
+  const { readFileSync } = await import('node:fs')
+  const ribbon = readFileSync(new URL('../src/components/layout/Ribbon.tsx', import.meta.url), 'utf8')
+  assert.match(ribbon, /capFace\(g\.shown, cap\)/)
+  assert.match(ribbon, /scrollWidth > .*clientWidth/)
+  assert.doesNotMatch(ribbon, /overflow-x-auto/, 'no sideways scroll')
+})
