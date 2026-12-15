@@ -39,3 +39,22 @@ test('the ribbon draws the arrow from what is beyond the face', async () => {
   assert.match(ribbon, /menuBeyondFace\(group\)/, 'the open menu lists the rest only')
   assert.match(ribbon, /menuBeyondFace\(g\)\.length > 0/, 'no arrow when nothing is beyond the face')
 })
+
+// Varun 2026-12-14: "the number of tools are too less" -- then, with every
+// tool in, the Solid and Sketch faces ran ~2,800 px and scrolled sideways on a
+// 1920 screen. A group shows its first two tools large and the rest small,
+// three to a column (the established ribbon layout), so everything shows and
+// the face fits.
+test('a group shows its first two tools large and the rest small, three to a column', async () => {
+  const { faceLayout } = await import('../src/lib/commands/group-menu.ts')
+  assert.deepEqual(faceLayout(['a', 'b']), { large: ['a', 'b'], small: [] })
+  assert.deepEqual(faceLayout(['a', 'b', 'c']), { large: ['a', 'b', 'c'], small: [] }, 'three fit large')
+  assert.deepEqual(faceLayout(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']), { large: ['a', 'b'], small: ['c', 'd', 'e', 'f', 'g', 'h'] })
+})
+
+test('the open arrow shows the rest as a grid of tiles, in sections', async () => {
+  const { readFileSync } = await import('node:fs')
+  const ribbon = readFileSync(new URL('../src/components/layout/Ribbon.tsx', import.meta.url), 'utf8')
+  assert.match(ribbon, /faceLayout\(g\.shown\)/)
+  assert.match(ribbon, /grid-cols-4/, 'tiles, not a list')
+})

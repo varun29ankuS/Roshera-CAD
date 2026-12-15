@@ -145,7 +145,7 @@ test('a closed group menu builds no rows, and a button redraws only when its own
   const ribbon = read('components', 'layout', 'Ribbon.tsx')
   assert.match(ribbon, /\{open && <GroupMenuItems group=\{group\} \/>\}/, 'rows only while open')
   assert.match(ribbon, /const GroupMenu = memo\(/, 'the menu itself is not redrawn with the ribbon')
-  assert.match(ribbon, /const ToolButton = memo\(function ToolButton\(\{ id, reason, pressed \}/, 'a button takes its answer, not the whole state')
+  assert.match(ribbon, /const ToolButton = memo\(function ToolButton\(\{\s*id,\s*reason,\s*pressed,/, 'a button takes its answer, not the whole state')
 })
 
 

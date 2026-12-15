@@ -14,3 +14,12 @@ export function menuBeyondFace(group: RibbonGroup): MenuSection[] {
     .map((section) => ({ ...section, ids: section.ids.filter((id) => !onFace.has(id)) }))
     .filter((section) => section.ids.length > 0)
 }
+
+/** How a group's buttons sit on the ribbon: up to three large; past that the
+ *  first two large and the rest small, three to a column -- every tool shows
+ *  and the face still fits a screen (with every SolidCraft tool in, a face of
+ *  large buttons ran ~2,800 px and scrolled sideways). */
+export function faceLayout<T>(shown: readonly T[]): { large: T[]; small: T[] } {
+  if (shown.length <= 3) return { large: [...shown], small: [] }
+  return { large: shown.slice(0, 2), small: shown.slice(2) }
+}

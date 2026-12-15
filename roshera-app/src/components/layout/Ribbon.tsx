@@ -26,7 +26,6 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { ChevronDown } from '@/components/ui/icons'
@@ -34,7 +33,7 @@ import { availability } from '@/lib/commands/core'
 import { catalogEntry, type CommandId } from '@/lib/commands/catalog'
 import { runCommand } from '@/lib/commands/app'
 import { ribbonTabs, RIBBON_LABEL, type RibbonGroup } from '@/lib/commands/ribbon'
-import { menuBeyondFace } from '@/lib/commands/group-menu'
+import { faceLayout, menuBeyondFace } from '@/lib/commands/group-menu'
 import { cn } from '@/lib/utils'
 import { CommandIcon, useAppState, useCommandOn } from '@/components/commands/command-ui'
 
@@ -61,7 +60,18 @@ const destructive = (id: CommandId) => id.endsWith('.delete') || id === 'file.de
  * button redrawn each time made the click stall (2026-12-14, Varun: "ours
  * feels laggy").
  */
-const ToolButton = memo(function ToolButton({ id, reason, pressed }: { id: CommandId; reason: string | null; pressed: boolean }) {
+const ToolButton = memo(function ToolButton({
+  id,
+  reason,
+  pressed,
+  small = false,
+}: {
+  id: CommandId
+  reason: string | null
+  pressed: boolean
+  /** A small button: the icon beside its label, three to a column. */
+  small?: boolean
+}) {
   return (
     <button
       type="button"
@@ -70,14 +80,17 @@ const ToolButton = memo(function ToolButton({ id, reason, pressed }: { id: Comma
       title={tooltip(id, reason)}
       onClick={() => void runCommand(id)}
       className={cn(
-        'cad-focus flex min-w-14 flex-col items-center gap-[3px] rounded-md px-1.5 pb-1 pt-[5px] text-[11.5px] leading-tight transition-colors',
+        'cad-focus rounded-md leading-tight transition-colors',
+        small
+          ? 'flex h-5 items-center gap-1.5 px-1.5 text-[11.5px]'
+          : 'flex min-w-14 flex-col items-center gap-[3px] px-1.5 pb-1 pt-[5px] text-[11.5px]',
         pressed ? 'bg-accent text-foreground shadow-[inset_0_0_0_1px_var(--border)]' : 'text-foreground/80 hover:bg-accent/60',
         id === 'sketch.finish' && reason === null && 'text-emerald-700 dark:text-emerald-300',
         reason !== null && 'opacity-45',
       )}
     >
-      <CommandIcon id={id} size={24} />
-      <span className="whitespace-nowrap text-center">{buttonLabel(id)}</span>
+      <CommandIcon id={id} size={small ? 16 : 24} />
+      <span className={cn('whitespace-nowrap', !small && 'text-center')}>{buttonLabel(id)}</span>
     </button>
   )
 })
@@ -97,47 +110,50 @@ const GroupMenu = memo(function GroupMenu({ group }: { group: RibbonGroup }) {
         {group.label}
         <ChevronDown size={10} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-60">
+      <DropdownMenuContent align="start" className="w-auto max-w-[min(30rem,90vw)] p-2">
         {open && <GroupMenuItems group={group} />}
       </DropdownMenuContent>
     </DropdownMenu>
   )
 })
 
-/** An open group menu's rows -- the tools beyond the ribbon -- each with why
- *  it cannot run now. */
+/** An open group's drawer -- the tools beyond the ribbon, as tiles in the
+ *  group's sections; a tool that cannot run now is faded and says why. */
 function GroupMenuItems({ group }: { group: RibbonGroup }) {
   const state = useAppState()
   return (
     <>
       {menuBeyondFace(group).map((section, i) => (
-      <DropdownMenuGroup key={section.title ?? i}>
-        {i > 0 && <DropdownMenuSeparator />}
-        {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
-        {section.ids.map((id) => {
-          const entry = catalogEntry(id)
-          if (!entry) return null
-          const reason = availability(entry, state)
-          return (
-            <DropdownMenuItem
-              key={id}
-              variant={destructive(id) ? 'destructive' : 'default'}
-              aria-disabled={reason !== null || undefined}
-              title={reason ?? undefined}
-              onClick={() => void runCommand(id)}
-              className={cn('gap-2', reason !== null && 'opacity-60')}
-            >
-              <CommandIcon id={id} size={18} />
-              <span className="flex min-w-0 flex-col">
-                <span>{entry.label}</span>
-                {reason && <span className="text-[11px] text-muted-foreground">{reason}</span>}
-              </span>
-              {entry.shortcuts?.[0] && <DropdownMenuShortcut>{entry.shortcuts[0]}</DropdownMenuShortcut>}
-            </DropdownMenuItem>
-          )
-        })}
-      </DropdownMenuGroup>
-    ))}
+        <DropdownMenuGroup key={section.title ?? i}>
+          {i > 0 && <DropdownMenuSeparator />}
+          {section.title && <DropdownMenuLabel className="text-[11px] uppercase tracking-[0.08em]">{section.title}</DropdownMenuLabel>}
+          <div className="grid grid-cols-4 gap-1">
+            {section.ids.map((id) => {
+              const entry = catalogEntry(id)
+              if (!entry) return null
+              const reason = availability(entry, state)
+              const key = entry.shortcuts?.[0]
+              return (
+                <DropdownMenuItem
+                  key={id}
+                  variant={destructive(id) ? 'destructive' : 'default'}
+                  aria-disabled={reason !== null || undefined}
+                  title={`${entry.label}${key ? ` (${key})` : ''}${reason ? `\n${reason}` : ''}`}
+                  onClick={() => void runCommand(id)}
+                  className={cn(
+                    // The menu's own rule shrinks any icon to 16 px; a tile's is 28.
+                    'flex h-[72px] w-[104px] flex-col items-center justify-center gap-1 px-1 text-center text-[11px] leading-tight whitespace-normal [&_svg]:size-7!',
+                    reason !== null && 'opacity-50',
+                  )}
+                >
+                  <CommandIcon id={id} size={28} />
+                  <span className="line-clamp-2">{entry.label}</span>
+                </DropdownMenuItem>
+              )
+            })}
+          </div>
+        </DropdownMenuGroup>
+      ))}
     </>
   )
 }
@@ -174,7 +190,7 @@ export function Ribbon() {
           </button>
         ))}
       </div>
-      <div role="tabpanel" aria-label={tab.label} className="flex h-[78px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
+      <div role="tabpanel" aria-label={tab.label} className="flex h-[86px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
         {tab.groups.map((g) => {
           // The Exit group (Finish, Cancel) keeps its place at the right.
           const exit = g.label === 'Exit'
@@ -187,10 +203,20 @@ export function Ribbon() {
               className={cn('flex shrink-0 flex-col items-center border-border px-1.5', exit ? 'ml-auto border-l' : 'border-r')}
             >
               <div className="flex flex-1 items-start gap-0.5 pt-1">
-                {g.shown.map((id) => {
-                  const entry = catalogEntry(id)
-                  return entry ? <ToolButton key={id} id={id} reason={availability(entry, state)} pressed={on(id)} /> : null
-                })}
+                {(() => {
+                  // The first tools large; the rest small, three to a column.
+                  const { large, small } = faceLayout(g.shown)
+                  const button = (id: CommandId, isSmall: boolean) => {
+                    const entry = catalogEntry(id)
+                    return entry ? <ToolButton key={id} id={id} reason={availability(entry, state)} pressed={on(id)} small={isSmall} /> : null
+                  }
+                  return (
+                    <>
+                      {large.map((id) => button(id, false))}
+                      {small.length > 0 && <div className="grid grid-flow-col grid-rows-3 gap-x-0.5">{small.map((id) => button(id, true))}</div>}
+                    </>
+                  )
+                })()}
               </div>
               {more ? <GroupMenu group={g} /> : <span className="px-1 text-[11px] text-muted-foreground">{g.label}</span>}
             </section>
