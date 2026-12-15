@@ -47,3 +47,11 @@ test('the sketch cursor reads in sketch coordinates, with what it snapped to', a
   assert.equal(formatSketchPoint({ at: [4, 2], kind: 'endpoint' }), 'X 4.00  Y 2.00 · end point')
   assert.equal(formatSketchPoint({ at: [4, 2], kind: 'none' }), 'X 4.00  Y 2.00')
 })
+
+// Sketch audit 2026-12-14: a document holding only a sketch read "not sound"
+// -- the history check wants at least one solid, but a sketch-only document
+// is not unsound, it has no part yet.
+test('a document with only sketches has no verdict to give, and says so', () => {
+  assert.deepEqual(soundLabel({ loaded: true, sound: false, sketchesOnly: true }), { text: 'sketches only, no part yet', tone: 'muted' })
+  assert.deepEqual(soundLabel({ loaded: true, sound: false }).tone, 'negative', 'a part that is not sound still says so')
+})

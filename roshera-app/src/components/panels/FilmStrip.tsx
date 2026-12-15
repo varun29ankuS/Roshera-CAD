@@ -35,8 +35,12 @@ import { alertDialog } from '@/lib/app-dialog'
 // Compact clips (Varun 2026-11-13): the viewport is the viewer; the track is
 // an index.
 const FRAME_PX = 44
+/** A clip's width: room for a step's whole name ("Extrude 12") on up to two
+ *  lines -- at 52 px every name past eight letters read "Sketch…" (sketch
+ *  audit 2026-12-14). */
+const CLIP_PX = 64
 /** A clip's width plus the gap after it: the pitch a drag steps by. */
-const FRAME_PITCH = 52 + 8
+const FRAME_PITCH = CLIP_PX + 8
 const STRIP_PAD_LEFT = 12
 /** iOS's sheet / spring-like ease-out: fast start, long soft settle. */
 const GLIDE = 'cubic-bezier(0.32, 0.72, 0, 1)'
@@ -386,8 +390,9 @@ export function FilmStrip({
                     : undefined
                 }
                 title={c.sound ? hover : `${hover} — not sound: ${c.refusals[0]?.reason ?? c.refusals[0]?.status ?? ''}`}
-                className="flex w-[52px] shrink-0 flex-col items-center gap-0.5"
+                className="flex shrink-0 flex-col items-center gap-0.5"
                 style={{
+                  width: CLIP_PX,
                   opacity: ahead ? 0.42 : 1,
                   transform: current ? 'translateY(-1px) scale(1.03)' : 'none',
                   transition: reduced ? 'none' : `transform 260ms ${GLIDE}, opacity 220ms ease-out`,
@@ -422,7 +427,7 @@ export function FilmStrip({
                 </div>
                 <span
                   className={cn(
-                    'w-full truncate text-center text-[11px] leading-4',
+                    'line-clamp-2 w-full break-words text-center text-[11px] leading-[13px]',
                     current ? 'font-medium text-foreground' : 'text-muted-foreground',
                   )}
                 >

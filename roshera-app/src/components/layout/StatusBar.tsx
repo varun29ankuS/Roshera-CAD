@@ -52,7 +52,12 @@ export function StatusBar() {
   const sketchGrid = useSketchBench((s) => s.grid)
   const sketchStep = useBenchCursor((s) => s.step)
 
-  const verdict = soundLabel({ loaded: !loading && !error, sound: isSound, empty: chapters.length === 0 })
+  const verdict = soundLabel({
+    loaded: !loading && !error,
+    sound: isSound,
+    empty: chapters.length === 0,
+    sketchesOnly: chapters.length > 0 && chapters.every((c) => c.kind === 'sketch'),
+  })
   const ping = lastPing !== null && (
     <>
       <Divider />
