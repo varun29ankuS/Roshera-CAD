@@ -31,6 +31,19 @@ export interface AppState extends CommandState {
   toolOpen: boolean
   /** The sketch bench, while it is open. */
   bench: BenchState | null
+  /** The open drawing sheet, as the Drawing workspace's tools read it; null
+   *  (or absent) when no sheet is open. */
+  drawing?: DrawingState | null
+}
+
+/** What the Drawing workspace's commands read (`stores/drawing-sheet-store`). */
+export interface DrawingState {
+  /** Views on the open sheet. */
+  views: number
+  /** A view is selected on the sheet. */
+  viewSelected: boolean
+  /** The projections already on the sheet (`front`, `top`, `isometric` ...). */
+  viewKinds?: readonly string[]
 }
 
 /** What the sketch bench's commands read. */
@@ -139,8 +152,9 @@ export const NOT_YET = {
 export type NotYet = keyof typeof NOT_YET
 
 /** Where a ribbon-only tool applies: the Part tabs, the Sketch tab, or both
- *  (Insert DXF and Change parameters are on both, as in SolidCraft). */
-type On = 'part' | 'sketch' | 'both'
+ *  (Insert DXF and Change parameters are on both, as in SolidCraft), or the
+ *  Drawing workspace's tabs. */
+type On = 'part' | 'sketch' | 'both' | 'drawing'
 
 /** The tools on the ribbon that the app cannot run yet: [id, label, why, on].
  *  Each is on the ribbon in SolidCraft's place (`./ribbon.ts`) with its own
@@ -410,6 +424,80 @@ export const NOT_BUILT = [
   ['sketch.ref.mesh-section', 'Fit curves to mesh section', 'missing', 'sketch'],
   // Sketch › Exit
   ['sketch.finish-auto', 'Finish with AutoConstrain', 'ready', 'sketch'],
+  // Drawing › Layout (.scratch-solidcraft/parity-per-screen.md section 8;
+  // vault specs/2026-12-03-drawing-tools-complete.md B and A): the kernel
+  // builds section and detail views and aligns views, the app cannot ask yet.
+  ['drawing.view.section', 'Section view', 'ready', 'drawing'],
+  ['drawing.view.detail', 'Detail view', 'ready', 'drawing'],
+  ['drawing.view.auxiliary', 'Auxiliary view', 'missing', 'drawing'],
+  ['drawing.view.break', 'Break view', 'missing', 'drawing'],
+  ['drawing.view.broken-out', 'Broken-out section', 'missing', 'drawing'],
+  ['drawing.view.crop', 'Crop view', 'missing', 'drawing'],
+  ['drawing.view.draft', 'Draft view', 'missing', 'drawing'],
+  ['drawing.view.flat-pattern', 'Flat pattern view', 'missing', 'drawing'],
+  ['drawing.view.align', 'Align views', 'ready', 'drawing'],
+  ['drawing.view.rotate', 'Rotate view', 'missing', 'drawing'],
+  ['drawing.sheet.add', 'Add sheet', 'missing', 'drawing'],
+  ['drawing.sheet.move-to', 'Move to sheet', 'missing', 'drawing'],
+  ['drawing.sheet.copy-to', 'Copy to sheet', 'missing', 'drawing'],
+  ['drawing.sheet.border', 'Border and zones', 'missing', 'drawing'],
+  ['drawing.sheet.standard', 'Drafting standard (ISO / ASME)', 'missing', 'drawing'],
+  ['drawing.sheet.image', 'Image', 'missing', 'drawing'],
+  ['drawing.sheet.sketch', 'Sheet sketch', 'missing', 'drawing'],
+  ['drawing.sheet.hatch', 'Hatch', 'missing', 'drawing'],
+  // Drawing › Annotate: the dimension route takes these (drawing tools C),
+  // their panels are coming; frames and datums are the agent's GD&T tools,
+  // and aligning is a layout verb. Notes, symbols, centre marks placed by
+  // hand, tidying and spacing are not in Roshera yet (centre marks are drawn
+  // only when the sheet is made).
+  ['drawing.dimension.chamfer', 'Chamfer callout', 'ready', 'drawing'],
+  ['drawing.dimension.pattern', 'Hole pattern callout (4×)', 'ready', 'drawing'],
+  ['drawing.dimension.pcd', 'Pitch circle', 'ready', 'drawing'],
+  ['drawing.dimension.thread', 'Thread callout', 'missing', 'drawing'],
+  ['drawing.dimension.arc-length', 'Arc length', 'ready', 'drawing'],
+  ['drawing.dimension.chain', 'Chain dimensions', 'ready', 'drawing'],
+  ['drawing.dimension.baseline', 'Baseline dimensions', 'ready', 'drawing'],
+  ['drawing.dimension.ordinate', 'Ordinate dimensions', 'ready', 'drawing'],
+  ['drawing.dimension.restore', 'Restore a dimension', 'ready', 'drawing'],
+  ['drawing.dimension.count', 'Count dimensions (4× R5)', 'ready', 'drawing'],
+  ['drawing.dimension.restyle', 'Restyle as chain, baseline or ordinate', 'ready', 'drawing'],
+  ['drawing.dimension.reattach', 'Reattach a dimension', 'ready', 'drawing'],
+  ['drawing.dimension.delete', 'Delete an added dimension', 'ready', 'drawing'],
+  ['drawing.note', 'Note', 'missing', 'drawing'],
+  ['drawing.leader', 'Leader', 'missing', 'drawing'],
+  ['drawing.general-notes', 'General notes', 'missing', 'drawing'],
+  ['drawing.revision-cloud', 'Revision cloud', 'missing', 'drawing'],
+  ['drawing.symbol.centre-mark', 'Centre mark', 'missing', 'drawing'],
+  ['drawing.symbol.centre-line', 'Centre line', 'missing', 'drawing'],
+  ['drawing.symbol.gdt', 'GD&T frame', 'ready', 'drawing'],
+  ['drawing.symbol.datum', 'Datum feature', 'ready', 'drawing'],
+  ['drawing.symbol.datum-target', 'Datum target', 'missing', 'drawing'],
+  ['drawing.symbol.surface', 'Surface texture', 'missing', 'drawing'],
+  ['drawing.symbol.weld', 'Weld symbol', 'missing', 'drawing'],
+  ['drawing.tidy.dimensions', 'Tidy dimensions', 'missing', 'drawing'],
+  ['drawing.tidy.align', 'Align annotations', 'ready', 'drawing'],
+  ['drawing.tidy.space', 'Space annotations', 'missing', 'drawing'],
+  // Drawing › Tables: one-part sheets today; the hole table is built only
+  // when the sheet is made and holes crowd it, never placed by hand.
+  ['drawing.table.parts-list', 'Parts list', 'missing', 'drawing'],
+  ['drawing.table.bom', 'Bill of materials', 'missing', 'drawing'],
+  ['drawing.table.balloon', 'Balloon', 'missing', 'drawing'],
+  ['drawing.table.auto-balloon', 'Auto balloon', 'missing', 'drawing'],
+  ['drawing.table.renumber', 'Renumber the parts list', 'missing', 'drawing'],
+  ['drawing.table.hole', 'Hole table', 'missing', 'drawing'],
+  ['drawing.table.revision', 'Revision table', 'missing', 'drawing'],
+  ['drawing.table.general', 'General table', 'missing', 'drawing'],
+  ['drawing.table.bend', 'Bend table', 'missing', 'drawing'],
+  ['drawing.table.thread', 'Thread table', 'missing', 'drawing'],
+  ['drawing.table.location', 'Location table', 'missing', 'drawing'],
+  ['drawing.table.edit', 'Edit table', 'missing', 'drawing'],
+  // Drawing › Review
+  ['drawing.update', 'Update the sheet', 'ready', 'drawing'],
+  ['drawing.compare', 'Compare sheets', 'missing', 'drawing'],
+  ['drawing.replace-model', 'Replace model', 'missing', 'drawing'],
+  ['drawing.revise', 'Revise', 'missing', 'drawing'],
+  ['drawing.revision-tag', 'Revision tag', 'missing', 'drawing'],
+  ['drawing.print', 'Print', 'missing', 'drawing'],
 ] as const satisfies readonly (readonly [string, string, NotYet, On])[]
 
 export type NotBuiltId = (typeof NOT_BUILT)[number][0]
@@ -443,6 +531,11 @@ export const ELSEWHERE = [
   ['sketch.draw.circle-3tan', '3-tangent circle', 'Two steps: draw a Circle, then a Tangent constraint to each of the three', 'sketch'],
   ['sketch.draw.arc-tangent', 'Tangent arc', 'Two steps: draw an Arc, then add a Tangent constraint', 'sketch'],
   ['sketch.report', 'Sketch report', 'The sketch bar shows how many degrees of freedom are left', 'sketch'],
+  ['drawing.view.base', 'Base view', 'Top left: the drawing menu › New drawing from a part (its views come with it)', 'drawing'],
+  ['drawing.view.move', 'Move view', 'Click a view on the sheet, then drag it', 'drawing'],
+  ['drawing.view.scale', 'View scale', 'Right-click a view › Scale', 'drawing'],
+  ['drawing.dimension.from-model', 'Dimensions from the model', 'Made with the sheet: a new drawing is dimensioned from the part', 'drawing'],
+  ['drawing.dimension.change-part', 'Change the part from a dimension', 'Click a dimension on the sheet and type its new size', 'drawing'],
 ] as const satisfies readonly (readonly [string, string, string, On])[]
 
 export type ElsewhereId = (typeof ELSEWHERE)[number][0]
@@ -454,6 +547,49 @@ export const DFM_CHECKS = [
   ['inspect.access', 'Access analysis', 'tool access'],
   ['inspect.overhang', 'Overhang analysis', 'overhang'],
   ['inspect.thickness', 'Thickness analysis', 'wall thickness'],
+] as const
+
+/** The Drawing workspace's tools that run (Varun 2026-12-15: "even in
+ *  drawing ... there are no annotate tools, no measuring tools"). Each is a
+ *  ribbon command on the Drawing tabs (`./ribbon.ts` DRAWING_TABS), run by
+ *  the open sheet's own handlers (`stores/drawing-sheet-store`). */
+export const DRAWING_VIEWS = [
+  ['front', 'Front'],
+  ['top', 'Top'],
+  ['right', 'Right'],
+  ['left', 'Left'],
+  ['bottom', 'Bottom'],
+] as const
+
+/** Measure on the sheet (`lib/sheet-measure` MeasureMode): [id, mode, label]. */
+export const DRAWING_MEASURES = [
+  ['drawing.measure', 'any', 'Measure'],
+  ['drawing.measure.distance', 'distance', 'Measure distance'],
+  ['drawing.measure.angle', 'angle', 'Measure angle'],
+  ['drawing.measure.radius', 'radius', 'Measure radius and diameter'],
+  ['drawing.measure.paper', 'paper', 'Measure on the paper (between views)'],
+] as const
+
+/** Add a dimension the kernel measures: [id, mode, label]. */
+export const DRAWING_DIMENSIONS = [
+  ['drawing.dimension.add', 'smart', 'Add dimension'],
+  ['drawing.dimension.round', 'round', 'Diameter or radius dimension'],
+  ['drawing.dimension.angle', 'angle', 'Angle dimension'],
+  ['drawing.dimension.hole', 'hole', 'Hole callout'],
+] as const
+
+/** What the Annotate menu taught: each starts by clicking a dimension on
+ *  the sheet (its property card holds the change). [id, label, how]. */
+export const DRAWING_DIMENSION_EDITS = [
+  ['drawing.annotate.tolerance', 'Tolerance or fit', 'Click a dimension, then set ±, two deviations, limits, an ISO 286 fit (H7, g6), basic or reference.'],
+  ['drawing.annotate.text', 'Dimension text', 'Click a dimension, then write before or after its value: 4X, TYP, THRU, a thread such as M12x1.75-6H.'],
+  ['drawing.annotate.move', 'Move or suppress a dimension', 'Drag a dimension to move it. Click it to take it off the sheet on your name; the certificate lists it as waived.'],
+] as const
+
+export const DRAWING_EXPORTS = [
+  ['pdf', 'PDF', 'for review and the shop floor'],
+  ['dxf', 'DXF', 'to edit in another CAD tool'],
+  ['svg', 'SVG', 'for the web'],
 ] as const
 
 /** The primitives Create makes, with the size it makes them (mm). */
@@ -531,8 +667,26 @@ export type CommandId =
   | 'view.visual-style'
   | (typeof DFM_CHECKS)[number][0]
   | 'inspect.check-contact'
+  | `drawing.view.${(typeof DRAWING_VIEWS)[number][0]}`
+  | DrawingToolId
   | NotBuiltId
   | ElsewhereId
+
+/** The Drawing workspace's built tools other than adding a projected view. */
+export type DrawingToolId =
+  | 'drawing.view.isometric'
+  | 'drawing.view.hidden-lines'
+  | 'drawing.view.delete'
+  | 'drawing.sheet.size'
+  | 'drawing.sheet.first-angle'
+  | 'drawing.sheet.third-angle'
+  | 'drawing.sheet.title-block'
+  | (typeof DRAWING_MEASURES)[number][0]
+  | (typeof DRAWING_DIMENSIONS)[number][0]
+  | (typeof DRAWING_DIMENSION_EDITS)[number][0]
+  | 'drawing.check'
+  | 'drawing.revision'
+  | `drawing.export.${(typeof DRAWING_EXPORTS)[number][0]}`
 
 export interface CatalogEntry extends CommandDef<AppState> {
   id: CommandId
@@ -546,7 +700,14 @@ const twoOrMoreParts = (s: AppState) => (s.selectedParts < 2 ? 'Select two or mo
 const twoFaces = (s: AppState) => (s.facesPicked !== 2 ? 'Pick two faces (Face pick mode, 2; Shift-click the second)' : null)
 const PART: readonly Context[] = ['part']
 const SKETCH: readonly Context[] = ['sketch']
-const ON: Record<On, readonly Context[]> = { part: PART, sketch: SKETCH, both: [...PART, ...SKETCH] }
+const DRAWING: readonly Context[] = ['drawing']
+const ON: Record<On, readonly Context[]> = { part: PART, sketch: SKETCH, both: [...PART, ...SKETCH], drawing: DRAWING }
+const needsSheet = (s: AppState) => (s.drawing ? null : 'Open a drawing first (the drawing menu at the top left)')
+const needsViews = (s: AppState) => needsSheet(s) ?? (s.drawing && s.drawing.views > 0 ? null : 'The sheet has no views yet')
+const needsView = (s: AppState) => needsSheet(s) ?? (s.drawing?.viewSelected ? null : 'Click a view on the sheet first')
+/** A standard view is added once: the Sheet panel's + offers only the ones missing. */
+const viewMissing = (kind: string, name: string) => (s: AppState) =>
+  needsViews(s) ?? (s.drawing?.viewKinds?.includes(kind) ? `${name.toUpperCase()} is already on the sheet` : null)
 const benchSelection = (what: string) => (s: AppState) => (!s.bench || s.bench.selected === 0 ? `Select ${what} first` : null)
 
 export const CATALOG: readonly CatalogEntry[] = [
@@ -667,6 +828,22 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'view.visual-style', label: 'Visual style', group: 'View', where: SCENE, keywords: ['display', 'shaded', 'edges', 'sketch', 'style'] },
   ...DFM_CHECKS.map(([id, label, what]): CatalogEntry => ({ id, label, group: 'Inspect', where: PART, keywords: ['dfm', 'manufacturing', 'check', what] })),
   { id: 'inspect.check-contact', label: 'Check contact', group: 'Inspect', where: PART, keywords: ['clearance', 'contact', 'assembly', 'motion'] },
+
+  // The Drawing workspace: its views, sheet, measuring and dimensioning.
+  ...DRAWING_VIEWS.map(([kind, name]): CatalogEntry => ({ id: `drawing.view.${kind}`, label: `${name} view`, group: 'Drawing', where: DRAWING, keywords: ['projected view', 'add view', kind], available: viewMissing(kind, name) })),
+  { id: 'drawing.view.isometric', label: 'Pictorial view (isometric)', group: 'Drawing', where: DRAWING, keywords: ['isometric', 'iso', 'pictorial', 'add view'], available: viewMissing('isometric', 'Isometric') },
+  { id: 'drawing.view.hidden-lines', label: 'Show or remove hidden lines', group: 'Drawing', where: DRAWING, keywords: ['hidden', 'dashed', 'hlr'], available: needsView },
+  { id: 'drawing.view.delete', label: 'Delete the view', group: 'Drawing', where: DRAWING, keywords: ['remove view'], available: needsView },
+  { id: 'drawing.sheet.size', label: 'Sheet size and scale', group: 'Drawing', where: DRAWING, keywords: ['paper', 'a3', 'a4', 'scale', 'portrait', 'landscape'], available: needsSheet },
+  { id: 'drawing.sheet.first-angle', label: 'First-angle projection (ISO)', group: 'Drawing', where: DRAWING, keywords: ['projection', 'iso', 'first angle'], available: needsSheet },
+  { id: 'drawing.sheet.third-angle', label: 'Third-angle projection (ASME)', group: 'Drawing', where: DRAWING, keywords: ['projection', 'asme', 'third angle'], available: needsSheet },
+  { id: 'drawing.sheet.title-block', label: 'Title block', group: 'Drawing', where: DRAWING, keywords: ['title', 'material', 'drawn by', 'approved'], available: needsSheet },
+  ...DRAWING_MEASURES.map(([id, , label]): CatalogEntry => ({ id, label, group: 'Drawing: measure', where: DRAWING, keywords: ['measure', 'distance', 'angle', 'radius', 'diameter', 'gap'], available: needsViews })),
+  ...DRAWING_DIMENSIONS.map(([id, , label]): CatalogEntry => ({ id, label, group: 'Drawing: annotate', where: DRAWING, keywords: ['dimension', 'add dimension', 'size', 'callout'], available: needsViews })),
+  ...DRAWING_DIMENSION_EDITS.map(([id, label]): CatalogEntry => ({ id, label, group: 'Drawing: annotate', where: DRAWING, keywords: ['dimension', 'tolerance', 'fit', 'text', 'suppress'], available: needsSheet })),
+  { id: 'drawing.check', label: 'Check the sheet', group: 'Drawing', where: DRAWING, keywords: ['check', 'verify', 'overlap', 'quality'], available: needsSheet },
+  { id: 'drawing.revision', label: 'Revision (in the title block)', group: 'Drawing', where: DRAWING, keywords: ['revision', 'rev'], available: needsSheet },
+  ...DRAWING_EXPORTS.map(([fmt, name]): CatalogEntry => ({ id: `drawing.export.${fmt}`, label: `Export the drawing as ${name}`, group: 'Drawing', where: DRAWING, keywords: ['download', 'export', fmt], available: needsSheet })),
 
   // The rest of the product, greyed with the reason (NOT_BUILT, ELSEWHERE).
   ...NOT_BUILT.map(([id, label, why, on]): CatalogEntry => ({ id, label, group: 'Coming', where: ON[on], available: () => NOT_YET[why] })),

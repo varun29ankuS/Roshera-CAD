@@ -19,6 +19,8 @@ import type { ComponentType } from 'react'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useSceneStore } from '@/stores/scene-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
+import { useDrawingSheetStore } from '@/stores/drawing-sheet-store'
+import { DRAWING_DIMENSIONS, DRAWING_MEASURES } from '@/lib/commands/catalog'
 
 /** Every command's icon component, made once: `toolIcon` / `uiIcon` build a
  *  component per call, and one built during render would remount each time. */
@@ -62,6 +64,8 @@ export function useAppState(): AppState {
   useSketchBench((s) => s.history)
   useSketchBench((s) => s.summary)
   useSketchBench((s) => s.busy)
+  useDrawingSheetStore((s) => s.sheet)
+  useDrawingSheetStore((s) => s.handlers)
   return appState()
 }
 
@@ -74,7 +78,21 @@ export function useCommandOn(): (id: CommandId) => boolean {
   const mode = useDocModeStore((s) => s.mode ?? 'part')
   const benchTool = useSketchBench((s) => s.tool)
   const benchAction = useSketchBench((s) => s.action)
+  const sheetTool = useDrawingSheetStore((s) => s.tool)
+  const sheet = useDrawingSheetStore((s) => s.sheet)
+  const sizeOpen = useDrawingSheetStore((s) => s.sizeOpen)
   return (id) => {
+    if (id.startsWith('drawing.')) {
+      const measure = DRAWING_MEASURES.find(([m]) => m === id)
+      if (measure) return sheetTool?.kind === 'measure' && sheetTool.mode === measure[1]
+      const dimension = DRAWING_DIMENSIONS.find(([d]) => d === id)
+      if (dimension) return sheetTool?.kind === 'dimension' && sheetTool.mode === dimension[1]
+      if (id === 'drawing.sheet.first-angle') return sheet?.projection === 'first'
+      if (id === 'drawing.sheet.third-angle') return sheet?.projection === 'third'
+      if (id === 'drawing.sheet.title-block') return sheet?.titleBlockOpen === true
+      if (id === 'drawing.sheet.size') return sizeOpen
+      return false
+    }
     if (id.startsWith('sketch.draw.') || id.startsWith('sketch.modify.')) return benchTool === id.slice(id.indexOf('.', 7) + 1)
     switch (id) {
       case 'sketch.dimension':

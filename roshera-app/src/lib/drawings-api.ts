@@ -18,6 +18,7 @@ import type {
   Waiver,
 } from './dimension-annotate'
 import type { SheetRefusalDetails, SheetRequest } from './sheet-size'
+import type { DimensionRequestBody } from './sheet-measure'
 
 const API_HOST = import.meta.env.VITE_API_URL || ''
 
@@ -108,6 +109,41 @@ export interface ProjectedView {
   dimensions?: SheetDimension[]
   /** Hidden (occluded) edges drawn dashed; false = "hidden lines removed". */
   show_hidden?: boolean
+  /** The B-Rep lineage of each of `polylines` (same order): the edge that
+   *  drew it and the faces either side. Empty for a view drawn without it. */
+  polyline_sources?: PolylineSource[]
+  /** Circular edges that project to true circles (view space). */
+  circles?: ProjectedCircle[]
+  /** Occluded edges and circles, drawn dashed while `show_hidden`. */
+  hidden_polylines?: Polyline2d[]
+  hidden_circles?: ProjectedCircle[]
+  /** Circular edges seen obliquely: true ellipses (view space). */
+  ellipses?: ProjectedEllipse[]
+}
+
+/** One polyline's link back to the part (kernel `PolylineSource`). */
+export interface PolylineSource {
+  edge_id?: number | null
+  face_ids?: number[]
+  role?: 'silhouette' | 'edge' | 'hatch' | 'section_outline'
+}
+
+/** A circle drawn true (kernel `ProjectedCircle`): its rim edge's faces. */
+export interface ProjectedCircle {
+  cx: number
+  cy: number
+  r: number
+  face_ids?: number[]
+}
+
+/** A circle seen at an angle (kernel `ProjectedEllipse`). */
+export interface ProjectedEllipse {
+  cx: number
+  cy: number
+  rx: number
+  ry: number
+  rotation: number
+  face_ids?: number[]
 }
 
 /** One dimension callout on a sheet. `id` is what an edit addresses. */
@@ -668,6 +704,64 @@ export async function iso286Limits(
   )
   if (!r.ok) throw await refusalOf(r)
   return r.json() as Promise<Iso286Limits>
+}
+
+// ── Adding a dimension the kernel measures ─────────────────────────────
+
+/** One added dimension as the sheet now inks it. */
+export interface AddedDimensionLine {
+  id: string
+  view?: string
+  kind?: string
+  value?: number
+  unit?: string
+  label?: string
+  ink?: string
+  on_sheet?: boolean
+}
+
+/** What `POST /api/drawings/{id}/added-dimensions` answers. */
+export interface AddedDimensionResult {
+  dimensions: AddedDimensionLine[]
+  /** The composition change, when the sheet got worse to look at. */
+  warning?: string | null
+}
+
+/**
+ * Add a dimension to a view: the request names FEATURES of the part (edges,
+ * corners, cylinder faces), the kernel measures it on the part and places it
+ * (drawing tools C1/C2/C4). One recorded history step: Ctrl+Z takes it back.
+ * Throws {@link DrawingRefusal} with the kernel's sentence when the features
+ * do not define the measurement, the sheet already states it, or the view
+ * draws it foreshortened.
+ */
+export async function addDrawingDimension(
+  drawingId: string,
+  view: string,
+  dimension: DimensionRequestBody,
+): Promise<AddedDimensionResult> {
+  const r = await fetch(`${API_HOST}/api/drawings/${drawingId}/added-dimensions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ view, dimension }),
+  })
+  if (!r.ok) throw await refusalOf(r)
+  const body = (await r.json()) as { dimensions?: AddedDimensionLine[]; warning?: string | null }
+  return { dimensions: body.dimensions ?? [], warning: body.warning ?? null }
+}
+
+/**
+ * A face's surface kind in the open document's model (`plane`, `cylinder`,
+ * `cone`, ...), as the kernel classifies it (`GET /api/agent/faces/{id}`);
+ * null when the model has no such face. A circle on a sheet carries the
+ * faces either side of its rim edge; this is how the one that is the
+ * cylinder is found -- asked, never guessed.
+ */
+export async function faceSurfaceType(faceId: number, signal?: AbortSignal): Promise<string | null> {
+  const r = await fetch(`${API_HOST}/api/agent/faces/${faceId}`, { signal })
+  if (r.status === 404) return null
+  const body = await jsonOrThrow<{ surface_type?: string }>(r, 'faceSurfaceType')
+  return typeof body.surface_type === 'string' ? body.surface_type : null
 }
 
 /** Lay a sheet out first- or third-angle (kept when the part is edited). */

@@ -4,8 +4,9 @@
  * closable overlay; peers hug, roles bookend).
  *
  * - top-left  : which drawing (switch, rename, delete, new from a part)
- * - top-right : how it is laid out, annotated and delivered (projection,
- *               annotate, title block, download)
+ * - top-right : how it is laid out and delivered (projection, sheet size,
+ *               title block, download); annotating, measuring, tables and
+ *               the rest are the ribbon's Drawing tabs (lib/commands/ribbon)
  * - bottom-left: its views (remove with undo, "Add view ▸ Left"); right-click
  *               a view (on the sheet or its chip) for its menu
  *
@@ -43,6 +44,7 @@ import {
 } from '@/lib/drawings-api'
 import { mergeTitleBlockDraft } from '@/lib/title-block-draft'
 import { approvalFlag } from '@/lib/title-block-verified'
+import { useDrawingSheetStore } from '@/stores/drawing-sheet-store'
 
 /** A drawing in the switcher list. */
 export interface DrawingRow {
@@ -226,13 +228,15 @@ export function SheetSizeControl({
   onApply: (asked: SheetChoice) => void
   onDismissRefusal: () => void
 }) {
-  const [open, setOpen] = useState(false)
+  // Open from its button or from the ribbon's Sheet size: one control.
+  const open = useDrawingSheetStore((s) => s.sizeOpen)
+  const setOpen = useDrawingSheetStore((s) => s.setSizeOpen)
   const [draft, setDraft] = useState<SheetChoice | null>(null)
   const close = useCallback(() => {
     setOpen(false)
     setDraft(null)
     onDismissRefusal()
-  }, [onDismissRefusal])
+  }, [onDismissRefusal, setOpen])
   const ref = useDismiss(open, close)
   if (!now) return null
   const asked = draft ?? now
@@ -355,7 +359,6 @@ export function SheetActions({
   titleBlockOpen,
   onToggleTitleBlock,
   onDownload,
-  onPickDimension,
 }: {
   projection: ProjectionAngle
   projectionBusy: boolean
@@ -366,8 +369,6 @@ export function SheetActions({
   sheetRefused: SheetRefusal | null
   onSheet: (asked: SheetChoice) => void
   onDismissSheetRefusal: () => void
-  /** Annotate > tolerance / text / suppress: the engineer picks a dimension next. */
-  onPickDimension: () => void
   titleBlockOpen: boolean
   onToggleTitleBlock: () => void
   onDownload: (f: DrawingFormat) => void
@@ -410,7 +411,6 @@ export function SheetActions({
         onApply={onSheet}
         onDismissRefusal={onDismissSheetRefusal}
       />
-      <AnnotateMenu onPickDimension={onPickDimension} />
       <button
         type="button"
         onClick={onToggleTitleBlock}
@@ -453,129 +453,6 @@ export function SheetActions({
           </div>
         )}
       </div>
-    </div>
-  )
-}
-
-// ── Annotate menu (top-right) ────────────────────────────────────────────
-
-/**
- * What an engineer may want to add to a sheet, and whether the kernel can do
- * it from the sheet today. An item is enabled only when a drawing route
- * places that annotation on this sheet AND records it in the history (so
- * Ctrl+Z and a restart keep it). `why` says, in a drafter's words, what is
- * there instead.
- *
- * Enabled: what `PATCH /api/drawings/{id}/dimensions/{dim}` records on a
- * dimension that is already on the sheet -- a tolerance or fit, text before
- * and after the value, a move, a signed suppression. Each of those starts by
- * picking the dimension, so the item arms that pick.
- *
- * Not enabled (no route adds them to a sheet; none is faked): a new
- * dimension, a note, a centre mark, a datum flag, a feature control frame, a
- * surface-finish symbol.
- */
-const ANNOTATIONS: { key: string; label: string; why: string; enabled?: boolean }[] = [
-  {
-    key: 'tolerance',
-    label: 'Tolerance / fit',
-    why: 'Click a dimension, then set ±, two deviations, limits, an ISO 286 fit (H7, g6), basic or reference.',
-    enabled: true,
-  },
-  {
-    key: 'dimension-text',
-    label: 'Dimension text',
-    why: 'Click a dimension, then write before or after its value: 4X, TYP, THRU, a thread such as M12x1.75-6H.',
-    enabled: true,
-  },
-  {
-    key: 'suppress',
-    label: 'Move or suppress a dimension',
-    why: 'Drag a dimension to move it. Click it to take it off the sheet on your name; the certificate lists it as waived.',
-    enabled: true,
-  },
-  {
-    key: 'note',
-    label: 'Note',
-    why: 'Free text on the sheet is not available yet. The title block holds the drawing text.',
-  },
-  {
-    key: 'dimension',
-    label: 'New dimension',
-    why: 'Dimensions are placed by the kernel from the part; adding one by picking edges is not available yet.',
-  },
-  {
-    key: 'centre',
-    label: 'Centre mark / line',
-    why: 'Drawn automatically on holes and round features; placing one by hand is not available yet.',
-  },
-  {
-    key: 'datum',
-    label: 'Datum flag',
-    why: 'Placing a datum from the sheet is not available yet. Datums designated through the agent API (this session only) are drawn when a sheet is made.',
-  },
-  {
-    key: 'fcf',
-    label: 'GD&T frame',
-    why: 'Adding a frame from the sheet is not available yet. Frames authored through the agent API (this session only) are drawn when a sheet is made.',
-  },
-  {
-    key: 'finish',
-    label: 'Surface finish',
-    why: 'Surface-finish symbols are not available yet.',
-  },
-]
-
-export function AnnotateMenu({ onPickDimension }: { onPickDimension: () => void }) {
-  const [open, setOpen] = useState(false)
-  const close = useCallback(() => setOpen(false), [])
-  const ref = useDismiss(open, close)
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        aria-haspopup="menu"
-        className={`${card} cad-focus flex items-center gap-1 px-2.5 py-1.5 text-xs hover:bg-accent/20`}
-      >
-        Annotate
-        <ChevronDown size={12} />
-      </button>
-      {open && (
-        <div role="menu" aria-label="Annotate" className={`${card} absolute right-0 mt-1 w-72 py-1 text-xs`}>
-          {ANNOTATIONS.map((a) =>
-            a.enabled ? (
-              <button
-                key={a.key}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false)
-                  onPickDimension()
-                }}
-                className="cad-focus block w-full px-3 py-1.5 text-left hover:bg-accent/20"
-              >
-                <div>{a.label}</div>
-                <div className="text-[11px] leading-snug text-muted-foreground">{a.why}</div>
-              </button>
-            ) : (
-            // Not a disabled <button>: browsers drop the tooltip on one, and
-            // the reason is what the engineer needs, so it is shown in the row.
-            <div
-              key={a.key}
-              role="menuitem"
-              aria-disabled="true"
-              title={a.why}
-              className="cursor-default px-3 py-1.5"
-            >
-              <div className="text-muted-foreground">{a.label}</div>
-              <div className="text-[11px] leading-snug text-muted-foreground/80">{a.why}</div>
-            </div>
-            ),
-          )}
-        </div>
-      )}
     </div>
   )
 }

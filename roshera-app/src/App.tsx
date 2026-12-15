@@ -220,13 +220,16 @@ export function App() {
       <div className="pointer-events-none relative z-50 h-0">
         <AgentShowBar />
       </div>
-      {/* The workspace rail on the left; the ribbon over the Part
-          workspace -- both generated from the command registry (U1, the
-          approved screens artifact). */}
+      {/* The workspace rail on the left; the ribbon over the Part and
+          Drawing workspaces -- both generated from the command registry
+          (U1, the approved screens artifact). The Drawing workspace has
+          its own tabs (lib/commands/ribbon DRAWING_TABS; Varun 2026-12-15:
+          "even in drawing ... there are no annotate tools, no measuring
+          tools"). */}
       <div className="relative flex flex-1 min-h-0">
         <WorkspaceRail />
         <div className="relative flex min-w-0 flex-1 flex-col">
-        {docMode === 'part' && <Ribbon />}
+        {(docMode === 'part' || docMode === 'drawing') && <Ribbon />}
         <div className="relative flex flex-1 min-h-0">
         {/* The Drawing workspace replaces the 3D pipeline entirely:
             no ToolBar (modelling primitives are irrelevant in a 2D

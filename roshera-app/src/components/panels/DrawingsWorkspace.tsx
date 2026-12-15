@@ -107,6 +107,9 @@ import {
 import { useAgentShowStore } from '@/stores/agent-show-store'
 import { withScreenInk } from '@/lib/sheet-screen-ink'
 import { exportRefusalText } from '@/lib/export-refusal'
+import { VIEW_PRESETS, checkSummary } from '@/lib/sheet-contents'
+import { useDrawingSheetStore } from '@/stores/drawing-sheet-store'
+import { useSheetTool, type SheetToolApi } from '@/components/panels/SheetTools'
 
 // CSS pixels per millimetre at the standard 96 DPI mapping (PX_PER_MM, from
 // lib/sheet-look, the one number the agent's look aims with too). At zoom
@@ -190,6 +193,9 @@ function DocumentDrawings() {
 
   // ── Overlay state ────────────────────────────────────────────────
   const [titleBlockOpen, setTitleBlockOpen] = useState(false)
+  // The sheet tool in force (Measure, Add dimension), reached by the
+  // canvas's handlers and the key listener (bound before it is made).
+  const sheetToolRef = useRef<Pick<SheetToolApi, 'move' | 'click' | 'leave' | 'escape'> | null>(null)
   const [viewsBusy, setViewsBusy] = useState(false)
   // The last removed view, so its removal can be undone. The offer's Undo is
   // a history undo: it takes back the NEWEST step, so it stands only while
@@ -746,9 +752,15 @@ function DocumentDrawings() {
   useEffect(() => {
     if (docMode !== 'drawing') return
     const onKey = (e: KeyboardEvent) => {
-      if (!selectedViewId) return
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      // A sheet tool in force takes Esc: its picks first, then the tool.
+      if (sheetToolRef.current && e.key === 'Escape') {
+        e.preventDefault()
+        sheetToolRef.current.escape()
+        return
+      }
+      if (!selectedViewId) return
       if (dimEdit) return
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
@@ -781,6 +793,29 @@ function DocumentDrawings() {
     },
     [activeDrawing],
   )
+
+  // One property card at a time: the title block closes the dimension's.
+  const toggleTitleBlock = useCallback(() => {
+    dimEditAbort.current?.abort()
+    setDimEdit(null)
+    setTitleBlockOpen((o) => !o)
+  }, [])
+
+  // The kernel's sheet check, asked again and said in the notice (the
+  // badge in the Sheet panel shows the findings).
+  const checkSheet = useCallback(async () => {
+    if (!activeDrawing) return
+    const id = activeDrawing.id
+    try {
+      const q = await getDrawingQuality(id)
+      if (!sheetReads.current.isShowing(id)) return
+      setSheetCheck(q)
+      const first = q.issues.slice(0, 2).map((i) => i.message)
+      noteFor(id, q.passed && q.issues.length === 0 ? 'done' : 'info', `${checkSummary(q).text}${first.length ? `: ${first.join('; ')}` : ''}`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }, [activeDrawing, noteFor])
 
   // The SVG is server-rendered & deterministic. The kernel's
   // `escape_xml` helper sanitises every text-node string, and we never
@@ -1241,8 +1276,15 @@ function DocumentDrawings() {
     (e: React.MouseEvent<HTMLDivElement>) => {
       const el = canvasRef.current
       if (!el || panStateRef.current.dragging || viewDragRef.current) return
-      const over = !!selectedViewId && !viewsBusy && viewAt(e.clientX, e.clientY) === selectedViewId
-      el.style.cursor = over ? 'move' : ''
+      const tool = sheetToolRef.current
+      if (tool) {
+        // A sheet tool: the cursor aims, and what it would take is marked.
+        el.style.cursor = 'crosshair'
+        tool.move(e.clientX, e.clientY)
+      } else {
+        const over = !!selectedViewId && !viewsBusy && viewAt(e.clientX, e.clientY) === selectedViewId
+        el.style.cursor = over ? 'move' : ''
+      }
       // Where the cursor is on the paper, for the status bar. The sheet's
       // millimetres are its SVG's own viewBox.
       const sheet = sheetRef.current
@@ -1274,8 +1316,11 @@ function DocumentDrawings() {
     if ((e.target as HTMLElement).closest('button')) return
     // The user's own press stops the agent's glide.
     cancelLook()
-    // A dimension is clicked to open its properties, or dragged to move it.
-    const dimEl = (e.target as Element).closest('[data-dim-id]')
+    // A dimension is clicked to open its properties, or dragged to move it
+    // -- unless a sheet tool is in force: then a press only pans, and the
+    // click that ends it picks.
+    const toolOn = sheetToolRef.current !== null
+    const dimEl = toolOn ? null : (e.target as Element).closest('[data-dim-id]')
     if (dimEl) {
       const sheet = sheetRef.current
       const id = (dimEl.getAttribute('data-dim-id') ?? '').replace(/-note$/, '')
@@ -1306,7 +1351,7 @@ function DocumentDrawings() {
     // The click that ends this press must not reselect: record where it began.
     panStateRef.current.startX = e.clientX
     panStateRef.current.startY = e.clientY
-    if (beginViewDrag(e.clientX, e.clientY)) {
+    if (!toolOn && beginViewDrag(e.clientX, e.clientY)) {
       el.style.cursor = 'move'
       e.preventDefault()
       return
@@ -1496,6 +1541,13 @@ function DocumentDrawings() {
       // The click that ends a dimension drag is the drop, not a selection
       // (also when Escape abandoned the drag before the release).
       if (press.current.clickIsDrop()) return
+      // A sheet tool in force: a click (not a pan) picks.
+      if (sheetToolRef.current) {
+        const s = panStateRef.current
+        if (Math.hypot(e.clientX - s.startX, e.clientY - s.startY) > 4) return
+        sheetToolRef.current.click(e.clientX, e.clientY)
+        return
+      }
       const el = (e.target as Element).closest('[data-dim-id]')
       if (!el) {
         // A drag pans the sheet; only a click selects.
@@ -1649,6 +1701,94 @@ function DocumentDrawings() {
   )
   const dismissSheetRefusal = useCallback(() => setSheetRefused(null), [])
 
+  // ── The ribbon's Drawing tools ───────────────────────────────────
+  // The ribbon's commands run THIS sheet's handlers -- the same ones its
+  // buttons, menus and keys run (stores/drawing-sheet-store). Registered
+  // while this document's workspace is mounted; a document switch mounts a
+  // new one, and the old one withdraws them.
+  useEffect(() => {
+    const store = useDrawingSheetStore.getState()
+    store.setHandlers({
+      addView: (kind) => void handleAddLike(kind, VIEW_PRESETS.find((p) => p.kind === kind)?.label ?? kind),
+      toggleHiddenLines: () => {
+        const v = activeDrawing?.views.find((x) => x.id === selectedViewId)
+        if (v) void handleViewEdit(v.id, { show_hidden: v.show_hidden === false })
+      },
+      removeSelectedView: () => {
+        if (!selectedViewId) return
+        const id = selectedViewId
+        setSelectedViewId(null)
+        setViewMenu(null)
+        void handleRemoveView(id)
+      },
+      setProjection: (pr) => void changeProjection(pr),
+      toggleTitleBlock,
+      openSheetSize: () => {
+        if (sheetNow) useDrawingSheetStore.getState().setSizeOpen(true)
+        else if (activeDrawing) noteFor(activeDrawing.id, 'info', 'This sheet is a custom paper size: only an ISO sheet (A4 to A0) can be put on other paper here.')
+      },
+      download: (f) => void handleDownload(f),
+      check: () => void checkSheet(),
+      hint: (text) => {
+        setNoteKind('info')
+        setEditNote(text)
+      },
+    })
+  }, [activeDrawing, selectedViewId, sheetNow, noteFor, handleAddLike, handleViewEdit, handleRemoveView, changeProjection, toggleTitleBlock, handleDownload, checkSheet])
+  useEffect(
+    () => () => {
+      const store = useDrawingSheetStore.getState()
+      store.setHandlers(null)
+      store.setSheet(null)
+    },
+    [],
+  )
+  // What the commands' availability reads: is a sheet open, with views, a
+  // view selected; the projection and the title block (shown pressed).
+  useEffect(() => {
+    useDrawingSheetStore.getState().setSheet(
+      activeDrawing
+        ? {
+            id: activeDrawing.id,
+            views: activeDrawing.views.length,
+            viewSelected: selectedViewId !== null && activeDrawing.views.some((v) => v.id === selectedViewId),
+            viewKinds: activeDrawing.views.map((v) => v.projection.kind),
+            projection: activeDrawing.projection ?? 'third',
+            titleBlockOpen,
+          }
+        : null,
+    )
+  }, [activeDrawing, selectedViewId, titleBlockOpen])
+
+  // Measure and Add dimension (components/panels/SheetTools): while one is in
+  // force the sheet's clicks pick instead of selecting.
+  const [sheetEl, setSheetEl] = useState<HTMLDivElement | null>(null)
+  const sheetTool = useSheetTool({
+    drawing: activeDrawing,
+    sheetEl,
+    sheetMm: { w: sheetWMm, h: sheetHMm },
+    displayW,
+    onAdded: (drawingId, text) => {
+      setRemovedView(null)
+      noteFor(drawingId, 'done', text)
+      void refreshActive(drawingId)
+    },
+  })
+  const toolInForce = sheetTool.tool !== null
+  useEffect(() => {
+    sheetToolRef.current = toolInForce ? sheetTool : null
+  })
+  // A tool taken up puts away what the sheet had open: one card at a time,
+  // and a view selected would read as the tool's pick.
+  useEffect(() => {
+    if (!toolInForce) return
+    dimEditAbort.current?.abort()
+    setDimEdit(null)
+    setTitleBlockOpen(false)
+    setViewMenu(null)
+    setSelectedViewId(null)
+  }, [toolInForce])
+
   return (
     <div className="relative flex-1 min-h-0 bg-background text-foreground">
       {/* The sheet fills the window; every control is a small overlay on it. */}
@@ -1659,13 +1799,19 @@ function DocumentDrawings() {
         className={`absolute inset-y-0 right-0 overflow-hidden bg-muted/20 cursor-grab ${activeDrawing ? 'left-[17rem]' : 'left-0'}`}
         onMouseDown={onCanvasMouseDown}
         onMouseMove={onCanvasHover}
-        onMouseLeave={() => useSheetCursorStore.getState().setPoint(null)}
+        onMouseLeave={() => {
+          useSheetCursorStore.getState().setPoint(null)
+          sheetToolRef.current?.leave()
+        }}
       >
         {activeDrawing ? (
           svg ? (
             <>
             <div
-              ref={sheetRef}
+              ref={(el) => {
+                sheetRef.current = el
+                setSheetEl(el)
+              }}
               className="absolute top-1/2 left-1/2 bg-white shadow-md [&>svg]:block [&>svg]:w-full [&>svg]:h-full [&_[data-dim-id]]:cursor-pointer [&_[data-dim-id]:hover]:fill-[#d97706] [&_[data-dim-id]:hover]:font-bold [&_[data-dim-editing]]:fill-[#d97706] [&_[data-dim-editing]]:font-bold"
               onClick={onSheetClick}
               onContextMenu={onSheetContextMenu}
@@ -1677,6 +1823,21 @@ function DocumentDrawings() {
               }}
               dangerouslySetInnerHTML={svgMarkup}
             />
+            {sheetTool.overlay && (
+              // The tool's picks and its temporary dimension, riding the
+              // sheet's box in sheet millimetres like the agent's look.
+              <div
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-1/2"
+                style={{
+                  width: `${displayW}px`,
+                  height: `${displayH}px`,
+                  transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
+                }}
+              >
+                {sheetTool.overlay}
+              </div>
+            )}
             {lookShown?.rect && (
               // The space the agent is looking at, outlined on the sheet. It
               // rides the sheet's own box and transform, in % of the paper,
@@ -1835,17 +1996,8 @@ function DocumentDrawings() {
           onSheet={(asked) => void changeSheet(asked)}
           onDismissSheetRefusal={dismissSheetRefusal}
           titleBlockOpen={titleBlockOpen}
-          onToggleTitleBlock={() => {
-            // One property card at a time.
-            dimEditAbort.current?.abort()
-            setDimEdit(null)
-            setTitleBlockOpen((o) => !o)
-          }}
+          onToggleTitleBlock={toggleTitleBlock}
           onDownload={(f) => void handleDownload(f)}
-          onPickDimension={() => {
-            setNoteKind('info')
-            setEditNote('Click a dimension on the sheet to open its properties. Drag one to move it.')
-          }}
         />
       )}
       {activeDrawing && titleBlockOpen && (
@@ -1912,6 +2064,7 @@ function DocumentDrawings() {
         />
       )}
       {activeDrawing && svg && <SheetHint />}
+      {sheetTool.card}
 
       {error && (
         <div

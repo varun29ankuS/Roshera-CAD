@@ -16,7 +16,22 @@ import type * as SketchIcons from '../../components/sketch/sketch-icons.tsx'
 import type { SketchGlyphName } from '../sketch-glyphs.ts'
 import type { ModelGlyphName } from '../model-glyphs.ts'
 import type { ToolGlyphName } from '../tool-glyphs.ts'
-import { DFM_CHECKS, ELSEWHERE, NOT_BUILT, SKETCH_CONSTRAINTS, SKETCH_DRAW, SKETCH_MODIFY, type CommandId, type SketchConstraint } from './catalog.ts'
+import {
+  DFM_CHECKS,
+  DRAWING_DIMENSION_EDITS,
+  DRAWING_DIMENSIONS,
+  DRAWING_EXPORTS,
+  DRAWING_MEASURES,
+  DRAWING_VIEWS,
+  ELSEWHERE,
+  NOT_BUILT,
+  SKETCH_CONSTRAINTS,
+  SKETCH_DRAW,
+  SKETCH_MODIFY,
+  type CommandId,
+  type DrawingToolId,
+  type SketchConstraint,
+} from './catalog.ts'
 
 export type SketchIconName = keyof typeof SketchIcons
 
@@ -34,7 +49,15 @@ const so = (solid: ModelGlyphName): IconRef => ({ solid })
 
 /** The tools added to make the ribbon whole each draw the glyph named by
  *  their id: an id with no glyph in `lib/tool-glyphs` does not compile. */
-type GlyphId = (typeof NOT_BUILT)[number][0] | (typeof ELSEWHERE)[number][0] | (typeof DFM_CHECKS)[number][0] | 'view.fit' | 'view.visual-style' | 'inspect.check-contact'
+type GlyphId =
+  | (typeof NOT_BUILT)[number][0]
+  | (typeof ELSEWHERE)[number][0]
+  | (typeof DFM_CHECKS)[number][0]
+  | 'view.fit'
+  | 'view.visual-style'
+  | 'inspect.check-contact'
+  | `drawing.view.${(typeof DRAWING_VIEWS)[number][0]}`
+  | DrawingToolId
 const GLYPH_IDS: readonly (GlyphId & ToolGlyphName)[] = [
   ...NOT_BUILT.map(([id]) => id),
   ...ELSEWHERE.map(([id]) => id),
@@ -42,6 +65,22 @@ const GLYPH_IDS: readonly (GlyphId & ToolGlyphName)[] = [
   'view.fit',
   'view.visual-style',
   'inspect.check-contact',
+  // The Drawing workspace's tools, drawn as a sheet with the annotation in
+  // amber (`lib/drawing-glyphs`).
+  ...DRAWING_VIEWS.map(([kind]) => `drawing.view.${kind}` as const),
+  'drawing.view.isometric',
+  'drawing.view.hidden-lines',
+  'drawing.view.delete',
+  'drawing.sheet.size',
+  'drawing.sheet.first-angle',
+  'drawing.sheet.third-angle',
+  'drawing.sheet.title-block',
+  ...DRAWING_MEASURES.map(([id]) => id),
+  ...DRAWING_DIMENSIONS.map(([id]) => id),
+  ...DRAWING_DIMENSION_EDITS.map(([id]) => id),
+  'drawing.check',
+  'drawing.revision',
+  ...DRAWING_EXPORTS.map(([fmt]) => `drawing.export.${fmt}` as const),
 ]
 const GLYPH_ICON = Object.fromEntries(GLYPH_IDS.map((id): [GlyphId, IconRef] => [id, { glyph: id }])) as Record<GlyphId, IconRef>
 

@@ -149,7 +149,9 @@ test('there is no scale tool: the kernel transform route carries no scale', asyn
   // not built yet, whose availability always refuses with the reason.
   const { CATALOG, NOT_BUILT, NOT_YET } = await import('../src/lib/commands/catalog.ts')
   const { availability } = await import('../src/lib/commands/core.ts')
-  const scaling = CATALOG.filter((c) => /scale/i.test(c.id) || /scale/i.test(c.label))
+  // A drawing's scale (Sheet size and scale, View scale) is the paper's,
+  // how big the part is DRAWN -- it changes no part (2026-12-15).
+  const scaling = CATALOG.filter((c) => !c.id.startsWith('drawing.') && (/scale/i.test(c.id) || /scale/i.test(c.label)))
   assert.deepEqual(scaling.map((c) => c.id).sort(), ['model.scale', 'sketch.modify.scale'])
   for (const c of scaling) {
     const why = NOT_BUILT.find(([id]) => id === c.id)?.[2]

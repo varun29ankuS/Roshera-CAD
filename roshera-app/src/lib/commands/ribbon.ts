@@ -427,10 +427,104 @@ export const SKETCH_TAB: RibbonTab = {
   ],
 }
 
+/**
+ * The Drawing workspace's tabs (Varun 2026-12-15: "even in drawing ... there
+ * are no annotate tools, no measuring tools ... nothing for user to measure
+ * in drawing, to annotate, to build tables ... look at solidcraft.. even
+ * solidcraft is bad right now... but this definitely can improve").
+ * SolidCraft's four (DRAWING LAYOUT, ANNOTATE, PARTS, REVIEW;
+ * `.scratch-solidcraft/parity-per-screen.md` section 8), plus a Measure tab
+ * it lacks, and what our own drawing toolkit plans beyond it (vault
+ * specs/2026-12-03-drawing-tools-complete.md: callouts, dimension groups,
+ * restore and count, general notes, datum targets, hole, thread and location
+ * tables). Tab ids differ from the Part tabs' (the ribbon keeps the tab you
+ * chose across workspaces by id).
+ */
+export const DRAWING_TABS: readonly RibbonTab[] = [
+  {
+    id: 'drawing-layout',
+    label: 'Layout',
+    groups: [
+      {
+        label: 'Views',
+        shown: ['drawing.view.base', 'drawing.view.top', 'drawing.view.right', 'drawing.view.isometric', 'drawing.view.section', 'drawing.view.detail', 'drawing.view.auxiliary', 'drawing.view.break'],
+        menu: [
+          { title: 'Standard views', ids: ['drawing.view.base', 'drawing.view.front', 'drawing.view.top', 'drawing.view.right', 'drawing.view.left', 'drawing.view.bottom', 'drawing.view.isometric'] },
+          { title: 'From a view', ids: ['drawing.view.section', 'drawing.view.detail', 'drawing.view.auxiliary', 'drawing.view.break', 'drawing.view.broken-out', 'drawing.view.crop'] },
+          { title: 'Other', ids: ['drawing.view.draft', 'drawing.view.flat-pattern'] },
+        ],
+      },
+      whole('Arrange', ['drawing.view.move', 'drawing.view.align', 'drawing.view.scale', 'drawing.view.hidden-lines', 'drawing.view.rotate', 'drawing.view.delete']),
+      {
+        label: 'Sheet',
+        shown: ['drawing.sheet.size', 'drawing.sheet.first-angle', 'drawing.sheet.third-angle', 'drawing.sheet.title-block', 'drawing.sheet.border', 'drawing.sheet.add'],
+        menu: [
+          { ids: ['drawing.sheet.size', 'drawing.sheet.first-angle', 'drawing.sheet.third-angle', 'drawing.sheet.title-block', 'drawing.sheet.border', 'drawing.sheet.standard'] },
+          { title: 'Sheets', ids: ['drawing.sheet.add', 'drawing.sheet.move-to', 'drawing.sheet.copy-to'] },
+        ],
+      },
+      whole('Insert', ['drawing.sheet.image', 'drawing.sheet.sketch', 'drawing.sheet.hatch']),
+    ],
+  },
+  {
+    id: 'drawing-annotate',
+    label: 'Annotate',
+    groups: [
+      {
+        label: 'Dimension',
+        shown: ['drawing.dimension.add', 'drawing.dimension.round', 'drawing.dimension.angle', 'drawing.dimension.hole', 'drawing.dimension.chamfer', 'drawing.dimension.chain', 'drawing.dimension.baseline', 'drawing.dimension.ordinate'],
+        menu: [
+          { ids: ['drawing.dimension.add', 'drawing.dimension.round', 'drawing.dimension.angle', 'drawing.dimension.arc-length'] },
+          { title: 'Callouts', ids: ['drawing.dimension.hole', 'drawing.dimension.chamfer', 'drawing.dimension.pattern', 'drawing.dimension.pcd', 'drawing.dimension.thread'] },
+          { title: 'Groups', ids: ['drawing.dimension.chain', 'drawing.dimension.baseline', 'drawing.dimension.ordinate'] },
+          { title: 'From the model', ids: ['drawing.dimension.from-model'] },
+        ],
+      },
+      {
+        label: 'Edit',
+        shown: ['drawing.annotate.tolerance', 'drawing.annotate.text', 'drawing.annotate.move', 'drawing.dimension.change-part', 'drawing.dimension.restore', 'drawing.dimension.count'],
+        menu: [
+          { ids: ['drawing.annotate.tolerance', 'drawing.annotate.text', 'drawing.annotate.move', 'drawing.dimension.change-part'] },
+          { title: 'Added and suppressed', ids: ['drawing.dimension.restore', 'drawing.dimension.reattach', 'drawing.dimension.restyle', 'drawing.dimension.count', 'drawing.dimension.delete'] },
+        ],
+      },
+      whole('Notes', ['drawing.note', 'drawing.leader', 'drawing.general-notes', 'drawing.revision-cloud']),
+      whole('Symbols', ['drawing.symbol.centre-mark', 'drawing.symbol.centre-line', 'drawing.symbol.gdt', 'drawing.symbol.datum', 'drawing.symbol.datum-target', 'drawing.symbol.surface', 'drawing.symbol.weld']),
+      whole('Tidy', ['drawing.tidy.dimensions', 'drawing.tidy.align', 'drawing.tidy.space']),
+    ],
+  },
+  {
+    id: 'drawing-measure',
+    label: 'Measure',
+    groups: [
+      whole('Measure', ['drawing.measure', 'drawing.measure.distance', 'drawing.measure.angle', 'drawing.measure.radius']),
+      whole('Between views', ['drawing.measure.paper']),
+    ],
+  },
+  {
+    id: 'drawing-tables',
+    label: 'Tables',
+    groups: [
+      whole('Assembly', ['drawing.table.parts-list', 'drawing.table.bom', 'drawing.table.balloon', 'drawing.table.auto-balloon', 'drawing.table.renumber']),
+      whole('Tables', ['drawing.table.hole', 'drawing.table.revision', 'drawing.table.general', 'drawing.table.bend', 'drawing.table.thread', 'drawing.table.location', 'drawing.table.edit']),
+    ],
+  },
+  {
+    id: 'drawing-review',
+    label: 'Review',
+    groups: [
+      whole('Changes', ['drawing.update', 'drawing.check', 'drawing.compare', 'drawing.replace-model']),
+      whole('Revision', ['drawing.revision', 'drawing.revise', 'drawing.revision-tag']),
+      whole('Output', ['drawing.export.pdf', 'drawing.export.dxf', 'drawing.export.svg', 'drawing.print']),
+    ],
+  },
+]
+
 /** The tabs where you are: the sketch's own while sketching (nothing else
- *  runs then), the Part workspace's otherwise. */
+ *  runs then), the Drawing workspace's in it, the Part workspace's
+ *  otherwise. */
 export function ribbonTabs(context: Context): readonly RibbonTab[] {
-  return context === 'sketch' ? [SKETCH_TAB] : PART_TABS
+  return context === 'sketch' ? [SKETCH_TAB] : context === 'drawing' ? DRAWING_TABS : PART_TABS
 }
 
 /** Every command a group's menu lists, in order. */
@@ -570,4 +664,70 @@ export const RIBBON_LABEL: Partial<Record<CommandId, string>> = {
   'sketch.undo': 'Undo',
   'sketch.finish': 'Finish',
   'sketch.cancel': 'Cancel',
+  'drawing.view.base': 'Base',
+  'drawing.view.top': 'Top',
+  'drawing.view.right': 'Right',
+  'drawing.view.isometric': 'Pictorial',
+  'drawing.view.section': 'Section',
+  'drawing.view.detail': 'Detail',
+  'drawing.view.auxiliary': 'Auxiliary',
+  'drawing.view.break': 'Break',
+  'drawing.view.move': 'Move',
+  'drawing.view.align': 'Align',
+  'drawing.view.scale': 'Scale',
+  'drawing.view.hidden-lines': 'Hidden lines',
+  'drawing.view.rotate': 'Rotate',
+  'drawing.view.delete': 'Delete',
+  'drawing.sheet.size': 'Size',
+  'drawing.sheet.first-angle': '1st angle',
+  'drawing.sheet.third-angle': '3rd angle',
+  'drawing.sheet.border': 'Border',
+  'drawing.dimension.add': 'Dimension',
+  'drawing.dimension.round': 'Ø / R',
+  'drawing.dimension.angle': 'Angle',
+  'drawing.dimension.hole': 'Hole',
+  'drawing.dimension.chamfer': 'Chamfer',
+  'drawing.dimension.chain': 'Chain',
+  'drawing.dimension.baseline': 'Baseline',
+  'drawing.dimension.ordinate': 'Ordinate',
+  'drawing.annotate.tolerance': 'Tolerance',
+  'drawing.annotate.text': 'Text',
+  'drawing.annotate.move': 'Move',
+  'drawing.dimension.change-part': 'Change part',
+  'drawing.dimension.restore': 'Restore',
+  'drawing.dimension.count': 'Count',
+  'drawing.revision-cloud': 'Cloud',
+  'drawing.symbol.centre-mark': 'Centre mark',
+  'drawing.symbol.centre-line': 'Centre line',
+  'drawing.symbol.gdt': 'GD&T',
+  'drawing.symbol.datum': 'Datum',
+  'drawing.symbol.datum-target': 'Target',
+  'drawing.symbol.surface': 'Surface',
+  'drawing.symbol.weld': 'Weld',
+  'drawing.tidy.dimensions': 'Tidy',
+  'drawing.tidy.align': 'Align',
+  'drawing.tidy.space': 'Space',
+  'drawing.measure.distance': 'Distance',
+  'drawing.measure.angle': 'Angle',
+  'drawing.measure.radius': 'Radius',
+  'drawing.measure.paper': 'On paper',
+  'drawing.table.bom': 'BOM',
+  'drawing.table.auto-balloon': 'Auto balloon',
+  'drawing.table.renumber': 'Renumber',
+  'drawing.table.hole': 'Hole table',
+  'drawing.table.revision': 'Revisions',
+  'drawing.table.general': 'Table',
+  'drawing.table.bend': 'Bend',
+  'drawing.table.thread': 'Thread',
+  'drawing.table.location': 'Location',
+  'drawing.table.edit': 'Edit',
+  'drawing.update': 'Update',
+  'drawing.check': 'Check',
+  'drawing.compare': 'Compare',
+  'drawing.replace-model': 'Replace',
+  'drawing.revision': 'Revision',
+  'drawing.revision-tag': 'Tag',
+  'drawing.export.pdf': 'PDF',
+  'drawing.export.dxf': 'DXF',
+  'drawing.export.svg': 'SVG',
 }

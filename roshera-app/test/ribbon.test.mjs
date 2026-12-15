@@ -13,7 +13,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CATALOG } from '../src/lib/commands/catalog.ts'
 import { COMMAND_ICONS } from '../src/lib/commands/icons.ts'
-import { PART_TABS, RIBBON_LABEL, SKETCH_TAB, groupCommands, ribbonTabs } from '../src/lib/commands/ribbon.ts'
+import { DRAWING_TABS, PART_TABS, RIBBON_LABEL, SKETCH_TAB, groupCommands, ribbonTabs } from '../src/lib/commands/ribbon.ts'
 import { TOOL_ICON_NAMES, UI_ICON_NAMES } from '../src/components/ui/icon-manifest.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -62,7 +62,7 @@ test('the sketch tools draw flat and the part tools as small solids, each a glyp
   for (const g of PART_TABS.find((t) => t.id === 'solid').groups) for (const id of g.shown) assert.ok('solid' in COMMAND_ICONS[id] || 'glyph' in COMMAND_ICONS[id], `${id} on the Solid tab`)
 })
 
-const ALL_TABS = [...PART_TABS, SKETCH_TAB]
+const ALL_TABS = [...PART_TABS, SKETCH_TAB, ...DRAWING_TABS]
 
 test('every ribbon tool is a registry command; no tab or group is empty', () => {
   const ids = new Set(CATALOG.map((c) => c.id))
@@ -131,11 +131,16 @@ test('Import STEP is its own File item, before Export', () => {
   assert.ok(imp < bar.indexOf('<MenubarSubTrigger>Export</MenubarSubTrigger>'))
 })
 
-test("a group's menu is a menu (Escape closes it); the ribbon goes with the Part workspace", () => {
+test("a group's menu is a menu (Escape closes it); the ribbon goes with the Part and Drawing workspaces", () => {
   // The old rail's flyout stayed open after Escape and over the Drawing
-  // workspace (2026-11-19).
+  // workspace (2026-11-19): it was the Part rail, shown everywhere. The
+  // ribbon is a menu that Escape closes, and its tabs follow the workspace:
+  // since 2026-12-15 the Drawing workspace has its own (DRAWING_TABS; Varun:
+  // "even in drawing ... there are no annotate tools, no measuring tools").
+  // Assembly, DFM and Simulate keep their own panels and no ribbon.
   assert.match(read('components', 'layout', 'Ribbon.tsx'), /<DropdownMenu[ >]/)
-  assert.match(read('App.tsx'), /\{docMode === 'part' && <Ribbon \/>\}/)
+  assert.match(read('App.tsx'), /\{\(docMode === 'part' \|\| docMode === 'drawing'\) && <Ribbon \/>\}/)
+  assert.deepEqual(ribbonTabs('drawing').map((t) => t.id), DRAWING_TABS.map((t) => t.id))
 })
 
 // Varun 2026-12-14: "ours feels laggy". Each sketch click changed the app
@@ -270,4 +275,84 @@ test('no tab and no group is empty, and every SolidCraft face tool is on our fac
   for (const id of ['sketch.dimension', 'sketch.constrain.horizontal', 'sketch.constrain.coincident', 'sketch.constrain.tangent', 'sketch.constrain.equal', 'sketch.constrain.parallel', 'sketch.constrain.perpendicular']) {
     assert.ok(sketchFace('Constrain').includes(id), id)
   }
+})
+
+
+// ── The Drawing workspace's ribbon (Varun 2026-12-15: "even in drawing ...
+// there are no annotate tools, no measuring tools ... nothing for user to
+// measure in drawing, to annotate, to build tables ... this definitely can
+// improve") ────────────────────────────────────────────────────────────────
+
+test('the Drawing workspace has its tabs, in order, and its own tab ids', () => {
+  assert.deepEqual(DRAWING_TABS.map((t) => t.label), ['Layout', 'Annotate', 'Measure', 'Tables', 'Review'])
+  const groups = (label) => DRAWING_TABS.find((t) => t.label === label).groups.map((g) => g.label)
+  assert.deepEqual(groups('Layout'), ['Views', 'Arrange', 'Sheet', 'Insert'])
+  assert.deepEqual(groups('Annotate'), ['Dimension', 'Edit', 'Notes', 'Symbols', 'Tidy'])
+  assert.deepEqual(groups('Measure'), ['Measure', 'Between views'])
+  assert.deepEqual(groups('Tables'), ['Assembly', 'Tables'])
+  assert.deepEqual(groups('Review'), ['Changes', 'Revision', 'Output'])
+  // The ribbon keeps the tab chosen by id across workspaces: no Drawing tab
+  // may share a Part tab's id, or Annotate in one would open Annotate in the other.
+  const partIds = new Set(PART_TABS.map((t) => t.id))
+  for (const t of DRAWING_TABS) assert.ok(!partIds.has(t.id), t.id)
+})
+
+test("every Drawing command is on a Drawing tab, applies only there, and is drawn as one of the drawing kit's icons", async () => {
+  const { DRAWING_GLYPHS } = await import('../src/lib/drawing-glyphs.ts')
+  const onDrawing = new Set(DRAWING_TABS.flatMap((t) => t.groups.flatMap(groupCommands)))
+  const drawingIds = CATALOG.map((c) => c.id).filter((id) => id.startsWith('drawing.'))
+  assert.ok(drawingIds.length >= 80, `${drawingIds.length} drawing commands`)
+  for (const id of drawingIds) {
+    assert.ok(onDrawing.has(id), `${id} is on a Drawing tab`)
+    assert.deepEqual(CATALOG.find((c) => c.id === id).where, ['drawing'], `${id} applies in the Drawing workspace only`)
+    assert.deepEqual(COMMAND_ICONS[id], { glyph: id }, `${id} draws its own glyph`)
+    assert.ok(DRAWING_GLYPHS[id]?.length > 40, `${id} is drawn`)
+  }
+  // ... and nothing else is on them.
+  for (const id of onDrawing) assert.ok(id.startsWith('drawing.'), id)
+  // Every drawing glyph belongs to a command (none left over).
+  for (const key of Object.keys(DRAWING_GLYPHS)) assert.ok(drawingIds.includes(key), key)
+})
+
+test('a built Drawing tool runs the open sheet\'s own handler, and needs a sheet; a tool not built yet refuses with the shared words', async () => {
+  const { NOT_BUILT, NOT_YET, ELSEWHERE } = await import('../src/lib/commands/catalog.ts')
+  const { availability } = await import('../src/lib/commands/core.ts')
+  const at = (drawing) => ({ context: 'drawing', selectedParts: 0, parts: 1, facesPicked: 0, toolOpen: false, bench: null, drawing })
+  const notYet = new Map(NOT_BUILT.map(([id, , why]) => [id, why]))
+  const elsewhere = new Set(ELSEWHERE.map(([id]) => id))
+  const built = CATALOG.filter((c) => c.id.startsWith('drawing.') && !notYet.has(c.id) && !elsewhere.has(c.id))
+  assert.ok(built.length >= 25, `${built.length} built`)
+  for (const c of built) {
+    assert.match(availability(c, at(null)), /^Open a drawing first/, `${c.id} without a sheet`)
+    assert.match(availability(c, { context: 'part', selectedParts: 0, parts: 1 }), /^Not in the Part workspace/, c.id)
+  }
+  const entry = (id) => CATALOG.find((c) => c.id === id)
+  assert.equal(availability(entry('drawing.measure'), at({ views: 3, viewSelected: false })), null)
+  assert.equal(availability(entry('drawing.measure'), at({ views: 0, viewSelected: false })), 'The sheet has no views yet')
+  assert.equal(availability(entry('drawing.view.delete'), at({ views: 3, viewSelected: false })), 'Click a view on the sheet first')
+  assert.equal(availability(entry('drawing.view.delete'), at({ views: 3, viewSelected: true })), null)
+  for (const [id, why] of notYet) if (id.startsWith('drawing.')) assert.equal(availability(entry(id), at({ views: 3, viewSelected: true })), NOT_YET[why], id)
+  // A standard view is added once, as the Sheet panel's + offers only the
+  // missing ones: TOP on the sheet greys Top, not Left.
+  const sheetWith = at({ views: 3, viewSelected: false, viewKinds: ['front', 'top', 'isometric'] })
+  assert.equal(availability(entry('drawing.view.top'), sheetWith), 'TOP is already on the sheet')
+  assert.equal(availability(entry('drawing.view.isometric'), sheetWith), 'ISOMETRIC is already on the sheet')
+  assert.equal(availability(entry('drawing.view.left'), sheetWith), null)
+  // The runs: the sheet's handlers or the sheet tool, never a copy of them.
+  const app = read('lib', 'commands', 'app.ts')
+  assert.match(app, /DRAWING_MEASURES\.map\(\(\[id, mode\]\) => \[id, \(\) => toggleSheetTool\(\{ kind: 'measure', mode \}\)\]\)/)
+  assert.match(app, /DRAWING_DIMENSIONS\.map\(\(\[id, mode\]\) => \[id, \(\) => toggleSheetTool\(\{ kind: 'dimension', mode \}\)\]\)/)
+  assert.match(app, /`drawing\.export\.\$\{fmt\}`, \(\) => onSheet\(\(h\) => h\.download\(fmt\)\)/)
+  const ws = read('components', 'panels', 'DrawingsWorkspace.tsx')
+  assert.match(ws, /store\.setHandlers\(\{/, 'the workspace registers its handlers')
+  assert.match(ws, /download: \(f\) => void handleDownload\(f\)/, 'Export runs the Download menu\'s handler')
+  assert.match(ws, /onToggleTitleBlock=\{toggleTitleBlock\}/, 'the Title block button and the ribbon share one toggle')
+  assert.match(ws, /store\.setHandlers\(null\)/, 'and withdraws them when it goes')
+})
+
+test('the Annotate menu on the sheet is gone: the ribbon\'s Annotate tab replaces it, and no longer says a new dimension is unavailable', () => {
+  const overlays = read('components', 'panels', 'drawing-overlays.tsx')
+  assert.doesNotMatch(overlays, /AnnotateMenu|adding one by picking edges is not available yet/)
+  const ws = read('components', 'panels', 'DrawingsWorkspace.tsx')
+  assert.doesNotMatch(ws, /onPickDimension/)
 })

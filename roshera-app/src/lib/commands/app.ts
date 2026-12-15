@@ -11,6 +11,11 @@ import { availability, type Context } from '@/lib/commands/core'
 import {
   CATALOG,
   DFM_CHECKS,
+  DRAWING_DIMENSION_EDITS,
+  DRAWING_DIMENSIONS,
+  DRAWING_EXPORTS,
+  DRAWING_MEASURES,
+  DRAWING_VIEWS,
   ELSEWHERE,
   EXPORTS,
   NOT_BUILT,
@@ -55,6 +60,7 @@ import { useDocModeStore } from '@/stores/doc-mode-store'
 import { FRAME_FIT, useSceneStore } from '@/stores/scene-store'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { useThemeStore } from '@/stores/theme-store'
+import { toggleSheetTool, useDrawingSheetStore, type SheetHandlers } from '@/stores/drawing-sheet-store'
 
 type Run = () => void | Promise<unknown>
 
@@ -72,7 +78,21 @@ export function appState(): AppState {
     facesPicked: scene.subElementSelections.filter((s) => s.type === 'face').length,
     toolOpen: useToolStore.getState().id !== null,
     bench: bench.sketchId === null ? null : benchState(),
+    drawing: drawingState(),
   }
+}
+
+/** The open drawing sheet as its commands read it; null when none is open. */
+function drawingState(): AppState['drawing'] {
+  const { sheet, handlers } = useDrawingSheetStore.getState()
+  return sheet && handlers ? { views: sheet.views, viewSelected: sheet.viewSelected, viewKinds: sheet.viewKinds } : null
+}
+
+/** Run one of the open sheet's own handlers (availability has already said
+ *  a sheet is open). */
+function onSheet(run: (h: SheetHandlers) => void): void {
+  const h = useDrawingSheetStore.getState().handlers
+  if (h) run(h)
 }
 
 /** The sketch bench as its commands read it. */
@@ -292,6 +312,24 @@ const RUNS: Record<CommandId, Run> = {
   // workspace's Clearance.
   'inspect.check-contact': () => useDocModeStore.getState().setMode('assembly'),
   ...(Object.fromEntries([...NOT_BUILT, ...ELSEWHERE].map(([id]) => [id, neverRuns])) as Record<(typeof NOT_BUILT)[number][0] | (typeof ELSEWHERE)[number][0], Run>),
+
+  // The Drawing workspace: each runs the open sheet's own handler.
+  ...(Object.fromEntries(DRAWING_VIEWS.map(([kind]) => [`drawing.view.${kind}`, () => onSheet((h) => h.addView(kind))])) as Record<`drawing.view.${(typeof DRAWING_VIEWS)[number][0]}`, Run>),
+  'drawing.view.isometric': () => onSheet((h) => h.addView('isometric')),
+  'drawing.view.hidden-lines': () => onSheet((h) => h.toggleHiddenLines()),
+  'drawing.view.delete': () => onSheet((h) => h.removeSelectedView()),
+  'drawing.sheet.size': () => onSheet((h) => h.openSheetSize()),
+  'drawing.sheet.first-angle': () => onSheet((h) => h.setProjection('first')),
+  'drawing.sheet.third-angle': () => onSheet((h) => h.setProjection('third')),
+  'drawing.sheet.title-block': () => onSheet((h) => h.toggleTitleBlock()),
+  'drawing.revision': () => onSheet((h) => {
+    if (!useDrawingSheetStore.getState().sheet?.titleBlockOpen) h.toggleTitleBlock()
+  }),
+  ...(Object.fromEntries(DRAWING_MEASURES.map(([id, mode]) => [id, () => toggleSheetTool({ kind: 'measure', mode })])) as Record<(typeof DRAWING_MEASURES)[number][0], Run>),
+  ...(Object.fromEntries(DRAWING_DIMENSIONS.map(([id, mode]) => [id, () => toggleSheetTool({ kind: 'dimension', mode })])) as Record<(typeof DRAWING_DIMENSIONS)[number][0], Run>),
+  ...(Object.fromEntries(DRAWING_DIMENSION_EDITS.map(([id, , how]) => [id, () => onSheet((h) => h.hint(how))])) as Record<(typeof DRAWING_DIMENSION_EDITS)[number][0], Run>),
+  'drawing.check': () => onSheet((h) => h.check()),
+  ...(Object.fromEntries(DRAWING_EXPORTS.map(([fmt]) => [`drawing.export.${fmt}`, () => onSheet((h) => h.download(fmt))])) as Record<`drawing.export.${(typeof DRAWING_EXPORTS)[number][0]}`, Run>),
 
   'help.getting-started': () => openGuide(),
   'theme.toggle': () => useThemeStore.getState().toggleTheme(),
