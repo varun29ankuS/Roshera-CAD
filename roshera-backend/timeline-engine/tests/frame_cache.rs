@@ -255,3 +255,62 @@ fn pins_are_one_per_document_and_bounded() {
         "the most recent documents keep theirs"
     );
 }
+
+/// Redo re-certified the part every time (2026-12-14, measured on the
+/// optimised server: 24-29 ms of a 39-45 ms redo on a small part, growing
+/// with the part). A frame keeps the model as it was BEFORE the soundness
+/// check, so every replay of the same steps started uncertified. Once a
+/// caller has certified the replayed model, the frame keeps that certified
+/// copy, and the next replay of the same steps reads it already certified.
+#[test]
+fn a_certified_replay_is_kept_so_the_same_steps_replay_already_certified() {
+    let cache = FrameCache::new(64);
+    let events = vec![box20(1, 1), drill(2, 2, 3.0, 5.0)];
+    let (mut model, _, _) = cache.replay(&events);
+    let ids: Vec<_> = model.solids.iter().map(|(id, _)| id).collect();
+    assert!(!ids.is_empty());
+    assert!(
+        ids.iter().all(|&id| model.cached_soundness(id).is_none()),
+        "a replay starts uncertified"
+    );
+    let _ = model.certify_solids(&ids);
+    assert!(
+        cache.keep_certified(&events, &model),
+        "the certified copy is kept"
+    );
+
+    let (again, _, stats) = cache.replay(&events);
+    assert_eq!(stats.events_reexecuted, 0, "read from the frame");
+    let again_ids: Vec<_> = again.solids.iter().map(|(id, _)| id).collect();
+    assert_eq!(again_ids, ids);
+    assert!(
+        again_ids
+            .iter()
+            .all(|&id| again.cached_soundness(id).is_some()),
+        "the same steps replay already certified"
+    );
+    // Still the same geometry as a full replay.
+    assert_eq!(ModelDigest::of(&again), full(&events).0);
+}
+
+/// Only a model that IS the frame's state, wholly certified, replaces it: a
+/// half-certified model, or one whose solids differ, is refused.
+#[test]
+fn only_a_wholly_certified_model_of_the_same_solids_is_kept() {
+    let cache = FrameCache::new(64);
+    let events = vec![box20(1, 1), drill(2, 2, 3.0, 5.0)];
+    let (model, _, _) = cache.replay(&events);
+    assert!(
+        !cache.keep_certified(&events, &model),
+        "uncertified: refused"
+    );
+
+    let (mut other, _, _) = cache.replay(&events[..1]);
+    let ids: Vec<_> = other.solids.iter().map(|(id, _)| id).collect();
+    let _ = other.certify_solids(&ids);
+    assert!(
+        !cache.keep_certified(&events, &other),
+        "another state's model: refused"
+    );
+    assert!(!cache.keep_certified(&[], &other), "no steps, no frame");
+}

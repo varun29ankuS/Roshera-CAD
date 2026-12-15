@@ -826,6 +826,9 @@ async fn prepare_branch_replay(
     // rather than a person's export meeting a solid nobody verified.
     let rebuilt: Vec<_> = model.solids.iter().map(|(id, _)| id).collect();
     let _ = model.certify_solids(&rebuilt);
+    // Keep the certified rebuild as its frame: the next undo/redo of the
+    // same steps starts certified instead of checking the solids again.
+    let _kept = state.frames.keep_certified(&events, &model);
     let recorder: Arc<dyn OperationRecorder> = state.timeline_recorder.clone();
     model.attach_recorder(Some(recorder));
     Ok(PreparedReplay {

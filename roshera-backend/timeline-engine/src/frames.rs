@@ -457,6 +457,47 @@ impl FrameCache {
         (model, outcome, stats, verdicts)
     }
 
+    /// Keep `model` -- the replay of `events`, certified by the caller -- as
+    /// the slice's last frame, so the next replay of the same steps starts
+    /// from a certified copy instead of checking the solids again.
+    ///
+    /// A frame holds the state as the replay left it, BEFORE any soundness
+    /// check; an undo/redo certifies what it rebuilt (`prepare_branch_replay`),
+    /// so every redo of the same steps re-checked the same solids (2026-12-14:
+    /// 24-29 ms of a 39-45 ms redo on a small part, growing with the part).
+    ///
+    /// Kept only when it is that frame's state, wholly certified: the same
+    /// solids as the stored frame, every one with a cached certificate.
+    /// Otherwise nothing changes and `false` is returned.
+    pub fn keep_certified(&self, events: &[TimelineEvent], model: &BRepModel) -> bool {
+        let overrides = OverrideSet::collect(events);
+        let Some(&key) = Self::keys(events, &overrides).last() else {
+            return false;
+        };
+        let Some(frame) = self.frames.get(&key).map(|f| Arc::clone(f.value())) else {
+            return false;
+        };
+        let ids: Vec<_> = model.solids.iter().map(|(id, _)| id).collect();
+        let stored: Vec<_> = frame.model.solids.iter().map(|(id, _)| id).collect();
+        if ids != stored || ids.iter().any(|&id| model.cached_soundness(id).is_none()) {
+            return false;
+        }
+        self.store(
+            key,
+            Frame {
+                model: copy_model(model),
+                id_remap: frame.id_remap.clone(),
+                assemblies: frame.assemblies.clone(),
+                events_applied: frame.events_applied,
+                events_skipped: frame.events_skipped,
+                first_failure: frame.first_failure.clone(),
+                verdicts: Arc::clone(&frame.verdicts),
+                last_used: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
+            },
+        );
+        true
+    }
+
     fn store(&self, key: [u8; 32], frame: Frame) {
         self.frames.insert(key, Arc::new(frame));
         // Evict least-recently-used frames past the budget. A pinned frame
