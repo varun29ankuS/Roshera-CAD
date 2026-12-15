@@ -16,21 +16,24 @@
    (#2F6FDB) marks focus. Varun 2026-11-13: the mockup's colours, over the
    earlier cream-and-navy drafting paper. */
 :root {
+  /* Ocean & green (Varun 2026-12-15, chosen from the palette options):
+     blue-tinted neutrals, Ocean blue for what is active, the warm amber
+     selection kept. */
   --radius: 0.25rem;
-  --background: oklch(0.973 0.002 106);
-  --foreground: oklch(0.24 0.008 250);
-  --card: oklch(0.988 0.001 106);
-  --card-foreground: oklch(0.24 0.008 250);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.24 0.008 250);
-  --primary: oklch(0.24 0.008 250);
-  --primary-foreground: oklch(0.973 0.002 106);
-  --secondary: oklch(0.94 0.004 106);
-  --secondary-foreground: oklch(0.24 0.008 250);
-  --muted: oklch(0.94 0.004 106);
-  --muted-foreground: oklch(0.49 0.017 250);
-  --accent: oklch(0.925 0.005 106);
-  --accent-foreground: oklch(0.24 0.008 250);
+  --background: #f3f6f9;
+  --foreground: #13202e;
+  --card: #ffffff;
+  --card-foreground: #13202e;
+  --popover: #ffffff;
+  --popover-foreground: #13202e;
+  --primary: #1f78c8;
+  --primary-foreground: #ffffff;
+  --secondary: #e9eff5;
+  --secondary-foreground: #13202e;
+  --muted: #e9eff5;
+  --muted-foreground: #5f6f82;
+  --accent: #e1effc;
+  --accent-foreground: #13202e;
   --destructive: oklch(0.50 0.20 25);
   --destructive-foreground: oklch(0.97 0.012 90);
   /* HAIRLINE, not a pen. This was oklch(0.55 0.08 252) — nearly as dark as body
@@ -62,38 +65,38 @@
   /* Selection needs a wash for list rows, not only a geometry highlight. */
   --cad-selected-wash: oklch(0.78 0.16 75 / 0.18);
 
-  --border: oklch(0.889 0.007 106);
-  --border-strong: oklch(0.62 0.012 250);
-  --input: oklch(0.86 0.007 106);
-  --ring: oklch(0.55 0.17 260);
+  --border: #dde5ee;
+  --border-strong: #8a9bb0;
+  --input: #d3dde8;
+  --ring: #2f8fe0;
   /* Charts stay in the navy/cyan family — no rainbow palettes. */
-  --chart-1: oklch(0.24 0.008 250);
-  --chart-2: oklch(0.55 0.17 260);
-  --chart-3: oklch(0.60 0.12 200);
-  --chart-4: oklch(0.78 0.16 75);
-  --chart-5: oklch(0.50 0.20 25);
-  --sidebar-background: oklch(0.973 0.002 106);
-  --sidebar-foreground: oklch(0.24 0.008 250);
-  --sidebar-primary: oklch(0.24 0.008 250);
-  --sidebar-primary-foreground: oklch(0.973 0.002 106);
-  --sidebar-accent: oklch(0.925 0.005 106);
-  --sidebar-accent-foreground: oklch(0.24 0.008 250);
-  --sidebar-border: oklch(0.889 0.007 106);
-  --sidebar-ring: oklch(0.55 0.17 260);
-  --sidebar: oklch(0.973 0.002 106);
+  --chart-1: #13202e;
+  --chart-2: #2f8fe0;
+  --chart-3: #20a35a;
+  --chart-4: #f29d0b;
+  --chart-5: #e8472e;
+  --sidebar-background: #f3f6f9;
+  --sidebar-foreground: #13202e;
+  --sidebar-primary: #1f78c8;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e1effc;
+  --sidebar-accent-foreground: #13202e;
+  --sidebar-border: #dde5ee;
+  --sidebar-ring: #2f8fe0;
+  --sidebar: #f3f6f9;
 
   /* CAD-specific tokens — a quiet grid, drawn opaque: minor lines about
      -26 and major about -52 under the viewport background, as SolidCraft's
      light grid sits under its own (measured 2026-12-12). */
-  --cad-grid: rgb(210 212 216);
-  --cad-grid-section: rgb(184 187 192);
-  --cad-tick: oklch(0.24 0.008 250 / 0.8);
+  --cad-grid: rgb(206 216 227);
+  --cad-grid-section: rgb(178 192 207);
+  --cad-tick: rgb(19 32 46 / 0.8);
   --cad-selected: oklch(0.78 0.16 75);   /* warm yellow — single accent */
-  --cad-hovered: oklch(0.55 0.17 260);
+  --cad-hovered: #2f8fe0;
   --cad-face-selected: oklch(0.78 0.16 75 / 0.32);
   --cad-edge-selected: oklch(0.78 0.18 95);  /* yellow — saturated enough to read against cream viewport on thin lines */
   --cad-vertex-selected: oklch(0.55 0.20 25);
-  --cad-viewport-bg: oklch(0.947 0.004 248);
+  --cad-viewport-bg: #e8eff6;
 
   /* Blueprint UIs are line-based — shadows nearly invisible. Kept only
      for genuinely floating popovers so they don't fuse with content. */
@@ -109,20 +112,21 @@
    ink, #A1A9B3 secondary text, viewport #2A2D33; the same amber for
    selection. Replaces the navy blueprint. */
 .dark {
-  --background: oklch(0.235 0.008 265);
-  --foreground: oklch(0.93 0.004 250);
-  --card: oklch(0.265 0.009 260);
-  --card-foreground: oklch(0.93 0.004 250);
-  --popover: oklch(0.29 0.01 258);
-  --popover-foreground: oklch(0.93 0.004 250);
-  --primary: oklch(0.93 0.004 250);
-  --primary-foreground: oklch(0.235 0.008 265);
-  --secondary: oklch(0.31 0.01 255);
-  --secondary-foreground: oklch(0.93 0.004 250);
-  --muted: oklch(0.31 0.01 255);
-  --muted-foreground: oklch(0.72 0.016 250);
-  --accent: oklch(0.335 0.011 258);
-  --accent-foreground: oklch(0.93 0.004 250);
+  /* Ocean & green, dark: deep navy ground, Ocean blue for what is active. */
+  --background: #0f1620;
+  --foreground: #e3ecf5;
+  --card: #16202c;
+  --card-foreground: #e3ecf5;
+  --popover: #1a2533;
+  --popover-foreground: #e3ecf5;
+  --primary: #49a6ff;
+  --primary-foreground: #0b1420;
+  --secondary: #1d2938;
+  --secondary-foreground: #e3ecf5;
+  --muted: #1d2938;
+  --muted-foreground: #8aa0b8;
+  --accent: #173352;
+  --accent-foreground: #e3ecf5;
   --destructive: oklch(0.65 0.22 25);
   --destructive-foreground: oklch(0.97 0.012 90);
   /* Same split on the dark ground: a hairline that separates without drawing
@@ -142,39 +146,39 @@
 
   --cad-selected-wash: oklch(0.78 0.16 75 / 0.18);
 
-  --border: oklch(0.34 0.01 260);
-  --border-strong: oklch(0.55 0.012 255);
-  --input: oklch(0.33 0.01 258);
-  --ring: oklch(0.70 0.13 260);
+  --border: #253244;
+  --border-strong: #4b6380;
+  --input: #223044;
+  --ring: #49a6ff;
   /* Charts: neutral white-on-navy; destructive red preserved as the single
      warm accent so error/danger remains visually distinct. */
-  --chart-1: oklch(0.93 0.004 250);
-  --chart-2: oklch(0.70 0.13 260);
-  --chart-3: oklch(0.70 0.10 200);
-  --chart-4: oklch(0.80 0.15 75);
-  --chart-5: oklch(0.65 0.20 25);
-  --sidebar-background: oklch(0.235 0.008 265);
-  --sidebar-foreground: oklch(0.93 0.004 250);
-  --sidebar-primary: oklch(0.93 0.004 250);
-  --sidebar-primary-foreground: oklch(0.235 0.008 265);
-  --sidebar-accent: oklch(0.335 0.011 258);
-  --sidebar-accent-foreground: oklch(0.93 0.004 250);
-  --sidebar-border: oklch(0.34 0.01 260);
-  --sidebar-ring: oklch(0.70 0.13 260);
-  --sidebar: oklch(0.235 0.008 265);
+  --chart-1: #e3ecf5;
+  --chart-2: #49a6ff;
+  --chart-3: #3ccf7e;
+  --chart-4: #ffbf47;
+  --chart-5: #ff7a66;
+  --sidebar-background: #0f1620;
+  --sidebar-foreground: #e3ecf5;
+  --sidebar-primary: #49a6ff;
+  --sidebar-primary-foreground: #0b1420;
+  --sidebar-accent: #173352;
+  --sidebar-accent-foreground: #e3ecf5;
+  --sidebar-border: #253244;
+  --sidebar-ring: #49a6ff;
+  --sidebar: #0f1620;
 
   /* CAD-specific tokens — a quiet grid, drawn opaque: minor lines +13 and
      major +27 over the viewport background (rgb 40 43 48), as SolidCraft's
      dark grid sits over its own (measured 2026-12-12). */
-  --cad-grid: rgb(53 56 61);
-  --cad-grid-section: rgb(67 70 75);
+  --cad-grid: rgb(30 42 56);
+  --cad-grid-section: rgb(44 60 80);
   --cad-tick: oklch(1 0 0 / 0.8);
   --cad-selected: oklch(0.80 0.15 75);
-  --cad-hovered: oklch(0.70 0.13 260);
+  --cad-hovered: #49a6ff;
   --cad-face-selected: oklch(0.80 0.15 75 / 0.30);
   --cad-edge-selected: oklch(0.88 0.18 95);  /* yellow — chroma bumped so it reads against navy viewport on thin lines */
   --cad-vertex-selected: oklch(0.95 0 0);
-  --cad-viewport-bg: oklch(0.29 0.01 260);
+  --cad-viewport-bg: #152030;
 
   /* Blueprint dark mode — shadows essentially absent. The white border
      stroke is what reads as panel edge. */

@@ -39,7 +39,9 @@ const AXIS_COLOR: Record<'x' | 'y' | 'z', string> = {
 // white. Per-axis color is communicated by the axis lines themselves,
 // so the planes don't need to repeat it.
 const PLANE_TINT_LIGHT = '#000000'
-const PLANE_TINT_DARK = '#b8c5d6'
+// Ocean blue on the navy ground (the Ocean & green palette, 2026-12-15):
+// a grey-white tint read as grey wedges across the dark viewport.
+const PLANE_TINT_DARK = '#49a6ff'
 const PLANE_OPACITY_LIGHT = 0.04
 const PLANE_OPACITY_DARK = 0.035
 

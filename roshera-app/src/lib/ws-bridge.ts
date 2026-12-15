@@ -6,7 +6,7 @@
 import { useAgentShowStore } from '@/stores/agent-show-store'
 import { useUserContextStore } from '@/stores/user-context-store'
 import { currentDocument } from '@/lib/document-scope'
-import { DEFAULT_PART_MATERIAL } from '@/lib/part-material'
+import { DEFAULT_PART_MATERIAL, partColour } from '@/lib/part-material'
 import { wsClient, setResyncHook } from './ws-client'
 import { useWSStore } from '@/stores/ws-store'
 import { FRAME_ALL, FRAME_NEW, useSceneStore, type CADObject, type CADMesh, type CADMaterial, type AnalyticalGeometry } from '@/stores/scene-store'
@@ -38,13 +38,6 @@ function convertMesh(mesh: MeshData): CADMesh {
   }
 }
 
-function rgbaToHex(rgba: [number, number, number, number]): string {
-  const r = Math.round(rgba[0] * 255)
-  const g = Math.round(rgba[1] * 255)
-  const b = Math.round(rgba[2] * 255)
-  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
-}
-
 // Default neutral material for objects that ship without one — the
 // agent/MCP build path (revolve, create_*) and the /api/scene/snapshot
 // serialization don't always attach a material, and a missing one must
@@ -56,7 +49,8 @@ const DEFAULT_MATERIAL: CADMaterial = DEFAULT_PART_MATERIAL
 function convertMaterial(mat: MaterialProperties | null | undefined): CADMaterial {
   if (!mat || !mat.diffuse_color) return { ...DEFAULT_MATERIAL }
   return {
-    color: rgbaToHex(mat.diffuse_color),
+    // The server's untouched default is drawn in the app's part colour.
+    color: partColour(mat.diffuse_color),
     metalness: mat.metallic,
     roughness: mat.roughness,
     opacity: mat.diffuse_color[3],
