@@ -13,6 +13,7 @@
  * take. Only when the plane is the nearest thing under the cursor: a part's
  * face in front of it still gets the click (it starts a sketch on the face).
  */
+import { ORIGIN_PLANES, type OriginPlaneId } from '@/lib/origin-planes'
 import { useEffect, useRef, useState } from 'react'
 import { useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import { Html, Line } from '@react-three/drei'
@@ -21,14 +22,7 @@ import * as THREE from 'three'
 import { useToolStore } from '@/stores/tool-store'
 import { commitTool } from '@/lib/tools/tools'
 
-type PlaneId = 'xy' | 'xz' | 'yz'
-
-const PLANES: { id: PlaneId; label: string; color: string; rotation: [number, number, number] }[] = [
-  // planeGeometry lies in its local XY: rotate it onto each origin plane.
-  { id: 'xy', label: 'XY', color: '#3b82f6', rotation: [0, 0, 0] },
-  { id: 'xz', label: 'XZ', color: '#22c55e', rotation: [Math.PI / 2, 0, 0] },
-  { id: 'yz', label: 'YZ', color: '#ef4444', rotation: [0, Math.PI / 2, 0] },
-]
+type PlaneId = OriginPlaneId
 
 /** The squares' size on screen, in pixels. */
 const SIZE_PX = 140
@@ -77,7 +71,7 @@ function Planes() {
 
   return (
     <group ref={group} name="origin-planes">
-      {PLANES.map((p) => {
+      {ORIGIN_PLANES.map((p) => {
         const hot = hover === p.id
         const edge: THREE.Vector3[] = [
           [0, 0],

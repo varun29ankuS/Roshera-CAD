@@ -8,6 +8,7 @@
 import { useBranchStore } from '@/stores/branch-store'
 import { useEffect, useMemo, useState } from 'react'
 import { freshAnchors } from '@/lib/fresh-rows'
+import { useFreshSteps } from '@/stores/fresh-steps-store'
 import { cn } from '@/lib/utils'
 import { chapterIconKey, chapterTitle, groupByPart, inFeatureTree, partLabel, sketchOwners, type Chapter, type TreePart } from '@/lib/chapters-api'
 import { useSceneStore } from '@/stores/scene-store'
@@ -389,6 +390,10 @@ export function ChapterList({
   if (seen.key !== anchorsKey || seen.loaded !== !loading) {
     setSeen({ key: anchorsKey, loaded: !loading, anchors: anchorsNow, fresh: freshAnchors(seen.loaded && !loading ? seen.anchors : null, anchorsNow) })
   }
+  // The viewport flashes the same steps' faces (components/viewport/FreshFlash).
+  useEffect(() => {
+    if (seen.fresh.size > 0) useFreshSteps.getState().flash([...seen.fresh])
+  }, [seen.fresh])
   // Features only: a size edit is history (it stays on the slider), not a
   // row -- the edited feature shows its new size itself.
   const chapters = useMemo(() => all.filter(inFeatureTree), [all])

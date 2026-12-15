@@ -3,6 +3,7 @@ import { useToolStore } from '@/stores/tool-store'
 import { SketchStyleController } from './SketchStyleController'
 import { AgentFacesHighlight } from './AgentFacesHighlight'
 import { FeatureHighlight } from './FeatureHighlight'
+import { FreshFlash } from './FreshFlash'
 import { InSlot } from '@/components/viewport/overlay-slots'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Canvas } from '@react-three/fiber'
@@ -228,6 +229,7 @@ export function CADViewport() {
         <SimView />
         <LensFaceTints />
         <FeatureHighlight />
+        <FreshFlash />
         <AgentFacesHighlight />
       </Canvas>
       {/* The arrows and Home around the view cube. */}
