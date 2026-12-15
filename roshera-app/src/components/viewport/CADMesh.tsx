@@ -15,6 +15,7 @@ import { wsClient } from '@/lib/ws-client'
 import { isRaycastSuppressed } from './orbit-raycast-gate'
 import * as THREE from 'three'
 import { useThree, type ThreeEvent } from '@react-three/fiber'
+import { faceSeams, nearestSeam } from '@/lib/mesh-edges'
 
 const ASM_OBJ_PREFIX = 'asm-comp:'
 
@@ -368,6 +369,15 @@ export const CADMesh = memo(function CADMesh({ object, isSelected, isHovered }: 
     [sketchActive, setHovered, object.id, selectionMode],
   )
 
+  // The viewport's height on screen: an edge's reach is measured in pixels.
+  const viewHeight = useThree((s) => s.size.height)
+  // The part's real edges (where two faces meet), found once per mesh, so
+  // edge picking lights up the edge under the cursor before the click.
+  const seams = useMemo(
+    () => (object.mesh.faceIds ? faceSeams(object.mesh.vertices, object.mesh.indices, object.mesh.faceIds) : null),
+    [object.mesh.vertices, object.mesh.indices, object.mesh.faceIds],
+  )
+
   const handlePointerMove = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
       if (sketchActive) return
@@ -394,13 +404,29 @@ export const CADMesh = memo(function CADMesh({ object, isSelected, isHovered }: 
       // resolves those from the picked point on click.
       const elementIndex =
         subType === 'face' ? resolveFaceId(triangleIndex) : triangleIndex
+      // Edge picking: the real edge nearest the cursor (within about 10 px
+      // on screen), drawn as the edge itself in the hover colour.
+      if (subType === 'edge' && seams) {
+        const local = e.eventObject.worldToLocal(e.point.clone())
+        const cam = e.camera as THREE.PerspectiveCamera & THREE.OrthographicCamera
+        const perPx = cam.isOrthographicCamera
+          ? (cam.top - cam.bottom) / cam.zoom / viewHeight
+          : (2 * cam.position.distanceTo(e.point) * Math.tan((cam.fov * Math.PI) / 360)) / viewHeight
+        const near = nearestSeam(seams, local.toArray(), perPx * 10)
+        setHoveredSubElement(
+          near
+            ? { objectId: object.id, type: 'edge', index: triangleIndex, polyline: Array.from(near.chain) }
+            : { objectId: object.id, type: 'edge', index: triangleIndex },
+        )
+        return
+      }
       setHoveredSubElement({
         objectId: object.id,
         type: subType,
         index: elementIndex,
       })
     },
-    [sketchActive, selectionMode, object.id, object.mesh.faceIds, setHoveredSubElement, resolveFaceId],
+    [sketchActive, selectionMode, object.id, object.mesh.faceIds, setHoveredSubElement, resolveFaceId, seams, viewHeight],
   )
 
   const handlePointerOut = useCallback(() => {
