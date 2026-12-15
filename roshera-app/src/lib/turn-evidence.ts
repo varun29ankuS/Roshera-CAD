@@ -33,7 +33,7 @@ import { isSignInProblem } from './first-run.ts'
  * # The honesty case
  * A turn that built geometry (`isBuildStepLine`: the kernel's own
  * "Created …" echo) but carried no soundness certificate gets a
- * "no certificate shown" mark, can't-say severity. The work happened; the
+ * "not checked" mark, can't-say severity. The work happened; the
  * board holds no proof of it, and the strip must not read as certified.
  */
 
@@ -120,7 +120,7 @@ function evidenceForRun(run: BlackboardLine[], inFlight: boolean): TurnEvidence 
     }
   }
   if (lastBuildLineId !== null && !sawSoundness && !inFlight) {
-    marks.push({ lineId: lastBuildLineId, source: 'uncertified', verdict: 'inconclusive', word: 'no certificate shown' })
+    marks.push({ lineId: lastBuildLineId, source: 'uncertified', verdict: 'inconclusive', word: 'not checked' })
   }
   let verdict: LineVerdict | null = null
   for (const m of marks) {

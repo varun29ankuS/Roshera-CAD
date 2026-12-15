@@ -133,12 +133,10 @@ function dimensionEchoMessage(proto: ProtocolCADObject): string | null {
   const dz = bbox.max[2] - bbox.min[2]
   const dims = `${fmtNum(dx)} × ${fmtNum(dy)} × ${fmtNum(dz)} mm`
   const vol = props?.volume
-  const triCount = Math.floor(proto.mesh.indices.length / 3)
   const parts = [`Created **${proto.name}** — ${dims}`]
   if (typeof vol === 'number' && Number.isFinite(vol) && vol > 0) {
     parts.push(`volume ${fmtNum(vol)} mm³`)
   }
-  parts.push(`${triCount} tris`)
   return parts.join(' · ')
 }
 

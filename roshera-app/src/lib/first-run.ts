@@ -32,7 +32,7 @@ export const GUIDE_STEPS: readonly GuideStep[] = [
   {
     title: 'Read the verdict',
     body: 'Every step the agent takes is checked by the kernel. ✓ means the part is sound; ✗ names what failed and where. Nothing is claimed unchecked.',
-    where: 'The "Kernel evidence" row at the end of each agent turn',
+    where: 'The "Check" row at the end of each agent turn',
   },
   {
     title: 'Get the drawing',

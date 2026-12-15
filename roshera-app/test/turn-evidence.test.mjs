@@ -83,7 +83,7 @@ test('an unsound certificate is a cross', () => {
 test('geometry built with no soundness certificate on the board says so', () => {
   const lines = [ask('bore it'), echo('bore 1/4'), echo('bore 2/4'), agent('Done, four bores.')]
   const [turn] = turnEvidence(lines)
-  assert.deepEqual(words(turn), ['inconclusive:no certificate shown'])
+  assert.deepEqual(words(turn), ['inconclusive:not checked'])
   assert.equal(turn.verdict, 'inconclusive')
 })
 
@@ -92,7 +92,7 @@ test('a turn still streaming is not yet called uncertified; its real marks show 
   const lines = [ask('bores'), echo('bore 1/4'), echo('bore 2/4'), reply]
   assert.equal(evidenceByLastLine(lines, reply.id).size, 0)
   const settled = evidenceByLastLine(lines, null).get(reply.id)
-  assert.deepEqual(words(settled), ['inconclusive:no certificate shown'])
+  assert.deepEqual(words(settled), ['inconclusive:not checked'])
   // A certificate that already arrived mid-turn is shown at once.
   const withCert = [...lines.slice(0, 3), agent(fence('soundness', sound(true))), reply]
   assert.deepEqual(words(evidenceByLastLine(withCert, reply.id).get(reply.id)), ['pass:sound'])
@@ -101,7 +101,7 @@ test('a turn still streaming is not yet called uncertified; its real marks show 
 test('a DFM pass alone does not certify built geometry', () => {
   const lines = [ask('x'), echo('box 1'), agent(fence('dfm', dfmRule('pass')))]
   const [turn] = turnEvidence(lines)
-  assert.deepEqual(words(turn), ['pass:DFM pass', 'inconclusive:no certificate shown'])
+  assert.deepEqual(words(turn), ['pass:DFM pass', 'inconclusive:not checked'])
 })
 
 test('a WS-level "Server refused:" line is a refusal mark', () => {

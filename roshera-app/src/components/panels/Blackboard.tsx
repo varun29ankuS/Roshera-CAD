@@ -836,7 +836,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
                     checked geometry ends in the kernel's answer. */}
                 <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 border-l-2 border-l-emerald-500/70 pl-2">
                   <ShieldCheck size={11} className="shrink-0" aria-hidden />
-                  <span>Kernel evidence</span>
+                  <span>Check</span>
                   <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
                     <Check size={10} /> sound
                   </span>

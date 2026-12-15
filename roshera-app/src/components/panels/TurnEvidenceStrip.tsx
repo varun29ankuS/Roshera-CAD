@@ -10,7 +10,7 @@ import type { EvidenceMark, TurnEvidence } from '@/lib/turn-evidence'
  * evidence or built geometry (`lib/turn-evidence.ts`): the kernel's answer
  * to the turn, readable without reading the turn.
  *
- *   ─ Kernel evidence  ✓ sound  ✗ GD&T out of spec  ⊘ refused
+ *   ─ Check  ✓ sound  ✗ GD&T out of spec  ⊘ refused
  *
  * One glyph + word per verdict-carrying card, in the order written, in the
  * same emerald / red / amber vocabulary `cards/card-chrome.tsx`'s `Claim`
@@ -83,7 +83,7 @@ export function TurnEvidenceStrip({ evidence }: { evidence: TurnEvidence }) {
   return (
     <div
       role="group"
-      aria-label={`Kernel evidence for this turn, ${VERDICT_WORD[evidence.verdict]}: ${summary}`}
+      aria-label={`Check for this turn, ${VERDICT_WORD[evidence.verdict]}: ${summary}`}
       className={cn(
         'ml-9 mr-3 mb-1.5 mt-0.5 flex flex-wrap items-center gap-x-1 gap-y-1 border-l-2 pl-2 text-[11px]',
         RULE[evidence.verdict],
@@ -91,7 +91,7 @@ export function TurnEvidenceStrip({ evidence }: { evidence: TurnEvidence }) {
     >
       <span className="mr-1 inline-flex shrink-0 items-center gap-1 text-muted-foreground">
         <ShieldCheck size={11} className="shrink-0" aria-hidden />
-        Kernel evidence
+        Check
       </span>
       {evidence.marks.map((m, i) => (
         <Mark key={`${m.lineId}-${i}`} mark={m} />

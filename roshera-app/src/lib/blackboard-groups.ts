@@ -34,11 +34,13 @@ import type { BlackboardLine } from '@/stores/blackboard-store'
  * for the row being readable.
  */
 
-/** `Created **bore 1/4** — 18 × 18 × 20 mm · 792 tris` (ws-bridge echo). */
-const DIMENSION_ECHO = /^Created \*\*[^*]+\*\*.*·\s*\d+\s*tris\s*$/
+/** `Created **bore 1/4** — 18 × 18 × 20 mm` (ws-bridge echo; `· volume
+ *  …` may follow, and a line saved before 2026-12-15 ends `· 792 tris`). */
+const DIMENSION_ECHO = /^Created \*\*[^*]+\*\* — [\d.,]+ × [\d.,]+ × [\d.,]+ mm(?:\s*·.*)?\s*$/
 
-/** `Created cube (8 verts, 12 tris, 3 ms).` (ToolBar direct-create echo). */
-const TOOLBAR_ECHO = /^Created \S+ \(\d+ verts, \d+ tris, [\d.]+ ms\)\.\s*$/
+/** `Created cube.` (direct-create echo; a line saved before 2026-12-15 reads
+ *  `Created cube (8 verts, 12 tris, 3 ms).`). */
+const TOOLBAR_ECHO = /^Created \S+(?: \(\d+ verts, \d+ tris, [\d.]+ ms\))?\.\s*$/
 
 export function isBuildStepLine(line: BlackboardLine): boolean {
   if (line.author === 'user') return false
@@ -77,7 +79,9 @@ const CREATED_NAME_RE = /^Created\s+\*\*(.+?)\*\*/
  *  (minus the markdown bold marks) — never truncated or reworded. */
 export function buildStepOpName(line: BlackboardLine): string {
   const match = CREATED_NAME_RE.exec(line.text)
-  return (match ? match[1] : line.text.replace(/^Created\s+/, '')).trim()
+  // A direct-create line names its shape; a saved one also carried render
+  // statistics in brackets, which are not part of the name.
+  return (match ? match[1] : line.text.replace(/^Created\s+/, '').replace(/\s*\(.*\)\s*\.?\s*$|\.\s*$/, '')).trim()
 }
 
 /** Strip a trailing per-instance counter so repeats of the same operation
@@ -108,7 +112,9 @@ export function groupBuildStepsByName(lines: BlackboardLine[]): BuildStepSegment
   for (const line of lines) {
     const normalized = normalizeBuildStepName(buildStepOpName(line))
     const last = segments[segments.length - 1]
-    if (last && last.name === normalized) {
+    // One step name whatever its case ("Cylinder" from one echo, "cylinder"
+    // from another); the first spelling is the one shown.
+    if (last && last.name.toLowerCase() === normalized.toLowerCase()) {
       last.count += 1
       last.lines.push(line)
     } else {

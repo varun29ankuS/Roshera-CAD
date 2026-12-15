@@ -64,10 +64,9 @@ export async function sendDirectGeometry(
       throw new Error(data?.error || 'malformed response')
     }
 
-    const stats = data.stats
-      ? ` (${data.stats.vertex_count} verts, ${data.stats.triangle_count} tris, ${data.stats.tessellation_ms} ms)`
-      : ''
-    addLine(`Created ${shapeType}${stats}.`, 'system')
+    // What was made, in a person's words -- not render statistics (the
+    // Blackboard read "box (24 verts, 12 tris, 0 ms)").
+    addLine(`Created ${shapeType}.`, 'system')
   } catch (err) {
     // A refused create is said so -- never re-asked of a language model,
     // which would answer something the person did not ask for.
@@ -119,10 +118,7 @@ export async function sendDirectBoolean(
       throw new Error(data?.error || 'malformed response')
     }
 
-    const stats = data.stats
-      ? ` (${data.stats.vertex_count} verts, ${data.stats.triangle_count} tris, ${data.stats.tessellation_ms} ms)`
-      : ''
-    addLine(`${opLabel} complete${stats}.`, 'system')
+    addLine(`${opLabel} complete.`, 'system')
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     addLine(`${opLabel} failed: ${msg}`, 'system')
