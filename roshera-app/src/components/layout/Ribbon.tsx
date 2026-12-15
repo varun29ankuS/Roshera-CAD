@@ -82,14 +82,16 @@ const ToolButton = memo(function ToolButton({
       className={cn(
         'cad-focus rounded-md leading-tight transition-colors',
         small
-          ? 'flex h-5 items-center gap-1.5 px-1.5 text-[11.5px]'
+          ? 'flex h-6 items-center gap-1.5 px-1.5 text-[11.5px]'
           : 'flex min-w-14 flex-col items-center gap-[3px] px-1.5 pb-1 pt-[5px] text-[11.5px]',
         pressed ? 'bg-accent text-foreground shadow-[inset_0_0_0_1px_var(--border)]' : 'text-foreground/80 hover:bg-accent/60',
         id === 'sketch.finish' && reason === null && 'text-emerald-700 dark:text-emerald-300',
         reason !== null && 'opacity-45',
       )}
     >
-      <CommandIcon id={id} size={small ? 16 : 24} />
+      {/* Large 30 px, small 20 px (Varun 2026-12-15: "tool icons are a bit too
+          small... increase size by 20% at least"). */}
+      <CommandIcon id={id} size={small ? 20 : 30} />
       <span className={cn('whitespace-nowrap', !small && 'text-center')}>{buttonLabel(id)}</span>
     </button>
   )
@@ -141,12 +143,12 @@ function GroupMenuItems({ group }: { group: RibbonGroup }) {
                   title={`${entry.label}${key ? ` (${key})` : ''}${reason ? `\n${reason}` : ''}`}
                   onClick={() => void runCommand(id)}
                   className={cn(
-                    // The menu's own rule shrinks any icon to 16 px; a tile's is 28.
-                    'flex h-[72px] w-[104px] flex-col items-center justify-center gap-1 px-1 text-center text-[11px] leading-tight whitespace-normal [&_svg]:size-7!',
+                    // The menu's own rule shrinks any icon to 16 px; a tile's is 34.
+                    'flex h-[78px] w-[108px] flex-col items-center justify-center gap-1 px-1 text-center text-[11px] leading-tight whitespace-normal [&_svg]:size-[34px]!',
                     reason !== null && 'opacity-50',
                   )}
                 >
-                  <CommandIcon id={id} size={28} />
+                  <CommandIcon id={id} size={34} />
                   <span className="line-clamp-2">{entry.label}</span>
                 </DropdownMenuItem>
               )
@@ -190,7 +192,7 @@ export function Ribbon() {
           </button>
         ))}
       </div>
-      <div role="tabpanel" aria-label={tab.label} className="flex h-[86px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
+      <div role="tabpanel" aria-label={tab.label} className="flex h-[98px] items-stretch overflow-x-auto px-2 pb-1 [scrollbar-width:none]">
         {tab.groups.map((g) => {
           // The Exit group (Finish, Cancel) keeps its place at the right.
           const exit = g.label === 'Exit'
@@ -200,7 +202,7 @@ export function Ribbon() {
             <section
               key={g.label}
               aria-label={g.label}
-              className={cn('flex shrink-0 flex-col items-center border-border px-1.5', exit ? 'ml-auto border-l' : 'border-r')}
+              className={cn('flex shrink-0 flex-col items-center border-border px-1', exit ? 'ml-auto border-l' : 'border-r')}
             >
               <div className="flex flex-1 items-start gap-0.5 pt-1">
                 {(() => {
