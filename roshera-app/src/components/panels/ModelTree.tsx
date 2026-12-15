@@ -4,7 +4,6 @@ import {
   EyeOff,
   Trash2,
   Pencil,
-  Plus,
   FileText,
 } from '@/components/ui/icons'
 import {
@@ -21,6 +20,7 @@ import { sketchApi } from '@/lib/sketch-api'
 import { sequenceOfSketchId } from '@/lib/finished-sketches'
 import { deleteFeature } from '@/lib/feature-edit'
 import { HISTORY_CHANGED_EVENT } from '@/lib/history'
+import { OriginGroup } from '@/components/panels/OriginGroup'
 import { useSketchBench } from '@/stores/sketch-bench-store'
 import { createPartDrawing } from '@/lib/drawings-api'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -121,244 +121,6 @@ function datumsToNodes(datums: DatumDto[]): TreeNode[] {
       children,
     },
   ]
-}
-
-// ─── Name rendering: protect the characters that actually identify a row ───
-
-/**
- * Longest prefix `name` shares with any sibling, backed off to the last `_`
- * boundary so the remainder is a whole token.
- *
- * The backoff is the load-bearing part. A raw longest-shared-prefix returns
- * the ENTIRE name whenever one name is a proper prefix of a sibling —
- * `valve_pocket_cutter_L` against `valve_pocket_cutter_L2` shares all 21
- * characters — which would leave nothing to protect and render the row
- * exactly as before, still indistinguishable from `..._R`. Backing off to the
- * boundary yields tails of `L` / `L2` / `R` / `R2`, which is the whole point.
- *
- * Returns '' when the name shares nothing worth compressing.
- */
-function sharedPrefix(name: string, siblings: readonly string[]): string {
-  let longest = 0
-  for (const other of siblings) {
-    if (other === name) continue
-    const stop = Math.min(name.length, other.length)
-    let i = 0
-    while (i < stop && name[i] === other[i]) i++
-    if (i > longest) longest = i
-  }
-  if (longest === 0) return ''
-  // Back off to the last separator at or before the shared run.
-  const cut = name.lastIndexOf('_', longest - 1)
-  return cut <= 0 ? '' : name.slice(0, cut + 1)
-}
-
-// Under this many characters a split costs more attention than it saves.
-const MIN_COMPRESSIBLE_PREFIX = 4
-
-/**
- * A tree row's name, with the shared head dimmed and clipped and the
- * discriminating tail protected from truncation.
- *
- * `text-overflow: ellipsis` is tail-biased, but in generated CAD names the
- * entropy lives in the tail — six parts whose names differ only in `_v2` /
- * `_L2` / `_R2` collapsed into two visible strings, because the renderer spent
- * its 145px preserving the redundant head and deleting the variant marker.
- * Flex does the budgeting: the head is `truncate min-w-0` and absorbs the cut,
- * the tail is `shrink-0` and never clips. No measurement, no font metrics, no
- * knowledge of the rail's width.
- */
-function NameCell({ name, siblings }: { name: string; siblings: readonly string[] }) {
-  const prefix = sharedPrefix(name, siblings)
-  const rest = name.slice(prefix.length)
-
-  if (prefix.length < MIN_COMPRESSIBLE_PREFIX) {
-    return (
-      <span className="truncate flex-1" title={name}>
-        {name}
-      </span>
-    )
-  }
-
-  return (
-    <span className="flex min-w-0 flex-1 items-baseline overflow-hidden" title={name}>
-      <span className="truncate min-w-0 text-muted-foreground/60">{prefix}</span>
-      <span className="shrink-0 whitespace-nowrap">{rest}</span>
-    </span>
-  )
-}
-
-// ─── Tree row (terminal lineage style) ──────────────────────────────
-
-function TreeItem({
-  node,
-  siblings,
-  isLast,
-  ancestorIsLast,
-  selectedIds,
-  onSelect,
-  onToggleVisibility,
-  onToggleLock,
-  onContextMenu,
-  onAdd,
-}: {
-  node: TreeNode
-  // Names of every node at this level, this one included — the comparison set
-  // that decides which characters are redundant.
-  siblings: readonly string[]
-  isLast: boolean
-  ancestorIsLast: boolean[] // one entry per ancestor depth: true = ancestor was last sibling
-  selectedIds: Set<string>
-  onSelect: (id: string, additive: boolean) => void
-  onToggleVisibility: (id: string) => void
-  onToggleLock: (id: string) => void
-  onContextMenu: (e: React.MouseEvent, node: TreeNode) => void
-  /**
-   * If supplied, render a "+" affordance on the row (hover-revealed).
-   * Currently used only for the datum group row to open the
-   * CreateDatumDialog. Returning `null` from the parent keeps the
-   * affordance off for every other row without adding props.
-   */
-  onAdd?: (node: TreeNode) => void
-}) {
-  // Datums are furniture: seven rows of Origin/planes/axes ahead of any
-  // content the reader came for. They collapse by default and expand on
-  // click; every other row keeps its previous behaviour.
-  const [expanded, setExpanded] = useState(node.id !== 'datum:group')
-  const isSelected = selectedIds.has(node.id)
-  const hasChildren = !!node.children && node.children.length > 0
-
-  // Build lineage prefix: │ for ancestors with more siblings, spaces otherwise.
-  const lineagePrefix = ancestorIsLast.map((last) => (last ? ' ' : '│  ')).join('')
-
-  // Branch char + arm char (the latter doubles as the expand/collapse affordance).
-  const branchChar = isLast ? '└' : '├'
-  let armChar: string
-  if (hasChildren) {
-    armChar = expanded ? '▾' : '▸'
-  } else {
-    armChar = '─'
-  }
-
-  const visible = node.visible !== false
-  const locked = !!node.locked
-
-  return (
-    <div>
-      <div
-        className={cn(
-          'flex items-center cursor-pointer select-none transition-colors group font-mono text-[13px] leading-snug',
-          isSelected
-            ? 'bg-primary/15 text-primary'
-            : 'text-foreground/70 hover:bg-accent/50 hover:text-foreground',
-        )}
-        onClick={(e) => onSelect(node.id, e.shiftKey || e.ctrlKey || e.metaKey)}
-        onContextMenu={(e) => onContextMenu(e, node)}
-      >
-        {/* Lineage (ancestor connectors) — non-interactive */}
-        {lineagePrefix.length > 0 && (
-          <span className="whitespace-pre text-muted-foreground/50 shrink-0">
-            {lineagePrefix}
-          </span>
-        )}
-
-        {/* Branch + arm — arm is the expand/collapse click target */}
-        <span className="whitespace-pre shrink-0">
-          <span className="text-muted-foreground/50">{branchChar}</span>
-          {hasChildren ? (
-            <button
-              onClick={(e) => {
-                e.stopPropagation()
-                setExpanded(!expanded)
-              }}
-              className="cad-focus hit-24 text-foreground/70 hover:text-foreground transition-colors"
-              aria-label={expanded ? 'Collapse' : 'Expand'}
-              aria-expanded={expanded}
-            >
-              {armChar}
-            </button>
-          ) : (
-            <span className="text-muted-foreground/50">{armChar}</span>
-          )}
-          <span className="text-muted-foreground/50"> </span>
-        </span>
-
-        {/* Type symbol */}
-        <span className="shrink-0 text-muted-foreground/80 mr-1">{node.symbol}</span>
-
-        {/* Name — shared head dimmed and clipped, identifying tail protected */}
-        <NameCell name={node.name} siblings={siblings} />
-
-        {/* Visibility / lock — hover-revealed unicode */}
-        <div className="flex items-center gap-1 px-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-          {onAdd && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation()
-                onAdd(node)
-              }}
-              className="cad-focus hit-24 text-foreground/60 hover:text-foreground transition-colors w-3 flex items-center justify-center"
-              aria-label="Add"
-              title="New datum"
-            >
-              <Plus size={11} />
-            </button>
-          )}
-          <button
-            onClick={(e) => {
-              e.stopPropagation()
-              onToggleVisibility(node.id)
-            }}
-            // Hidden rows render the indicator in orange so the user
-            // can scan the tree and immediately spot what's been
-            // toggled off, instead of relying on the dim ○/● shape
-            // alone (which is easy to miss against muted text).
-            className={cn(
-              'transition-colors w-3 text-center',
-              visible
-                ? 'text-foreground/60 hover:text-foreground'
-                : 'text-orange-500 hover:text-orange-400',
-            )}
-            aria-label={visible ? 'Hide' : 'Show'}
-            title={visible ? 'Hide' : 'Show'}
-          >
-            {visible ? '●' : '○'}
-          </button>
-          <button
-            onClick={(e) => {
-              e.stopPropagation()
-              onToggleLock(node.id)
-            }}
-            className="cad-focus hit-24 text-foreground/60 hover:text-foreground transition-colors w-3 text-center"
-            aria-label={locked ? 'Unlock' : 'Lock'}
-            title={locked ? 'Unlock' : 'Lock'}
-          >
-            {locked ? '■' : '□'}
-          </button>
-        </div>
-      </div>
-
-      {hasChildren && expanded && (
-        <div>
-          {node.children!.map((child, idx) => (
-            <TreeItem
-              key={child.id}
-              node={child}
-              siblings={node.children!.map((c) => c.name)}
-              isLast={idx === node.children!.length - 1}
-              ancestorIsLast={[...ancestorIsLast, isLast]}
-              selectedIds={selectedIds}
-              onSelect={onSelect}
-              onToggleVisibility={onToggleVisibility}
-              onToggleLock={onToggleLock}
-              onContextMenu={onContextMenu}
-              onAdd={onAdd}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  )
 }
 
 // ─── Convert backend hierarchy to tree nodes ────────────────────────
@@ -564,24 +326,6 @@ export function ModelTree({
     [datums, objects, updateObject, serverSketches, toggleSketchVisibility],
   )
 
-  const handleToggleLock = useCallback(
-    (id: string) => {
-      const obj = objects.get(id)
-      if (obj) updateObject(id, { locked: !obj.locked })
-    },
-    [objects, updateObject],
-  )
-
-  // Hover-revealed "+" affordance routes to the create-datum dialog when
-  // it's the datum group; no-op otherwise (currently only the datum
-  // group passes `onAdd`, but the type accepts any node so future
-  // group rows can wire their own creation flows).
-  const handleAdd = useCallback((node: TreeNode) => {
-    if (node.id === 'datum:group') {
-      setCreateDatumOpen(true)
-    }
-  }, [])
-
   return (
     <div className="flex min-h-0 flex-col">
       {/* Consolidated header chip.
@@ -654,21 +398,17 @@ export function ModelTree({
                 list them; then assemblies; then each part with the
                 features that built it (one tree -- Varun 2026-11-14);
                 then sketches that belong to no part. */}
-            {datumNodes.map((node: TreeNode, idx: number) => (
-              <TreeItem
-                key={node.id}
-                node={node}
-                siblings={datumNodes.map((n: TreeNode) => n.name)}
-                isLast={idx === datumNodes.length - 1}
-                ancestorIsLast={[]}
-                selectedIds={selectedIds}
-                onSelect={selectObject}
-                onToggleVisibility={handleToggleVisibility}
-                onToggleLock={handleToggleLock}
-                onContextMenu={handleNodeContextMenu}
-                onAdd={node.id === 'datum:group' ? handleAdd : undefined}
-              />
-            ))}
+            <OriginGroup
+              datums={datums}
+              selectedIds={selectedIds}
+              onSelect={selectObject}
+              onToggleVisibility={handleToggleVisibility}
+              onAdd={() => setCreateDatumOpen(true)}
+              onContextMenu={(e, d) => {
+                const node = datumNodes[0]?.children?.find((n) => n.id === `datum:${d.id}`)
+                if (node) handleNodeContextMenu(e, node)
+              }}
+            />
             {assemblyTree.roots.length > 0 && (
               <AssemblyBrowser
                 roots={assemblyTree.roots}
