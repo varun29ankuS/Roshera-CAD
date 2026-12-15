@@ -5,7 +5,8 @@
  * toolbar itself, the result of the tool shown, even weight -- and drawn here
  * in our own language, not copied:
  *
- *  - blue: the sketch geometry the tool draws or works on;
+ *  - green: the sketch geometry the tool draws or works on (the Ocean & green
+ *    palette, Varun 2026-12-15);
  *  - dark dots: sketch points;
  *  - amber: what the tool adds or changes (a constraint's mark, the new
  *    fillet, the offset copy);
@@ -16,12 +17,12 @@
  * imports, so the app and the review sheet draw the very same icons.
  */
 
-const G = '#2563eb' // geometry
-const F = 'rgba(37,99,235,0.16)' // a closed shape's fill
+const G = '#20a35a' // geometry
+const F = 'rgba(32,163,90,0.16)' // a closed shape's fill
 const P = 'currentColor' // points: the text colour, so they show on light and dark
-const A = '#d97706' // what the tool adds or changes
-const X = '#94a3b8' // construction
-const R = '#dc2626' // removed
+const A = '#f29d0b' // what the tool adds or changes
+const X = '#8fa3b8' // construction
+const R = '#e8472e' // removed
 
 // Bold and big (Varun 2026-12-14: "circle should look like circle, arc
 // should look like arc ... right now they are not visible"): heavy strokes,

@@ -25,15 +25,15 @@ import { WORKSPACE_GLYPHS } from './workspace-glyphs.ts'
 // ── The solid kit ────────────────────────────────────────────────────────
 
 const GREY = '#64748b'
-const GREEN = '#15803d'
-const NAVY = '#1e3a8a' // a hole's mouth
+const GREEN = '#1a8a4c'
+const NAVY = '#0d4a85' // a hole's mouth
 const DEEP = '#0f1f4d' // looking down a hole
 const PLANE = 'rgba(245,158,11,0.32)' // a new datum plane
 const REF = 'rgba(100,116,139,0.10)' // a reference plane
 const dash = 'stroke-dasharray="1.6 1.2"'
 const dashdot = 'stroke-dasharray="3.6 1.4 1 1.4"'
-const GREEN_PAL: Palette = { top: '#bbf7d0', front: '#4ade80', right: '#16a34a', edge: '#14532d' }
-const GREY_PAL: Palette = { top: '#e2e8f0', front: '#cbd5e1', right: '#94a3b8', edge: '#475569' }
+const GREEN_PAL: Palette = { top: '#bbf7d0', front: '#4ade80', right: '#20a35a', edge: '#14532d' }
+const GREY_PAL: Palette = { top: '#e2e8f0', front: '#cbd5e1', right: '#8fa3b8', edge: '#475569' }
 
 const id = (key: string, n: string) => `${key.replace(/\./g, '-')}-${n}`
 const add = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -135,7 +135,7 @@ const plusBadge = `<circle cx="18.6" cy="18.6" r="4.4" fill="${AMBER.right}" str
 /** A red cross badge: the tool removes one. */
 const crossBadge = `<circle cx="18.6" cy="18.6" r="4.4" fill="${RED.right}" stroke="#fff" stroke-width="0.9"/><path d="M16.8 16.8 L20.4 20.4 M20.4 16.8 L16.8 20.4" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>`
 /** A tick badge: the tool checks. */
-const tickBadge = `<circle cx="18.6" cy="18.6" r="4.4" fill="#16a34a" stroke="#fff" stroke-width="0.9"/><path d="M16.4 18.8 L18 20.4 L21 17" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`
+const tickBadge = `<circle cx="18.6" cy="18.6" r="4.4" fill="#20a35a" stroke="#fff" stroke-width="0.9"/><path d="M16.4 18.8 L18 20.4 L21 17" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`
 /** A magnifier over the lower right. */
 const lens = `<circle cx="16" cy="15.5" r="4.6" fill="rgba(255,255,255,0.55)" stroke="${DARK}" stroke-width="1.8"/><path d="M19.4 19 L22.6 22.2" stroke="${DARK}" stroke-width="2.4" stroke-linecap="round"/>`
 /** A flat arrowhead at screen point (x, y), pointing at angle `a` (radians). */
@@ -149,16 +149,16 @@ function turn(cx: number, cy: number, z: number, r: number, c: string = AMBER.ri
   return line3(ps, c, 1.5) + head(x2, y2, Math.atan2(y2 - y1, x2 - x1), c)
 }
 /** A sketch plane (green), as New sketch draws it. */
-const sketchPlane = (z = 2) => face(quad([0, 0, z], [14, 0, 0], [0, 14, 0]), 'rgba(22,163,74,0.14)', GREEN, 1)
+const sketchPlane = (z = 2) => face(quad([0, 0, z], [14, 0, 0], [0, 14, 0]), 'rgba(32,163,90,0.14)', GREEN, 1)
 
 // ── The flat kit (the sketch tab's language) ─────────────────────────────
 
-const G = '#2563eb' // geometry
-const FILL = 'rgba(37,99,235,0.16)'
+const G = '#2f8fe0' // geometry
+const FILL = 'rgba(47,143,224,0.16)'
 const PT = 'currentColor'
-const A = '#d97706'
-const X = '#94a3b8'
-const R = '#dc2626'
+const A = '#f29d0b'
+const X = '#8fa3b8'
+const R = '#e8472e'
 const W = 2.6
 const ln = (x1: number, y1: number, x2: number, y2: number, c = G, extra = '', w = W) =>
   `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${c}" stroke-width="${w}" stroke-linecap="round" ${extra}/>`
@@ -315,7 +315,7 @@ export const TOOL_GLYPHS = {
     return ghostBox([0.5, 0.5, 0.5], 11, 11, 11) + line3([[-1.5, 0.5, 1.5], [4, 0.5, 1.5]], GREEN, 2.6) + line3([[8, 0.5, 10.5], [13.5, 0.5, 10.5]], GREEN, 2.6) + line3(b, AMBER.right, 2.4) + dot3(c[0], DARK, 1.6) + dot3(c[3], DARK, 1.6)
   })(),
   'sketch3d.point':
-    ghostBox([0.5, 0.5, 0.5], 11, 11, 11) + line3([[6, 6, 6], [11, 6, 6]], '#dc2626', 1.3) + line3([[6, 6, 6], [6, 11, 6]], '#16a34a', 1.3) + line3([[6, 6, 6], [6, 6, 11]], '#2563eb', 1.3) + dot3([6, 6, 6], AMBER.right, 2.6, '#fff'),
+    ghostBox([0.5, 0.5, 0.5], 11, 11, 11) + line3([[6, 6, 6], [11, 6, 6]], '#e8472e', 1.3) + line3([[6, 6, 6], [6, 11, 6]], '#20a35a', 1.3) + line3([[6, 6, 6], [6, 6, 11]], '#2f8fe0', 1.3) + dot3([6, 6, 6], AMBER.right, 2.6, '#fff'),
 
   // ── Solid › Create ──────────────────────────────────────────────────────
   'model.revolve':
@@ -329,7 +329,7 @@ export const TOOL_GLYPHS = {
       box([0.5, 0.5, 0.5], 11, 11, 8) +
       `<defs><clipPath id="${clip}"><ellipse cx="${f(mx)}" cy="${f(my)}" rx="4.3" ry="${f(4.3 * 0.577)}"/></clipPath></defs>` +
       mouth +
-      `<g clip-path="url(#${clip})">${disc(cx, cy, z - 2.6, 4.3, '#3a64c9', NAVY)}${disc(cx, cy, z - 2.6, 2.2, DEEP, NAVY)}</g>` +
+      `<g clip-path="url(#${clip})">${disc(cx, cy, z - 2.6, 4.3, '#1f6fc0', NAVY)}${disc(cx, cy, z - 2.6, 2.2, DEEP, NAVY)}</g>` +
       `<ellipse cx="${f(mx)}" cy="${f(my)}" rx="4.3" ry="${f(4.3 * 0.577)}" fill="none" stroke="${AMBER.right}" stroke-width="1.4"/>`
     )
   })(),
@@ -476,7 +476,7 @@ export const TOOL_GLYPHS = {
   'manage.parameters':
     ln(3, 18, 3, 10, PT, '', 1.6) + ln(21, 18, 21, 10, PT, '', 1.6) + ln(4, 14, 20, 14, PT, '', 1.8) + head(4, 14, Math.PI, PT, 3.6) + head(20, 14, 0, PT, 3.6) +
     rc(6.5, 3, 11, 7, A, '#fff7e6', 1.8) + ln(9, 6.5, 15, 6.5, A, '', 1.6),
-  'manage.config-table': table(2.5, 3.5, 19, 17, 4, 3) + pa('M8.5 12.5 l1.6 1.6 l3 -3', '#16a34a', '', 1.8) + pa('M15 17.5 l1.6 1.6 l3 -3', '#16a34a', '', 1.8),
+  'manage.config-table': table(2.5, 3.5, 19, 17, 4, 3) + pa('M8.5 12.5 l1.6 1.6 l3 -3', '#20a35a', '', 1.8) + pa('M15 17.5 l1.6 1.6 l3 -3', '#20a35a', '', 1.8),
   'manage.configure':
     [6, 12, 18].map((y, i) => ln(3, y, 21, y, X, '', 2) + rg([8, 15, 11][i], y, 2.6, A, '#fff7e6', 2)).join(''),
 
@@ -683,7 +683,7 @@ export const TOOL_GLYPHS = {
   // ── Inspect ─────────────────────────────────────────────────────────────
   'annotate.note': box([0.5, 2, 0.5], 8, 8, 7) + line3([[8.5, 2, 7.5], [11, 0, 11]], DARK, 1.1) + dot3([8.5, 2, 7.5], DARK, 1.2) + rc(12, 2.5, 10, 7.5, A, '#fff7e6', 1.5) + ln(14, 5, 20, 5, A, '', 1.2) + ln(14, 7.5, 18.5, 7.5, A, '', 1.2),
   'inspect.compare': box([0.5, 0.5, 0.5], 9, 9, 9) + ghostBox([2.5, 2.5, 2.5], 9, 9, 9, AMBER.right) + face(quad([9.5, 2.5, 2.5], [0, 7, 0], [0, 0, 7]), 'rgba(220,38,38,0.25)', RED.right, 0.8),
-  'inspect.colours': box([0.5, 0.5, 0.5], 11, 11, 11, { top: '#fde68a', front: '#f87171', right: '#4ade80', edge: '#334155' }),
+  'inspect.colours': box([0.5, 0.5, 0.5], 11, 11, 11, { top: '#ffe1a6', front: '#ff7a66', right: '#4ade80', edge: '#334155' }),
   'inspect.surface-types': cylinder(id('inspect.surface-types', 'c'), 8, 8, 0.5, 4, 9, GREEN_PAL) + box([0.5, 0.5, 0.5], 6, 11, 5) + disc(6, 3, 5.5, 1.6, AMBER.front, AMBER.edge),
   'inspect.socket-reach':
     box([0.5, 0.5, 0.5], 11, 11, 2.5) + box([0.5, 8.5, 3], 11, 3, 8) + box([0.5, 0.5, 3], 3, 8, 8) +
@@ -697,7 +697,7 @@ export const TOOL_GLYPHS = {
   })(),
   'inspect.curvature-map': (() => {
     const g = id('inspect.curvature-map', 'g')
-    return `<defs><linearGradient id="${g}" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="#dc2626"/><stop offset="0.35" stop-color="#f59e0b"/><stop offset="0.65" stop-color="#22c55e"/><stop offset="1" stop-color="#2563eb"/></linearGradient></defs>` +
+    return `<defs><linearGradient id="${g}" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="#e8472e"/><stop offset="0.35" stop-color="#f59e0b"/><stop offset="0.65" stop-color="#22c55e"/><stop offset="1" stop-color="#2f8fe0"/></linearGradient></defs>` +
       surf((x, y) => 1 + 0.45 * y + 2.6 * Math.sin(x / 3.5) * Math.cos(y / 4), { top: `url(#${g})`, front: '', right: '', edge: '#334155' })
   })(),
   'inspect.curvature-comb': (() => {
@@ -736,7 +736,7 @@ export const TOOL_GLYPHS = {
   'inspect.draft-analysis': (() => {
     return (
       face([[0.5, 0.5, 0.5], [11.5, 0.5, 0.5], [11.5, 3, 8.5], [0.5, 3, 8.5]], '#4ade80', '#14532d') +
-      face([[11.5, 0.5, 0.5], [11.5, 11.5, 0.5], [11.5, 11.5, 8.5], [11.5, 3, 8.5]], '#f87171', '#7f1d1d') +
+      face([[11.5, 0.5, 0.5], [11.5, 11.5, 0.5], [11.5, 11.5, 8.5], [11.5, 3, 8.5]], '#ff7a66', '#7f1d1d') +
       face([[0.5, 3, 8.5], [11.5, 3, 8.5], [11.5, 11.5, 8.5], [0.5, 11.5, 8.5]], '#bbf7d0', '#14532d') +
       arrow([6, 7, 9], [6, 7, 14.5], DARK, 1.4)
     )
@@ -746,8 +746,8 @@ export const TOOL_GLYPHS = {
   'inspect.overhang': box([3.5, 3.5, 0.5], 5, 5, 6) + box([0.5, 0.5, 6.5], 11, 11, 3) + face(quad([0.5, 0.5, 6.5], [11, 0, 0], [0, 3, 0]), 'rgba(220,38,38,0.55)', RED.right, 1) + plane([-1, -1, 0.5], [14, 0, 0], [0, 14, 0], 'ref') + arrow([11.5, 0.5, 10], [11.5, 0.5, 14], DARK, 1.2),
   'inspect.thickness': (() => {
     const g = id('inspect.thickness', 'g')
-    return `<defs><linearGradient id="${g}" x1="0" x2="1"><stop offset="0" stop-color="#22c55e"/><stop offset="0.6" stop-color="#f59e0b"/><stop offset="1" stop-color="#dc2626"/></linearGradient></defs>` +
-      box([0.5, 0.5, 0.5], 11, 11, 9, { top: `url(#${g})`, front: `url(#${g})`, right: '#dc2626', edge: '#334155' }) + face(quad([3, 3, 9.5], [6, 0, 0], [0, 6, 0]), NAVY, '#334155') + line3([[0.5, 2, 9.5], [3, 2, 9.5]], DARK, 1.6)
+    return `<defs><linearGradient id="${g}" x1="0" x2="1"><stop offset="0" stop-color="#22c55e"/><stop offset="0.6" stop-color="#f59e0b"/><stop offset="1" stop-color="#e8472e"/></linearGradient></defs>` +
+      box([0.5, 0.5, 0.5], 11, 11, 9, { top: `url(#${g})`, front: `url(#${g})`, right: '#e8472e', edge: '#334155' }) + face(quad([3, 3, 9.5], [6, 0, 0], [0, 6, 0]), NAVY, '#334155') + line3([[0.5, 2, 9.5], [3, 2, 9.5]], DARK, 1.6)
   })(),
 
   // ── Annotate ────────────────────────────────────────────────────────────
@@ -763,7 +763,7 @@ export const TOOL_GLYPHS = {
   'manage.move-parameter': rc(3, 4, 13, 5, PT, 'rgba(148,163,184,0.18)', 1.4) + rc(3, 15, 13, 5, A, '#fff7e6', 1.6) + farrow(19, 7, 19, 17, A, 1.8),
   'manage.import-parameters': table(9, 4, 13, 16, 4, 2) + farrow(1.5, 12, 8, 12, A, 2),
   'manage.export-parameters': table(2, 4, 13, 16, 4, 2) + farrow(15.5, 12, 22.5, 12, A, 2),
-  'manage.config-rules': table(2.5, 3.5, 19, 17, 4, 2) + pa('M13.5 9 H18 M13.5 13.3 H17 M13.5 17.6 H18.5', PT, '', 1.2) + pa('M5 12.4 l1.4 1.4 l2.6 -2.6 M5 16.7 l1.4 1.4 l2.6 -2.6', '#16a34a', '', 1.6),
+  'manage.config-rules': table(2.5, 3.5, 19, 17, 4, 2) + pa('M13.5 9 H18 M13.5 13.3 H17 M13.5 17.6 H18.5', PT, '', 1.2) + pa('M5 12.4 l1.4 1.4 l2.6 -2.6 M5 16.7 l1.4 1.4 l2.6 -2.6', '#20a35a', '', 1.6),
   'manage.config-preview': table(2.5, 3.5, 13, 13, 4, 2) + `<path d="M9 17.5 C 12 13, 19 13, 22 17.5 C 19 22, 12 22, 9 17.5 Z" fill="#fff" stroke="${DARK}" stroke-width="1.5"/><circle cx="15.5" cy="17.5" r="2.2" fill="${A}"/>`,
   'manage.material': box([0.5, 0.5, 0.5], 11, 11, 11, GREY_PAL) + line3([[2, 0.5, 9], [9, 0.5, 2]], '#fff', 1.2) + line3([[11.5, 2, 9], [11.5, 9, 3]], '#fff', 1) + line3([[3, 2, 11.5], [8, 7, 11.5]], '#fff', 1.2),
   'manage.appearance': box([0.5, 0.5, 0.5], 9, 9, 9, { ...BLUE, top: AMBER.top, front: AMBER.front }) + `<path d="M14 9 C 16 5, 20 4, 22 2 C 21 5, 20 9, 16 11 Z" fill="${DARK}"/><circle cx="14.4" cy="11.6" r="1.6" fill="${A}"/>`,
@@ -844,7 +844,7 @@ export const TOOL_GLYPHS = {
 
   // ── Elsewhere: whole tools reached from another place ────────────────────
   'model.delete-step': ln(2, 13, 22, 13, PT, '', 1.6) + [5, 10, 15].map((x) => rc(x - 2, 9.5, 4, 7, PT, 'rgba(148,163,184,0.25)', 1.2)).join('') + rc(17.5, 9.5, 4, 7, R, 'rgba(220,38,38,0.15)', 1.3, dsh) + pa('M17 4 L22 9 M22 4 L17 9', R, '', 1.8),
-  'sketch.report': page(pa('M7.5 10.5 l1.4 1.4 l2.4 -2.4 M7.5 15.5 l1.4 1.4 l2.4 -2.4', '#16a34a', '', 1.5) + ln(12.5, 11, 16.5, 11, PT, '', 1.3) + ln(12.5, 16, 16.5, 16, PT, '', 1.3) + rc(7, 4, 6, 3.5, A, '#fff7e6', 1)),
+  'sketch.report': page(pa('M7.5 10.5 l1.4 1.4 l2.4 -2.4 M7.5 15.5 l1.4 1.4 l2.4 -2.4', '#20a35a', '', 1.5) + ln(12.5, 11, 16.5, 11, PT, '', 1.3) + ln(12.5, 16, 16.5, 16, PT, '', 1.3) + rc(7, 4, 6, 3.5, A, '#fff7e6', 1)),
 
   // ── Sketch › Create: construction lines ─────────────────────────────────
   'sketch.draw.xline': xline(2.5, 19, 21.5, 5) + dt(12, 12, PT, 2.3),
@@ -906,7 +906,7 @@ export const TOOL_GLYPHS = {
 
   // ── Sketch › Reference ──────────────────────────────────────────────────
   'sketch.ref.project': sketchPlane(0) + box([3, 3, 7], 7, 7, 4, GREY_PAL) + line3([[3, 3, 7], [3, 3, 0]], GREY, 0.9, dash) + line3([[10, 3, 7], [10, 3, 0]], GREY, 0.9, dash) + line3([[10, 10, 7], [10, 10, 0]], GREY, 0.9, dash) + face(quad([3, 3, 0], [7, 0, 0], [0, 7, 0]), 'none', AMBER.right, 1.8),
-  'sketch.ref.intersect': box([3, 3, -2], 7, 7, 9, GREY_PAL) + face(quad([-1, -1, 3], [15, 0, 0], [0, 15, 0]), 'rgba(22,163,74,0.14)', GREEN, 1) + face(quad([3, 3, 3], [7, 0, 0], [0, 7, 0]), 'none', AMBER.right, 1.8) + face(quad([3, 3, 7], [7, 0, 0], [0, 7, 0]), GREY_PAL.top, GREY_PAL.edge) + face(quad([3, 3, 3], [7, 0, 0], [0, 0, 4]), GREY_PAL.front, GREY_PAL.edge) + face(quad([10, 3, 3], [0, 7, 0], [0, 0, 4]), GREY_PAL.right, GREY_PAL.edge),
+  'sketch.ref.intersect': box([3, 3, -2], 7, 7, 9, GREY_PAL) + face(quad([-1, -1, 3], [15, 0, 0], [0, 15, 0]), 'rgba(32,163,90,0.14)', GREEN, 1) + face(quad([3, 3, 3], [7, 0, 0], [0, 7, 0]), 'none', AMBER.right, 1.8) + face(quad([3, 3, 7], [7, 0, 0], [0, 7, 0]), GREY_PAL.top, GREY_PAL.edge) + face(quad([3, 3, 3], [7, 0, 0], [0, 0, 4]), GREY_PAL.front, GREY_PAL.edge) + face(quad([10, 3, 3], [0, 7, 0], [0, 0, 4]), GREY_PAL.right, GREY_PAL.edge),
   'sketch.ref.include-3d': box([2, 2, 2], 8, 8, 8, GREY_PAL) + line3([[2, 2, 10], [10, 2, 10], [10, 10, 10]], AMBER.right, 2.4) + dot3([2, 2, 10], DARK, 1.3) + dot3([10, 10, 10], DARK, 1.3),
   'sketch.ref.project-surface': surf((x, y) => 2 + 2 * Math.sin(x / 2.5) * Math.cos(y / 4), GREY_PAL) + line3(curve((t) => [1.5 + 9 * t, 6, 2 + 2 * Math.sin((1.5 + 9 * t) / 2.5) * Math.cos(6 / 4)] as V3, 16), AMBER.right, 2.2) + line3([[1.5, 6, 10], [10.5, 6, 10]], GREEN, 2) + line3([[6, 6, 10], [6, 6, 4.2]], GREY, 0.9, dash),
   'sketch.ref.intersection-curve': box([0.5, 0.5, 0.5], 11, 11, 5, GREY_PAL) + cylinder(id('sketch.ref.intersection-curve', 'c'), 6, 6, 3, 3.6, 8, GREY_PAL) + disc(6, 6, 5.5, 3.6, 'none', AMBER.right, 'stroke-width="2"'),
@@ -915,7 +915,7 @@ export const TOOL_GLYPHS = {
   'sketch.ref.mesh-section': mesh([0.5, 0.5, 0.5], [11, 0, 0], [0, 0, 11], 4, 4, GREY) + mesh([11.5, 0.5, 0.5], [0, 11, 0], [0, 0, 11], 4, 4, GREY, 'rgba(148,163,184,0.3)') + line3([[0.5, 0.5, 6], [11.5, 0.5, 6], [11.5, 11.5, 6]], AMBER.right, 2.2),
 
   // ── Sketch › Exit ───────────────────────────────────────────────────────
-  'sketch.finish-auto': pa('M3 13 L9 19 L21 5', '#16a34a', '', 3) + `<path d="M19.5 12.5 L17 18 H20 L17.5 23.5 L23.5 16.5 H20.5 L23 12.5 Z" fill="${A}"/>`,
+  'sketch.finish-auto': pa('M3 13 L9 19 L21 5', '#20a35a', '', 3) + `<path d="M19.5 12.5 L17 18 H20 L17.5 23.5 L23.5 16.5 H20.5 L23 12.5 Z" fill="${A}"/>`,
 } satisfies Record<string, string>
 
 /** A tool glyph's name: the command id it draws. */

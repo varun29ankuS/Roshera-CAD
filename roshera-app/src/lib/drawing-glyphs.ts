@@ -16,12 +16,12 @@
  */
 
 const K = 'currentColor'
-const B = '#2563eb'
-const BF = 'rgba(37,99,235,0.14)'
-const A = '#d97706'
+const B = '#2f8fe0'
+const BF = 'rgba(47,143,224,0.14)'
+const A = '#f29d0b'
 const AF = 'rgba(217,119,6,0.22)'
-const R = '#dc2626'
-const G = '#16a34a'
+const R = '#e8472e'
+const G = '#20a35a'
 const PAPER = 'rgba(148,163,184,0.12)'
 
 const f = (n: number) => String(Math.round(n * 100) / 100)
@@ -73,7 +73,7 @@ const badge = (fill: string, mark: string) =>
 const plus = badge(A, `<path d="M18.6 16 V21.2 M16 18.6 H21.2" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>`)
 const cross = badge(R, `<path d="M16.8 16.8 L20.4 20.4 M20.4 16.8 L16.8 20.4" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>`)
 const tick = badge(G, `<path d="M16.4 18.8 L18 20.4 L21 17" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`)
-const pencil = `<path d="M13.6 12.2 L20.6 5.2 L22.8 7.4 L15.8 14.4 Z" fill="${A}" stroke="#92400e" stroke-width="0.8" stroke-linejoin="round"/><path d="M13.6 12.2 L12.6 15.4 L15.8 14.4 Z" fill="${K}"/>`
+const pencil = `<path d="M13.6 12.2 L20.6 5.2 L22.8 7.4 L15.8 14.4 Z" fill="${A}" stroke="#8a5500" stroke-width="0.8" stroke-linejoin="round"/><path d="M13.6 12.2 L12.6 15.4 L15.8 14.4 Z" fill="${K}"/>`
 const bolt = `<path d="M19.5 1.5 L16.8 7 H19.6 L17.2 12.5 L23 5.5 H20 L22.5 1.5 Z" fill="${A}"/>`
 const turn = (cx: number, cy: number, r: number, c = A) =>
   pa(`M${f(cx + r)} ${f(cy)} A${r} ${r} 0 1 1 ${f(cx)} ${f(cy - r)}`, c, 1.7) + head(cx + 0.3, cy - r, 0, c, 2.6)

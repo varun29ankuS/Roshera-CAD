@@ -24,9 +24,9 @@ export interface Palette {
   edge: string
 }
 
-export const BLUE: Palette = { top: '#c7d8fd', front: '#82a6f3', right: '#4a78e0', edge: '#1e3a8a' }
-export const AMBER: Palette = { top: '#fde68a', front: '#f8b43c', right: '#d97706', edge: '#92400e' }
-export const RED: Palette = { top: '#fecaca', front: '#f87171', right: '#dc2626', edge: '#991b1b' }
+export const BLUE: Palette = { top: '#d6ecff', front: '#7cbcf5', right: '#2f8fe0', edge: '#0d4a85' }
+export const AMBER: Palette = { top: '#ffe1a6', front: '#ffbf47', right: '#f29d0b', edge: '#8a5500' }
+export const RED: Palette = { top: '#ffc9c2', front: '#ff7a66', right: '#e8472e', edge: '#8a2412' }
 export const DARK = 'currentColor' // the text colour, so it shows on light and dark
 
 // A cube 12 units on a side, with its corner at the origin, fills the square.
@@ -153,9 +153,9 @@ export function litCube(lit: 'top' | 'front' | 'right' | 'corner' | 'edge' | 've
 export const MODEL_GLYPHS = {
   // ── Sketch ────────────────────────────────────────────────────────────
   'sketch.new':
-    poly([[0, 0, 2], [14, 0, 2], [14, 14, 2], [0, 14, 2]], 'rgba(22,163,74,0.14)', '#15803d') +
-    disc(7, 7, 2, 3.6, 'none', '#15803d', 'stroke-width="1.4"') +
-    seg([3, 3, 2], [11, 3, 2], '#15803d', 1.4),
+    poly([[0, 0, 2], [14, 0, 2], [14, 14, 2], [0, 14, 2]], 'rgba(32,163,90,0.14)', '#1a8a4c') +
+    disc(7, 7, 2, 3.6, 'none', '#1a8a4c', 'stroke-width="1.4"') +
+    seg([3, 3, 2], [11, 3, 2], '#1a8a4c', 1.4),
 
   // ── Create ────────────────────────────────────────────────────────────
   'model.extrude':
@@ -195,11 +195,11 @@ export const MODEL_GLYPHS = {
     return (
       `<defs><clipPath id="shell-c"><polygon points="${pts(open)}"/></clipPath></defs>` +
       box([x0, y0, 0.5], 11, 11, z1 - 0.5) +
-      poly(open, '#1e3a8a', BLUE.edge) +
+      poly(open, '#0d4a85', BLUE.edge) +
       `<g clip-path="url(#shell-c)">` +
-      poly([[x0 + t, y0 + t, z1], [x0 + t, y1 - t, z1], [x0 + t, y1 - t, z1 - d], [x0 + t, y0 + t, z1 - d]], '#6b8fe6', BLUE.edge) +
-      poly([[x0 + t, y1 - t, z1], [x1 - t, y1 - t, z1], [x1 - t, y1 - t, z1 - d], [x0 + t, y1 - t, z1 - d]], '#93b2f5', BLUE.edge) +
-      poly([[x0 + t, y0 + t, z1 - d], [x1 - t, y0 + t, z1 - d], [x1 - t, y1 - t, z1 - d], [x0 + t, y1 - t, z1 - d]], '#3a64c9', BLUE.edge) +
+      poly([[x0 + t, y0 + t, z1], [x0 + t, y1 - t, z1], [x0 + t, y1 - t, z1 - d], [x0 + t, y0 + t, z1 - d]], '#2f8fe0', BLUE.edge) +
+      poly([[x0 + t, y1 - t, z1], [x1 - t, y1 - t, z1], [x1 - t, y1 - t, z1 - d], [x0 + t, y1 - t, z1 - d]], '#7cbcf5', BLUE.edge) +
+      poly([[x0 + t, y0 + t, z1 - d], [x1 - t, y0 + t, z1 - d], [x1 - t, y1 - t, z1 - d], [x0 + t, y1 - t, z1 - d]], '#1f6fc0', BLUE.edge) +
       `</g>`
     )
   })(),
@@ -212,7 +212,7 @@ export const MODEL_GLYPHS = {
   'boolean.union': box([0, 0, 0], 12, 12, 4.5) + cylinder('uni', 6, 6, 4.5, 3.6, 7),
   'boolean.subtract':
     box([0.5, 0.5, 0.5], 11, 11, 8) +
-    disc(6, 6, 8.5, 3.6, '#1e3a8a', BLUE.edge) +
+    disc(6, 6, 8.5, 3.6, '#0d4a85', BLUE.edge) +
     disc(6, 6, 12.5, 3.6, 'none', RED.right, dashed) +
     seg([6 - 2.55, 6 + 2.55, 8.5], [6 - 2.55, 6 + 2.55, 12.5], RED.right, 0.9, dashed) +
     seg([6 + 2.55, 6 - 2.55, 8.5], [6 + 2.55, 6 - 2.55, 12.5], RED.right, 0.9, dashed),
@@ -222,15 +222,15 @@ export const MODEL_GLYPHS = {
   // ── Arrange ───────────────────────────────────────────────────────────
   'tool.move':
     box([2, 2, 1], 7, 7, 7) +
-    arrow([5.5, 5.5, 8], [5.5, 5.5, 14.5], '#2563eb', 1.3) +
-    arrow([9, 5.5, 4.5], [15.5, 5.5, 4.5], '#dc2626', 1.3) +
-    arrow([5.5, 2, 4.5], [5.5, -4.5, 4.5], '#16a34a', 1.3),
+    arrow([5.5, 5.5, 8], [5.5, 5.5, 14.5], '#2f8fe0', 1.3) +
+    arrow([9, 5.5, 4.5], [15.5, 5.5, 4.5], '#e8472e', 1.3) +
+    arrow([5.5, 2, 4.5], [5.5, -4.5, 4.5], '#20a35a', 1.3),
   'tool.rotate':
     box([2.5, 2.5, 1], 7, 7, 7) +
     `<path d="M4.5,8.5 A9,4.2 0 1 0 15.5,5" fill="none" stroke="${AMBER.right}" stroke-width="1.5" stroke-linecap="round"/>` +
     `<path d="M15.5,5 l-0.6,3 l2.8,-1.1 Z" fill="${AMBER.right}" stroke="${AMBER.right}" stroke-width="0.6" stroke-linejoin="round"/>`,
   'tool.transform-space':
-    arrow([3, 9, 1], [3, 9, 12], '#2563eb', 1.4) + arrow([3, 9, 1], [13, 9, 1], '#dc2626', 1.4) + arrow([3, 9, 1], [3, -1, 1], '#16a34a', 1.4),
+    arrow([3, 9, 1], [3, 9, 12], '#2f8fe0', 1.4) + arrow([3, 9, 1], [13, 9, 1], '#e8472e', 1.4) + arrow([3, 9, 1], [3, -1, 1], '#20a35a', 1.4),
   'pattern.mirror':
     box([1, 1, 0], 4.5, 9, 8) +
     poly([[6.5, -2, 0], [6.5, 14, 0], [6.5, 14, 12], [6.5, -2, 12]], 'rgba(100,116,139,0.12)', '#475569', dashed) +
@@ -269,7 +269,7 @@ export const MODEL_GLYPHS = {
   'inspect.mass': (() => {
     const [cx, cy] = P([6, 6, 6])
     return (
-      box([0.5, 0.5, 0.5], 11, 11, 11, { top: 'rgba(199,216,253,0.55)', front: 'rgba(130,166,243,0.45)', right: 'rgba(74,120,224,0.45)', edge: BLUE.edge }) +
+      box([0.5, 0.5, 0.5], 11, 11, 11, { top: 'rgba(199,216,253,0.55)', front: 'rgba(130,166,243,0.45)', right: 'rgba(47,143,224,0.45)', edge: BLUE.edge }) +
       `<circle cx="${f(cx)}" cy="${f(cy)}" r="3.2" fill="#fff" stroke="${DARK}" stroke-width="0.9"/>` +
       `<path d="M${f(cx)},${f(cy)} L${f(cx)},${f(cy - 3.2)} A3.2,3.2 0 0 1 ${f(cx + 3.2)},${f(cy)} Z M${f(cx)},${f(cy)} L${f(cx)},${f(cy + 3.2)} A3.2,3.2 0 0 1 ${f(cx - 3.2)},${f(cy)} Z" fill="${DARK}"/>`
     )

@@ -23,12 +23,12 @@ import { AMBER, BLUE, DARK, P, RED, arrow, box, cylinder, f, ghostBox, type Pale
 
 // ── The kit ──────────────────────────────────────────────────────────────
 
-const GREY: Palette = { top: '#e2e8f0', front: '#cbd5e1', right: '#94a3b8', edge: '#475569' }
-const GREEN: Palette = { top: '#bbf7d0', front: '#4ade80', right: '#16a34a', edge: '#14532d' }
-const NAVY = '#1e3a8a'
+const GREY: Palette = { top: '#e2e8f0', front: '#cbd5e1', right: '#8fa3b8', edge: '#475569' }
+const GREEN: Palette = { top: '#bbf7d0', front: '#4ade80', right: '#20a35a', edge: '#14532d' }
+const NAVY = '#0d4a85'
 const A = AMBER.right
 const R = RED.right
-const G = '#16a34a'
+const G = '#20a35a'
 const dash = 'stroke-dasharray="1.6 1.2"'
 const dashdot = 'stroke-dasharray="3.6 1.4 1 1.4"'
 
@@ -165,7 +165,7 @@ const wall = () =>
 const load = (at: V3 = TIP, c: string = A, len = 6) => ar(add(at, [0, 0, len]), at, c, 1.8)
 /** The beam coloured by a result: blue at the root to red at the tip (or
  *  the bands given). */
-function banded(key: string, stops: readonly string[] = ['#2563eb', '#06b6d4', '#22c55e', '#eab308', '#ef4444'], deform = 0): string {
+function banded(key: string, stops: readonly string[] = ['#2f8fe0', '#06b6d4', '#22c55e', '#eab308', '#ef4444'], deform = 0): string {
   const g = gid(key, 'band')
   const [x0] = P([0, 3.5, 4])
   const [x1] = P([12, 8.5, 4])
@@ -338,7 +338,7 @@ export const WORKSPACE_GLYPHS = {
   'sim.part': beam() + face(quad([0, 3.5, 7.5], [12, 0, 0], [0, 5, 0]), 'none', A, 1.6, dash),
   'sim.study.frequency': wall() + beam() + pa('M10 3 C 11.5 0.5, 13 0.5, 14.5 3 S 17.5 5.5, 19 3 S 21.5 0.5, 23 3', A, 1.8),
   'sim.study.buckling': box([4, 4, 0], 4, 4, 1, GREY) + tube(curve((t) => [6 + 2.4 * Math.sin(t * Math.PI), 6, 1 + 10 * t], 14), BLUE, 3.2) + ar([6, 6, 16], [6, 6, 11.6], A, 1.8),
-  'sim.study.thermal': banded('sim.study.thermal', ['#2563eb', '#a855f7', '#ef4444']) + pa('M19 13 V4.5 A1.8 1.8 0 0 1 22.6 4.5 V13', R, 1.4) + ci(20.8, 15, 2.4, R, 1.4, R),
+  'sim.study.thermal': banded('sim.study.thermal', ['#2f8fe0', '#a855f7', '#ef4444']) + pa('M19 13 V4.5 A1.8 1.8 0 0 1 22.6 4.5 V13', R, 1.4) + ci(20.8, 15, 2.4, R, 1.4, R),
   'sim.study.fatigue': wall() + beam() + pa('M8 14 L9.2 12 L10.4 14 L11.6 12 L12.8 14', R, 1.6) + pa('M14 3.5 C 15 1, 16 1, 17 3.5 S 19 6, 20 3.5 S 22 1, 23 3.5', A, 1.6),
   'sim.study.drop': box([3, 3, 6], 6, 6, 4, BLUE) + ln(5, 4.5, 5, 1, DARK, 1.2) + ln(8.5, 4, 8.5, 0.5, DARK, 1.2) + ln(12, 4.5, 12, 1, DARK, 1.2) + pa('M2 21.5 H22', DARK, 1.6) + [5, 9, 13, 17, 21].map((x) => ln(x, 21.5, x - 2.4, 24, DARK, 1.1)).join(''),
   'sim.study.nonlinear': pa('M3 21 V3 M3 21 H21', DARK, 1.4) + pa('M3 21 L9 9 C 12 5, 16 4.5, 21 4.2', A, 2),
@@ -377,17 +377,17 @@ export const WORKSPACE_GLYPHS = {
   'sim.run': banded('sim.run') + play,
 
   // ── Simulate › Results ─────────────────────────────────────────────────
-  'sim.result.stress': wall() + banded('sim.result.stress', ['#ef4444', '#eab308', '#22c55e', '#06b6d4', '#2563eb']),
-  'sim.result.displacement': wall() + banded('sim.result.displacement', ['#2563eb', '#06b6d4', '#22c55e', '#eab308', '#ef4444'], 3.2),
+  'sim.result.stress': wall() + banded('sim.result.stress', ['#ef4444', '#eab308', '#22c55e', '#06b6d4', '#2f8fe0']),
+  'sim.result.displacement': wall() + banded('sim.result.displacement', ['#2f8fe0', '#06b6d4', '#22c55e', '#eab308', '#ef4444'], 3.2),
   'sim.result.deformed': wall() + box(BEAM.o, BEAM.a, BEAM.b, BEAM.c, { top: 'none', front: 'none', right: 'none', edge: '#64748b' }, dash) + banded('sim.result.deformed', [AMBER.top, AMBER.front, AMBER.right], 4),
-  'sim.result.safety-factor': wall() + banded('sim.result.safety-factor', ['#dc2626', '#f59e0b', '#16a34a', '#16a34a', '#16a34a']) + tx(18.5, 6.5, 'FS', DARK, 6.5),
-  'sim.result.strain': banded('sim.result.strain', ['#2563eb', '#22c55e', '#eab308']) + ar([0, 6, 5.8], [-3.5, 6, 5.8], A, 1.5) + ar([12, 6, 5.8], [15.5, 6, 5.8], A, 1.5),
+  'sim.result.safety-factor': wall() + banded('sim.result.safety-factor', ['#e8472e', '#f59e0b', '#20a35a', '#20a35a', '#20a35a']) + tx(18.5, 6.5, 'FS', DARK, 6.5),
+  'sim.result.strain': banded('sim.result.strain', ['#2f8fe0', '#22c55e', '#eab308']) + ar([0, 6, 5.8], [-3.5, 6, 5.8], A, 1.5) + ar([12, 6, 5.8], [15.5, 6, 5.8], A, 1.5),
   'sim.result.probe': wall() + banded('sim.result.probe') + pa('M15.5 11 V5', DARK, 1.2) + `<rect x="12" y="1" width="10" height="5" rx="1" fill="#fff" stroke="${DARK}" stroke-width="1.1"/>` + ln(13.8, 3.5, 20.2, 3.5, DARK, 1.2),
   'sim.result.animate': wall() + banded('sim.result.animate', undefined, 2.4) + play,
   'sim.assumptions': page(ci(12, 9, 2.6, A, 1.4) + ln(12, 13.5, 12, 19, A, 2)),
   'sim.report': page(pa('M7 18 V14 M10 18 V10 M13 18 V12 M16 18 V8', A, 2)),
   'sim.export': page(pa('M7 9 H15 M7 12 H13', DARK, 1.2)) + pa('M17 12 V21 M14 18 L17 21.2 L20 18', A, 2),
-  'sim.compare': flatBars(2.5, 4, ['#2563eb', '#22c55e', '#eab308', '#ef4444']) + flatBars(2.5, 14, ['#2563eb', '#06b6d4', '#22c55e', '#eab308']) + tx(12, 13, '⇅', DARK, 8),
+  'sim.compare': flatBars(2.5, 4, ['#2f8fe0', '#22c55e', '#eab308', '#ef4444']) + flatBars(2.5, 14, ['#2f8fe0', '#06b6d4', '#22c55e', '#eab308']) + tx(12, 13, '⇅', DARK, 8),
   'sim.change-setup': wall() + beam() + load() + pencil,
 
   // ── DFM › Process ──────────────────────────────────────────────────────
@@ -436,7 +436,7 @@ export const WORKSPACE_GLYPHS = {
 
   // ── DFM › Review ───────────────────────────────────────────────────────
   'dfm.show-all': part() + face(quad([0, 0, 6], [6, 0, 0], [0, 6, 0]), RED.top, RED.edge) + face(quad([6, 6, 6], [6, 0, 0], [0, 6, 0]), AMBER.top, AMBER.edge) + face(quad([0, 0, 0], [5, 0, 0], [0, 0, 6]), GREEN.front, GREEN.edge),
-  'dfm.why': part() + face(quad([0, 0, 6], [6, 0, 0], [0, 6, 0]), RED.top, RED.edge) + `<rect x="13" y="1.5" width="9.5" height="7" rx="1" fill="#334155" stroke="#94a3b8" stroke-width="0.7"/><path d="M13 3.6 L22.5 3.6" stroke="#fff" stroke-width="0.9"/><path d="M14.5 1.5 L16 3.6 M17.5 1.5 L19 3.6 M20.5 1.5 L22 3.6" stroke="#fff" stroke-width="0.9"/><path d="M16.6 4.6 L19.6 6.2 L16.6 7.8 Z" fill="#fff"/>`,
+  'dfm.why': part() + face(quad([0, 0, 6], [6, 0, 0], [0, 6, 0]), RED.top, RED.edge) + `<rect x="13" y="1.5" width="9.5" height="7" rx="1" fill="#334155" stroke="#8fa3b8" stroke-width="0.7"/><path d="M13 3.6 L22.5 3.6" stroke="#fff" stroke-width="0.9"/><path d="M14.5 1.5 L16 3.6 M17.5 1.5 L19 3.6 M20.5 1.5 L22 3.6" stroke="#fff" stroke-width="0.9"/><path d="M16.6 4.6 L19.6 6.2 L16.6 7.8 Z" fill="#fff"/>`,
   'dfm.report': page(pa('M7 9 L8.5 10.5 L11 8 M7 14 L8.5 15.5 L11 13', G, 1.4) + ln(12.5, 9.5, 16.5, 9.5, DARK, 1.1) + ln(12.5, 14.5, 16.5, 14.5, DARK, 1.1) + pa('M7.5 18 L10.5 21 M10.5 18 L7.5 21', R, 1.3) + ln(12.5, 19.5, 16.5, 19.5, DARK, 1.1)),
   'dfm.cost': part() + `<circle cx="17.5" cy="7" r="5" fill="${A}" stroke="${AMBER.edge}" stroke-width="1"/>` + tx(17.5, 9.8, '₹', '#fff', 8),
   'dfm.compare': box([0, 0, 0], 5, 12, 6, BLUE) + box([7, 0, 0], 5, 12, 6, BLUE) + face(quad([7, 0, 6], [5, 0, 0], [0, 4, 0]), RED.top, RED.edge) + tx(20, 7, '⇄', DARK, 8),
