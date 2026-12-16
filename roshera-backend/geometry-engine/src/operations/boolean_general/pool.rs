@@ -120,6 +120,38 @@ impl VertexPool {
         self.cap
     }
 
+    /// Grows vertex `i`'s tolerance to `t`, never past the cap; returns the
+    /// tolerance it has. A curve that passes the vertex `t` off it must end
+    /// within it (split curves).
+    pub(crate) fn grow(&mut self, i: usize, t: f64) -> Option<f64> {
+        let cap = self.cap;
+        let v = self.vtol.get_mut(i)?;
+        if t.is_finite() && t > *v {
+            *v = t.min(cap).max(*v);
+        }
+        let grown = *v;
+        if grown > tol::LINEAR && !self.tolerant.contains(&i) {
+            self.tolerant.push(i);
+        }
+        self.widest = self.widest.max(grown);
+        Some(grown)
+    }
+
+    /// Moves vertex `i` to `p` (vertices merged into one, at their middle),
+    /// keeping the grid current.
+    pub(crate) fn move_to(&mut self, i: usize, p: Point3) -> Option<()> {
+        if !p.is_finite() {
+            return None;
+        }
+        let old = *self.pool.get(i)?;
+        if let Some(ids) = self.grid.get_mut(&cell(old)) {
+            ids.retain(|&k| k != i);
+        }
+        self.grid.entry(cell(p)).or_default().push(i);
+        *self.pool.get_mut(i)? = p;
+        Some(())
+    }
+
     /// The vertex that the exact point `p` coincides with, or a new one.
     pub fn vertex(&mut self, p: Point3) -> Result<usize> {
         self.vertex_with(p, tol::LINEAR)

@@ -726,7 +726,7 @@ pub fn grazing(
 
 /// Solves the 2×2 system `[a b; c d] x = [r0 r1]`; `None` where it is
 /// singular.
-fn solve2(a: f64, b: f64, c: f64, d: f64, r0: f64, r1: f64) -> Option<(f64, f64)> {
+pub(crate) fn solve2(a: f64, b: f64, c: f64, d: f64, r0: f64, r1: f64) -> Option<(f64, f64)> {
     let det = a * d - b * c;
     let scale = (a.abs() + b.abs()) * (c.abs() + d.abs());
     if det.abs() <= 1e-300 || det.abs() <= 1e-14 * scale {

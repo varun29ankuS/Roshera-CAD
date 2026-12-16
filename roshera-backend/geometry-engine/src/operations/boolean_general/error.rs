@@ -94,3 +94,64 @@ pub enum CsiError {
     #[error("vertex pool: {0}")]
     NotFinite(&'static str),
 }
+
+/// Why a face of the model could not be read as a domain on its surface.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum DomainError {
+    /// A face, loop, edge, curve, vertex or surface the face names is not in
+    /// the model.
+    #[error("face domain: the model has no {0}")]
+    Missing(&'static str),
+    /// The surface is not one of the five analytic kinds, or is degenerate.
+    #[error("face domain: {0}")]
+    Surface(GeneralSsiError),
+    /// An edge's curve could not be read.
+    #[error("face domain: edge {edge}: {error}")]
+    Curve {
+        /// The edge's id.
+        edge: u32,
+        /// Why its curve was refused.
+        error: CsiError,
+    },
+    /// The kernel surface would not say where it is or which way it faces.
+    #[error("face domain: the kernel surface would not give its {0}")]
+    Kernel(&'static str),
+    /// A closed edge's vertex lies off its curve.
+    #[error("face domain: edge {edge}'s vertex lies {gap:e} mm off its curve")]
+    VertexOffCurve {
+        /// The edge's id.
+        edge: u32,
+        /// How far, mm.
+        gap: f64,
+    },
+    /// Consecutive edges of a loop do not meet within the tolerance.
+    #[error("face domain: loop {lp} has a gap of {gap:e} mm after its trim {trim}")]
+    Gap {
+        /// The loop's index in the face (0 is the outer loop).
+        lp: usize,
+        /// The trim before the gap.
+        trim: usize,
+        /// The gap, mm.
+        gap: f64,
+    },
+    /// A loop does not close in the parameter plane after lifting, by a
+    /// whole number of periods or at a pole.
+    #[error("face domain: loop {lp} does not close in the parameter plane (off by ({du}, {dv}))")]
+    LoopNotClosed {
+        /// The loop's index in the face.
+        lp: usize,
+        /// How far its end image lies from its start image, along `u`.
+        du: f64,
+        /// And along `v`.
+        dv: f64,
+    },
+    /// The loops that wind round a period cannot bound a face: the material
+    /// would run off an open end of the surface, or the loops do not
+    /// alternate sides.
+    #[error("face domain: the loops winding round the surface cannot bound it ({0})")]
+    Windings(&'static str),
+    /// The loops do not bound a finite region of an open surface, or two of
+    /// them each claim the outside.
+    #[error("face domain: the loops do not bound the face ({0})")]
+    Unbounded(&'static str),
+}

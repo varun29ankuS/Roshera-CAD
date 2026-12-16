@@ -375,6 +375,35 @@ impl<'a> EdgeCurve<'a> {
         }
     }
 
+    /// The second derivative at `t`: exact for a line, a polyline's segment
+    /// and a conic; the kernel's own where it gives one; otherwise the
+    /// central difference of [`EdgeCurve::d1`] over a millionth of the
+    /// curve's range (it serves only to tell which way a curve bends as it
+    /// leaves a pole).
+    pub(crate) fn d2(&self, t: f64) -> Vector3 {
+        match &self.form {
+            Form::Line { .. } | Form::Poly(_) => Vector3::ZERO,
+            Form::Trig(g) => {
+                let (s, c) = g.angle(t).sin_cos();
+                (g.u * c + g.v * s) * (-g.w * g.w)
+            }
+            Form::Spline(_) | Form::Swept(_) | Form::Sampled => {
+                if let Ok(Some(d2)) = self.src.evaluate(t).map(|e| e.derivative2) {
+                    if d2.is_finite() {
+                        return d2;
+                    }
+                }
+                let r = self.src.parameter_range();
+                let h = 1e-6 * (r.end - r.start).abs().max(1e-12);
+                let (a, b) = ((t - h).max(r.start), (t + h).min(r.end));
+                if b <= a {
+                    return Vector3::ZERO;
+                }
+                (self.d1(b) - self.d1(a)) * (1.0 / (b - a))
+            }
+        }
+    }
+
     /// The parameters inside `(lo, hi)` where the curve is not smooth or a
     /// polynomial piece ends: a NURBS curve's knots, a polyline's vertices,
     /// a conic's quarter turns.

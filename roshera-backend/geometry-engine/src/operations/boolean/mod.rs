@@ -172,6 +172,24 @@ pub fn old_ssi_for_comparison(
     )
 }
 
+/// The old pipeline's point-in-face test, exactly as `boolean_operation`'s
+/// classification and selection call it: the seam for the head-to-head of
+/// phase P3b of the general boolean port
+/// (`tests/boolean_general_domain_vs_old.rs`), which measures it against the
+/// general boolean's face domain on the same faces and points. An
+/// integration test reaches only `pub` items.
+// gate: allow-ungated because its only consumer is the P3b comparison test;
+// it goes when phase P5 retires the old classification.
+#[doc(hidden)]
+pub fn old_point_in_face_for_comparison(
+    model: &BRepModel,
+    face_id: FaceId,
+    point: &Point3,
+    tolerance: &Tolerance,
+) -> OperationResult<bool> {
+    membership::is_point_in_face(model, face_id, point, tolerance)
+}
+
 /// Pipeline-stage tracing, gated on the `ROSHERA_BOOL_TRACE`
 /// environment variable. When set (to any value), the boolean
 /// operation emits structured `eprintln!` lines after each pipeline
