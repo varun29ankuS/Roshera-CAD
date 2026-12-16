@@ -24,6 +24,16 @@
 ---
 
 <p align="center">
+  <a href="assets/roshera-flange-demo.mp4"><img src="assets/roshera-flange-demo.gif" alt="Roshera demo: a flange described in words is built by the agent with four countersunk holes, a 2 mm fillet that would cut the countersinks is refused and a 0.5 mm one applied, then the part is drawn on a sheet after four questions about intent" width="100%" /></a>
+</p>
+
+<p align="center">
+  <em>Describe a part, get a verified model and its drawing. The agent builds a hubbed flange with four countersunk holes, and the kernel certifies the solid. A 2 mm fillet would cut into the countersinks, so it says so and applies 0.5 mm. It asks four questions about intent, then draws the part. <a href="assets/roshera-flange-demo.mp4">Watch the full 2-minute video</a>.</em>
+</p>
+
+---
+
+<p align="center">
   <img src="assets/roshera-demo-2026-12.gif" alt="Roshera demo: a supplier's STEP file is imported and certified sound, then drawn on an A3 sheet with ISO 286 fits, datums and position tolerances; frames that measure out of spec are caught and undone on the timeline" width="100%" />
 </p>
 
