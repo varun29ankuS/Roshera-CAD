@@ -26,9 +26,8 @@ fn solid(id: GeometryId) -> SolidId {
     }
 }
 
-/// A 20 mm cube with a 4 mm through-bore along z: trimmed faces, so its
-/// mass properties take the mesh path, with straight edges well short of
-/// the part's diagonal and an exact answer to check against.
+/// A 20 mm cube with a 4 mm through-bore along z: trimmed faces, with
+/// straight edges well short of the part's diagonal.
 fn bored_block() -> (BRepModel, SolidId) {
     let mut model = BRepModel::new();
     let block = solid(
@@ -88,9 +87,27 @@ fn the_mass_properties_mesh_edge_length_is_floored_to_the_part_size() {
     assert_eq!(params.max_segments, fine.max_segments);
 }
 
+/// A solid that stays on the mesh path. Planes, cylinders, cones and spheres
+/// are integrated along their exact boundaries now, so the bored block above
+/// no longer reads the mesh; a torus (periodic in both directions) still does.
+fn torus_part() -> (BRepModel, SolidId) {
+    let mut model = BRepModel::new();
+    let torus = solid(
+        TopologyBuilder::new(&mut model)
+            .create_torus_3d(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                8.0,
+                2.0,
+            )
+            .expect("torus"),
+    );
+    (model, torus)
+}
+
 #[test]
 fn volume_is_integrated_on_the_size_floored_mesh() {
-    let (mut model, id) = bored_block();
+    let (mut model, id) = torus_part();
     let expected = {
         let part = model.solids.get(id).expect("part");
         let params = TessellationParams::mass_properties(part, &model);
@@ -138,7 +155,11 @@ fn a_small_bore_in_a_large_part_keeps_its_own_accuracy() {
     .expect("bored plate");
     let bore_volume = std::f64::consts::PI * 40.0;
     let exact = 80.0 * 40.0 * 40.0 - bore_volume;
-    let volume = model.calculate_solid_volume(id).expect("volume");
+    // The SERVED volume of this part is boundary-integrated (exact) now; the
+    // mesh it is cross-checked against must still keep the feature's accuracy.
+    let part = model.solids.get(id).expect("part");
+    let params = TessellationParams::mass_properties(part, &model);
+    let volume = mesh_volume(&tessellate_solid(part, &model, &params));
     let error = (volume - exact).abs();
     assert!(
         error <= 1e-3 * bore_volume,

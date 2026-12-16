@@ -76,7 +76,7 @@ impl std::ops::AddAssign for FaceMoments {
 
 impl FaceMoments {
     /// Scale the volume/moment terms (area is unsigned and left unchanged).
-    fn scaled(mut self, s: f64) -> Self {
+    pub(crate) fn scaled(mut self, s: f64) -> Self {
         self.volume *= s;
         for i in 0..3 {
             self.m1[i] *= s;
@@ -89,7 +89,14 @@ impl FaceMoments {
 
 /// Accumulate the divergence-theorem contribution of ONE quadrature node.
 /// `cross = r_u × r_v` carries the area element; `sign` orients it outward.
-fn accumulate_node(r: Point3, ru: Vector3, rv: Vector3, sign: f64, w: f64, out: &mut FaceMoments) {
+pub(crate) fn accumulate_node(
+    r: Point3,
+    ru: Vector3,
+    rv: Vector3,
+    sign: f64,
+    w: f64,
+    out: &mut FaceMoments,
+) {
     let cross = ru.cross(&rv);
     out.area += w * cross.magnitude(); // area uses the magnitude, no sign
     let (x, y, z) = (r.x, r.y, r.z);

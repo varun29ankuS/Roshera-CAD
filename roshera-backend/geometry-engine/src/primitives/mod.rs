@@ -1,6 +1,7 @@
 // Core topology modules
 pub mod allocation;
 pub mod blending_surfaces;
+pub mod boundary_mass_properties;
 pub mod curve;
 pub mod datum;
 pub mod development;

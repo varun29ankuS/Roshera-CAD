@@ -5115,20 +5115,15 @@ impl BRepModel {
     /// principal axes and radius of gyration in a single
     /// [`crate::primitives::solid::SolidMassProperties`] report.
     ///
-    /// **Always routes through [`Self::mesh_based_mass_properties`].**
-    /// The analytical face-by-face pipeline on `Solid::compute_mass_properties`
-    /// is the only place the kernel can compute volume / surface area /
-    /// COM in closed form, but its **inertia tensor** is the shell-level
-    /// box-approximation (`Shell::compute_mass_properties`, shell.rs:516)
-    /// fed through a parallel-axis shift that mixes density-1 second
-    /// moments with full-mass shift terms — wrong by `density` for
-    /// every solid and wrong by O(1) for non-box geometry. The mesh
-    /// path produces an exact (to tessellation tolerance) inertia
-    /// tensor for arbitrary geometry via Tonon (2004) per-tetrahedron
-    /// formulas, so we use it uniformly. The wire-visible
-    /// [`crate::primitives::solid::MassPropertiesMethod::Analytical`]
-    /// variant is reserved for when the shell-level inertia is fixed
-    /// (Future Work in `linear-inventing-oasis.md`).
+    /// **Always measures [`Self::mesh_based_mass_properties`] first** — it is
+    /// both the fallback and the independent oracle — then serves, in order:
+    /// the algebraically exact untrimmed-polyhedron integral; the
+    /// boundary-integrated (Green's theorem) result for solids bounded by
+    /// planes, cylinders, cones and spheres
+    /// ([`crate::primitives::boundary_mass_properties`]); otherwise the mesh
+    /// estimate. Either analytic result is served only if it agrees with the
+    /// mesh oracle, and each carries its own provenance label
+    /// ([`crate::primitives::solid::MassPropertiesMethod::Analytical`]).
     ///
     /// Result is installed into
     /// [`crate::primitives::solid::Solid::install_mass_props_cache`]
@@ -5170,12 +5165,83 @@ impl BRepModel {
         // fast by the analytic divergence-theorem quadrature: no trim recursion
         // runs, so there is none of the curved-boundary slowdown that keeps the
         // analytic path off the hot route for trimmed/curved solids. Trimmed or
-        // curved solids do NOT qualify and keep the honest mesh estimate — the
-        // kernel refuses to claim an exactness it cannot back.
+        // curved solids do NOT qualify for this algebraically exact path.
+        if let Some(exact) = self.try_exact_polyhedron_mass_properties(solid_id, &mesh) {
+            return Some(exact);
+        }
+        // Solids bounded by planes, cylinders, cones and spheres — trimmed or
+        // not — integrate along their exact face boundaries (Green's theorem)
+        // to ~1e-13, labelled with that self-certified bound. Anything outside
+        // that envelope, or any disagreement with the mesh oracle, keeps the
+        // honest mesh estimate: the kernel refuses to claim an accuracy it
+        // cannot back.
         Some(
-            self.try_exact_polyhedron_mass_properties(solid_id, &mesh)
+            self.try_exact_boundary_mass_properties(solid_id, &mesh)
                 .unwrap_or(mesh),
         )
+    }
+
+    /// The boundary-integrated (Green's theorem) mass properties of a solid
+    /// whose every face lies on a plane, cylinder, cone or sphere — see
+    /// [`crate::primitives::boundary_mass_properties`]. Returns `None` (the
+    /// caller keeps the honest mesh estimate) when the integrator refuses the
+    /// solid, when the result fails the physical-validity contract, or when it
+    /// disagrees with the independent mesh oracle by more than the mesh's own
+    /// error band: that cross-check is what stops an orientation-convention
+    /// slip (a sphere cap measured as its complement, a hole counted as
+    /// material) from being served as a certified number.
+    fn try_exact_boundary_mass_properties(
+        &self,
+        solid_id: u32,
+        mesh: &crate::primitives::solid::SolidMassProperties,
+    ) -> Option<crate::primitives::solid::SolidMassProperties> {
+        let solid = self.solids.get(solid_id)?;
+        // Same unit convention as the mesh path (kg/m³ → kg/mm³).
+        const KG_PER_M3_TO_KG_PER_MM3: f64 = 1e-9;
+        let density = solid.attributes.material.density * KG_PER_M3_TO_KG_PER_MM3;
+        let result =
+            match crate::primitives::boundary_mass_properties::integrate_solid_exact_boundary(
+                solid_id, self, density,
+            ) {
+                Ok(result) => result,
+                Err(reason) => {
+                    tracing::debug!(
+                        "boundary mass properties refused for solid {solid_id}: {reason:?}; \
+                         serving the mesh estimate"
+                    );
+                    return None;
+                }
+            };
+        let props = result.properties;
+        check_mass_properties_physical(
+            props.volume,
+            props.surface_area,
+            &props.inertia_tensor,
+            props.principal_moments,
+        )
+        .ok()?;
+
+        // Mesh-oracle guard. The mesh is good to ~1e-4 on these solids, so a
+        // 1e-3 disagreement can only be a defect in the exact path.
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-12);
+        let com_gap = (props.center_of_mass - mesh.center_of_mass).magnitude();
+        let disagrees = rel(props.volume, mesh.volume) > 1e-3
+            || rel(props.surface_area, mesh.surface_area) > 1e-3
+            || com_gap > 1e-3 * result.characteristic_length
+            || (0..3).any(|k| rel(props.inertia_tensor[k][k], mesh.inertia_tensor[k][k]) > 5e-2);
+        if disagrees {
+            tracing::warn!(
+                "boundary mass properties for solid {solid_id} disagree with the mesh \
+                 oracle (volume {} vs {}, area {} vs {}, centroid gap {com_gap}); \
+                 refusing the exact result and serving the mesh estimate",
+                props.volume,
+                mesh.volume,
+                props.surface_area,
+                mesh.surface_area
+            );
+            return None;
+        }
+        Some(props)
     }
 
     /// [`Self::calculate_solid_volume`] for many solids at once: each

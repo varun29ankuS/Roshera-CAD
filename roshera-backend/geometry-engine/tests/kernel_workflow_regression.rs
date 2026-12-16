@@ -887,13 +887,16 @@ fn mass_props_method_discriminates_analytical_vs_tessellated() {
 
     // Contract (mass-properties HONESTY campaign): the entry point serves the
     // EXACT analytic path for a solid it can integrate exactly — an untrimmed
-    // polyhedron (all faces planar full-parameter rectangles) — and the honest
-    // mesh (Tonon 2004) estimate for everything else. A centred box is the
-    // canonical untrimmed polyhedron, so it now advertises `Analytical` (its
-    // provenance is `Exact` throughout). A sphere is curved (trimmed/periodic
-    // faces the analytic path cannot yet integrate exactly) so it stays
-    // `Tessellated`, honestly labelled `Approximate`. The discriminator field
-    // still surfaces the achieved tessellation tolerance for the mesh path.
+    // polyhedron (all faces planar full-parameter rectangles) — the
+    // boundary-integrated (Green's theorem) analytic path for solids bounded by
+    // planes, cylinders, cones and spheres, and the honest mesh (Tonon 2004)
+    // estimate for everything else. A centred box is the canonical untrimmed
+    // polyhedron, so it advertises `Analytical` (its provenance is `Exact`
+    // throughout). A sphere is integrated along its boundary: `Analytical`,
+    // labelled `Approximate { AnalyticQuadrature }` with a ~1e-12 bound. A
+    // torus (periodic in both directions) is outside that envelope, so it
+    // stays `Tessellated`, honestly labelled `Approximate`; the discriminator
+    // field still surfaces the achieved tessellation tolerance there.
     let mut model = BRepModel::new();
     let box_id = make_box(&mut model, 2.0, 2.0, 2.0);
     let box_mp = model
@@ -916,8 +919,36 @@ fn mass_props_method_discriminates_analytical_vs_tessellated() {
         .mass_properties_for(sphere_id)
         .expect("sphere mass props must resolve");
     assert!(
-        matches!(sphere_mp.method, MassPropertiesMethod::Tessellated { .. }),
-        "sphere must use the tessellated path, got {:?}",
+        matches!(sphere_mp.method, MassPropertiesMethod::Analytical),
+        "a sphere must use the boundary-integrated analytic path, got {:?}",
         sphere_mp.method
+    );
+    assert!(
+        matches!(
+            sphere_mp.provenance.volume,
+            geometry_engine::primitives::solid::Exactness::Approximate {
+                method: geometry_engine::primitives::solid::MassPropMethod::AnalyticQuadrature,
+                rel_error_bound,
+            } if rel_error_bound <= 1e-10
+        ),
+        "sphere volume provenance must be a tight analytic-quadrature bound, got {:?}",
+        sphere_mp.provenance.volume
+    );
+
+    let mut model = BRepModel::new();
+    let torus_id = match TopologyBuilder::new(&mut model)
+        .create_torus_3d(Point3::ORIGIN, Vector3::Z, 5.0, 1.0)
+        .expect("torus")
+    {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected a solid, got {other:?}"),
+    };
+    let torus_mp = model
+        .mass_properties_for(torus_id)
+        .expect("torus mass props must resolve");
+    assert!(
+        matches!(torus_mp.method, MassPropertiesMethod::Tessellated { .. }),
+        "a torus must use the tessellated path, got {:?}",
+        torus_mp.method
     );
 }

@@ -115,10 +115,11 @@ fn box_report_is_labelled_exact_and_is_exact() {
     }
 }
 
-/// A CYLINDER has trimmed disk caps — the analytic integrator is NOT reliable
-/// there, so the kernel must NOT claim `Exact`. It serves the mesh estimate,
-/// honestly labelled `Approximate`, and the stated bound MUST contain the
-/// observed error (self-certified accuracy that does not lie).
+/// A CYLINDER is curved and its caps are trimmed disks — no closed form is
+/// served, so the kernel must NOT claim `Exact`. It serves the
+/// boundary-integrated (Green's theorem) estimate, labelled `Approximate`, and
+/// the stated bound MUST contain the observed error (self-certified accuracy
+/// that does not lie).
 #[test]
 fn cylinder_inertia_is_honest_approximate_with_containing_bound() {
     let mut m = BRepModel::new();

@@ -187,6 +187,10 @@ fn apply_transform_in_place(
         validate_transformed_solid(model, solid)?;
     }
 
+    // Past the last fallible step (the rollback snapshot does not carry this
+    // sidecar): move each face's recorded interior point with it.
+    move_face_interior_points(model, &entities.faces, transform);
+
     // Slice 5: vertices moved → solid bbox changed → location
     // descriptor stale.
     model.location_cache.invalidate(solid_id);
@@ -240,6 +244,8 @@ fn transform_faces_body(
     if options.update_parameterization {
         transform_surfaces(model, &faces, &transform)?;
     }
+
+    move_face_interior_points(model, &faces, &transform);
 
     let output_face_ids: Vec<u32> = faces.clone();
     model.record_operation(
@@ -581,6 +587,22 @@ fn reversed_parameter_span(
             .is_ok_and(|q| q.distance(&image) <= tol);
     }
     (rev && !same).then_some(span)
+}
+
+/// Move each face's recorded interior point (`BRepModel::cap_apex_hint`)
+/// with the face. The point says WHICH side of its loops a face on a closed
+/// surface is — the tessellator builds a sphere cap from it and the
+/// boundary mass-properties integrator puts its pole there — so one left
+/// behind by a transform names the wrong region: a sphere cap turned half a
+/// turn about its centre was meshed and measured as its complement (volume
+/// 322.5 for a 113.1 cap).
+fn move_face_interior_points(model: &BRepModel, face_ids: &[FaceId], transform: &Matrix4) {
+    for face_id in face_ids {
+        if let Some(mut hint) = model.cap_apex_hint.get_mut(face_id) {
+            let moved = transform.transform_point(&hint);
+            *hint = moved;
+        }
+    }
 }
 
 /// Transform surfaces
