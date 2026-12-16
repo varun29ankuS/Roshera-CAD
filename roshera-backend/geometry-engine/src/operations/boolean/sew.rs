@@ -1146,13 +1146,12 @@ pub(super) fn group_faces_by_adjacency(faces: &[SplitFace], model: &BRepModel) -
         }
     }
 
-    // If all faces are isolated (no shared edges), put them all in one shell
-    // This is the common case for faces selected from two different solids
-    let roots: HashSet<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
-    if roots.len() == n && n > 1 {
-        // No shared edges found — group everything into one shell
-        return vec![(0..n).collect()];
-    }
+    // A face that shares no edge with any other is a component of its own.
+    // Either it closes by itself (a sphere, or a torus whose edges are its own
+    // seams), so it bounds a body alone, or it is open and the shells built
+    // from it are rejected downstream. Lumping isolated faces into one shell
+    // turned two apart spheres into a single shell whose Euler count matched
+    // no closed surface.
 
     // Collect components. The union-find *partition* is independent of union
     // order, but `HashMap::into_values()` would emit the groups in a per-process
