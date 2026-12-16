@@ -1,5 +1,48 @@
 use super::*;
 
+/// Whether the closed cut curve `curve_id` retraces one of the face's own
+/// CLOSED boundary edges (a full rim circle): every one of a set of samples
+/// along each lies on the other within ten distance tolerances.
+fn closed_cut_retraces_boundary(
+    model: &BRepModel,
+    curve_id: CurveId,
+    boundary_edges: &[(EdgeId, bool)],
+    tolerance: &Tolerance,
+) -> bool {
+    const SAMPLES: usize = 8;
+    let near = tolerance.distance() * 10.0;
+    let Some(cut) = model.curves.get(curve_id) else {
+        return false;
+    };
+    let cut_range = cut.parameter_range();
+    let on = |curve: &dyn Curve, p: &Point3| {
+        curve
+            .closest_point(p, *tolerance)
+            .is_ok_and(|(_, q)| (q - *p).magnitude() <= near)
+    };
+    boundary_edges.iter().any(|&(eid, _)| {
+        let Some(edge) = model.edges.get(eid) else {
+            return false;
+        };
+        if edge.start_vertex != edge.end_vertex {
+            return false;
+        }
+        let Some(rim) = model.curves.get(edge.curve_id) else {
+            return false;
+        };
+        let (a, b) = (edge.param_range.start, edge.param_range.end);
+        (0..SAMPLES).all(|k| {
+            let f = k as f64 / SAMPLES as f64;
+            let t_cut = cut_range.start + (cut_range.end - cut_range.start) * f;
+            let t_rim = a + (b - a) * f;
+            match (cut.point_at(t_cut), rim.point_at(t_rim)) {
+                (Ok(pc), Ok(pr)) => on(rim, &pc) && on(cut, &pr),
+                _ => false,
+            }
+        })
+    })
+}
+
 /// Split a single face by multiple curves.
 ///
 /// `origin_solid` identifies which of the two boolean operands this face
@@ -301,11 +344,26 @@ pub(super) fn split_face_by_curves(
             .as_ref()
             .map(|&(a, b)| boundary_vid_set.contains(&a) && boundary_vid_set.contains(&b))
             .unwrap_or(false);
-        let coincides_with_boundary = both_endpoints_on_boundary
-            && cut_pair
-                .as_ref()
-                .map(|p| boundary_pairs.contains(p))
-                .unwrap_or(false);
+        // A CLOSED cut (one vertex, a full circle) has no vertex pair to
+        // compare, so it is judged by its geometry: it retraces the face's
+        // own closed boundary edge when every sample of each lies on the
+        // other. Kept, it split the face along its own rim into arcs -- the
+        // right shape with extra topology (a cylinder unioned with itself
+        // came back with its rims cut into three arcs each, 2026-12-16).
+        let closed_retrace = snapped_sv != crate::primitives::vertex::INVALID_VERTEX_ID
+            && snapped_sv == snapped_ev
+            && closed_cut_retraces_boundary(
+                model,
+                curve_id,
+                &boundary_edges,
+                &options.common.tolerance,
+            );
+        let coincides_with_boundary = closed_retrace
+            || both_endpoints_on_boundary
+                && cut_pair
+                    .as_ref()
+                    .map(|p| boundary_pairs.contains(p))
+                    .unwrap_or(false);
 
         // Void-cut detection (#27): if every interior sample of this cut
         // projects strictly inside one pre-existing hole polygon, the cut

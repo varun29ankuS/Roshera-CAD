@@ -539,7 +539,19 @@ pub(super) fn build_shells_from_faces(
             // Record the kept cap's apex (its interior point) so
             // `tessellate_spherical_cap` picks the correct hemisphere — the
             // geometric c_center test is degenerate for a great-circle cut.
-            if let Some(ip) = split_face.interior_point {
+            // A face copied WHOLE (never split) is the same face as its
+            // parent, so it keeps the parent's recorded point: dropped, the
+            // copy of a sphere cap had no record of which side of its rim it
+            // lies on, and its exact measure fell back to the mesh (a cap
+            // intersected with its own full sphere measured 6e-5 short,
+            // 2026-12-16).
+            let hint = split_face.interior_point.or_else(|| {
+                (!split_face.was_split)
+                    .then(|| model.cap_apex_hint.get(&split_face.original_face))
+                    .flatten()
+                    .map(|h| *h.value())
+            });
+            if let Some(ip) = hint {
                 model.cap_apex_hint.insert(face_id, ip);
             }
             if !inner_loop_ids.is_empty() {

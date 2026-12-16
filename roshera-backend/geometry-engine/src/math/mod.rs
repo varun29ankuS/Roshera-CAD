@@ -242,6 +242,24 @@ pub enum MathError {
         /// The maximum deviation actually measured (world units).
         achieved: f64,
     },
+
+    /// An iterative algorithm reached the work bound derived for its input
+    /// (a step count, a branch count) before it finished. Its partial answer
+    /// is NOT returned: a march cut short is a curve with a missing piece,
+    /// which no caller can tell from a complete one. The bound is a work
+    /// count, never wall-clock time, so the refusal is deterministic.
+    WorkBoundExceeded {
+        /// What ran out (e.g. "steps in one branch").
+        what: String,
+        /// The bound that was reached.
+        bound: usize,
+    },
+
+    /// Two surfaces coincide over an AREA: they share a patch, not a curve,
+    /// so asking for their intersection CURVES has no answer. Raised by the
+    /// general surface-surface marcher, which would otherwise find a seed at
+    /// every sample of the shared patch and walk it without end.
+    CoincidentSurfaces(String),
 }
 
 impl std::fmt::Display for MathError {
@@ -288,6 +306,14 @@ impl std::fmt::Display for MathError {
                 "fit deviates {:.6e} from the true geometry, exceeding the requested tolerance {:.6e}",
                 achieved, requested
             ),
+            MathError::WorkBoundExceeded { what, bound } => write!(
+                f,
+                "work bound reached: {} (bound {}); the partial result is refused",
+                what, bound
+            ),
+            MathError::CoincidentSurfaces(msg) => {
+                write!(f, "surfaces coincide over an area: {}", msg)
+            }
         }
     }
 }

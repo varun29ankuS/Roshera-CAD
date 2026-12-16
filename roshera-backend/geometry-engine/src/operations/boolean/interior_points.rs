@@ -980,6 +980,55 @@ fn cylinder_fragment_contains_point(
     Some(true)
 }
 
+/// A point ON an unsplit torus face: the torus at the middle of the face's
+/// own `(u, v)` domain.
+///
+/// The boundary-edge centroid below is no point of a torus face: a whole
+/// torus is bounded only by its two seam circles (each walked twice), whose
+/// midpoints average to a point INSIDE the tube -- off the surface, so the
+/// face classified Inside even against an identical torus, and a torus
+/// unioned with itself came back empty (2026-12-16). Unlike the cylinder,
+/// sphere and cone, no projection of that centroid is attempted: the torus's
+/// nearest point to it can land on either seam.
+///
+/// The domain is the one the tessellator measures from the face's boundary
+/// loop (`measure_face_uv_domain`); a face it refuses to measure is answered
+/// only when it is the WHOLE torus -- no parameter limits, and a boundary made
+/// of seam edges alone (every edge walked twice) -- whose domain is the
+/// surface's own. `None` for anything else, which keeps the legacy centroid.
+fn unsplit_torus_face_point(model: &BRepModel, face: &SplitFace) -> Option<Point3> {
+    use crate::primitives::surface::Torus;
+    if face.was_split || !face.inner_loops.is_empty() {
+        return None;
+    }
+    let torus = model
+        .surfaces
+        .get(face.surface)?
+        .as_any()
+        .downcast_ref::<Torus>()?;
+    let original = model.faces.get(face.original_face)?;
+    let [u0, u1, v0, v1] =
+        match crate::tessellation::surface::measure_face_uv_domain(original, model) {
+            Some(dom) => dom,
+            None => {
+                let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+                for &(eid, _) in &face.boundary_edges {
+                    *uses.entry(eid).or_insert(0) += 1;
+                }
+                let seam_only = !uses.is_empty() && uses.values().all(|&n| n == 2);
+                if torus.param_limits.is_some() || !seam_only {
+                    return None;
+                }
+                let ((u0, u1), (v0, v1)) = torus.parameter_bounds();
+                [u0, u1, v0, v1]
+            }
+        };
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    torus.point_at(0.5 * (u0 + u1), 0.5 * (v0 + v1)).ok()
+}
+
 pub(super) fn get_face_interior_point(
     model: &BRepModel,
     face: &SplitFace,
@@ -999,6 +1048,10 @@ pub(super) fn get_face_interior_point(
         if let Some(p) = face_with_hole_interior_point(model, face) {
             return Ok(p);
         }
+    }
+
+    if let Some(p) = unsplit_torus_face_point(model, face) {
+        return Ok(p);
     }
 
     // Collect midpoints of boundary edges (orientation does not affect

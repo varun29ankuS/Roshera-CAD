@@ -130,18 +130,40 @@ pub(super) fn split_cone_face_by_circles(
     // Point on the cone at axial distance v (u=0 generator).
     let cone_point = |v: f64| apex + axis * v + ref_dir * (v * tan);
 
+    // Does the face reach the apex? Only a POINTED cone lateral does. A
+    // frustum lateral has its own rim on the apex side (its small end): the
+    // apex-most circle is then that rim, and the cone between it and the apex
+    // is not part of the face at all. Emitting a "tip band" there invented a
+    // face beyond the frustum's small end -- classified Outside the other
+    // operand and kept by a union (a frustum unioned with itself came back
+    // with a phantom cone cap over its top, 2026-12-16).
+    let rim_tol = Tolerance::default().distance();
+    let has_apex_side_rim = face_boundary.iter().any(|&eid| {
+        model
+            .edges
+            .get(eid)
+            .and_then(|e| model.curves.get(e.curve_id))
+            .and_then(|c| c.as_any().downcast_ref::<Circle>())
+            .is_some_and(|c| {
+                c.normal().cross(&axis).magnitude() <= 1e-9
+                    && (c.center() - apex).dot(&axis) <= circles[0].0 + rim_tol
+            })
+    });
+
     let mut faces = Vec::new();
     // Apex tip band: apex .. circles[0]. One boundary loop.
-    faces.push(SplitFace {
-        was_split: true,
-        original_face: face_id,
-        surface: surface_id,
-        boundary_edges: circles[0].1.clone(),
-        classification: FaceClassification::OnBoundary,
-        from_solid: origin_solid,
-        interior_point: Some(cone_point(circles[0].0 * 0.5)),
-        inner_loops: Vec::new(),
-    });
+    if !has_apex_side_rim {
+        faces.push(SplitFace {
+            was_split: true,
+            original_face: face_id,
+            surface: surface_id,
+            boundary_edges: circles[0].1.clone(),
+            classification: FaceClassification::OnBoundary,
+            from_solid: origin_solid,
+            interior_point: Some(cone_point(circles[0].0 * 0.5)),
+            inner_loops: Vec::new(),
+        });
+    }
     // Frustum bands between consecutive circles (the last pair is the base band).
     //
     // OUTER = the LARGER-radius rim (`hi_loop`, larger axial distance from the

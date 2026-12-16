@@ -225,6 +225,140 @@ fn nominal_march_step(seeds: &[IntersectionPoint], tolerance: &Tolerance) -> f64
     (diagonal / CHORDS_PER_FEATURE_DIAGONAL).max(tolerance.distance() * 10.0)
 }
 
+/// The work a single [`intersect_surfaces`] march may do, as COUNTS derived
+/// from the input -- never wall-clock time, so a refusal is deterministic.
+/// Reaching any of them is [`MathError::WorkBoundExceeded`]: the march is
+/// refused, never returned cut short.
+#[derive(Clone, Copy, Debug)]
+struct MarchBudget {
+    /// Accepted samples in one direction of one branch.
+    steps_per_branch: usize,
+    /// Predictor-corrector iterations (accepted steps AND retries) summed
+    /// over every branch of the call.
+    total_iterations: usize,
+    /// Branches traced (one per seed not already on a traced branch).
+    max_branches: usize,
+}
+
+/// A branch's longest legitimate length, in diameters of the region the
+/// marcher samples: a closed branch spanning the whole region is a circle of
+/// length `pi * D`; twice that admits a branch that winds once more.
+const BRANCH_LENGTH_IN_DIAMETERS: f64 = 2.0 * std::f64::consts::PI;
+/// Head-room over the step-law estimate, for the step law's own back-offs
+/// (a chord halves on every rejected turn or sagitta).
+const STEP_HEADROOM: f64 = 4.0;
+/// Floor on [`MarchBudget::steps_per_branch`]: a small region still gets
+/// enough samples for its curvature to be resolved at the turn target.
+const MIN_STEPS_PER_BRANCH: usize = 4_096;
+/// Ceiling on [`MarchBudget::steps_per_branch`] -- sized so a full circular
+/// branch is traceable at the sagitta chord across the model scales the
+/// kernel supports: a diameter-100 ring at `tol = 1e-6` has a sagitta chord of
+/// `sqrt(8 * 50 * 1e-6) = 0.02` against a circumference of 314, i.e. ~15,700
+/// samples.
+const MAX_STEPS_PER_BRANCH: usize = 65_536;
+/// Branch-equivalents of iterations one call may spend in total.
+const TOTAL_ITERATIONS_IN_BRANCHES: usize = 16;
+
+impl MarchBudget {
+    /// Budget for a march over a region of diameter `extent` (the diagonal of
+    /// surface 1's sampled box), at the given nominal chord, with a seed grid
+    /// of `n_u x n_v` samples.
+    ///
+    /// The step law (see [`trace_direction`]) settles at the smaller of the
+    /// step ceiling (`8 x nominal`, a straight branch) and the sagitta chord
+    /// `sqrt(8 R tol)`; over a branch bending at the region's own scale
+    /// (`R = D/2`) that is `sqrt(4 D tol)`. A branch of the longest legitimate
+    /// length then needs `length / chord` samples, given [`STEP_HEADROOM`] and
+    /// clamped to `[MIN_STEPS_PER_BRANCH, MAX_STEPS_PER_BRANCH]`.
+    ///
+    /// Branches: a curve crosses each row and each column of the seed grid a
+    /// bounded number of times, so the distinct branches a grid can seed are
+    /// bounded by its row-plus-column count; twice that is the cap.
+    fn derive(
+        extent: f64,
+        nominal_step: f64,
+        n_u: usize,
+        n_v: usize,
+        tolerance: &Tolerance,
+    ) -> Self {
+        let tol = tolerance.distance().max(f64::MIN_POSITIVE);
+        let extent = if extent.is_finite() && extent > 0.0 {
+            extent
+        } else {
+            nominal_step * CHORDS_PER_FEATURE_DIAGONAL
+        };
+        let ceiling_chord = nominal_step * 8.0;
+        let sagitta_chord = (4.0 * extent * tol).sqrt();
+        let chord = ceiling_chord.min(sagitta_chord).max(tol * 10.0);
+        let estimate = BRANCH_LENGTH_IN_DIAMETERS * extent / chord * STEP_HEADROOM;
+        let steps_per_branch = if estimate.is_finite() {
+            (estimate.ceil() as usize).clamp(MIN_STEPS_PER_BRANCH, MAX_STEPS_PER_BRANCH)
+        } else {
+            MAX_STEPS_PER_BRANCH
+        };
+        Self {
+            steps_per_branch,
+            total_iterations: steps_per_branch * TOTAL_ITERATIONS_IN_BRANCHES,
+            max_branches: 2 * (n_u + n_v),
+        }
+    }
+}
+
+/// Points binned on a cubic grid, for "is any of them within `radius` of this
+/// point" in time proportional to the points near it -- the marcher's seed
+/// consumption and curve de-duplication were all-pairs scans, quadratic in
+/// the samples of a long trace.
+struct PointBins {
+    cell: f64,
+    bins: std::collections::HashMap<(i64, i64, i64), Vec<Point3>>,
+}
+
+impl PointBins {
+    fn new(points: &[Point3], radius: f64) -> Self {
+        let cell = radius.max(f64::MIN_POSITIVE);
+        let mut bins: std::collections::HashMap<(i64, i64, i64), Vec<Point3>> =
+            std::collections::HashMap::new();
+        for p in points {
+            bins.entry(Self::key(cell, p)).or_default().push(*p);
+        }
+        Self { cell, bins }
+    }
+
+    fn key(cell: f64, p: &Point3) -> (i64, i64, i64) {
+        // Saturating float-to-int casts: a non-finite or huge coordinate lands
+        // in an extreme bin rather than wrapping.
+        (
+            (p.x / cell).floor() as i64,
+            (p.y / cell).floor() as i64,
+            (p.z / cell).floor() as i64,
+        )
+    }
+
+    /// Whether some binned point lies strictly within `radius` (at most the
+    /// cell size) of `p`.
+    fn any_within(&self, p: &Point3, radius: f64) -> bool {
+        let r_sq = radius * radius;
+        let (i, j, k) = Self::key(self.cell, p);
+        for di in -1..=1_i64 {
+            for dj in -1..=1_i64 {
+                for dk in -1..=1_i64 {
+                    let key = (
+                        i.saturating_add(di),
+                        j.saturating_add(dj),
+                        k.saturating_add(dk),
+                    );
+                    if let Some(bin) = self.bins.get(&key) {
+                        if bin.iter().any(|q| (*q - *p).magnitude_squared() < r_sq) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Predictor–corrector marching from grid-found seeds.
 ///
 /// Each connected intersection branch is traced once: after a seed is traced,
@@ -234,31 +368,31 @@ fn nominal_march_step(seeds: &[IntersectionPoint], tolerance: &Tolerance) -> f64
 ///
 /// The marching chord is derived from the traced feature's size
 /// ([`nominal_march_step`]), so the step budget covers a branch at any model
-/// scale.
+/// scale. The work is bounded by a [`MarchBudget`] derived from the sampled
+/// region; two surfaces that share an AREA are refused at seeding
+/// ([`MathError::CoincidentSurfaces`]).
 fn intersect_surfaces_marching(
     surface1: &dyn Surface,
     surface2: &dyn Surface,
     tolerance: &Tolerance,
 ) -> MathResult<Vec<IntersectionCurve>> {
-    let mut curves = Vec::new();
-
     let t_start = std::time::Instant::now();
-    let seeds = find_intersection_seeds(surface1, surface2, tolerance)?;
-    let mut consumed = vec![false; seeds.len()];
-
-    let nominal_step = nominal_march_step(&seeds, tolerance);
+    let cloud = find_intersection_seeds(surface1, surface2, tolerance)?;
+    let nominal_step = nominal_march_step(&cloud.seeds, tolerance);
+    let budget = MarchBudget::derive(cloud.extent, nominal_step, cloud.n_u, cloud.n_v, tolerance);
 
     if ssi_trace_enabled() {
         eprintln!(
-            "[ssi] pair {:?}x{:?} seeds={} nominal_step={:.6e} tol={:.3e} (seeding {:.1?})",
+            "[ssi] pair {:?}x{:?} seeds={} nominal_step={:.6e} tol={:.3e} budget={:?} (seeding {:.1?})",
             surface1.surface_type(),
             surface2.surface_type(),
-            seeds.len(),
+            cloud.seeds.len(),
             nominal_step,
             tolerance.distance(),
+            budget,
             t_start.elapsed(),
         );
-        for (k, s) in seeds.iter().enumerate() {
+        for (k, s) in cloud.seeds.iter().enumerate() {
             eprintln!(
                 "[ssi]   seed {k}: pos=({:.4},{:.4},{:.4}) tangent=({:.3},{:.3},{:.3}) uv1=({:.4},{:.4}) uv2=({:.4},{:.4})",
                 s.position.x,
@@ -275,24 +409,80 @@ fn intersect_surfaces_marching(
         }
     }
 
+    let curves = march_seeds(
+        surface1,
+        surface2,
+        &cloud.seeds,
+        nominal_step,
+        tolerance,
+        &budget,
+    )?;
+
+    if ssi_trace_enabled() {
+        eprintln!(
+            "[ssi] pair done: {} curve(s), total {:.1?}",
+            curves.len(),
+            t_start.elapsed(),
+        );
+    }
+    Ok(curves)
+}
+
+/// Trace one branch per unconsumed seed, within `budget`.
+fn march_seeds(
+    surface1: &dyn Surface,
+    surface2: &dyn Surface,
+    seeds: &[IntersectionPoint],
+    nominal_step: f64,
+    tolerance: &Tolerance,
+    budget: &MarchBudget,
+) -> MathResult<Vec<IntersectionCurve>> {
+    let mut curves = Vec::new();
+    let mut consumed = vec![false; seeds.len()];
+    let mut work = 0usize;
+    let mut branches = 0usize;
+
     // Coverage radius for consuming seeds that fall on an already-traced
     // branch. Generous relative to the nominal chord so a seed sitting
     // between two traced samples is still absorbed.
     let coverage = (nominal_step * 4.0).max(tolerance.distance() * 100.0);
-    let coverage_sq = coverage * coverage;
 
     for i in 0..seeds.len() {
         if consumed[i] {
             continue;
         }
         consumed[i] = true;
+        branches += 1;
+        if branches > budget.max_branches {
+            return Err(MathError::WorkBoundExceeded {
+                what: format!(
+                    "branches traced by the surface-surface marcher ({} seeds left untraced)",
+                    consumed.iter().filter(|c| !**c).count()
+                ),
+                bound: budget.max_branches,
+            });
+        }
 
         let t_branch = std::time::Instant::now();
-        let curve =
-            match trace_intersection_curve(surface1, surface2, seeds[i], tolerance, nominal_step) {
-                Ok(c) if c.points.len() >= 2 => c,
-                _ => continue,
-            };
+        let curve = match trace_intersection_curve(
+            surface1,
+            surface2,
+            seeds[i],
+            tolerance,
+            nominal_step,
+            budget,
+            &mut work,
+        ) {
+            Ok(c) if c.points.len() >= 2 => c,
+            Ok(_) => continue,
+            // The march's own refusals end the march: a bound reached, or a
+            // trace that ran along a band of tangential contact. Any other
+            // trace failure drops that one seed, as before.
+            Err(e @ (MathError::WorkBoundExceeded { .. } | MathError::CoincidentSurfaces(_))) => {
+                return Err(e)
+            }
+            Err(_) => continue,
+        };
         if ssi_trace_enabled() {
             eprintln!(
                 "[ssi]   branch from seed {i}: points={} closed={} ({:.1?})",
@@ -303,15 +493,9 @@ fn intersect_surfaces_marching(
         }
 
         // Consume every remaining seed that lies on this traced branch.
+        let bins = PointBins::new(&curve.points, coverage);
         for (j, seed) in seeds.iter().enumerate() {
-            if consumed[j] {
-                continue;
-            }
-            let on_curve = curve
-                .points
-                .iter()
-                .any(|p| (*p - seed.position).magnitude_squared() < coverage_sq);
-            if on_curve {
+            if !consumed[j] && bins.any_within(&seed.position, coverage) {
                 consumed[j] = true;
             }
         }
@@ -320,15 +504,6 @@ fn intersect_surfaces_marching(
     }
 
     deduplicate_curves(&mut curves, tolerance);
-
-    if ssi_trace_enabled() {
-        eprintln!(
-            "[ssi] pair done: {} curve(s), total {:.1?}",
-            curves.len(),
-            t_start.elapsed(),
-        );
-    }
-
     Ok(curves)
 }
 
@@ -425,13 +600,34 @@ fn seed_grid(
     Ok((grid, grid, (du * du + dv * dv).sqrt()))
 }
 
+/// The seeds of one march and the sampling they came from.
+struct SeedCloud {
+    seeds: Vec<IntersectionPoint>,
+    /// Seed-grid sample counts along `u` and `v` on surface 1.
+    n_u: usize,
+    n_v: usize,
+    /// Diagonal of the box of surface 1's grid samples: the size of the
+    /// region the march can visit.
+    extent: f64,
+}
+
 /// Grid-sample surface 1 and project each sample onto surface 2; retain
 /// samples whose projection lands within distance tolerance.
+///
+/// **Area contact is refused here.** A sample lying ON surface 2 with the
+/// two normals parallel is a point of tangential contact. Along a transversal
+/// or tangential CURVE such samples are measure-zero: a curve can pass
+/// exactly through at most about one sample per grid row and column. When
+/// more than `n_u + n_v` samples are such contact points, the surfaces share
+/// an AREA, every sample of it is a "seed", and the march has no curve to
+/// trace -- it walks the shared patch without end (2026-12-16: a torus and an
+/// identical torus seeded 361 of 400 samples, each traced to the full step
+/// budget). That is [`MathError::CoincidentSurfaces`], before any tracing.
 fn find_intersection_seeds(
     surface1: &dyn Surface,
     surface2: &dyn Surface,
     tolerance: &Tolerance,
-) -> MathResult<Vec<IntersectionPoint>> {
+) -> MathResult<SeedCloud> {
     let mut seeds = Vec::new();
 
     let raw_bounds = surface1.parameter_bounds();
@@ -458,6 +654,11 @@ fn find_intersection_seeds(
     let (grid_u, grid_v, cell_scale) = seed_grid(surface1, bounds1)?;
     let seed_prefilter = (cell_scale * 2.0).max(tolerance.distance() * 1e4);
 
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut contact_samples = 0usize;
+    let contact_limit = grid_u + grid_v;
+
     for i in 0..grid_u {
         for j in 0..grid_v {
             let u_t = i as f64 / (grid_u - 1) as f64;
@@ -465,7 +666,10 @@ fn find_intersection_seeds(
             let u1 = bounds1.0 .0 + u_t * (bounds1.0 .1 - bounds1.0 .0);
             let v1 = bounds1.1 .0 + v_t * (bounds1.1 .1 - bounds1.1 .0);
 
-            let point1 = surface1.evaluate_full(u1, v1)?.position;
+            let eval1 = surface1.evaluate_full(u1, v1)?;
+            let point1 = eval1.position;
+            lo = Point3::new(lo.x.min(point1.x), lo.y.min(point1.y), lo.z.min(point1.z));
+            hi = Point3::new(hi.x.max(point1.x), hi.y.max(point1.y), hi.z.max(point1.z));
 
             let closest = match find_closest_point_on_surface(surface2, &point1, tolerance) {
                 Ok(c) => c,
@@ -474,6 +678,24 @@ fn find_intersection_seeds(
             let gap = (closest.position - point1).magnitude();
             if gap > seed_prefilter {
                 continue;
+            }
+            if gap <= tolerance.distance() {
+                let tangential = surface2
+                    .normal_at(closest.uv.0, closest.uv.1)
+                    .map(|n2| eval1.normal.cross(&n2).magnitude() <= tolerance.parallel_threshold())
+                    .unwrap_or(false);
+                if tangential {
+                    contact_samples += 1;
+                    if contact_samples > contact_limit {
+                        return Err(MathError::CoincidentSurfaces(format!(
+                            "{:?} and {:?}: more than {contact_limit} of {} grid samples lie on \
+                             both surfaces with parallel normals -- a shared patch, not a curve",
+                            surface1.surface_type(),
+                            surface2.surface_type(),
+                            grid_u * grid_v
+                        )));
+                    }
+                }
             }
 
             // Joint alternating projection: bounce between the two surfaces
@@ -497,7 +719,13 @@ fn find_intersection_seeds(
 
     deduplicate_seeds(&mut seeds, tolerance);
 
-    Ok(seeds)
+    let extent = (hi - lo).magnitude();
+    Ok(SeedCloud {
+        seeds,
+        n_u: grid_u,
+        n_v: grid_v,
+        extent: if extent.is_finite() { extent } else { 0.0 },
+    })
 }
 
 /// Joint refinement of a candidate `(uv1, uv2)` pair by alternating
@@ -741,6 +969,35 @@ fn compute_intersection_tangent(
     }
 }
 
+/// Length, in nominal chords, of a stretch of consecutive traced samples with
+/// parallel normals that ends a trace as a band of tangential contact.
+///
+/// Measured as a LENGTH, never a sample count: a transversal branch passing
+/// an isolated tangency (two equal cylinders crossing at right angles touch
+/// at two points their curves pass through) has parallel normals only within
+/// `R x angle-tolerance` of that point -- about 2e-3 on a unit cylinder -- but
+/// the step law shrinks toward it, so it can take dozens of samples there.
+/// A shared band carries the trace for chords on end.
+const TANGENTIAL_RUN_CHORDS: f64 = 4.0;
+
+/// Whether the two surfaces' normals at `uv1` / `uv2` are parallel (either
+/// sense) within the angular tolerance.
+fn normals_parallel(
+    surface1: &dyn Surface,
+    surface2: &dyn Surface,
+    uv1: (f64, f64),
+    uv2: (f64, f64),
+    tolerance: &Tolerance,
+) -> bool {
+    match (
+        surface1.normal_at(uv1.0, uv1.1),
+        surface2.normal_at(uv2.0, uv2.1),
+    ) {
+        (Ok(n1), Ok(n2)) => n1.cross(&n2).magnitude() <= tolerance.parallel_threshold(),
+        _ => false,
+    }
+}
+
 /// Remove seed points within distance tolerance of each other.
 fn deduplicate_seeds(seeds: &mut Vec<IntersectionPoint>, tolerance: &Tolerance) {
     let mut i = 0;
@@ -790,14 +1047,14 @@ fn deduplicate_curves(curves: &mut Vec<IntersectionCurve>, tolerance: &Tolerance
                 total / (pts.len() - 1) as f64
             }
         };
-        let cover_sq = (mean_chord * 1.5).max(tolerance.distance() * 10.0).powi(2);
+        let cover = (mean_chord * 1.5).max(tolerance.distance() * 10.0);
+        // Binned once per retained curve: the all-pairs point scan this
+        // replaces was quadratic in the samples of two long traces.
+        let retained = PointBins::new(&curves[i].points, cover);
 
         let mut j = i + 1;
         while j < curves.len() {
-            let (retained, candidate) = {
-                let (head, tail) = curves.split_at(j);
-                (&head[i], &tail[0])
-            };
+            let candidate = &curves[j];
             let total = candidate.points.len();
             let dup = if total == 0 {
                 true
@@ -805,12 +1062,7 @@ fn deduplicate_curves(curves: &mut Vec<IntersectionCurve>, tolerance: &Tolerance
                 let on = candidate
                     .points
                     .iter()
-                    .filter(|p| {
-                        retained
-                            .points
-                            .iter()
-                            .any(|q| (**p - *q).magnitude_squared() < cover_sq)
-                    })
+                    .filter(|p| retained.any_within(p, cover))
                     .count();
                 (on as f64) >= OVERLAP_FRACTION * total as f64
             };
@@ -832,6 +1084,8 @@ fn trace_intersection_curve(
     seed: IntersectionPoint,
     tolerance: &Tolerance,
     nominal_step: f64,
+    budget: &MarchBudget,
+    work: &mut usize,
 ) -> MathResult<IntersectionCurve> {
     let mut curve = IntersectionCurve {
         points: vec![seed.position],
@@ -850,6 +1104,8 @@ fn trace_intersection_curve(
         1.0,
         tolerance,
         nominal_step,
+        budget,
+        work,
         &mut closed,
     )?;
 
@@ -879,6 +1135,8 @@ fn trace_intersection_curve(
         1.0,
         tolerance,
         nominal_step,
+        budget,
+        work,
         &mut closed_back,
     )?;
 
@@ -930,16 +1188,15 @@ fn trace_direction(
     direction: f64,
     tolerance: &Tolerance,
     nominal_step: f64,
+    budget: &MarchBudget,
+    work: &mut usize,
     closed_out: &mut bool,
 ) -> MathResult<()> {
-    /// Sample budget for ONE direction of ONE branch. Sized so a full circular
-    /// branch is traceable at the sagitta chord across the model scales the
-    /// kernel supports: a diameter-100 ring at `tol = 1e-6` has a sagitta chord
-    /// of `√(8·50·1e-6) = 0.02` against a circumference of 314, i.e. ~15,700
-    /// samples. This is a guard against a non-terminating trace, not a working
-    /// limit: every branch the kernel actually traces must finish well inside
-    /// it, and one that does not is a defect to diagnose, not a curve to trust.
-    const MAX_STEPS: usize = 65_536;
+    // Sample budget for ONE direction of ONE branch, and the call-wide
+    // iteration budget `work` is counted against: see `MarchBudget`. Every
+    // branch the kernel legitimately traces finishes well inside them; one
+    // that does not is refused (`WorkBoundExceeded`) -- a trace cut short is
+    // a curve with a missing piece, never returned as if whole.
     /// Ceiling on step growth over gentle (near-flat) curve regions so the
     /// trace covers length efficiently without under-sampling. Kept modest so
     /// the chord-scaled closure radius stays tight enough to close a loop near
@@ -963,6 +1220,7 @@ fn trace_direction(
     // cannot terminate, and a bound that is never reached is not a bound.
     let step_floor = (tol * 10.0).max(f64::MIN_POSITIVE);
     let step_ceiling = nominal_step * MAX_STEP_FACTOR;
+    let mut tangential_run = 0.0_f64;
 
     let seed_pos = curve.points.first().copied().unwrap_or(current.position);
     let seed_tangent = current.tangent * direction;
@@ -974,9 +1232,30 @@ fn trace_direction(
     // is what distinguishes "unbounded stepping" from "non-terminating retry".
     let (mut n_diverge, mut n_stationary, mut n_reject, mut n_iters) =
         (0usize, 0usize, 0usize, 0usize);
-    let mut why = "budget";
+    let why: &str;
 
-    while total_steps < MAX_STEPS {
+    loop {
+        if total_steps >= budget.steps_per_branch {
+            if ssi_trace_enabled() {
+                eprintln!(
+                    "[ssi]     dir {direction:+.0}: step bound {} reached (iters={n_iters})",
+                    budget.steps_per_branch
+                );
+            }
+            return Err(MathError::WorkBoundExceeded {
+                what: "steps in one direction of one surface-surface intersection branch"
+                    .to_string(),
+                bound: budget.steps_per_branch,
+            });
+        }
+        *work += 1;
+        if *work > budget.total_iterations {
+            return Err(MathError::WorkBoundExceeded {
+                what: "predictor-corrector iterations of one surface-surface intersection"
+                    .to_string(),
+                bound: budget.total_iterations,
+            });
+        }
         n_iters += 1;
         let predicted_pos = current.position + current.tangent * (step_size * direction);
 
@@ -1070,6 +1349,31 @@ fn trace_direction(
                 why = "closed";
                 break;
             }
+        }
+
+        // A sample where the two normals are parallel is a point of
+        // TANGENTIAL contact: the "tangent" there is the arbitrary fallback
+        // of `compute_intersection_tangent`, so the trace no longer follows
+        // any curve. A run of them means the surfaces touch along a band --
+        // a shared patch the seeding missed (it covered too few samples to
+        // tell), or a tangential contact the marcher cannot follow. Refused:
+        // a march through it walks the band at random and hands back curves
+        // that are on neither face's boundary nor on a cut (2026-12-16: two
+        // coincident cones traced 11 such "curves", and the boolean then spent
+        // minutes splitting faces along them).
+        if normals_parallel(surface1, surface2, corrected.uv1, corrected.uv2, tolerance) {
+            tangential_run += travel_len;
+            if tangential_run > TANGENTIAL_RUN_CHORDS * nominal_step {
+                return Err(MathError::CoincidentSurfaces(format!(
+                    "{:?} and {:?}: the trace ran {tangential_run:.3e} (over \
+                     {TANGENTIAL_RUN_CHORDS} nominal chords of {nominal_step:.3e}) with \
+                     parallel normals -- a band of tangential contact, not a transversal curve",
+                    surface1.surface_type(),
+                    surface2.surface_type()
+                )));
+            }
+        } else {
+            tangential_run = 0.0;
         }
 
         curve.points.push(corrected.position);
@@ -1725,5 +2029,148 @@ mod tests {
             is_closed: false,
         };
         assert!(intersection_curve_to_nurbs_checked(&too_few, 3, &s1, &s2, &t).is_err());
+    }
+
+    // ===== Work bounds: a march never runs unbounded, and never returns cut short =====
+
+    /// Seeds and nominal chord for two orthogonal unit cylinders -- a pair
+    /// with two closed branches the default budget traces comfortably.
+    fn orthogonal_cylinders() -> (Cylinder, Cylinder, SeedCloud, f64) {
+        let cyl_z = Cylinder::new(Point3::new(0.0, 0.0, -3.0), Vector3::Z, 1.0).expect("cyl_z");
+        let cyl_x = Cylinder::new(Point3::new(-3.0, 0.0, 0.0), Vector3::X, 1.0).expect("cyl_x");
+        let cloud = find_intersection_seeds(&cyl_z, &cyl_x, &tol()).expect("seeds");
+        let nominal = nominal_march_step(&cloud.seeds, &tol());
+        (cyl_z, cyl_x, cloud, nominal)
+    }
+
+    #[test]
+    fn the_derived_budget_traces_orthogonal_cylinders_without_refusal() {
+        let (a, b, cloud, nominal) = orthogonal_cylinders();
+        let budget = MarchBudget::derive(cloud.extent, nominal, cloud.n_u, cloud.n_v, &tol());
+        assert!(budget.steps_per_branch >= MIN_STEPS_PER_BRANCH);
+        assert!(budget.steps_per_branch <= MAX_STEPS_PER_BRANCH);
+        let curves = march_seeds(&a, &b, &cloud.seeds, nominal, &tol(), &budget)
+            .expect("a well-posed march fits its derived budget");
+        assert!(!curves.is_empty());
+    }
+
+    #[test]
+    fn a_branch_past_its_step_bound_is_refused_not_truncated() {
+        let (a, b, cloud, nominal) = orthogonal_cylinders();
+        let budget = MarchBudget {
+            steps_per_branch: 10,
+            total_iterations: usize::MAX,
+            max_branches: usize::MAX,
+        };
+        match march_seeds(&a, &b, &cloud.seeds, nominal, &tol(), &budget) {
+            Err(MathError::WorkBoundExceeded { bound, what }) => {
+                assert_eq!(bound, 10);
+                assert!(what.contains("steps"), "{what}");
+            }
+            other => panic!("a 10-step bound must refuse the trace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_march_past_its_iteration_bound_is_refused() {
+        let (a, b, cloud, nominal) = orthogonal_cylinders();
+        let budget = MarchBudget {
+            steps_per_branch: usize::MAX,
+            total_iterations: 25,
+            max_branches: usize::MAX,
+        };
+        match march_seeds(&a, &b, &cloud.seeds, nominal, &tol(), &budget) {
+            Err(MathError::WorkBoundExceeded { bound, what }) => {
+                assert_eq!(bound, 25);
+                assert!(what.contains("iterations"), "{what}");
+            }
+            other => panic!("a 25-iteration bound must refuse the march, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_march_past_its_branch_bound_is_refused() {
+        let (a, b, cloud, nominal) = orthogonal_cylinders();
+        assert!(cloud.seeds.len() >= 2, "the fixture needs two seeds");
+        let budget = MarchBudget {
+            steps_per_branch: usize::MAX,
+            total_iterations: usize::MAX,
+            max_branches: 0,
+        };
+        match march_seeds(&a, &b, &cloud.seeds, nominal, &tol(), &budget) {
+            Err(MathError::WorkBoundExceeded { bound, what }) => {
+                assert_eq!(bound, 0);
+                assert!(what.contains("branches"), "{what}");
+            }
+            other => panic!("a zero-branch bound must refuse the march, got {other:?}"),
+        }
+    }
+
+    /// A sphere and the same sphere: every sample lies on both with parallel
+    /// normals -- refused at seeding, before a single step is traced.
+    #[test]
+    fn a_shared_patch_is_refused_at_seeding() {
+        let s1 = Sphere::new(Point3::new(1.0, 2.0, 3.0), 2.5).expect("s1");
+        let mut s2 = s1;
+        s2.ref_dir = Vector3::new(0.0, 1.0, 0.0);
+        s2.north_dir = Vector3::new(0.0, 0.0, -1.0);
+        match intersect_surfaces(&s1, &s2, &tol()) {
+            Err(MathError::CoincidentSurfaces(msg)) => {
+                assert!(msg.contains("shared patch"), "{msg}");
+            }
+            other => panic!("identical spheres must be refused as coincident, got {other:?}"),
+        }
+    }
+
+    /// A trace that starts on a shared patch -- seeded directly, past the
+    /// seeding's own area-contact refusal, as a patch too small for the grid
+    /// to see would be -- is refused once it has run a few chords along
+    /// parallel normals, instead of wandering the patch and returning
+    /// "curves" that are on no boundary.
+    #[test]
+    fn a_trace_along_a_band_of_tangential_contact_is_refused() {
+        let mut a = Cylinder::new(Point3::ORIGIN, Vector3::Z, 2.0).expect("cylinder");
+        a.height_limits = Some([0.0, 10.0]);
+        let mut b = a;
+        b.ref_dir = Vector3::Y;
+        let uv1 = (0.7, 4.0);
+        let position = a.point_at(uv1.0, uv1.1).expect("point");
+        let uv2 = b.closest_point(&position, tol()).expect("foot");
+        let seed = IntersectionPoint {
+            position,
+            uv1,
+            uv2,
+            tangent: compute_intersection_tangent(&a, &b, uv1, uv2).expect("tangent"),
+        };
+        let nominal = 0.05;
+        let budget = MarchBudget::derive(12.0, nominal, 20, 20, &tol());
+        let mut work = 0;
+        match trace_intersection_curve(&a, &b, seed, &tol(), nominal, &budget, &mut work) {
+            Err(MathError::CoincidentSurfaces(msg)) => {
+                assert!(msg.contains("band of tangential contact"), "{msg}");
+            }
+            other => panic!("a trace along a shared patch must be refused, got {other:?}"),
+        }
+    }
+
+    /// Point bins answer exactly what the all-pairs scan answered.
+    #[test]
+    fn point_bins_match_the_all_pairs_scan() {
+        let pts: Vec<Point3> = (0..200)
+            .map(|k| {
+                let t = k as f64 * 0.173;
+                Point3::new(t.cos() * 3.0, t.sin() * 3.0, t * 0.05 - 2.0)
+            })
+            .collect();
+        let radius = 0.37;
+        let bins = PointBins::new(&pts, radius);
+        for k in 0..500 {
+            let t = k as f64 * 0.0731;
+            let q = Point3::new(t.sin() * 3.2, (t * 1.3).cos() * 2.9, t * 0.011 - 2.0);
+            let brute = pts
+                .iter()
+                .any(|p| (*p - q).magnitude_squared() < radius * radius);
+            assert_eq!(bins.any_within(&q, radius), brute, "query {q:?}");
+        }
     }
 }

@@ -335,9 +335,18 @@ pub(super) fn compute_face_intersections(
         #[cfg(test)]
         TESTED_PAIRS.with(|n| n.set(n.get() + 1));
         let result = intersect_faces(model, face_a, face_b, options)?;
-        let result = mesh_guided_override(
-            model, &mut guide, solid_a, solid_b, face_a, face_b, result, options,
-        );
+        // Faces on coincident curved surfaces share area and have no meet
+        // curve: the exact answer ("no curve") stands. The mesh guide is
+        // never asked -- two identical tessellations meet in coplanar
+        // triangles everywhere, which is no curve either.
+        let result =
+            if faces_on_coincident_surfaces(model, face_a, face_b, &options.common.tolerance) {
+                result
+            } else {
+                mesh_guided_override(
+                    model, &mut guide, solid_a, solid_b, face_a, face_b, result, options,
+                )
+            };
         if pipeline_trace_enabled() {
             match &result {
                 Some(fi) => eprintln!(

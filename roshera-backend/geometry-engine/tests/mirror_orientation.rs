@@ -1446,21 +1446,47 @@ fn a_repeated_edge_id_is_reversed_once() {
     );
 }
 
-/// R3-M2, pinned for Task 97: two poses of the dented cylinder that are
-/// broken by a PRE-EXISTING, pose-dependent SphereBite tessellation defect —
+/// R3-M2, Task 97: two poses of the dented cylinder that USED to break --
 /// a mirror through the sphere centre (x = 5) and a plain rotation by π about
-/// x (det +1, a path this task does not change; it fails identically at
-/// BASE). The dent face tessellates the complementary patch of its sphere and
-/// the rim meshes with 192 same-winding edges.
+/// x. Both left the dent tessellating the complementary patch of its sphere
+/// (192 same-winding rim edges), because the dent face's recorded interior
+/// point (`cap_apex_hint`, which tells the tessellator which side of the rim
+/// the face lies on) stayed behind when the solid moved. Commit 8ff4abe8 moves
+/// that point with the face; this was pinned as an honest refusal until then.
 ///
-/// Pinned as an HONEST REFUSAL: the certificate must call the part unsound and
-/// name a mesh-closure conjunct. Measured on this tree the named conjunct is
-/// `oriented=false` (at BASE the mirrors read `watertight=false`); either is
-/// accepted so the pin tracks the refusal, not one symptom. When Task 97 fixes
-/// the defect this test goes RED on purpose — flip it to assert sound.
+/// Now asserted CORRECT, not merely "sound", so a blind certificate cannot
+/// pass it: in each pose the part certifies sound, its MESH volume (an
+/// independent measure from the tessellation alone -- the complementary
+/// patch would add most of a 113 mm³ ball) agrees with the unmoved part's,
+/// and its exact volume and centre of mass are the unmoved part's carried by
+/// the pose (a rigid motion keeps the volume and moves the centre of mass
+/// with it; the complementary patch would put the centre of mass elsewhere).
 #[test]
-fn task_97_sphere_bite_poses_are_refused_not_passed() {
-    let poses: Vec<(&str, Box<dyn Fn(&mut BRepModel, SolidId)>)> = vec![
+fn task_97_sphere_bite_poses_are_sound_and_keep_their_measure() {
+    let mut base = BRepModel::new();
+    let base_id = dented_cylinder(&mut base);
+    let base_mp = base
+        .mass_properties_for(base_id)
+        .expect("unmoved mass properties");
+    let base_mesh_volume = signed_volume(&base, base_id);
+    let cylinder = std::f64::consts::PI * 25.0 * 20.0;
+    assert!(
+        base_mp.volume < cylinder - 1.0,
+        "the unmoved dent must remove material: {} of {cylinder}",
+        base_mp.volume
+    );
+    let com = Point3::new(
+        base_mp.center_of_mass[0],
+        base_mp.center_of_mass[1],
+        base_mp.center_of_mass[2],
+    );
+
+    type Pose = (
+        &'static str,
+        Box<dyn Fn(&mut BRepModel, SolidId)>,
+        Box<dyn Fn(Point3) -> Point3>,
+    );
+    let poses: Vec<Pose> = vec![
         (
             "mirror through the sphere centre (x = 5)",
             Box::new(|m, id| {
@@ -1473,6 +1499,7 @@ fn task_97_sphere_bite_poses_are_refused_not_passed() {
                 )
                 .expect("the guard passes this mirror");
             }),
+            Box::new(|p: Point3| Point3::new(10.0 - p.x, p.y, p.z)),
         ),
         (
             "rotation by π about x",
@@ -1481,24 +1508,41 @@ fn task_97_sphere_bite_poses_are_refused_not_passed() {
                     Matrix4::from_axis_angle(&Vector3::X, std::f64::consts::PI).expect("rotation");
                 transform_solid(m, id, r, TransformOptions::default()).expect("rotate");
             }),
+            Box::new(|p: Point3| Point3::new(p.x, -p.y, -p.z)),
         ),
     ];
-    for (pose, apply) in poses {
+    for (pose, apply, carry) in poses {
         let mut m = BRepModel::new();
         let id = dented_cylinder(&mut m);
         apply(&mut m, id);
         let cert = m.certify_solid(id);
         assert!(
-            !cert.is_sound(),
-            "Task 97 ({pose}): the dent is known to mesh wrongly here; a SOUND verdict means the defect was fixed (flip this pin) or the certificate went blind: {:?}",
+            cert.is_sound(),
+            "Task 97 ({pose}): the posed dent must certify sound: {:?}",
             cert.errors
         );
+        let mesh_volume = signed_volume(&m, id);
         assert!(
-            cert.errors
-                .iter()
-                .any(|e| e.contains("oriented=false") || e.contains("watertight=false")),
-            "Task 97 ({pose}): the refusal must name the mesh conjunct that fails: {:?}",
-            cert.errors
+            (mesh_volume - base_mesh_volume).abs() <= 1e-3 * base_mesh_volume,
+            "Task 97 ({pose}): mesh volume {mesh_volume}, unmoved {base_mesh_volume} -- \
+             the dent meshed as another patch"
+        );
+        let mp = m.mass_properties_for(id).expect("posed mass properties");
+        assert!(
+            (mp.volume - base_mp.volume).abs() <= 1e-9 * base_mp.volume,
+            "Task 97 ({pose}): volume {}, unmoved {}",
+            mp.volume,
+            base_mp.volume
+        );
+        let want = carry(com);
+        let got = Point3::new(
+            mp.center_of_mass[0],
+            mp.center_of_mass[1],
+            mp.center_of_mass[2],
+        );
+        assert!(
+            (got - want).magnitude() <= 1e-6,
+            "Task 97 ({pose}): centre of mass {got:?}, the unmoved one carried by the pose is {want:?}"
         );
     }
 }

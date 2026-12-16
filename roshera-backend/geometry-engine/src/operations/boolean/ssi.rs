@@ -49,6 +49,17 @@ fn analytic_surface_intersection_curves(
     // lines, returning 0 curves and causing the boolean to silently
     // skip the cut). Same logic for the planar-vs-Cylinder /
     // planar-vs-Sphere paths.
+    // Two coincident curved surfaces (the same cylinder, cone, sphere or
+    // torus, however each is parametrized) are the same point set: there is
+    // no intersection CURVE, and faces on them share area, which the boolean
+    // resolves by classification. Answered here, before any pair is matched,
+    // so no coincident pair can reach the marcher -- which on a coincident
+    // pair finds a seed at every sample and never ends (cone x cone and torus
+    // x torus have no closed-form arm below). Coincident planes are reported
+    // by `plane_plane_intersection` as `CoplanarFaces`.
+    if coincident_surfaces(surface_a, surface_b, tolerance).is_some() {
+        return Ok(Some(Vec::new()));
+    }
     let kind_a = analytical_surface_kind(surface_a, tolerance);
     let kind_b = analytical_surface_kind(surface_b, tolerance);
     use AnalyticalSurfaceKind::*;
@@ -291,10 +302,20 @@ pub(super) fn march_surface_intersection(
     surface_b: &dyn Surface,
     tolerance: &Tolerance,
 ) -> OperationResult<Vec<SurfaceIntersectionCurve>> {
+    use crate::math::MathError;
     let traced =
         crate::math::surface_intersection::intersect_surfaces(surface_a, surface_b, tolerance)
-            .map_err(|e| {
-                OperationError::NumericalError(format!("surface-surface intersection: {e}"))
+            .map_err(|e| match e {
+                // The marcher's two honest refusals: a pair sharing an AREA
+                // (no curve to trace) and a march past its derived work bound.
+                // Both are outside what this boolean can answer -- refused,
+                // typed, never a hang and never a truncated curve.
+                MathError::CoincidentSurfaces(_) | MathError::WorkBoundExceeded { .. } => {
+                    OperationError::NotImplemented(format!("surface-surface intersection: {e}"))
+                }
+                other => {
+                    OperationError::NumericalError(format!("surface-surface intersection: {other}"))
+                }
             })?;
 
     let mut branches = Vec::with_capacity(traced.len());
