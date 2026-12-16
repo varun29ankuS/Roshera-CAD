@@ -64,3 +64,33 @@ pub enum GeneralSsiError {
     #[error("general SSI: numerical failure: {0}")]
     Numerical(&'static str),
 }
+
+/// Why a curve × surface or curve × curve intersection, or a vertex pool
+/// insertion, was refused.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum CsiError {
+    /// The parameter range is not finite, runs backwards, or lies outside
+    /// the curve's own range.
+    #[error("curve intersection: bad parameter range ({0})")]
+    BadRange(&'static str),
+    /// The curve's sizes are degenerate (a line of zero length, a conic the
+    /// kernel's own points do not follow).
+    #[error("curve intersection: degenerate curve ({0})")]
+    DegenerateCurve(&'static str),
+    /// The bounded search ran past one of its work bounds.
+    #[error("curve intersection: exceeded its bound of {limit} {what}")]
+    Budget {
+        /// What was counted.
+        what: &'static str,
+        /// The bound.
+        limit: usize,
+    },
+    /// A numerical step failed: a curve evaluation failed or was not finite,
+    /// or a hit could not be brought within the tolerance of the surface.
+    #[error("curve intersection: numerical failure: {0}")]
+    Numerical(&'static str),
+    /// A point or tolerance given to the vertex pool is not finite, or a
+    /// tolerance is not positive.
+    #[error("vertex pool: {0}")]
+    NotFinite(&'static str),
+}

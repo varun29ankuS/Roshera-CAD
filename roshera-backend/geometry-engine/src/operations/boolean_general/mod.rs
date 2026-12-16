@@ -13,6 +13,11 @@
 //!   cone, sphere, torus) in general position, exactly where a closed form
 //!   exists and along a swept family where one sweeps; every other pair is a
 //!   typed refusal.
+//! - [`csi`] (phase P3a): where an edge curve meets a face surface, each
+//!   meeting a crossing or a touch by the touch rule, or the curve lying in
+//!   the surface; [`cci`]: where two edge curves meet or run together;
+//!   [`pool`]: the vertex pool every meeting goes into, merged within each
+//!   vertex's own tolerance.
 //!
 //! The methods are ported from springrep (MIT OR Apache-2.0, Copyright (c)
 //! 2026 Springcraft, Inc.); each ported file names its source, and
@@ -22,18 +27,25 @@
 // boolean on purpose; phase P3 wires it into the pipeline and its first
 // production call site lands with that switch (spec, "Phases").
 
+pub mod cci;
+pub mod csi;
 pub mod curve;
+pub(crate) mod edge_curve;
 pub mod error;
 pub(crate) mod jet;
 pub(crate) mod numeric;
+pub mod pool;
 pub(crate) mod spline;
 pub mod ssi;
 pub mod surface;
 pub mod swept;
 pub mod tol;
 
+pub use cci::{curve_curve, CurveCurveHit, CurveCurveMeet, CurveOverlap};
+pub use csi::{curve_surface, CsiHit, CurveSurfaceMeet, HitKind};
 pub use curve::IntersectionCurve;
-pub use error::GeneralSsiError;
+pub use error::{CsiError, GeneralSsiError};
+pub use pool::VertexPool;
 pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
 };

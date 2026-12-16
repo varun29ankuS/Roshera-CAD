@@ -466,7 +466,8 @@ impl SweptBranch {
         (0..=n).map(move |i| lo + (hi - lo) * i as f64 / n as f64)
     }
 
-    fn position(&self, t: f64) -> Point3 {
+    /// The position alone at the curve parameter `t`, without the jets.
+    pub(crate) fn position(&self, t: f64) -> Point3 {
         self.point_at_chart(self.chart_param(t))
     }
 
