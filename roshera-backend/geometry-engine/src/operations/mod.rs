@@ -13,6 +13,7 @@
 // Core operation modules
 pub mod blend;
 pub mod boolean;
+pub mod boolean_general;
 pub mod chamfer;
 pub mod deep_clone;
 pub mod delete;

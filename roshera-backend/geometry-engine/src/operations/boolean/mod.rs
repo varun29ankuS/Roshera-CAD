@@ -150,6 +150,28 @@ pub(super) use self::edge_intersections::compute_edge_intersections;
 pub(crate) use self::membership::spherical_circular_membership;
 pub(crate) use self::ssi::analytic_surface_intersection;
 
+/// The old pipeline's surface–surface intersection, exactly as
+/// `boolean_operation` calls it, with each curve's saddle crossings: the
+/// seam for the head-to-head of phase P2 of the general boolean port
+/// (`tests/boolean_general_ssi_vs_old.rs`), which measures it against
+/// `operations::boolean_general::intersect` on the same pairs. An
+/// integration test reaches only `pub` items, so `pub(crate)` would not do.
+// gate: allow-ungated because its only consumer is the P2 comparison test;
+// it goes when phase P5 retires the old SSI.
+#[doc(hidden)]
+pub fn old_ssi_for_comparison(
+    surface_a: &dyn Surface,
+    surface_b: &dyn Surface,
+    tolerance: &Tolerance,
+) -> OperationResult<Vec<(Box<dyn Curve>, Vec<Point3>)>> {
+    Ok(
+        ssi::surface_surface_intersection(surface_a, surface_b, tolerance)?
+            .into_iter()
+            .map(|c| (c.curve, c.crossings))
+            .collect(),
+    )
+}
+
 /// Pipeline-stage tracing, gated on the `ROSHERA_BOOL_TRACE`
 /// environment variable. When set (to any value), the boolean
 /// operation emits structured `eprintln!` lines after each pipeline
