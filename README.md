@@ -24,11 +24,11 @@
 ---
 
 <p align="center">
-  <a href="assets/roshera-flange-demo.mp4"><img src="assets/roshera-flange-demo.gif" alt="Roshera demo: a flange described in words is built by the agent with four countersunk holes, a 2 mm fillet that would cut the countersinks is refused and a 0.5 mm one applied, then the part is drawn on a sheet after four questions about intent" width="100%" /></a>
+  <img src="assets/roshera-flange-demo.gif" alt="Roshera demo: a flange described in words is built by the agent with four countersunk holes, a 2 mm fillet that would cut the countersinks is refused and a 0.5 mm one applied, then the part is drawn on a sheet after four questions about intent" width="100%" />
 </p>
 
 <p align="center">
-  <em>Describe a part, get a verified model and its drawing. The agent builds a hubbed flange with four countersunk holes, and the kernel certifies the solid. A 2 mm fillet would cut into the countersinks, so it says so and applies 0.5 mm. It asks four questions about intent, then draws the part. <a href="assets/roshera-flange-demo.mp4">Watch the full 2-minute video</a>.</em>
+  <em>Describe a part, get a verified model and its drawing. The agent builds a hubbed flange with four countersunk holes, and the kernel certifies the solid. A 2 mm fillet would cut into the countersinks, so it says so and applies 0.5 mm. It asks four questions about intent, then draws the part. Waits are sped up as marked. <a href="assets/roshera-flange-demo.mp4">Download the video (MP4)</a>.</em>
 </p>
 
 ---
