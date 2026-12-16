@@ -648,17 +648,25 @@ export const partCardSchema = z
     volume: z.number().nonnegative().optional(),
     surface_area: z.number().nonnegative().optional(),
     mass: z.number().nonnegative().optional(),
-    material: z.object({ name: z.string(), density: z.number().optional() }).passthrough().optional(),
+    /** `{ name, density }`; a material given by its name alone ("steel", as
+     *  an agent may write it) is that name. */
+    material: z.preprocess(
+      (v) => (typeof v === 'string' ? { name: v } : v),
+      z.object({ name: z.string(), density: z.number().optional() }).passthrough().optional(),
+    ),
     center_of_mass: z.tuple([z.number(), z.number(), z.number()]).optional(),
-    /** Per-quantity exactness, verbatim — an approximate volume says so. */
-    provenance: z
+    /** Per-quantity exactness, verbatim — an approximate volume says so. A
+     *  provenance in words says nothing per quantity: it reads as unstated,
+     *  never guessed (a card with one failed whole -- seen rehearsing the
+     *  product video, 2026-12-16). */
+    provenance: z.preprocess((v) => (typeof v === 'string' ? undefined : v), z
       .object({
         volume: exactnessSchema.optional(),
         center_of_mass: exactnessSchema.optional(),
         inertia: exactnessSchema.optional(),
       })
       .passthrough()
-      .optional(),
+      .optional()),
     /** verify_part's `sound`, verbatim. null / absent = not certified. */
     sound: triState,
     /** Authoring annotation: one short line (math allowed). */

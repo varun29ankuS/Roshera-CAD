@@ -126,3 +126,20 @@ test('a sheet card carries the station-graph lines, each with its own verdict', 
   assert.deepEqual(card.stations, stations)
   assert.deepEqual(stations.map(stationLineStatus), [true, false, true, null])
 })
+
+// Rehearsing the product video 2026-12-16: Opus wrote its part summary with
+// "material": "steel" and a plain-text "provenance", and the Blackboard showed
+// a red "payload failed validation" box with raw JSON instead of the card. A
+// material given by name is its name; a provenance in words says nothing per
+// quantity, so it reads as unstated -- never guessed.
+test('a part card takes a material by name and drops a provenance given in words', async () => {
+  const { partCardSchema } = await import('../src/lib/blackboard-cards.ts')
+  const r = partCardSchema.safeParse({ part: 'Plain flange', part_id: 8, mass: 0.53, material: 'steel', provenance: 'kernel mass properties', sound: true })
+  assert.ok(r.success, JSON.stringify(r.error?.issues))
+  assert.deepEqual(r.data.material, { name: 'steel' })
+  assert.equal(r.data.provenance, undefined)
+  // The structured forms still pass as they were.
+  const s = partCardSchema.safeParse({ part: 'x', mass: 1, material: { name: 'Al 6061', density: 2.7 }, provenance: { volume: { exactness: 'exact' } } })
+  assert.ok(s.success)
+  assert.equal(s.data.material.density, 2.7)
+})
