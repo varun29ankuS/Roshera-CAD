@@ -13,7 +13,7 @@
 //! samples per branch (this file's own closed-form oracle), whether the
 //! branch topology is the known one (count, closed, nodes, touching points),
 //! and the median time over 20 runs. The table is printed and written to
-//! `.scratch-conformance/p2/ssi_compare.csv`. Only the new solver's
+//! `.scratch-conformance/p2b/ssi_compare.csv`. Only the new solver's
 //! correctness is asserted; the comparison is a report for the owner.
 
 use geometry_engine::math::{BBox, Point3, Tolerance, Vector3};
@@ -367,6 +367,74 @@ fn cases() -> Vec<Case> {
             ),
             expect: Some((2, 2, 2, 0)),
         },
+        // P2b: rulings against quadrics, and a cylinder along a torus's axis.
+        Case {
+            name: "cone x cylinder, through",
+            a: Cone(o, z, half),
+            b: Cyl([0.0, 0.0, 6.0], y, 1.0),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "cone x cylinder, a bite",
+            a: Cone(o, z, half),
+            b: Cyl([2.8, 0.0, 6.0], y, 1.0),
+            expect: Some((1, 1, 0, 0)),
+        },
+        Case {
+            name: "cone x sphere off axis, a bite",
+            a: Cone(o, z, half),
+            b: Sphere([2.0, 0.0, 6.0], 1.5),
+            expect: Some((1, 1, 0, 0)),
+        },
+        Case {
+            name: "cone x sphere off axis, through",
+            a: Cone(o, z, half),
+            b: Sphere([0.5, 0.0, 6.0], 4.0),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "cone x cone, through",
+            a: Cone(o, z, half),
+            b: Cone([0.0, -10.0, 6.0], y, 0.2),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "cylinder along torus axis, through",
+            a: Torus(o, z, 6.0, 2.0),
+            b: Cyl([6.0, 0.0, 0.0], z, 1.0),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "cylinder along torus axis, a bite",
+            a: Torus(o, z, 6.0, 2.0),
+            b: Cyl([7.5, 0.0, 0.0], z, 1.0),
+            expect: Some((1, 1, 0, 0)),
+        },
+        // P2b: pairs only the marcher answers.
+        Case {
+            name: "rod through a torus tube (marched)",
+            a: Torus(o, z, 6.0, 2.0),
+            b: Cyl([0.0, 6.0, 0.0], x, 0.5),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "cone through a torus tube (marched)",
+            a: Torus(o, z, 6.0, 2.0),
+            b: Cone([6.0, 0.0, -10.0], z, 0.05),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "thin torus through a thick tube (marched)",
+            a: Torus(o, z, 6.0, 1.0),
+            b: Torus([9.0, 0.0, 0.0], y, 3.0, 0.6),
+            expect: Some((2, 2, 0, 0)),
+        },
+        Case {
+            name: "spindle torus x tilted plane (marched)",
+            a: Torus(o, z, 1.0, 2.0),
+            b: Plane([0.0, 0.0, 0.5], [0.1, 0.0, 1.0]),
+            expect: Some((1, 1, 0, 0)),
+        },
     ]
 }
 
@@ -627,7 +695,7 @@ fn the_new_ssi_against_the_old_on_quality_and_speed() {
         }
     }
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.scratch-conformance/p2/ssi_compare.csv");
+        .join("../../.scratch-conformance/p2b/ssi_compare.csv");
     std::fs::write(&out, rows.join("\n") + "\n").unwrap();
     println!("written {}", out.display());
     assert!(

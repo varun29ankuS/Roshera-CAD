@@ -24,10 +24,12 @@
 
 pub mod curve;
 pub mod error;
+pub(crate) mod jet;
 pub(crate) mod numeric;
 pub(crate) mod spline;
 pub mod ssi;
 pub mod surface;
+pub mod swept;
 pub mod tol;
 
 pub use curve::IntersectionCurve;
@@ -36,3 +38,4 @@ pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
 };
 pub use surface::{AnalyticSurface, Frame};
+pub use swept::SweptBranch;

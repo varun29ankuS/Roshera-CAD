@@ -718,14 +718,19 @@ fn tori_of_one_tube_side_by_side_meet_in_closed_loops_crossing_at_four_nodes() {
 }
 
 #[test]
-fn pairs_with_no_closed_form_are_refused_not_approximated() {
+fn a_cone_across_a_cylinder_is_answered_exactly_not_refused() {
+    // P2a refused this pair (NoClosedForm). Since P2b the cylinder's
+    // generators (or the cone's rays) cross the other quadric along chords:
+    // every branch is the exact chord, on both surfaces to rounding.
     let pose = poses()[2];
-    let cone = S::cone(&pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.4).build();
-    let cyl = S::cyl(&pose, [1.0, 0.0, 3.0], [0.0, 1.0, 0.2], 1.0).build();
-    assert!(matches!(
-        intersect(&cone, &cyl, &pose.region()),
-        Err(GeneralSsiError::NoClosedForm { .. })
-    ));
+    let (cone_s, cyl_s) = (
+        S::cone(&pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.4),
+        S::cyl(&pose, [1.0, 0.0, 3.0], [0.0, 1.0, 0.2], 1.0),
+    );
+    let g = meet(&cone_s, &cyl_s, &pose);
+    assert!(!g.branches.is_empty());
+    assert!(g.branches.iter().all(|b| b.curve.is_exact()));
+    assert!(g.worst <= 1e-12, "{:e}", g.worst);
 }
 
 // ============================================================ 4. swept family
@@ -764,10 +769,8 @@ fn unequal_oblique_cylinders_meet_in_one_loop_or_two() {
             let g = meet(&big, &small, &pose);
             assert_eq!((g.branches.len(), g.closed()), (2, 2), "{z} {dir:?}");
             assert!(g.nodes.is_empty() && g.touching.is_empty());
-            assert!(g
-                .branches
-                .iter()
-                .all(|b| matches!(b.curve, BranchCurve::Fitted(_))));
+            // Each loop is the swept family's own closed form, not a fit.
+            assert!(g.branches.iter().all(|b| b.curve.is_exact()));
         }
         // 4 off: only the generators nearer the axis cross, in one loop.
         let half = S::cyl(&pose, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], 2.0);
@@ -912,4 +915,705 @@ fn spheres_against_a_torus_touch_at_a_point_or_along_a_meridian() {
         let g = meet(&t, &S::sphere(&pose, [6.0, 0.0, 0.0], 2.5), &pose);
         assert_eq!((g.branches.len(), g.closed()), (2, 2));
     }
+}
+
+// ======================================================= P2b 1. exact sweeps
+
+/// The swept-family pairs of P2a, each a case: the two surfaces and the
+/// branch count. Every one is exact: no node is bent (the nodes here are
+/// exact touchings, their margin rounding).
+fn swept_cases(pose: &Pose) -> Vec<(&'static str, S, S, usize)> {
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let o = [0.0, 0.0, 0.0];
+    let torus = S::torus(pose, o, z, 6.0, 2.0);
+    vec![
+        (
+            "cylinders, two loops",
+            S::cyl(pose, o, x, 5.0),
+            S::cyl(pose, [0.0, -10.0, 1.5], [0.3, 1.0, 0.0], 2.0),
+            2,
+        ),
+        (
+            "cylinders, one loop",
+            S::cyl(pose, o, x, 5.0),
+            S::cyl(pose, [0.0, 0.0, 4.0], y, 2.0),
+            1,
+        ),
+        (
+            "cylinder touching inside",
+            S::cyl(pose, o, x, 5.0),
+            S::cyl(pose, [0.0, 0.0, 3.0], y, 2.0),
+            4,
+        ),
+        (
+            "cylinder radii 1e-6 apart",
+            S::cyl(pose, o, x, 3.0 + 1e-6),
+            S::cyl(pose, o, y, 3.0),
+            2,
+        ),
+        (
+            "cylinder x sphere, one loop",
+            S::cyl(pose, o, z, 2.0),
+            S::sphere(pose, [5.0, 0.0, 0.0], 4.0),
+            1,
+        ),
+        (
+            "cylinder x sphere, two loops",
+            S::cyl(pose, o, z, 2.0),
+            S::sphere(pose, [1.0, 0.0, 0.0], 3.5),
+            2,
+        ),
+        (
+            "plane x torus, one loop",
+            torus,
+            S::plane(pose, [7.0, 0.0, 0.0], x),
+            1,
+        ),
+        (
+            "plane x torus, lemniscate",
+            torus,
+            S::plane(pose, [4.0, 0.0, 0.0], x),
+            4,
+        ),
+        (
+            "plane x torus, two loops",
+            torus,
+            S::plane(pose, [0.0, 0.0, 1.0], [-0.1, 0.0, 1.0]),
+            2,
+        ),
+        (
+            "sphere x torus, two loops",
+            torus,
+            S::sphere(pose, [6.0, 0.0, 0.0], 2.5),
+            2,
+        ),
+    ]
+}
+
+/// The exactness bound: within 1e-12 of both surfaces, the oracle's own
+/// rounding at coordinates of ~1e2 included.
+const EXACT: f64 = 1e-12;
+
+#[test]
+fn swept_branches_are_exact_to_rounding_not_fitted() {
+    let mut worst: f64 = 0.0;
+    for pose in poses() {
+        for (name, a, b, count) in swept_cases(&pose) {
+            let g = meet(&a, &b, &pose);
+            assert_eq!(g.branches.len(), count, "{name}");
+            for br in &g.branches {
+                assert!(br.curve.is_exact(), "{name}: a branch is not exact");
+                let c = br.curve.as_curve();
+                let (lo, hi) = br.range();
+                for i in 0..=1024 {
+                    let p = c.point_at(lo + (hi - lo) * i as f64 / 1024.0).unwrap();
+                    for s in [&a, &b] {
+                        let d = s.dist(p);
+                        worst = worst.max(d);
+                        assert!(d <= EXACT, "{name}: {d:e} off {s:?}");
+                    }
+                }
+            }
+        }
+    }
+    println!("worst distance over every swept branch: {worst:e}");
+}
+
+/// The first and second derivatives against central differences of the
+/// position, through each branch's turns: the charts make the branch smooth
+/// there, and the jets differentiate it exactly.
+#[test]
+fn swept_branch_derivatives_match_the_position() {
+    use geometry_engine::primitives::curve::Curve;
+    for pose in poses() {
+        for (name, a, b, _) in swept_cases(&pose) {
+            let g = meet(&a, &b, &pose);
+            for br in &g.branches {
+                let c: &dyn Curve = br.curve.as_curve();
+                let (lo, hi) = br.range();
+                let span = hi - lo;
+                let h = 1e-5 * span;
+                // Uniformly, and crowded at the ends and the middle, where
+                // the charts have their turns.
+                let mut ts: Vec<f64> = (1..64).map(|i| lo + span * i as f64 / 64.0).collect();
+                for e in [1e-7, 1e-6, 3e-5, 1e-4, 1e-3, 1e-2] {
+                    ts.extend([lo + span * e + 2.0 * h, hi - span * e - 2.0 * h]);
+                    ts.extend([0.5 * (lo + hi) + span * e, 0.5 * (lo + hi) - span * e]);
+                }
+                for t in ts {
+                    let e = c.evaluate(t).unwrap();
+                    // Central differences at h and h/2, Richardson-combined:
+                    // O(h⁴), so a feature a few steps wide is still resolved.
+                    let cd = |f: &dyn Fn(f64) -> Vector3| {
+                        let d = |k: f64| (f(t + k) - f(t - k)) * (0.5 / k);
+                        (d(0.5 * h) * 4.0 - d(h)) * (1.0 / 3.0)
+                    };
+                    let fd1 = cd(&|x| c.point_at(x).unwrap());
+                    let scale = e.derivative1.magnitude().max(1.0);
+                    assert!(
+                        (fd1 - e.derivative1).magnitude() <= 1e-5 * scale,
+                        "{name} t {t}: d1 {:?} vs {fd1:?}",
+                        e.derivative1
+                    );
+                    let fd2 = cd(&|x| c.evaluate(x).unwrap().derivative1);
+                    let d2 = e.derivative2.unwrap();
+                    let scale = d2.magnitude().max(scale);
+                    assert!(
+                        (fd2 - d2).magnitude() <= 1e-4 * scale,
+                        "{name} t {t}: d2 {d2:?} vs {fd2:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A turn's point lies where the two signs of the chord meet; the branch
+/// passes through it smoothly, its speed bounded away from zero.
+#[test]
+fn a_loop_passes_its_turns_at_a_finite_nonzero_speed() {
+    use geometry_engine::primitives::curve::Curve;
+    for pose in poses() {
+        let a = S::cyl(&pose, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0);
+        let b = S::cyl(&pose, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], 2.0);
+        let g = meet(&a, &b, &pose);
+        assert_eq!(g.branches.len(), 1);
+        let c: &dyn Curve = g.branches[0].curve.as_curve();
+        let (lo, hi) = g.branches[0].range();
+        let speeds: Vec<f64> = (0..=4096)
+            .map(|i| {
+                c.evaluate(lo + (hi - lo) * i as f64 / 4096.0)
+                    .unwrap()
+                    .derivative1
+                    .magnitude()
+            })
+            .collect();
+        let (min, max) = speeds
+            .iter()
+            .fold((f64::INFINITY, 0.0f64), |(a, b), &s| (a.min(s), b.max(s)));
+        assert!(min > 1e-3 * max, "speed {min:e} .. {max:e}");
+    }
+}
+
+// ====================================================== P2b 2. ruled chords
+
+/// Rulings of a cylinder or a cone against a quadric, and a cylinder along a
+/// torus's axis: the surfaces and the closed loops they meet in.
+fn ruled_cases(pose: &Pose) -> Vec<(&'static str, S, S, usize)> {
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let o = [0.0, 0.0, 0.0];
+    let cone = S::cone(pose, o, z, 0.5);
+    let torus = S::torus(pose, o, z, 6.0, 2.0);
+    vec![
+        // At z = 6 the cone is 3.28 across; a cylinder of radius 1 square to
+        // its axis there passes in and out of it.
+        (
+            "cone x cylinder, through",
+            cone,
+            S::cyl(pose, [0.0, 0.0, 6.0], y, 1.0),
+            2,
+        ),
+        // Its generators at x = 2.8 + cos θ reach past the wall at θ = 0.
+        (
+            "cone x cylinder, a bite",
+            cone,
+            S::cyl(pose, [2.8, 0.0, 6.0], y, 1.0),
+            1,
+        ),
+        // A sphere across the wall, off the axis.
+        (
+            "cone x sphere, a bite",
+            cone,
+            S::sphere(pose, [2.0, 0.0, 6.0], 1.5),
+            1,
+        ),
+        // A sphere every ray crosses, in and out: two loops.
+        (
+            "cone x sphere, through",
+            cone,
+            S::sphere(pose, [0.5, 0.0, 6.0], 4.0),
+            2,
+        ),
+        // A narrow cone along y passes through the wide one.
+        (
+            "cone x cone, through",
+            cone,
+            S::cone(pose, [0.0, -10.0, 6.0], y, 0.2),
+            2,
+        ),
+        // A cylinder along the torus's axis inside the tube's reach: every
+        // generator crosses the tube twice, above and below.
+        (
+            "cylinder along torus, through",
+            torus,
+            S::cyl(pose, [6.0, 0.0, 0.0], z, 1.0),
+            2,
+        ),
+        // Half out of reach: one loop.
+        (
+            "cylinder along torus, a bite",
+            torus,
+            S::cyl(pose, [7.5, 0.0, 0.0], z, 1.0),
+            1,
+        ),
+    ]
+}
+
+#[test]
+fn rulings_cross_quadrics_in_exact_loops_on_the_cones_own_nappe() {
+    let mut worst: f64 = 0.0;
+    for pose in poses() {
+        for (name, a, b, count) in ruled_cases(&pose) {
+            let g = meet(&a, &b, &pose);
+            assert_eq!((g.branches.len(), g.closed()), (count, count), "{name}");
+            assert!(g.nodes.is_empty() && g.touching.is_empty(), "{name}");
+            for br in &g.branches {
+                assert!(br.curve.is_exact(), "{name}: not exact");
+                let c = br.curve.as_curve();
+                let (lo, hi) = br.range();
+                for i in 0..=1024 {
+                    let p = c.point_at(lo + (hi - lo) * i as f64 / 1024.0).unwrap();
+                    for s in [&a, &b] {
+                        let d = s.dist(p);
+                        worst = worst.max(d);
+                        assert!(d <= EXACT, "{name}: {d:e} off {s:?}");
+                    }
+                }
+            }
+        }
+    }
+    println!("worst distance over every ruled branch: {worst:e}");
+}
+
+#[test]
+fn a_cone_whose_far_nappe_alone_meets_a_quadric_meets_nothing() {
+    // The kernel's cone is one nappe: a sphere below the apex meets only the
+    // nappe the cone does not have, so the chords' loops there are dropped.
+    for pose in poses() {
+        let cone = S::cone(&pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+        let g = meet(&cone, &S::sphere(&pose, [0.5, 0.0, -6.0], 4.0), &pose);
+        assert!(g.branches.is_empty() && g.touching.is_empty());
+        let g = meet(
+            &cone,
+            &S::cyl(&pose, [0.0, 0.0, -6.0], [0.0, 1.0, 0.0], 1.0),
+            &pose,
+        );
+        assert!(g.branches.is_empty());
+    }
+}
+
+#[test]
+fn ruled_branch_derivatives_match_the_position() {
+    use geometry_engine::primitives::curve::Curve;
+    for pose in poses() {
+        for (name, a, b, _) in ruled_cases(&pose) {
+            let g = meet(&a, &b, &pose);
+            for br in &g.branches {
+                let c: &dyn Curve = br.curve.as_curve();
+                let (lo, hi) = br.range();
+                let h = 1e-5 * (hi - lo);
+                for i in 0..=256 {
+                    let t = lo + (hi - lo) * i as f64 / 256.0;
+                    let e = c.evaluate(t).unwrap();
+                    let d = |k: f64| {
+                        (c.point_at(t + k).unwrap() - c.point_at(t - k).unwrap()) * (0.5 / k)
+                    };
+                    let fd1 = (d(0.5 * h) * 4.0 - d(h)) * (1.0 / 3.0);
+                    let scale = e.derivative1.magnitude().max(1.0);
+                    assert!(
+                        (fd1 - e.derivative1).magnitude() <= 1e-5 * scale,
+                        "{name} t {t}: d1 {:?} vs {fd1:?}",
+                        e.derivative1
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ====================================================== P2b 3. the marcher
+
+/// A thin torus whose tube pokes `depth` into a thick one's at the thick
+/// one's `(u, v) = (0.6, 0.9)`, touching it there from outside at the thin
+/// one's `v = π/4`: one small loop, away from every quarter-turn cut of
+/// either torus's angles, so that only the normal-cone loop test seeds it.
+fn poking_torus(pose: &Pose, depth: f64) -> (S, S) {
+    let (big, small) = (6.0, 2.0);
+    let (u, v) = (0.6f64, 0.9f64);
+    let e = Vector3::new(u.cos(), u.sin(), 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let p = e * (big + small * v.cos()) + z * (small * v.sin());
+    let n = e * v.cos() + z * v.sin();
+    let (rb, rs) = (1.5, 0.5);
+    // m points into the thick torus; k is square to it.
+    let m = -n;
+    let k = unitv(m.cross(&Vector3::new(0.3, -0.7, 0.5)));
+    let c45 = std::f64::consts::FRAC_1_SQRT_2;
+    let eb = m * c45 + k * c45;
+    let zb = m * c45 - k * c45;
+    // The thin tube's centre at the poke, and its torus's centre.
+    let cb = p + n * (rs - depth);
+    let ob = cb - eb * rb;
+    (
+        S::torus(pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], big, small),
+        S::torus(pose, [ob.x, ob.y, ob.z], [zb.x, zb.y, zb.z], rb, rs),
+    )
+}
+
+/// Pairs no closed form or family covers: the branch count, all closed.
+fn marched_cases(pose: &Pose) -> Vec<(&'static str, S, S, usize)> {
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let o = [0.0, 0.0, 0.0];
+    let (thick, poke) = poking_torus(pose, 0.05);
+    vec![
+        // A rod along x inside the tube for |x| < √28: out through the tube
+        // wall at either end.
+        (
+            "rod through a torus tube",
+            S::torus(pose, o, z, 6.0, 2.0),
+            S::cyl(pose, [0.0, 6.0, 0.0], x, 0.5),
+            2,
+        ),
+        // A slender cone up through the tube: in at the bottom, out at the
+        // top.
+        (
+            "cone through a torus tube",
+            S::torus(pose, o, z, 6.0, 2.0),
+            S::cone(pose, [6.0, 0.0, -10.0], z, 0.05),
+            2,
+        ),
+        // A thin torus whose spine crosses the thick one's square to it.
+        (
+            "thin torus through a thick tube",
+            S::torus(pose, o, z, 6.0, 1.0),
+            S::torus(pose, [9.0, 0.0, 0.0], y, 3.0, 0.6),
+            2,
+        ),
+        ("thin torus poking a thick one", thick, poke, 1),
+        // The spindle torus's outer surface, the apple, cut once.
+        (
+            "spindle torus cut by a tilted plane",
+            S::torus(pose, o, z, 1.0, 2.0),
+            S::plane(pose, [0.0, 0.0, 0.5], [0.1, 0.0, 1.0]),
+            1,
+        ),
+    ]
+}
+
+#[test]
+fn the_marcher_traces_every_loop_no_closed_form_covers() {
+    for pose in poses() {
+        for (name, a, b, count) in marched_cases(&pose) {
+            let g = meet(&a, &b, &pose);
+            assert_eq!((g.branches.len(), g.closed()), (count, count), "{name}");
+            assert!(g.nodes.is_empty() && g.touching.is_empty(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_loop_inside_one_cell_pair_is_seeded_by_the_loop_test() {
+    // Shallower pokes make smaller loops: a millimetre's hundredth deep is a
+    // loop about 0.1 mm across.
+    for pose in poses() {
+        for depth in [0.05, 0.01] {
+            let (thick, poke) = poking_torus(&pose, depth);
+            let g = meet(&thick, &poke, &pose);
+            assert_eq!((g.branches.len(), g.closed()), (1, 1), "{depth}");
+        }
+    }
+}
+
+#[test]
+fn no_pair_of_the_five_kinds_has_no_answer() {
+    // One general placement per kind, and a second for pairs of one kind.
+    let kinds = |pose: &Pose| {
+        [
+            [
+                S::plane(pose, [0.3, 0.2, 0.5], [0.2, 0.3, 1.0]),
+                S::plane(pose, [0.0, 0.0, 0.0], [1.0, 0.2, 0.1]),
+            ],
+            [
+                S::cyl(pose, [0.1, -0.2, 0.0], [0.3, 1.0, 0.2], 1.3),
+                S::cyl(pose, [0.4, 0.0, 0.3], [1.0, 0.1, -0.2], 0.9),
+            ],
+            [
+                S::cone(pose, [0.2, 0.1, -4.0], [0.1, 0.05, 1.0], 0.45),
+                S::cone(pose, [0.3, -6.0, 0.2], [0.05, 1.0, 0.1], 0.35),
+            ],
+            [
+                S::sphere(pose, [0.5, 0.3, 0.4], 2.1),
+                S::sphere(pose, [1.5, 0.2, -0.3], 1.8),
+            ],
+            [
+                S::torus(pose, [0.0, 0.0, 0.0], [0.15, -0.1, 1.0], 3.0, 1.0),
+                S::torus(pose, [1.2, 0.4, -0.3], [1.0, 0.2, 0.3], 2.5, 0.8),
+            ],
+        ]
+    };
+    for pose in poses() {
+        let k = kinds(&pose);
+        for i in 0..5 {
+            for j in i..5 {
+                let (a, b) = (k[i][0], k[j][if i == j { 1 } else { 0 }]);
+                match intersect(&a.build(), &b.build(), &pose.region()) {
+                    Err(GeneralSsiError::NoClosedForm { .. }) => {
+                        panic!("{a:?} x {b:?}: no closed form reached the caller")
+                    }
+                    Err(e) => panic!("{a:?} x {b:?}: refused: {e}"),
+                    Ok(_) => {
+                        // Every point of every branch on both surfaces.
+                        meet(&a, &b, &pose);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ================================================ P2b 4. touching, oracle
+
+/// Pairs that touch at one point and cross nowhere: the ruled and swept
+/// chords' double roots, and a marched pair grazing.
+fn touching_cases(pose: &Pose) -> Vec<(&'static str, S, S, Point3)> {
+    let (sa, ca) = 0.5f64.sin_cos();
+    // The cone's wall at 6 along its ray in the xz plane, its outward normal.
+    let wall = Vector3::new(6.0 * sa, 0.0, 6.0 * ca);
+    let n = Vector3::new(ca, 0.0, -sa);
+    let c = wall + n;
+    let cone = S::cone(pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+    let torus = S::torus(pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 6.0, 2.0);
+    vec![
+        (
+            "sphere touching a cone's wall",
+            cone,
+            S::sphere(pose, [c.x, c.y, c.z], 1.0),
+            pose.p(wall.x, wall.y, wall.z),
+        ),
+        (
+            "cylinder touching a cone's wall",
+            cone,
+            S::cyl(pose, [c.x, c.y, c.z], [0.0, 1.0, 0.0], 1.0),
+            pose.p(wall.x, wall.y, wall.z),
+        ),
+        (
+            "cylinder along a torus's axis touching its tube",
+            torus,
+            S::cyl(pose, [9.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0),
+            pose.p(8.0, 0.0, 0.0),
+        ),
+        (
+            "rod grazing a torus (marched)",
+            torus,
+            S::cyl(pose, [0.0, 8.5, 0.0], [1.0, 0.0, 0.0], 0.5),
+            pose.p(0.0, 8.0, 0.0),
+        ),
+    ]
+}
+
+#[test]
+fn pairs_that_only_touch_give_their_touching_point_never_nothing() {
+    for pose in poses() {
+        for (name, a, b, at) in touching_cases(&pose) {
+            // Two unbounded surfaces touching are marched over the whole
+            // region; there the marcher may run past its bound of cell pairs
+            // first. That is a typed refusal, never an empty answer.
+            if name == "cylinder touching a cone's wall" {
+                if let Err(e) = intersect(&a.build(), &b.build(), &pose.region()) {
+                    assert!(
+                        matches!(e, GeneralSsiError::MarchBudget { .. }),
+                        "{name}: {e}"
+                    );
+                    continue;
+                }
+            }
+            let g = meet(&a, &b, &pose);
+            assert!(
+                g.branches.is_empty(),
+                "{name}: {} branches",
+                g.branches.len()
+            );
+            assert_eq!(g.touching.len(), 1, "{name}");
+            assert!(near(g.touching[0], at, 1e-6), "{name}: {:?}", g.touching[0]);
+        }
+    }
+}
+
+#[test]
+fn swept_branches_stay_exact_where_a_turn_sits_by_theta_zero() {
+    // 0.8e-7 short of touching inside: the turns lie a hair from θ = 0, where
+    // the angle is acos of a cosine a hair from one.
+    for pose in poses() {
+        let big = S::cyl(&pose, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0);
+        for dz in [-0.8e-7, 0.8e-7] {
+            let small = S::cyl(&pose, [0.0, 0.0, 3.0 + dz], [0.0, 1.0, 0.0], 2.0);
+            let g = meet(&big, &small, &pose);
+            for br in &g.branches {
+                assert!(br.curve.is_exact(), "{dz}");
+                let c = br.curve.as_curve();
+                let (lo, hi) = br.range();
+                let span = hi - lo;
+                let mut ts: Vec<f64> = (0..=4096).map(|i| lo + span * i as f64 / 4096.0).collect();
+                for i in 0..=256 {
+                    let f = 1e-3 * i as f64 / 256.0;
+                    ts.extend([lo + span * f, hi - span * f, 0.5 * (lo + hi) + span * f]);
+                }
+                for t in ts {
+                    let p = c.point_at(t).unwrap();
+                    for s in [&big, &small] {
+                        assert!(s.dist(p) <= EXACT, "{dz} t {t}: {:e}", s.dist(p));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl S {
+    /// The signed distance, negative inside (a cone's one nappe; the apex's
+    /// distance past it).
+    fn signed(&self, p: Point3) -> f64 {
+        match *self {
+            S::Plane { o, n } => (p - o).dot(&n),
+            S::Cyl { o, a, r } => {
+                let w = p - o;
+                (w - a * w.dot(&a)).magnitude() - r
+            }
+            S::Sphere { c, r } => (p - c).magnitude() - r,
+            S::Cone { apex, a, half } => {
+                let w = p - apex;
+                let h = w.dot(&a);
+                let rho = (w - a * h).magnitude();
+                if rho * half.sin() + h * half.cos() < 0.0 {
+                    w.magnitude()
+                } else {
+                    rho * half.cos() - h * half.sin()
+                }
+            }
+            S::Torus { c, a, big, small } => {
+                let w = p - c;
+                let h = w.dot(&a);
+                (((w - a * h).magnitude() - big).powi(2) + h * h).sqrt() - small
+            }
+        }
+    }
+
+    /// Points of the surface on a grid within about 12 of its origin.
+    fn grid(&self) -> Vec<Point3> {
+        let basis = |a: Vector3| {
+            let e1 = unitv(a.cross(&if a.x.abs() < 0.9 {
+                Vector3::new(1.0, 0.0, 0.0)
+            } else {
+                Vector3::new(0.0, 1.0, 0.0)
+            }));
+            (e1, a.cross(&e1))
+        };
+        let n = 96;
+        let f = |i: usize| i as f64 / n as f64;
+        let mut out = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let (s, t) = (f(i), f(j));
+                let th = TAU * s;
+                out.push(match *self {
+                    S::Plane { o, n: nn } => {
+                        let (e1, e2) = basis(nn);
+                        o + e1 * (24.0 * s - 12.0) + e2 * (24.0 * t - 12.0)
+                    }
+                    S::Cyl { o, a, r } => {
+                        let (e1, e2) = basis(a);
+                        o + (e1 * th.cos() + e2 * th.sin()) * r + a * (24.0 * t - 12.0)
+                    }
+                    S::Cone { apex, a, half } => {
+                        let (e1, e2) = basis(a);
+                        apex + ((e1 * th.cos() + e2 * th.sin()) * half.sin() + a * half.cos())
+                            * (15.0 * t)
+                    }
+                    S::Sphere { c, r } => {
+                        let (e1, e2) = basis(Vector3::new(0.0, 0.0, 1.0));
+                        let ph = PI * (t - 0.5);
+                        c + ((e1 * th.cos() + e2 * th.sin()) * ph.cos()
+                            + Vector3::new(0.0, 0.0, 1.0) * ph.sin())
+                            * r
+                    }
+                    S::Torus { c, a, big, small } => {
+                        let (e1, e2) = basis(a);
+                        let v = TAU * t;
+                        c + (e1 * th.cos() + e2 * th.sin()) * (big + small * v.cos())
+                            + a * (small * v.sin())
+                    }
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether the oracle sees the surface cross `other`: two neighbouring
+    /// grid points on opposite sides of it.
+    fn crosses(&self, other: &S) -> bool {
+        let g = self.grid();
+        let n = 97;
+        let d: Vec<f64> = g.iter().map(|p| other.signed(*p)).collect();
+        (0..n).any(|i| {
+            (0..n).any(|j| {
+                let k = i * n + j;
+                (j + 1 < n && (d[k] > 0.0) != (d[k + 1] > 0.0))
+                    || (i + 1 < n && (d[k] > 0.0) != (d[k + n] > 0.0))
+            })
+        })
+    }
+}
+
+#[test]
+fn every_pair_the_oracle_sees_cross_has_a_branch() {
+    // The same placements as `no_pair_of_the_five_kinds_has_no_answer`: where
+    // the oracle's grid of one surface crosses the other, the answer is not
+    // empty.
+    let kinds = |pose: &Pose| {
+        [
+            [
+                S::plane(pose, [0.3, 0.2, 0.5], [0.2, 0.3, 1.0]),
+                S::plane(pose, [0.0, 0.0, 0.0], [1.0, 0.2, 0.1]),
+            ],
+            [
+                S::cyl(pose, [0.1, -0.2, 0.0], [0.3, 1.0, 0.2], 1.3),
+                S::cyl(pose, [0.4, 0.0, 0.3], [1.0, 0.1, -0.2], 0.9),
+            ],
+            [
+                S::cone(pose, [0.2, 0.1, -4.0], [0.1, 0.05, 1.0], 0.45),
+                S::cone(pose, [0.3, -6.0, 0.2], [0.05, 1.0, 0.1], 0.35),
+            ],
+            [
+                S::sphere(pose, [0.5, 0.3, 0.4], 2.1),
+                S::sphere(pose, [1.5, 0.2, -0.3], 1.8),
+            ],
+            [
+                S::torus(pose, [0.0, 0.0, 0.0], [0.15, -0.1, 1.0], 3.0, 1.0),
+                S::torus(pose, [1.2, 0.4, -0.3], [1.0, 0.2, 0.3], 2.5, 0.8),
+            ],
+        ]
+    };
+    let mut crossing = 0;
+    for pose in poses() {
+        let k = kinds(&pose);
+        for i in 0..5 {
+            for j in i..5 {
+                let (a, b) = (k[i][0], k[j][if i == j { 1 } else { 0 }]);
+                if a.crosses(&b) || b.crosses(&a) {
+                    crossing += 1;
+                    let g = meet(&a, &b, &pose);
+                    assert!(
+                        !g.branches.is_empty(),
+                        "{a:?} x {b:?}: crosses, nothing found"
+                    );
+                }
+            }
+        }
+    }
+    assert!(crossing >= 40, "only {crossing} of 60 placements cross");
 }

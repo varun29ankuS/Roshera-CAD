@@ -14,12 +14,19 @@
 //! never traced, so a touching point comes back as a point and two branches
 //! through a node meet at it.
 //!
+//! Every branch comes back as a [`SweptBranch`]: the family, the root's sign
+//! and a chart of the family's angle, evaluated exactly wherever it is read
+//! (see `boolean_general/swept.rs`), not fitted.
+//!
 //! Ported from springrep `src/boolean/ssi/sweep.rs` (MIT OR Apache-2.0,
 //! Copyright (c) 2026 Springcraft, Inc.). See `geometry-engine/NOTICE`. The
-//! one adaptation of substance: springrep returns every special point in one
+//! adaptations of substance: springrep returns every special point in one
 //! list; here each is kept as what the family knows it to be -- an isolated
 //! touching point, a node where branches cross, or a cut where one loop is
-//! parted into open branches (a turn, or the middle of a long arc).
+//! parted into open branches (a turn, or the middle of a long arc). And
+//! springrep fits each branch with a cubic; here the chord is written once
+//! over [`Num`], so the same closed form gives the exact point and, over
+//! jets, its derivatives.
 
 // Reason: the readings vector holds `READINGS + 1` entries and is read at
 // indices below that, wrapped modulo its length for a loop.
@@ -27,14 +34,16 @@
 
 use std::f64::consts::{PI, TAU};
 
+use super::ruled::{GeneratorsTorus, Ruling};
 use super::{tangent_at, Curves, RawCurve, Ssi, SsiCurve};
-use crate::math::{BBox, Point3, Vector3};
-use crate::operations::boolean_general::curve::IntersectionCurve;
+use crate::math::{BBox, Matrix4, Point3, Vector3};
 use crate::operations::boolean_general::error::GeneralSsiError;
+use crate::operations::boolean_general::jet::{self, Num, V};
 use crate::operations::boolean_general::numeric;
 use crate::operations::boolean_general::surface::{
     any_perpendicular, unit, AnalyticSurface, Frame,
 };
+use crate::operations::boolean_general::swept::{map_frame, map_unit, Chart, SweptBranch};
 use crate::operations::boolean_general::tol;
 
 type Result<T> = std::result::Result<T, GeneralSsiError>;
@@ -45,12 +54,67 @@ trait Family {
     /// the other surface where both are at least zero. An unused margin is
     /// `+∞`.
     fn margins(&self, c: f64) -> [f64; 2];
-    /// The member's meetings with the other surface at `θ`: `mid ± dir·√h2`,
-    /// `h2` negative where it misses.
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64);
+    /// The family, owned, as an exact branch keeps it.
+    fn swept(&self) -> Swept;
     /// The member at `θ` as a curve, for a member that lies on the other
     /// surface.
     fn member(&self, theta: f64) -> Option<SsiCurve>;
+    /// The member's meetings with the other surface at `θ`: `mid ± dir·√h2`,
+    /// `h2` negative where it misses.
+    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
+        let (mid, dir, h2) = self.swept().chord_t(theta);
+        (jet::point(mid), jet::point(dir), h2)
+    }
+}
+
+/// Every family whose chord is a closed form of its angle, owned.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Swept {
+    GenCyl(GeneratorsCylinder),
+    GenSph(GeneratorsSphere),
+    MerPlane(MeridiansPlane),
+    ParPlane(ParallelsPlane),
+    MerSph(MeridiansSphere),
+    Ruled(Ruling),
+    GenTorus(GeneratorsTorus),
+}
+
+impl Swept {
+    /// The chord at `θ`, over any [`Num`]: `(mid, dir, h2)`.
+    pub(crate) fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        match self {
+            Swept::GenCyl(f) => f.chord_t(th),
+            Swept::GenSph(f) => f.chord_t(th),
+            Swept::MerPlane(f) => f.chord_t(th),
+            Swept::ParPlane(f) => f.chord_t(th),
+            Swept::MerSph(f) => f.chord_t(th),
+            Swept::Ruled(f) => f.chord_t(th),
+            Swept::GenTorus(f) => f.chord_t(th),
+        }
+    }
+
+    /// The family's image under a similarity `m` of scale `k`.
+    pub(crate) fn transformed(&self, m: &Matrix4, k: f64) -> Option<Swept> {
+        Some(match self {
+            Swept::GenCyl(f) => Swept::GenCyl(f.transformed(m, k)?),
+            Swept::GenSph(f) => Swept::GenSph(f.transformed(m, k)),
+            Swept::MerPlane(f) => Swept::MerPlane(f.transformed(m, k)?),
+            Swept::ParPlane(f) => Swept::ParPlane(f.transformed(m, k)?),
+            Swept::MerSph(f) => Swept::MerSph(f.transformed(m, k)?),
+            Swept::Ruled(f) => Swept::Ruled(f.transformed(m, k)),
+            Swept::GenTorus(f) => Swept::GenTorus(f.transformed(m, k)),
+        })
+    }
+
+    /// The plane the family's branches lie in, where one of the surfaces is a
+    /// plane: a point of it and its normal.
+    pub(crate) fn plane(&self) -> Option<(Point3, Vector3)> {
+        match self {
+            Swept::MerPlane(f) => Some(f.plane),
+            Swept::ParPlane(f) => Some(f.plane),
+            _ => None,
+        }
+    }
 }
 
 fn margin(f: &dyn Family, c: f64) -> f64 {
@@ -89,11 +153,12 @@ enum End {
     Turn,
     /// The two branches cross where the surfaces touch; `h2` is the chord
     /// there, taken out along the arc so that both branches end exactly on
-    /// the touching point.
-    Node(f64),
+    /// the touching point; `margin` is the node's margin, how far that moves
+    /// the branch's points off the other surface at most.
+    Node { h2: f64, margin: f64 },
     /// A cut in the middle of an arc whose ends are one node; the chord
-    /// correction there is `h2`.
-    Split(f64),
+    /// correction there is `h2`, the node's margin `margin`.
+    Split { h2: f64, margin: f64 },
 }
 
 fn snap(m: f64) -> i8 {
@@ -108,10 +173,9 @@ fn snap(m: f64) -> i8 {
 
 /// [`snap`] for a node at θ = 0 or π, where two branches are bent to end on
 /// one point: the bend takes the node's margin out of their chords, which
-/// moves their points off the other surface by up to the margin, and their
-/// fit holds half the tolerance on top of that. So a node's margin is within
-/// half the tolerance; past it the members miss or cross there, by the
-/// margin's sign.
+/// moves their points off the other surface by up to the margin. So a node's
+/// margin is within half the tolerance; past it the members miss or cross
+/// there, by the margin's sign.
 fn node_snap(m: f64) -> i8 {
     match snap(m) {
         0 if m > 0.5 * tol::LINEAR => 1,
@@ -142,58 +206,82 @@ fn at_closed(f: &dyn Family, theta: f64, sheet: f64, corrs: [f64; 2]) -> Point3 
     at(f, theta, sheet, corr)
 }
 
-struct Out {
-    found: Curves,
+/// A swept or ruled solve's branches, cut to where they pass through the
+/// region.
+pub(super) struct Out {
+    pub(super) found: Curves,
     region: BBox,
+    surfaces: [AnalyticSurface; 2],
 }
 
 /// How many points a branch is read at to find where it passes through the
 /// region.
 const READINGS: usize = 1024;
 
+/// How many points a branch is first read at to see that it lies inside the
+/// region whole.
+const GLANCE: usize = 64;
+
 fn region_is_empty(r: &BBox) -> bool {
     !(r.min.x <= r.max.x && r.min.y <= r.max.y && r.min.z <= r.max.z)
 }
 
+fn within(p: Point3, lo: Point3, hi: Point3) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+}
+
 impl Out {
-    fn fit(
-        &mut self,
-        sample: &dyn Fn(f64) -> Point3,
-        range: (f64, f64),
-        closed: bool,
-        a: &AnalyticSurface,
-        b: &AnalyticSurface,
-    ) -> Result<()> {
-        // Only what passes through the region can lie on both faces: only
-        // that is fitted, each stretch reaching one reading past it at each
-        // end. A branch between two readings lies within their spacing of
-        // either, so the region is grown by the widest spacing.
-        let s_at = |k: usize| range.0 + (range.1 - range.0) * k as f64 / READINGS as f64;
-        let pts: Vec<Point3> = (0..=READINGS).map(|k| sample(s_at(k))).collect();
-        let step = pts
-            .windows(2)
-            .map(|w| w[0].distance(&w[1]))
-            .fold(0.0, f64::max);
-        let pad = Vector3::new(1.0, 1.0, 1.0) * (step + tol::LINEAR);
+    pub(super) fn new(region: &BBox, a: &AnalyticSurface, b: &AnalyticSurface) -> Out {
+        Out {
+            found: Curves::default(),
+            region: *region,
+            surfaces: [*a, *b],
+        }
+    }
+
+    pub(super) fn surfaces(&self) -> [AnalyticSurface; 2] {
+        self.surfaces
+    }
+
+    /// Keeps the parts of `b` that pass through the region. Only those can lie
+    /// on both faces, each stretch reaching one reading past it at each end. A
+    /// branch between two readings lies within their spacing of either, so the
+    /// region is grown by the widest spacing.
+    pub(super) fn emit(&mut self, b: SweptBranch) {
+        let closed = b.is_closed_branch();
+        let range = b.domain();
+        let read = |n: usize| -> Vec<Point3> {
+            (0..=n)
+                .map(|k| b.point_at_chart(range.0 + (range.1 - range.0) * k as f64 / n as f64))
+                .collect()
+        };
+        let widest = |pts: &[Point3]| {
+            pts.windows(2)
+                .map(|w| w[0].distance(&w[1]))
+                .fold(0.0, f64::max)
+        };
+        if region_is_empty(&self.region) {
+            return self.push(b);
+        }
+        // A glance first: readings well inside the region, by twice their
+        // spacing, are a branch inside it whole.
+        let glance = read(GLANCE);
+        let pad = Vector3::new(1.0, 1.0, 1.0) * (2.0 * widest(&glance) + tol::LINEAR);
+        let (lo, hi) = (self.region.min + pad, self.region.max - pad);
+        if glance.iter().all(|&p| within(p, lo, hi)) {
+            return self.push(b);
+        }
+        let pts = read(READINGS);
+        let pad = Vector3::new(1.0, 1.0, 1.0) * (widest(&pts) + tol::LINEAR);
         let (lo, hi) = (self.region.min - pad, self.region.max + pad);
         // Round a loop the last reading is the first again.
         let n = if closed { READINGS } else { READINGS + 1 };
-        let inside: Vec<bool> = pts[..n]
-            .iter()
-            .map(|p| {
-                p.x >= lo.x
-                    && p.x <= hi.x
-                    && p.y >= lo.y
-                    && p.y <= hi.y
-                    && p.z >= lo.z
-                    && p.z <= hi.z
-            })
-            .collect();
-        if region_is_empty(&self.region) || inside.iter().all(|&x| x) {
-            return self.fit_whole(sample, range, closed, a, b);
+        let inside: Vec<bool> = pts[..n].iter().map(|&p| within(p, lo, hi)).collect();
+        if inside.iter().all(|&x| x) {
+            return self.push(b);
         }
-        // Stretches of readings inside, each fitted from the reading before
-        // it to the one after: round a loop they are read from a reading
+        // Stretches of readings inside, each kept from the reading before it
+        // to the one after: round a loop they are read from a reading
         // outside, and may run past the range's end.
         let start = if closed {
             inside.iter().position(|&x| !x).unwrap_or(0)
@@ -215,75 +303,78 @@ impl Out {
                 k += 1;
             }
             let from = if first == 0 { range.0 } else { at(first - 1) };
-            self.fit_whole(sample, (from, at(k)), false, a, b)?;
+            self.push(b.part((from, at(k))));
         }
-        Ok(())
     }
 
-    fn fit_whole(
-        &mut self,
-        sample: &dyn Fn(f64) -> Point3,
-        range: (f64, f64),
-        closed: bool,
-        a: &AnalyticSurface,
-        b: &AnalyticSurface,
-    ) -> Result<()> {
-        let c =
-            IntersectionCurve::fit_sampled_seeded(&|s, _| sample(s), range, *a, *b, closed, 24)?;
-        let range = c.domain();
+    fn push(&mut self, b: SweptBranch) {
+        let range = b.domain();
+        let closed = b.is_closed_branch();
         self.found.curves.push(SsiCurve {
-            curve: RawCurve::Fitted(c),
+            curve: RawCurve::Swept(b),
             range,
             closed,
             tangent: false,
         });
-        Ok(())
     }
 
     /// The branches over the arc `θ` in [t0, t1].
-    fn arc(
-        &mut self,
-        f: &dyn Family,
-        (t0, t1): (f64, f64),
-        (k0, k1): (End, End),
-        (a, b): (&AnalyticSurface, &AnalyticSurface),
-    ) -> Result<()> {
+    fn arc(&mut self, f: &dyn Family, (t0, t1): (f64, f64), (k0, k1): (End, End)) -> Result<()> {
         if let (End::Turn, End::Turn) = (k0, k1) {
             let (m, h) = (0.5 * (t0 + t1), 0.5 * (t1 - t0));
-            let sample = |phi: f64| {
-                let sheet = if phi.sin() >= 0.0 { 1.0 } else { -1.0 };
-                at(f, m - h * phi.cos(), sheet, 0.0)
-            };
-            return self.fit(&sample, (0.0, TAU), true, a, b);
+            let b = SweptBranch::new(
+                f.swept(),
+                Chart::Loop { m, h },
+                1.0,
+                [0.0, 0.0],
+                (0.0, TAU),
+                true,
+                0.0,
+                self.surfaces,
+            );
+            self.emit(b);
+            return Ok(());
         }
-        if let (End::Node(h0), End::Node(_)) = (k0, k1) {
+        if let (End::Node { h2: h0, margin }, End::Node { .. }) = (k0, k1) {
             if t1 - t0 > 1.5 * PI {
                 let m = 0.5 * (t0 + t1);
                 for sheet in [1.0, -1.0] {
                     self.found.cuts.push(at_closed(f, m, sheet, [h0, h0]));
                 }
-                self.arc(f, (t0, m), (k0, End::Split(h0)), (a, b))?;
-                return self.arc(f, (m, t1), (End::Split(h0), k1), (a, b));
+                let split = End::Split { h2: h0, margin };
+                self.arc(f, (t0, m), (k0, split))?;
+                return self.arc(f, (m, t1), (split, k1));
             }
         }
         let corr = |k: End| match k {
-            End::Node(h2) | End::Split(h2) => h2,
-            End::Turn => 0.0,
+            End::Node { h2, margin } | End::Split { h2, margin } => (h2, margin.abs()),
+            End::Turn => (0.0, 0.0),
         };
-        let (c0, c1) = (corr(k0), corr(k1));
-        let theta = |s: f64| match (k0, k1) {
-            (End::Turn, _) => t0 + (t1 - t0) * (1.0 - (0.5 * PI * s).cos()),
-            (_, End::Turn) => t0 + (t1 - t0) * (0.5 * PI * s).sin(),
-            _ => t0 + (t1 - t0) * s,
-        };
+        let ((c0, m0), (c1, m1)) = (corr(k0), corr(k1));
         for (k, t) in [(k0, t0), (k1, t1)] {
             if let End::Turn = k {
                 self.found.cuts.push(at(f, t, 0.0, 0.0));
             }
         }
+        let chart = Chart::Arc {
+            t0,
+            t1,
+            turn0: matches!(k0, End::Turn),
+            turn1: matches!(k1, End::Turn),
+            node0: matches!(k0, End::Node { .. }),
+            node1: matches!(k1, End::Node { .. }),
+        };
         for sheet in [1.0, -1.0] {
-            let sample = |s: f64| at_closed(f, theta(s), sheet, [c0, c1]);
-            self.fit(&sample, (0.0, 1.0), false, a, b)?;
+            self.emit(SweptBranch::new(
+                f.swept(),
+                chart,
+                sheet,
+                [c0, c1],
+                (0.0, 1.0),
+                false,
+                m0.max(m1),
+                self.surfaces,
+            ));
         }
         Ok(())
     }
@@ -300,10 +391,7 @@ fn solve(
 ) -> Result<Ssi> {
     let c_peak = peak(f);
     let m_peak = margin(f, c_peak);
-    let mut out = Out {
-        found: Curves::default(),
-        region: *region,
-    };
+    let mut out = Out::new(region, a, b);
     let thetas = |c: f64| {
         let t = c.clamp(-1.0, 1.0).acos();
         if t == 0.0 || t == PI {
@@ -341,7 +429,13 @@ fn solve(
                 let m = margin(f, e);
                 match node_snap(m) {
                     1 => None,
-                    0 => Some((e, End::Node(f.chord(if e > 0.0 { 0.0 } else { PI }).2))),
+                    0 => Some((
+                        e,
+                        End::Node {
+                            h2: f.chord(if e > 0.0 { 0.0 } else { PI }).2,
+                            margin: m,
+                        },
+                    )),
                     _ => {
                         let root =
                             numeric::bisect(&mut |c| margin(f, c), e.min(c_peak), e.max(c_peak));
@@ -352,22 +446,30 @@ fn solve(
             match (end(-1.0), end(1.0)) {
                 (None, None) => {
                     for sheet in [1.0, -1.0] {
-                        let sample = |t: f64| at(f, t, sheet, 0.0);
-                        out.fit(&sample, (0.0, TAU), true, a, b)?;
+                        out.emit(SweptBranch::new(
+                            f.swept(),
+                            Chart::Whole,
+                            sheet,
+                            [0.0, 0.0],
+                            (0.0, TAU),
+                            true,
+                            0.0,
+                            out.surfaces(),
+                        ));
                     }
                 }
                 (Some((lo, kl)), None) => {
                     let t = lo.acos();
-                    out.arc(f, (-t, t), (kl, kl), (a, b))?;
+                    out.arc(f, (-t, t), (kl, kl))?;
                 }
                 (None, Some((hi, kh))) => {
                     let t = hi.acos();
-                    out.arc(f, (t, TAU - t), (kh, kh), (a, b))?;
+                    out.arc(f, (t, TAU - t), (kh, kh))?;
                 }
                 (Some((lo, kl)), Some((hi, kh))) => {
                     let (tl, th) = (lo.acos(), hi.acos());
-                    out.arc(f, (th, tl), (kh, kl), (a, b))?;
-                    out.arc(f, (-tl, -th), (kl, kh), (a, b))?;
+                    out.arc(f, (th, tl), (kh, kl))?;
+                    out.arc(f, (-tl, -th), (kl, kh))?;
                 }
             }
             for (c, t) in [(-1.0, PI), (1.0, 0.0)] {
@@ -382,15 +484,20 @@ fn solve(
 
 /// Two unit vectors square to each other and to `z`, the first along `x`
 /// where it has a part square to `z`.
-fn basis(z: Vector3, x: Vector3) -> (Vector3, Vector3) {
+pub(super) fn basis(z: Vector3, x: Vector3) -> (Vector3, Vector3) {
     let e1 = unit(x - z * x.dot(&z)).unwrap_or_else(|| any_perpendicular(z));
     (e1, z.cross(&e1))
+}
+
+/// `e1·cos θ + e2·sin θ`, over any [`Num`].
+pub(super) fn radial_t<T: Num>(e1: Vector3, e2: Vector3, (s, c): (T, T)) -> V<T> {
+    jet::add(jet::scale(jet::vk(e1), c), jet::scale(jet::vk(e2), s))
 }
 
 /// A torus's meridian circles, `centre(θ) = origin + major·ρ(θ)`,
 /// `ρ(θ) = cos θ·e1 + sin θ·e2`.
 #[derive(Clone, Copy, Debug)]
-struct Meridians {
+pub(crate) struct Meridians {
     frame: Frame,
     major: f64,
     minor: f64,
@@ -410,13 +517,29 @@ impl Meridians {
         }
     }
 
+    fn transformed(&self, m: &Matrix4, k: f64) -> Option<Meridians> {
+        Some(Meridians {
+            frame: map_frame(&self.frame, m, k)?,
+            major: self.major * k,
+            minor: self.minor * k,
+            e1: map_unit(m, self.e1, k),
+            e2: map_unit(m, self.e2, k),
+        })
+    }
+
     fn radial(&self, theta: f64) -> Vector3 {
         self.e1 * theta.cos() + self.e2 * theta.sin()
     }
 
-    /// A point `(s, w)` of the meridian half plane at `θ`.
-    fn world(&self, theta: f64, s: f64, w: f64) -> Point3 {
-        self.frame.origin + self.radial(theta) * s + self.frame.z * w
+    /// A point `(s, w)` of the meridian half plane at angle `(sin, cos)`.
+    fn world_t<T: Num>(&self, sc: (T, T), s: T, w: T) -> V<T> {
+        jet::add(
+            jet::add(
+                jet::pk(self.frame.origin),
+                jet::scale(radial_t(self.e1, self.e2, sc), s),
+            ),
+            jet::scale(jet::vk(self.frame.z), w),
+        )
     }
 
     fn circle(&self, theta: f64) -> SsiCurve {
@@ -441,7 +564,8 @@ impl Meridians {
 
 /// A cylinder's generators against a cylinder whose axis is not parallel to
 /// them.
-struct GeneratorsCylinder {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GeneratorsCylinder {
     origin: Point3,
     axis: Vector3,
     radius: f64,
@@ -453,23 +577,50 @@ struct GeneratorsCylinder {
     delta: f64,
 }
 
+impl GeneratorsCylinder {
+    fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let base = jet::add(
+            jet::pk(self.origin),
+            jet::scale(radial_t(self.e1, self.e2, th.sc()), T::k(self.radius)),
+        );
+        let a1 = self.other.z;
+        let w = jet::sub(base, jet::pk(self.other.origin));
+        let h = self.axis - a1 * self.axis.dot(&a1);
+        let hh = h.magnitude_squared();
+        // h is square to a1, so g·h = w·h for g, w's part square to a1.
+        let t0 = -jet::dot(w, jet::vk(h)) / T::k(hh);
+        let d = T::k(self.delta) + T::k(self.radius) * th.sc().1;
+        let r = T::k(self.other_radius);
+        let axis = jet::vk(self.axis);
+        (
+            jet::add(base, jet::scale(axis, t0)),
+            axis,
+            (r - d) * (r + d) / T::k(hh),
+        )
+    }
+
+    fn transformed(&self, m: &Matrix4, k: f64) -> Option<GeneratorsCylinder> {
+        Some(GeneratorsCylinder {
+            origin: m.transform_point(&self.origin),
+            axis: map_unit(m, self.axis, k),
+            radius: self.radius * k,
+            e1: map_unit(m, self.e1, k),
+            e2: map_unit(m, self.e2, k),
+            other: map_frame(&self.other, m, k)?,
+            other_radius: self.other_radius * k,
+            delta: self.delta * k,
+        })
+    }
+}
+
 impl Family for GeneratorsCylinder {
     fn margins(&self, c: f64) -> [f64; 2] {
         let s = self.delta + self.radius * c;
         [self.other_radius - s, self.other_radius + s]
     }
 
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
-        let a1 = self.other.z;
-        let base = self.origin + (self.e1 * theta.cos() + self.e2 * theta.sin()) * self.radius;
-        let w = base - self.other.origin;
-        let g = w - a1 * w.dot(&a1);
-        let h = self.axis - a1 * self.axis.dot(&a1);
-        let hh = h.magnitude_squared();
-        let t0 = -g.dot(&h) / hh;
-        let d = (self.delta + self.radius * theta.cos()).abs();
-        let r = self.other_radius;
-        (base + self.axis * t0, self.axis, (r - d) * (r + d) / hh)
+    fn swept(&self) -> Swept {
+        Swept::GenCyl(*self)
     }
 
     fn member(&self, _: f64) -> Option<SsiCurve> {
@@ -478,7 +629,8 @@ impl Family for GeneratorsCylinder {
 }
 
 /// A cylinder's generators against a sphere whose centre is off the axis.
-struct GeneratorsSphere {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GeneratorsSphere {
     origin: Point3,
     axis: Vector3,
     radius: f64,
@@ -490,6 +642,34 @@ struct GeneratorsSphere {
     sigma: f64,
 }
 
+impl GeneratorsSphere {
+    fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let base = jet::add(
+            jet::pk(self.origin),
+            jet::scale(radial_t(self.e1, self.e2, th.sc()), T::k(self.radius)),
+        );
+        let axis = jet::vk(self.axis);
+        let w = jet::sub(base, jet::pk(self.centre));
+        let foot = jet::add(base, jet::scale(axis, -jet::dot(w, axis)));
+        // R² − d², with no root of d²: a generator through the centre has d = 0.
+        let off = jet::sub(foot, jet::pk(self.centre));
+        (foot, axis, T::k(self.big * self.big) - jet::dot(off, off))
+    }
+
+    fn transformed(&self, m: &Matrix4, k: f64) -> GeneratorsSphere {
+        GeneratorsSphere {
+            origin: m.transform_point(&self.origin),
+            axis: map_unit(m, self.axis, k),
+            radius: self.radius * k,
+            e1: map_unit(m, self.e1, k),
+            e2: map_unit(m, self.e2, k),
+            centre: m.transform_point(&self.centre),
+            big: self.big * k,
+            sigma: self.sigma * k,
+        }
+    }
+}
+
 impl Family for GeneratorsSphere {
     fn margins(&self, c: f64) -> [f64; 2] {
         let (s, r) = (self.sigma, self.radius);
@@ -497,13 +677,8 @@ impl Family for GeneratorsSphere {
         [self.big - d2.max(0.0).sqrt(), f64::INFINITY]
     }
 
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
-        let base = self.origin + (self.e1 * theta.cos() + self.e2 * theta.sin()) * self.radius;
-        let w = base - self.centre;
-        let t0 = -w.dot(&self.axis);
-        let foot = base + self.axis * t0;
-        let d = foot.distance(&self.centre);
-        (foot, self.axis, (self.big - d) * (self.big + d))
+    fn swept(&self) -> Swept {
+        Swept::GenSph(*self)
     }
 
     fn member(&self, _: f64) -> Option<SsiCurve> {
@@ -513,13 +688,46 @@ impl Family for GeneratorsSphere {
 
 /// A torus's meridians against a plane neither square to the axis nor
 /// holding it.
-struct MeridiansPlane {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeridiansPlane {
     m: Meridians,
     /// The normal's parts along `e1` and along the axis.
     na: f64,
     nz: f64,
     /// The plane's offset from the torus's centre along its normal.
     e: f64,
+    /// A point of the plane and its normal.
+    plane: (Point3, Vector3),
+}
+
+impl MeridiansPlane {
+    fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let (big, r) = (T::k(self.m.major), T::k(self.m.minor));
+        let sc = th.sc();
+        let (mx, mz) = (T::k(self.na) * sc.1, T::k(self.nz));
+        let mm = mx * mx + mz * mz;
+        let off = big * mx - T::k(self.e);
+        let (fs, fw) = (big - mx * off / mm, -mz * off / mm);
+        let inv = T::k(1.0) / mm.root();
+        let foot = self.m.world_t(sc, fs, fw);
+        let dir = jet::add(
+            jet::scale(radial_t(self.m.e1, self.m.e2, sc), -mz * inv),
+            jet::scale(jet::vk(self.m.frame.z), mx * inv),
+        );
+        (foot, dir, r * r - off * off / mm)
+    }
+
+    fn transformed(&self, m: &Matrix4, k: f64) -> Option<MeridiansPlane> {
+        Some(MeridiansPlane {
+            m: self.m.transformed(m, k)?,
+            e: self.e * k,
+            plane: (
+                m.transform_point(&self.plane.0),
+                map_unit(m, self.plane.1, k),
+            ),
+            ..*self
+        })
+    }
 }
 
 impl Family for MeridiansPlane {
@@ -530,16 +738,8 @@ impl Family for MeridiansPlane {
         [reach - off, reach + off]
     }
 
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
-        let (big, r) = (self.m.major, self.m.minor);
-        let (mx, mz) = (self.na * theta.cos(), self.nz);
-        let mm = mx * mx + mz * mz;
-        let off = big * mx - self.e;
-        let (fs, fw) = (big - mx * off / mm, -mz * off / mm);
-        let inv = 1.0 / mm.sqrt();
-        let foot = self.m.world(theta, fs, fw);
-        let dir = self.m.radial(theta) * (-mz * inv) + self.m.frame.z * (mx * inv);
-        (foot, dir, r * r - off * off / mm)
+    fn swept(&self) -> Swept {
+        Swept::MerPlane(*self)
     }
 
     fn member(&self, _: f64) -> Option<SsiCurve> {
@@ -550,7 +750,8 @@ impl Family for MeridiansPlane {
 /// A torus's parallels, the circles about its axis at tube angle `v`, of
 /// radius `ρ = major + minor·cos v` at height `minor·sin v`, against a plane
 /// along the axis at offset `e`.
-struct ParallelsPlane {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParallelsPlane {
     frame: Frame,
     major: f64,
     minor: f64,
@@ -559,6 +760,40 @@ struct ParallelsPlane {
     along: Vector3,
     /// The plane's offset from the torus's centre along `n`.
     e: f64,
+    /// A point of the plane and its normal.
+    plane: (Point3, Vector3),
+}
+
+impl ParallelsPlane {
+    fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let (s, c) = th.sc();
+        let rho = T::k(self.major) + T::k(self.minor) * c;
+        let centre = jet::add(
+            jet::pk(self.frame.origin),
+            jet::scale(jet::vk(self.frame.z), T::k(self.minor) * s),
+        );
+        let e = T::k(self.e);
+        (
+            jet::add(centre, jet::scale(jet::vk(self.n), e)),
+            jet::vk(self.along),
+            (rho - e) * (rho + e),
+        )
+    }
+
+    fn transformed(&self, m: &Matrix4, k: f64) -> Option<ParallelsPlane> {
+        Some(ParallelsPlane {
+            frame: map_frame(&self.frame, m, k)?,
+            major: self.major * k,
+            minor: self.minor * k,
+            n: map_unit(m, self.n, k),
+            along: map_unit(m, self.along, k),
+            e: self.e * k,
+            plane: (
+                m.transform_point(&self.plane.0),
+                map_unit(m, self.plane.1, k),
+            ),
+        })
+    }
 }
 
 impl Family for ParallelsPlane {
@@ -567,15 +802,8 @@ impl Family for ParallelsPlane {
         [rho - self.e.abs(), f64::INFINITY]
     }
 
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
-        let (s, c) = theta.sin_cos();
-        let rho = self.major + self.minor * c;
-        let centre = self.frame.origin + self.frame.z * (self.minor * s);
-        (
-            centre + self.n * self.e,
-            self.along,
-            (rho - self.e) * (rho + self.e),
-        )
+    fn swept(&self) -> Swept {
+        Swept::ParPlane(*self)
     }
 
     fn member(&self, _: f64) -> Option<SsiCurve> {
@@ -584,7 +812,8 @@ impl Family for ParallelsPlane {
 }
 
 /// A torus's meridians against a sphere whose centre is off the axis.
-struct MeridiansSphere {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeridiansSphere {
     m: Meridians,
     /// The centre's distance from the axis (along `e1`) and height along it.
     sigma: f64,
@@ -601,6 +830,40 @@ impl MeridiansSphere {
         let d = (r - self.sigma * c).hypot(self.zeta);
         (d, (self.sigma * self.sigma * (1.0 - c * c)).max(0.0))
     }
+
+    fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let (big, r) = (T::k(self.m.major), T::k(self.m.minor));
+        let sc = th.sc();
+        let (s, c) = sc;
+        let (sigma, zeta) = (T::k(self.sigma), T::k(self.zeta));
+        let along = big - sigma * c;
+        let d = (along * along + zeta * zeta).root();
+        // The sphere's circle in the meridian plane: radius² = R² − (σ sin θ)².
+        let rho2 = T::k(self.big * self.big) - sigma * sigma * s * s;
+        if d.val() <= 0.0 {
+            let foot = self.m.world_t(sc, big, T::k(0.0));
+            let dir = jet::vk(self.m.frame.z);
+            return (foot, dir, r * r);
+        }
+        // From the meridian's centre toward the foot of the sphere's centre.
+        let (ux, uz) = ((sigma * c - big) / d, zeta / d);
+        let x = (d * d + r * r - rho2) / (T::k(2.0) * d);
+        let foot = self.m.world_t(sc, big + ux * x, uz * x);
+        let dir = jet::add(
+            jet::scale(radial_t(self.m.e1, self.m.e2, sc), -uz),
+            jet::scale(jet::vk(self.m.frame.z), ux),
+        );
+        (foot, dir, (r - x) * (r + x))
+    }
+
+    fn transformed(&self, m: &Matrix4, k: f64) -> Option<MeridiansSphere> {
+        Some(MeridiansSphere {
+            m: self.m.transformed(m, k)?,
+            sigma: self.sigma * k,
+            zeta: self.zeta * k,
+            big: self.big * k,
+        })
+    }
 }
 
 impl Family for MeridiansSphere {
@@ -612,25 +875,8 @@ impl Family for MeridiansSphere {
         [self.big - near, far - self.big]
     }
 
-    fn chord(&self, theta: f64) -> (Point3, Vector3, f64) {
-        let (big, r) = (self.m.major, self.m.minor);
-        let c = theta.cos();
-        let (d, h2) = self.offsets(c);
-        let rho2 = (self.big - h2.sqrt()) * (self.big + h2.sqrt());
-        // From the meridian's centre toward the foot of the sphere's centre.
-        let (ux, uz) = if d > 0.0 {
-            ((self.sigma * c - big) / d, self.zeta / d)
-        } else {
-            (1.0, 0.0)
-        };
-        let x = if d > 0.0 {
-            (d * d + r * r - rho2) / (2.0 * d)
-        } else {
-            0.0
-        };
-        let foot = self.m.world(theta, big + ux * x, uz * x);
-        let dir = self.m.radial(theta) * (-uz) + self.m.frame.z * ux;
-        (foot, dir, (r - x) * (r + x))
+    fn swept(&self) -> Swept {
+        Swept::MerSph(*self)
     }
 
     fn member(&self, theta: f64) -> Option<SsiCurve> {
@@ -666,9 +912,8 @@ fn generators_cylinder(
 /// The intersection of `a` and `b` by a family sweeping one of them, for the
 /// pairs that have one: cylinders whose axes are not parallel, a cylinder and
 /// a sphere off its axis, and a torus against a plane or a sphere off its
-/// axis. `None` for any other pair, or one these do not decide; a fit past
-/// its cap is a typed refusal. Only the stretches of the branches through
-/// `region` are fitted.
+/// axis. `None` for any other pair, or one these do not decide. Only the
+/// stretches of the branches through `region` are kept.
 pub(super) fn intersect(
     a: &AnalyticSurface,
     b: &AnalyticSurface,
@@ -817,6 +1062,7 @@ fn parallels_plane((t, major, minor): (&Frame, f64, f64), p: &Frame) -> Option<P
         n,
         along: t.z.cross(&n),
         e: n.dot(&(p.origin - t.origin)),
+        plane: (p.origin, p.z),
     })
 }
 
@@ -833,6 +1079,7 @@ fn meridians_plane((t, major, minor): (&Frame, f64, f64), p: &Frame) -> Option<M
         na,
         nz,
         e: n.dot(&(p.origin - t.origin)),
+        plane: (p.origin, p.z),
     })
 }
 

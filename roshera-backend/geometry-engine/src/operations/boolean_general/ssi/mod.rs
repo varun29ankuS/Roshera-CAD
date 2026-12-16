@@ -5,15 +5,19 @@
 //! parallel cylinders, equal crossing cylinders, tori of one tube on parallel
 //! axes in one plane ([`tori`]), a plane against a cone ([`conic`]) and
 //! surfaces swept by a one-parameter family of lines or circles ([`sweep`])
-//! have closed forms; so does a cone meeting a sphere or another cone at its
-//! apex alone ([`apex`]). Every other pair is a typed refusal: it needs the
-//! marcher, which a later phase brings.
+//! have closed forms; so do a cylinder's or a cone's rulings crossing a
+//! sphere, a cylinder or a cone, and a cylinder's generators along a torus's
+//! axis ([`ruled`]), and a cone meeting a sphere or another cone at its apex
+//! alone ([`apex`]). Every other pair is marched ([`march`]): no pair of the
+//! five kinds goes unanswered, only refused, typed, where the marcher runs
+//! past a work bound or the surfaces meet at a singular point.
 //!
-//! Each result is a set of branches, each an exact line, circle, ellipse or
-//! conic where there is one, and otherwise a fitted cubic with the two
-//! surfaces it lies on, plus the points the branches do not carry: isolated
-//! touching points, nodes where two branches cross, and the cuts where one
-//! loop was parted into open branches.
+//! Each result is a set of branches: an exact line, circle, ellipse or conic
+//! where there is one; an exact swept or ruled branch ([`SweptBranch`]);
+//! otherwise (the marcher's, and two tori of one tube) a fitted cubic with
+//! the two surfaces it lies on. Plus the points the branches do not carry:
+//! isolated touching points, nodes where two branches cross, and the cuts
+//! where one loop was parted into open branches.
 //!
 //! Ported from springrep `src/boolean/ssi.rs` (MIT OR Apache-2.0, Copyright
 //! (c) 2026 Springcraft, Inc.). See `geometry-engine/NOTICE`.
@@ -21,6 +25,7 @@
 use super::curve::IntersectionCurve;
 use super::error::GeneralSsiError;
 use super::surface::{AnalyticSurface, Frame};
+use super::swept::SweptBranch;
 use crate::math::{BBox, Point3, Vector3};
 use crate::primitives::curve::{Circle, Curve, Ellipse, Line, NurbsCurve};
 use crate::primitives::surface::Surface;
@@ -41,6 +46,9 @@ pub enum BranchCurve {
     Conic(NurbsCurve),
     /// A fitted cubic with the two surfaces it lies on.
     Fitted(Box<IntersectionCurve>),
+    /// A branch of a swept family or of a ruled surface's rulings, evaluated
+    /// exactly from the family's angle and the root's sign.
+    Swept(Box<SweptBranch>),
 }
 
 impl BranchCurve {
@@ -52,12 +60,18 @@ impl BranchCurve {
             BranchCurve::Ellipse(c) => c,
             BranchCurve::Conic(c) => c,
             BranchCurve::Fitted(c) => &c.approx,
+            BranchCurve::Swept(c) => c.as_ref(),
         }
     }
 
-    /// Whether the curve is the intersection itself, not a fit of it.
+    /// Whether the curve is the intersection itself, not a fit of it: a swept
+    /// branch is, unless it was bent onto a node by more than rounding.
     pub fn is_exact(&self) -> bool {
-        !matches!(self, BranchCurve::Fitted(_))
+        match self {
+            BranchCurve::Fitted(_) => false,
+            BranchCurve::Swept(b) => b.is_exact(),
+            _ => true,
+        }
     }
 }
 
@@ -116,7 +130,9 @@ pub fn intersect_surfaces(
 
 mod apex;
 mod conic;
-mod sweep;
+mod march;
+mod ruled;
+pub(crate) mod sweep;
 mod tori;
 
 use super::tol;
@@ -139,6 +155,8 @@ pub(crate) enum RawCurve {
     Conic(NurbsCurve),
     /// A fitted cubic.
     Fitted(IntersectionCurve),
+    /// A swept or ruled family's exact branch.
+    Swept(SweptBranch),
 }
 
 /// One curve of a raw intersection, over `range` of its parameter.
@@ -875,14 +893,16 @@ fn closed_form(a: &AnalyticSurface, b: &AnalyticSurface, region: &BBox) -> Optio
     };
     match symmetric {
         Some(r) => Some(Ok(r)),
-        None => sweep::intersect(a, b, region),
+        None => sweep::intersect(a, b, region).or_else(|| ruled::intersect(a, b, region)),
     }
 }
 
 /// The intersection of `a` and `b` within `region`. Lines are cut to the
-/// region; branches of a swept family are fitted only where they pass
-/// through it. A pair with neither a closed form nor a swept family is a
-/// typed refusal.
+/// region; branches of a swept or ruled family are kept only where they pass
+/// through it; a pair with neither a closed form nor a family is marched
+/// within it. A refusal is typed: the marcher past a work bound
+/// ([`GeneralSsiError::MarchBudget`]), a singular meeting
+/// ([`GeneralSsiError::Singular`]) or a fit past its cap.
 pub fn intersect(
     a: &AnalyticSurface,
     b: &AnalyticSurface,
@@ -895,14 +915,12 @@ pub fn intersect(
         Some(r) => r?,
         None => match closed_form(b, a, region) {
             Some(r) => r?,
+            // Every other pair is marched: no pair of the five kinds is left
+            // without an answer, only with a typed refusal where the marcher
+            // runs past its bounds or meets a singular point.
             None => match apex::intersect(a, b) {
                 Some(r) => r,
-                None => {
-                    return Err(GeneralSsiError::NoClosedForm {
-                        a: a.kind(),
-                        b: b.kind(),
-                    })
-                }
+                None => march::intersect(a, b, region)?,
             },
         },
     };
@@ -947,6 +965,11 @@ fn publish(raw: Ssi) -> Result<SurfaceIntersection> {
                 let (lo, hi) = f.domain();
                 let ends = (!sc.closed).then(|| [f.point_at(lo), f.point_at(hi)]);
                 (BranchCurve::Fitted(Box::new(f)), ends)
+            }
+            RawCurve::Swept(b) => {
+                let (lo, hi) = b.domain();
+                let ends = (!sc.closed).then(|| [b.point_at_chart(lo), b.point_at_chart(hi)]);
+                (BranchCurve::Swept(Box::new(b)), ends)
             }
         };
         let closed = sc.closed;
