@@ -31,10 +31,14 @@ fn test_face_grouping_all_isolated() {
         },
     ];
 
+    // Faces that share no edge are separate components, each its own shell
+    // (a sphere or a torus is one closed face). Lumping them into one shell
+    // gave two apart spheres one shell with Euler count 4, which the topology
+    // certificate could not count (b4286ed6, the peer-body contract).
     let model = BRepModel::new();
     let groups = group_faces_by_adjacency(&faces, &model);
-    assert_eq!(groups.len(), 1, "Isolated faces should form one shell");
-    assert_eq!(groups[0].len(), 2);
+    assert_eq!(groups.len(), 2, "each isolated face is a shell of its own");
+    assert!(groups.iter().all(|g| g.len() == 1));
 }
 
 #[test]
