@@ -345,6 +345,35 @@ fn flush_tops_merge_into_one_face() {
     }
 }
 
+/// A box flush against a box's side, its contact reaching that side's top
+/// edge (suite case boxes-touching-70fb6276691b251a): the union's face there
+/// is the side less a notch, a U of 8 edges with no hole. Its corners and
+/// middle all lie in the face, so a face judged by sampled points passes as
+/// its whole parameter rectangle, and the notch is measured as material.
+/// Unrotated, as the suite places it, the face's parameter rectangle is the
+/// U's own bounding box; turned, the rectangle's corners fall outside the U.
+#[test]
+fn a_flush_contact_notching_a_side_is_measured_without_the_notch() {
+    let a: Bx = ([0.0, 0.0, 0.0], [5.0, 5.0, 3.0]);
+    let b: Bx = ([5.0, 2.0, 2.0], [4.0, 1.0, 6.0]);
+    let unturned = Pose {
+        axis: [0.0, 0.0, 1.0],
+        angle: 0.0,
+        at: [0.0, 0.0, 0.0],
+    };
+    for (k, pose) in std::iter::once(&unturned).chain(&POSES).enumerate() {
+        check(
+            pose,
+            k,
+            &a,
+            &b,
+            Union,
+            Some(want(vol(&a) + vol(&b), 12, 1)),
+            "a ∪ b",
+        );
+    }
+}
+
 /// Boxes touching along an edge, and at a vertex: a union is two bodies,
 /// each with its own copy of the contact; an intersection is empty; a
 /// difference keeps the minuend.

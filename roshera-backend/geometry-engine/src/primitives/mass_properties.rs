@@ -193,9 +193,89 @@ fn classify(face: &Face, model: &BRepModel, u0: f64, u1: f64, v0: f64, v1: f64) 
     }
 }
 
+/// How far, as a fraction of the rectangle's sides, a loop vertex may lie off
+/// the rectangle's boundary, and the loop's area differ from the rectangle's,
+/// for a face to count as filling its parameter rectangle.
+const RECT_FILL_TOL: f64 = 1e-9;
+
+/// True iff the face's outer loop IS its parameter rectangle: every edge
+/// straight, every vertex on the rectangle's boundary, and the loop's area the
+/// rectangle's. A simple polygon inside a rectangle with the rectangle's area
+/// is the rectangle. Sampled points cannot show this: a U whose notch reaches
+/// one side has its corners and middle inside it.
+fn face_fills_its_rectangle(
+    face: &Face,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    (u0, u1, v0, v1): (f64, f64, f64, f64),
+) -> bool {
+    let (Ok(p00), Ok(p10), Ok(p01)) = (
+        surface.point_at(u0, v0),
+        surface.point_at(u1, v0),
+        surface.point_at(u0, v1),
+    ) else {
+        return false;
+    };
+    let (du, dv) = (p10 - p00, p01 - p00);
+    let (a, b, c) = (du.dot(&du), du.dot(&dv), dv.dot(&dv));
+    let det = a * c - b * b;
+    if !(det.is_finite() && det > EPS * a * c) {
+        return false;
+    }
+    // A point's coordinates across the rectangle, (0,0) to (1,1).
+    let across = |p: Point3| {
+        let w = p - p00;
+        let (x, y) = (w.dot(&du), w.dot(&dv));
+        ((c * x - b * y) / det, (a * y - b * x) / det)
+    };
+    let on_boundary = |(s, t): (f64, f64)| {
+        let inside = (-RECT_FILL_TOL..=1.0 + RECT_FILL_TOL).contains(&s)
+            && (-RECT_FILL_TOL..=1.0 + RECT_FILL_TOL).contains(&t);
+        let gap = s
+            .abs()
+            .min((s - 1.0).abs())
+            .min(t.abs())
+            .min((t - 1.0).abs());
+        inside && gap <= RECT_FILL_TOL
+    };
+    let Some(lp) = model.loops.get(face.outer_loop) else {
+        return false;
+    };
+    if lp.edges.is_empty() || lp.edges.len() != lp.orientations.len() {
+        return false;
+    }
+    let mut twice_area = 0.0;
+    for (&e, &forward) in lp.edges.iter().zip(&lp.orientations) {
+        let Some(edge) = model.edges.get(e) else {
+            return false;
+        };
+        if !model
+            .curves
+            .get(edge.curve_id)
+            .is_some_and(|curve| curve.type_name() == "Line")
+        {
+            return false;
+        }
+        let (from, to) = if forward {
+            (edge.start_vertex, edge.end_vertex)
+        } else {
+            (edge.end_vertex, edge.start_vertex)
+        };
+        let (Some(from), Some(to)) = (model.vertices.get(from), model.vertices.get(to)) else {
+            return false;
+        };
+        let (p, q) = (across(from.point()), across(to.point()));
+        if !(on_boundary(p) && on_boundary(q)) {
+            return false;
+        }
+        twice_area += p.0 * q.1 - q.0 * p.1;
+    }
+    (0.5 * twice_area.abs() - 1.0).abs() <= RECT_FILL_TOL
+}
+
 /// True iff `face` is a PLANAR face that fully fills its own parameter
 /// rectangle (untrimmed): its surface is a plane, it has no inner (hole) loops,
-/// and its UV bounding cell classifies entirely `In`. For such a face the
+/// and its outer loop is that rectangle ([`face_fills_its_rectangle`]). For such a face the
 /// 8-point Gauss quadrature is ALGEBRAICALLY EXACT — the divergence-theorem
 /// integrands are polynomials of degree ≤ 5 in (u,v) on a plane, well within
 /// the rule's degree-15 exactness — and no trim recursion runs. A solid whose
@@ -207,10 +287,10 @@ pub fn face_is_untrimmed_planar(face: &Face, model: &BRepModel) -> bool {
     if !face.inner_loops.is_empty() {
         return false;
     }
-    match model.surfaces.get(face.surface_id) {
-        Some(s) if matches!(s.surface_type(), SurfaceType::Plane) => {}
+    let surface = match model.surfaces.get(face.surface_id) {
+        Some(s) if matches!(s.surface_type(), SurfaceType::Plane) => s,
         _ => return false,
-    }
+    };
     let (u0, u1, v0, v1) = get_face_parameter_bounds(face, model);
     if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
         || u1 <= u0
@@ -218,7 +298,7 @@ pub fn face_is_untrimmed_planar(face: &Face, model: &BRepModel) -> bool {
     {
         return false;
     }
-    matches!(classify(face, model, u0, u1, v0, v1), Cls::In)
+    face_fills_its_rectangle(face, model, surface, (u0, u1, v0, v1))
 }
 
 /// Gauss quadrature over a cell, but each node kept only if inside the trim.
