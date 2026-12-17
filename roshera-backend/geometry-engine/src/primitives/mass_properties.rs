@@ -118,9 +118,17 @@ pub(crate) fn accumulate_node(
 }
 
 /// Fixed-order tensor-product Gauss quadrature over the UV cell
-/// `[u0,u1]×[v0,v1]`. Nodes whose surface eval fails / is non-finite are
-/// skipped (they contribute nothing).
-fn quad_cell(surface: &dyn Surface, sign: f64, u0: f64, u1: f64, v0: f64, v1: f64) -> FaceMoments {
+/// `[u0,u1]×[v0,v1]`, moments taken about `about`. Nodes whose surface eval
+/// fails / is non-finite are skipped (they contribute nothing).
+fn quad_cell(
+    surface: &dyn Surface,
+    sign: f64,
+    about: Point3,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+) -> FaceMoments {
     let (hu, hv) = ((u1 - u0) * 0.5, (v1 - v0) * 0.5);
     let (mu, mv) = ((u1 + u0) * 0.5, (v1 + v0) * 0.5);
     let mut acc = FaceMoments::default();
@@ -137,7 +145,7 @@ fn quad_cell(surface: &dyn Surface, sign: f64, u0: f64, u1: f64, v0: f64, v1: f6
                     && rv.magnitude().is_finite()
                 {
                     let w = GL_W[i] * GL_W[j] * hu * hv;
-                    accumulate_node(r, ru, rv, sign, w, &mut acc);
+                    accumulate_node(r - about, ru, rv, sign, w, &mut acc);
                 }
             }
         }
@@ -269,11 +277,11 @@ fn integrate_cell(
 ) {
     match classify(face, model, u0, u1, v0, v1) {
         Cls::Out => {}
-        Cls::In => *out += quad_cell(surface, sign, u0, u1, v0, v1),
+        Cls::In => *out += quad_cell(surface, sign, Point3::ZERO, u0, u1, v0, v1),
         Cls::Straddle => {
             if depth >= MAX_TRIM_DEPTH {
                 let masked = quad_cell_masked(face, surface, model, sign, u0, u1, v0, v1);
-                let full = quad_cell(surface, sign, u0, u1, v0, v1);
+                let full = quad_cell(surface, sign, Point3::ZERO, u0, u1, v0, v1);
                 out.achieved_err += (full.volume - masked.volume).abs();
                 *out += masked;
             } else {
@@ -390,7 +398,9 @@ pub fn integrate_untrimmed_polyhedron(
     if shell.faces.is_empty() {
         return None;
     }
-    let mut acc = FaceMoments::default();
+    let mut cells = Vec::with_capacity(shell.faces.len());
+    let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &fid in &shell.faces {
         let face = model.faces.get(fid)?;
         let surface = model.surfaces.get(face.surface_id)?;
@@ -401,11 +411,28 @@ pub fn integrate_untrimmed_polyhedron(
         {
             return None;
         }
+        for (u, v) in [(u0, v0), (u1, v0), (u0, v1), (u1, v1)] {
+            let p = surface.point_at(u, v).ok()?;
+            lo = Vector3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vector3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        cells.push((surface, face.orientation.sign(), u0, u1, v0, v1));
+    }
+    // Moments about the centre of the faces' box, not the world origin: about
+    // the origin a part a distance D away has terms of order D⁵ in its second
+    // moments that cancel to its own size, and rounding swamps them. The
+    // centre of mass is moved back after; the inertia about the centre of mass
+    // does not depend on where the moments were taken.
+    let about = (lo + hi) * 0.5;
+    let mut acc = FaceMoments::default();
+    for (surface, sign, u0, u1, v0, v1) in cells {
         // Single exact Gauss cell over the full rectangle — no trim
         // classification, no adaptive subdivision, no point-in-face tests.
-        acc += quad_cell(surface, face.orientation.sign(), u0, u1, v0, v1);
+        acc += quad_cell(surface, sign, about, u0, u1, v0, v1);
     }
-    Some(assemble(acc, density))
+    let mut props = assemble(acc, density);
+    props.center_of_mass = props.center_of_mass + about;
+    Some(props)
 }
 
 /// Assemble raw origin moments into a full `SolidMassProperties`: centre of

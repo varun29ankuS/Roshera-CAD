@@ -889,14 +889,16 @@ fn mass_props_method_discriminates_analytical_vs_tessellated() {
     // EXACT analytic path for a solid it can integrate exactly — an untrimmed
     // polyhedron (all faces planar full-parameter rectangles) — the
     // boundary-integrated (Green's theorem) analytic path for solids bounded by
-    // planes, cylinders, cones and spheres, and the honest mesh (Tonon 2004)
-    // estimate for everything else. A centred box is the canonical untrimmed
-    // polyhedron, so it advertises `Analytical` (its provenance is `Exact`
-    // throughout). A sphere is integrated along its boundary: `Analytical`,
-    // labelled `Approximate { AnalyticQuadrature }` with a ~1e-12 bound. A
-    // torus (periodic in both directions) is outside that envelope, so it
-    // stays `Tessellated`, honestly labelled `Approximate`; the discriminator
-    // field still surfaces the achieved tessellation tolerance there.
+    // planes, cylinders, cones, spheres and tori, and the honest mesh (Tonon
+    // 2004) estimate for everything else. A centred box is the canonical
+    // untrimmed polyhedron, so it advertises `Analytical` (its provenance is
+    // `Exact` throughout). A sphere or a whole torus is integrated along its
+    // boundary: `Analytical`, labelled `Approximate { AnalyticQuadrature }`
+    // with a ~1e-12 bound. A torus cut by a plane parallel to its axis is
+    // trimmed by FITTED intersection curves that leave the torus by ~1e-6,
+    // outside the boundary integrator's envelope, so it stays `Tessellated`,
+    // honestly labelled `Approximate`; the discriminator field still surfaces
+    // the achieved tessellation tolerance there.
     let mut model = BRepModel::new();
     let box_id = make_box(&mut model, 2.0, 2.0, 2.0);
     let box_mp = model
@@ -947,8 +949,85 @@ fn mass_props_method_discriminates_analytical_vs_tessellated() {
         .mass_properties_for(torus_id)
         .expect("torus mass props must resolve");
     assert!(
-        matches!(torus_mp.method, MassPropertiesMethod::Tessellated { .. }),
-        "a torus must use the tessellated path, got {:?}",
+        matches!(torus_mp.method, MassPropertiesMethod::Analytical),
+        "a whole torus must use the boundary-integrated analytic path, got {:?}",
         torus_mp.method
     );
+
+    // A torus trimmed by fitted intersection curves keeps the mesh estimate.
+    let cut = torus_cut_by_a_slab(&mut model);
+    let cut_mp = model
+        .mass_properties_for(cut)
+        .expect("torus ∩ slab mass props must resolve");
+    assert!(
+        matches!(cut_mp.method, MassPropertiesMethod::Tessellated { .. }),
+        "a torus trimmed by fitted curves must use the tessellated path, got {:?}",
+        cut_mp.method
+    );
+}
+
+/// Suite case torus-parallel-cuts-e9f7d26bdf6720d1, `a ∩ b`: a torus (R = 6,
+/// r = 2) on a turned frame cut by a 3 mm slab whose face is parallel to the
+/// torus axis. The result's trimmed torus face is bounded by the boolean's
+/// fitted intersection curves, which leave the torus by ~7.5e-6 mm, so the
+/// boundary integrator refuses it and the mesh estimate is served.
+fn torus_cut_by_a_slab(model: &mut BRepModel) -> SolidId {
+    let v = |a: [f64; 3]| Vector3::new(a[0], a[1], a[2]);
+    let frame = |o: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+        Matrix4::from_cols(v(x), v(y), v(z), v(o))
+    };
+    let torus = match TopologyBuilder::new(model)
+        .create_torus_3d(Point3::ORIGIN, Vector3::Z, 6.0, 2.0)
+        .expect("torus")
+    {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected a solid, got {other:?}"),
+    };
+    transform_solid(
+        model,
+        torus,
+        frame(
+            [-2.8331233975458425, 3.2347700794456973, 4.343741783120176],
+            [0.04720479598628846, 0.6686440596217905, -0.7420827640960168],
+            [-0.9135187201977427, 0.3294050780404708, 0.23869612985850788],
+            [0.4040485801041395, 0.6666388948251092, 0.626368365119269],
+        ),
+        TransformOptions::default(),
+    )
+    .expect("place torus");
+    let slab = match TopologyBuilder::new(model)
+        .create_box_3d(20.0, 20.0, 3.0)
+        .expect("slab")
+    {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected a solid, got {other:?}"),
+    };
+    transform_solid(
+        model,
+        slab,
+        frame(
+            [-12.491542148285767, 15.660372182527396, 5.49237558518554],
+            [
+                0.9988852322643943,
+                -0.03159843133363681,
+                0.035068959228362555,
+            ],
+            [
+                3.469446951953614e-18,
+                -0.7429109372392798,
+                -0.6693902743021107,
+            ],
+            [0.04720479598628846, 0.6686440596217905, -0.7420827640960168],
+        ) * Matrix4::from_translation(&Vector3::new(10.0, 10.0, 1.5)),
+        TransformOptions::default(),
+    )
+    .expect("place slab");
+    boolean_operation(
+        model,
+        torus,
+        slab,
+        BooleanOp::Intersection,
+        BooleanOptions::default(),
+    )
+    .expect("torus ∩ slab")
 }

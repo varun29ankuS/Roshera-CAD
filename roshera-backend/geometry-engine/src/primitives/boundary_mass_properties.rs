@@ -1,6 +1,12 @@
 //! Mass properties of a solid integrated along its EXACT face boundaries
 //! (Green's theorem), to conformance accuracy (~1e-13 relative).
 //!
+//! The method follows springrep's `src/measure.rs` (the boundary form of the
+//! face integrals, the torus's meridian circle, the noise floor far from the
+//! origin), rewritten on this kernel's topology; springrep is MIT OR
+//! Apache-2.0, Copyright (c) 2026 Springcraft, Inc. See
+//! `geometry-engine/NOTICE`.
+//!
 //! # Why
 //!
 //! The fine-mesh estimate (`mesh_based_mass_properties`) is good to ~1e-4 on
@@ -85,11 +91,17 @@
 //!
 //! # Scope
 //!
-//! Planes, cylinders, cones and spheres, trimmed or not. A torus (periodic in
-//! both directions) and every other surface type REFUSE the whole solid with
-//! a typed [`BoundaryRefusal`]: the caller keeps the honest mesh estimate.
-//! Inner shells subtract, peer shells add, as in
-//! [`super::mass_properties::integrate_solid`].
+//! Planes, cylinders, cones and spheres, trimmed or not; and a ring torus,
+//! whole or trimmed by loops that each bound a disc on it (see
+//! `FacePrep::integrate_torus`). Every other surface type, and a torus face
+//! with a loop that winds round the torus, REFUSE the whole solid with a typed
+//! [`BoundaryRefusal`]: the caller keeps the honest mesh estimate.
+//!
+//! Every shell's faces are integrated as they are oriented. A void (inner
+//! shell) has faces that point INTO its cavity, so its volume terms come out
+//! negative by themselves; a peer shell is material like the outer one. This
+//! is the convention the tessellator and the mesh pass use; negating an inner
+//! shell on top of it added every void instead of removing it.
 
 use std::f64::consts::{PI, TAU};
 
@@ -100,7 +112,7 @@ use crate::primitives::mass_properties::{accumulate_node, assemble, FaceMoments}
 use crate::primitives::solid::{
     Exactness, MassPropMethod, MassPropertiesMethod, MassPropertiesProvenance, SolidMassProperties,
 };
-use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, SurfaceType};
+use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, SurfaceType, Torus};
 use crate::primitives::topology_builder::BRepModel;
 
 /// Why the boundary integrator would not certify a solid. Any refusal means
@@ -139,6 +151,11 @@ pub enum BoundaryRefusal {
     InconsistentDomain(&'static str),
     /// The solid encloses no positive volume.
     EmptySolid,
+    /// A trim loop on a torus face winds round the torus (`u_turns` times
+    /// round its axis, `v_turns` times round its tube). Only loops that bound
+    /// a disc on the torus are integrated, inside a face or cut out of the
+    /// whole torus; a band between two such loops is not.
+    TorusLoopWinds { u_turns: i64, v_turns: i64 },
 }
 
 /// A certified boundary-integrated mass-properties result.
@@ -200,6 +217,13 @@ type Vals = [f64; N];
 
 /// Relative accuracy each edge integral is driven to, of the part's scale.
 const GK_REL_TOL: f64 = 1e-13;
+/// Far from the origin every point the integrands evaluate is rounded to the
+/// last digits of its coordinates, `ε·|p|`: relative to the part, that is
+/// `ε·|p|/size`, and a tolerance below it never settles. The edge rules are
+/// driven to `GK_REL_TOL` or this many such roundings, whichever is larger
+/// (springrep `measure::noise_floor`, MIT OR Apache-2.0, Copyright (c) 2026
+/// Springcraft, Inc.; see `geometry-engine/NOTICE`).
+const NOISE_FLOOR_ULPS: f64 = 64.0;
 /// Adaptive bisection caps. Hitting either refuses the solid.
 const MAX_DEPTH: u32 = 40;
 const MAX_INTERVALS: usize = 20_000;
@@ -248,6 +272,16 @@ enum Param {
         z: Vector3,
         r: f64,
     },
+    /// `c + (R + r cos v)(cos u·x + sin u·y) + r sin v·a`, a ring torus
+    /// (`R > r`): `u` round the axis, `v` round the tube, both periodic.
+    Torus {
+        c: Point3,
+        x: Vector3,
+        y: Vector3,
+        a: Vector3,
+        big: f64,
+        r: f64,
+    },
 }
 
 impl Param {
@@ -279,6 +313,17 @@ impl Param {
                     (radial * cv - z * sv) * r,
                 )
             }
+            Param::Torus { c, x, y, a, big, r } => {
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let radial = x * cu + y * su;
+                let rho = big + r * cv;
+                (
+                    c + radial * rho + a * (r * sv),
+                    (y * cu - x * su) * rho,
+                    (a * cv - radial * sv) * r,
+                )
+            }
         }
     }
 
@@ -306,6 +351,13 @@ impl Param {
                 let (lx, ly, lz) = (d.dot(&x), d.dot(&y), d.dot(&z));
                 (ly.atan2(lx), lx.hypot(ly).atan2(lz))
             }
+            Param::Torus {
+                c, x, y, a, big, ..
+            } => {
+                let d = *p - c;
+                let (lx, ly, lz) = (d.dot(&x), d.dot(&y), d.dot(&a));
+                (ly.atan2(lx), lz.atan2(lx.hypot(ly) - big))
+            }
         }
     }
 
@@ -317,7 +369,8 @@ impl Param {
     /// round-off: unbounded where the integrand is a polynomial in `v`.
     fn inner_panel(&self) -> f64 {
         match self {
-            Param::Sphere { .. } => PI / 4.0,
+            // Trigonometric sums of degree ≤ 5 in `v`.
+            Param::Sphere { .. } | Param::Torus { .. } => PI / 4.0,
             _ => f64::INFINITY,
         }
     }
@@ -325,6 +378,9 @@ impl Param {
 
 /// One boundary edge as traversed by its loop: the curve from `s0` to `s1`.
 struct Segment<'a> {
+    /// The edge this segment traverses; a seam is an edge a face traverses
+    /// twice, once each way.
+    edge_id: u32,
     curve: &'a dyn Curve,
     s0: f64,
     s1: f64,
@@ -338,10 +394,45 @@ struct FacePrep<'a> {
     surface: &'a dyn Surface,
     segments: Vec<Segment<'a>>,
     loops: usize,
-    /// Volume-term sign of the shell this face belongs to.
-    shell_sign: f64,
     /// The kernel's recorded interior point of the face, if any.
     interior_hint: Option<Point3>,
+}
+
+/// A trim loop's continuous track of `v` along one of its edges, at the
+/// pre-pass samples. On a torus `v` is periodic and the closed-form
+/// inversion returns it in `(−π, π]`; Green's theorem needs the branch the
+/// loop's own track is on, or `H` jumps by a whole turn of the tube.
+struct VLift {
+    s0: f64,
+    s1: f64,
+    v: [f64; PRE_SAMPLES + 1],
+}
+
+impl VLift {
+    /// `v` moved by whole turns onto the track's branch at curve parameter `s`.
+    fn lift(&self, s: f64, v: f64) -> f64 {
+        let t = ((s - self.s0) / (self.s1 - self.s0)).clamp(0.0, 1.0);
+        let i = ((t * PRE_SAMPLES as f64).round() as usize).min(PRE_SAMPLES);
+        v + TAU * ((self.v[i] - v) / TAU).round()
+    }
+}
+
+/// Winding number of the closed polygon `track` (its last point joined back
+/// to its first) round the point `q`, in the parameter plane.
+fn winding_number(track: &[(f64, f64)], q: (f64, f64)) -> i64 {
+    let mut w = 0_i64;
+    for (i, &(au, av)) in track.iter().enumerate() {
+        let (bu, bv) = track[(i + 1) % track.len()];
+        let side = (bu - au) * (q.1 - av) - (q.0 - au) * (bv - av);
+        if av <= q.1 {
+            if bv > q.1 && side > 0.0 {
+                w += 1;
+            }
+        } else if bv <= q.1 && side < 0.0 {
+            w -= 1;
+        }
+    }
+    w
 }
 
 /// Integrated contribution of one face.
@@ -364,10 +455,12 @@ pub fn integrate_solid_exact_boundary(
         .get(solid_id)
         .ok_or(BoundaryRefusal::MissingEntity("solid"))?;
 
+    // Every shell as oriented: a void's faces point into its cavity, so it
+    // subtracts by itself (see the module docs).
     let mut shells = Vec::with_capacity(1 + solid.inner_shells.len() + solid.peer_shells.len());
-    shells.push((solid.outer_shell, 1.0));
-    shells.extend(solid.inner_shells.iter().map(|&s| (s, -1.0)));
-    shells.extend(solid.peer_shells.iter().map(|&s| (s, 1.0)));
+    shells.push(solid.outer_shell);
+    shells.extend(solid.inner_shells.iter().copied());
+    shells.extend(solid.peer_shells.iter().copied());
 
     let mut preps = Vec::new();
     let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -376,7 +469,7 @@ pub fn integrate_solid_exact_boundary(
         lo = Vector3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
         hi = Vector3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
     };
-    for (shell_id, shell_sign) in shells {
+    for shell_id in shells {
         let shell = model
             .shells
             .get(shell_id)
@@ -386,7 +479,7 @@ pub fn integrate_solid_exact_boundary(
                 .faces
                 .get(fid)
                 .ok_or(BoundaryRefusal::MissingEntity("face"))?;
-            let prep = FacePrep::gather(fid, face, model, shell_sign)?;
+            let prep = FacePrep::gather(fid, face, model)?;
             for seg in &prep.segments {
                 seg.samples.iter().for_each(&mut grow);
             }
@@ -408,16 +501,20 @@ pub fn integrate_solid_exact_boundary(
     // Integrate about the box centre: every moment is then O(size^k), with no
     // cancellation against a far-away world origin.
     let p0 = (lo + hi) * 0.5;
+    // A part 3e5 mm out carries rounding of ~6e-11 mm in every point, above
+    // 1e-13 of a 10 mm part: drive the rules to that floor instead of
+    // refusing every far part as `NotConverged`.
+    let rel = GK_REL_TOL.max(NOISE_FLOOR_ULPS * f64::EPSILON * p0.magnitude() / size);
 
     let mut total = [0.0; N];
     let mut total_err = [0.0; N];
     let mut deviation = 0.0_f64;
     for prep in &preps {
-        let out = prep.integrate(p0, size)?;
+        let out = prep.integrate(p0, size, rel)?;
         deviation = deviation.max(out.deviation);
         total[C_AREA] += out.vals[C_AREA];
         for i in C_VOL..C_DU {
-            total[i] += prep.shell_sign * out.vals[i];
+            total[i] += out.vals[i];
         }
         for i in 0..N {
             total_err[i] += out.err[i];
@@ -451,7 +548,9 @@ pub fn integrate_solid_exact_boundary(
     let e_m2 = total_err[5..11].iter().fold(0.0_f64, |a, &b| a.max(b)) + dev_area * size.powi(3);
     let volume = props.volume;
     let c = com_rel.magnitude();
-    let floor = 1e-12;
+    // Never claim more than the rules were driven to: far from the origin
+    // that is the coordinate-rounding floor `rel`, not 1e-13.
+    let floor = rel.max(1e-12);
     let vol_bound = (e_vol / volume).max(e_area / props.surface_area).max(floor);
     let com_bound = ((e_m1 + c * e_vol) / (volume * size)).max(floor);
     let i_max = props
@@ -484,12 +583,7 @@ pub fn integrate_solid_exact_boundary(
 }
 
 impl<'a> FacePrep<'a> {
-    fn gather(
-        face_id: u32,
-        face: &'a Face,
-        model: &'a BRepModel,
-        shell_sign: f64,
-    ) -> Result<Self, BoundaryRefusal> {
+    fn gather(face_id: u32, face: &'a Face, model: &'a BRepModel) -> Result<Self, BoundaryRefusal> {
         let surface = model
             .surfaces
             .get(face.surface_id)
@@ -538,6 +632,7 @@ impl<'a> FacePrep<'a> {
                     continue;
                 }
                 segments.push(Segment {
+                    edge_id: eid,
                     curve,
                     s0,
                     s1,
@@ -551,7 +646,6 @@ impl<'a> FacePrep<'a> {
             surface,
             segments,
             loops: loops.len(),
-            shell_sign,
             interior_hint: model.cap_apex_hint.get(&face_id).map(|h| *h.value()),
         })
     }
@@ -617,6 +711,26 @@ impl<'a> FacePrep<'a> {
                 }
                 self.sphere_param(s)
             }
+            SurfaceType::Torus => {
+                let t = any
+                    .downcast_ref::<Torus>()
+                    .ok_or(BoundaryRefusal::UnsupportedSurface("Torus"))?;
+                if !(unit(&t.axis) && unit(&t.ref_dir) && t.axis.dot(&t.ref_dir).abs() < 1e-9)
+                    || !(t.minor_radius > 0.0 && t.major_radius > t.minor_radius)
+                {
+                    // A horn or spindle torus passes through its own axis,
+                    // where `u` is undefined on the surface itself.
+                    return Err(BoundaryRefusal::NonOrthonormalFrame("Torus"));
+                }
+                Ok(Param::Torus {
+                    c: t.center,
+                    x: t.ref_dir,
+                    y: t.axis.cross(&t.ref_dir),
+                    a: t.axis,
+                    big: t.major_radius,
+                    r: t.minor_radius,
+                })
+            }
             _ => Err(BoundaryRefusal::UnsupportedSurface(
                 self.surface.type_name(),
             )),
@@ -666,8 +780,11 @@ impl<'a> FacePrep<'a> {
         })
     }
 
-    fn integrate(&self, p0: Point3, size: f64) -> Result<FaceOut, BoundaryRefusal> {
+    fn integrate(&self, p0: Point3, size: f64, rel: f64) -> Result<FaceOut, BoundaryRefusal> {
         let param = self.param()?;
+        if matches!(param, Param::Torus { .. }) {
+            return self.integrate_torus(&param, p0, size, rel);
+        }
         let dev_tol = CURVE_ON_SURFACE_REL_TOL * size;
         let is_sphere = matches!(param, Param::Sphere { .. });
 
@@ -853,12 +970,22 @@ impl<'a> FacePrep<'a> {
         };
 
         // ── Main pass: adaptive Gauss–Kronrod along every edge, per loop.
-        let tol = component_tolerances(&param, size);
+        let tol = component_tolerances(&param, size, rel);
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
         for (idx, seg) in self.segments.iter().enumerate() {
             let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
-                edge_integrand(seg.curve, &param, sigma, p0, v_ref, s, out, &mut deviation)
+                edge_integrand(
+                    seg.curve,
+                    &param,
+                    sigma,
+                    p0,
+                    v_ref,
+                    None,
+                    s,
+                    out,
+                    &mut deviation,
+                )
             };
             let (k, e) = adaptive(&mut eval, seg.s0, seg.s1, &tol)?;
             // The curve's derivative must reproduce its own parameter change.
@@ -888,7 +1015,7 @@ impl<'a> FacePrep<'a> {
 
         // ── Non-winding loops: the outer loop encloses positive area, every
         // hole negative. On a sphere (the face holds a pole) each is a hole.
-        let area_floor = GK_REL_TOL * size * size;
+        let area_floor = rel * size * size;
         for l in 0..self.loops {
             // A winding loop is already signed; an edgeless loop (a whole
             // sphere's) bounds nothing.
@@ -948,6 +1075,342 @@ impl<'a> FacePrep<'a> {
             deviation,
         })
     }
+
+    /// A face on a ring torus. Both parameters are periodic, so a face is read
+    /// from what its loops are on the torus:
+    ///
+    /// * A SEAM is an edge the face traverses twice, once each way. A loop of
+    ///   seams only, cutting the torus open along a whole parallel and a whole
+    ///   meridian (the kernel's whole torus, `a·b·a⁻¹·b⁻¹`), bounds the WHOLE
+    ///   torus. Its integral `T = ∫₀^{2π} H(u, 2π) du` (with `v_ref = 0`) is
+    ///   taken directly: the inner rule along `v`, the periodic trapezoid
+    ///   along `u`, exact for these trigonometric integrands.
+    /// * Every other (trim) loop must bound a DISC: its continuous `(u, v)`
+    ///   track closes up (no turn round the axis or the tube). Green's theorem
+    ///   then holds on the track as on a plane, with `v` kept on the track's
+    ///   own branch ([`VLift`]) and any `v_ref`; the loop returns the signed
+    ///   integral over its disc.
+    ///
+    /// With a seam loop the face is the whole torus less every disc; without
+    /// one it is the outer loop's disc less the others, and the face's
+    /// recorded interior point, when it has one, must lie in that disc. A trim
+    /// loop that winds round the torus, a loop that mixes seams and trims, or
+    /// seams that do not cut the whole torus open are refused, typed.
+    fn integrate_torus(
+        &self,
+        param: &Param,
+        p0: Point3,
+        size: f64,
+        rel: f64,
+    ) -> Result<FaceOut, BoundaryRefusal> {
+        let dev_tol = CURVE_ON_SURFACE_REL_TOL * size;
+        let n = self.segments.len();
+        if n == 0 {
+            return Err(BoundaryRefusal::EdgelessFace("Torus"));
+        }
+
+        // ── Seams: an edge traversed twice by this face, once each way.
+        let mut seam = vec![false; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a, b) = (&self.segments[i], &self.segments[j]);
+                if a.edge_id != b.edge_id {
+                    continue;
+                }
+                if (a.s1 - a.s0).signum() == (b.s1 - b.s0).signum() {
+                    return Err(BoundaryRefusal::InconsistentDomain(
+                        "a face traverses one edge twice the same way",
+                    ));
+                }
+                seam[i] = true;
+                seam[j] = true;
+            }
+        }
+
+        // ── Pre-pass: surface identity, the normal probe, and every trim
+        // loop's continuous (u, v) track.
+        let mut deviation = 0.0_f64;
+        let mut normal_probe: Option<(f64, Point3, Vector3)> = None;
+        let mut lifts: Vec<Option<VLift>> = Vec::with_capacity(n);
+        let mut du_pre = vec![0.0_f64; n];
+        let mut dv_pre = vec![0.0_f64; n];
+        let mut loop_seams = vec![0usize; self.loops];
+        let mut loop_trims = vec![0usize; self.loops];
+        let mut loop_du = vec![0.0_f64; self.loops];
+        let mut loop_dv = vec![0.0_f64; self.loops];
+        let mut loop_v_min = vec![f64::INFINITY; self.loops];
+        let mut loop_track: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.loops];
+        let (mut seam_du, mut seam_dv) = (0.0_f64, 0.0_f64);
+        // Where the previous trim edge of the same loop ended, lifted.
+        let mut carried: Option<(usize, f64, f64)> = None;
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let l = seg.loop_index;
+            let mut last = match carried {
+                Some((cl, u, v)) if cl == l && !seam[idx] => Some((u, v)),
+                _ => None,
+            };
+            let mut first = (0.0, 0.0);
+            let mut track = [0.0; PRE_SAMPLES + 1];
+            for (i, p) in seg.samples.iter().enumerate() {
+                let (u, v) = param.invert(p);
+                let (r, ru, rv) = param.eval(u, v);
+                deviation = deviation.max(p.distance(&r));
+                if i % 8 == 0 {
+                    // The boundary must lie on the KERNEL's torus too.
+                    let (uk, vk) = self
+                        .surface
+                        .exact_uv(p)
+                        .map_err(|_| BoundaryRefusal::SingularBoundary)?;
+                    let q = self
+                        .surface
+                        .point_at(uk, vk)
+                        .map_err(|_| BoundaryRefusal::SingularBoundary)?;
+                    deviation = deviation.max(p.distance(&q));
+                }
+                let cross = ru.cross(&rv);
+                let m = cross.magnitude();
+                if normal_probe.map_or(true, |(best, _, _)| m > best) {
+                    normal_probe = Some((m, *p, cross));
+                }
+                let lifted = match last {
+                    Some((pu, pv)) => {
+                        let (su, sv) = (wrap(u - pu), wrap(v - pv));
+                        if su.abs() > 0.75 * PI || sv.abs() > 0.75 * PI {
+                            return Err(BoundaryRefusal::SingularBoundary);
+                        }
+                        (pu + su, pv + sv)
+                    }
+                    None => (u, v),
+                };
+                if i == 0 {
+                    first = lifted;
+                }
+                track[i] = lifted.1;
+                last = Some(lifted);
+                if !seam[idx] {
+                    loop_track[l].push(lifted);
+                    loop_v_min[l] = loop_v_min[l].min(lifted.1);
+                }
+            }
+            let end = last.unwrap_or(first);
+            du_pre[idx] = end.0 - first.0;
+            dv_pre[idx] = end.1 - first.1;
+            if seam[idx] {
+                loop_seams[l] += 1;
+                seam_du += du_pre[idx].abs();
+                seam_dv += dv_pre[idx].abs();
+                lifts.push(None);
+            } else {
+                loop_trims[l] += 1;
+                loop_du[l] += du_pre[idx];
+                loop_dv[l] += dv_pre[idx];
+                lifts.push(Some(VLift {
+                    s0: seg.s0,
+                    s1: seg.s1,
+                    v: track,
+                }));
+                carried = Some((l, end.0, end.1));
+            }
+        }
+        if deviation > dev_tol {
+            return Err(BoundaryRefusal::CurveOffSurface {
+                deviation,
+                tolerance: dev_tol,
+            });
+        }
+
+        // ── What each loop is.
+        let mut seam_loops = 0usize;
+        for l in 0..self.loops {
+            if loop_seams[l] > 0 && loop_trims[l] > 0 {
+                return Err(BoundaryRefusal::InconsistentDomain(
+                    "a torus loop mixes seam and trim edges",
+                ));
+            }
+            if loop_seams[l] > 0 {
+                seam_loops += 1;
+            }
+            if loop_trims[l] > 0 {
+                let (tu, tv) = (loop_du[l] / TAU, loop_dv[l] / TAU);
+                let (ku, kv) = (tu.round(), tv.round());
+                if (tu - ku).abs() > 1e-6 {
+                    return Err(BoundaryRefusal::WindingNotIntegral(tu));
+                }
+                if (tv - kv).abs() > 1e-6 {
+                    return Err(BoundaryRefusal::WindingNotIntegral(tv));
+                }
+                if ku != 0.0 || kv != 0.0 {
+                    return Err(BoundaryRefusal::TorusLoopWinds {
+                        u_turns: ku as i64,
+                        v_turns: kv as i64,
+                    });
+                }
+            }
+        }
+        let whole = match seam_loops {
+            0 => false,
+            // The seams must cut the whole torus open: a parallel (Δu = 2π)
+            // and a meridian (Δv = 2π), each traversed once each way.
+            1 if (seam_du - 2.0 * TAU).abs() <= 1e-6 * TAU
+                && (seam_dv - 2.0 * TAU).abs() <= 1e-6 * TAU =>
+            {
+                true
+            }
+            1 => {
+                return Err(BoundaryRefusal::InconsistentDomain(
+                    "a torus face's seams do not cut the whole torus open",
+                ))
+            }
+            _ => {
+                return Err(BoundaryRefusal::InconsistentDomain(
+                    "a torus face with more than one seam loop",
+                ))
+            }
+        };
+        if !whole && loop_trims[0] == 0 {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "a torus face whose outer loop bounds nothing",
+            ));
+        }
+
+        // ── σ: the sign that makes σ·(r_u × r_v) the face's OUTWARD normal.
+        let (probe_point, probe_cross) = match normal_probe {
+            Some((_, p, cross)) => (p, cross),
+            None => return Err(BoundaryRefusal::SingularBoundary),
+        };
+        let (uk, vk) = self
+            .surface
+            .exact_uv(&probe_point)
+            .map_err(|_| BoundaryRefusal::SingularBoundary)?;
+        let kernel_normal = self
+            .surface
+            .normal_at(uk, vk)
+            .map_err(|_| BoundaryRefusal::SingularBoundary)?;
+        let alignment = kernel_normal.dot(&probe_cross) / probe_cross.magnitude();
+        if !(alignment.abs() > 0.5) {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "surface normal not aligned with r_u × r_v",
+            ));
+        }
+        let sigma = self.face.orientation.sign() * alignment.signum();
+
+        // ── A disc face must hold its own recorded interior point.
+        if !whole {
+            if let Some(q) = self.interior_hint {
+                let (uh, vh) = param.invert(&q);
+                if param.eval(uh, vh).0.distance(&q) > 1e-6 * size {
+                    return Err(BoundaryRefusal::InconsistentDomain(
+                        "a torus face's interior point is off its torus",
+                    ));
+                }
+                let track = &loop_track[0];
+                let count = track.len() as f64;
+                let cu = track.iter().map(|t| t.0).sum::<f64>() / count;
+                let cv = track.iter().map(|t| t.1).sum::<f64>() / count;
+                let at = (
+                    uh + TAU * ((cu - uh) / TAU).round(),
+                    vh + TAU * ((cv - vh) / TAU).round(),
+                );
+                if winding_number(track, at) == 0 {
+                    return Err(BoundaryRefusal::InconsistentDomain(
+                        "a torus face's interior point lies outside its outer loop",
+                    ));
+                }
+            }
+        }
+
+        // ── Main pass: every trim edge, `v` on its loop's branch, from the
+        // loop's own lowest `v`.
+        let tol = component_tolerances(param, size, rel);
+        let mut loop_vals = vec![[0.0; N]; self.loops];
+        let mut err = [0.0; N];
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let Some(lift) = lifts[idx].as_ref() else {
+                continue;
+            };
+            let v_ref = loop_v_min[seg.loop_index];
+            let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
+                edge_integrand(
+                    seg.curve,
+                    param,
+                    sigma,
+                    p0,
+                    v_ref,
+                    Some(lift),
+                    s,
+                    out,
+                    &mut deviation,
+                )
+            };
+            let (k, e) = adaptive(&mut eval, seg.s0, seg.s1, &tol)?;
+            if (k[C_DU] - du_pre[idx]).abs() > 1e-8 * (1.0 + du_pre[idx].abs())
+                || (k[C_DV] - dv_pre[idx]).abs() > 1e-8 * (1.0 + dv_pre[idx].abs())
+            {
+                return Err(BoundaryRefusal::DerivativeMismatch);
+            }
+            let lv = &mut loop_vals[seg.loop_index];
+            for i in 0..C_LEN {
+                lv[i] += k[i];
+            }
+            lv[C_LEN] += k[C_LEN].abs();
+            for i in 0..N {
+                err[i] += e[i];
+            }
+        }
+        if deviation > dev_tol {
+            return Err(BoundaryRefusal::CurveOffSurface {
+                deviation,
+                tolerance: dev_tol,
+            });
+        }
+
+        // ── The whole torus, cut open along its seams.
+        let mut full = [0.0; N];
+        let w = TAU / POLE_LINE_NODES as f64;
+        for i in 0..POLE_LINE_NODES {
+            let u = TAU * i as f64 / POLE_LINE_NODES as f64;
+            let h = inner(param, sigma, p0, u, 0.0, TAU);
+            add_moments(&mut full, &h, w);
+        }
+
+        // ── Discs: the outer one (no seam loop) adds, every other subtracts.
+        let area_floor = rel * size * size;
+        let mut vals = [0.0; N];
+        if whole {
+            vals[..C_DU].copy_from_slice(&full[..C_DU]);
+        }
+        for (l, lv) in loop_vals.iter().enumerate() {
+            if loop_trims[l] == 0 {
+                continue;
+            }
+            let own = lv[C_AREA];
+            if !(own.abs() > area_floor) {
+                return Err(BoundaryRefusal::InconsistentDomain(
+                    "a loop encloses no area",
+                ));
+            }
+            let eps = if !whole && l == 0 {
+                own.signum()
+            } else {
+                -own.signum()
+            };
+            for i in 0..C_DU {
+                vals[i] += eps * lv[i];
+            }
+            vals[C_LEN] += lv[C_LEN];
+        }
+        if !(vals[C_AREA] > 0.0 && vals[C_AREA] <= full[C_AREA] * (1.0 + 1e-12)) {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "torus face area is not between nothing and the whole torus",
+            ));
+        }
+
+        Ok(FaceOut {
+            vals,
+            err,
+            deviation,
+        })
+    }
 }
 
 /// Wrap an angle difference into (−π, π].
@@ -962,26 +1425,27 @@ fn wrap(d: f64) -> f64 {
     d
 }
 
-/// Absolute tolerance per carried value, from the part's size.
-fn component_tolerances(param: &Param, size: f64) -> Vals {
+/// Absolute tolerance per carried value, from the part's size and the
+/// relative accuracy `rel` the rules are driven to.
+fn component_tolerances(param: &Param, size: f64, rel: f64) -> Vals {
     let mut tol = [0.0; N];
-    tol[C_AREA] = GK_REL_TOL * size.powi(2);
-    tol[C_VOL] = GK_REL_TOL * size.powi(3);
+    tol[C_AREA] = rel * size.powi(2);
+    tol[C_VOL] = rel * size.powi(3);
     for t in &mut tol[2..5] {
-        *t = GK_REL_TOL * size.powi(4);
+        *t = rel * size.powi(4);
     }
     for t in &mut tol[5..11] {
-        *t = GK_REL_TOL * size.powi(5);
+        *t = rel * size.powi(5);
     }
     let u_scale = if param.periodic() { TAU } else { size };
-    let v_scale = if matches!(param, Param::Sphere { .. }) {
-        PI
-    } else {
-        size
+    let v_scale = match param {
+        Param::Sphere { .. } => PI,
+        Param::Torus { .. } => TAU,
+        _ => size,
     };
-    tol[C_DU] = GK_REL_TOL * u_scale;
-    tol[C_DV] = GK_REL_TOL * v_scale;
-    tol[C_LEN] = GK_REL_TOL * size;
+    tol[C_DU] = rel * u_scale;
+    tol[C_DV] = rel * v_scale;
+    tol[C_LEN] = rel * size;
     tol
 }
 
@@ -1036,6 +1500,7 @@ fn edge_integrand(
     sigma: f64,
     p0: Point3,
     v_ref: f64,
+    lift: Option<&VLift>,
     s: f64,
     out: &mut Vals,
     deviation: &mut f64,
@@ -1045,6 +1510,12 @@ fn edge_integrand(
         .map_err(|_| BoundaryRefusal::CurveEvaluation)?;
     let (c, cd) = (cp.position, cp.derivative1);
     let (u, v) = param.invert(&c);
+    // On a torus `v` is periodic too: put it on the branch the loop's own
+    // continuous track has at this point of the curve.
+    let v = match lift {
+        Some(l) => l.lift(s, v),
+        None => v,
+    };
     let (r, ru, rv) = param.eval(u, v);
     *deviation = deviation.max(c.distance(&r));
     let (e, f, g) = (ru.dot(&ru), ru.dot(&rv), rv.dot(&rv));
@@ -1195,6 +1666,129 @@ mod tests {
                     "G7 degree {degree}: {g} vs {exact}"
                 );
             }
+        }
+    }
+
+    /// A trimmed torus face, by its own closed form. The patch
+    /// `[u0, u1] × [v0, v1]` of a ring torus (R = 6, r = 2) is bounded by four
+    /// exact circle arcs, two parallels and two meridians: a DISC on the
+    /// torus. Its range of `v` straddles `v = π`, where the closed-form
+    /// inversion jumps a whole turn, so only a loop kept on its own branch
+    /// integrates right. The same arcs as a hole in the whole torus (the
+    /// primitive's seam loop as the outer loop) must give the torus less the
+    /// patch. With `p0` the torus centre:
+    ///
+    /// * area `r Δu (R Δv + r (sin v1 − sin v0))`;
+    /// * volume term `⅓∬ x·n = (r/3) Δu ∫ (R + r cos v)(R cos v + r) dv`.
+    #[test]
+    fn torus_patch_and_torus_less_patch_match_closed_forms() {
+        use crate::math::{Point3, Vector3};
+        use crate::primitives::curve::{Arc, ParameterRange};
+        use crate::primitives::edge::{Edge, EdgeOrientation};
+        use crate::primitives::face::{Face, FaceOrientation};
+        use crate::primitives::r#loop::{Loop, LoopType};
+        use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+        let (big, r) = (6.0_f64, 2.0_f64);
+        let (u0, u1, v0, v1) = (0.3_f64, 1.4_f64, 2.6_f64, 3.9_f64);
+        let mut model = BRepModel::new();
+        let solid = match TopologyBuilder::new(&mut model)
+            .create_torus_3d(Point3::ORIGIN, Vector3::Z, big, r)
+            .unwrap()
+        {
+            GeometryId::Solid(id) => Some(id),
+            _ => None,
+        }
+        .unwrap();
+        let whole_face = model
+            .shells
+            .get(model.solids.get(solid).unwrap().outer_shell)
+            .unwrap()
+            .faces[0];
+        let surface_id = model.faces.get(whole_face).unwrap().surface_id;
+        let t = *model
+            .surfaces
+            .get(surface_id)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Torus>()
+            .unwrap();
+        let (x, y, a) = (t.ref_dir, t.axis.cross(&t.ref_dir), t.axis);
+        let e = |u: f64| x * u.cos() + y * u.sin();
+        let at = |u: f64, v: f64| e(u) * (big + r * v.cos()) + a * (r * v.sin());
+
+        let parallel = |v: f64| {
+            Arc::with_x_axis(a * (r * v.sin()), a, x, big + r * v.cos(), u0, u1 - u0).unwrap()
+        };
+        let meridian =
+            |u: f64| Arc::with_x_axis(e(u) * big, e(u).cross(&a), e(u), r, v0, v1 - v0).unwrap();
+        let corners = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+        let vid: Vec<u32> = corners
+            .iter()
+            .map(|p| model.vertices.add(p.x, p.y, p.z))
+            .collect();
+        let mut edge = |curve: Arc, from: usize, to: usize| {
+            let c = model.curves.add(Box::new(curve));
+            model.edges.add(Edge::new(
+                0,
+                vid[from],
+                vid[to],
+                c,
+                EdgeOrientation::Forward,
+                ParameterRange::new(0.0, 1.0),
+            ))
+        };
+        let bottom = edge(parallel(v0), 0, 1);
+        let right = edge(meridian(u1), 1, 2);
+        let top = edge(parallel(v1), 3, 2);
+        let left = edge(meridian(u0), 0, 3);
+        let mut ring = |forward: bool| {
+            let mut lp = Loop::new(0, LoopType::Outer);
+            for (id, along) in [(bottom, true), (right, true), (top, false), (left, false)] {
+                lp.add_edge(id, along == forward);
+            }
+            model.loops.add(lp)
+        };
+        let patch_loop = ring(true);
+        let hole_loop = ring(false);
+        let patch = model.faces.add(Face::new(
+            0,
+            surface_id,
+            patch_loop,
+            FaceOrientation::Forward,
+        ));
+        model
+            .faces
+            .get_mut(whole_face)
+            .unwrap()
+            .add_inner_loop(hole_loop);
+
+        let (du, dv) = (u1 - u0, v1 - v0);
+        let area = r * du * (big * dv + r * (v1.sin() - v0.sin()));
+        let vol = r / 3.0
+            * du
+            * ((big * big + r * r) * (v1.sin() - v0.sin())
+                + big * r * dv
+                + big * r * (dv / 2.0 + ((2.0 * v1).sin() - (2.0 * v0).sin()) / 4.0));
+        let torus_area = 4.0 * PI * PI * big * r;
+        let torus_vol = 2.0 * PI * PI * big * r * r;
+        let size = 2.0 * (big + r);
+        for (face_id, want_area, want_vol) in [
+            (patch, area, vol),
+            (whole_face, torus_area - area, torus_vol - vol),
+        ] {
+            let face = model.faces.get(face_id).unwrap();
+            let prep = FacePrep::gather(face_id, face, &model).unwrap();
+            let out = prep.integrate(Point3::ORIGIN, size, GK_REL_TOL).unwrap();
+            let (got_area, got_vol) = (out.vals[C_AREA], out.vals[C_VOL]);
+            assert!(
+                (got_area - want_area).abs() < 1e-11 * torus_area,
+                "face {face_id}: area {got_area} vs {want_area}"
+            );
+            assert!(
+                (got_vol - want_vol).abs() < 1e-11 * torus_vol,
+                "face {face_id}: volume term {got_vol} vs {want_vol}"
+            );
         }
     }
 

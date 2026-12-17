@@ -144,6 +144,31 @@ fn check_mass_properties_physical(
     Ok(())
 }
 
+/// The centre of a mesh's axis-aligned bounding box: the point the mesh
+/// mass-properties passes take their moments about.
+///
+/// The divergence-theorem sums over a mesh fan a tetrahedron from a reference
+/// point to every triangle. From the world origin, a part a distance `D` away
+/// has terms of order `D³` (volume) and `D⁵` (second moments) that cancel to
+/// quantities of the part's own size, so rounding grows like `D³`/`D⁵` and at
+/// `D ≈ 2e4 mm` swamps them. About the part's own box centre every term is of
+/// the part's size, wherever the part is. An empty mesh gives the origin.
+fn mesh_box_centre(mesh: &crate::tessellation::TriangleMesh) -> Point3 {
+    let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for v in &mesh.vertices {
+        let p = v.position;
+        lo = Vector3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vector3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let centre = (lo + hi) * 0.5;
+    if centre.x.is_finite() && centre.y.is_finite() && centre.z.is_finite() {
+        centre
+    } else {
+        Point3::ZERO
+    }
+}
+
 /// Flatten a `Matrix4` to a 4×4 row-major nested array for JSON
 /// recording. Used by the slice 4a datum mediators so timeline replay
 /// and the API layer share the same wire shape.
@@ -5427,9 +5452,10 @@ impl BRepModel {
     /// tensor (for inertia) and surface area in a single pass over
     /// the triangles.
     ///
-    /// Each outward-oriented triangle `(v0, v1, v2)` forms a tetrahedron
-    /// with the origin whose signed volume is
-    /// `V_t = v0 · (v1 × v2) / 6`. Tonon (2004) closed-form formulas
+    /// Each outward-oriented triangle `(v0, v1, v2)`, its vertices taken
+    /// relative to the centre of the mesh's bounding box (see
+    /// [`mesh_box_centre`]), forms a tetrahedron with that centre whose signed
+    /// volume is `V_t = v0 · (v1 × v2) / 6`. Tonon (2004) closed-form formulas
     /// (Eq. 9 specialised to `v_1 = O = 0`) give the second-moment
     /// integrals over that tetrahedron:
     ///
@@ -5513,12 +5539,15 @@ impl BRepModel {
         if mesh.triangles.is_empty() {
             return None;
         }
-        // V = (1/6) Σ p0·(p1×p2) over the outward-oriented mesh.
+        // V = (1/6) Σ p0·(p1×p2) over the outward-oriented mesh, the vertices
+        // taken relative to the mesh's box centre so a part far from the world
+        // origin does not lose its volume to rounding (see `mesh_box_centre`).
+        let p_ref = mesh_box_centre(&mesh);
         let mut six_v = 0.0_f64;
         for tri in &mesh.triangles {
-            let p0 = mesh.vertices[tri[0] as usize].position.to_vec();
-            let p1 = mesh.vertices[tri[1] as usize].position.to_vec();
-            let p2 = mesh.vertices[tri[2] as usize].position.to_vec();
+            let p0 = mesh.vertices[tri[0] as usize].position - p_ref;
+            let p1 = mesh.vertices[tri[1] as usize].position - p_ref;
+            let p2 = mesh.vertices[tri[2] as usize].position - p_ref;
             six_v += p0.dot(&p1.cross(&p2));
         }
         let volume = (six_v / 6.0).abs();
@@ -5581,6 +5610,15 @@ impl BRepModel {
         if mesh.triangles.is_empty() {
             return None;
         }
+        // Fan every tetrahedron from the centre of the mesh's own box, not from
+        // the world origin: about the origin a part D away has per-tetrahedron
+        // terms of order D³ (volume) and D⁵ (second moments) that cancel to
+        // something of the part's own size, and at D ≈ 2e4 mm rounding swamps
+        // the result (a box 6e5 mm out measured 179.27 for 180, its inertia
+        // indefinite). Moments about `p_ref` are of the part's size; the centre
+        // of mass is moved back below, and the inertia about the centre of mass
+        // does not depend on where the moments were taken.
+        let p_ref = mesh_box_centre(&mesh);
 
         // Single pass: accumulate signed volume, first moments,
         // second moments (upper triangle only — tensor is symmetric)
@@ -5597,9 +5635,9 @@ impl BRepModel {
         let mut surface_area = 0.0_f64;
 
         for tri in &mesh.triangles {
-            let v0 = mesh.vertices[tri[0] as usize].position.to_vec();
-            let v1 = mesh.vertices[tri[1] as usize].position.to_vec();
-            let v2 = mesh.vertices[tri[2] as usize].position.to_vec();
+            let v0 = mesh.vertices[tri[0] as usize].position - p_ref;
+            let v1 = mesh.vertices[tri[1] as usize].position - p_ref;
+            let v2 = mesh.vertices[tri[2] as usize].position - p_ref;
 
             // 6 V_t = v0 · (v1 × v2)
             let six_vt = v0.dot(&v1.cross(&v2));
@@ -5688,13 +5726,15 @@ impl BRepModel {
         // V_t · (v0 + v1 + v2) / 4. Accumulator above sums V_t · (v0 +
         // v1 + v2), so we divide by 4 here when normalising to COM.
         let orient = signed_volume.signum();
-        let center_of_mass = Point3::new(
+        // Centre of mass relative to `p_ref`; the world centre is `p_ref` plus it.
+        let center_rel = Point3::new(
             orient * first_moment_sum.x / (4.0 * volume),
             orient * first_moment_sum.y / (4.0 * volume),
             orient * first_moment_sum.z / (4.0 * volume),
         );
+        let center_of_mass = p_ref + center_rel;
 
-        // Origin-frame inertia: mass-weighted second moments
+        // `p_ref`-frame inertia: mass-weighted second moments
         //   I_xx = ∫ρ(y² + z²) dV, I_xy = -∫ρ·xy dV, etc.
         // Tonon accumulators above are pure volume integrals (∫r² dV),
         // so we multiply by `density` here to align with the
@@ -5718,11 +5758,13 @@ impl BRepModel {
             ],
         ];
         let mass = volume * density;
+        // Parallel-axis shift from `p_ref` to the centre of mass, both in the
+        // `p_ref` frame: the world centre never enters the shift.
         let (inertia_tensor, principal_moments, principal_axes) =
             crate::primitives::solid::principal_axes_from_origin_moments(
                 i_origin,
                 mass,
-                &center_of_mass,
+                &center_rel,
             );
         let radius_of_gyration = Vector3::new(
             (principal_moments.x / mass).sqrt(),

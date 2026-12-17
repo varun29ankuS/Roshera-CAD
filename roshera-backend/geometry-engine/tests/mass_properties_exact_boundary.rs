@@ -7,18 +7,17 @@
 //! The fine-mesh estimate is good to ~1e-4: box ∩ Ø4 cylinder came back as
 //! volume 125.645170786875 against the exact 125.66370614359172. These tests
 //! pin the boundary (Green's theorem) integrator that `mass_properties_for`
-//! now serves for solids bounded by planes, cylinders, cones and spheres —
-//! trimmed or not — against closed forms, and pin that a torus is NOT given
-//! that label (it keeps the honest mesh estimate).
+//! now serves for solids bounded by planes, cylinders, cones, spheres and
+//! tori — trimmed or not — against closed forms. Tori, whole and trimmed,
+//! are pinned in `mass_properties_torus_and_far.rs`; here a whole torus
+//! carries the same boundary label as the other surfaces.
 
 use std::f64::consts::PI;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{boolean_operation, BooleanOp, BooleanOptions};
-use geometry_engine::primitives::boundary_mass_properties::{
-    integrate_solid_exact_boundary, BoundaryRefusal,
-};
+use geometry_engine::primitives::boundary_mass_properties::integrate_solid_exact_boundary;
 use geometry_engine::primitives::solid::{
     Exactness, MassPropMethod, MassPropertiesMethod, SolidId,
 };
@@ -336,38 +335,26 @@ fn sphere_cut_by_tilted_plane_is_exact_on_both_sides() {
     }
 }
 
-/// A torus is periodic in both directions; the boundary integrator does not
-/// claim it. The solid keeps the honest mesh estimate, labelled as such.
+/// A whole torus, periodic in both directions, is the kernel's one face cut
+/// open along its two seams. The boundary integrator takes it as the whole
+/// torus and serves Pappus with the analytic label (it used to refuse the
+/// surface and serve the mesh, 8e-4 low).
 #[test]
-fn torus_falls_back_to_the_labelled_mesh_estimate() {
+fn whole_torus_carries_the_boundary_label() {
     let mut m = BRepModel::new();
     let id = sid(TopologyBuilder::new(&mut m)
         .create_torus_3d(Point3::ORIGIN, Vector3::Z, 5.0, 1.0)
         .unwrap());
-    match integrate_solid_exact_boundary(id, &m, 1.0) {
-        Err(BoundaryRefusal::UnsupportedSurface(name)) => assert_eq!(name, "Torus"),
-        other => panic!("torus must be refused as an unsupported surface, got {other:?}"),
-    }
-    let rep = m.mass_properties_for(id).expect("report");
-    assert!(
-        matches!(rep.method, MassPropertiesMethod::Tessellated { .. }),
-        "torus method {:?}",
-        rep.method
-    );
-    assert!(
-        matches!(
-            rep.provenance.volume,
-            Exactness::Approximate {
-                method: MassPropMethod::MeshTonon,
-                ..
-            }
-        ),
-        "torus provenance {:?}",
-        rep.provenance.volume
-    );
-    // The mesh estimate is still near the Pappus value 2π²Rr².
+    let b = integrate_solid_exact_boundary(id, &m, 1.0).expect("torus integrates");
     let pappus = 2.0 * PI * PI * 5.0;
-    assert!(rel(rep.volume, pappus) < 1e-2);
+    assert!(
+        rel(b.properties.volume, pappus) < 1e-12,
+        "torus volume {} vs Pappus {pappus}",
+        b.properties.volume
+    );
+    let rep = m.mass_properties_for(id).expect("report");
+    assert_boundary_label("torus", &rep);
+    assert!(rel(rep.volume, pappus) < 1e-12, "served {}", rep.volume);
 }
 
 /// A pointed cone: the lateral face winds once round the axis and reaches
