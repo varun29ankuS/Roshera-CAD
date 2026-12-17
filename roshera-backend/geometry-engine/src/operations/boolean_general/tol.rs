@@ -10,6 +10,20 @@ use crate::math::Point3;
 /// Two points closer than this are the same point, in mm.
 pub const LINEAR: f64 = 1e-7;
 
+/// Two parallel faces of different operands closer than this are one face,
+/// in mm: ten tolerances, the band within which the brep-conformance suite
+/// lets the sliver between faces a hair apart be kept or dropped, and the
+/// model's own identity tolerance (`τ_weld`), below which its B-rep
+/// validation and certificate mesh cannot see a feature.
+pub const BAND: f64 = 10.0 * LINEAR;
+
+/// Two faces of different operands whose planes cross within a face, at an
+/// angle so small that the face lies within this of the other's plane, are
+/// one face, in mm: the model's own unification reach `τ_coincide`. The
+/// wedges between such planes taper to nothing at the crossing, so part of
+/// each lies below any resolution and none can be held whole.
+pub const COINCIDE: f64 = crate::math::tolerance::authority::TAU_COINCIDE;
+
 /// The largest model the tolerances are sized for, in mm.
 pub const MODEL_SIZE: f64 = 1000.0;
 

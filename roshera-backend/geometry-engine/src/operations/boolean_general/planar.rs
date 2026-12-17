@@ -228,7 +228,7 @@ const EMPTY_BOX: (Point3, Point3) = (
 );
 
 /// The faces of solid `solid`: its outer shell's, its peers' and its voids'.
-fn solid_faces(model: &BRepModel, solid: SolidId) -> Result<Vec<FaceId>> {
+pub(crate) fn solid_faces(model: &BRepModel, solid: SolidId) -> Result<Vec<FaceId>> {
     let s = model
         .solids
         .get(solid)

@@ -55,6 +55,7 @@ pub(crate) mod pcurve;
 pub(crate) mod planar;
 pub mod pool;
 pub(crate) mod sew;
+pub(crate) mod snap;
 pub(crate) mod spline;
 pub mod split;
 pub mod ssi;
@@ -124,27 +125,57 @@ pub fn boolean(
             conflicts.join(", ")
         )));
     }
-    let sewn = {
-        let work = planar::Work::new(model, a, b)?;
-        let (selected, _) = work.select(op)?;
-        if options.refuse_disjoint_difference
-            && op == BooleanOp::Difference
-            && !work.touches()
-            && selected.faces.iter().all(|f| f.from.0 == 0)
-        {
-            return Err(GeneralBooleanError::DisjointDifference);
-        }
-        if selected.faces.is_empty() {
-            return Err(GeneralBooleanError::EmptyResult);
-        }
-        sew::sew(selected)?
-    };
-    crate::operations::lifecycle::with_rollback(model, |model| {
+    // Every refusal of the pipeline is typed; the snap before it writes to
+    // operand B, so the whole runs under the rollback and a refusal leaves
+    // the model as it was.
+    let mut refusal: Option<GeneralBooleanError> = None;
+    let out = crate::operations::lifecycle::with_rollback(model, |model| {
+        let sewn = match sewn(model, a, b, op, &options) {
+            Ok(s) => s,
+            Err(e) => {
+                refusal = Some(e);
+                return Err(OperationError::InvalidInput {
+                    parameter: "operands".into(),
+                    expected: "operands the general boolean takes".into(),
+                    received: "a refused pair".into(),
+                });
+            }
+        };
         let id = write::write_solid(model, &sewn)?;
         write::finish(model, a, b, op, id)?;
         Ok(id)
-    })
-    .map_err(refused)
+    });
+    match (out, refusal) {
+        (Ok(id), _) => Ok(id),
+        (Err(_), Some(e)) => Err(e),
+        (Err(e), None) => Err(refused(e)),
+    }
+}
+
+/// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result
+/// sewn into bodies, ready to write.
+fn sewn(
+    model: &mut BRepModel,
+    a: SolidId,
+    b: SolidId,
+    op: BooleanOp,
+    options: &BooleanOptions,
+) -> Result<sew::Sewn, GeneralBooleanError> {
+    snap::snap_near_coincident(model, a, b)?;
+    let model = &*model;
+    let work = planar::Work::new(model, a, b)?;
+    let (selected, _) = work.select(op)?;
+    if options.refuse_disjoint_difference
+        && op == BooleanOp::Difference
+        && !work.touches()
+        && selected.faces.iter().all(|f| f.from.0 == 0)
+    {
+        return Err(GeneralBooleanError::DisjointDifference);
+    }
+    if selected.faces.is_empty() {
+        return Err(GeneralBooleanError::EmptyResult);
+    }
+    sew::sew(selected)
 }
 
 /// The P3c arrangement as its tests reach it.

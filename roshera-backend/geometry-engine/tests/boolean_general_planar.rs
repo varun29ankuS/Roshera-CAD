@@ -10,12 +10,15 @@
 //! consistent topology.
 
 mod planar_suite_cases;
+mod planar_tolerance_cases;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
 use geometry_engine::operations::boolean_general::{self, probe_arrange, GeneralBooleanError};
+use geometry_engine::operations::deep_clone::deep_clone_solid;
 use geometry_engine::operations::{transform_solid, BooleanOp, BooleanOptions, TransformOptions};
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+use geometry_engine::queries::point::{classify_point, PointClass};
 
 /// A pose: a rotation about a non-axis direction, and a translation.
 #[derive(Clone, Copy)]
@@ -813,9 +816,10 @@ fn suite_box_cases() {
             let [x, y, z] = p.size;
             2.0 * (x * y + y * z + z * x)
         };
-        // Faces within the tolerance of each other are one face, so a
-        // result may differ by that band over the operands' area.
-        let band = 1e-7 * (area(&case.a) + area(&case.b)) + 1e-9 * (va + vb);
+        // Faces within the band (ten tolerances) of each other are one
+        // face, so a result may differ by that band over the operands'
+        // area: the suite's own volume bound, `10·area·ε + 1e-9·volume`.
+        let band = suite_volume_bound(area(&case.a) + area(&case.b), va + vb);
         for (name, off) in [
             ("B3", u + i - va - vb),
             ("B4 a", d1 + i - va),
@@ -841,22 +845,11 @@ fn suite_box_cases() {
         CASES.len() - failed_cases.len(),
         CASES.len()
     );
-    // Known, undiagnosed: faces a hair apart leave sliver faces 1e-7 to 1e-5
-    // mm wide that the certificate refuses (B-rep validation reports two faces
-    // using an edge one way, or the mesh shows open edges), and one radial
-    // pairing across a sliver refused. Whether our sliver faces are wrong or
-    // the validator's 1e-6 weld collapses them is not yet shown. Each is a
-    // case to fix: a case that starts passing must leave this list.
-    const KNOWN: [&str; 8] = [
-        "near-coincident-boxes-c9bc03df1c67d591",
-        "near-coincident-boxes-22a1cc1b56f0faf2",
-        "near-coincident-boxes-80b93c891cd2b8b3",
-        "near-coincident-boxes-a3a6900a5552dee9",
-        "near-coincident-boxes-dbdf7af7224bb68e",
-        "near-coincident-boxes-4af690d439426d4a",
-        "near-coincident-boxes-b2a6bedeadac7d2e",
-        "near-coincident-boxes-aeecbbfa60ee3d5a",
-    ];
+    // Every case passes: a case that starts failing is a regression.
+    const KNOWN: [&str; 0] = [];
+    for f in &failures {
+        eprintln!("FAIL {f}");
+    }
     let unexpected: Vec<&String> = failures
         .iter()
         .filter(|f| !KNOWN.iter().any(|k| f.contains(k)))
@@ -874,36 +867,99 @@ fn suite_box_cases() {
     );
 }
 
-/// Coplanar tops whose boundaries part by less than the tolerance: B's
-/// edge crosses A's top 1.5e-7 inside A's own edge, so A's top is cut into
-/// a sliver lying in B's top. Every point of the sliver is within the
-/// tolerance of B's edge, so its probe reads "on the boundary" of B's top;
-/// the exact side puts it inside, On the same: the union keeps one copy and
-/// merges it into one top.
+/// Coplanar tops whose boundaries part by a hair: B's side stands 1.5e-7
+/// inside A's, within the band, so the two sides are one face and B's top
+/// cuts no sliver from A's (the union is one block, and A ∖ B is A
+/// whole); 1e-5 inside, past the band, A's top is cut into a sliver lying
+/// in B's top, On the same: the union keeps one copy and merges it into one
+/// top, and A ∖ B keeps the slab.
 #[test]
 fn a_coplanar_sliver_inside_its_partner_is_on_it() {
-    let hair = 1.5e-7;
     let a: Bx = ([0.0, 0.0, 0.0], [4.0, 3.0, 2.0]);
-    let b: Bx = ([4.0 - hair, 0.0, 0.0], [2.0 + hair, 3.0, 2.0]);
+    for (hair, kept) in [(1.5e-7, 0.0), (1e-5, 1e-5)] {
+        let b: Bx = ([4.0 - hair, 0.0, 0.0], [2.0 + hair, 3.0, 2.0]);
+        for (k, pose) in POSES.iter().enumerate() {
+            check(
+                pose,
+                k,
+                &a,
+                &b,
+                Union,
+                Some(want(6.0 * 3.0 * 2.0, 6, 1)),
+                &format!("hair {hair}: a ∪ b"),
+            );
+            check(
+                pose,
+                k,
+                &a,
+                &b,
+                Diff,
+                Some(want((4.0 - kept) * 3.0 * 2.0, 6, 1)),
+                &format!("hair {hair}: a ∖ b"),
+            );
+        }
+    }
+}
+
+/// The arrangement, reached without the snap (which makes faces a hair apart
+/// one before it), still settles a coplanar strip thinner than the
+/// tolerance: the strip where two coplanar faces overlap by 1.5e-7 lies
+/// within the tolerance of the partner's edge, and is on the partner, the
+/// side the cuts along that edge leave it on. The snap refuses a move its
+/// guards do not admit, and such a pair then reaches the arrangement as is.
+#[test]
+fn a_coplanar_strip_thinner_than_the_tolerance_is_on_its_partner() {
+    let a: Bx = ([0.0, 0.0, 0.0], [4.0, 3.0, 2.0]);
+    let b: Bx = ([4.0 - 1.5e-7, 0.0, 0.0], [2.0 + 1.5e-7, 3.0, 2.0]);
     for (k, pose) in POSES.iter().enumerate() {
-        check(
-            pose,
-            k,
-            &a,
-            &b,
-            Union,
-            Some(want(6.0 * 3.0 * 2.0, 6, 1)),
-            "a ∪ b",
+        let mut m = BRepModel::new();
+        let x = boxed(&mut m, pose, a.0, a.1);
+        let y = boxed(&mut m, pose, b.0, b.1);
+        for op in [Union, Inter, Diff] {
+            let reports = probe_arrange::face_reports(&m, x, y, op)
+                .unwrap_or_else(|e| panic!("pose {k} {op:?}: {e}"));
+            let mut strips = 0;
+            for r in &reports {
+                for (reg, class) in r.regions.iter().zip(&r.classes) {
+                    let area: f64 = reg.iter().map(|lp| shoelace(lp)).sum();
+                    if area.abs() < 1e-5 {
+                        strips += 1;
+                        assert_eq!(
+                            *class, "on-same",
+                            "pose {k} {op:?}: side {} face {} strip of area {area}",
+                            r.side, r.face
+                        );
+                    }
+                }
+            }
+            // The four faces each box shares a plane with the other's, on
+            // both sides.
+            assert_eq!(strips, 8, "pose {k} {op:?}: strips found");
+        }
+    }
+}
+
+/// The snap writes to the second operand before the pipeline runs; a
+/// refusal after it leaves the operand where it was. Two boxes a hair apart
+/// have no common volume: their intersection is refused as empty after the
+/// snap has moved the second box's face onto the first's.
+#[test]
+fn a_refusal_after_the_snap_leaves_the_second_operand_where_it_was() {
+    let a: Bx = ([0.0, 0.0, 0.0], [4.0, 3.0, 2.0]);
+    let b: Bx = ([4.0 + 1.5e-7, 0.5, 0.5], [2.0, 2.0, 1.0]);
+    for (k, pose) in POSES.iter().enumerate() {
+        let mut m = BRepModel::new();
+        let x = boxed(&mut m, pose, a.0, a.1);
+        let y = boxed(&mut m, pose, b.0, b.1);
+        let before: Vec<_> = m.vertices.iter().map(|(id, v)| (id, v.point())).collect();
+        let r = run(&mut m, x, y, Inter);
+        assert!(
+            matches!(r, Err(GeneralBooleanError::EmptyResult)),
+            "pose {k}: want EmptyResult, got {r:?}"
         );
-        check(
-            pose,
-            k,
-            &a,
-            &b,
-            Diff,
-            Some(want((4.0 - hair) * 3.0 * 2.0, 6, 1)),
-            "a ∖ b",
-        );
+        let after: Vec<_> = m.vertices.iter().map(|(id, v)| (id, v.point())).collect();
+        assert_eq!(before, after, "pose {k}: every vertex where it was");
+        assert!(m.solids.get(x).is_some() && m.solids.get(y).is_some());
     }
 }
 
@@ -924,4 +980,650 @@ fn a_cut_with_a_dead_end_bounds_nothing() {
     let regions = probe_arrange::arrange_polygon(&pts, &boundary, &[(0, 4), (4, 5)])
         .unwrap_or_else(|e| panic!("arrange: {e}"));
     assert_eq!(regions, vec![vec![vec![0, 1, 2, 3]]], "{regions:?}");
+}
+
+// ---------------------------------------------------------------------
+// The suite's tolerance families, judged as the suite judges them.
+// ---------------------------------------------------------------------
+
+/// The suite's tolerance (`run::TOLERANCE`), at which a case passes or fails.
+const SUITE_EPS: f64 = 1e-7;
+
+/// What the suite keeps of a result: its volume, area and the adapter's
+/// `check` issues (an unmeasurable solid is an issue too, and NaN).
+#[derive(Clone, Debug)]
+struct Measured {
+    volume: f64,
+    area: f64,
+    issues: Vec<String>,
+}
+
+/// A result as the adapter hands it back: a solid, or the empty solid.
+#[derive(Clone, Copy, Debug)]
+enum Res {
+    Solid(SolidId),
+    Empty,
+}
+
+/// One case of the families: its operands built as the adapter builds
+/// them, every operation the suite runs, and every clause the suite judges
+/// that the adapter offers.
+struct SuiteCase<'c> {
+    case: &'c planar_tolerance_cases::Case,
+    m: BRepModel,
+    a: SolidId,
+    b: SolidId,
+}
+
+/// The adapter's box: built about the origin, its corner moved to the
+/// origin, then onto the frame.
+fn place_suite_box(m: &mut BRepModel, b: &planar_tolerance_cases::Bx) -> SolidId {
+    let id = solid_of(
+        TopologyBuilder::new(m)
+            .create_box_3d(b.size[0], b.size[1], b.size[2])
+            .unwrap_or_else(|e| panic!("box: {e:?}")),
+    );
+    let v = |a: [f64; 3]| Vector3::new(a[0], a[1], a[2]);
+    let frame = Matrix4::from_cols(v(b.x), v(b.y), v(b.z), v(b.origin));
+    let corner = Matrix4::from_translation(&Vector3::new(
+        b.size[0] / 2.0,
+        b.size[1] / 2.0,
+        b.size[2] / 2.0,
+    ));
+    transform_solid(m, id, frame * corner, TransformOptions::default())
+        .unwrap_or_else(|e| panic!("placing: {e:?}"));
+    id
+}
+
+/// `a` and `b` of a case (or of its moved copy): `a` a box, or a block less
+/// its pocket by the general boolean, as the adapter makes it.
+fn suite_operands(
+    m: &mut BRepModel,
+    boxes: &[planar_tolerance_cases::Bx],
+) -> Result<(SolidId, SolidId), String> {
+    let last = boxes.len() - 1;
+    let a = if last == 2 {
+        let block = place_suite_box(m, &boxes[0]);
+        let pocket = place_suite_box(m, &boxes[1]);
+        run(m, block, pocket, Diff).map_err(|e| format!("making a: {e}"))?
+    } else {
+        place_suite_box(m, &boxes[0])
+    };
+    let b = place_suite_box(m, &boxes[last]);
+    Ok((a, b))
+}
+
+/// Whether `p` lies in the box (its closed set).
+fn in_suite_box(b: &planar_tolerance_cases::Bx, p: [f64; 3]) -> bool {
+    let d = [p[0] - b.origin[0], p[1] - b.origin[1], p[2] - b.origin[2]];
+    let dot = |u: [f64; 3]| d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+    let l = [dot(b.x), dot(b.y), dot(b.z)];
+    (0..3).all(|k| l[k] >= 0.0 && l[k] <= b.size[k])
+}
+
+/// The suite's world box round a box: its eight corners' bounds.
+fn suite_bounds(b: &planar_tolerance_cases::Bx) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for i in 0..8 {
+        let l = [
+            if i & 1 == 0 { 0.0 } else { b.size[0] },
+            if i & 2 == 0 { 0.0 } else { b.size[1] },
+            if i & 4 == 0 { 0.0 } else { b.size[2] },
+        ];
+        for k in 0..3 {
+            let w = b.origin[k] + l[0] * b.x[k] + l[1] * b.y[k] + l[2] * b.z[k];
+            lo[k] = lo[k].min(w);
+            hi[k] = hi[k].max(w);
+        }
+    }
+    (lo, hi)
+}
+
+/// The suite's sample of a box: the first `n` points of the Halton sequence
+/// in bases 2, 3 and 5, shifted (`oracle::samples`).
+fn suite_samples((lo, hi): ([f64; 3], [f64; 3]), n: u64) -> Vec<[f64; 3]> {
+    fn radical_inverse(mut i: u64, base: u64) -> f64 {
+        let (mut f, mut r) = (1.0, 0.0);
+        while i > 0 {
+            f /= base as f64;
+            r += f * (i % base) as f64;
+            i /= base;
+        }
+        r
+    }
+    const SHIFT: [f64; 3] = [
+        0.414_213_562_373_095,
+        0.732_050_807_568_877,
+        0.236_067_977_499_790,
+    ];
+    (1..=n)
+        .map(|i| {
+            let u = [
+                (radical_inverse(i, 2) + SHIFT[0]).fract(),
+                (radical_inverse(i, 3) + SHIFT[1]).fract(),
+                (radical_inverse(i, 5) + SHIFT[2]).fract(),
+            ];
+            [0, 1, 2].map(|k| lo[k] + (hi[k] - lo[k]) * u[k])
+        })
+        .collect()
+}
+
+/// The suite's `near_boundary`: a probe 1.2 · `band` toward each of a
+/// cube's 26 directions lands on the other side.
+fn suite_near_boundary(holds: &dyn Fn([f64; 3]) -> bool, p: [f64; 3], band: f64) -> bool {
+    let side = holds(p);
+    let r = 1.2 * band;
+    (0..27).filter(|&i| i != 13).any(|i| {
+        let d = [i % 3, i / 3 % 3, i / 9].map(|k| k as f64 - 1.0);
+        let s = r / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        holds([p[0] + d[0] * s, p[1] + d[1] * s, p[2] + d[2] * s]) != side
+    })
+}
+
+/// The suite's volume bound: `10·area·ε` plus `1e-9·volume`.
+fn suite_volume_bound(area: f64, volume: f64) -> f64 {
+    10.0 * area * SUITE_EPS + 1e-9 * volume.abs()
+}
+
+/// The suite's area bound for a solid of `volume`.
+fn suite_area_bound_of(area: f64, volume: f64) -> f64 {
+    let slope = if volume > 0.0 {
+        10.0 * area * area / volume
+    } else {
+        0.0
+    };
+    slope * SUITE_EPS + 1e-6 * area.abs() + 1e-9
+}
+
+/// What the case states exactly (the suite's generator, again): the
+/// intersection's volume and area, whether it is small (held to its own
+/// size), and the points each result must hold or leave, and the points of
+/// the intersection's boundary with their outward directions.
+#[derive(Default)]
+struct Stated {
+    volume: Option<f64>,
+    area: Option<f64>,
+    small: bool,
+    /// (result: 0 a∖b, 1 b∖a, 2 a∩b; point).
+    clear: Vec<(usize, [f64; 3])>,
+    across: Vec<([f64; 3], [f64; 3])>,
+}
+
+impl<'c> SuiteCase<'c> {
+    fn new(case: &'c planar_tolerance_cases::Case) -> Result<SuiteCase<'c>, String> {
+        let mut m = BRepModel::new();
+        let (a, b) = suite_operands(&mut m, case.operands)?;
+        Ok(SuiteCase { case, m, a, b })
+    }
+
+    /// Whether `p` lies in the exact `a` (a box, or the block less its
+    /// pocket, as the suite's oracle reads a difference) and `b`.
+    fn exact_a(&self, p: [f64; 3]) -> bool {
+        let o = self.case.operands;
+        if o.len() == 3 {
+            in_suite_box(&o[0], p) && !in_suite_box(&o[1], p)
+        } else {
+            in_suite_box(&o[0], p)
+        }
+    }
+
+    fn exact_b(&self, p: [f64; 3]) -> bool {
+        in_suite_box(&self.case.operands[self.case.operands.len() - 1], p)
+    }
+
+    fn stated(&self) -> Stated {
+        let o = self.case.operands;
+        let mut st = Stated::default();
+        let identity = |b: &planar_tolerance_cases::Bx| {
+            b.x == [1.0, 0.0, 0.0] && b.y == [0.0, 1.0, 0.0] && b.z == [0.0, 0.0, 1.0]
+        };
+        if self.case.key {
+            let (pocket, key) = (&o[1], &o[2]);
+            let d = [0, 1, 2].map(|k| key.origin[k] - pocket.origin[k]);
+            let raw = d[0] * pocket.x[0] + d[1] * pocket.x[1] + d[2] * pocket.x[2];
+            // The key's move across its pocket, one of the suite's moves.
+            let s = [0.0, 1.0, 1.6, 5.0, 20.0, 500.0]
+                .map(|t| t * SUITE_EPS)
+                .into_iter()
+                .min_by(|x, y| (x - raw).abs().total_cmp(&(y - raw).abs()))
+                .unwrap_or(raw);
+            let kept = s > 0.0 && s > 10.0 * SUITE_EPS;
+            let across_band = s > 40.0 * SUITE_EPS;
+            st.volume = Some(12.0 * s);
+            st.area = kept.then_some(24.0 + 14.0 * s);
+            st.small = across_band;
+            // Points in the pocket's frame g, whose origin is the block's.
+            let at = |l: [f64; 3]| {
+                [0, 1, 2].map(|k| {
+                    pocket.origin[k]
+                        + (l[0] + 2.0) * pocket.x[k]
+                        + (l[1] + 2.0) * pocket.y[k]
+                        + (l[2] - 3.0) * pocket.z[k]
+                })
+            };
+            let x = 2.0 + s / 2.0;
+            if kept {
+                st.across.push((at([x, 0.0, 6.0]), pocket.z));
+                st.across.push((at([x, -2.0, 4.5]), pocket.y.map(|v| -v)));
+                st.across.push((at([x, 2.0, 4.5]), pocket.y));
+            }
+            if across_band {
+                st.clear.push((2, at([x, -1.0, 4.5])));
+                st.clear.push((2, at([x, 1.0, 4.5])));
+            }
+        } else if identity(&o[0]) && identity(&o[1]) && o[0].origin == [0.0; 3] {
+            let s = o[0].size;
+            let lo = o[1].origin;
+            let hi = [0, 1, 2].map(|k| lo[k] + o[1].size[k]);
+            let span = [0, 1, 2].map(|k| hi[k].min(s[k]) - lo[k].max(0.0));
+            let (x, y, z) = (span[0], span[1], span[2]);
+            st.volume = Some(x * y * z);
+            st.area = Some(2.0 * (x * y + y * z + z * x));
+            let mid = [0, 1, 2].map(|k| (hi[k].min(s[k]) + lo[k].max(0.0)) / 2.0);
+            for k in 0..3 {
+                for (face, off) in [(0.0, lo[k]), (s[k], hi[k] - s[k])] {
+                    if off.abs() > 40.0 * SUITE_EPS {
+                        let mut p = mid;
+                        p[k] = face + off / 2.0;
+                        let outward = if face == 0.0 { off < 0.0 } else { off > 0.0 };
+                        st.clear.push((usize::from(outward), p));
+                    }
+                }
+            }
+        }
+        st
+    }
+
+    /// What the adapter's `check`, `volume` and `area` give for a result.
+    fn measure(&mut self, r: Res) -> Measured {
+        let Res::Solid(id) = r else {
+            return Measured {
+                volume: 0.0,
+                area: 0.0,
+                issues: Vec::new(),
+            };
+        };
+        let mut issues = certificate_failures(&mut self.m, id);
+        let (volume, area) = match self.m.mass_properties_for(id) {
+            Some(p) => (p.volume, p.surface_area),
+            None => {
+                issues.push("the engine could not measure this solid".into());
+                (f64::NAN, f64::NAN)
+            }
+        };
+        Measured {
+            volume,
+            area,
+            issues,
+        }
+    }
+
+    /// `op` of copies of `x` and `y`, as the adapter runs every boolean.
+    fn op(&mut self, x: SolidId, y: SolidId, op: BooleanOp) -> Result<Res, String> {
+        let x = deep_clone_solid(&mut self.m, x, None).map_err(|e| format!("{e:?}"))?;
+        let y = deep_clone_solid(&mut self.m, y, None).map_err(|e| format!("{e:?}"))?;
+        match run(&mut self.m, x, y, op) {
+            Ok(id) => Ok(Res::Solid(id)),
+            Err(GeneralBooleanError::EmptyResult) => Ok(Res::Empty),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The adapter's `holds`: in or on.
+    fn holds(&self, r: Res, p: [f64; 3]) -> Result<bool, String> {
+        Ok(self.side(r, p)? != PointClass::Outside)
+    }
+
+    fn side(&self, r: Res, p: [f64; 3]) -> Result<PointClass, String> {
+        let Res::Solid(id) = r else {
+            return Ok(PointClass::Outside);
+        };
+        match classify_point(
+            &self.m,
+            id,
+            Point3::new(p[0], p[1], p[2]),
+            geometry_engine::math::Tolerance::default().distance(),
+        ) {
+            PointClass::Undetermined => Err("the engine could not decide a point's side".into()),
+            c => Ok(c),
+        }
+    }
+
+    /// Every clause, as the suite judges this case: `Ok` when it passes,
+    /// else what failed or was refused.
+    fn judge(mut self) -> Result<(), Vec<String>> {
+        let mut bad: Vec<String> = Vec::new();
+        let (a, b) = (self.a, self.b);
+        let ma = self.measure(Res::Solid(a));
+        let mb = self.measure(Res::Solid(b));
+        let mut results: Vec<(&str, Option<Res>, Option<Measured>)> = Vec::new();
+        for (name, x, y, op) in [
+            ("a ∪ b", a, b, Union),
+            ("a ∩ b", a, b, Inter),
+            ("b ∩ a", b, a, Inter),
+            ("a ∖ b", a, b, Diff),
+            ("b ∖ a", b, a, Diff),
+        ] {
+            match self.op(x, y, op) {
+                Ok(r) => {
+                    let g = self.measure(r);
+                    results.push((name, Some(r), Some(g)));
+                }
+                Err(e) => {
+                    bad.push(format!("{name}: refused: {e}"));
+                    results.push((name, None, None));
+                }
+            }
+        }
+        let moved = {
+            let mut mm = BRepModel::new();
+            match suite_operands(&mut mm, self.case.moved) {
+                Ok((x, y)) => {
+                    let mut moved = SuiteCase {
+                        case: self.case,
+                        m: mm,
+                        a: x,
+                        b: y,
+                    };
+                    match moved.op(x, y, Inter) {
+                        Ok(r) => Some(moved.measure(r)),
+                        Err(e) => {
+                            bad.push(format!("moved a ∩ moved b: refused: {e}"));
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    bad.push(format!("moved operands: refused: {e}"));
+                    None
+                }
+            }
+        };
+        let again = match self.op(a, b, Inter) {
+            Ok(r) => Some(self.measure(r)),
+            Err(e) => {
+                bad.push(format!("a ∩ b again: refused: {e}"));
+                None
+            }
+        };
+        let get = |n: &str| results.iter().find(|r| r.0 == n).and_then(|r| r.2.clone());
+        let res = |n: &str| results.iter().find(|r| r.0 == n).and_then(|r| r.1);
+        // B1: every result valid, the operands among them.
+        for (name, g) in [("a", Some(ma.clone())), ("b", Some(mb.clone()))]
+            .into_iter()
+            .chain(results.iter().map(|r| (r.0, r.2.clone())))
+        {
+            if let Some(g) = g {
+                if !g.issues.is_empty() {
+                    bad.push(format!("B1 {name}: {:?}", g.issues));
+                }
+            }
+        }
+        let vb = suite_volume_bound(ma.area + mb.area, ma.volume + mb.volume);
+        let near = |got: f64, want: f64, bound: f64| (got - want).abs() <= bound;
+        // B0: a primitive operand is its closed form.
+        let o = self.case.operands;
+        let mut prims = vec![("b", &mb, &o[o.len() - 1])];
+        if o.len() == 2 {
+            prims.push(("a", &ma, &o[0]));
+        }
+        for (name, g, bx) in prims {
+            let [x, y, z] = bx.size;
+            let (v, s) = (x * y * z, 2.0 * (x * y + y * z + z * x));
+            if !(near(g.volume, v, vb) && near(g.area, s, 1e-6 * s + 1e-9)) {
+                bad.push(format!(
+                    "B0 {name}: {} {} against {v} {s}",
+                    g.volume, g.area
+                ));
+            }
+        }
+        let st = self.stated();
+        let (u, i, ib, dab, dba) = (
+            get("a ∪ b"),
+            get("a ∩ b"),
+            get("b ∩ a"),
+            get("a ∖ b"),
+            get("b ∖ a"),
+        );
+        // B2: the closed forms.
+        if let (Some(i), Some(want)) = (&i, st.volume) {
+            let own = match (st.small, st.area) {
+                (true, Some(area)) => suite_volume_bound(area, want),
+                _ => vb,
+            };
+            if !near(i.volume, want, own) {
+                bad.push(format!("B2 volume {} against {want}", i.volume));
+            }
+        }
+        if let (Some(i), Some(want)) = (&i, st.area) {
+            let v = st.volume.unwrap_or(i.volume);
+            if !near(i.area, want, suite_area_bound_of(want, v)) {
+                bad.push(format!("B2 area {} against {want}", i.area));
+            }
+        }
+        // B3, B4, B5: the volume identities; B6 moved; B20 again.
+        if let (Some(u), Some(i)) = (&u, &i) {
+            let d = u.volume + i.volume - ma.volume - mb.volume;
+            if !(d.abs() <= vb) {
+                bad.push(format!("B3 {d:e}"));
+            }
+        }
+        if let (Some(d1), Some(d2), Some(i)) = (&dab, &dba, &i) {
+            for (n, e) in [
+                ("a", d1.volume + i.volume - ma.volume),
+                ("b", d2.volume + i.volume - mb.volume),
+            ] {
+                if !(e.abs() <= vb) {
+                    bad.push(format!("B4 {n} {e:e}"));
+                }
+            }
+        }
+        if let (Some(i), Some(ib)) = (&i, &ib) {
+            if !((i.volume - ib.volume).abs() <= vb) {
+                bad.push(format!("B5 {:e}", i.volume - ib.volume));
+            }
+        }
+        if let (Some(i), Some(im)) = (&i, &moved) {
+            if !((im.volume - i.volume).abs() <= vb) {
+                bad.push(format!("B6 {:e}", im.volume - i.volume));
+            }
+        }
+        if let (Some(i), Some(g)) = (&i, &again) {
+            if i.volume.to_bits() != g.volume.to_bits() || i.area.to_bits() != g.area.to_bits() {
+                bad.push("B20 the intersection twice differs".into());
+            }
+        }
+        // B9: the suite's sample of the exact intersection, placed by the
+        // kernel's intersection; at most one point wrong away from the
+        // boundary.
+        let (ba, bb) = (suite_bounds(&o[0]), suite_bounds(&o[o.len() - 1]));
+        let lo = [0, 1, 2].map(|k| ba.0[k].max(bb.0[k]));
+        let hi = [0, 1, 2].map(|k| ba.1[k].min(bb.1[k]));
+        let exact_i = |p: [f64; 3]| self.exact_a(p) && self.exact_b(p);
+        if let Some(r) = res("a ∩ b") {
+            if (0..3).all(|k| hi[k] > lo[k]) {
+                let mut off = 0;
+                let mut undecided = None;
+                for p in suite_samples((lo, hi), 4096) {
+                    match self.holds(r, p) {
+                        Ok(g) => {
+                            if g != exact_i(p)
+                                && !suite_near_boundary(&exact_i, p, 10.0 * SUITE_EPS)
+                            {
+                                off += 1;
+                            }
+                        }
+                        Err(e) => {
+                            undecided = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = undecided {
+                    bad.push(format!("B9 {e}"));
+                } else if off > 1 {
+                    bad.push(format!("B9 {off} sample points placed wrongly"));
+                }
+            }
+        }
+        // B9: marked points clear of the boundary; B41: points of the
+        // intersection's boundary, "on", or right a tolerance either side.
+        for &(which, p) in &st.clear {
+            let (name, exact): (&str, Box<dyn Fn([f64; 3]) -> bool + '_>) = match which {
+                0 => ("a ∖ b", Box::new(|q| self.exact_a(q) && !self.exact_b(q))),
+                1 => ("b ∖ a", Box::new(|q| self.exact_b(q) && !self.exact_a(q))),
+                _ => ("a ∩ b", Box::new(exact_i)),
+            };
+            if let Some(r) = res(name) {
+                match self.holds(r, p) {
+                    Ok(g) if g == exact(p) => {}
+                    Ok(_) => bad.push(format!("B9 {name}: marked point {p:?} placed wrongly")),
+                    Err(e) => bad.push(format!("B9 {name}: {e}")),
+                }
+            }
+        }
+        if let Some(r) = res("a ∩ b") {
+            for &(p, u) in &st.across {
+                let held = match self.side(r, p) {
+                    Ok(PointClass::On) => true,
+                    Ok(_) => [-1.0, 1.0].iter().all(|&sg| {
+                        let q = [0, 1, 2].map(|k| p[k] + sg * SUITE_EPS * u[k]);
+                        match self.side(r, q) {
+                            Ok(PointClass::On) => true,
+                            Ok(c) => (c == PointClass::Inside) == exact_i(q),
+                            Err(_) => false,
+                        }
+                    }),
+                    Err(_) => false,
+                };
+                if !held {
+                    bad.push(format!("B41 boundary point {p:?} not held"));
+                }
+            }
+        }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(bad)
+        }
+    }
+}
+
+/// The suite case `id` of the tolerance families, judged.
+fn suite_tolerance_case(id: &str) -> Result<(), Vec<String>> {
+    let case = planar_tolerance_cases::CASES
+        .iter()
+        .find(|c| c.id.ends_with(id))
+        .unwrap_or_else(|| panic!("no case {id}"));
+    SuiteCase::new(case).map_err(|e| vec![e])?.judge()
+}
+
+fn expect_suite_pass(ids: &[&str]) {
+    let failed: Vec<String> = ids
+        .iter()
+        .filter_map(|id| {
+            suite_tolerance_case(id)
+                .err()
+                .map(|e| format!("{id}: {e:?}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Boxes whose faces lie a hair apart, within the band of ten tolerances
+/// where the suite lets the sliver between them go: each pair is one face,
+/// and every result is a valid solid. Faces 1e-7 to 1e-6 apart leave
+/// slivers thinner than the model's own identity tolerance (1e-6), which
+/// its B-rep validation and certificate mesh cannot see; kept, every case
+/// here failed the certificate.
+#[test]
+fn faces_a_hair_apart_within_the_band_are_one_face() {
+    expect_suite_pass(&[
+        "df79b51042a3b106",
+        "1b5129f9e2322b1e",
+        "e45604da1386107a",
+        "f39d997a8737569e",
+        "2e8f83e05d062ab2",
+        "84c5e4c9121886cf",
+        "40bfd7ea56d0e008",
+    ]);
+}
+
+/// A key moved across its pocket by 1, 1.6 and 5 tolerances, inside the
+/// band: it fills the pocket, and every result is valid.
+#[test]
+fn a_key_moved_within_the_band_fills_its_pocket() {
+    expect_suite_pass(&[
+        "c07da60a10d4f2fd",
+        "a0b1d83f7e9e588d",
+        "f10b05f2a43ed1fe",
+        "288a8a06f67a4c8c",
+        "90c645af6ddcb68e",
+        "448d169d78057710",
+    ]);
+}
+
+/// A box and a copy turned about its centre by 1e-7 rad: every face of the
+/// copy lies within the band of the box's, so the copy is the box.
+#[test]
+fn a_copy_turned_within_the_band_is_the_box() {
+    expect_suite_pass(&[
+        "3b088d2e791e5fbe",
+        "a0bf629dc465435a",
+        "875d0fb2226c5db7",
+        "24f9aa4cd1fcfdcf",
+        "012d904f061589bf",
+        "6d63fa2bf6efe636",
+    ]);
+}
+
+/// A box and a copy turned about its centre by about 1e-6 rad: each face of
+/// the copy crosses the box's at that angle, within 3-9e-6 of it, leaving
+/// wedges that taper to nothing at the crossing, which no resolution holds
+/// whole. Each pair is one face, as the kernel unifies planes within
+/// `τ_coincide`, and every result is valid (the suite states nothing more
+/// for a turned copy). Kept, each case failed the certificate or was
+/// refused in sewing.
+#[test]
+fn a_copy_turned_a_microradian_is_the_box() {
+    expect_suite_pass(&["5151dfb5f8554325", "947cdf59f08c2dbe", "ba411e3bef0c4d0c"]);
+}
+
+/// Every case of the suite's two tolerance families, judged on every
+/// clause the suite asks of them (B0 to B6, B9, B20, B41), as the suite
+/// judges: the cases that fail here are the cases that fail in the suite.
+#[test]
+fn suite_tolerance_cases() {
+    let mut failed: Vec<(&str, Vec<String>)> = Vec::new();
+    for case in planar_tolerance_cases::CASES {
+        let r = SuiteCase::new(case)
+            .map_err(|e| vec![e])
+            .and_then(|c| c.judge());
+        if let Err(e) = r {
+            failed.push((case.id, e));
+        }
+    }
+    for (id, why) in &failed {
+        eprintln!("FAIL {id}: {}", why.join(" | "));
+    }
+    let ids: Vec<&str> = failed.iter().map(|f| f.0).collect();
+    eprintln!(
+        "suite tolerance cases: {} of {} pass",
+        planar_tolerance_cases::CASES.len() - ids.len(),
+        planar_tolerance_cases::CASES.len()
+    );
+    // Known, with its cause: a key moved 2e-6 across its pocket. The suite
+    // asks for the 2e-6 sliver (past the band), and the certificate mesh's
+    // weld (4e-6) tears it. The old boolean fails it too.
+    const KNOWN: [&str; 2] = [
+        "key-in-pocket-d174653d6ed70c1b",
+        "key-in-pocket-c45eb7508ab023e2",
+    ];
+    let unexpected: Vec<&&str> = ids.iter().filter(|i| !KNOWN.contains(i)).collect();
+    let now_pass: Vec<&&str> = KNOWN.iter().filter(|k| !ids.contains(k)).collect();
+    assert!(
+        unexpected.is_empty() && now_pass.is_empty(),
+        "unexpected failures {unexpected:?}; known failures that now pass {now_pass:?}"
+    );
 }
