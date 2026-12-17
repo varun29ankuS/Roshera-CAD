@@ -206,6 +206,22 @@ fn weld_key(p: &crate::math::vector3::Point3, eps: f64) -> (i64, i64, i64) {
 /// This fn contains the entire connectivity analysis that was previously inlined
 /// in [`manifold_report`]; the wrapper now delegates here after tessellating.
 pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<ManifoldReport> {
+    manifold_report_mesh_by_body(mesh, weld_eps, None)
+}
+
+/// [`manifold_report_mesh`], each mesh vertex welded only to vertices of its
+/// own body: `body[v]` names the body (shell) vertex `v` belongs to. Bodies of
+/// one solid that touch along an edge or at a point each keep their own copy
+/// of the contact (the peer-body contract,
+/// `Roshera-vault/specs/2026-12-16-general-boolean-port.md`), so their meshes
+/// are judged each on its own: closed, manifold and oriented per body. Bodies
+/// whose interiors overlap are the self-intersection check's to flag. With
+/// `None`, or one body, this is [`manifold_report_mesh`] exactly.
+pub(crate) fn manifold_report_mesh_by_body(
+    mesh: &TriangleMesh,
+    weld_eps: f64,
+    body: Option<&[u32]>,
+) -> Option<ManifoldReport> {
     use rayon::prelude::*;
     if mesh.triangles.is_empty() {
         return None;
@@ -215,10 +231,15 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
     // sort, not hashing: four hash maps over ~10 M directed edges took 4.1 s
     // on CADGenBench part 208's 3.4 M triangles; sort-based half-edge pairing
     // -- as the Manifold library does it -- is near-linear and parallel.)
-    let keys: Vec<(i64, i64, i64)> = mesh
+    let keys: Vec<(u32, i64, i64, i64)> = mesh
         .vertices
         .par_iter()
-        .map(|v| weld_key(&v.position, weld_eps))
+        .enumerate()
+        .map(|(i, v)| {
+            let (x, y, z) = weld_key(&v.position, weld_eps);
+            let b = body.and_then(|b| b.get(i)).copied().unwrap_or(0);
+            (b, x, y, z)
+        })
         .collect();
     let mut by_key: Vec<u32> = (0..keys.len() as u32).collect();
     by_key.par_sort_unstable_by_key(|&i| keys[i as usize]);
@@ -496,9 +517,40 @@ pub fn manifold_and_shell_orientation_report_of_mesh(
     ManifoldReport,
     Vec<crate::primitives::provenance::MisorientedShell>,
 )> {
-    let report = manifold_report_mesh(mesh, weld_eps)?;
+    let body = vertex_bodies(model, solid, mesh);
+    let report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref())?;
     let witnesses = misoriented_shells(model, solid, mesh);
     Some((report, witnesses))
+}
+
+/// Each mesh vertex's body: the index, in `Solid::all_shells` order, of the
+/// shell whose face's triangle uses it, for a solid of more than one shell;
+/// `None` for a solid of one shell, whose mesh welds as one.
+fn vertex_bodies(model: &BRepModel, solid: SolidId, mesh: &TriangleMesh) -> Option<Vec<u32>> {
+    let shells = model.solids.get(solid)?.all_shells();
+    if shells.len() < 2 {
+        return None;
+    }
+    let mut shell_of_face: HashMap<u32, u32> = HashMap::new();
+    for (index, &shell_id) in shells.iter().enumerate() {
+        if let Some(shell) = model.shells.get(shell_id) {
+            for &face_id in &shell.faces {
+                shell_of_face.entry(face_id).or_insert(index as u32);
+            }
+        }
+    }
+    let mut body = vec![0u32; mesh.vertices.len()];
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        let Some(&index) = mesh.face_map.get(t).and_then(|f| shell_of_face.get(f)) else {
+            continue;
+        };
+        for &v in tri {
+            if let Some(slot) = body.get_mut(v as usize) {
+                *slot = index;
+            }
+        }
+    }
+    Some(body)
 }
 
 /// The shells of `solid` whose tessellation encloses signed volume of the wrong

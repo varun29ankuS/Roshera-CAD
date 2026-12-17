@@ -23,6 +23,13 @@
 //!   from the model by [`face_domain`], with point location by an exact
 //!   winding number; [`split`]: every edge curve and intersection branch cut
 //!   at the pool's vertices into pieces, overlapping pieces kept once.
+//! - [`boolean`] (phase P3c): the whole pipeline for operands whose faces
+//!   are all planes: each face split into regions by an arrangement
+//!   ([`arrange`]), each region classified ([`classify`]) and selected by
+//!   one table, the kept faces sewn into peer bodies ([`sew`]) and written
+//!   as one solid. Any other operand is refused with
+//!   [`GeneralBooleanError::NotPlanar`]; it is not yet called by
+//!   `boolean_operation`.
 //!
 //! The methods are ported from springrep (MIT OR Apache-2.0, Copyright (c)
 //! 2026 Springcraft, Inc.); each ported file names its source, and
@@ -32,7 +39,9 @@
 // boolean on purpose; phase P3 wires it into the pipeline and its first
 // production call site lands with that switch (spec, "Phases").
 
+pub(crate) mod arrange;
 pub mod cci;
+pub(crate) mod classify;
 pub mod csi;
 pub mod curve;
 pub(crate) mod domain;
@@ -43,25 +52,230 @@ pub(crate) mod jet;
 pub(crate) mod numeric;
 pub(crate) mod param;
 pub(crate) mod pcurve;
+pub(crate) mod planar;
 pub mod pool;
+pub(crate) mod sew;
 pub(crate) mod spline;
 pub mod split;
 pub mod ssi;
 pub mod surface;
 pub mod swept;
 pub mod tol;
+pub(crate) mod write;
 
 pub use cci::{curve_curve, CurveCurveHit, CurveCurveMeet, CurveOverlap};
 pub use csi::{curve_surface, CsiHit, CurveSurfaceMeet, HitKind};
 pub use curve::IntersectionCurve;
 pub use domain::{OnBoundary, Where};
-pub use error::{CsiError, DomainError, GeneralSsiError};
+pub use error::{CsiError, DomainError, GeneralBooleanError, GeneralSsiError};
 pub use pool::VertexPool;
 pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
 };
 pub use surface::{AnalyticSurface, Frame};
 pub use swept::SweptBranch;
+
+use crate::operations::{BooleanOp, BooleanOptions, OperationError};
+use crate::primitives::solid::SolidId;
+use crate::primitives::topology_builder::BRepModel;
+
+/// The boolean `op` of solids `a` and `b`, by the general pipeline, for
+/// operands whose faces are all planes. Its signature follows
+/// `boolean_operation`'s, so that phase P4's switch of the dispatch is one
+/// line: the result is a new solid, the operands are retired, and the
+/// operation is recorded as `boolean_operation` records it. The result
+/// follows the peer-body contract: bodies that touch along an edge or at a
+/// point are separate bodies, each with its own copy of the contact; voids
+/// alone are inner shells.
+///
+/// Refused, before anything is written, with a [`GeneralBooleanError`]: an
+/// operand face that is not a plane ([`GeneralBooleanError::NotPlanar`]), an
+/// empty result ([`GeneralBooleanError::EmptyResult`], as
+/// `boolean_operation`'s `OperationError::EmptyResult`), and every case the
+/// pipeline cannot decide.
+// gate: allow-ungated because its consumers are the P3c tests and the
+// brep-conformance suite adapter, until phase P4 switches the dispatch.
+#[doc(hidden)]
+pub fn boolean(
+    model: &mut BRepModel,
+    a: SolidId,
+    b: SolidId,
+    op: BooleanOp,
+    options: BooleanOptions,
+) -> Result<SolidId, GeneralBooleanError> {
+    let refused = |e: OperationError| match e {
+        OperationError::EmptyResult => GeneralBooleanError::EmptyResult,
+        other => GeneralBooleanError::Operation(other.to_string()),
+    };
+    if options.common.validate_before {
+        crate::operations::lifecycle::validate_can_apply(
+            model,
+            crate::operations::lifecycle::OpSpec::Boolean {
+                solid_a: a,
+                solid_b: b,
+            },
+        )
+        .map_err(refused)?;
+    }
+    let conflicts = crate::gdt::edit::datum_letter_conflicts(model, a, b);
+    if !conflicts.is_empty() {
+        return Err(GeneralBooleanError::Operation(format!(
+            "both operands designate datum {}: delete or re-letter one first",
+            conflicts.join(", ")
+        )));
+    }
+    let sewn = {
+        let work = planar::Work::new(model, a, b)?;
+        let (selected, _) = work.select(op)?;
+        if options.refuse_disjoint_difference
+            && op == BooleanOp::Difference
+            && !work.touches()
+            && selected.faces.iter().all(|f| f.from.0 == 0)
+        {
+            return Err(GeneralBooleanError::DisjointDifference);
+        }
+        if selected.faces.is_empty() {
+            return Err(GeneralBooleanError::EmptyResult);
+        }
+        sew::sew(selected)?
+    };
+    crate::operations::lifecycle::with_rollback(model, |model| {
+        let id = write::write_solid(model, &sewn)?;
+        write::finish(model, a, b, op, id)?;
+        Ok(id)
+    })
+    .map_err(refused)
+}
+
+/// The P3c arrangement as its tests reach it.
+// gate: allow-ungated because its only consumers are the P3c tests.
+#[doc(hidden)]
+pub mod probe_arrange {
+    use super::arrange::{self, Half};
+    use super::planar::{Class, Work};
+    use super::GeneralBooleanError;
+    use crate::math::Vector2;
+    use crate::operations::BooleanOp;
+    use crate::primitives::solid::SolidId;
+    use crate::primitives::topology_builder::BRepModel;
+
+    /// How one operand face was split and classified.
+    #[derive(Clone, Debug)]
+    pub struct FaceReport {
+        /// 0 for the first operand, 1 for the second.
+        pub side: usize,
+        /// The face.
+        pub face: u32,
+        /// The face's own area.
+        pub area: f64,
+        /// Each region's loops as polygons in the face's plane, seen from
+        /// outside, outer first.
+        pub regions: Vec<Vec<Vec<(f64, f64)>>>,
+        /// Each region's loops as `(piece, from vertex, to vertex)`.
+        pub halves: Vec<Vec<Vec<(usize, usize, usize)>>>,
+        /// The face's boundary pieces.
+        pub boundary: Vec<usize>,
+        /// The face's cuts.
+        pub cuts: Vec<usize>,
+        /// Each region's class: "in", "out", "on-same" or "on-opposite".
+        pub classes: Vec<&'static str>,
+    }
+
+    /// Every face of `a` and `b` as the pipeline splits and classifies it
+    /// for `op`.
+    pub fn face_reports(
+        model: &BRepModel,
+        a: SolidId,
+        b: SolidId,
+        op: BooleanOp,
+    ) -> Result<Vec<FaceReport>, GeneralBooleanError> {
+        let work = Work::new(model, a, b)?;
+        let (_, accounts) = work.select(op)?;
+        Ok(accounts
+            .into_iter()
+            .map(|s| FaceReport {
+                side: s.side,
+                face: s.face,
+                area: s.area,
+                regions: s
+                    .regions
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|l| l.iter().map(|p| (p.x, p.y)).collect())
+                            .collect()
+                    })
+                    .collect(),
+                halves: s.halves,
+                boundary: s.boundary,
+                cuts: s.cuts,
+                classes: s
+                    .classes
+                    .iter()
+                    .map(|c| match c {
+                        Class::In => "in",
+                        Class::Out => "out",
+                        Class::On { same: true } => "on-same",
+                        Class::On { same: false } => "on-opposite",
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// The regions of a plane polygon with vertices `points`, boundary loops
+    /// `boundary` (vertex indices, the region on their left; each side of a
+    /// loop is its own piece) and cuts `cuts` (vertex pairs): each region's
+    /// loops as vertex indices, outer first.
+    pub fn arrange_polygon(
+        points: &[(f64, f64)],
+        boundary: &[Vec<usize>],
+        cuts: &[(usize, usize)],
+    ) -> Result<Vec<Vec<Vec<usize>>>, &'static str> {
+        let mut piece = 0;
+        let mut loops = Vec::new();
+        for lp in boundary {
+            let n = lp.len();
+            let mut hs = Vec::with_capacity(n);
+            for i in 0..n {
+                hs.push(Half {
+                    piece,
+                    from: lp[i],
+                    to: lp[(i + 1) % n],
+                });
+                piece += 1;
+            }
+            loops.push(hs);
+        }
+        let cuts: Vec<Half> = cuts
+            .iter()
+            .map(|&(a, b)| {
+                piece += 1;
+                Half {
+                    piece,
+                    from: a,
+                    to: b,
+                }
+            })
+            .collect();
+        let at = |v: usize| {
+            points
+                .get(v)
+                .map_or(Vector2::new(f64::NAN, f64::NAN), |&(x, y)| {
+                    Vector2::new(x, y)
+                })
+        };
+        let regions = arrange::split(&at, loops, cuts).map_err(|e| e.what())?;
+        Ok(regions
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|l| l.into_iter().map(|h| h.from).collect())
+                    .collect()
+            })
+            .collect())
+    }
+}
 
 /// The face domain of phase P3b as its tests reach it: the domain of a face
 /// of the model, with the questions the tests ask of it. An integration test

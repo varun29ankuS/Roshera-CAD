@@ -155,3 +155,69 @@ pub enum DomainError {
     #[error("face domain: the loops do not bound the face ({0})")]
     Unbounded(&'static str),
 }
+
+/// Why the general boolean refused. Every refusal is returned before
+/// anything is written to the model.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum GeneralBooleanError {
+    /// A face of an operand is not a plane: phase P3c handles planar
+    /// operands only (curved faces are phase P3d).
+    #[error("general boolean: face {face} of solid {solid} is not a plane")]
+    NotPlanar {
+        /// The operand.
+        solid: u32,
+        /// The face.
+        face: u32,
+    },
+    /// An edge of a planar operand is not a straight line.
+    #[error("general boolean: edge {edge} of a planar operand is not a line")]
+    NotLine {
+        /// The edge.
+        edge: u32,
+    },
+    /// The model has no such solid, or an entity the solid names is missing.
+    #[error("general boolean: the model has no {0}")]
+    Missing(&'static str),
+    /// A face could not be read as a domain on its surface.
+    #[error("general boolean: {0}")]
+    Domain(DomainError),
+    /// A curve meeting or the vertex pool refused.
+    #[error("general boolean: {0}")]
+    Curve(CsiError),
+    /// A face's pieces could not be traced into regions.
+    #[error("general boolean: face split: {0}")]
+    Arrangement(&'static str),
+    /// No ray from a region told whether it lies inside the other solid.
+    #[error("general boolean: could not tell whether a piece of face {face} lies inside the other solid")]
+    Undecided {
+        /// The operand face the piece was cut from.
+        face: u32,
+    },
+    /// The kept faces do not close into bodies.
+    #[error("general boolean: the result does not sew: {0}")]
+    Sew(String),
+    /// The result is the empty solid, as `boolean_operation` reports with
+    /// `OperationError::EmptyResult`.
+    #[error("general boolean: the result is the empty solid")]
+    EmptyResult,
+    /// `A ∖ B` where the tool never touches the target, refused because the
+    /// caller asked (`BooleanOptions::refuse_disjoint_difference`), as
+    /// `boolean_operation`'s `OperationError::DisjointDifference`.
+    #[error("general boolean: the tool never touches the target")]
+    DisjointDifference,
+    /// A pre-flight check or a write to the model refused.
+    #[error("general boolean: {0}")]
+    Operation(String),
+}
+
+impl From<DomainError> for GeneralBooleanError {
+    fn from(e: DomainError) -> Self {
+        GeneralBooleanError::Domain(e)
+    }
+}
+
+impl From<CsiError> for GeneralBooleanError {
+    fn from(e: CsiError) -> Self {
+        GeneralBooleanError::Curve(e)
+    }
+}
