@@ -2,9 +2,20 @@
 //! peer-body contract: the first body in `outer_shell`, every other body in
 //! `peer_shells`, the voids alone in `inner_shells`. Every vertex and edge
 //! copy is a new entity (vertices are added unchecked, never found by
-//! position, so two bodies' copies of a contact stay apart); every face is
-//! a new plane whose normal is the face's outward normal, with its loops
-//! keeping the material on their left.
+//! position, so two bodies' copies of a contact stay apart).
+//!
+//! - An edge is written in the closed form of its curve: a `Line` between
+//!   its vertices, a `Circle` starting at its first vertex over the part of
+//!   its period the edge runs (the whole of it where both ends are one
+//!   vertex), or an `Ellipse` over the angles the edge runs.
+//! - A planar face is a new plane whose normal is the face's outward
+//!   normal. A curved face takes a copy of its operand face's surface, its
+//!   orientation the operand face's, reversed where the face was turned
+//!   inside out; its recorded interior point says which side of its loops
+//!   it is (`cap_apex_hint`), which a sphere's loops alone cannot. A face
+//!   with no loop is a whole closed surface, written as the kernel writes a
+//!   whole sphere: one empty outer loop over the surface's own domain.
+//! - Every loop keeps the material on its left seen from outside.
 //!
 //! After the solid is built, the operation's bookkeeping follows
 //! `boolean_operation` step for step, so that phase P4's switch of the
@@ -16,20 +27,70 @@
 // by the sewn plan's own lengths, built together in `sew`.
 #![allow(clippy::indexing_slicing)]
 
-use super::sew::Sewn;
+use std::f64::consts::TAU;
+
+use super::piece::PieceCurve;
+use super::sew::{FaceSurface, Sewn, SewnEdge};
 use crate::math::Point3;
 use crate::operations::{BooleanOp, OperationError, OperationResult};
-use crate::primitives::curve::{Line, ParameterRange};
+use crate::primitives::curve::{Circle, Curve, Ellipse, Line, ParameterRange};
 use crate::primitives::edge::{Edge, EdgeOrientation};
 use crate::primitives::face::{Face, FaceOrientation};
 use crate::primitives::r#loop::{Loop, LoopType};
 use crate::primitives::shell::{Shell, ShellType};
 use crate::primitives::solid::{Solid, SolidId};
-use crate::primitives::surface::Plane;
+use crate::primitives::surface::{Plane, Sphere, Surface};
 use crate::primitives::topology_builder::BRepModel;
 
 fn bad(what: &str) -> OperationError {
     OperationError::InvalidBRep(format!("general boolean: {what}"))
+}
+
+/// An edge copy's curve and the parameter range it runs over, from its
+/// first vertex to its last.
+fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve>, f64, f64)> {
+    let (pa, pb) = (points[e.a], points[e.b]);
+    match e.curve {
+        PieceCurve::Line => Ok((Box::new(Line::new(pa, pb)), 0.0, 1.0)),
+        PieceCurve::Circle {
+            centre,
+            normal,
+            radius,
+        } => {
+            let circle = Circle::new_starting_at(centre, normal, radius, pa)
+                .map_err(|_| bad("an edge's circle is degenerate"))?;
+            // The part of the turn from the first vertex to the last,
+            // counter-clockwise about the normal; a whole turn where they
+            // are one vertex.
+            let frac = if e.a == e.b {
+                1.0
+            } else {
+                let x = pa - centre;
+                let y = normal.cross(&x);
+                let d = pb - centre;
+                let turn = d.dot(&y).atan2(d.dot(&x)).rem_euclid(TAU);
+                if !(turn > 0.0) {
+                    return Err(bad("an arc's ends are one point"));
+                }
+                turn / TAU
+            };
+            Ok((Box::new(circle), 0.0, frac))
+        }
+        PieceCurve::Ellipse {
+            centre,
+            major_axis,
+            minor_axis,
+            major,
+            minor,
+            t0,
+            t1,
+        } => {
+            let mut ellipse = Ellipse::new(centre, major_axis, minor_axis, major, minor)
+                .map_err(|_| bad("an edge's ellipse is degenerate"))?;
+            ellipse.range = ParameterRange::new(t0, t1);
+            Ok((Box::new(ellipse), t0, t1))
+        }
+    }
 }
 
 /// The sewn bodies as one new solid.
@@ -40,28 +101,55 @@ pub(crate) fn write_solid(model: &mut BRepModel, sewn: &Sewn) -> OperationResult
         .map(|p: &Point3| model.vertices.add_unchecked(p.x, p.y, p.z))
         .collect();
     let mut edges = Vec::with_capacity(sewn.edges.len());
-    for &(a, b) in &sewn.edges {
-        let (Some(&va), Some(&vb)) = (vertices.get(a), vertices.get(b)) else {
+    for e in &sewn.edges {
+        let (Some(&va), Some(&vb)) = (vertices.get(e.a), vertices.get(e.b)) else {
             return Err(bad("an edge copy has no vertex copy"));
         };
-        let curve = model
-            .curves
-            .add(Box::new(Line::new(sewn.points[a], sewn.points[b])));
+        let (curve, t0, t1) = edge_curve(e, &sewn.points)?;
+        let curve = model.curves.add(curve);
         edges.push(model.edges.add(Edge::new(
             0,
             va,
             vb,
             curve,
             EdgeOrientation::Forward,
-            ParameterRange::new(0.0, 1.0),
+            ParameterRange::new(t0, t1),
         )));
     }
     let mut faces = Vec::with_capacity(sewn.faces.len());
     for f in &sewn.faces {
-        let plane = Plane::from_point_normal(f.origin, f.normal)
-            .map_err(|_| bad("a face's plane is degenerate"))?;
-        let surface = model.surfaces.add(Box::new(plane));
-        let mut loop_ids = Vec::with_capacity(f.loops.len());
+        let (surface, orientation, whole) = match f.surface {
+            FaceSurface::Plane { origin, normal } => {
+                let plane = Plane::from_point_normal(origin, normal)
+                    .map_err(|_| bad("a face's plane is degenerate"))?;
+                (
+                    model.surfaces.add(Box::new(plane)),
+                    FaceOrientation::Forward,
+                    None,
+                )
+            }
+            FaceSurface::Copy { from, flipped } => {
+                let face = model
+                    .faces
+                    .get(from)
+                    .ok_or_else(|| bad("an operand face is gone"))?;
+                let orientation = match (face.orientation.is_forward(), flipped) {
+                    (true, false) | (false, true) => FaceOrientation::Forward,
+                    _ => FaceOrientation::Backward,
+                };
+                let kernel = model
+                    .surfaces
+                    .get(face.surface_id)
+                    .ok_or_else(|| bad("an operand face's surface is gone"))?;
+                let whole = kernel
+                    .as_any()
+                    .downcast_ref::<Sphere>()
+                    .map(|s| s.parameter_bounds());
+                let copy = kernel.clone_box();
+                (model.surfaces.add(copy), orientation, whole)
+            }
+        };
+        let mut loop_ids = Vec::with_capacity(f.loops.len().max(1));
         for (li, l) in f.loops.iter().enumerate() {
             let kind = if li == 0 {
                 LoopType::Outer
@@ -77,16 +165,30 @@ pub(crate) fn write_solid(model: &mut BRepModel, sewn: &Sewn) -> OperationResult
             }
             loop_ids.push(model.loops.add(lp));
         }
+        if loop_ids.is_empty() {
+            // A whole closed surface: one empty outer loop, as the kernel
+            // writes a whole sphere.
+            if whole.is_none() {
+                return Err(bad("a face has no loop and is not a whole sphere"));
+            }
+            loop_ids.push(model.loops.add(Loop::new(0, LoopType::Outer)));
+        }
         let Some((&outer, inner)) = loop_ids.split_first() else {
             return Err(bad("a face has no loop"));
         };
-        let id = model
-            .faces
-            .add(Face::new(0, surface, outer, FaceOrientation::Forward));
+        let id = model.faces.add(Face::new(0, surface, outer, orientation));
         if let Some(face) = model.faces.get_mut(id) {
             for &l in inner {
                 face.add_inner_loop(l);
             }
+            if f.loops.is_empty() {
+                if let Some(((u0, u1), (v0, v1))) = whole {
+                    face.set_uv_bounds(u0, u1, v0, v1);
+                }
+            }
+        }
+        if let Some(p) = f.inside {
+            model.cap_apex_hint.insert(id, p);
         }
         crate::tessellation::surface::measure_and_set_face_uv_bounds(model, id);
         faces.push(id);

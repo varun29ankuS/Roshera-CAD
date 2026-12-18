@@ -23,13 +23,17 @@
 //!   from the model by [`face_domain`], with point location by an exact
 //!   winding number; [`split`]: every edge curve and intersection branch cut
 //!   at the pool's vertices into pieces, overlapping pieces kept once.
-//! - [`boolean`] (phase P3c): the whole pipeline for operands whose faces
-//!   are all planes: each face split into regions by an arrangement
-//!   ([`arrange`]), each region classified ([`classify`]) and selected by
-//!   one table, the kept faces sewn into peer bodies ([`sew`]) and written
-//!   as one solid. Any other operand is refused with
-//!   [`GeneralBooleanError::NotPlanar`]; it is not yet called by
-//!   `boolean_operation`.
+//! - [`boolean`] (phases P3c, P3d1): the whole pipeline for operands whose
+//!   faces are planes, cylinders and spheres: each face split into regions
+//!   by an arrangement traced in the face's chart ([`arrange`], [`chart`]),
+//!   each region classified ([`classify`]) and selected by one table, the
+//!   kept faces sewn into peer bodies ([`sew`]) and written as one solid
+//!   ([`write`]). A plane is intersected against a plane, a cylinder or a
+//!   sphere; a face on a cone or a torus
+//!   ([`GeneralBooleanError::UnsupportedSurface`]), any other pair of faces
+//!   that come near each other ([`GeneralBooleanError::UnsupportedPair`])
+//!   and a tangent contact ([`GeneralBooleanError::UnsupportedContact`]) are
+//!   refused with a type. It is not yet called by `boolean_operation`.
 //!
 //! The methods are ported from springrep (MIT OR Apache-2.0, Copyright (c)
 //! 2026 Springcraft, Inc.); each ported file names its source, and
@@ -41,6 +45,7 @@
 
 pub(crate) mod arrange;
 pub mod cci;
+pub(crate) mod chart;
 pub(crate) mod classify;
 pub mod csi;
 pub mod curve;
@@ -52,6 +57,7 @@ pub(crate) mod jet;
 pub(crate) mod numeric;
 pub(crate) mod param;
 pub(crate) mod pcurve;
+pub(crate) mod piece;
 pub(crate) mod planar;
 pub mod pool;
 pub(crate) mod sew;
@@ -81,7 +87,7 @@ use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 
 /// The boolean `op` of solids `a` and `b`, by the general pipeline, for
-/// operands whose faces are all planes. Its signature follows
+/// operands whose faces are planes, cylinders and spheres. Its signature follows
 /// `boolean_operation`'s, so that phase P4's switch of the dispatch is one
 /// line: the result is a new solid, the operands are retired, and the
 /// operation is recorded as `boolean_operation` records it. The result
@@ -90,7 +96,10 @@ use crate::primitives::topology_builder::BRepModel;
 /// alone are inner shells.
 ///
 /// Refused, before anything is written, with a [`GeneralBooleanError`]: an
-/// operand face that is not a plane ([`GeneralBooleanError::NotPlanar`]), an
+/// operand face on a cone or a torus
+/// ([`GeneralBooleanError::UnsupportedSurface`]), two faces near each other
+/// on surfaces not intersected yet ([`GeneralBooleanError::UnsupportedPair`]),
+/// a tangent contact ([`GeneralBooleanError::UnsupportedContact`]), an
 /// empty result ([`GeneralBooleanError::EmptyResult`], as
 /// `boolean_operation`'s `OperationError::EmptyResult`), and every case the
 /// pipeline cannot decide.
@@ -130,7 +139,7 @@ pub fn boolean(
     // the model as it was.
     let mut refusal: Option<GeneralBooleanError> = None;
     let out = crate::operations::lifecycle::with_rollback(model, |model| {
-        let sewn = match sewn(model, a, b, op, &options) {
+        let (sewn, tangent) = match sewn(model, a, b, op, &options) {
             Ok(s) => s,
             Err(e) => {
                 refusal = Some(e);
@@ -142,6 +151,34 @@ pub fn boolean(
             }
         };
         let id = write::write_solid(model, &sewn)?;
+        // A tangent contact cuts nothing (`planar`), which is right where
+        // it lies inside both faces and leaves the result's faces and
+        // shells whole, and wrong where it does not: a void touching the
+        // skin along four lines comes back one shell, not the bodies they
+        // part. The built result says which, so it is certified here, as
+        // `boolean_operation` does after a tangential contact, and refused
+        // if it is not a solid. The flags are the solid's, not its display
+        // mesh's. Before `finish`, so a refusal records nothing.
+        if tangent {
+            let c = model.certify_solid(id);
+            let solid = c.brep_valid
+                && c.watertight
+                && c.manifold
+                && c.oriented
+                && c.shells_outward
+                && c.self_intersection_free
+                && c.topology.consistent.is_sound();
+            if !solid {
+                refusal = Some(GeneralBooleanError::UnsupportedContact(
+                    "a tangent contact leaves the result not a solid",
+                ));
+                return Err(OperationError::InvalidInput {
+                    parameter: "operands".into(),
+                    expected: "operands whose contact the general boolean takes".into(),
+                    received: "a tangent contact".into(),
+                });
+            }
+        }
         write::finish(model, a, b, op, id)?;
         Ok(id)
     });
@@ -153,14 +190,15 @@ pub fn boolean(
 }
 
 /// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result
-/// sewn into bodies, ready to write.
+/// sewn into bodies, ready to write, and whether a plane touches a cylinder
+/// or a sphere ([`planar::Work::tangent`]).
 fn sewn(
     model: &mut BRepModel,
     a: SolidId,
     b: SolidId,
     op: BooleanOp,
     options: &BooleanOptions,
-) -> Result<sew::Sewn, GeneralBooleanError> {
+) -> Result<(sew::Sewn, bool), GeneralBooleanError> {
     snap::snap_near_coincident(model, a, b)?;
     let model = &*model;
     let work = planar::Work::new(model, a, b)?;
@@ -175,7 +213,8 @@ fn sewn(
     if selected.faces.is_empty() {
         return Err(GeneralBooleanError::EmptyResult);
     }
-    sew::sew(selected)
+    let tangent = work.tangent();
+    Ok((sew::sew(selected)?, tangent))
 }
 
 /// The P3c arrangement as its tests reach it.
@@ -210,6 +249,8 @@ pub mod probe_arrange {
         pub cuts: Vec<usize>,
         /// Each region's class: "in", "out", "on-same" or "on-opposite".
         pub classes: Vec<&'static str>,
+        /// The middle of each piece the regions run along, by piece.
+        pub mids: Vec<(usize, [f64; 3])>,
     }
 
     /// Every face of `a` and `b` as the pipeline splits and classifies it
@@ -225,6 +266,15 @@ pub mod probe_arrange {
         Ok(accounts
             .into_iter()
             .map(|s| FaceReport {
+                mids: {
+                    let mut ps: Vec<usize> =
+                        s.halves.iter().flatten().flatten().map(|h| h.0).collect();
+                    ps.sort_unstable();
+                    ps.dedup();
+                    ps.into_iter()
+                        .filter_map(|p| work.piece_mid(p).map(|m| (p, [m.x, m.y, m.z])))
+                        .collect()
+                },
                 side: s.side,
                 face: s.face,
                 area: s.area,
@@ -273,6 +323,7 @@ pub mod probe_arrange {
                     piece,
                     from: lp[i],
                     to: lp[(i + 1) % n],
+                    fwd: true,
                 });
                 piece += 1;
             }
@@ -286,6 +337,7 @@ pub mod probe_arrange {
                     piece,
                     from: a,
                     to: b,
+                    fwd: true,
                 }
             })
             .collect();
@@ -305,6 +357,25 @@ pub mod probe_arrange {
                     .collect()
             })
             .collect())
+    }
+}
+
+/// The writer of phase P3d1 as its tests reach it: bodies assembled by hand,
+/// with curved faces and curved edges, written as the pipeline writes its
+/// result.
+// gate: allow-ungated because its only consumers are the P3d1 tests; the
+// pipeline writes through `write` itself.
+#[doc(hidden)]
+pub mod probe_write {
+    pub use super::piece::PieceCurve;
+    pub use super::sew::{FaceSurface, Sewn, SewnEdge, SewnFace};
+    use crate::operations::OperationResult;
+    use crate::primitives::solid::SolidId;
+    use crate::primitives::topology_builder::BRepModel;
+
+    /// `sewn` written into `model` as one new solid.
+    pub fn write(model: &mut BRepModel, sewn: &Sewn) -> OperationResult<SolidId> {
+        super::write::write_solid(model, sewn)
     }
 }
 

@@ -160,18 +160,38 @@ pub enum DomainError {
 /// anything is written to the model.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum GeneralBooleanError {
-    /// A face of an operand is not a plane: phase P3c handles planar
-    /// operands only (curved faces are phase P3d).
-    #[error("general boolean: face {face} of solid {solid} is not a plane")]
-    NotPlanar {
+    /// A face of an operand lies on a surface this phase does not take: a
+    /// cone or a torus (phases P3d2 to P3d4). Phase P3d1 takes planes,
+    /// cylinders and spheres.
+    #[error("general boolean: face {face} of solid {solid} is a {kind}, not taken yet")]
+    UnsupportedSurface {
         /// The operand.
         solid: u32,
         /// The face.
         face: u32,
+        /// The surface's kind.
+        kind: &'static str,
     },
-    /// An edge of a planar operand is not a straight line.
-    #[error("general boolean: edge {edge} of a planar operand is not a line")]
-    NotLine {
+    /// Two faces of different operands come near each other on surfaces
+    /// this phase does not intersect: it intersects a plane against a
+    /// plane, a cylinder or a sphere; every other pair (cylinder ×
+    /// cylinder, cylinder × sphere, sphere × sphere) is phases P3d2 to P3d4.
+    #[error("general boolean: a {a} face against a {b} face is not intersected yet")]
+    UnsupportedPair {
+        /// The first face's surface kind.
+        a: &'static str,
+        /// The second face's surface kind.
+        b: &'static str,
+    },
+    /// The operands touch in a way this phase does not resolve: a face
+    /// tangent to another at a point or along a curve, or a cut along a
+    /// cylinder's seam.
+    #[error("general boolean: {0}")]
+    UnsupportedContact(&'static str),
+    /// An edge's curve is not one this phase writes back: a line, a circle
+    /// or arc, or an ellipse or its arc.
+    #[error("general boolean: edge {edge}'s curve is not a line, circle or ellipse")]
+    UnsupportedCurve {
         /// The edge.
         edge: u32,
     },
@@ -184,6 +204,9 @@ pub enum GeneralBooleanError {
     /// A curve meeting or the vertex pool refused.
     #[error("general boolean: {0}")]
     Curve(CsiError),
+    /// A surface–surface intersection refused.
+    #[error("general boolean: {0}")]
+    Ssi(GeneralSsiError),
     /// A face's pieces could not be traced into regions.
     #[error("general boolean: face split: {0}")]
     Arrangement(&'static str),
@@ -213,6 +236,12 @@ pub enum GeneralBooleanError {
 impl From<DomainError> for GeneralBooleanError {
     fn from(e: DomainError) -> Self {
         GeneralBooleanError::Domain(e)
+    }
+}
+
+impl From<GeneralSsiError> for GeneralBooleanError {
+    fn from(e: GeneralSsiError) -> Self {
+        GeneralBooleanError::Ssi(e)
     }
 }
 

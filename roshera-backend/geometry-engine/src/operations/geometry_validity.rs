@@ -555,28 +555,127 @@ fn polygon_has_crossing(p2d: &[(f64, f64)]) -> bool {
 
 /// The pairs of non-adjacent edges of the closed polygon `p2d` (implicitly
 /// closed last→first) that properly cross, each edge named by its first
-/// point's index; at most `most` of them.
+/// point's index, in order of `(i, j)`; at most `most` of them. Where there
+/// are `most` or more, which `most` come back is not defined.
+///
+/// Two segments that properly cross have boxes that meet, so only pairs
+/// whose boxes share a cell of a grid are tested. A curved edge of a part
+/// metres across is followed to 1e-5 mm in up to 2^18 segments, and every
+/// pair of those was tested: 3.4e10 tests for one cap of a 37 m cylinder,
+/// which stalled every validation of it.
 fn polygon_crossings(p2d: &[(f64, f64)], most: usize) -> Vec<(usize, usize)> {
     let m = p2d.len();
+    let adjacent = |i: usize, j: usize| j == i + 1 || (i == 0 && j == m - 1);
+    let seg = |i: usize| (p2d[i], p2d[(i + 1) % m]);
     let mut found = Vec::new();
-    for i in 0..m {
-        let a1 = p2d[i];
-        let a2 = p2d[(i + 1) % m];
-        for j in (i + 1)..m {
-            // Skip adjacent edges (share a vertex), including the wrap pair.
-            if j == i + 1 || (i == 0 && j == m - 1) {
-                continue;
+    // Few segments: every pair.
+    const FEW: usize = 256;
+    let brute = |found: &mut Vec<(usize, usize)>| {
+        for i in 0..m {
+            let (a1, a2) = seg(i);
+            for j in (i + 1)..m {
+                // Skip adjacent edges (share a vertex), including the wrap pair.
+                if adjacent(i, j) {
+                    continue;
+                }
+                let (b1, b2) = seg(j);
+                if segments_properly_cross(a1, a2, b1, b2) {
+                    found.push((i, j));
+                    if found.len() >= most {
+                        return;
+                    }
+                }
             }
-            let b1 = p2d[j];
-            let b2 = p2d[(j + 1) % m];
-            if segments_properly_cross(a1, a2, b1, b2) {
-                found.push((i, j));
+        }
+    };
+    let (mut lo, mut hi) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    let mut length = 0.0;
+    for i in 0..m {
+        let (a, b) = seg(i);
+        lo = (lo.0.min(a.0), lo.1.min(a.1));
+        hi = (hi.0.max(a.0), hi.1.max(a.1));
+        length += (b.0 - a.0).hypot(b.1 - a.1);
+    }
+    let extent = (hi.0 - lo.0).max(hi.1 - lo.1);
+    // A cell twice the mean segment, and at most 1024 cells across.
+    let cell = (2.0 * length / m.max(1) as f64).max(extent / 1024.0);
+    if m <= FEW || !(cell.is_finite() && cell > 0.0) {
+        brute(&mut found);
+        return found;
+    }
+    let index = |x: f64, lo: f64| ((x - lo) / cell).floor() as i64;
+    // Each segment's cell range; a segment over more than `WIDE` cells is
+    // tested against every other segment instead.
+    const WIDE: i64 = 64;
+    let ranges: Vec<(i64, i64, i64, i64)> = (0..m)
+        .map(|i| {
+            let (a, b) = seg(i);
+            (
+                index(a.0.min(b.0), lo.0),
+                index(a.0.max(b.0), lo.0),
+                index(a.1.min(b.1), lo.1),
+                index(a.1.max(b.1), lo.1),
+            )
+        })
+        .collect();
+    let wide = |r: &(i64, i64, i64, i64)| (r.1 - r.0 + 1) * (r.3 - r.2 + 1) > WIDE;
+    let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut wides: Vec<usize> = Vec::new();
+    for (i, r) in ranges.iter().enumerate() {
+        if wide(r) {
+            wides.push(i);
+            continue;
+        }
+        for x in r.0..=r.1 {
+            for y in r.2..=r.3 {
+                cells.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+    let test = |i: usize, j: usize, found: &mut Vec<(usize, usize)>| {
+        let (i, j) = (i.min(j), i.max(j));
+        if i == j || adjacent(i, j) {
+            return;
+        }
+        let ((a1, a2), (b1, b2)) = (seg(i), seg(j));
+        if segments_properly_cross(a1, a2, b1, b2) {
+            found.push((i, j));
+        }
+    };
+    // A pair in a cell is tested in the one cell where both ranges start.
+    for (&(x, y), list) in &cells {
+        for (k, &i) in list.iter().enumerate() {
+            for &j in &list[k + 1..] {
+                let (ri, rj) = (ranges[i], ranges[j]);
+                if (ri.0.max(rj.0), ri.2.max(rj.2)) != (x, y) {
+                    continue;
+                }
+                test(i, j, &mut found);
                 if found.len() >= most {
+                    found.sort_unstable();
                     return found;
                 }
             }
         }
     }
+    for (k, &i) in wides.iter().enumerate() {
+        for j in 0..m {
+            // A wide pair once, from its first member.
+            if j == i || (wide(&ranges[j]) && wides[..k].contains(&j)) {
+                continue;
+            }
+            test(i, j, &mut found);
+            if found.len() >= most {
+                found.sort_unstable();
+                return found;
+            }
+        }
+    }
+    found.sort_unstable();
     found
 }
 
@@ -602,6 +701,59 @@ mod tests {
             (0.0, 2.0),
         ];
         assert!(!polygon_has_crossing(&l));
+    }
+
+    /// Every pair tested, as the scan did before the grid.
+    fn every_pair(p2d: &[(f64, f64)]) -> Vec<(usize, usize)> {
+        let m = p2d.len();
+        let mut out = Vec::new();
+        for i in 0..m {
+            for j in (i + 1)..m {
+                if j == i + 1 || (i == 0 && j == m - 1) {
+                    continue;
+                }
+                if segments_properly_cross(p2d[i], p2d[(i + 1) % m], p2d[j], p2d[(j + 1) % m]) {
+                    out.push((i, j));
+                }
+            }
+        }
+        out
+    }
+
+    /// The grid finds exactly the crossings every pair finds: on a circle of
+    /// 3000 segments (none), on the same circle with a long chord cut across
+    /// it (a wide segment), and on a curve that winds round three times with
+    /// a wobble (many crossings, all below the cap).
+    #[test]
+    fn grid_crossings_agree_with_every_pair() {
+        use std::f64::consts::TAU;
+        let circle: Vec<(f64, f64)> = (0..3000)
+            .map(|k| {
+                let t = TAU * k as f64 / 3000.0;
+                (37253.3 * t.cos(), 37253.3 * t.sin())
+            })
+            .collect();
+        assert_eq!(polygon_crossings(&circle, usize::MAX), every_pair(&circle));
+        assert!(polygon_crossings(&circle, 64).is_empty());
+        let mut cut = circle.clone();
+        cut.truncate(2000);
+        cut.push((0.0, 40000.0));
+        cut.push((-30000.0, -40000.0));
+        assert_eq!(polygon_crossings(&cut, usize::MAX), every_pair(&cut));
+        let wound: Vec<(f64, f64)> = (0..900)
+            .map(|k| {
+                let t = 3.0 * TAU * k as f64 / 900.0;
+                let r = 10.0 + 0.5 * (7.0 * t).sin() + 0.01 * k as f64;
+                (r * t.cos(), r * t.sin())
+            })
+            .collect();
+        let want = every_pair(&wound);
+        assert!(
+            !want.is_empty() && want.len() < 64,
+            "{} crossings",
+            want.len()
+        );
+        assert_eq!(polygon_crossings(&wound, 64), want);
     }
 
     #[test]

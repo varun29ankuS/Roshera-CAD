@@ -105,6 +105,11 @@ impl VertexPool {
         self.pool.get(i).copied()
     }
 
+    /// Every vertex's point, by index.
+    pub(crate) fn points(&self) -> &[Point3] {
+        &self.pool
+    }
+
     /// Vertex `i`'s tolerance.
     pub fn tolerance(&self, i: usize) -> Option<f64> {
         self.vtol.get(i).copied()

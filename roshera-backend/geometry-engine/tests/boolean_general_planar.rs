@@ -602,15 +602,17 @@ fn a_solid_with_itself() {
     }
 }
 
-/// A box with a cylinder is refused, and nothing is written to the model.
+/// A box with a cone (a surface phase P3d1 does not take; a box with a
+/// cylinder was refused here until P3d1 took cylinders) is refused, and
+/// nothing is written to the model.
 #[test]
 fn a_curved_operand_is_refused_and_nothing_is_written() {
     let mut m = BRepModel::new();
     let a = boxed(&mut m, &POSES[0], [0.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
     let c = solid_of(
         TopologyBuilder::new(&mut m)
-            .create_cylinder_3d(Point3::new(1.0, 1.0, -1.0), Vector3::Z, 0.5, 6.0)
-            .unwrap_or_else(|e| panic!("cylinder: {e:?}")),
+            .create_cone_3d(Point3::new(1.0, 1.0, -1.0), Vector3::Z, 0.5, 0.25, 6.0)
+            .unwrap_or_else(|e| panic!("cone: {e:?}")),
     );
     let before = (
         m.faces.len(),
@@ -621,8 +623,11 @@ fn a_curved_operand_is_refused_and_nothing_is_written() {
     for op in [Union, Inter, Diff] {
         let r = run(&mut m, a, c, op);
         assert!(
-            matches!(r, Err(GeneralBooleanError::NotPlanar { solid, .. }) if solid == c),
-            "{op:?}: want NotPlanar, got {r:?}"
+            matches!(
+                r,
+                Err(GeneralBooleanError::UnsupportedSurface { solid, kind: "cone", .. }) if solid == c
+            ),
+            "{op:?}: want UnsupportedSurface (cone), got {r:?}"
         );
     }
     let after = (

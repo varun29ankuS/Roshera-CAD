@@ -1,28 +1,34 @@
-//! Splitting a planar face by cuts: the face's boundary pieces and both
-//! directions of every cut form a planar graph, whose regions, traced with
-//! the face's material on the left, are the pieces of the face. Each region
-//! is an outer loop and the holes it holds, nested by area: a hole goes to
-//! the smallest region round it, so an island inside a hole and a hole
-//! inside that island each land in the right region.
+//! Splitting a face by cuts: the face's boundary pieces and both directions
+//! of every cut form a graph drawn in the face's chart ([`super::chart`]),
+//! whose regions, traced with the face's material on the left, are the
+//! pieces of the face. Each region is an outer loop and the holes it holds,
+//! nested by area: a hole goes to the smallest region round it, so an island
+//! inside a hole and a hole inside that island each land in the right
+//! region. On a closed surface's chart (a sphere's) the holes no region
+//! holds are the holes of the one unbounded region, which holds the chart's
+//! pole.
 //!
-//! On a plane every piece is a straight segment between two pool vertices,
-//! so a graph node is a pool vertex, a departure's direction is exact, and a
-//! loop's area is the shoelace sum. The turn rule keeps springrep's shape
-//! (the first departure clockwise from the arrival's way back), so phase P3d
-//! can order curved departures by their chords in the same place.
+//! A graph node is a pool vertex. A straight piece on a plane is the segment
+//! between its two vertices' images, so its departure is exact and a loop's
+//! area is the shoelace sum of its vertices, as in phase P3c. A curved piece
+//! is drawn by its image sampled along it ([`Geometry::image`]); it leaves a
+//! node in the direction of its chord to its point a short way along, and
+//! two pieces leaving along one tangent are ordered by their chords a little
+//! further along (springrep's bends). The turn rule keeps springrep's shape:
+//! the first departure clockwise from the arrival's way back.
 //!
 //! Ported from springrep `src/boolean/arrange.rs` (`split_sampled`,
 //! `node_ids`, `without_spikes`, `retraces`, `clockwise_turn`, the dead-end
-//! pruning, cycle tracing, area signs and hole hosting) and
-//! `src/boolean/domain.rs` (`polygon_area`, `scan_candidates`) (MIT OR
-//! Apache-2.0, Copyright (c) 2026 Springcraft, Inc.). See
-//! `geometry-engine/NOTICE`.
+//! pruning, cycle tracing, area signs, hole hosting, chords and bends at
+//! tangent departures) and `src/boolean/domain.rs` (`polygon_area`,
+//! `scan_candidates`) (MIT OR Apache-2.0, Copyright (c) 2026 Springcraft,
+//! Inc.). See `geometry-engine/NOTICE`.
 //!
-//! Left out, for curved faces (phase P3d): parameter-plane images, the
-//! sampler, `swept_area`, chords and bends at tangent departures, seams and
-//! the nodes a vertex has at several images. Slits (contacts that end inside
-//! a face) are not kept: each touching body keeps its own copy of a contact,
-//! so a cut with a dead end bounds nothing here and is pruned.
+//! Left out: springrep's parameter-plane images with seams and the nodes a
+//! vertex has at several images (the charts here have no seam), its sampler
+//! and `swept_area`. Slits (contacts that end inside a face) are not kept:
+//! each touching body keeps its own copy of a contact, so a cut with a dead
+//! end bounds nothing here and is pruned.
 
 // Reason: half-edges, nodes and cycles are indexed by positions bounded by
 // their own lengths, built together in `split`.
@@ -42,6 +48,10 @@ pub(crate) struct Half {
     pub from: usize,
     /// The pool vertex it reaches.
     pub to: usize,
+    /// Whether it runs along the piece's parameter: the only way to tell
+    /// the two directions of a piece that starts and ends at one vertex (a
+    /// whole circle).
+    pub fwd: bool,
 }
 
 impl Half {
@@ -51,12 +61,39 @@ impl Half {
             piece: self.piece,
             from: self.to,
             to: self.from,
+            fwd: !self.fwd,
         }
     }
 }
 
-/// A region of a face: its loops, the outer one first.
+/// A region of a face: its loops, the outer one first; in the unbounded
+/// region of a closed surface's chart, holes only.
 pub(crate) type Region = Vec<Vec<Half>>;
+
+/// How a face's chart draws its half-edges.
+pub(crate) trait Geometry {
+    /// The half's image from its start to its end, both included.
+    fn image(&self, h: &Half) -> Vec<Vector2>;
+    /// The angle the half leaves its start at, and the angle of its chord a
+    /// little further along, which orders two that leave along one tangent.
+    fn leave(&self, h: &Half) -> (f64, f64);
+}
+
+/// Straight pieces between vertices whose images `at` gives: phase P3c's
+/// planar faces.
+pub(crate) struct Straight<'a>(pub &'a dyn Fn(usize) -> Vector2);
+
+impl Geometry for Straight<'_> {
+    fn image(&self, h: &Half) -> Vec<Vector2> {
+        vec![(self.0)(h.from), (self.0)(h.to)]
+    }
+
+    fn leave(&self, h: &Half) -> (f64, f64) {
+        let (p, q) = ((self.0)(h.from), (self.0)(h.to));
+        let a = direction_angle(Vector2::new(q.x - p.x, q.y - p.y)).unwrap_or(0.0);
+        (a, a)
+    }
+}
 
 /// Why a face's graph could not be traced into regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +127,7 @@ pub(crate) fn wrap_angle(a: f64) -> f64 {
 }
 
 /// The direction of `d` as an angle in `[0, 2π)`, `None` for a zero vector.
-fn direction_angle(d: Vector2) -> Option<f64> {
+pub(crate) fn direction_angle(d: Vector2) -> Option<f64> {
     (d.x != 0.0 || d.y != 0.0).then(|| wrap_angle(d.y.atan2(d.x)))
 }
 
@@ -158,17 +195,24 @@ pub(crate) fn segment_distance(q: Vector2, a: Vector2, b: Vector2) -> f64 {
 /// loops' vertex heights (springrep's `scan_candidates`), the one farthest
 /// from every loop. `None` where no scan line finds an inside stretch.
 pub(crate) fn interior_point(loops: &[Vec<Vector2>]) -> Option<(Vector2, f64)> {
+    interior_points(loops).into_iter().next()
+}
+
+/// Every candidate [`interior_point`] weighs, farthest from the loops first
+/// (of two as far, the one met first), for a caller whose first choice
+/// proves ambiguous.
+pub(crate) fn interior_points(loops: &[Vec<Vector2>]) -> Vec<(Vector2, f64)> {
     let mut ys: Vec<f64> = loops.iter().flatten().map(|p| p.y).collect();
     ys.sort_by(f64::total_cmp);
     ys.dedup();
     if ys.len() < 2 {
-        return None;
+        return Vec::new();
     }
     // At most this many scan lines, spread over the heights.
     const LINES: usize = 48;
     let gaps = ys.len() - 1;
     let step = gaps.div_ceil(LINES).max(1);
-    let mut best: Option<(Vector2, f64)> = None;
+    let mut found: Vec<(Vector2, f64)> = Vec::new();
     let clearance = |q: Vector2| -> f64 {
         let mut d = f64::INFINITY;
         for lp in loops {
@@ -201,18 +245,83 @@ pub(crate) fn interior_point(loops: &[Vec<Vector2>]) -> Option<(Vector2, f64)> {
         for pair in xs.chunks_exact(2) {
             let q = Vector2::new(0.5 * (pair[0] + pair[1]), y);
             let c = clearance(q);
-            if c > 0.0 && best.is_none_or(|(_, bc)| c > bc) {
-                best = Some((q, c));
+            if c > 0.0 {
+                found.push((q, c));
             }
         }
     }
-    best
+    // Stable: of candidates as far from the loops, the one met first.
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found
+}
+
+/// More points inside the region whose loops are `loops` than
+/// [`interior_points`] finds where the loops have few distinct heights (a
+/// rectangle has one scan line): on seven lines spread evenly over its
+/// heights, the points a third, half and two thirds along each inside
+/// stretch, farthest from the loops first.
+pub(crate) fn spread_points(loops: &[Vec<Vector2>]) -> Vec<(Vector2, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in loops.iter().flatten() {
+        lo = lo.min(p.y);
+        hi = hi.max(p.y);
+    }
+    if !(hi > lo) {
+        return Vec::new();
+    }
+    let clearance = |q: Vector2| -> f64 {
+        let mut d = f64::INFINITY;
+        for lp in loops {
+            let n = lp.len();
+            for i in 0..n {
+                d = d.min(segment_distance(q, lp[i], lp[(i + 1) % n]));
+            }
+        }
+        d
+    };
+    let mut found: Vec<(Vector2, f64)> = Vec::new();
+    for k in 1..8 {
+        let y = lo + (hi - lo) * k as f64 / 8.0;
+        let mut xs: Vec<f64> = Vec::new();
+        for lp in loops {
+            let n = lp.len();
+            for i in 0..n {
+                let (a, b) = (lp[i], lp[(i + 1) % n]);
+                if (a.y > y) != (b.y > y) {
+                    xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.chunks_exact(2) {
+            for f in [1.0 / 3.0, 0.5, 2.0 / 3.0] {
+                let q = Vector2::new(pair[0] + (pair[1] - pair[0]) * f, y);
+                let c = clearance(q);
+                if c > 0.0 {
+                    found.push((q, c));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found
+}
+
+/// A loop's image as one closed polygon: each half's image less its end,
+/// which the next half starts at.
+pub(crate) fn loop_polygon(geo: &dyn Geometry, lp: &[Half]) -> Vec<Vector2> {
+    let mut out = Vec::new();
+    for h in lp {
+        let im = geo.image(h);
+        out.extend_from_slice(&im[..im.len().saturating_sub(1)]);
+    }
+    out
 }
 
 /// `lp` without spikes: half-edges that run out along a piece and straight
 /// back (springrep's `without_spikes`, a boundary tangent to itself).
 fn without_spikes(lp: Vec<Half>) -> Vec<Half> {
-    let spike = |a: &Half, b: &Half| a.piece == b.piece && a.from == b.to && a.to == b.from;
+    let spike = |a: &Half, b: &Half| *b == a.reversed() && a.from != a.to;
     let mut out: Vec<Half> = Vec::with_capacity(lp.len());
     for h in lp {
         if out.last().is_some_and(|l| spike(l, &h)) {
@@ -230,22 +339,40 @@ fn without_spikes(lp: Vec<Half>) -> Vec<Half> {
 
 /// The regions of a face whose boundary loops are `boundary` (each a closed
 /// chain of half-edges keeping the material on its left) cut by `cuts` (each
-/// given in one direction), in the face's plane seen from outside: `at`
-/// gives each pool vertex's place there. Each region is its loops, outer
-/// first. A cut that ends where nothing else does bounds nothing and is
-/// dropped.
+/// given in one direction), straight pieces between the images `at` gives in
+/// the face's plane seen from outside. Each region is its loops, outer first.
+/// A cut that ends where nothing else does bounds nothing and is dropped.
 pub(crate) fn split(
     at: &dyn Fn(usize) -> Vector2,
     boundary: Vec<Vec<Half>>,
     cuts: Vec<Half>,
 ) -> Result<Vec<Region>, ArrangeError> {
+    split_on(&Straight(at), boundary, cuts, false).map(|(r, _)| r)
+}
+
+/// [`split`] in a chart drawn by `geo`. With `unbounded` (the chart of a
+/// closed surface whose face holds the chart's pole) the holes no region
+/// holds are the holes of one more region, the unbounded one, whose index
+/// comes back with the regions; a face with no boundary and no cut is that
+/// region alone, with no loop.
+pub(crate) fn split_on(
+    geo: &dyn Geometry,
+    boundary: Vec<Vec<Half>>,
+    cuts: Vec<Half>,
+    unbounded: bool,
+) -> Result<(Vec<Region>, Option<usize>), ArrangeError> {
     let boundary: Vec<Vec<Half>> = boundary
         .into_iter()
         .map(without_spikes)
         .filter(|lp| !lp.is_empty())
         .collect();
     if cuts.is_empty() {
-        return trace(at, boundary.into_iter().flatten().collect(), Vec::new());
+        return trace_on(
+            geo,
+            boundary.into_iter().flatten().collect(),
+            Vec::new(),
+            unbounded,
+        );
     }
     let mut hs: Vec<Half> = Vec::new();
     let mut twin: Vec<Option<usize>> = Vec::new();
@@ -260,17 +387,23 @@ pub(crate) fn split(
         twin.push(Some(i + 1));
         twin.push(Some(i));
     }
-    trace(at, hs, twin)
+    trace_on(geo, hs, twin, unbounded)
 }
 
+/// Two departure angles closer than this are one tangent, ordered by their
+/// chords further along.
+const TIE: f64 = 1e-9;
+
 /// The cycles of the half-edges `hs` (`twin` pairs a cut's two directions;
-/// empty where there are no cuts), traced with the material on the left,
-/// gathered into regions.
-pub(crate) fn trace(
-    at: &dyn Fn(usize) -> Vector2,
+/// empty where there are no cuts), traced with the material on the left in
+/// a chart drawn by `geo`, gathered into regions, with the unbounded region
+/// of [`split_on`].
+pub(crate) fn trace_on(
+    geo: &dyn Geometry,
     hs: Vec<Half>,
     twin: Vec<Option<usize>>,
-) -> Result<Vec<Region>, ArrangeError> {
+    unbounded: bool,
+) -> Result<(Vec<Region>, Option<usize>), ArrangeError> {
     let twin_of = |h: usize| twin.get(h).copied().flatten();
     // Nodes: one per pool vertex.
     let mut node_of: HashMap<usize, usize> = HashMap::new();
@@ -312,18 +445,13 @@ pub(crate) fn trace(
             out_of[start[h]].push(h);
         }
     }
-    let angle = |a: usize, b: usize| -> f64 {
-        let (p, q) = (at(a), at(b));
-        direction_angle(Vector2::new(q.x - p.x, q.y - p.y)).unwrap_or(0.0)
-    };
+    let leaves: Vec<(f64, f64)> = hs.iter().map(|h| geo.leave(h)).collect();
+    let backs: Vec<f64> = hs.iter().map(|h| geo.leave(&h.reversed()).0).collect();
     let next = |h: usize| -> Option<usize> {
         let outs = &out_of[end[h]];
         // A boundary turns straight back along the piece it came by only at
         // a dead end.
-        let back = |o: usize| {
-            Some(o) == twin_of(h)
-                || (hs[o].piece == hs[h].piece && start[o] == end[h] && end[o] == start[h])
-        };
+        let back = |o: usize| Some(o) == twin_of(h) || hs[o] == hs[h].reversed() || o == h;
         let others: Vec<usize> = outs.iter().copied().filter(|&o| !back(o)).collect();
         let pool = if others.is_empty() {
             outs.clone()
@@ -333,11 +461,16 @@ pub(crate) fn trace(
         if let [only] = pool[..] {
             return Some(only);
         }
-        let way_back = angle(hs[h].to, hs[h].from);
+        let way_back = backs[h];
         pool.into_iter().min_by(|&a, &b| {
-            let ka = clockwise_turn(way_back, angle(hs[a].from, hs[a].to));
-            let kb = clockwise_turn(way_back, angle(hs[b].from, hs[b].to));
-            ka.total_cmp(&kb).then(a.cmp(&b))
+            let ka = clockwise_turn(way_back, leaves[a].0);
+            let kb = clockwise_turn(way_back, leaves[b].0);
+            if (ka - kb).abs() > TIE {
+                return ka.total_cmp(&kb);
+            }
+            let la = clockwise_turn(way_back, leaves[a].1);
+            let lb = clockwise_turn(way_back, leaves[b].1);
+            la.total_cmp(&lb).then(ka.total_cmp(&kb)).then(a.cmp(&b))
         })
     };
     let mut seen = vec![false; hs.len()];
@@ -361,19 +494,27 @@ pub(crate) fn trace(
         }
         cycles.push(cyc);
     }
-    let polygon = |cyc: &[usize]| -> Vec<Vector2> { cyc.iter().map(|&h| at(hs[h].from)).collect() };
-    let areas: Vec<f64> = cycles.iter().map(|c| polygon_area(&polygon(c))).collect();
-    let outers: Vec<usize> = (0..cycles.len()).filter(|&i| areas[i] > 0.0).collect();
     let halves = |cyc: &[usize]| -> Vec<Half> { cyc.iter().map(|&h| hs[h]).collect() };
+    let polygons: Vec<Vec<Vector2>> = cycles
+        .iter()
+        .map(|c| loop_polygon(geo, &halves(c)))
+        .collect();
+    let areas: Vec<f64> = polygons.iter().map(|p| polygon_area(p)).collect();
+    let outers: Vec<usize> = (0..cycles.len()).filter(|&i| areas[i] > 0.0).collect();
     let mut regions: Vec<Region> = outers.iter().map(|&i| vec![halves(&cycles[i])]).collect();
-    let outer_polygons: Vec<Vec<Vector2>> = outers.iter().map(|&i| polygon(&cycles[i])).collect();
+    let mut open: Option<usize> = None;
     for (i, cyc) in cycles.iter().enumerate() {
         if areas[i] > 0.0 {
             continue;
         }
         let first = hs[cyc[0]];
-        let (a, b) = (at(first.from), at(first.to));
-        let probe = Vector2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let im = geo.image(&first);
+        let probe = if im.len() == 2 {
+            let (a, b) = (im[0], im[1]);
+            Vector2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+        } else {
+            im[im.len() / 2]
+        };
         let pieces_of = |c: &[usize]| -> Vec<usize> { c.iter().map(|&h| hs[h].piece).collect() };
         let mine = pieces_of(cyc);
         // A region on the other side of any of the hole's pieces cannot
@@ -384,19 +525,39 @@ pub(crate) fn trace(
                     .iter()
                     .any(|p| mine.contains(p))
             })
-            .filter(|&k| inside_polygon(&outer_polygons[k], probe))
+            .filter(|&k| inside_polygon(&polygons[outers[k]], probe))
             .min_by(|&a, &b| areas[outers[a]].total_cmp(&areas[outers[b]]));
-        match host {
-            Some(k) => regions[k].push(halves(cyc)),
-            None => return Err(ArrangeError::Unhosted),
+        match (host, unbounded) {
+            (Some(k), _) => regions[k].push(halves(cyc)),
+            (None, true) => {
+                let k = *open.get_or_insert_with(|| {
+                    regions.push(Vec::new());
+                    regions.len() - 1
+                });
+                regions[k].push(halves(cyc));
+            }
+            (None, false) => return Err(ArrangeError::Unhosted),
         }
     }
-    Ok(regions)
+    if unbounded && cycles.is_empty() {
+        regions.push(Vec::new());
+        open = Some(regions.len() - 1);
+    }
+    Ok((regions, open))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn h(piece: usize, from: usize, to: usize) -> Half {
+        Half {
+            piece,
+            from,
+            to,
+            fwd: true,
+        }
+    }
 
     #[test]
     fn a_cut_across_a_square_makes_two_regions_whose_areas_sum_to_its_own() {
@@ -411,42 +572,14 @@ mod tests {
         let at = |v: usize| pts[v];
         // The boundary already split at the cut's ends.
         let lp = vec![
-            Half {
-                piece: 0,
-                from: 0,
-                to: 4,
-            },
-            Half {
-                piece: 1,
-                from: 4,
-                to: 1,
-            },
-            Half {
-                piece: 2,
-                from: 1,
-                to: 2,
-            },
-            Half {
-                piece: 3,
-                from: 2,
-                to: 5,
-            },
-            Half {
-                piece: 4,
-                from: 5,
-                to: 3,
-            },
-            Half {
-                piece: 5,
-                from: 3,
-                to: 0,
-            },
+            h(0, 0, 4),
+            h(1, 4, 1),
+            h(2, 1, 2),
+            h(3, 2, 5),
+            h(4, 5, 3),
+            h(5, 3, 0),
         ];
-        let cut = Half {
-            piece: 6,
-            from: 4,
-            to: 5,
-        };
+        let cut = h(6, 4, 5);
         let regions = split(&at, vec![lp], vec![cut]).unwrap_or_default();
         assert_eq!(regions.len(), 2);
         let total: f64 = regions

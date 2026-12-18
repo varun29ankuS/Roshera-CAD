@@ -2434,12 +2434,22 @@ fn generate_steiner_candidates<S: MeshChart + ?Sized>(
     // fix at all), because `effective_period_u_tess` reports None for this
     // face. The narrower predicate was a guess about the data that the data
     // refused, so the gate stays on trimming alone.
+    //
+    // The collapse overrides the edge-length and chord counts, never the
+    // ANGLE count: "straight" is read by the chord, and a whole turn of a
+    // rod thinner than the chord reads straight (the start, middle and end
+    // of a full period stand within a diameter of each other), yet its
+    // tangent turns all the way round. Collapsing that direction to
+    // `min_segments` left a 0.0036 mm rod's wall 8 columns round against
+    // its rim's 400 samples, 8.7 % short in volume. A genuinely straight
+    // direction turns by nothing, its angle count is `min_segments`, and
+    // the collapse is as before.
     let trimmed = !inner_polygons.is_empty();
     if u_straight && !trimmed {
-        nu = params.min_segments;
+        nu = params.min_segments.max(nu_angle);
     }
     if v_straight && !trimmed {
-        nv = params.min_segments;
+        nv = params.min_segments.max(nv_angle);
     }
     if std::env::var("ROSHERA_TESS_TRACE").is_ok() {
         eprintln!(

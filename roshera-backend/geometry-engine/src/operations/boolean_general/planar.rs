@@ -1,31 +1,41 @@
-//! The general boolean for operands whose faces are all planes: meet, split
-//! curves, split faces, classify and select, ending in the kept faces the
-//! sewing stage joins into bodies.
+//! The general boolean for operands whose faces are planes, cylinders and
+//! spheres: meet, split curves, split faces, classify and select, ending in
+//! the kept faces the sewing stage joins into bodies.
 //!
 //! The stages, as springrep's `Work::finish` runs them:
 //! 1. **Read.** Every face of both operands as its [`Domain`] (phase P3b),
-//!    its plane and outward normal, and its loops of edges. A face that is
-//!    not a plane, or an edge that is not straight, is refused here.
+//!    its surface and outward normal, and its loops of edges. A face on a
+//!    cone or a torus, or an edge that is not a line, circle or ellipse, is
+//!    refused here with a type (phases P3d2 to P3d4).
 //! 2. **Meet.** Every operand vertex goes into one [`VertexPool`] at
 //!    `LINEAR`. Every edge of one operand meets every face of the other near
-//!    it: where it crosses the face's plane, in closed form, kept where the
-//!    point is not outside the face; by curve × curve (phase P3a) against the
-//!    face's edges where it lies in the face's plane. Two faces whose
+//!    it: a straight edge crosses a plane in closed form, kept where the
+//!    point is not outside the face; every other edge meets the face's
+//!    surface by curve × surface (phase P3a); an edge lying in the face's
+//!    surface meets its edges by curve × curve. Two planar faces whose
 //!    vertices all lie within `LINEAR` of each other's plane are coplanar,
 //!    and are never intersected.
-//! 3. **Split curves.** Every edge, and the line where each pair of
-//!    non-coplanar faces' planes meet, cut at the pool's vertices into
-//!    pieces (phase P3b `split_curves`); pieces that run together are one.
-//! 4. **Split faces.** A line's piece cuts a face of its pair where its
-//!    middle is inside that face and not outside the other
+//! 3. **Intersect.** Each pair of faces of the two operands whose boxes
+//!    meet: two planes in the closed-form line built here, a plane against a
+//!    cylinder or a sphere by the closed-form SSI of phase P2 (lines,
+//!    circles, ellipses). Every other pair is refused with a type, and so is
+//!    a contact where two faces touch at a point or along a curve inside
+//!    both.
+//! 4. **Split curves.** Every edge and every intersection curve cut at the
+//!    pool's vertices into pieces (phase P3b `split_curves`); pieces that run
+//!    together are one. A closed curve no vertex cuts gets a vertex of its
+//!    own (springrep's), so every piece runs between vertices.
+//! 5. **Split faces.** A piece of an intersection curve cuts a face of its
+//!    pair where its middle is inside that face and not outside the other
 //!    (springrep's `cut_inside_both`, `locate_piece`); a coplanar partner's
 //!    boundary pieces inside the face cut it too. The face's boundary pieces
-//!    and its cuts are arranged into regions ([`arrange`]).
-//! 5. **Classify** each region In, Out or On the other operand: On by its
+//!    and its cuts are arranged into regions in the face's chart
+//!    ([`super::chart`], [`arrange`]).
+//! 6. **Classify** each region In, Out or On the other operand: On by its
 //!    probe point inside a coplanar partner (same or opposite normal), else by
 //!    the side of a cut it is bounded by (springrep's `local_class`), else by
-//!    ray parity ([`classify`]).
-//! 6. **Select** by [`choose`], the one selection table.
+//!    ray parity on the exact faces ([`classify`]).
+//! 7. **Select** by [`choose`], the one selection table.
 //!
 //! Ported from springrep `src/boolean/mod.rs` (`Work::finish`,
 //! `boundary_trims`, `cut_trim`, `split_faces`, `cut_inside_both`,
@@ -36,11 +46,13 @@
 //! Departures: a straight edge crosses a plane in closed form, at a grazing
 //! angle too (P3a's curve × surface reads a crossing below its touch angle
 //! as a touch it may not polish onto the plane, and refuses it); working
-//! faces own their geometry as pool-vertex polygons
-//! (every piece of a planar operand is straight), so nothing read from the
-//! model is borrowed past this stage; plane × plane lines are built here in
-//! closed form; a piece within `LINEAR` of a coplanar partner's boundary is
-//! read by the partner's domain (its exact winding), not `exact_side`.
+//! faces draw their pieces in a chart with no seam and no pole instead of
+//! springrep's parameter-plane images, so a pool vertex is one node of the
+//! arrangement; pieces carry their closed-form curves and sampled shapes
+//! ([`PieceShape`]), so nothing read from the model is borrowed past this
+//! stage; plane × plane lines are built here in closed form; a piece within
+//! `LINEAR` of a coplanar partner's boundary is read by the partner's domain
+//! (its exact winding), not `exact_side`.
 
 // Reason: faces, pieces, pool vertices and cuts are indexed by positions
 // bounded by their own lengths, built together here.
@@ -49,15 +61,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrange::{self, Half, Region};
-use super::classify::{self, RayFace};
+use super::chart::Chart;
+use super::classify::{self, RayFace, RaySurface};
+use super::csi::{curve_surface, CurveSurfaceMeet};
 use super::domain::{Domain, Where};
+use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
 use super::face_domain::face_domain;
+use super::piece::{ChartGeo, PieceShape};
 use super::pool::VertexPool;
 use super::split::{split_curves, BaseCurve, Origin, Split};
+use super::ssi::{self, BranchCurve, SurfaceIntersection};
 use super::surface::AnalyticSurface;
 use super::tol;
-use crate::math::{Point3, Vector2, Vector3};
+use crate::math::{BBox, Point3, Vector2, Vector3};
 use crate::operations::BooleanOp;
 use crate::primitives::curve::{Curve, Line};
 use crate::primitives::face::FaceId;
@@ -69,6 +86,9 @@ type Result<T> = std::result::Result<T, GeneralBooleanError>;
 /// The sine below which a cut's side of a face it crosses is not read
 /// (springrep's `LOCAL_SINE`).
 const LOCAL_SINE: f64 = 1e-3;
+
+/// The most interior points of a region a classification tries.
+const PROBES: usize = 8;
 
 /// Where a region of a face lies relative to the other operand.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,9 +127,11 @@ pub(crate) struct OpFace<'m> {
     pub side: usize,
     pub id: FaceId,
     pub dom: Domain<'m>,
-    /// A point of its plane.
+    /// Its surface.
+    pub surface: AnalyticSurface,
+    /// A point of its plane (a curved face: its surface's frame origin).
     pub origin: Point3,
-    /// Its outward unit normal.
+    /// Its outward unit normal (planes only).
     pub normal: Vector3,
     /// The plane's frame seen from outside: `e1 × e2 = normal`.
     pub e1: Vector3,
@@ -117,6 +139,30 @@ pub(crate) struct OpFace<'m> {
     /// Its loops as `(edge, runs from the edge's start vertex)`.
     pub loops: Vec<Vec<(u32, bool)>>,
     pub bbox: (Point3, Point3),
+    /// The chart its arrangement is traced in.
+    pub chart: Chart,
+    /// Whether its chart's unbounded region is part of it (a sphere's chart
+    /// whose pole lies inside the face).
+    pub unbounded: bool,
+}
+
+impl OpFace<'_> {
+    fn is_plane(&self) -> bool {
+        matches!(self.surface, AnalyticSurface::Plane { .. })
+    }
+
+    /// The outward unit normal at the face's point `p`.
+    fn outward_at(&self, p: Point3) -> Vector3 {
+        if self.is_plane() {
+            return self.normal;
+        }
+        let n = self.surface.normal_near(p).unwrap_or(Vector3::ZERO);
+        if self.dom.reversed {
+            -n
+        } else {
+            n
+        }
+    }
 }
 
 /// An edge of an operand, read once.
@@ -127,6 +173,9 @@ struct OpEdge<'m> {
     ends: (usize, usize),
     /// Whether the curve runs from the edge's start vertex.
     forward: bool,
+    /// Whether it is straight.
+    straight: bool,
+    bbox: (Point3, Point3),
     base: usize,
 }
 
@@ -134,9 +183,13 @@ struct OpEdge<'m> {
 /// inside out where the table says.
 #[derive(Clone, Debug)]
 pub(crate) struct KeptFace {
-    /// A point of its plane.
+    /// Its operand face's surface.
+    pub surface: AnalyticSurface,
+    /// The chart its loops keep the material on their left in.
+    pub chart: Chart,
+    /// A point of its plane (planes only).
     pub origin: Point3,
-    /// Its outward unit normal.
+    /// Its outward unit normal (planes only).
     pub normal: Vector3,
     pub e1: Vector3,
     pub e2: Vector3,
@@ -145,6 +198,14 @@ pub(crate) struct KeptFace {
     pub loops: Vec<Vec<Half>>,
     /// The operand face it was cut from.
     pub from: (usize, FaceId),
+    /// Whether it was turned inside out.
+    pub flipped: bool,
+    /// Whether its outward normal is against its surface's natural one.
+    pub reversed: bool,
+    /// A point inside it.
+    pub inside: Point3,
+    /// Whether it is its chart's unbounded region (its loops all holes).
+    pub unbounded: bool,
 }
 
 impl KeptFace {
@@ -152,6 +213,9 @@ impl KeptFace {
     pub(crate) fn flip(&mut self) {
         self.normal = -self.normal;
         self.e2 = self.normal.cross(&self.e1);
+        self.chart = self.chart.mirrored();
+        self.flipped = !self.flipped;
+        self.reversed = !self.reversed;
         for l in &mut self.loops {
             l.reverse();
             for h in l.iter_mut() {
@@ -160,18 +224,36 @@ impl KeptFace {
         }
     }
 
-    /// `p` in the face's plane frame.
+    /// `p` in the face's chart.
     pub(crate) fn uv(&self, p: Point3) -> Vector2 {
-        let d = p - self.origin;
-        Vector2::new(d.dot(&self.e1), d.dot(&self.e2))
+        self.chart.map(p)
+    }
+
+    /// Whether it is planar.
+    pub(crate) fn is_plane(&self) -> bool {
+        matches!(self.surface, AnalyticSurface::Plane { .. })
+    }
+
+    /// The outward unit normal at its point `p`.
+    pub(crate) fn outward_at(&self, p: Point3) -> Vector3 {
+        if self.is_plane() {
+            return self.normal;
+        }
+        let n = self.surface.normal_near(p).unwrap_or(Vector3::ZERO);
+        if self.reversed {
+            -n
+        } else {
+            n
+        }
     }
 }
 
 /// What the read-and-compute pass hands the sewing stage: the pool's points,
-/// each piece's end vertices, and the kept faces.
+/// each piece's end vertices and shape, and the kept faces.
 pub(crate) struct Selected {
     pub points: Vec<Point3>,
     pub pieces: Vec<(usize, usize)>,
+    pub shapes: Vec<PieceShape>,
     pub faces: Vec<KeptFace>,
 }
 
@@ -180,10 +262,9 @@ pub(crate) struct Selected {
 pub(crate) struct FaceSplit {
     pub side: usize,
     pub face: FaceId,
-    /// The face's own area.
+    /// The face's own area (in its chart: true area on a plane).
     pub area: f64,
-    /// Each region's loops as pool-vertex polygons in the face's plane
-    /// frame, outer first.
+    /// Each region's loops as polygons in the face's chart, outer first.
     pub regions: Vec<Vec<Vec<Vector2>>>,
     /// Each region's loops as `(piece, from, to)`.
     pub halves: Vec<Vec<Vec<(usize, usize, usize)>>>,
@@ -212,6 +293,126 @@ fn overlap(a: &(Point3, Point3), b: &(Point3, Point3)) -> bool {
         && b.0.y <= a.1.y
         && a.0.z <= b.1.z
         && b.0.z <= a.1.z
+}
+
+/// A gap at or below this, in mm, is a tangency built exactly and rounded:
+/// placing an exactly tangent pair by a rotation leaves gaps of a few
+/// `f64::EPSILON` times its coordinates, a thousand times below this for
+/// parts up to a metre, and this stands a thousand times below
+/// [`tol::LINEAR`].
+const TANGENT_EXACT: f64 = 1e-3 * tol::LINEAR;
+
+/// Where a plane comes within [`tol::BAND`] of touching a cylinder whose
+/// axis runs along it, or a sphere.
+struct NearTouch {
+    /// How far the curved surface stands clear of the plane: negative where
+    /// the plane cuts into it.
+    gap: f64,
+    /// The point of the curved surface nearest the plane, dropped onto the
+    /// plane.
+    foot: Point3,
+    /// The cylinder's axis, along which the two come nearest on a line; a
+    /// sphere comes nearest at the one point.
+    axis: Option<Vector3>,
+}
+
+/// Where the plane of one of `x`, `y` comes within [`tol::BAND`] of
+/// touching the cylinder or sphere of the other, at a point or along a line
+/// that both faces reach. `None` where they stand further apart, or cross
+/// deeper, or come near only outside the faces.
+///
+/// A gap within [`TANGENT_EXACT`] is a touch, which cuts nothing. Past it,
+/// a plane cutting the curved face leaves a sliver thinner than the model
+/// can hold, whose cut curves lie within [`tol::LINEAR`] of each other; a
+/// plane clear of it leaves nothing between them unless the plane's face
+/// ends along the line of nearest approach, where the curve the face's
+/// neighbour cuts runs a hair inside that edge. Both are refused
+/// ([`Work::face_curves`]); a plane clear of the curved face away from its
+/// edges is apart from it there and is answered.
+fn tangent_gap(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<NearTouch> {
+    let (plane, curved) = if x.is_plane() { (x, y) } else { (y, x) };
+    let AnalyticSurface::Plane { frame: pf } = plane.surface else {
+        return None;
+    };
+    let n = pf.z;
+    let (pb, cb) = (
+        padded(plane.bbox, tol::BAND),
+        padded(curved.bbox, tol::BAND),
+    );
+    let (centre, radius, axis) = match curved.surface {
+        // Only a cylinder whose axis runs along the plane touches it along
+        // a line; one tilted by more than the angular tolerance crosses it
+        // in an ellipse or misses it.
+        AnalyticSurface::Cylinder { frame, radius } if n.dot(&frame.z).abs() <= tol::ANGULAR => {
+            (frame.origin, radius, Some(frame.z))
+        }
+        AnalyticSurface::Sphere { frame, radius } => (frame.origin, radius, None),
+        _ => return None,
+    };
+    let d = n.dot(&(centre - pf.origin));
+    let foot = centre - n * d;
+    let gap = d.abs() - radius;
+    if !tol::within(gap.abs(), tol::BAND, foot) {
+        return None;
+    }
+    let reached = match axis {
+        Some(dir) => line_meets_both(foot, dir, &pb, &cb),
+        None => overlap(&(foot, foot), &pb) && overlap(&(foot, foot), &cb),
+    };
+    reached.then_some(NearTouch { gap, foot, axis })
+}
+
+/// Whether the line through `p` along unit `dir` (or, with no direction,
+/// the point `p`) lies within [`tol::BAND`] of the edge `e`: along a
+/// straight edge both its ends lie within the band of the line; a point
+/// lies within the band of a straight edge's segment, or of a curved
+/// edge's box widened by the band, which answers yes wherever it might.
+fn near_edge(e: &OpEdge<'_>, p: Point3, dir: Option<Vector3>) -> bool {
+    let ends = (e.curve.point_at(e.range.0), e.curve.point_at(e.range.1));
+    let (Ok(s), Ok(t)) = ends else {
+        return true;
+    };
+    match dir {
+        Some(dir) => {
+            let off = |q: Point3| (q - p).cross(&dir).magnitude();
+            e.straight && tol::within(off(s), tol::BAND, s) && tol::within(off(t), tol::BAND, t)
+        }
+        None if e.straight => {
+            let st = t - s;
+            let len2 = st.dot(&st);
+            let k = if len2 > 0.0 {
+                ((p - s).dot(&st) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            tol::within(p.distance(&(s + st * k)), tol::BAND, p)
+        }
+        None => overlap(&(p, p), &padded(e.bbox, tol::BAND)),
+    }
+}
+
+/// Whether the line through `p` along `dir` passes through both boxes at
+/// once.
+fn line_meets_both(p: Point3, dir: Vector3, a: &(Point3, Point3), b: &(Point3, Point3)) -> bool {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for bb in [a, b] {
+        for (o, d, min, max) in [
+            (p.x, dir.x, bb.0.x, bb.1.x),
+            (p.y, dir.y, bb.0.y, bb.1.y),
+            (p.z, dir.z, bb.0.z, bb.1.z),
+        ] {
+            if d.abs() <= f64::EPSILON {
+                if o < min || o > max {
+                    return false;
+                }
+                continue;
+            }
+            let (t0, t1) = ((min - o) / d, (max - o) / d);
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+    }
+    lo <= hi
 }
 
 const EMPTY_BOX: (Point3, Point3) = (
@@ -247,6 +448,13 @@ pub(crate) fn solid_faces(model: &BRepModel, solid: SolidId) -> Result<Vec<FaceI
     Ok(out)
 }
 
+/// An intersection curve between two faces.
+struct Branch {
+    curve: BranchCurve,
+    range: (f64, f64),
+    closed: bool,
+}
+
 /// The whole read-and-compute pass.
 pub(crate) struct Work<'m> {
     pub faces: Vec<OpFace<'m>>,
@@ -254,16 +462,25 @@ pub(crate) struct Work<'m> {
     pub pool: VertexPool,
     coplanar: Vec<Vec<usize>>,
     pub split: Split,
-    /// Each cut base's face pair, by `Origin::Branch` index.
+    /// The intersection curves, by `Origin::Branch` index.
+    branches: Vec<Branch>,
+    /// Each intersection curve's face pair, by `Origin::Branch` index.
     cut_pairs: Vec<(usize, usize)>,
+    /// Each piece's shape.
+    shapes: Vec<PieceShape>,
     /// Each face's boundary loops as half-edges.
     boundary: Vec<Vec<Vec<Half>>>,
     /// Each face's cuts.
     cuts: Vec<BTreeSet<usize>>,
+    /// The size the operands span.
+    scale: f64,
+    /// Whether a plane touches a cylinder or a sphere (stage 3): a contact
+    /// that cuts nothing, so the result is checked before it is returned.
+    tangent: bool,
 }
 
 impl<'m> Work<'m> {
-    /// Stages 1 to 3, and the boundary and cuts of every face.
+    /// Stages 1 to 5's inputs: the boundary and cuts of every face.
     pub(crate) fn new(model: &'m BRepModel, a: SolidId, b: SolidId) -> Result<Work<'m>> {
         let mut faces: Vec<OpFace<'m>> = Vec::new();
         for (side, solid) in [a, b].into_iter().enumerate() {
@@ -282,6 +499,12 @@ impl<'m> Work<'m> {
                 edges[f.side].insert(eid, e);
             }
         }
+        let mut reach = EMPTY_BOX;
+        for f in &faces {
+            grow(&mut reach, f.bbox.0);
+            grow(&mut reach, f.bbox.1);
+        }
+        let scale = reach.0.distance(&reach.1);
         let mut w = Work {
             faces,
             edges,
@@ -291,14 +514,22 @@ impl<'m> Work<'m> {
                 pieces: Vec::new(),
                 of_base: Vec::new(),
             },
+            branches: Vec::new(),
             cut_pairs: Vec::new(),
+            shapes: Vec::new(),
             boundary: Vec::new(),
             cuts: Vec::new(),
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+            tangent: false,
         };
         w.find_coplanar();
         w.meet()?;
-        let lines = w.plane_lines();
-        w.split_all(&lines)?;
+        w.face_curves()?;
+        w.split_all()?;
         w.face_pieces()?;
         Ok(w)
     }
@@ -307,8 +538,8 @@ impl<'m> Work<'m> {
         (0..self.faces.len()).filter(move |&i| self.faces[i].side == side)
     }
 
-    /// Coplanar pairs: every vertex of each within `LINEAR` of the other's
-    /// plane.
+    /// Coplanar pairs: two planes, every vertex of each within `LINEAR` of
+    /// the other's plane.
     fn find_coplanar(&mut self) {
         let n = self.faces.len();
         let mut coplanar = vec![Vec::new(); n];
@@ -325,6 +556,9 @@ impl<'m> Work<'m> {
         for fa in self.sides(0) {
             for fb in self.sides(1) {
                 let (x, y) = (&self.faces[fa], &self.faces[fb]);
+                if !(x.is_plane() && y.is_plane()) {
+                    continue;
+                }
                 if !overlap(&padded(x.bbox, tol::LINEAR), &padded(y.bbox, tol::LINEAR)) {
                     continue;
                 }
@@ -354,13 +588,28 @@ impl<'m> Work<'m> {
                 else {
                     continue;
                 };
-                let mut ebox = EMPTY_BOX;
-                grow(&mut ebox, p0);
-                grow(&mut ebox, p1);
-                let ebox = padded(ebox, tol::LINEAR);
+                let ebox = padded(oe.bbox, tol::LINEAR);
                 for g in self.sides(1 - s) {
                     let gf = &self.faces[g];
                     if !overlap(&ebox, &padded(gf.bbox, tol::LINEAR)) {
+                        continue;
+                    }
+                    if !(oe.straight && gf.is_plane()) {
+                        match curve_surface(oe.curve, oe.range, &gf.surface)? {
+                            CurveSurfaceMeet::InSurface => {
+                                self.meet_edges(oe, 1 - s, g, &mut found)?;
+                            }
+                            CurveSurfaceMeet::Meets { hits, along } => {
+                                for h in hits {
+                                    if gf.dom.locate(h.point) != Where::Outside {
+                                        found.push(h.point);
+                                    }
+                                }
+                                if !along.is_empty() {
+                                    self.meet_edges(oe, 1 - s, g, &mut found)?;
+                                }
+                            }
+                        }
                         continue;
                     }
                     let in_plane = |p: Point3| gf.normal.dot(&(p - gf.origin)).abs() <= tol::LINEAR;
@@ -395,7 +644,7 @@ impl<'m> Work<'m> {
         Ok(())
     }
 
-    /// An edge lying in face `g`'s plane meets its boundary edges.
+    /// An edge lying in face `g`'s surface meets its boundary edges.
     fn meet_edges(
         &self,
         oe: &OpEdge,
@@ -417,67 +666,141 @@ impl<'m> Work<'m> {
         Ok(())
     }
 
-    /// The line where each pair of non-coplanar faces' planes meet, over the
-    /// pair's boxes.
-    fn plane_lines(&mut self) -> Vec<Line> {
-        let mut lines = Vec::new();
+    /// Whether plane face `g`'s boundary runs within the band of where it
+    /// comes nearest a curved face: along the line of a cylinder, or
+    /// through the point of a sphere.
+    fn along_its_edge(&self, g: usize, near: &NearTouch) -> bool {
+        let f = &self.faces[g];
+        f.loops.iter().flatten().any(|&(eid, _)| {
+            self.edges[f.side]
+                .get(&eid)
+                .is_none_or(|e| near_edge(e, near.foot, near.axis))
+        })
+    }
+
+    /// Stage 3: the curves where each pair of faces whose boxes meet
+    /// intersect, over the pair's boxes.
+    fn face_curves(&mut self) -> Result<()> {
+        let mut branches = Vec::new();
         let mut pairs = Vec::new();
+        let mut tangent = false;
         for fa in self.sides(0) {
             for fb in self.sides(1) {
                 if self.coplanar[fa].contains(&fb) {
                     continue;
                 }
                 let (x, y) = (&self.faces[fa], &self.faces[fb]);
+                // A plane within the band of touching a curved face is
+                // found before the pair is passed over as apart: the band
+                // reaches past the boxes' tolerance.
+                if x.is_plane() != y.is_plane() {
+                    if let Some(near) = tangent_gap(x, y) {
+                        if !tol::within(near.gap.abs(), TANGENT_EXACT, near.foot) {
+                            if near.gap < 0.0 {
+                                return Err(GeneralBooleanError::UnsupportedContact(
+                                    "a plane cuts a cylinder or a sphere by a hair",
+                                ));
+                            }
+                            let plane = if x.is_plane() { fa } else { fb };
+                            if self.along_its_edge(plane, &near) {
+                                return Err(GeneralBooleanError::UnsupportedContact(
+                                    "a plane stands a hair from tangent to a cylinder or a sphere along its face's edge",
+                                ));
+                            }
+                        }
+                        // Checked before it is returned, as a touch is.
+                        tangent = true;
+                    }
+                }
                 if !overlap(&padded(x.bbox, tol::LINEAR), &padded(y.bbox, tol::LINEAR)) {
                     continue;
                 }
-                let d = x.normal.cross(&y.normal);
-                let sin = d.magnitude();
-                if sin <= 1e-12 {
-                    continue;
-                }
-                let d = d * (1.0 / sin);
-                // From the middle of the pair's box, projected into the first
-                // plane, square to the line within that plane to the second:
-                // its distance from the second plane over the sine. Solving
-                // the two plane equations together loses every digit the
-                // planes share when they nearly coincide.
-                let m = (x.bbox.0 + x.bbox.1 + y.bbox.0 + y.bbox.1) * 0.25;
-                let c = m - x.normal * x.normal.dot(&(m - x.origin));
-                let w = x.normal.cross(&d);
-                let p = c + w * (y.normal.dot(&(c - y.origin)) / sin);
-                let mut bb = x.bbox;
-                grow(&mut bb, y.bbox.0);
-                grow(&mut bb, y.bbox.1);
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for cx in [bb.0.x, bb.1.x] {
-                    for cy in [bb.0.y, bb.1.y] {
-                        for cz in [bb.0.z, bb.1.z] {
-                            let t = (Vector3::new(cx, cy, cz) - p).dot(&d);
-                            lo = lo.min(t);
-                            hi = hi.max(t);
+                use AnalyticSurface as A;
+                match (&x.surface, &y.surface) {
+                    (A::Plane { .. }, A::Plane { .. }) => {
+                        if let Some(line) = plane_line(x, y) {
+                            branches.push(Branch {
+                                curve: BranchCurve::Line(line),
+                                range: (0.0, 1.0),
+                                closed: false,
+                            });
+                            pairs.push((fa, fb));
                         }
                     }
+                    (A::Plane { .. }, A::Cylinder { .. } | A::Sphere { .. })
+                    | (A::Cylinder { .. } | A::Sphere { .. }, A::Plane { .. }) => {
+                        let (cut, touched) = self.surface_pair(fa, fb)?;
+                        tangent |= touched;
+                        for b in cut {
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
+                    _ => {
+                        return Err(GeneralBooleanError::UnsupportedPair {
+                            a: x.surface.kind(),
+                            b: y.surface.kind(),
+                        })
+                    }
                 }
-                let pad = 1.0 + (hi - lo);
-                let (lo, hi) = (lo - pad, hi + pad);
-                if !(lo.is_finite() && hi.is_finite()) {
-                    continue;
-                }
-                lines.push(Line::new(p + d * lo, p + d * hi));
-                pairs.push((fa, fb));
             }
         }
+        self.branches = branches;
         self.cut_pairs = pairs;
-        lines
+        self.tangent = tangent;
+        Ok(())
     }
 
-    /// Stage 3: every edge and every plane line cut at the pool's vertices.
-    fn split_all(&mut self, lines: &[Line]) -> Result<()> {
+    /// A plane against a cylinder or a sphere, by the closed-form SSI, over
+    /// the pair's boxes widened so its lines run well past both faces, and
+    /// whether the surfaces touch. A point or a line where they touch cuts
+    /// nothing.
+    fn surface_pair(&self, fa: usize, fb: usize) -> Result<(Vec<Branch>, bool)> {
+        let (x, y) = (&self.faces[fa], &self.faces[fb]);
+        let mut bb = x.bbox;
+        grow(&mut bb, y.bbox.0);
+        grow(&mut bb, y.bbox.1);
+        let bb = padded(bb, 1.0 + bb.0.distance(&bb.1));
+        let region = BBox {
+            min: bb.0,
+            max: bb.1,
+        };
+        let meets = match ssi::intersect(&x.surface, &y.surface, &region)? {
+            SurfaceIntersection::Coincident => return Ok((Vec::new(), false)),
+            SurfaceIntersection::Meets { branches, .. } => branches,
+        };
+        let mut out = Vec::new();
+        let mut touched = false;
+        for b in meets {
+            let range = b.range();
+            // Where a plane touches a cylinder along a line, or a sphere at
+            // a point, the curved surface lies on one side of the plane on
+            // both sides of the contact: it parts no region of either face
+            // from another of another class, so it cuts neither. Each body
+            // keeps its own copy of the contact (the peer-body contract).
+            if b.tangent {
+                touched = true;
+                continue;
+            }
+            out.push(Branch {
+                curve: b.curve,
+                range,
+                closed: b.closed,
+            });
+        }
+        Ok((out, touched))
+    }
+
+    /// Stage 4: every edge and every intersection curve cut at the pool's
+    /// vertices; a closed curve no vertex cuts given a vertex of its own;
+    /// each piece's shape.
+    fn split_all(&mut self) -> Result<()> {
         let mut bases: Vec<BaseCurve> = Vec::new();
+        let mut straight: Vec<bool> = Vec::new();
         for s in 0..2 {
             for (&eid, oe) in self.edges[s].iter_mut() {
                 oe.base = bases.len();
+                straight.push(oe.straight);
                 bases.push(BaseCurve {
                     curve: oe.curve,
                     range: oe.range,
@@ -488,17 +811,42 @@ impl<'m> Work<'m> {
                 });
             }
         }
-        for (k, line) in lines.iter().enumerate() {
+        for (k, b) in self.branches.iter().enumerate() {
+            straight.push(matches!(b.curve, BranchCurve::Line(_)));
             bases.push(BaseCurve {
-                curve: line,
-                range: (0.0, 1.0),
-                closed: false,
+                curve: b.curve.as_curve(),
+                range: b.range,
+                closed: b.closed,
                 ends: None,
                 tol: tol::LINEAR,
                 origin: Origin::Branch(k),
             });
         }
         self.split = split_curves(&bases, &mut self.pool)?;
+        for k in 0..self.split.pieces.len() {
+            let piece = &self.split.pieces[k];
+            if piece.ends.is_some() {
+                continue;
+            }
+            let b = &bases[piece.base];
+            let v = self
+                .pool
+                .vertex(b.curve.point_at(piece.range.0).map_err(|_| {
+                    GeneralBooleanError::Arrangement("a closed curve does not evaluate")
+                })?)?;
+            self.split.pieces[k].ends = Some((v, v));
+        }
+        let mut shapes = Vec::with_capacity(self.split.pieces.len());
+        for piece in &self.split.pieces {
+            let b = &bases[piece.base];
+            shapes.push(if straight[piece.base] {
+                let at = |t: f64| b.curve.point_at(t).unwrap_or(Point3::ZERO);
+                PieceShape::line(at(piece.range.0), at(piece.range.1))
+            } else {
+                PieceShape::from_curve(b.curve, piece.range, self.scale)?
+            });
+        }
+        self.shapes = shapes;
         Ok(())
     }
 
@@ -510,13 +858,39 @@ impl<'m> Work<'m> {
         self.split.pieces.get(piece).and_then(|p| p.ends)
     }
 
-    fn piece_mid(&self, piece: usize) -> Option<Point3> {
+    /// Piece `piece`'s middle: its chord's on a straight piece, its curve's
+    /// on a curved one.
+    pub(crate) fn piece_mid(&self, piece: usize) -> Option<Point3> {
         let (a, b) = self.ends(piece)?;
-        Some((self.point(a) + self.point(b)) * 0.5)
+        let s = self.shapes.get(piece)?;
+        Some(if s.straight {
+            (self.point(a) + self.point(b)) * 0.5
+        } else {
+            s.mid()
+        })
     }
 
-    /// Stage 4's inputs: each face's boundary as half-edges along the pieces
-    /// of its edges, and its cuts.
+    /// Whether piece `piece` runs along base `base`'s parameter, read at
+    /// its middle.
+    fn sense(&self, piece: usize, base: usize) -> bool {
+        if self.split.pieces[piece].base == base {
+            return true;
+        }
+        let s = &self.shapes[piece];
+        let (m, t) = (s.mid(), s.mid_tangent());
+        let mine = self.split.of_base[base]
+            .iter()
+            .map(|&q| &self.shapes[q])
+            .flat_map(|q| q.samples.windows(2).map(|w| (w[0], w[1])))
+            .min_by(|x, y| {
+                let d = |(a, b): (Point3, Point3)| m.distance(&((a + b) * 0.5));
+                d(*x).total_cmp(&d(*y))
+            });
+        mine.is_none_or(|(a, b)| (b - a).dot(&t) >= 0.0)
+    }
+
+    /// Stage 5's inputs: each face's boundary as half-edges along the pieces
+    /// of its edges, its cuts, and the charts that need them.
     fn face_pieces(&mut self) -> Result<()> {
         let n = self.faces.len();
         let mut boundary = Vec::with_capacity(n);
@@ -561,7 +935,21 @@ impl<'m> Work<'m> {
                             }
                         };
                         if from != to {
-                            halves.push(Half { piece: p, from, to });
+                            halves.push(Half {
+                                piece: p,
+                                from,
+                                to,
+                                fwd: from == a,
+                            });
+                        } else if a == b && !self.shapes[p].straight {
+                            // A whole closed curve from its vertex round to
+                            // it: which way is read from the edge's sense.
+                            halves.push(Half {
+                                piece: p,
+                                from,
+                                to,
+                                fwd: along == self.sense(p, oe.base),
+                            });
                         }
                         prev = Some(to);
                     }
@@ -580,6 +968,7 @@ impl<'m> Work<'m> {
             }
             boundary.push(loops);
         }
+        self.boundary = boundary;
         let mut cuts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         let base_count = self.split.of_base.len();
         let lines = self.cut_pairs.len();
@@ -600,7 +989,7 @@ impl<'m> Work<'m> {
         // A coplanar partner's boundary pieces inside the face cut it.
         for f in 0..n {
             for &g in &self.coplanar[f] {
-                for h in boundary[g].iter().flatten() {
+                for h in self.boundary[g].iter().flatten() {
                     if matches!(self.locate_piece(f, h.piece), Where::Inside(_)) {
                         cuts[f].insert(h.piece);
                     }
@@ -608,19 +997,77 @@ impl<'m> Work<'m> {
             }
         }
         for f in 0..n {
-            let own: BTreeSet<usize> = boundary[f].iter().flatten().map(|h| h.piece).collect();
-            cuts[f].retain(|p| !own.contains(p));
+            let mut once: BTreeSet<usize> = BTreeSet::new();
+            let mut seams: BTreeSet<usize> = BTreeSet::new();
+            for h in self.boundary[f].iter().flatten() {
+                if !once.insert(h.piece) {
+                    seams.insert(h.piece);
+                }
+            }
+            if !self.faces[f].is_plane() && cuts[f].iter().any(|p| seams.contains(p)) {
+                return Err(GeneralBooleanError::UnsupportedContact(
+                    "a face is cut along its surface's seam",
+                ));
+            }
+            cuts[f].retain(|p| !once.contains(p));
         }
-        self.boundary = boundary;
         self.cuts = cuts;
+        for f in 0..n {
+            self.sphere_chart(f);
+        }
         Ok(())
+    }
+
+    /// A sphere face's chart: projected from the point of the sphere
+    /// farthest from every piece on the face, of a few directions tried;
+    /// its unbounded region is the face's where that point is inside it.
+    fn sphere_chart(&mut self, f: usize) {
+        let face = &self.faces[f];
+        let AnalyticSurface::Sphere { frame, radius } = face.surface else {
+            return;
+        };
+        let mut on: Vec<Point3> = Vec::new();
+        let pieces = self.boundary[f]
+            .iter()
+            .flatten()
+            .map(|h| h.piece)
+            .chain(self.cuts[f].iter().copied());
+        for p in pieces {
+            on.extend(self.shapes[p].samples.iter().copied());
+        }
+        let mut dirs: Vec<Vector3> = vec![frame.z, -frame.z, frame.x, -frame.x, frame.y, -frame.y];
+        dirs.extend(
+            classify::DIRECTIONS
+                .iter()
+                .map(|d| Vector3::new(d[0], d[1], d[2]))
+                .filter_map(|d| super::surface::unit(d)),
+        );
+        let clearance = |d: &Vector3| {
+            let pole = frame.origin + *d * radius;
+            on.iter()
+                .map(|q| q.distance(&pole))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let d = dirs
+            .into_iter()
+            .max_by(|a, b| clearance(a).total_cmp(&clearance(b)))
+            .unwrap_or(frame.z);
+        let pole = frame.origin + d * radius;
+        let side = if face.dom.reversed { -1.0 } else { 1.0 };
+        let chart = Chart::sphere(frame.origin, radius, d).oriented(
+            frame.origin - d * radius,
+            -d * side,
+            1e-3 * radius,
+        );
+        let unbounded = matches!(face.dom.locate(pole), Where::Inside(_));
+        let face = &mut self.faces[f];
+        face.chart = chart;
+        face.unbounded = unbounded;
     }
 
     /// Where piece `p` lies in face `f`: as its middle does (springrep's
     /// `locate_piece`, without its exact side for a piece whose middle lies
-    /// within the tolerance of the boundary but not along one trim: no
-    /// planar case in the tests or the suite's box families needs it, so it
-    /// waits for the curved faces of phase P3d).
+    /// within the tolerance of the boundary but not along one trim).
     fn locate_piece(&self, f: usize, p: usize) -> Where {
         match self.piece_mid(p) {
             Some(mid) => self.faces[f].dom.locate(mid),
@@ -628,15 +1075,21 @@ impl<'m> Work<'m> {
         }
     }
 
-    /// The pool vertex `v` in face `f`'s plane frame.
-    fn uv(&self, f: usize, v: usize) -> Vector2 {
-        let face = &self.faces[f];
-        let d = self.point(v) - face.origin;
-        Vector2::new(d.dot(&face.e1), d.dot(&face.e2))
+    /// The pieces drawn in face `f`'s chart.
+    fn geo(&self, f: usize) -> ChartGeo<'_> {
+        ChartGeo {
+            chart: self.faces[f].chart,
+            shapes: &self.shapes,
+            points: self.pool_points(),
+        }
     }
 
-    /// Stage 4: face `f`'s regions.
-    pub(crate) fn regions(&self, f: usize) -> Result<Vec<Region>> {
+    fn pool_points(&self) -> &[Point3] {
+        self.pool.points()
+    }
+
+    /// Stage 5: face `f`'s regions, and which is its chart's unbounded one.
+    pub(crate) fn regions(&self, f: usize) -> Result<(Vec<Region>, Option<usize>)> {
         let cuts: Vec<Half> = self.cuts[f]
             .iter()
             .filter_map(|&p| {
@@ -645,12 +1098,17 @@ impl<'m> Work<'m> {
                     piece: p,
                     from: a,
                     to: b,
+                    fwd: true,
                 })
             })
             .collect();
-        let at = |v: usize| self.uv(f, v);
-        arrange::split(&at, self.boundary[f].clone(), cuts)
-            .map_err(|e| GeneralBooleanError::Arrangement(e.what()))
+        arrange::split_on(
+            &self.geo(f),
+            self.boundary[f].clone(),
+            cuts,
+            self.faces[f].unbounded,
+        )
+        .map_err(|e| GeneralBooleanError::Arrangement(e.what()))
     }
 
     /// The faces of operand `side` as a ray reads them.
@@ -658,9 +1116,23 @@ impl<'m> Work<'m> {
         self.sides(side)
             .map(|i| {
                 let f = &self.faces[i];
+                let surface = match f.surface {
+                    AnalyticSurface::Cylinder { frame, radius } => RaySurface::Cylinder {
+                        o: frame.origin,
+                        z: frame.z,
+                        r: radius,
+                    },
+                    AnalyticSurface::Sphere { frame, radius } => RaySurface::Sphere {
+                        c: frame.origin,
+                        r: radius,
+                    },
+                    _ => RaySurface::Plane {
+                        origin: f.origin,
+                        normal: f.normal,
+                    },
+                };
                 RayFace {
-                    origin: f.origin,
-                    normal: f.normal,
+                    surface,
                     bbox: padded(f.bbox, tol::LINEAR),
                     locate: Box::new(move |p| f.dom.locate(p)),
                 }
@@ -671,7 +1143,7 @@ impl<'m> Work<'m> {
     /// Whether a region of face `f` lies inside the other operand, read
     /// where one of its cuts crosses the inside of a face of that operand:
     /// the region runs into it when the direction into the region, square
-    /// to the cut in its plane, opposes that face's outward normal
+    /// to the cut in its face, opposes that face's outward normal
     /// (springrep's `local_class`). `None` where no cut decides.
     fn local_class(&self, f: usize, region: &Region) -> Option<bool> {
         let face = &self.faces[f];
@@ -695,13 +1167,20 @@ impl<'m> Work<'m> {
                 if !matches!(self.faces[g].dom.locate(mid), Where::Inside(_)) {
                     continue;
                 }
-                let travel = self.point(h.to) - self.point(h.from);
-                let into = face.normal.cross(&travel);
+                let shape = &self.shapes[h.piece];
+                let travel = if shape.straight {
+                    self.point(h.to) - self.point(h.from)
+                } else if h.fwd {
+                    shape.mid_tangent()
+                } else {
+                    -shape.mid_tangent()
+                };
+                let into = face.outward_at(mid).cross(&travel);
                 let len = into.magnitude();
                 if len <= 0.0 {
                     continue;
                 }
-                let s = into.dot(&self.faces[g].normal) / len;
+                let s = into.dot(&self.faces[g].outward_at(mid)) / len;
                 if s.abs() >= LOCAL_SINE {
                     return Some(s < 0.0);
                 }
@@ -710,18 +1189,53 @@ impl<'m> Work<'m> {
         None
     }
 
-    /// Stage 5: the class of a region of face `f`.
-    fn classify(&self, f: usize, region: &Region, other: &[RayFace]) -> Result<Class> {
+    /// A point inside a region of face `f`: on its chart's unbounded region,
+    /// the chart's pole, which lies clear of every piece on the face.
+    fn probe(&self, f: usize, region: &Region, unbounded: bool) -> Option<Point3> {
+        self.probes(f, region, unbounded).into_iter().next()
+    }
+
+    /// Points inside a region of face `f`, the one farthest from its loops
+    /// first ([`Work::probe`]), then the others a scan finds, for a probe
+    /// that lands where the other operand touches the face and no ray from
+    /// it can be read.
+    fn probes(&self, f: usize, region: &Region, unbounded: bool) -> Vec<Point3> {
+        let face = &self.faces[f];
+        if unbounded {
+            if let Chart::Sphere { c, r, d, .. } = face.chart {
+                return vec![c + d * r];
+            }
+        }
+        let geo = self.geo(f);
+        let polys: Vec<Vec<Vector2>> = region
+            .iter()
+            .map(|l| arrange::loop_polygon(&geo, l))
+            .collect();
+        let mut found: Vec<(Vector2, f64)> = arrange::interior_points(&polys)
+            .into_iter()
+            .take(PROBES)
+            .collect();
+        found.extend(arrange::spread_points(&polys).into_iter().take(PROBES));
+        found
+            .into_iter()
+            .map(|(q, _)| face.chart.inverse(q))
+            .collect()
+    }
+
+    /// Stage 6: the class of a region of face `f`, and the point it was
+    /// read at.
+    fn classify(
+        &self,
+        f: usize,
+        region: &Region,
+        unbounded: bool,
+        other: &[RayFace],
+    ) -> Result<(Class, Point3)> {
         let undecided = || GeneralBooleanError::Undecided {
             face: self.faces[f].id,
         };
-        let polys: Vec<Vec<Vector2>> = region
-            .iter()
-            .map(|l| l.iter().map(|h| self.uv(f, h.from)).collect())
-            .collect();
-        let (q, _) = arrange::interior_point(&polys).ok_or_else(undecided)?;
+        let p = self.probe(f, region, unbounded).ok_or_else(undecided)?;
         let face = &self.faces[f];
-        let p = face.origin + face.e1 * q.x + face.e2 * q.y;
         for &g in &self.coplanar[f] {
             let gf = &self.faces[g];
             let on = match gf.dom.locate(p) {
@@ -734,19 +1248,31 @@ impl<'m> Work<'m> {
                 Where::Outside => false,
             };
             if on {
-                return Ok(Class::On {
-                    same: face.normal.dot(&gf.normal) > 0.0,
-                });
+                return Ok((
+                    Class::On {
+                        same: face.normal.dot(&gf.normal) > 0.0,
+                    },
+                    p,
+                ));
             }
         }
-        let inside = self
-            .local_class(f, region)
-            .or_else(|| classify::contains(other, p))
-            .ok_or_else(undecided)?;
-        Ok(if inside { Class::In } else { Class::Out })
+        if let Some(inside) = self.local_class(f, region) {
+            return Ok((if inside { Class::In } else { Class::Out }, p));
+        }
+        if let Some(inside) = classify::contains(other, p) {
+            return Ok((if inside { Class::In } else { Class::Out }, p));
+        }
+        // Every ray from the first probe was ambiguous: it lies where the
+        // other operand touches the face. The region's other probes.
+        for q in self.probes(f, region, unbounded).into_iter().skip(1) {
+            if let Some(inside) = classify::contains(other, q) {
+                return Ok((if inside { Class::In } else { Class::Out }, q));
+            }
+        }
+        Err(undecided())
     }
 
-    /// Stages 4 to 6: every face split, each region classified and kept or
+    /// Stages 5 to 7: every face split, each region classified and kept or
     /// dropped. Also returns each face's account.
     pub(crate) fn select(&self, op: BooleanOp) -> Result<(Selected, Vec<FaceSplit>)> {
         let rays = [self.ray_faces(0), self.ray_faces(1)];
@@ -762,26 +1288,40 @@ impl<'m> Work<'m> {
         let mut accounts = Vec::new();
         for f in 0..self.faces.len() {
             let face = &self.faces[f];
-            let regions = self.regions(f)?;
+            let (regions, open) = self.regions(f)?;
             let apart = !overlap(&padded(face.bbox, tol::LINEAR), &reach[1 - face.side]);
             let mut classes = Vec::with_capacity(regions.len());
-            for region in &regions {
-                let class = if apart {
-                    Class::Out
+            for (ri, region) in regions.iter().enumerate() {
+                let unbounded = open == Some(ri);
+                let (class, inside) = if apart {
+                    // Only a curved face keeps its interior point.
+                    let p = if face.is_plane() {
+                        face.origin
+                    } else {
+                        self.probe(f, region, unbounded)
+                            .ok_or(GeneralBooleanError::Undecided { face: face.id })?
+                    };
+                    (Class::Out, p)
                 } else {
-                    self.classify(f, region, &rays[1 - face.side])?
+                    self.classify(f, region, unbounded, &rays[1 - face.side])?
                 };
                 classes.push(class);
                 let Some(flip) = choose(op, face.side, class) else {
                     continue;
                 };
                 let mut out = KeptFace {
+                    surface: face.surface,
+                    chart: face.chart,
                     origin: face.origin,
                     normal: face.normal,
                     e1: face.e1,
                     e2: face.e2,
                     loops: region.clone(),
                     from: (face.side, face.id),
+                    flipped: false,
+                    reversed: face.dom.reversed,
+                    inside,
+                    unbounded,
                 };
                 if flip {
                     out.flip();
@@ -801,6 +1341,7 @@ impl<'m> Work<'m> {
             Selected {
                 points,
                 pieces,
+                shapes: self.shapes.clone(),
                 faces: kept,
             },
             accounts,
@@ -808,8 +1349,8 @@ impl<'m> Work<'m> {
     }
 
     fn account(&self, f: usize, regions: &[Region], classes: Vec<Class>) -> FaceSplit {
-        let poly =
-            |l: &Vec<Half>| -> Vec<Vector2> { l.iter().map(|h| self.uv(f, h.from)).collect() };
+        let geo = self.geo(f);
+        let poly = |l: &Vec<Half>| -> Vec<Vector2> { arrange::loop_polygon(&geo, l) };
         let area = self.boundary[f]
             .iter()
             .map(|l| arrange::polygon_area(&poly(l)))
@@ -842,14 +1383,59 @@ impl<'m> Work<'m> {
         }
     }
 
+    /// Whether a plane touches a cylinder or a sphere: a contact that cuts
+    /// nothing, after which the result is checked before it is returned.
+    pub(crate) fn tangent(&self) -> bool {
+        self.tangent
+    }
+
     /// Whether the operands meet anywhere: a face cut, or a coplanar pair.
     pub(crate) fn touches(&self) -> bool {
         self.cuts.iter().any(|c| !c.is_empty()) || self.coplanar.iter().any(|c| !c.is_empty())
     }
 }
 
+/// The line where the planes of faces `x` and `y` meet, over the pair's
+/// boxes; `None` for parallel planes.
+fn plane_line(x: &OpFace, y: &OpFace) -> Option<Line> {
+    let d = x.normal.cross(&y.normal);
+    let sin = d.magnitude();
+    if sin <= 1e-12 {
+        return None;
+    }
+    let d = d * (1.0 / sin);
+    // From the middle of the pair's box, projected into the first plane,
+    // square to the line within that plane to the second: its distance from
+    // the second plane over the sine. Solving the two plane equations
+    // together loses every digit the planes share when they nearly
+    // coincide.
+    let m = (x.bbox.0 + x.bbox.1 + y.bbox.0 + y.bbox.1) * 0.25;
+    let c = m - x.normal * x.normal.dot(&(m - x.origin));
+    let w = x.normal.cross(&d);
+    let p = c + w * (y.normal.dot(&(c - y.origin)) / sin);
+    let mut bb = x.bbox;
+    grow(&mut bb, y.bbox.0);
+    grow(&mut bb, y.bbox.1);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for cx in [bb.0.x, bb.1.x] {
+        for cy in [bb.0.y, bb.1.y] {
+            for cz in [bb.0.z, bb.1.z] {
+                let t = (Vector3::new(cx, cy, cz) - p).dot(&d);
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+        }
+    }
+    let pad = 1.0 + (hi - lo);
+    let (lo, hi) = (lo - pad, hi + pad);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    Some(Line::new(p + d * lo, p + d * hi))
+}
+
 /// Face `fid` of operand `side` (solid `solid`), read: refused unless its
-/// surface is a plane.
+/// surface is a plane, a cylinder or a sphere.
 fn read_face<'m>(
     model: &'m BRepModel,
     side: usize,
@@ -864,15 +1450,27 @@ fn read_face<'m>(
         .surfaces
         .get(face.surface_id)
         .ok_or(GeneralBooleanError::Missing("surface"))?;
-    let not_planar = GeneralBooleanError::NotPlanar { solid, face: fid };
-    let frame = match AnalyticSurface::from_surface(ks) {
-        Ok(AnalyticSurface::Plane { frame }) => frame,
-        _ => return Err(not_planar),
+    let unsupported = |kind: &'static str| GeneralBooleanError::UnsupportedSurface {
+        solid,
+        face: fid,
+        kind,
     };
+    let surface = AnalyticSurface::from_surface(ks).map_err(|_| unsupported(ks.type_name()))?;
+    if matches!(
+        surface,
+        AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
+    ) {
+        return Err(unsupported(surface.kind()));
+    }
     let dom = face_domain(model, fid)?;
-    let normal = if dom.reversed { -frame.z } else { frame.z };
-    let e1 = frame.x;
-    let e2 = normal.cross(&e1);
+    let frame = *surface.frame();
+    let (normal, e1, e2) = match surface {
+        AnalyticSurface::Plane { .. } => {
+            let normal = if dom.reversed { -frame.z } else { frame.z };
+            (normal, frame.x, normal.cross(&frame.x))
+        }
+        _ => (Vector3::ZERO, frame.x, frame.y),
+    };
     let mut loops = Vec::new();
     let mut bbox = EMPTY_BOX;
     for &lid in std::iter::once(&face.outer_loop).chain(face.inner_loops.iter()) {
@@ -901,21 +1499,60 @@ fn read_face<'m>(
         }
         loops.push(uses);
     }
+    // A curved trim bulges past its vertices; a sphere's whole face has
+    // none.
+    for t in dom.trims() {
+        let straight = t
+            .curve
+            .as_ref()
+            .is_some_and(|c| matches!(c, super::pcurve::TrimCurve::Edge(e) if matches!(e.form, Form::Line { .. })));
+        if !straight {
+            let (lo, hi) = t.bbox();
+            grow(&mut bbox, lo);
+            grow(&mut bbox, hi);
+        }
+    }
+    let chart = match surface {
+        AnalyticSurface::Plane { .. } => Chart::Plane {
+            origin: frame.origin,
+            e1,
+            e2,
+        },
+        AnalyticSurface::Cylinder { radius, .. } => {
+            let side_sign = if dom.reversed { -1.0 } else { 1.0 };
+            let v_mid = 0.5 * (dom.lo.y + dom.hi.y);
+            Chart::cylinder(frame, radius, dom.lo.y, dom.hi.y).oriented(
+                frame.origin + frame.x * radius + frame.z * v_mid,
+                frame.x * side_sign,
+                1e-3 * radius,
+            )
+        }
+        AnalyticSurface::Sphere { radius, .. } => {
+            let r = Vector3::new(radius, radius, radius);
+            grow(&mut bbox, frame.origin - r);
+            grow(&mut bbox, frame.origin + r);
+            Chart::sphere(frame.origin, radius, frame.z)
+        }
+        _ => return Err(unsupported(surface.kind())),
+    };
     Ok(OpFace {
         side,
         id: fid,
         dom,
+        surface,
         origin: frame.origin,
         normal,
         e1,
         e2,
         loops,
         bbox: padded(bbox, tol::LINEAR),
+        chart,
+        unbounded: false,
     })
 }
 
-/// Edge `eid`, read: refused unless it is straight; its vertices go into the
-/// pool.
+/// Edge `eid`, read: refused unless it is straight, a circle or arc, or an
+/// ellipse or its arc; its vertices go into the pool.
 fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Result<OpEdge<'m>> {
     let edge = model
         .edges
@@ -926,14 +1563,16 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         .get(edge.curve_id)
         .ok_or(GeneralBooleanError::Missing("curve"))?;
     let (r0, r1) = (edge.param_range.start, edge.param_range.end);
+    let unsupported = GeneralBooleanError::UnsupportedCurve { edge: eid };
     let at = |t: f64| -> Result<Point3> {
         curve
             .point_at(t)
-            .map_err(|_| GeneralBooleanError::NotLine { edge: eid })
+            .map_err(|_| GeneralBooleanError::UnsupportedCurve { edge: eid })
     };
     let (c0, c1) = (at(r0)?, at(r1)?);
     let chord = c1 - c0;
     let len = chord.magnitude();
+    let mut straight = true;
     for f in [0.25, 0.5, 0.75] {
         let q = at(r0 + (r1 - r0) * f)?;
         let off = if len > 0.0 {
@@ -942,8 +1581,27 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
             q.distance(&c0)
         };
         if off > tol::LINEAR {
-            return Err(GeneralBooleanError::NotLine { edge: eid });
+            straight = false;
         }
+    }
+    let mut bbox = EMPTY_BOX;
+    grow(&mut bbox, c0);
+    grow(&mut bbox, c1);
+    if !straight {
+        let e = EdgeCurve::read(curve).map_err(|_| unsupported.clone())?;
+        if !matches!(e.form, Form::Trig(_)) {
+            return Err(unsupported);
+        }
+        const N: usize = 64;
+        let mut prev = c0;
+        let mut sag: f64 = 0.0;
+        for k in 1..=N {
+            let q = e.eval(r0 + (r1 - r0) * k as f64 / N as f64);
+            sag = sag.max(q.distance(&prev));
+            grow(&mut bbox, q);
+            prev = q;
+        }
+        bbox = padded(bbox, sag);
     }
     let vp = |v: u32| -> Result<Point3> {
         Ok(model
@@ -962,6 +1620,8 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         range: (r0, r1),
         ends: if forward { (s, e) } else { (e, s) },
         forward,
+        straight,
+        bbox,
         base: usize::MAX,
     })
 }

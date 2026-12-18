@@ -589,7 +589,15 @@ pub(crate) fn compute_curve_sample_count(
         (total_length, total_angle) = measure(steps);
     }
 
-    sample_count_from_length_angle(total_length, total_angle, params)
+    // Whether the curve closes over the range: its first and last points
+    // coincide. The probe's turning cannot say so: it sums the turns
+    // between its chords and has none where it closes, so a whole circle
+    // reads 15/16 of a turn.
+    let closes = match (curve.point_at(t_start), curve.point_at(t_end)) {
+        (Ok(a), Ok(b)) => (b - a).magnitude() <= 1e-9 * total_length,
+        _ => false,
+    };
+    sample_count_from_length_angle(total_length, total_angle, closes, params)
 }
 
 /// The probe's turning angle beyond which a curve is taken to wind round
@@ -608,6 +616,7 @@ const MAX_PROBE_STEPS: usize = 4096;
 fn sample_count_from_length_angle(
     total_length: f64,
     total_angle: f64,
+    closes: bool,
     params: &TessellationParams,
 ) -> usize {
     // 1. Arc-length constraint.
@@ -668,14 +677,17 @@ fn sample_count_from_length_angle(
     // further only manufactures the sub-resolvable cluster. We therefore cap
     // the count by the chord-length budget (`ceil(L / chord_tolerance)`),
     // bypassing the angle term and the `min_segments` floor — BUT only for
-    // OPEN arcs (`total_angle < 2π - ε`). A closed loop (full circle, e.g. a
-    // tiny circular hole) has `total_angle ≈ 2π` and must keep ≥3 samples to
-    // remain a triangulable ring, so it is excluded from the collapse. The
-    // count never drops below 1 (a single segment / two endpoint samples), and
-    // because the count is a pure function of `(L, angle, params)`, every face
-    // bounding the edge derives the identical value — shared-edge coherence,
-    // and thus watertightness, is preserved by construction.
-    let is_open_arc = total_angle < std::f64::consts::TAU - 1e-6;
+    // OPEN arcs. A closed loop (full circle, e.g. a tiny circular hole, or
+    // the cap of a rod thinner than the chord) must keep ≥3 samples to
+    // remain a triangulable ring, so it is excluded from the collapse: by
+    // `closes` (its ends coincide), since the probe's turning of a whole
+    // circle is short of 2π by its closing turn, and by a turning of a whole
+    // turn or more. The count never drops below 1 (a single segment / two
+    // endpoint samples), and because the count is a pure function of
+    // `(L, angle, closes, params)`, every face bounding the edge derives the
+    // identical value — shared-edge coherence, and thus watertightness, is
+    // preserved by construction.
+    let is_open_arc = !closes && total_angle < std::f64::consts::TAU - 1e-6;
     if is_open_arc
         && params.chord_tolerance > 0.0
         && total_length > 0.0
