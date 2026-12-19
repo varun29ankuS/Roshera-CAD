@@ -9,6 +9,7 @@
 //! solid, because the hole is genuinely not material.
 
 use crate::math::{Point3, Vector3};
+use crate::primitives::curve::Curve;
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
 use crate::primitives::shell::ShellId;
@@ -240,11 +241,8 @@ impl<'m> BoundaryIndex<'m> {
                 let (a, b) = (edge.param_range.start, edge.param_range.end);
                 (a.min(b), a.max(b))
             };
-            let mut candidates = [t0, t1, t0];
-            if let Ok((t, _)) = curve.closest_point(&p, model.tolerance()) {
-                candidates[2] = t.clamp(t0, t1);
-            }
-            for t in candidates {
+            let (candidates, n) = edge_candidates(curve, p, t0, t1, model.tolerance());
+            for &t in &candidates[..n] {
                 let cp = match curve.point_at(t) {
                     Ok(cp) => cp,
                     Err(_) => continue,
@@ -270,6 +268,119 @@ impl<'m> BoundaryIndex<'m> {
         }
         best
     }
+}
+
+/// The parameters of `curve` over its edge's range `[t0, t1]` the edge pass
+/// measures `p` against, the first `n` of the array: the range's ends, the
+/// curve's own closest point clamped into the range, and where the curve
+/// needs it ([`needs_range_search`]) the range's own nearest point.
+///
+/// The curve's own closest point is over its whole curve, and clamped into
+/// the range it misses a nearest point inside the range wherever the whole
+/// curve has a nearer one outside it: there the range is searched
+/// ([`nearest_in_range`]). When that point already lies inside the range
+/// unclamped, it is the nearest of the whole curve and so of the range: it
+/// is only refined there ([`refine_in_range`]), not searched for. The flag
+/// is read from the curve here, not when the index is built:
+/// `classify_point` builds an index per query, so a flag kept in the index
+/// was a second lookup of every edge per query, on solids with no ellipse
+/// too.
+fn edge_candidates(
+    curve: &dyn Curve,
+    p: Point3,
+    t0: f64,
+    t1: f64,
+    tolerance: crate::math::Tolerance,
+) -> ([f64; 5], usize) {
+    let mut candidates = [t0, t1, t0, t0, t0];
+    let mut n = 2;
+    let mut own = None;
+    if let Ok((t, _)) = curve.closest_point(&p, tolerance) {
+        candidates[n] = t.clamp(t0, t1);
+        n += 1;
+        own = Some(t);
+    }
+    if needs_range_search(curve) {
+        match own {
+            Some(t) if t >= t0 && t <= t1 => {
+                candidates[n] = refine_in_range(curve, p, t, t0, t1);
+                n += 1;
+            }
+            _ => {
+                if let Some([a, b]) = nearest_in_range(curve, p, t0, t1) {
+                    candidates[n] = a;
+                    candidates[n + 1] = b;
+                    n += 2;
+                }
+            }
+        }
+    }
+    (candidates, n)
+}
+
+/// Whether the nearest point of `curve` within an edge's range can lie
+/// inside the range while the curve's own closest point, clamped into it,
+/// does not give it: on an ellipse, whose kernel closest point samples its
+/// whole turn and which has two local nearest points
+/// (`tests/boolean_general_curved_pairs.rs::steinmetz_classifies_points_
+/// beside_its_edges` reads points Inside without the search). No other
+/// curve type has a test showing a wrong answer without it; on a line or a
+/// circle the clamped closest point and the range's ends are exact.
+fn needs_range_search(curve: &dyn Curve) -> bool {
+    curve.as_any().is::<crate::primitives::curve::Ellipse>()
+}
+
+/// The parameter of the point of `curve` over `[t0, t1]` nearest `p`: the
+/// nearest of samples along the range, refined by Newton's method on
+/// `(C(t) − p)·C'(t) = 0` kept inside the range. Each candidate it returns
+/// is a parameter of the range, so the caller's least distance only falls.
+fn nearest_in_range(curve: &dyn Curve, p: Point3, t0: f64, t1: f64) -> Option<[f64; 2]> {
+    const SAMPLES: usize = 32;
+    if !(t1 > t0) {
+        return None;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for k in 0..=SAMPLES {
+        let t = t0 + (t1 - t0) * k as f64 / SAMPLES as f64;
+        if let Ok(q) = curve.point_at(t) {
+            let d = (q - p).magnitude_squared();
+            if best.is_none_or(|(_, b)| d < b) {
+                best = Some((t, d));
+            }
+        }
+    }
+    let Some((start, _)) = best else {
+        return None;
+    };
+    Some([start, refine_in_range(curve, p, start, t0, t1)])
+}
+
+/// Newton's method on `(C(t) − p)·C'(t) = 0` from `start`, every step kept
+/// inside `[t0, t1]`: the parameter of the local nearest point of `curve`
+/// to `p` that `start` leads to.
+fn refine_in_range(curve: &dyn Curve, p: Point3, start: f64, t0: f64, t1: f64) -> f64 {
+    const STEPS: usize = 30;
+    let mut t = start;
+    for _ in 0..STEPS {
+        let Ok(cp) = curve.evaluate(t) else {
+            break;
+        };
+        let w = cp.position - p;
+        let d1 = cp.derivative1;
+        let d2 = cp.derivative2.unwrap_or(Vector3::ZERO);
+        let f = w.dot(&d1);
+        let slope = d1.dot(&d1) + w.dot(&d2);
+        if !(slope > 0.0) || !f.is_finite() {
+            break;
+        }
+        let next = (t - f / slope).clamp(t0, t1);
+        let done = (next - t).abs() <= 1e-15 * (1.0 + t.abs());
+        t = next;
+        if done {
+            break;
+        }
+    }
+    t
 }
 
 /// The boundary's ANGLE-WEIGHTED PSEUDONORMAL at a nearest point (Bærentzen &
@@ -477,6 +588,133 @@ mod tests {
             GeometryId::Solid(s) => s,
             o => panic!("expected solid, got {o:?}"),
         }
+    }
+
+    /// On a line or a circle edge the clamped closest point and the range's
+    /// ends already hold the nearest point within the range: the range
+    /// search, skipped there, finds nothing nearer. Checked on every edge
+    /// of a box and of a turned cylinder whose seam and rims are lines and
+    /// circles, from points all round them.
+    #[test]
+    fn range_search_finds_nothing_nearer_on_lines_and_circles() {
+        let mut m = BRepModel::new();
+        let b = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(4.0, 3.0, 2.0)
+            .expect("box"));
+        let c = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(
+                Point3::new(1.0, -2.0, 0.5),
+                Vector3::new(0.3, -0.7, 0.5),
+                1.5,
+                3.0,
+            )
+            .expect("cyl"));
+        let mut checked = 0;
+        for solid in [b, c] {
+            let shells = m.solids.get(solid).expect("solid").all_shells();
+            for sh in shells {
+                for &fid in &m.shells.get(sh).expect("shell").faces {
+                    let face = m.faces.get(fid).expect("face");
+                    for lid in
+                        std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied())
+                    {
+                        for &eid in &m.loops.get(lid).expect("loop").edges {
+                            let e = m.edges.get(eid).expect("edge");
+                            let curve = m.curves.get(e.curve_id).expect("curve");
+                            let (t0, t1) = (
+                                e.param_range.start.min(e.param_range.end),
+                                e.param_range.start.max(e.param_range.end),
+                            );
+                            assert!(!needs_range_search(curve), "{}", curve.type_name());
+                            for k in 0..64 {
+                                let a = k as f64 * 0.37;
+                                let p = Point3::new(
+                                    3.0 * a.cos(),
+                                    2.5 * (1.3 * a).sin(),
+                                    2.0 * (0.7 * a).cos(),
+                                );
+                                let d = |t: f64| (curve.point_at(t).expect("eval") - p).magnitude();
+                                let mut quick = d(t0).min(d(t1));
+                                if let Ok((t, _)) = curve.closest_point(&p, m.tolerance()) {
+                                    quick = quick.min(d(t.clamp(t0, t1)));
+                                }
+                                let searched = nearest_in_range(curve, p, t0, t1)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(d)
+                                    .fold(f64::INFINITY, f64::min);
+                                assert!(
+                                    searched >= quick - 1e-12,
+                                    "edge {eid}: search {searched} < quick {quick}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    /// On ellipse arcs the edge pass's candidates hold the arc's nearest
+    /// point to every query point, to 1e-9: where the ellipse's own closest
+    /// point falls inside the arc it is refined, not searched past; where it
+    /// falls outside, the arc is searched. Checked against a dense scan of
+    /// each arc refined by Newton's method, on arcs short and long, across
+    /// the parameter's wrap and past a whole turn's start, from points all
+    /// round and close to the curve.
+    #[test]
+    fn edge_candidates_hold_an_ellipse_arcs_nearest_point() {
+        use crate::primitives::curve::Ellipse;
+        let e = Ellipse::new(
+            Point3::new(0.5, -1.0, 2.0),
+            Vector3::new(0.6, 0.8, 0.0),
+            Vector3::new(-0.8, 0.6, 0.0),
+            3.0,
+            1.2,
+        )
+        .expect("ellipse");
+        let tolerance = BRepModel::new().tolerance();
+        let arcs = [(0.3, 1.9), (2.5, 5.8), (-1.0, 0.7), (4.0, 7.5), (1.0, 1.4)];
+        let mut checked = 0;
+        for (t0, t1) in arcs {
+            let dist = |t: f64, p: Point3| (e.point_at(t).expect("eval") - p).magnitude();
+            for k in 0..200 {
+                let a = k as f64 * 0.731;
+                let s = 0.05 + 2.5 * ((k % 7) as f64 / 6.0);
+                let p = Point3::new(
+                    0.5 + (3.0 + s * a.cos()) * (1.3 * a).cos(),
+                    -1.0 + (1.2 + s) * (0.9 * a).sin(),
+                    2.0 + 0.4 * (2.1 * a).sin(),
+                );
+                let (c, n) = edge_candidates(&e, p, t0, t1, tolerance);
+                let got = c[..n]
+                    .iter()
+                    .map(|&t| dist(t, p))
+                    .fold(f64::INFINITY, f64::min);
+                // Every local least of a dense scan, refined.
+                const SCAN: usize = 4000;
+                let ts: Vec<f64> = (0..=SCAN)
+                    .map(|j| t0 + (t1 - t0) * j as f64 / SCAN as f64)
+                    .collect();
+                let ds: Vec<f64> = ts.iter().map(|&t| dist(t, p)).collect();
+                let mut want = ds[0].min(ds[SCAN]);
+                for j in 1..SCAN {
+                    if ds[j] <= ds[j - 1] && ds[j] <= ds[j + 1] {
+                        want = want
+                            .min(ds[j])
+                            .min(dist(refine_in_range(&e, p, ts[j], t0, t1), p));
+                    }
+                }
+                assert!(
+                    got <= want + 1e-9,
+                    "arc ({t0}, {t1}) point {p:?}: candidates {got}, nearest {want}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 1000);
     }
 
     #[test]

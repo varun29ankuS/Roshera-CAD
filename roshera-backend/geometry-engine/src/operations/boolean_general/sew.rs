@@ -382,10 +382,10 @@ const GAUSS: [(f64, f64); 5] = [
 /// Scan lines a curved face's chart region is integrated along.
 const SCAN_LINES: usize = 96;
 
-/// `∬ (area, ⅓ x·n, x)` over the region the closed polygons `polys` bound by
-/// parity in the chart, `n` the face's outward normal, by Gauss–Legendre
-/// along scan lines and the midpoint rule across them.
-fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>]) -> (f64, f64, Vector3) {
+/// `∬ (area, ⅓ (x − c)·n, x)` over the region the closed polygons `polys`
+/// bound by parity in the chart, `n` the face's outward normal, by
+/// Gauss–Legendre along scan lines and the midpoint rule across them.
+fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>], c: Point3) -> (f64, f64, Vector3) {
     let pts = || polys.iter().flatten();
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut xlo, mut xhi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -427,7 +427,7 @@ fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>]) -> (f64, f64, Vector3)
                 let jac = du.cross(&dv).magnitude() / (4.0 * h * h);
                 let weight = w * half * dy * jac;
                 area += weight;
-                volume += weight * x.dot(&f.outward_at(x)) / 3.0;
+                volume += weight * (x - c).dot(&f.outward_at(x)) / 3.0;
                 moment += x * weight;
             }
         }
@@ -435,21 +435,171 @@ fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>]) -> (f64, f64, Vector3)
     (area, volume, moment)
 }
 
-/// A face's area and its share of the enclosed volume, `⅓ ∬ x·n dA`: exact
-/// shoelace sums on a plane, integrated over the chart on a curved face (a
-/// sphere's unbounded region as the whole sphere less its holes).
-fn face_measure(f: &KeptFace, sel: &Selected) -> (f64, f64) {
+/// A face's area and its share of the enclosed volume, `⅓ ∬ (x − c)·n dA`
+/// about a point `c` near the parts: exact shoelace sums on a plane,
+/// integrated over the chart on a curved face (a sphere's unbounded region
+/// as the whole sphere less its holes). A closed sheet's sum is its volume
+/// about any point; about the world origin, far from it, each face's share
+/// is its distance times its area, and the chart quadrature's error on a
+/// curved face, times that distance, outweighs the volume itself (a
+/// Steinmetz pair 3e5 mm out lost its sign and came back empty).
+fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
     if f.is_plane() {
         let area = face_area(f, sel);
-        return (area, f.normal.dot(&f.origin) * area / 3.0);
+        return (area, f.normal.dot(&(f.origin - c)) * area / 3.0);
     }
-    let (area, volume, _) = curved_integrals(f, sel);
+    if let Some(m) = cylinder_measure(f, sel, c) {
+        return m;
+    }
+    let (area, volume, _) = curved_integrals(f, sel, c);
     (area, volume)
+}
+
+/// The fraction of a face's share of the volume the chart quadrature
+/// ([`integrate_region`]) is held to resolve, where no sheet of a result
+/// bounds material: a sheet (not flat) whose volume is within this of its
+/// chart-measured shares has no known sign, and is refused rather than
+/// answered empty. On a cylinder's sleeve the quadrature erred by 2e-4 and
+/// 1e-3 of the share (`sew::tests::a_cylinder_faces_share_is_exact`); on a
+/// ball 2.6e-6 of its radius wider than the cylinder it sits in (the
+/// suite's sphere-in-a-cylinder, b − a, a ring of 1.4e-6 mm³ round a band
+/// of the ball whose share is 0.27 mm³) the ring came back empty with this
+/// set to 1e-2: the band's share erred by 3.3e-2 of itself, 1.5e-3 to
+/// 2.8e-3 at 1e-4 of the radius, 2e-4 at 1e-2
+/// (`sew::tests::a_thin_ball_band_share_is_within_the_quadrature_bound`).
+/// So the whole share, 30 times the worst measured: an empty answer stands
+/// only where a sheet's volume is more negative than its chart-measured
+/// shares together.
+const QUADRATURE_RESOLVES: f64 = 1.0;
+
+/// Equal parts of an ellipse piece's parameter range, each integrated by
+/// [`GAUSS`], for [`cylinder_measure`].
+const ELLIPSE_PARTS: usize = 32;
+
+/// A cylinder face's area and its share of the enclosed volume,
+/// `⅓ ∬ (x − c)·n dA`, from its loops alone by Stokes' theorem on the
+/// cylinder, as springrep's `measure.rs` turns face integrals into loop
+/// integrals with the inner integral in closed form.
+///
+/// With `θ` the angle about the axis from `frame.x` and `z` the height
+/// along it, `dA = r dθ dz`; the outward normal is `s·e(θ)` (`s = −1` on a
+/// face turned against its surface), so `(x − c)·n = s·g(θ)` with
+/// `g(θ) = r + (o − c)·e(θ)`, free of `z`. The one-form `−z f(θ) dθ` is
+/// single valued round the cylinder and its exterior derivative is
+/// `f dθ∧dz`, so `∬ f dθ dz = s ∮ −z f(θ) dθ` round the face's loops (they
+/// run counter-clockwise about the outward normal, `(θ, z)`'s own sense
+/// where `s = 1`). `z` is measured from `c`'s height: `∮ f(θ) dθ` round
+/// a region's whole boundary is zero, so the origin of `z` changes nothing
+/// but the rounding.
+///
+/// A ruling adds nothing (`dθ = 0`); a circle round the axis has one `z`
+/// and `∫ g dθ` in closed form; an ellipse (a plane's oblique cut, a
+/// Steinmetz edge) is integrated along its own parameter by Gauss–Legendre,
+/// its integrand smooth there. The chart quadrature this replaces, on a
+/// thin coaxial sleeve, erred by about the sleeve's own volume
+/// (`sew::tests::a_cylinder_faces_share_is_exact` measures it), and the
+/// sleeve came back empty. `None` for a face whose loops run along any
+/// other piece (a swept branch): the chart quadrature measures it.
+fn cylinder_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    let AnalyticSurface::Cylinder { frame, radius: r } = f.surface else {
+        return None;
+    };
+    let s = if f.reversed { -1.0 } else { 1.0 };
+    let oc = frame.origin - c;
+    let (ga, gb) = (oc.dot(&frame.x), oc.dot(&frame.y));
+    let zc = (c - frame.origin).dot(&frame.z);
+    let local = |p: Point3| {
+        let w = p - frame.origin;
+        (w.dot(&frame.x), w.dot(&frame.y), w.dot(&frame.z) - zc)
+    };
+    let angle = |p: Point3| {
+        let (x, y, _) = local(p);
+        y.atan2(x)
+    };
+    let g = |t: f64| r + ga * t.cos() + gb * t.sin();
+    // `∫ g dθ` from `t0` to `t1`.
+    let g_from =
+        |t0: f64, t1: f64| r * (t1 - t0) + ga * (t1.sin() - t0.sin()) - gb * (t1.cos() - t0.cos());
+    // `∮ −z dθ` and `∮ −z g(θ) dθ` round the loops.
+    let (mut i_area, mut i_volume) = (0.0, 0.0);
+    for h in f.loops.iter().flatten() {
+        let (first, last) = sel.pieces[h.piece];
+        let along = if h.fwd { 1.0 } else { -1.0 };
+        match &sel.shapes[h.piece].curve {
+            PieceCurve::Line => {
+                // A ruling: both ends at one angle about the axis, to the
+                // pool's rounding.
+                let (px, py, _) = local(sel.points[first]);
+                let (qx, qy, _) = local(sel.points[last]);
+                if (px * qy - py * qx).abs() > tol::LINEAR * r || px * qx + py * qy <= 0.0 {
+                    return None;
+                }
+            }
+            PieceCurve::Circle {
+                centre,
+                normal,
+                radius,
+            } => {
+                let (cx, cy, z) = local(*centre);
+                let up = normal.dot(&frame.z);
+                if (up.abs() - 1.0).abs() > 1e-12
+                    || cx.hypot(cy) > tol::LINEAR
+                    || (radius - r).abs() > tol::LINEAR
+                {
+                    return None;
+                }
+                // Counter-clockwise about `normal` from the piece's first
+                // vertex to its last, all the way round where they are one.
+                let t0 = angle(sel.points[first]);
+                let turn = if first == last {
+                    std::f64::consts::TAU
+                } else {
+                    (up.signum() * (angle(sel.points[last]) - t0)).rem_euclid(std::f64::consts::TAU)
+                };
+                let t1 = t0 + up.signum() * turn;
+                i_area -= along * z * (t1 - t0);
+                i_volume -= along * z * g_from(t0, t1);
+            }
+            PieceCurve::Ellipse {
+                centre,
+                major_axis,
+                minor_axis,
+                major,
+                minor,
+                t0,
+                t1,
+            } => {
+                let step = (t1 - t0) / ELLIPSE_PARTS as f64;
+                for k in 0..ELLIPSE_PARTS {
+                    let mid = t0 + step * (k as f64 + 0.5);
+                    for (node, w) in GAUSS {
+                        let t = mid + 0.5 * step * node;
+                        let (st, ct) = t.sin_cos();
+                        let p = *centre + *major_axis * (major * ct) + *minor_axis * (minor * st);
+                        let d = *major_axis * (-major * st) + *minor_axis * (minor * ct);
+                        let (x, y, z) = local(p);
+                        let (dx, dy) = (d.dot(&frame.x), d.dot(&frame.y));
+                        let rho2 = x * x + y * y;
+                        if !(rho2 > 0.0) {
+                            return None;
+                        }
+                        let dtheta = (x * dy - y * dx) / rho2;
+                        let weight = along * w * 0.5 * step * dtheta;
+                        i_area -= weight * z;
+                        i_volume -= weight * z * g(y.atan2(x));
+                    }
+                }
+            }
+            PieceCurve::Swept { .. } => return None,
+        }
+    }
+    let (area, volume) = (s * r * i_area, r * i_volume / 3.0);
+    (area.is_finite() && volume.is_finite()).then_some((area, volume))
 }
 
 /// [`integrate_region`] over a curved face's region (a sphere's unbounded
 /// region as the whole sphere less its holes).
-fn curved_integrals(f: &KeptFace, sel: &Selected) -> (f64, f64, Vector3) {
+fn curved_integrals(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64, Vector3) {
     let g = geo(f, sel);
     let polys: Vec<Vec<Vector2>> = f
         .loops
@@ -457,10 +607,10 @@ fn curved_integrals(f: &KeptFace, sel: &Selected) -> (f64, f64, Vector3) {
         .map(|l| arrange::loop_polygon(&g, l))
         .collect();
     if !f.unbounded {
-        return integrate_region(f, &polys);
+        return integrate_region(f, &polys, c);
     }
     let AnalyticSurface::Sphere { frame, radius } = f.surface else {
-        return integrate_region(f, &polys);
+        return integrate_region(f, &polys, c);
     };
     // The whole sphere: `⅓ ∬ (x − c)·n dA` is `±r/3` of its area, `∬ n dA`
     // over a closed surface is zero, and `∬ x dA` is its area at its centre.
@@ -469,7 +619,7 @@ fn curved_integrals(f: &KeptFace, sel: &Selected) -> (f64, f64, Vector3) {
     let whole_volume = side * radius * whole_area / 3.0;
     let (mut area, mut volume, mut moment) = (whole_area, whole_volume, frame.origin * whole_area);
     for p in &polys {
-        let (a, v, m) = integrate_region(f, std::slice::from_ref(p));
+        let (a, v, m) = integrate_region(f, std::slice::from_ref(p), c);
         area -= a;
         volume -= v;
         moment = moment - m;
@@ -517,7 +667,7 @@ fn sphere_hint(f: &KeptFace, sel: &Selected) -> Point3 {
             .fold(f64::INFINITY, f64::min)
     };
     let inside = |p: Point3| matches!(locate(f, sel, p), Where::Inside(_));
-    let (area, _, moment) = curved_integrals(f, sel);
+    let (area, _, moment) = curved_integrals(f, sel, c);
     let centroid = (area > 0.0)
         .then(|| unit(moment * (1.0 / area) - c))
         .flatten()
@@ -804,7 +954,32 @@ pub(crate) fn sew(mut sel: Selected) -> Result<Sewn> {
         }
         // Each sheet's volume, positive where it bounds material from
         // outside, and its area.
-        let measures: Vec<(f64, f64)> = faces.iter().map(|f| face_measure(f, &sel)).collect();
+        // Each sheet measured about the middle of its own box
+        // ([`face_measure`]): a sheet's volume is the same about any point,
+        // its quadrature error is not, and grows with the distance.
+        let centres: Vec<Point3> = sheets
+            .iter()
+            .map(|s| {
+                let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut hi = -lo;
+                for &f in s {
+                    let (a, b) = face_box(&faces[f], &sel);
+                    lo = lo.min(&a);
+                    hi = hi.max(&b);
+                }
+                let mid = (lo + hi) * 0.5;
+                if mid.is_finite() {
+                    mid
+                } else {
+                    Point3::ZERO
+                }
+            })
+            .collect();
+        let measures: Vec<(f64, f64)> = faces
+            .iter()
+            .enumerate()
+            .map(|(i, f)| face_measure(f, &sel, centres[sheet_of[i]]))
+            .collect();
         let volumes: Vec<f64> = sheets
             .iter()
             .map(|s| s.iter().map(|&f| measures[f].1).sum())
@@ -828,7 +1003,34 @@ pub(crate) fn sew(mut sel: Selected) -> Result<Sewn> {
         }
         let bodies: Vec<usize> = (0..sheets.len()).filter(|&k| volumes[k] > 0.0).collect();
         if bodies.is_empty() {
-            return Err(GeneralBooleanError::EmptyResult);
+            // No sheet bounds material. Where a sheet's volume is within
+            // what its chart-measured faces resolve, its sign is not known,
+            // and an empty answer would be a guess: refused instead.
+            let unresolved = sheets
+                .iter()
+                .zip(&volumes)
+                .zip(&flat)
+                .any(|((s, &v), &thin)| {
+                    if thin {
+                        return false;
+                    }
+                    let resolves: f64 = s
+                        .iter()
+                        .filter(|&&f| {
+                            !faces[f].is_plane()
+                                && cylinder_measure(&faces[f], &sel, centres[sheet_of[f]]).is_none()
+                        })
+                        .map(|&f| QUADRATURE_RESOLVES * measures[f].1.abs())
+                        .sum();
+                    v.abs() <= resolves
+                });
+            return Err(if unresolved {
+                GeneralBooleanError::UnsupportedContact(
+                    "a result whose volume is below what its curved faces' measure resolves",
+                )
+            } else {
+                GeneralBooleanError::EmptyResult
+            });
         }
         // A void lies in the smallest body round it.
         let mut voids: Vec<usize> = Vec::new();
@@ -997,5 +1199,246 @@ fn copies(
         faces: sewn_faces,
         bodies: bodies.iter().map(|&k| sheets[k].clone()).collect(),
         voids: voids.iter().map(|&k| sheets[k].clone()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::planar;
+    use super::*;
+    use crate::math::Matrix4;
+    use crate::operations::transform::{transform_solid, TransformOptions};
+    use crate::operations::BooleanOp;
+    use crate::primitives::solid::SolidId;
+    use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+    use std::f64::consts::PI;
+
+    fn rod(
+        m: &mut BRepModel,
+        pose: Matrix4,
+        base: Point3,
+        axis: Vector3,
+        r: f64,
+        h: f64,
+    ) -> SolidId {
+        let GeometryId::Solid(id) = TopologyBuilder::new(m)
+            .create_cylinder_3d(base, axis, r, h)
+            .expect("cylinder")
+        else {
+            panic!("not a solid")
+        };
+        transform_solid(m, id, pose, TransformOptions::default()).expect("pose");
+        id
+    }
+
+    fn poses() -> [(&'static str, Matrix4); 2] {
+        [
+            ("unrotated", Matrix4::IDENTITY),
+            (
+                "turned",
+                Matrix4::rotation_axis(
+                    Point3::new(5.0, 5.0, 5.0),
+                    Vector3::new(0.3, -0.7, 0.5),
+                    0.83,
+                )
+                .expect("rotation"),
+            ),
+        ]
+    }
+
+    /// The faces `sew` measures for `op` of `a` and `b`, and the middle of
+    /// their box it measures them about.
+    fn kept(
+        m: &BRepModel,
+        a: SolidId,
+        b: SolidId,
+        op: BooleanOp,
+    ) -> (Vec<KeptFace>, Selected, Point3) {
+        let work = planar::Work::new(m, a, b).expect("work");
+        let (mut sel, _) = work.select(op).expect("select");
+        let mut faces = merge_same_surface(sel.faces.clone(), &sel).expect("merge");
+        drop_straight_vertices(&mut faces, &mut sel);
+        let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = -lo;
+        for f in &faces {
+            let (p, q) = face_box(f, &sel);
+            lo = lo.min(&p);
+            hi = hi.max(&q);
+        }
+        (faces, sel, (lo + hi) * 0.5)
+    }
+
+    /// A thin coaxial sleeve, b - a: b of radius `2(1 + rel)` over z 2..8,
+    /// a of radius 2 over z 0..10. Each lateral face's share about any
+    /// point is `±r·A/3` (`A = 2πr·6`, the cosine terms of `g` integrate to
+    /// nothing round a whole turn), within 1e-12 of itself measured
+    /// exactly; the chart quadrature's error on each is printed beside it
+    /// (run with `--nocapture`): it is the measurement the exact share
+    /// replaced it for. The sleeve's whole volume comes out positive and
+    /// within the caps' polygon error (64 sides: 1.6e-3 of their shares).
+    #[test]
+    fn a_cylinder_faces_share_is_exact() {
+        for rel in [1e-4, 1e-6] {
+            for (pose_name, pose) in poses() {
+                let mut m = BRepModel::new();
+                let r = 2.0;
+                let rb = r * (1.0 + rel);
+                let b = rod(
+                    &mut m,
+                    pose,
+                    Point3::new(0.0, 0.0, 2.0),
+                    Vector3::Z,
+                    rb,
+                    6.0,
+                );
+                let a = rod(
+                    &mut m,
+                    pose,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vector3::Z,
+                    r,
+                    10.0,
+                );
+                let (faces, sel, c) = kept(&m, b, a, BooleanOp::Difference);
+                let ring = PI * (rb * rb - r * r) * 6.0;
+                let mut total = 0.0;
+                let mut laterals = 0;
+                for f in &faces {
+                    let (area, share) = face_measure(f, &sel, c);
+                    total += share;
+                    let AnalyticSurface::Cylinder { radius, .. } = f.surface else {
+                        continue;
+                    };
+                    laterals += 1;
+                    let want_area = 2.0 * PI * radius * 6.0;
+                    let want_share = if f.reversed { -1.0 } else { 1.0 } * radius * want_area / 3.0;
+                    let (q_area, q_share, _) = curved_integrals(f, &sel, c);
+                    eprintln!(
+                        "sleeve {rel:e} {pose_name} r {radius}: exact share err {:.3e}, quadrature share err {:.3e} (rel {:.3e}), quadrature area err {:.3e}; sleeve {ring:.6e}",
+                        share - want_share,
+                        q_share - want_share,
+                        (q_share - want_share) / want_share.abs(),
+                        q_area - want_area
+                    );
+                    assert!(
+                        (area - want_area).abs() <= 1e-12 * want_area,
+                        "{rel:e} {pose_name}: area {area} want {want_area}"
+                    );
+                    assert!(
+                        (share - want_share).abs() <= 1e-12 * want_share.abs(),
+                        "{rel:e} {pose_name}: share {share} want {want_share}"
+                    );
+                }
+                assert_eq!(laterals, 2, "{rel:e} {pose_name}: lateral faces");
+                assert!(
+                    (total - ring).abs() <= 1e-2 * ring,
+                    "{rel:e} {pose_name}: sleeve {total} want {ring}"
+                );
+            }
+        }
+    }
+
+    /// The ball's band of the ring a ball a hair wider than its cylinder
+    /// leaves (b − a, ball of radius `R` on the axis of a cylinder of
+    /// radius `ρ`): a zone `|z| <= h`, `h = √(R² − ρ²)`, of area `2πR·2h`
+    /// and share `R·A/3` about any point on the axis plane of symmetry
+    /// (its vector area is zero). The chart quadrature's error on that
+    /// share is printed (`--nocapture`) and held within
+    /// [`QUADRATURE_RESOLVES`] of the share, the bound the empty-result
+    /// guard assumes.
+    #[test]
+    fn a_thin_ball_band_share_is_within_the_quadrature_bound() {
+        for rel in [2.6e-6, 1e-4, 1e-2] {
+            for (pose_name, pose) in poses() {
+                let mut m = BRepModel::new();
+                let rho = 3.058_721_005_716_573;
+                let rr = rho * (1.0 + rel);
+                let GeometryId::Solid(b) = TopologyBuilder::new(&mut m)
+                    .create_sphere_3d(Point3::ORIGIN, rr)
+                    .expect("ball")
+                else {
+                    panic!("not a solid")
+                };
+                transform_solid(&mut m, b, pose, TransformOptions::default()).expect("pose");
+                let a = rod(
+                    &mut m,
+                    pose,
+                    Point3::new(0.0, 0.0, -5.0),
+                    Vector3::Z,
+                    rho,
+                    10.0,
+                );
+                let (faces, sel, _) = kept(&m, b, a, BooleanOp::Difference);
+                let h = (rr * rr - rho * rho).sqrt();
+                let want_area = 2.0 * PI * rr * 2.0 * h;
+                let want_share = rr * want_area / 3.0;
+                let c = pose.transform_point(&Point3::ORIGIN);
+                let mut spheres = 0;
+                for f in &faces {
+                    if !matches!(f.surface, AnalyticSurface::Sphere { .. }) {
+                        continue;
+                    }
+                    spheres += 1;
+                    let (area, share, _) = curved_integrals(f, &sel, c);
+                    let err = (share - want_share).abs() / want_share;
+                    eprintln!(
+                        "ball band {rel:e} {pose_name}: share {share:.6e} want {want_share:.6e} (rel err {err:.3e}), area {area:.6e} want {want_area:.6e}"
+                    );
+                    assert!(
+                        err <= QUADRATURE_RESOLVES,
+                        "{rel:e} {pose_name}: share error {err} of the share"
+                    );
+                }
+                assert_eq!(spheres, 1, "{rel:e} {pose_name}: ball faces kept");
+            }
+        }
+    }
+
+    /// Equal cylinders of radius 2 crossing square (the Steinmetz pair):
+    /// a ∩ b is bounded by four cylinder faces, each cut by ellipse arcs,
+    /// and its volume `16r³/3` and area `16r²` are the faces' exact shares
+    /// summed, to 1e-10.
+    #[test]
+    fn ellipse_bounded_cylinder_faces_sum_to_the_steinmetz_solid() {
+        for (pose_name, pose) in poses() {
+            let mut m = BRepModel::new();
+            let r = 2.0;
+            let a = rod(
+                &mut m,
+                pose,
+                Point3::new(0.0, 0.0, -5.0),
+                Vector3::Z,
+                r,
+                10.0,
+            );
+            let b = rod(
+                &mut m,
+                pose,
+                Point3::new(-5.0, 0.0, 0.0),
+                Vector3::X,
+                r,
+                10.0,
+            );
+            let (faces, sel, c) = kept(&m, a, b, BooleanOp::Intersection);
+            let (mut area, mut volume) = (0.0, 0.0);
+            for f in &faces {
+                assert!(
+                    cylinder_measure(f, &sel, c).is_some(),
+                    "{pose_name}: a face not measured exactly"
+                );
+                let (fa, fv) = face_measure(f, &sel, c);
+                area += fa;
+                volume += fv;
+            }
+            let (want_v, want_a) = (16.0 * r * r * r / 3.0, 16.0 * r * r);
+            assert!(
+                (volume - want_v).abs() <= 1e-10 * want_v,
+                "{pose_name}: volume {volume} want {want_v}"
+            );
+            assert!(
+                (area - want_a).abs() <= 1e-10 * want_a,
+                "{pose_name}: area {area} want {want_a}"
+            );
+        }
     }
 }

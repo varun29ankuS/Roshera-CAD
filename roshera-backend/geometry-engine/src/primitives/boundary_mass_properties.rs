@@ -173,6 +173,9 @@ pub struct BoundaryMassProperties {
     pub max_curve_deviation: f64,
     /// Number of faces integrated.
     pub faces: usize,
+    /// The area of the faces that are not planes: the faces a mesh only
+    /// approximates (a plane meshes exactly).
+    pub curved_area: f64,
 }
 
 // ── Gauss–Kronrod (7, 15), QUADPACK `qk15` ──────────────────────────────────
@@ -238,8 +241,14 @@ const CURVE_ON_SURFACE_REL_TOL: f64 = 1e-9;
 /// trapezoid rule integrates exactly at this count.
 const POLE_LINE_NODES: usize = 64;
 /// A sphere's integration pole must stay at least this far (unit sphere
-/// chord) from every boundary sample.
-const MIN_POLE_CLEARANCE: f64 = 0.05;
+/// chord) from every boundary sample. Near a pole `u` turns fast, `u'` ~ 1 /
+/// the chord, which the adaptive rule follows and the sample steps check
+/// (a step over 3π/4 refuses); what the bound keeps out is a boundary
+/// running through a pole, where `u` is not defined. A cap smaller than
+/// 0.05 (the cut where two spheres overlap by a hair, its pole at its
+/// centre) is integrated to the rules' tolerance: 1e-3 leaves the inversion
+/// `atan2` a thousand-fold conditioning, far inside the error bound.
+const MIN_POLE_CLEARANCE: f64 = 1e-3;
 
 /// The closed-form parametrization the integrator uses for a face's surface.
 /// It describes the SAME point set as the kernel surface (checked at the
@@ -509,8 +518,12 @@ pub fn integrate_solid_exact_boundary(
     let mut total = [0.0; N];
     let mut total_err = [0.0; N];
     let mut deviation = 0.0_f64;
+    let mut curved_area = 0.0_f64;
     for prep in &preps {
         let out = prep.integrate(p0, size, rel)?;
+        if !matches!(prep.surface.surface_type(), SurfaceType::Plane) {
+            curved_area += out.vals[C_AREA].abs();
+        }
         deviation = deviation.max(out.deviation);
         total[C_AREA] += out.vals[C_AREA];
         for i in C_VOL..C_DU {
@@ -579,6 +592,7 @@ pub fn integrate_solid_exact_boundary(
         characteristic_length: size,
         max_curve_deviation: deviation,
         faces: preps.len(),
+        curved_area,
     })
 }
 

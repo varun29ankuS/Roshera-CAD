@@ -225,6 +225,13 @@ impl SweptBranch {
         }
     }
 
+    /// The same branch over `range` of its parameter as an edge's curve,
+    /// open; `None` for a branch read backwards, whose parameter is
+    /// mirrored about its own range.
+    pub(crate) fn edge_part(&self, range: (f64, f64)) -> Option<SweptBranch> {
+        (!self.reversed).then(|| self.part(range))
+    }
+
     /// The parameter range.
     pub fn domain(&self) -> (f64, f64) {
         self.range

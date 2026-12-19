@@ -139,7 +139,7 @@ pub fn boolean(
     // the model as it was.
     let mut refusal: Option<GeneralBooleanError> = None;
     let out = crate::operations::lifecycle::with_rollback(model, |model| {
-        let (sewn, tangent) = match sewn(model, a, b, op, &options) {
+        let (sewn, tangent, curved, thin) = match sewn(model, a, b, op, &options) {
             Ok(s) => s,
             Err(e) => {
                 refusal = Some(e);
@@ -158,8 +158,22 @@ pub fn boolean(
         // part. The built result says which, so it is certified here, as
         // `boolean_operation` does after a tangential contact, and refused
         // if it is not a solid. The flags are the solid's, not its display
-        // mesh's. Before `finish`, so a refusal records nothing.
-        if tangent {
+        // mesh's. So is a result where two curved faces cut each other: its
+        // pieces meet at small angles and close together more often than a
+        // plane's, and the kernel's meshers and validity checks are newest
+        // there.
+        //
+        // After `finish`, on the final model (operands retired, orphans
+        // pruned): `finish` records the operation, which dirties the
+        // result's cached certificate, so a certificate taken before it was
+        // thrown away and computed again by the next caller. Taken here it
+        // stays cached for that caller. A refusal still records nothing:
+        // the rollback holds every record pending until the body succeeds
+        // and drops them on a refusal.
+        // And a result of coaxial cylinders a hair apart, whose sleeve may
+        // be thinner than the certificate's mesh resolves.
+        write::finish(model, a, b, op, id)?;
+        if tangent || curved || thin {
             let c = model.certify_solid(id);
             let solid = c.brep_valid
                 && c.watertight
@@ -169,9 +183,13 @@ pub fn boolean(
                 && c.self_intersection_free
                 && c.topology.consistent.is_sound();
             if !solid {
-                refusal = Some(GeneralBooleanError::UnsupportedContact(
-                    "a tangent contact leaves the result not a solid",
-                ));
+                refusal = Some(GeneralBooleanError::UnsupportedContact(if tangent {
+                    "a tangent contact leaves the result not a solid"
+                } else if curved {
+                    "two curved faces' cut leaves a result that does not certify as a solid"
+                } else {
+                    "coaxial cylinders a hair apart leave a result that does not certify as a solid"
+                }));
                 return Err(OperationError::InvalidInput {
                     parameter: "operands".into(),
                     expected: "operands whose contact the general boolean takes".into(),
@@ -179,7 +197,6 @@ pub fn boolean(
                 });
             }
         }
-        write::finish(model, a, b, op, id)?;
         Ok(id)
     });
     match (out, refusal) {
@@ -190,15 +207,16 @@ pub fn boolean(
 }
 
 /// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result
-/// sewn into bodies, ready to write, and whether a plane touches a cylinder
-/// or a sphere ([`planar::Work::tangent`]).
+/// sewn into bodies, ready to write, whether two faces touch
+/// ([`planar::Work::tangent`]) and whether two curved faces cut each other
+/// ([`planar::Work::curved`]).
 fn sewn(
     model: &mut BRepModel,
     a: SolidId,
     b: SolidId,
     op: BooleanOp,
     options: &BooleanOptions,
-) -> Result<(sew::Sewn, bool), GeneralBooleanError> {
+) -> Result<(sew::Sewn, bool, bool, bool), GeneralBooleanError> {
     snap::snap_near_coincident(model, a, b)?;
     let model = &*model;
     let work = planar::Work::new(model, a, b)?;
@@ -213,8 +231,8 @@ fn sewn(
     if selected.faces.is_empty() {
         return Err(GeneralBooleanError::EmptyResult);
     }
-    let tangent = work.tangent();
-    Ok((sew::sew(selected)?, tangent))
+    let (tangent, curved, thin) = (work.tangent(), work.curved(), work.thin());
+    Ok((sew::sew(selected)?, tangent, curved, thin))
 }
 
 /// The P3c arrangement as its tests reach it.

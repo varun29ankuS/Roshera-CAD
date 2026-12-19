@@ -400,8 +400,10 @@ fn a_ball_inside_a_box_and_a_ball_apart_from_one() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Two cylinders that cross are a pair phase P3d1 does not intersect:
-/// refused with a type, before anything is written.
+/// A cylinder crossed by a cone: a face on a cone is not taken yet (phase
+/// P3d4), so the pair is refused with its type, before anything is
+/// written. (Until P3d2 this test crossed two cylinders, a pair P3d2
+/// takes; it was re-pointed at a pair still refused.)
 #[test]
 fn crossing_cylinders_are_refused_and_nothing_is_written() {
     let mut m = BRepModel::new();
@@ -413,7 +415,12 @@ fn crossing_cylinders_are_refused_and_nothing_is_written() {
         10.0,
     );
     let turn = Matrix4::rotation_x(PI / 2.0);
-    let b = cylinder(&mut m, turn, Point3::new(0.0, 0.0, -5.0), 0.8, 10.0);
+    let b = solid(
+        TopologyBuilder::new(&mut m)
+            .create_cone_3d(Point3::new(0.0, 0.0, -5.0), Vector3::Z, 0.8, 0.3, 10.0)
+            .unwrap(),
+    );
+    transform_solid(&mut m, b, turn, TransformOptions::default()).unwrap();
     let before = (
         m.faces.len(),
         m.edges.len(),
@@ -425,10 +432,7 @@ fn crossing_cylinders_are_refused_and_nothing_is_written() {
         assert!(
             matches!(
                 r,
-                Err(GeneralBooleanError::UnsupportedPair {
-                    a: "cylinder",
-                    b: "cylinder"
-                })
+                Err(GeneralBooleanError::UnsupportedSurface { kind: "cone", .. })
             ),
             "{op:?}: {r:?}"
         );

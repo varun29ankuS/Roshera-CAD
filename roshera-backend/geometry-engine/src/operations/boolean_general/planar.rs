@@ -362,6 +362,320 @@ fn tangent_gap(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<NearTouch> {
     reached.then_some(NearTouch { gap, foot, axis })
 }
 
+/// Where two curved faces (cylinders and spheres) would touch: the signed
+/// gap between their surfaces there (negative where they cross), and the
+/// point or line of nearest approach.
+struct CurvedNear {
+    gap: f64,
+    /// A point of the contact.
+    foot: Point3,
+    /// The contact's direction where it is a line; `None` for a point.
+    axis: Option<Vector3>,
+    /// Whether the contact is a circle about an axis (a sphere on a
+    /// cylinder's axis): reached wherever the faces' boxes meet.
+    circle: bool,
+}
+
+/// How far apart two surfaces of one kind lie from being the same surface:
+/// the largest of their radii's difference and their axes' or centres'
+/// offsets over `reach`; `None` for surfaces of different kinds or planes.
+fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Option<f64> {
+    use AnalyticSurface as A;
+    match (x, y) {
+        (
+            A::Cylinder {
+                frame: fa,
+                radius: ra,
+            },
+            A::Cylinder {
+                frame: fb,
+                radius: rb,
+            },
+        ) => {
+            let off = |p: Point3| {
+                let w = p - fa.origin;
+                (w - fa.z * w.dot(&fa.z)).magnitude()
+            };
+            let far = off(fb.origin + fb.z * reach).max(off(fb.origin - fb.z * reach));
+            Some((ra - rb).abs().max(off(fb.origin)).max(far))
+        }
+        (
+            A::Sphere {
+                frame: fa,
+                radius: ra,
+            },
+            A::Sphere {
+                frame: fb,
+                radius: rb,
+            },
+        ) => Some((ra - rb).abs().max(fa.origin.distance(&fb.origin))),
+        _ => None,
+    }
+}
+
+/// Coaxial cylinders whose radii differ by more than [`tol::BAND`] and at
+/// most this fraction of the smaller radius leave sleeves the result is
+/// certified for ([`thin_sleeve`]). A sleeve 1e-4 of its radius thick
+/// certifies and measures exactly; one 1e-6 thick does not certify (the
+/// certificate's mesh leaves its rims open), and without the check it was
+/// returned not watertight, measured from the mesh a third short
+/// (`tests/boolean_general_curved_pairs.rs::a_thin_coaxial_sleeve_keeps_its_volume`).
+const THIN_SLEEVE: f64 = 1e-3;
+
+/// Whether `x` and `y` are coaxial cylinders (axes within
+/// [`TANGENT_EXACT`] over `reach`) whose radii differ by more than
+/// [`tol::BAND`] and at most [`THIN_SLEEVE`] of the smaller.
+fn thin_sleeve(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> bool {
+    let (
+        AnalyticSurface::Cylinder {
+            frame: fa,
+            radius: ra,
+        },
+        AnalyticSurface::Cylinder {
+            frame: fb,
+            radius: rb,
+        },
+    ) = (*x, *y)
+    else {
+        return false;
+    };
+    let off = |p: Point3| {
+        let w = p - fa.origin;
+        (w - fa.z * w.dot(&fa.z)).magnitude()
+    };
+    let axis = off(fb.origin)
+        .max(off(fb.origin + fb.z * reach))
+        .max(off(fb.origin - fb.z * reach));
+    let dr = (ra - rb).abs();
+    tol::within(axis, TANGENT_EXACT, fa.origin) && dr > tol::BAND && dr <= THIN_SLEEVE * ra.min(rb)
+}
+
+/// Where the cylinders and spheres of faces `x` and `y` come nearest to
+/// touching, each as a [`CurvedNear`]: spheres outside or inside each other,
+/// cylinders side by side or one inside the other, crossing cylinders
+/// outside or inside each other, a sphere outside or inside a cylinder or
+/// round its far side, and a sphere on a cylinder's axis along a circle.
+/// Two surfaces that are nearly one ([`surface_offset`]) and equal crossing
+/// cylinders (whose node degeneracy [`steinmetz_offset`] measures) are read
+/// elsewhere.
+fn curved_near(x: &OpFace<'_>, y: &OpFace<'_>) -> Vec<CurvedNear> {
+    use AnalyticSurface as A;
+    let point = |gap: f64, foot: Point3| CurvedNear {
+        gap,
+        foot,
+        axis: None,
+        circle: false,
+    };
+    let mut out = Vec::new();
+    match (&x.surface, &y.surface) {
+        (
+            A::Sphere {
+                frame: fa,
+                radius: ra,
+            },
+            A::Sphere {
+                frame: fb,
+                radius: rb,
+            },
+        ) => {
+            let Some(u) = super::surface::unit(fb.origin - fa.origin) else {
+                return out;
+            };
+            let d = fa.origin.distance(&fb.origin);
+            out.push(point(d - ra - rb, fa.origin + u * *ra));
+            let inner = if ra >= rb {
+                fa.origin + u * *ra
+            } else {
+                fa.origin - u * *ra
+            };
+            out.push(point((ra - rb).abs() - d, inner));
+        }
+        (
+            A::Cylinder {
+                frame: fa,
+                radius: ra,
+            },
+            A::Cylinder {
+                frame: fb,
+                radius: rb,
+            },
+        ) => {
+            let w = fb.origin - fa.origin;
+            if fa.z.cross(&fb.z).magnitude() <= tol::ANGULAR {
+                let off = w - fa.z * w.dot(&fa.z);
+                let Some(u) = super::surface::unit(off) else {
+                    return out;
+                };
+                let d = off.magnitude();
+                for (gap, foot) in [
+                    (d - ra - rb, fa.origin + u * *ra),
+                    (
+                        (ra - rb).abs() - d,
+                        if ra >= rb {
+                            fa.origin + u * *ra
+                        } else {
+                            fa.origin - u * *ra
+                        },
+                    ),
+                ] {
+                    out.push(CurvedNear {
+                        gap,
+                        foot,
+                        axis: Some(fa.z),
+                        circle: false,
+                    });
+                }
+            } else {
+                let Some(nh) = super::surface::unit(fa.z.cross(&fb.z)) else {
+                    return out;
+                };
+                // The common perpendicular, from `p` on a's axis to `q` on
+                // b's.
+                let c = fa.z.dot(&fb.z);
+                let den = 1.0 - c * c;
+                let (dd, e) = (fa.z.dot(&-w), fb.z.dot(&-w));
+                let s = (c * e - dd) / den;
+                let p = fa.origin + fa.z * s;
+                let sd = nh.dot(&w);
+                let (n, d) = if sd >= 0.0 { (nh, sd) } else { (-nh, -sd) };
+                out.push(point(d - ra - rb, p + n * *ra));
+                // One inside the other, touching from within; equal radii are
+                // the node degeneracy, read by `steinmetz_offset`.
+                if (ra - rb).abs() > tol::BAND {
+                    let foot = if ra >= rb { p + n * *ra } else { p - n * *ra };
+                    out.push(point((ra - rb).abs() - d, foot));
+                }
+            }
+        }
+        (
+            A::Cylinder { frame, radius: rc },
+            A::Sphere {
+                frame: fs,
+                radius: rs,
+            },
+        )
+        | (
+            A::Sphere {
+                frame: fs,
+                radius: rs,
+            },
+            A::Cylinder { frame, radius: rc },
+        ) => {
+            let w = fs.origin - frame.origin;
+            let axial = frame.origin + frame.z * w.dot(&frame.z);
+            let radial = fs.origin - axial;
+            let delta = radial.magnitude();
+            match super::surface::unit(radial) {
+                Some(n) if delta > tol::BAND => {
+                    out.push(point(delta - rc - rs, axial + n * *rc));
+                    out.push(point(rc - delta - rs, axial + n * *rc));
+                    out.push(point(rs - delta - rc, axial - n * *rc));
+                }
+                _ => out.push(CurvedNear {
+                    gap: rs - rc,
+                    foot: axial,
+                    axis: None,
+                    circle: true,
+                }),
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// How far two cylinders of faces `x`, `y` stand from crossing as equal
+/// cylinders whose axes meet: their radii's difference plus their axes'
+/// distance, where both are within [`tol::BAND`]; `None` otherwise.
+fn steinmetz_offset(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<f64> {
+    let (
+        AnalyticSurface::Cylinder {
+            frame: fa,
+            radius: ra,
+        },
+        AnalyticSurface::Cylinder {
+            frame: fb,
+            radius: rb,
+        },
+    ) = (x.surface, y.surface)
+    else {
+        return None;
+    };
+    let nh = super::surface::unit(fa.z.cross(&fb.z))?;
+    let d = nh.dot(&(fb.origin - fa.origin)).abs();
+    let dr = (ra - rb).abs();
+    (dr <= tol::BAND && d <= tol::BAND).then_some(dr + d)
+}
+
+/// Crossing cylinders within this fraction of the smaller radius of
+/// touching, past [`tol::BAND`], are refused ([`Work::curved_contact`]).
+/// Measured (p3d2/band_measured.txt, radii 2 and 1.2 crossing square, two
+/// poses): at overlaps of 1e-6 to 3e-5 of the radius the union's exact
+/// integral does not converge and its mesh value, 1.6e-4 low, is served,
+/// a hundred times the suite's bound; from 1e-4 up every result is exact.
+const NEAR_CROSSING: f64 = 1e-4;
+
+/// Equal crossing cylinders whose axes miss by more than [`tol::BAND`] and
+/// at most this fraction of the radius are refused. Measured
+/// (p3d2/band_measured.txt, radius 2, two poses): up to 3e-3 of the radius
+/// the intersection's exact integral does not converge and its mesh value,
+/// 2.4e-4 low, is served; from 1e-2 up every result is exact.
+const NEAR_STEINMETZ: f64 = 1e-2;
+
+/// The smaller radius of two cylinders whose axes cross (not parallel).
+fn crossing_radius(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<f64> {
+    let (
+        AnalyticSurface::Cylinder {
+            frame: fa,
+            radius: ra,
+        },
+        AnalyticSurface::Cylinder {
+            frame: fb,
+            radius: rb,
+        },
+    ) = (x.surface, y.surface)
+    else {
+        return None;
+    };
+    (fa.z.cross(&fb.z).magnitude() > tol::ANGULAR).then_some(ra.min(rb))
+}
+
+/// How far apart the axes of two crossing cylinders of one radius (within
+/// [`tol::BAND`]) pass; `None` for other pairs.
+fn near_steinmetz(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<f64> {
+    let (
+        AnalyticSurface::Cylinder {
+            frame: fa,
+            radius: ra,
+        },
+        AnalyticSurface::Cylinder {
+            frame: fb,
+            radius: rb,
+        },
+    ) = (x.surface, y.surface)
+    else {
+        return None;
+    };
+    let nh = super::surface::unit(fa.z.cross(&fb.z))?;
+    ((ra - rb).abs() <= tol::BAND).then(|| nh.dot(&(fb.origin - fa.origin)).abs())
+}
+
+/// How far the centre of a sphere of faces `x`, `y` lies off the axis of
+/// the other's cylinder, where it lies within [`tol::LINEAR`] of it: the
+/// SSI then reads the pair as coaxial and its circles lie that far off the
+/// surfaces. `None` for other pairs or a centre farther off.
+fn axis_offset(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<(f64, Point3)> {
+    use AnalyticSurface as A;
+    let (frame, fs) = match (&x.surface, &y.surface) {
+        (A::Cylinder { frame, .. }, A::Sphere { frame: fs, .. })
+        | (A::Sphere { frame: fs, .. }, A::Cylinder { frame, .. }) => (frame, fs),
+        _ => return None,
+    };
+    let w = fs.origin - frame.origin;
+    let delta = (w - frame.z * w.dot(&frame.z)).magnitude();
+    (delta <= tol::LINEAR).then_some((delta, fs.origin))
+}
+
 /// Whether the line through `p` along unit `dir` (or, with no direction,
 /// the point `p`) lies within [`tol::BAND`] of the edge `e`: along a
 /// straight edge both its ends lie within the band of the line; a point
@@ -477,6 +791,14 @@ pub(crate) struct Work<'m> {
     /// Whether a plane touches a cylinder or a sphere (stage 3): a contact
     /// that cuts nothing, so the result is checked before it is returned.
     tangent: bool,
+    /// Whether two curved faces cut each other (stage 3): their pieces meet
+    /// at small angles and close to one another more often than a plane's,
+    /// so the result is checked before it is returned too.
+    curved: bool,
+    /// Whether two coaxial cylinders' radii differ by a hair
+    /// ([`thin_sleeve`]): a sleeve between them may be thinner than the
+    /// certificate's mesh resolves, so the result is checked as well.
+    thin: bool,
 }
 
 impl<'m> Work<'m> {
@@ -525,8 +847,10 @@ impl<'m> Work<'m> {
                 1.0
             },
             tangent: false,
+            curved: false,
+            thin: false,
         };
-        w.find_coplanar();
+        w.find_coplanar()?;
         w.meet()?;
         w.face_curves()?;
         w.split_all()?;
@@ -539,10 +863,13 @@ impl<'m> Work<'m> {
     }
 
     /// Coplanar pairs: two planes, every vertex of each within `LINEAR` of
-    /// the other's plane.
-    fn find_coplanar(&mut self) {
+    /// the other's plane; and same-surface pairs: two cylinders or two
+    /// spheres one surface to rounding ([`surface_offset`]). Two curved
+    /// faces a hair off one surface are refused.
+    fn find_coplanar(&mut self) -> Result<()> {
         let n = self.faces.len();
         let mut coplanar = vec![Vec::new(); n];
+        let mut thin = false;
         let pts = |f: &OpFace| -> Vec<Point3> {
             f.loops
                 .iter()
@@ -556,6 +883,29 @@ impl<'m> Work<'m> {
         for fa in self.sides(0) {
             for fb in self.sides(1) {
                 let (x, y) = (&self.faces[fa], &self.faces[fb]);
+                if !x.is_plane() && !y.is_plane() {
+                    // Two curved faces on one surface to rounding are a
+                    // same-surface pair, read as a coplanar one is; a hair
+                    // off one surface, past rounding and within the band,
+                    // they leave slivers thinner than the model holds.
+                    if !overlap(&padded(x.bbox, tol::BAND), &padded(y.bbox, tol::BAND)) {
+                        continue;
+                    }
+                    thin |= thin_sleeve(&x.surface, &y.surface, self.scale);
+                    let Some(off) = surface_offset(&x.surface, &y.surface, self.scale) else {
+                        continue;
+                    };
+                    let at = x.surface.frame().origin;
+                    if tol::within(off, TANGENT_EXACT, at) {
+                        coplanar[fa].push(fb);
+                        coplanar[fb].push(fa);
+                    } else if tol::within(off, tol::BAND, at) {
+                        return Err(GeneralBooleanError::UnsupportedContact(
+                            "two curved faces lie a hair off one surface",
+                        ));
+                    }
+                    continue;
+                }
                 if !(x.is_plane() && y.is_plane()) {
                     continue;
                 }
@@ -576,6 +926,8 @@ impl<'m> Work<'m> {
             }
         }
         self.coplanar = coplanar;
+        self.thin = thin;
+        Ok(())
     }
 
     /// Stage 2: every edge of one operand meets every face of the other near
@@ -684,6 +1036,10 @@ impl<'m> Work<'m> {
         let mut branches = Vec::new();
         let mut pairs = Vec::new();
         let mut tangent = false;
+        // Points two curved faces' intersection passes through or touches
+        // at, pooled so that its branches are cut there.
+        let mut extra: Vec<Point3> = Vec::new();
+        let mut curved = false;
         for fa in self.sides(0) {
             for fb in self.sides(1) {
                 if self.coplanar[fa].contains(&fb) {
@@ -712,6 +1068,9 @@ impl<'m> Work<'m> {
                         tangent = true;
                     }
                 }
+                if !x.is_plane() && !y.is_plane() {
+                    tangent |= self.curved_contact(fa, fb)?;
+                }
                 if !overlap(&padded(x.bbox, tol::LINEAR), &padded(y.bbox, tol::LINEAR)) {
                     continue;
                 }
@@ -736,6 +1095,19 @@ impl<'m> Work<'m> {
                             pairs.push((fa, fb));
                         }
                     }
+                    (
+                        A::Cylinder { .. } | A::Sphere { .. },
+                        A::Cylinder { .. } | A::Sphere { .. },
+                    ) => {
+                        let (cut, touched, points) = self.curved_pair(fa, fb)?;
+                        tangent |= touched;
+                        curved |= !cut.is_empty();
+                        extra.extend(points);
+                        for b in cut {
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
                     _ => {
                         return Err(GeneralBooleanError::UnsupportedPair {
                             a: x.surface.kind(),
@@ -745,10 +1117,159 @@ impl<'m> Work<'m> {
                 }
             }
         }
+        for p in extra {
+            self.pool.vertex(p)?;
+        }
         self.branches = branches;
         self.cut_pairs = pairs;
         self.tangent = tangent;
+        self.curved = curved;
         Ok(())
+    }
+
+    /// Whether the cylinders and spheres of faces `fa` and `fb` touch where
+    /// both faces reach: exactly ([`TANGENT_EXACT`]), which cuts nothing and
+    /// is certified before the result is returned, or a hair off it, past
+    /// rounding and within [`tol::BAND`], refused: the sliver or gap there
+    /// is thinner than the model holds. So are equal crossing cylinders a
+    /// hair off meeting at their nodes, and a sphere a hair off a
+    /// cylinder's axis, whose circles the SSI takes about the axis.
+    fn curved_contact(&self, fa: usize, fb: usize) -> Result<bool> {
+        let (x, y) = (&self.faces[fa], &self.faces[fb]);
+        let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
+        let boxes = overlap(&pb, &cb);
+        let mut touch = false;
+        let crossing = crossing_radius(x, y);
+        for c in curved_near(x, y) {
+            if !tol::within(c.gap.abs(), tol::BAND, c.foot) {
+                // Crossing cylinders that come within a ten-thousandth of
+                // the smaller radius of touching (past the band) cross in
+                // small swept loops round the near point, which the exact
+                // integrator does not converge on and the mesh misreads:
+                // refused, not answered by the mesh.
+                let near = crossing.is_some_and(|r| c.gap.abs() <= NEAR_CROSSING * r);
+                let reached = overlap(&(c.foot, c.foot), &pb) && overlap(&(c.foot, c.foot), &cb);
+                if near && reached {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "two crossing cylinders come within 1e-4 of their radius of touching",
+                    ));
+                }
+                continue;
+            }
+            let reached = if c.circle {
+                boxes
+            } else {
+                match c.axis {
+                    Some(dir) => line_meets_both(c.foot, dir, &pb, &cb),
+                    None => overlap(&(c.foot, c.foot), &pb) && overlap(&(c.foot, c.foot), &cb),
+                }
+            };
+            if !reached {
+                continue;
+            }
+            if !tol::within(c.gap.abs(), TANGENT_EXACT, c.foot) {
+                return Err(GeneralBooleanError::UnsupportedContact(
+                    "two curved faces come within a hair of touching",
+                ));
+            }
+            touch = true;
+        }
+        if boxes {
+            let at = x.surface.frame().origin;
+            if let (Some(r), Some(d)) = (crossing, near_steinmetz(x, y)) {
+                if d > tol::BAND && d <= NEAR_STEINMETZ * r {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "equal crossing cylinders pass within 1e-2 of their radius of their nodes",
+                    ));
+                }
+            }
+            if let Some(off) = steinmetz_offset(x, y) {
+                if !tol::within(off, TANGENT_EXACT, at) {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "equal crossing cylinders stand a hair off meeting at their nodes",
+                    ));
+                }
+                touch = true;
+            }
+            if let Some((delta, c)) = axis_offset(x, y) {
+                if !tol::within(delta, TANGENT_EXACT, c) {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "a sphere's centre lies a hair off a cylinder's axis",
+                    ));
+                }
+            }
+        }
+        Ok(touch)
+    }
+
+    /// Two curved faces (cylinders and spheres) by the SSI, over the pair's
+    /// boxes widened, and whether they touch; with the points their
+    /// intersection's branches must be cut at: nodes where two cross, turns
+    /// and cuts where one is parted, isolated touching points, and the ends
+    /// of open curved branches, each where both faces' boxes reach it. A
+    /// branch along which the surfaces are tangent cuts nothing. A branch
+    /// the SSI does not give exactly is refused.
+    fn curved_pair(&self, fa: usize, fb: usize) -> Result<(Vec<Branch>, bool, Vec<Point3>)> {
+        let (x, y) = (&self.faces[fa], &self.faces[fb]);
+        let mut bb = x.bbox;
+        grow(&mut bb, y.bbox.0);
+        grow(&mut bb, y.bbox.1);
+        let bb = padded(bb, 1.0 + bb.0.distance(&bb.1));
+        let region = BBox {
+            min: bb.0,
+            max: bb.1,
+        };
+        let (branches, touching, nodes, cuts) =
+            match ssi::intersect(&x.surface, &y.surface, &region)? {
+                // One surface to rounding is a same-surface pair, never
+                // intersected; a hair off it was refused before.
+                SurfaceIntersection::Coincident => {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "two curved faces lie a hair off one surface",
+                    ))
+                }
+                SurfaceIntersection::Meets {
+                    branches,
+                    touching,
+                    nodes,
+                    cuts,
+                } => (branches, touching, nodes, cuts),
+            };
+        let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
+        let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
+        let mut touched = touching.iter().chain(&nodes).any(reached);
+        let mut points: Vec<Point3> = touching
+            .iter()
+            .chain(&nodes)
+            .chain(&cuts)
+            .filter(|p| reached(p))
+            .copied()
+            .collect();
+        let mut out = Vec::new();
+        for b in branches {
+            if b.tangent {
+                touched = true;
+                continue;
+            }
+            if !curved_branch_taken(&b.curve) {
+                return Err(GeneralBooleanError::UnsupportedPair {
+                    a: x.surface.kind(),
+                    b: y.surface.kind(),
+                });
+            }
+            if !b.closed && !matches!(b.curve, BranchCurve::Line(_)) {
+                if let Some(ends) = b.ends {
+                    points.extend(ends.iter().filter(|p| reached(p)).copied());
+                }
+            }
+            let range = b.range();
+            out.push(Branch {
+                curve: b.curve,
+                range,
+                closed: b.closed,
+            });
+        }
+        Ok((out, touched, points))
     }
 
     /// A plane against a cylinder or a sphere, by the closed-form SSI, over
@@ -986,29 +1507,37 @@ impl<'m> Work<'m> {
                 }
             }
         }
-        // A coplanar partner's boundary pieces inside the face cut it.
+        // A coplanar or same-surface partner's boundary pieces inside the
+        // face cut it; a curved partner's seam (a piece its loops run both
+        // ways) bounds nothing and does not.
         for f in 0..n {
             for &g in &self.coplanar[f] {
+                let mut once: BTreeSet<usize> = BTreeSet::new();
+                let mut seams: BTreeSet<usize> = BTreeSet::new();
+                if !self.faces[g].is_plane() {
+                    for h in self.boundary[g].iter().flatten() {
+                        if !once.insert(h.piece) {
+                            seams.insert(h.piece);
+                        }
+                    }
+                }
                 for h in self.boundary[g].iter().flatten() {
+                    if seams.contains(&h.piece) {
+                        continue;
+                    }
                     if matches!(self.locate_piece(f, h.piece), Where::Inside(_)) {
                         cuts[f].insert(h.piece);
                     }
                 }
             }
         }
+        // A face's own boundary pieces are not its cuts. A cut along a
+        // curved face's seam is its seam piece, which the face's loop already
+        // runs both ways: its chart's slit, which bounds the regions either
+        // side of it as the cut would.
         for f in 0..n {
-            let mut once: BTreeSet<usize> = BTreeSet::new();
-            let mut seams: BTreeSet<usize> = BTreeSet::new();
-            for h in self.boundary[f].iter().flatten() {
-                if !once.insert(h.piece) {
-                    seams.insert(h.piece);
-                }
-            }
-            if !self.faces[f].is_plane() && cuts[f].iter().any(|p| seams.contains(p)) {
-                return Err(GeneralBooleanError::UnsupportedContact(
-                    "a face is cut along its surface's seam",
-                ));
-            }
+            let once: BTreeSet<usize> =
+                self.boundary[f].iter().flatten().map(|h| h.piece).collect();
             cuts[f].retain(|p| !once.contains(p));
         }
         self.cuts = cuts;
@@ -1250,7 +1779,7 @@ impl<'m> Work<'m> {
             if on {
                 return Ok((
                     Class::On {
-                        same: face.normal.dot(&gf.normal) > 0.0,
+                        same: face.outward_at(p).dot(&gf.outward_at(p)) > 0.0,
                     },
                     p,
                 ));
@@ -1389,9 +1918,32 @@ impl<'m> Work<'m> {
         self.tangent
     }
 
+    /// Whether two curved faces cut each other: the result is checked
+    /// before it is returned.
+    pub(crate) fn curved(&self) -> bool {
+        self.curved
+    }
+
+    /// Whether two coaxial cylinders' radii differ by a hair
+    /// ([`thin_sleeve`]): the result is checked before it is returned.
+    pub(crate) fn thin(&self) -> bool {
+        self.thin
+    }
+
     /// Whether the operands meet anywhere: a face cut, or a coplanar pair.
     pub(crate) fn touches(&self) -> bool {
         self.cuts.iter().any(|c| !c.is_empty()) || self.coplanar.iter().any(|c| !c.is_empty())
+    }
+}
+
+/// Whether a branch of two curved faces' intersection is one the pipeline
+/// writes exactly: a line, a circle, an ellipse, or a swept branch that
+/// lies on both surfaces to rounding (not bent onto a node).
+fn curved_branch_taken(c: &BranchCurve) -> bool {
+    match c {
+        BranchCurve::Line(_) | BranchCurve::Circle(_) | BranchCurve::Ellipse(_) => true,
+        BranchCurve::Swept(b) => b.is_exact(),
+        _ => false,
     }
 }
 
@@ -1589,7 +2141,12 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
     grow(&mut bbox, c1);
     if !straight {
         let e = EdgeCurve::read(curve).map_err(|_| unsupported.clone())?;
-        if !matches!(e.form, Form::Trig(_)) {
+        let exact = match e.form {
+            Form::Trig(_) => true,
+            Form::Swept(b) => b.is_exact(),
+            _ => false,
+        };
+        if !exact {
             return Err(unsupported);
         }
         const N: usize = 64;

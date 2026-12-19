@@ -12737,6 +12737,204 @@ pub(crate) struct FaceMembership<'a> {
     /// [`outer_loop_bounds_complement`]).
     outer_complement: bool,
     holes: Vec<LoopMembership>,
+    /// Which parity of [`wrapping_parity`] the face is: `Some(false)` the
+    /// odd set, `Some(true)` the even set (a cap round a sphere's high-`v`
+    /// pole), `None` undecided (see [`wrapping_reads_flipped`]). Read the
+    /// first time a point reaches the wrapping test: the index a point query
+    /// builds per query makes every face's membership, and planes, cylinders
+    /// and circle-trimmed spheres never need it.
+    wrapping_flipped: std::sync::OnceLock<Option<bool>>,
+    /// The outer loop and holes read by the winding test alone, a wrapping
+    /// loop as its unwrapped polygon: the reading of a sphere face whose
+    /// side [`wrapping_reads_flipped`] could not decide.
+    unwrapped: std::sync::OnceLock<(LoopMembership, Vec<LoopMembership>)>,
+}
+
+/// Which parity of [`wrapping_parity`] a face bounded by loops that go round
+/// a SPHERE's poles is: `Some(false)` the odd set, `Some(true)` the even set,
+/// `None` when nothing decides it.
+///
+/// On a cylinder the band between two rims is always where an odd number
+/// of loops lie above a point. On a sphere the parameter `v` ends at the
+/// poles, and one loop round a pole bounds two caps: the cap at the low-`v`
+/// pole reads odd (the loop above it), the cap at the other pole even.
+/// Unwrapped, such a loop's polygon did not close, and the winding test
+/// read a ball cut by a rod through both poles (the suite's
+/// ball-and-rod-off-axis, a ∩ b) as wider than it is: 1681 of 4096 sample
+/// points classified wrong.
+///
+/// Two loops round the poles bound a band, the odd set. One loop bounds a
+/// cap, and which cap is not in the loop. Its DIRECTION cannot say (see
+/// [`outer_loop_bounds_complement`]): the boolean keeps the material on a
+/// loop's left about the SURFACE normal, the STEP importer (ISO 10303-42,
+/// and `reverse_loops_walking_against_neighbours`) about the FACE's outward
+/// normal, and an inward cap read back from STEP wound the other way from
+/// the boolean's own (measured 2026-12-19: a rule that read the boolean's
+/// sense placed 864 of 1988 points wrong round a rod less a ball read back
+/// from STEP, export-engine `step_hintless_sphere_caps`). Nor can the face's
+/// sense: a ball with a rod through one pole, intersected (the small cap
+/// inside the rod) and united (the large cap outside it), keeps opposite caps
+/// of one rim, both facing out.
+///
+/// What decides it, in order:
+/// - the face's recorded interior point (`BRepModel::cap_apex_hint`, which
+///   the booleans record): the parity there;
+/// - else the face across a rim edge ([`wrapping_side_from_neighbour`]):
+///   the solid is the wedge between the two faces, so the side of the edge
+///   the neighbour lies on and the two faces' outward normals fix the side
+///   the cap lies on. Geometry and face senses only -- no loop direction;
+/// - else `None`: the face is read as the winding test alone reads it
+///   (its loop as an unwrapped polygon), as before round loops on spheres
+///   were taken.
+fn wrapping_reads_flipped(
+    face: &Face,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    loops: &[&LoopMembership],
+) -> Option<bool> {
+    use crate::primitives::surface::SurfaceType;
+    if !matches!(surface.surface_type(), SurfaceType::Sphere) {
+        return Some(false);
+    }
+    let [only] = loops else {
+        return Some(false);
+    };
+    if let Some(interior) = model.cap_apex_hint.get(&face.id).map(|h| *h.value()) {
+        if let Ok((u, v)) = surface.closest_point(&interior, model.tolerance()) {
+            return Some(!wrapping_parity(u, v, loops));
+        }
+    }
+    let LoopMembership::Wrapping { loop_id, .. } = only else {
+        return None;
+    };
+    wrapping_side_from_neighbour(face, *loop_id, model, surface, loops)
+}
+
+/// The side of a lone loop round a sphere's pole that `face` lies on, read
+/// from the face across one of the loop's edges: `Some(flipped)` as
+/// [`wrapping_reads_flipped`] returns it, `None` where no edge decides.
+///
+/// At a point `p` of an edge with tangent `e`, cut the solid by the plane
+/// normal to `e`: the two faces leave `p` along `t` (into this face) and `d`
+/// (into the neighbour), the material is the wedge between them, and each
+/// face's outward normal `n` points out of it. Of the four choices of `t`
+/// and `d` (each `±` the in-plane perpendicular `e × n` of its face) exactly
+/// two bound such a wedge, `t = −s (e × n_f)` with `d = s (e × n_n)`, `s =
+/// ±1`: a convex rim and the concave rim of its mirror image. Which one is
+/// the solid's is where the neighbour lies, `s`, read by probing its own
+/// membership a short step either side along `e × n_n`. The neighbour must
+/// not be a sphere face: its membership must not need this rule itself.
+///
+/// `t` gives the face's side as a point of the face just off the loop: the
+/// parity there, taken only where the point just off the other side reads
+/// the other parity (the step is past the loop polygon's chords and short of
+/// any other crossing). Steps are tried from 1e-3 of the radius up.
+fn wrapping_side_from_neighbour(
+    face: &Face,
+    loop_id: crate::primitives::r#loop::LoopId,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    loops: &[&LoopMembership],
+) -> Option<bool> {
+    use crate::primitives::surface::{Sphere, SurfaceType};
+    let radius = surface.as_any().downcast_ref::<Sphere>()?.radius;
+    if !(radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    const STEPS: [f64; 5] = [1e-3, 3e-3, 1e-2, 3e-2, 1e-1];
+    const SAMPLES: [f64; 3] = [0.5, 0.25, 0.75];
+    let tol = model.tolerance();
+    let sense = |f: &Face| {
+        if f.orientation.is_forward() {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let lp = model.loops.get(loop_id)?;
+    for &eid in &lp.edges {
+        // A seam edge (used twice by this loop) has this face on both sides.
+        if lp.edges.iter().filter(|&&other| other == eid).count() != 1 {
+            continue;
+        }
+        let Some(edge) = model.edges.get(eid) else {
+            continue;
+        };
+        let Some(curve) = model.curves.get(edge.curve_id) else {
+            continue;
+        };
+        let neighbour = model.faces.iter().find_map(|(fid, other)| {
+            if fid == face.id {
+                return None;
+            }
+            let uses_edge = std::iter::once(other.outer_loop)
+                .chain(other.inner_loops.iter().copied())
+                .filter_map(|l| model.loops.get(l))
+                .any(|l| l.edges.contains(&eid));
+            let surface = model.surfaces.get(other.surface_id)?;
+            (uses_edge && !matches!(surface.surface_type(), SurfaceType::Sphere))
+                .then_some((other, surface))
+        });
+        let Some((other, other_surface)) = neighbour else {
+            continue;
+        };
+        let other_member = FaceMembership::new(other, model);
+        let in_other = |q: Point3| -> Option<bool> {
+            let (u, v) = other_surface.closest_point(&q, tol).ok()?;
+            Some(other_member.contains(u, v))
+        };
+        let parity_at = |q: Point3| -> Option<bool> {
+            let (u, v) = surface.closest_point(&q, tol).ok()?;
+            Some(wrapping_parity(u, v, loops))
+        };
+        let (t0, t1) = (edge.param_range.start, edge.param_range.end);
+        for frac in SAMPLES {
+            let t = t0 + (t1 - t0) * frac;
+            let (Ok(p), Ok(tangent)) = (curve.point_at(t), curve.tangent_at(t)) else {
+                continue;
+            };
+            let Ok(e) = tangent.normalize() else {
+                continue;
+            };
+            let normal = |s: &dyn Surface, f: &Face| -> Option<Vector3> {
+                let (u, v) = s.closest_point(&p, tol).ok()?;
+                Some(s.normal_at(u, v).ok()? * sense(f))
+            };
+            let (Some(n_face), Some(n_other)) =
+                (normal(surface, face), normal(other_surface, other))
+            else {
+                continue;
+            };
+            let Ok(across_other) = e.cross(&n_other).normalize() else {
+                continue;
+            };
+            let side = STEPS.iter().find_map(|&step| {
+                let d = across_other * (step * radius);
+                match (in_other(p + d), in_other(p - d)) {
+                    (Some(true), Some(false)) => Some(1.0),
+                    (Some(false), Some(true)) => Some(-1.0),
+                    _ => None,
+                }
+            });
+            let Some(side) = side else {
+                continue;
+            };
+            let Ok(into_face) = (e.cross(&n_face) * -side).normalize() else {
+                continue;
+            };
+            let flipped = STEPS.iter().find_map(|&step| {
+                let d = into_face * (step * radius);
+                match (parity_at(p + d), parity_at(p - d)) {
+                    (Some(inside), Some(outside)) if inside != outside => Some(!inside),
+                    _ => None,
+                }
+            });
+            if flipped.is_some() {
+                return flipped;
+            }
+        }
+    }
+    None
 }
 
 /// Whether a face on a CLOSED surface (sphere, torus) is the complement of
@@ -12750,11 +12948,14 @@ pub(crate) struct FaceMembership<'a> {
 /// 2026-12-07, Q1).
 ///
 /// The loop's DIRECTION cannot decide it: this kernel's producers wind loops
-/// differently (the boolean winds about the surface normal, the blend
-/// builders about the face's own normal; `check_face_orientations` treats the
-/// loop sense as a construction artifact, not an orientation encoding --
-/// measured 2026-12-07: a reversed boolean sphere face and a reversed fillet
-/// torus wind opposite ways round their interiors). The authority is the
+/// differently (the boolean winds about the surface normal; the blend
+/// builders and the STEP importer about the face's own normal;
+/// `check_face_orientations` treats the loop sense as a construction
+/// artifact, not an orientation encoding -- measured 2026-12-07: a reversed
+/// boolean sphere face and a reversed fillet torus wind opposite ways round
+/// their interiors; and 2026-12-19: a rod less a ball, read back from STEP,
+/// has its inward sphere caps wound the other way from the boolean's own,
+/// see [`wrapping_reads_flipped`]). The authority is the
 /// face's recorded interior point, `BRepModel::cap_apex_hint`, which the
 /// boolean records for every face it mints and which the tessellator already
 /// fans the sphere cap from: the face is the complement exactly when that
@@ -12798,6 +12999,7 @@ fn outer_loop_bounds_complement(
 }
 
 /// One loop of a [`FaceMembership`].
+#[derive(Clone)]
 enum LoopMembership {
     /// The loop decides nothing by position: missing (`false`), or a
     /// degenerate polygon -- fewer than 3 samples or no area, the canonical
@@ -12807,14 +13009,32 @@ enum LoopMembership {
     Fixed(bool),
     /// The loop's polygon in the surface's universal cover.
     Polygon(Vec<(f64, f64)>),
-    /// A loop that goes once around a CYLINDER (its `u` advances by a whole
-    /// period): a rim, or a cut curve running all the way round. Such a loop
-    /// encloses nothing by itself in `(u, v)`; a face bounded by two of them
-    /// is the band between, decided by [`wrapping_parity`].
+    /// A loop that goes once around a CYLINDER, or once round a pole of a
+    /// SPHERE (its `u` advances by a whole period): a rim, or a cut curve
+    /// running all the way round. Such a loop encloses nothing by itself in
+    /// `(u, v)`; a face bounded by two of them is the band between, decided
+    /// by [`wrapping_parity`].
     Wrapping {
+        loop_id: crate::primitives::r#loop::LoopId,
         polygon: Vec<(f64, f64)>,
         period: f64,
     },
+}
+
+/// Well below any realistic face area in radians^2 (a 1-arc-second square
+/// loop has area ~2.3e-11) yet above the f64 round-off of the
+/// `closest_point` projections (~2e-14).
+const LOOP_DEGENERATE_AREA_TOL: f64 = 1e-12;
+
+/// A loop's polygon read by the winding test alone: [`LoopMembership::Fixed`]
+/// (`is_outer`: the whole domain for an outer loop, no hole for an inner one)
+/// when it has fewer than 3 samples or no area, else
+/// [`LoopMembership::Polygon`].
+fn polygon_membership(polygon: Vec<(f64, f64)>, is_outer: bool) -> LoopMembership {
+    if polygon.len() < 3 || polygon_signed_area_uv(&polygon).abs() < LOOP_DEGENERATE_AREA_TOL {
+        return LoopMembership::Fixed(is_outer);
+    }
+    LoopMembership::Polygon(polygon)
 }
 
 /// Inside a face bounded by loops that go around a cylinder: an ODD number of
@@ -12830,7 +13050,10 @@ enum LoopMembership {
 fn wrapping_parity(u: f64, v: f64, loops: &[&LoopMembership]) -> bool {
     let mut above = 0usize;
     for lp in loops {
-        let LoopMembership::Wrapping { polygon, period } = lp else {
+        let LoopMembership::Wrapping {
+            polygon, period, ..
+        } = lp
+        else {
             continue;
         };
         let n = polygon.len();
@@ -12842,8 +13065,6 @@ fn wrapping_parity(u: f64, v: f64, loops: &[&LoopMembership]) -> bool {
         if !(hi > lo) || n < 2 {
             continue;
         }
-        // `u` in the loop's own period window.
-        let uq = lo + (u - lo).rem_euclid(*period);
         // The closing segment rejoins the first sample one period on.
         let shift = if polygon[n - 1].0 > polygon[0].0 {
             *period
@@ -12854,8 +13075,17 @@ fn wrapping_parity(u: f64, v: f64, loops: &[&LoopMembership]) -> bool {
         for k in 0..n {
             let a = polygon[k];
             let b = if k + 1 < n { polygon[k + 1] } else { closing };
-            let crosses = (a.0 <= uq && uq < b.0) || (b.0 <= uq && uq < a.0);
-            if !crosses {
+            // Each segment is read at the image of `u` within its own span:
+            // the loop's samples cover one period, but not the window
+            // `[lo, lo + period)` -- a trace run towards lower `u` covers
+            // `(lo - step, lo + period - step]` with its closing segment --
+            // and points within one sample step of the window's edge found
+            // no crossing. On a sphere cap whose loop is one edge of 20
+            // samples, that step was 0.31 rad: points beside the ball's
+            // seam read inside a cap far away.
+            let (s0, s1) = (a.0.min(b.0), a.0.max(b.0));
+            let uq = s0 + (u - s0).rem_euclid(*period);
+            if !(uq < s1) {
                 continue;
             }
             let t = (uq - a.0) / (b.0 - a.0);
@@ -12877,32 +13107,32 @@ impl LoopMembership {
             return Self::Fixed(false);
         };
         let polygon = get_loop_polygon_2d(loop_data, model, surface);
-        // A loop that goes once around a cylinder: its unwrapped trace ends a
-        // whole period from where it starts.
+        // A loop that goes once around a cylinder, or once round a pole of a
+        // sphere: its unwrapped trace ends a whole period from where it
+        // starts. (Its trace never reaches the pole: a loop through the pole
+        // runs along the seam and closes.)
         if matches!(
             surface.surface_type(),
             crate::primitives::surface::SurfaceType::Cylinder
+                | crate::primitives::surface::SurfaceType::Sphere
         ) {
             if let (Some(period), Some(first), Some(last)) =
                 (surface.period_u(), polygon.first(), polygon.last())
             {
                 if period.is_finite() && period > 0.0 && (last.0 - first.0).abs() > 0.5 * period {
-                    return Self::Wrapping { polygon, period };
+                    return Self::Wrapping {
+                        loop_id,
+                        polygon,
+                        period,
+                    };
                 }
             }
         }
-        // Well below any realistic face area in radians^2 (a 1-arc-second
-        // square loop has area ~2.3e-11) yet above the f64 round-off of the
-        // `closest_point` projections (~2e-14).
-        const DEGENERATE_AREA_TOL: f64 = 1e-12;
         let is_outer = matches!(
             loop_data.loop_type,
             crate::primitives::r#loop::LoopType::Outer
         );
-        if polygon.len() < 3 || polygon_signed_area_uv(&polygon).abs() < DEGENERATE_AREA_TOL {
-            return Self::Fixed(is_outer);
-        }
-        Self::Polygon(polygon)
+        polygon_membership(polygon, is_outer)
     }
 
     /// Winding-number membership (Sunday 2001). The polygon lives in the
@@ -12928,6 +13158,11 @@ impl<'a> FaceMembership<'a> {
         let outer = LoopMembership::build(face.outer_loop, model, surface);
         let outer_complement =
             surface.is_some_and(|s| outer_loop_bounds_complement(face, model, s, &outer));
+        let holes: Vec<LoopMembership> = face
+            .inner_loops
+            .iter()
+            .map(|&hole| LoopMembership::build(hole, model, surface))
+            .collect();
         Self {
             face,
             model,
@@ -12936,11 +13171,9 @@ impl<'a> FaceMembership<'a> {
             period_v: surface.and_then(|s| s.period_v()),
             outer,
             outer_complement,
-            holes: face
-                .inner_loops
-                .iter()
-                .map(|&hole| LoopMembership::build(hole, model, surface))
-                .collect(),
+            holes,
+            wrapping_flipped: std::sync::OnceLock::new(),
+            unwrapped: std::sync::OnceLock::new(),
         }
     }
 
@@ -12975,7 +13208,27 @@ impl<'a> FaceMembership<'a> {
             .filter(|lp| matches!(lp, LoopMembership::Wrapping { .. }))
             .collect();
         if !wrapping.is_empty() && !matches!(self.outer, LoopMembership::Polygon(_)) {
-            if !wrapping_parity(u, v, &wrapping) {
+            let flipped = *self
+                .wrapping_flipped
+                .get_or_init(|| wrapping_reads_flipped(self.face, self.model, surface, &wrapping));
+            let Some(flipped) = flipped else {
+                // No side decided: the winding test alone, each wrapping
+                // loop read as its unwrapped polygon.
+                let (outer, holes) = self.unwrapped.get_or_init(|| {
+                    let unwrap = |lp: &LoopMembership, is_outer: bool| match lp {
+                        LoopMembership::Wrapping { polygon, .. } => {
+                            polygon_membership(polygon.clone(), is_outer)
+                        }
+                        other => other.clone(),
+                    };
+                    (
+                        unwrap(&self.outer, true),
+                        self.holes.iter().map(|h| unwrap(h, false)).collect(),
+                    )
+                });
+                return winding_contains(outer, holes, u, v, pu, pv);
+            };
+            if wrapping_parity(u, v, &wrapping) == flipped {
                 return false;
             }
             let images = |period: Option<f64>| -> Vec<f64> {
@@ -13009,40 +13262,52 @@ impl<'a> FaceMembership<'a> {
             };
             return !in_any_image(&self.outer) && !self.holes.iter().any(in_any_image);
         }
-        // Inside the outer loop and outside every hole.
-        let inside_at = |u: f64, v: f64| {
-            self.outer.contains(u, v, pu, pv)
-                && !self.holes.iter().any(|h| h.contains(u, v, pu, pv))
-        };
-        if inside_at(u, v) {
-            return true;
-        }
-        // On a periodic surface (u + period is the same point) a loop's
-        // unwrapped polygon may sit a period away from the `(u, v)` asked
-        // about, and a point exactly on the seam read as outside its own
-        // face: a ray hitting a fillet torus at u = 0 passed straight
-        // through it. A point ON the seam lies on the loop polygon's own
-        // seam edge in every image, and the winding test reads an on-edge
-        // point as outside; a seam is no boundary of a periodic face, so a
-        // hair to either side of it decides.
-        let shifts = |period: Option<f64>| -> Vec<f64> {
-            match period {
-                Some(p) if p.is_finite() && p > 0.0 => {
-                    let hair = p * 1.0e-9;
-                    [0.0, p, -p]
-                        .iter()
-                        .flat_map(|&k| [k, k + hair, k - hair])
-                        .collect()
-                }
-                _ => vec![0.0],
-            }
-        };
-        let (su, sv) = (shifts(pu), shifts(pv));
-        su.iter()
-            .flat_map(|&du| sv.iter().map(move |&dv| (du, dv)))
-            .filter(|&(du, dv)| du != 0.0 || dv != 0.0)
-            .any(|(du, dv)| inside_at(u + du, v + dv))
+        winding_contains(&self.outer, &self.holes, u, v, pu, pv)
     }
+}
+
+/// Inside `outer` and outside every hole by the winding test, in any
+/// periodic image of `(u, v)`.
+fn winding_contains(
+    outer: &LoopMembership,
+    holes: &[LoopMembership],
+    u: f64,
+    v: f64,
+    pu: Option<f64>,
+    pv: Option<f64>,
+) -> bool {
+    // Inside the outer loop and outside every hole.
+    let inside_at = |u: f64, v: f64| {
+        outer.contains(u, v, pu, pv) && !holes.iter().any(|h| h.contains(u, v, pu, pv))
+    };
+    if inside_at(u, v) {
+        return true;
+    }
+    // On a periodic surface (u + period is the same point) a loop's
+    // unwrapped polygon may sit a period away from the `(u, v)` asked
+    // about, and a point exactly on the seam read as outside its own
+    // face: a ray hitting a fillet torus at u = 0 passed straight
+    // through it. A point ON the seam lies on the loop polygon's own
+    // seam edge in every image, and the winding test reads an on-edge
+    // point as outside; a seam is no boundary of a periodic face, so a
+    // hair to either side of it decides.
+    let shifts = |period: Option<f64>| -> Vec<f64> {
+        match period {
+            Some(p) if p.is_finite() && p > 0.0 => {
+                let hair = p * 1.0e-9;
+                [0.0, p, -p]
+                    .iter()
+                    .flat_map(|&k| [k, k + hair, k - hair])
+                    .collect()
+            }
+            _ => vec![0.0],
+        }
+    };
+    let (su, sv) = (shifts(pu), shifts(pv));
+    su.iter()
+        .flat_map(|&du| sv.iter().map(move |&dv| (du, dv)))
+        .filter(|&(du, dv)| du != 0.0 || dv != 0.0)
+        .any(|(du, dv)| inside_at(u + du, v + dv))
 }
 
 // A loop cache for membership tests made while a [`MembershipCacheScope`]
@@ -18138,5 +18403,232 @@ mod untrimmed_grid_hole_tests {
             refusal < grid,
             "the hole refusal must run before the cylinder arm's untrimmed grid"
         );
+    }
+}
+
+/// Sphere faces bounded by a loop round one pole, with NO recorded interior
+/// point (`cap_apex_hint`): STEP import and producers that record none leave
+/// a face so. Each cap must read its own pole in and the other pole out,
+/// and mesh to its area.
+#[cfg(test)]
+mod hintless_cap_tests {
+    use super::*;
+    use crate::math::Matrix4;
+    use crate::operations::boolean_general;
+    use crate::operations::transform::{transform_solid, TransformOptions};
+    use crate::operations::{boolean_operation, BooleanOp, BooleanOptions};
+    use crate::primitives::surface::SurfaceType;
+    use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    fn solid(g: GeometryId) -> u32 {
+        match g {
+            GeometryId::Solid(id) => id,
+            other => panic!("not a solid: {other:?}"),
+        }
+    }
+
+    fn poses() -> [(&'static str, Matrix4); 2] {
+        [
+            ("unrotated", Matrix4::IDENTITY),
+            (
+                "turned",
+                Matrix4::rotation_axis(Point3::ORIGIN, Vector3::new(0.3, -0.7, 0.5), 0.83)
+                    .expect("rotation"),
+            ),
+        ]
+    }
+
+    /// Each sphere face of `id`, its hint removed: whether it holds the
+    /// pole at `+axis` and the one at `-axis`, and its meshed area.
+    fn caps(m: &BRepModel, id: u32, axis: Vector3, r: f64) -> Vec<(bool, bool, f64, bool)> {
+        let shells = m.solids.get(id).expect("solid").all_shells();
+        let fids: Vec<_> = shells
+            .iter()
+            .flat_map(|&s| m.shells.get(s).expect("shell").faces.clone())
+            .collect();
+        let mut out = Vec::new();
+        for fid in fids {
+            let face = m.faces.get(fid).expect("face").clone();
+            let surface = m.surfaces.get(face.surface_id).expect("surface");
+            if !matches!(surface.surface_type(), SurfaceType::Sphere) {
+                continue;
+            }
+            m.cap_apex_hint.remove(&fid);
+            let member = FaceMembership::new(&face, m);
+            let holds = |p: Point3| {
+                let (u, v) = surface.closest_point(&p, m.tolerance()).expect("uv");
+                member.contains(u, v)
+            };
+            let params = TessellationParams::default();
+            let cache = EdgeSampleCache::new(&params);
+            let mut mesh = TriangleMesh::new();
+            tessellate_face(&face, m, &params, &cache, &mut mesh);
+            let area: f64 = mesh
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+                    0.5 * (b - a).cross(&(c - a)).magnitude()
+                })
+                .sum();
+            // Points a hair off each pole at a longitude no vertex sits at
+            // (the pole itself has no longitude of its own).
+            let side = Vector3::new(0.37, -0.81, 0.45);
+            let side = side - axis * side.dot(&axis);
+            let near = |d: Vector3| {
+                let q = d * r + side * (0.02 * r);
+                q * (r / q.magnitude())
+            };
+            // Which pole the cap is round: the side of the axis plane its
+            // boundary lies on.
+            let lp = m.loops.get(face.outer_loop).expect("loop");
+            let e = m.edges.get(lp.edges[0]).expect("edge");
+            let corner = m.vertices.get(e.start_vertex).expect("vertex").point();
+            let own_is_plus = (corner - Point3::ORIGIN).dot(&axis) > 0.0;
+            out.push((holds(near(axis)), holds(near(-axis)), area, own_is_plus));
+        }
+        out
+    }
+
+    /// A ball of radius 3 cut by the plane z = 1 (a box over it): a ∩ b is
+    /// the cap round +z, area 2πr·2; a − b the rest, round −z, area 2πr·4.
+    /// Through the live boolean and the general one, unrotated and turned.
+    #[test]
+    fn plane_cut_caps_without_a_hint() {
+        plane_cut(false);
+    }
+
+    /// The same caps' meshed areas. Without a recorded interior point the
+    /// sphere mesher meshes a − b (round −z, 24π) as the +z cap (12π):
+    /// measured identical on HEAD (p3d2 round 6, r6_hintless_head.log), so
+    /// not this phase's; kept here, ignored, as the named defect.
+    #[test]
+    #[ignore = "pre-existing on HEAD: a hintless sphere face round the -z pole meshes as the +z cap"]
+    fn plane_cut_caps_mesh_their_area_without_a_hint() {
+        plane_cut(true);
+    }
+
+    fn plane_cut(check_area: bool) {
+        let r = 3.0;
+        let mut wrong = Vec::new();
+        for (pose_name, pose) in poses() {
+            let axis = pose.transform_vector(&Vector3::Z);
+            for general in [false, true] {
+                for (op, north, h) in [
+                    (BooleanOp::Intersection, true, 2.0),
+                    (BooleanOp::Difference, false, 4.0),
+                ] {
+                    let mut m = BRepModel::new();
+                    let a = solid(
+                        TopologyBuilder::new(&mut m)
+                            .create_sphere_3d(Point3::ORIGIN, r)
+                            .expect("ball"),
+                    );
+                    let b = solid(
+                        TopologyBuilder::new(&mut m)
+                            .create_box_3d(10.0, 10.0, 10.0)
+                            .expect("box"),
+                    );
+                    transform_solid(
+                        &mut m,
+                        b,
+                        Matrix4::from_translation(&Vector3::new(0.0, 0.0, 6.0)),
+                        TransformOptions::default(),
+                    )
+                    .expect("place");
+                    transform_solid(&mut m, a, pose, TransformOptions::default()).expect("pose");
+                    transform_solid(&mut m, b, pose, TransformOptions::default()).expect("pose");
+                    let id = if general {
+                        boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default())
+                            .expect("general")
+                    } else {
+                        boolean_operation(&mut m, a, b, op, BooleanOptions::default())
+                            .expect("live")
+                    };
+                    let name = format!(
+                        "{pose_name} {} {op:?}",
+                        if general { "general" } else { "live" }
+                    );
+                    let found = caps(&m, id, axis, r);
+                    let want_area = 2.0 * std::f64::consts::PI * r * h;
+                    if found.len() != 1 {
+                        wrong.push(format!("{name}: {} sphere faces", found.len()));
+                        continue;
+                    }
+                    let (n, s, area, _) = found[0];
+                    if (n, s) != (north, !north) {
+                        wrong.push(format!("{name}: holds +pole {n}, -pole {s}"));
+                    }
+                    if check_area && (area - want_area).abs() > 1e-2 * want_area {
+                        wrong.push(format!("{name}: meshed area {area}, want {want_area}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A rod of radius 2 through a ball of radius 10, 1.5 off its axis: a ∩ b
+    /// keeps two caps of the ball, each bounded by one non-circular loop round
+    /// one pole (the wrapping path). One cap holds +pole only, the other
+    /// -pole only. Live and general boolean, unrotated and turned.
+    #[test]
+    fn rod_cut_caps_without_a_hint() {
+        let (rs, rc, off, h) = (10.0, 2.0, 1.5, 26.0);
+        let mut wrong = Vec::new();
+        for (pose_name, pose) in poses() {
+            let axis = pose.transform_vector(&Vector3::Z);
+            for general in [false, true] {
+                for op in [BooleanOp::Intersection, BooleanOp::Difference] {
+                    let mut m = BRepModel::new();
+                    let a = solid(
+                        TopologyBuilder::new(&mut m)
+                            .create_sphere_3d(Point3::ORIGIN, rs)
+                            .expect("ball"),
+                    );
+                    let b = solid(
+                        TopologyBuilder::new(&mut m)
+                            .create_cylinder_3d(Point3::new(off, 0.0, -h / 2.0), Vector3::Z, rc, h)
+                            .expect("rod"),
+                    );
+                    transform_solid(&mut m, a, pose, TransformOptions::default()).expect("pose");
+                    transform_solid(&mut m, b, pose, TransformOptions::default()).expect("pose");
+                    // a ∩ b keeps the caps facing out; b − a keeps them facing in.
+                    let (x, y) = if op == BooleanOp::Intersection {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    let res = if general {
+                        boolean_general::boolean(&mut m, x, y, op, BooleanOptions::default())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        boolean_operation(&mut m, x, y, op, BooleanOptions::default())
+                            .map_err(|e| e.to_string())
+                    };
+                    let name = format!(
+                        "{pose_name} {} {op:?}",
+                        if general { "general" } else { "live" }
+                    );
+                    let Ok(id) = res else {
+                        eprintln!("{name}: refused, not checked");
+                        continue;
+                    };
+                    let found = caps(&m, id, axis, rs);
+                    if found.len() != 2 {
+                        wrong.push(format!("{name}: {} sphere faces", found.len()));
+                    }
+                    for (n, s, _, plus) in found {
+                        if (n, s) != (plus, !plus) {
+                            wrong.push(format!(
+                                "{name}: the cap round the {} pole holds (+pole {n}, -pole {s})",
+                                if plus { "+" } else { "-" }
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

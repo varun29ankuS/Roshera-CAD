@@ -16,11 +16,12 @@ use super::chart::Chart;
 use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
 use super::surface::unit;
+use super::swept::SweptBranch;
 use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::Curve;
 
 /// The curve a piece lies on, in the closed form it is written back as.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum PieceCurve {
     /// The segment between the piece's vertices.
     Line,
@@ -43,6 +44,81 @@ pub enum PieceCurve {
         t0: f64,
         t1: f64,
     },
+    /// A branch of a swept family's intersection over `t0..t1` of its own
+    /// parameter, `t1 > t0`, evaluated exactly from the family
+    /// ([`super::swept`]).
+    Swept {
+        branch: Box<SweptBranch>,
+        t0: f64,
+        t1: f64,
+    },
+}
+
+impl PartialEq for PieceCurve {
+    /// Two pieces' curves are one where they are of one form with the same
+    /// numbers; two swept pieces, where they run over the same range through
+    /// the same points at its ends and middle.
+    fn eq(&self, other: &PieceCurve) -> bool {
+        use PieceCurve as P;
+        match (self, other) {
+            (P::Line, P::Line) => true,
+            (
+                P::Circle {
+                    centre: c,
+                    normal: n,
+                    radius: r,
+                },
+                P::Circle {
+                    centre: c2,
+                    normal: n2,
+                    radius: r2,
+                },
+            ) => c == c2 && n == n2 && r == r2,
+            (
+                P::Ellipse {
+                    centre,
+                    major_axis,
+                    minor_axis,
+                    major,
+                    minor,
+                    t0,
+                    t1,
+                },
+                P::Ellipse {
+                    centre: c2,
+                    major_axis: ma2,
+                    minor_axis: mi2,
+                    major: a2,
+                    minor: b2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => {
+                centre == c2
+                    && major_axis == ma2
+                    && minor_axis == mi2
+                    && major == a2
+                    && minor == b2
+                    && t0 == s0
+                    && t1 == s1
+            }
+            (
+                P::Swept { branch, t0, t1 },
+                P::Swept {
+                    branch: b2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => {
+                t0 == s0
+                    && t1 == s1
+                    && [*t0, 0.5 * (t0 + t1), *t1]
+                        .iter()
+                        .all(|&t| branch.position(t) == b2.position(t))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A piece's shape.
@@ -120,9 +196,14 @@ impl PieceShape {
                     }
                 }
             }
+            Form::Swept(b) => PieceCurve::Swept {
+                branch: Box::new((*b).clone()),
+                t0,
+                t1,
+            },
             _ => {
                 return Err(GeneralBooleanError::Arrangement(
-                    "a piece's curve is not a line, circle or ellipse",
+                    "a piece's curve is not a line, circle, ellipse or swept branch",
                 ))
             }
         };

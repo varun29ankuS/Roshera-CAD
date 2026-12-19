@@ -5167,8 +5167,20 @@ impl BRepModel {
             }
         }
         let props = self.measure_mass_properties(solid_id)?;
+        // Installing the measured properties changes no geometry, but
+        // `get_mut` dirties the cached certificate as a backstop against
+        // any `&mut` access; a certificate taken just before (a boolean's
+        // gate) was thrown away and computed again by its next reader. The
+        // one cached before the install is put back after it.
+        let kept = self
+            .solids
+            .get(solid_id)
+            .and_then(|s| s.cached_certificate());
         if let Some(solid) = self.solids.get_mut(solid_id) {
             solid.install_mass_props_cache(props.clone());
+        }
+        if let (Some(cert), Some(solid)) = (kept, self.solids.get(solid_id)) {
+            solid.store_certificate(cert);
         }
         Some(props)
     }
@@ -5246,14 +5258,16 @@ impl BRepModel {
         )
         .ok()?;
 
-        // Mesh-oracle guard. The mesh is good to ~1e-4 on these solids, so a
-        // 1e-3 disagreement can only be a defect in the exact path.
-        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-12);
+        let chord =
+            crate::tessellation::TessellationParams::mass_properties(solid, self).chord_tolerance;
+        let disagrees = boundary_disagrees_with_mesh(
+            &props,
+            mesh,
+            result.curved_area,
+            chord,
+            result.characteristic_length,
+        );
         let com_gap = (props.center_of_mass - mesh.center_of_mass).magnitude();
-        let disagrees = rel(props.volume, mesh.volume) > 1e-3
-            || rel(props.surface_area, mesh.surface_area) > 1e-3
-            || com_gap > 1e-3 * result.characteristic_length
-            || (0..3).any(|k| rel(props.inertia_tensor[k][k], mesh.inertia_tensor[k][k]) > 5e-2);
         if disagrees {
             tracing::warn!(
                 "boundary mass properties for solid {solid_id} disagree with the mesh \
@@ -10489,3 +10503,86 @@ mod oriented_certificate_gate {
 }
 
 // Circle and Sphere implementations are in their respective modules
+
+/// The mesh-oracle guard on a boundary-integrated result: whether `exact`
+/// disagrees with the independent `mesh` estimate by more than the mesh's
+/// own error band, so the exact value is refused and the mesh served.
+///
+/// The mesh is good to ~1e-4 of the volume on solids of some thickness, so a
+/// 1e-3 disagreement can only be a defect in the exact path. A solid thin
+/// beside its curved area is not: the mesh of a curved face lies up to the
+/// chord tolerance off it, which moves the volume by up to that face's area
+/// times the chord, however small the volume (a lens where two cylinders
+/// overlap by a hair, 0.25 mm³ under 22 mm², reads 1% low). A plane meshes
+/// exactly, so only the curved area `curved_area` widens the band. An
+/// orientation slip moves the volume by a whole region's volume, far past
+/// both.
+pub(crate) fn boundary_disagrees_with_mesh(
+    exact: &crate::primitives::solid::SolidMassProperties,
+    mesh: &crate::primitives::solid::SolidMassProperties,
+    curved_area: f64,
+    chord: f64,
+    characteristic_length: f64,
+) -> bool {
+    let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-12);
+    let thin_band = 2.0 * chord * curved_area.abs();
+    let com_gap = (exact.center_of_mass - mesh.center_of_mass).magnitude();
+    (exact.volume - mesh.volume).abs() > (1e-3 * mesh.volume.abs()).max(thin_band)
+        || rel(exact.surface_area, mesh.surface_area) > 1e-3
+        || com_gap > 1e-3 * characteristic_length
+        || (0..3).any(|k| rel(exact.inertia_tensor[k][k], mesh.inertia_tensor[k][k]) > 5e-2)
+}
+
+#[cfg(test)]
+mod mesh_guard_tests {
+    use super::*;
+    use crate::math::{Point3, Vector3};
+    use crate::operations::{boolean_operation, BooleanOp, BooleanOptions};
+
+    /// A plate 100 × 100 × 0.1 with a bore of radius 2.5: an exact result
+    /// that counts the bore as material (1.96 mm³ too much, twice the 1e-3
+    /// band) must be refused. Its curved area is the bore's wall alone;
+    /// a band over the plate's whole area (2e4 mm²) would have let it pass.
+    #[test]
+    fn a_thin_plate_with_a_hole_counted_as_material_is_caught() {
+        let mut m = BRepModel::new();
+        let GeometryId::Solid(plate) = TopologyBuilder::new(&mut m)
+            .create_box_3d(100.0, 100.0, 0.1)
+            .expect("plate")
+        else {
+            panic!("plate is not a solid");
+        };
+        let GeometryId::Solid(bore) = TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(10.0, 10.0, -1.0), Vector3::Z, 2.5, 2.0)
+            .expect("bore")
+        else {
+            panic!("bore is not a solid");
+        };
+        let id = boolean_operation(
+            &mut m,
+            plate,
+            bore,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .expect("drilled plate");
+        let mesh = m.mesh_based_mass_properties(id).expect("mesh");
+        let hole = std::f64::consts::PI * 2.5 * 2.5 * 0.1;
+        let mut exact = mesh.clone();
+        exact.volume = mesh.volume + hole;
+        let chord = crate::tessellation::TessellationParams::mass_properties(
+            m.solids.get(id).expect("solid"),
+            &m,
+        )
+        .chord_tolerance;
+        let wall = 2.0 * std::f64::consts::PI * 2.5 * 0.1;
+        assert!(
+            boundary_disagrees_with_mesh(&exact, &mesh, wall, chord, 100.0),
+            "a bore counted as material was served"
+        );
+        assert!(
+            !boundary_disagrees_with_mesh(&exact, &mesh, mesh.surface_area, chord, 100.0),
+            "the band over the whole area should have hidden it (premise of this test)"
+        );
+    }
+}
