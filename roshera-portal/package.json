@@ -1,0 +1,22 @@
+{
+  "name": "roshera-portal",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Roshera parts portal: clients and machine shops deal directly -- jobs, files, quotes and messages.",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "build": "npm run build -w web && npm run build -w server",
+    "migrate": "npm run migrate -w server",
+    "create-admin": "npm run create-admin -w server",
+    "start": "npm start -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "test": "npm test -w server && npm test -w web"
+  },
+  "engines": {
+    "node": ">=20.12"
+  }
+}
