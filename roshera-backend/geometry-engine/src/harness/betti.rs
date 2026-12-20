@@ -90,6 +90,62 @@ use crate::tessellation::mesh::TriangleMesh;
 /// wall crossing a void close to it) is undecided, not guessed.
 const NESTING_SAMPLES: usize = 3;
 
+/// Candidate points of each mesh surface drawn, in turn, until
+/// [`NESTING_SAMPLES`] of them lie off a given other surface.
+const NESTING_CANDIDATES: usize = 16;
+
+/// How near a mesh surface a point is ON it, for the winding number about
+/// that surface: the distance the certification mesh welds vertices at.
+const ON_SURFACE: f64 = crate::primitives::topology_builder::CERTIFICATE_MESH_WELD_EPS;
+
+/// The squared distance from `p` to the triangle `a b c` (closest point by
+/// the triangle's Voronoi regions: Ericson, Real-Time Collision Detection,
+/// 5.1.5). A degenerate triangle reads as the nearest of its corners and
+/// edges the same regions give.
+fn distance_squared_to_triangle(p: &Point3, a: Point3, b: Point3, c: Point3) -> f64 {
+    let (ab, ac, ap) = (b - a, c - a, *p - a);
+    let (d1, d2) = (ab.dot(&ap), ac.dot(&ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.magnitude_squared();
+    }
+    let bp = *p - b;
+    let (d3, d4) = (ab.dot(&bp), ac.dot(&bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.magnitude_squared();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3);
+        return (ap - ab * t).magnitude_squared();
+    }
+    let cp = *p - c;
+    let (d5, d6) = (ab.dot(&cp), ac.dot(&cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.magnitude_squared();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6);
+        return (ap - ac * t).magnitude_squared();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (bp - (c - b) * t).magnitude_squared();
+    }
+    let sum = va + vb + vc;
+    if sum == 0.0 || !sum.is_finite() {
+        // Degenerate (all regions above failed on a zero-area triangle):
+        // the nearest corner.
+        return ap
+            .magnitude_squared()
+            .min(bp.magnitude_squared())
+            .min(cp.magnitude_squared());
+    }
+    let (v, w) = (vb / sum, vc / sum);
+    (ap - ab * v - ac * w).magnitude_squared()
+}
+
 /// The Betti numbers of the region bounded by closed orientable surfaces of
 /// the given genera at the given nesting depths (see the module docs):
 /// `b0` = surfaces at even depth, `b2` = at odd depth, `b1` = Σ genus.
@@ -192,6 +248,42 @@ fn brep_shell_samples(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
         .filter_map(|k| model.vertices.get(vertices[k]).map(|v| v.point()))
         .collect();
     out.extend(seamless);
+    out
+}
+
+/// Points along a shell's edges, inside each edge's range (its vertices are
+/// [`brep_shell_samples`]'s): where every vertex of a shell lies on another
+/// shell, the nesting is read from these.
+fn brep_shell_edge_points(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
+    let Some(sh) = model.shells.get(shell) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &face_id in &sh.faces {
+        let Some(face) = model.faces.get(face_id) else {
+            continue;
+        };
+        for loop_id in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            let Some(lp) = model.loops.get(loop_id) else {
+                continue;
+            };
+            for &edge_id in &lp.edges {
+                let Some(edge) = model.edges.get(edge_id) else {
+                    continue;
+                };
+                let Some(curve) = model.curves.get(edge.curve_id) else {
+                    continue;
+                };
+                let (a, b) = (edge.param_range.start, edge.param_range.end);
+                for k in 1..NESTING_SAMPLES + 1 {
+                    let t = k as f64 / (NESTING_SAMPLES + 1) as f64;
+                    if let Ok(p) = curve.point_at(a + (b - a) * t) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -312,11 +404,20 @@ pub(crate) fn brep_betti(model: &BRepModel, solid_id: SolidId) -> Result<BettiNu
         .map(|&s| brep_shell_samples(model, s))
         .collect();
     let depths = nesting_depths(shells.len(), |i, j| {
-        let readings: Vec<bool> = samples[j]
-            .iter()
-            .filter_map(|&p| crate::queries::point::side_of_shell(model, shells[i], p, tol))
-            .map(|side| side != outside[i])
-            .collect();
+        let read = |points: &[Point3]| -> Vec<bool> {
+            points
+                .iter()
+                .filter_map(|&p| crate::queries::point::side_of_shell(model, shells[i], p, tol))
+                .map(|side| side != outside[i])
+                .collect()
+        };
+        let mut readings = read(&samples[j]);
+        // Where every vertex of shell `j` lies ON shell `i` (bodies touching
+        // there: a cone's one vertex, its rim's seam, on the face it lies
+        // along), none reads; points along its edges, off the contact, do.
+        if readings.is_empty() {
+            readings = read(&brep_shell_edge_points(model, shells[j]));
+        }
         agreed(&readings, || {
             format!(
                 "B-Rep: whether shell {} encloses shell {}",
@@ -368,7 +469,8 @@ pub(crate) fn mesh_betti(
         return Ok(betti_from_surfaces(&genera, &[0]));
     }
 
-    // Sample vertices of each surface: corners of triangles spread over it.
+    // Candidate sample vertices of each surface: corners of triangles spread
+    // over it, the first NESTING_SAMPLES spread as widely as they go.
     let mut triangles_of: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ti, &c) in report.triangle_component.iter().enumerate() {
         if let Some(list) = triangles_of.get_mut(c as usize) {
@@ -379,19 +481,24 @@ pub(crate) fn mesh_betti(
         let tri = mesh.triangles.get(ti)?;
         mesh.vertices.get(tri[corner] as usize).map(|v| v.position)
     };
-    let samples: Vec<Vec<Point3>> = triangles_of
+    let candidates: Vec<Vec<Point3>> = triangles_of
         .iter()
         .map(|list| {
-            spread(list.len(), NESTING_SAMPLES)
-                .into_iter()
+            let mut ks = spread(list.len(), NESTING_SAMPLES);
+            for k in spread(list.len(), NESTING_CANDIDATES.min(list.len())) {
+                if !ks.contains(&k) {
+                    ks.push(k);
+                }
+            }
+            ks.into_iter()
                 .filter_map(|k| position(list[k], k % 3))
                 .collect()
         })
         .collect();
     // One pass over the triangles per sample point: the winding number of
-    // the point about every surface at once.
-    let winding_about_each = |p: &Point3| -> Vec<f64> {
-        let mut sum = vec![0.0f64; n];
+    // the point about every surface at once, and its distance to each.
+    let reading_about_each = |p: &Point3| -> Vec<(f64, f64)> {
+        let mut sum = vec![(0.0f64, f64::INFINITY); n];
         for (ti, tri) in mesh.triangles.iter().enumerate() {
             let Some(&c) = report.triangle_component.get(ti) else {
                 continue;
@@ -404,23 +511,43 @@ pub(crate) fn mesh_betti(
             ) else {
                 continue;
             };
-            *slot += signed_solid_angle(p, &a.position, &b.position, &d.position);
+            slot.0 += signed_solid_angle(p, &a.position, &b.position, &d.position);
+            slot.1 = slot.1.min(distance_squared_to_triangle(
+                p, a.position, b.position, d.position,
+            ));
         }
         sum.iter()
-            .map(|s| s / (4.0 * std::f64::consts::PI))
+            .map(|&(s, d2)| (s / (4.0 * std::f64::consts::PI), d2.sqrt()))
             .collect()
+    };
+    // A surface's samples about every other surface: candidates in turn
+    // until each other surface has NESTING_SAMPLES of them off it. Where two
+    // bodies touch (at a point, along a line), candidates lie ON the other
+    // surface, where the winding number is no reading at all (one half, or
+    // nought or one by the sign of a rounded zero); those are passed over,
+    // as the B-Rep count passes over a point `side_of_shell` cannot place.
+    let readings_of = |j: usize| -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = vec![Vec::new(); n];
+        for p in &candidates[j] {
+            if (0..n).all(|i| i == j || out[i].len() >= NESTING_SAMPLES) {
+                break;
+            }
+            for (i, (w, d)) in reading_about_each(p).into_iter().enumerate() {
+                if i != j && out[i].len() < NESTING_SAMPLES && d > ON_SURFACE {
+                    out[i].push(w);
+                }
+            }
+        }
+        out
     };
     let windings: Vec<Vec<Vec<f64>>> = {
         use rayon::prelude::*;
-        samples
-            .par_iter()
-            .map(|points| points.iter().map(winding_about_each).collect())
-            .collect()
+        (0..n).into_par_iter().map(readings_of).collect()
     };
     let depths = nesting_depths(n, |i, j| {
         let mut readings = Vec::new();
-        for w in &windings[j] {
-            match classify_winding_value(w[i]) {
+        for &w in &windings[j][i] {
+            match classify_winding_value(w) {
                 WindingClassification::Inside => readings.push(true),
                 WindingClassification::Outside => readings.push(false),
                 WindingClassification::LowConfidence { winding } => {
@@ -506,6 +633,8 @@ pub fn topology_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Matrix4;
+    use crate::tessellation::mesh::MeshVertex;
 
     #[test]
     fn genus_from_characteristic() {
@@ -524,6 +653,161 @@ mod tests {
         // A lump inside a cavity: depth 2 is material.
         let b = betti_from_surfaces(&[0, 0, 0], &[0, 1, 2]);
         assert_eq!((b.b0, b.b1, b.b2), (2, 0, 1));
+    }
+
+    /// A mesh of closed surfaces, each given by its corners and its
+    /// triangles (indices into its own corners), placed by `pose`.
+    fn mesh_of(surfaces: &[(Vec<Point3>, Vec<[u32; 3]>)], pose: &Matrix4) -> TriangleMesh {
+        let mut mesh = TriangleMesh::new();
+        for (k, (corners, triangles)) in surfaces.iter().enumerate() {
+            let base = mesh.vertices.len() as u32;
+            for p in corners {
+                mesh.add_vertex(MeshVertex {
+                    position: pose.transform_point(p),
+                    normal: Vector3::Z,
+                    uv: None,
+                });
+            }
+            for t in triangles {
+                mesh.add_triangle(base + t[0], base + t[1], base + t[2]);
+                mesh.face_map.push(k as u32);
+            }
+        }
+        mesh
+    }
+
+    /// The box from `lo` to `hi`, its 12 triangles wound outward.
+    fn box_surface(lo: [f64; 3], hi: [f64; 3]) -> (Vec<Point3>, Vec<[u32; 3]>) {
+        let c = |i: usize| {
+            Point3::new(
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            )
+        };
+        let corners = (0..8).map(c).collect();
+        let quads = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles = quads
+            .iter()
+            .flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
+            .collect();
+        (corners, triangles)
+    }
+
+    /// The tetrahedron on corners `p` (its triangles in an order whose
+    /// spread corners all fall on `p[0]` but the third triangle's: the
+    /// sampler's first candidates on the corner that touches).
+    fn tetra(p: [Point3; 4]) -> (Vec<Point3>, Vec<[u32; 3]>) {
+        (p.to_vec(), vec![[0, 1, 2], [3, 0, 2], [1, 3, 2], [0, 3, 1]])
+    }
+
+    fn mesh_betti_of(
+        surfaces: &[(Vec<Point3>, Vec<[u32; 3]>)],
+        pose: &Matrix4,
+    ) -> Result<BettiNumbers, MeshBettiError> {
+        let mesh = mesh_of(surfaces, pose);
+        // Each surface welded on its own, as the certificate welds a
+        // solid's bodies (the peer-body contract).
+        let body: Vec<u32> = surfaces
+            .iter()
+            .enumerate()
+            .flat_map(|(k, (corners, _))| std::iter::repeat_n(k as u32, corners.len()))
+            .collect();
+        let report = crate::harness::watertight::manifold_report_mesh_by_body(
+            &mesh,
+            ON_SURFACE,
+            Some(&body),
+        )
+        .ok_or(MeshBettiError::Absent)?;
+        mesh_betti(&report, &mesh)
+    }
+
+    /// Two closed surfaces that touch -- a tetrahedron's corner inside a
+    /// box's top face, at one of the box's corners, and its edge along the
+    /// box's top -- bound two pieces (2·0·0), unrotated and turned: the
+    /// nesting samples on the contact are no reading and are passed over. A
+    /// tetrahedron inside the box is a void's piece (1·0·1), and one apart
+    /// two pieces. Before, the corner on the box face was sampled and read
+    /// as one half (or nought or one by a rounded zero's sign).
+    #[test]
+    fn surfaces_that_touch_nest_by_samples_off_the_contact() {
+        let p = Point3::new;
+        let slab = box_surface([-2.0, -2.0, -1.0], [2.0, 2.0, 0.0]);
+        let up = |q: Point3| {
+            tetra([
+                q,
+                p(q.x + 1.0, q.y + 0.2, 1.0),
+                p(q.x - 0.4, q.y + 0.9, 1.3),
+                p(q.x - 0.3, q.y - 0.8, 0.8),
+            ])
+        };
+        let along_an_edge = tetra([
+            p(-0.7, 0.35, 0.0),
+            p(0.2, 0.9, 1.0),
+            p(-0.5, -0.6, 1.2),
+            p(0.9, 0.15, 0.0),
+        ]);
+        let inside = tetra([
+            p(-1.0, -1.0, -0.9),
+            p(1.0, -0.5, -0.8),
+            p(0.0, 1.0, -0.7),
+            p(0.1, 0.0, -0.1),
+        ]);
+        let apart = up(p(0.3, 0.2, 0.0))
+            .0
+            .iter()
+            .map(|q| p(q.x, q.y, q.z + 0.5))
+            .collect();
+        let apart = (apart, up(Point3::ORIGIN).1);
+        let two = BettiNumbers {
+            b0: 2,
+            b1: 0,
+            b2: 0,
+        };
+        let poses = [
+            ("unrotated", Matrix4::IDENTITY),
+            (
+                "turned",
+                Matrix4::rotation_axis(
+                    Point3::new(0.4, -0.3, 0.2),
+                    Vector3::new(0.3, -0.7, 0.5),
+                    0.83,
+                )
+                .unwrap(),
+            ),
+        ];
+        let cases = [
+            ("corner in the face", up(p(0.3, 0.2, 0.0)), two),
+            ("corner on the box's corner", up(p(2.0, 2.0, 0.0)), two),
+            ("edge along the face", along_an_edge, two),
+            (
+                "inside",
+                inside,
+                BettiNumbers {
+                    b0: 1,
+                    b1: 0,
+                    b2: 1,
+                },
+            ),
+            ("apart", apart, two),
+        ];
+        let mut failures = Vec::new();
+        for (pose_name, pose) in &poses {
+            for (name, tet, want) in &cases {
+                let got = mesh_betti_of(&[slab.clone(), tet.clone()], pose);
+                if got.as_ref() != Ok(want) {
+                    failures.push(format!("{name}, {pose_name}: {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

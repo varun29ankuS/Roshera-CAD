@@ -3202,6 +3202,48 @@ impl Cone {
         })
     }
 
+    /// `(u, v)` of the perpendicular foot of `point` on the generator in its
+    /// axial half-plane, `v` clamped to `height_limits` when `clamp` is set
+    /// (`closest_point`) and not otherwise (`exact_uv`). With h the point's
+    /// axial and r its radial distance from the apex, the generator runs at
+    /// the half-angle a: the foot lies s = h·cos a + r·sin a along it, at
+    /// axial v = s·cos a. A point ON the cone (r = h·tan a) gives v = h; off
+    /// it, the axial projection is not the nearest point (10 away instead of
+    /// 7.07 for (10, 0, 0) on a 45-degree cone), which every Newton or
+    /// projection search reads. The floor at v = 0 (the apex, where s < 0)
+    /// is kept either way: the nappe exists only for v >= 0, a geometric
+    /// bound of the surface, not a trim.
+    fn foot_uv(&self, point: &Point3, clamp: bool) -> MathResult<(f64, f64)> {
+        let to_point = *point - self.apex;
+        let h = to_point.dot(&self.axis);
+        let r = (to_point - self.axis * h).magnitude();
+        let (sin_a, cos_a) = self.half_angle.sin_cos();
+        let v = ((h * cos_a + r * sin_a) * cos_a).max(0.0);
+        let v = match self.height_limits {
+            Some(limits) if clamp => v.max(limits[0]).min(limits[1]),
+            _ => v,
+        };
+
+        // The angle of the point's radial component about the axis.
+        let axis_point = self.apex + self.axis * v;
+        let radial = *point - axis_point;
+
+        if radial.magnitude() < consts::EPSILON {
+            return Ok((0.0, v));
+        }
+
+        let radial_norm = radial.normalize()?;
+        let x_dir = self.ref_dir;
+        let y_dir = self.axis.cross(&x_dir);
+
+        let cos_u = radial_norm.dot(&x_dir);
+        let sin_u = radial_norm.dot(&y_dir);
+        let u = sin_u.atan2(cos_u);
+        let u = if u < 0.0 { u + consts::TWO_PI } else { u };
+
+        Ok((u, v))
+    }
+
     /// Create truncated cone (frustum)
     pub fn truncated(
         apex: Point3,
@@ -3431,78 +3473,23 @@ impl Surface for Cone {
     }
 
     fn closest_point(&self, point: &Point3, _tolerance: Tolerance) -> MathResult<(f64, f64)> {
-        // The perpendicular foot on the generator in the point's axial
-        // half-plane. With h the point's axial and r its radial distance
-        // from the apex, the generator runs at the half-angle a: the foot
-        // lies s = h·cos a + r·sin a along it (the apex when s < 0), at axial
-        // v = s·cos a. A point ON the cone (r = h·tan a) gives v = h, as the
-        // axial projection this replaces did; off it, the axial projection
-        // was not the nearest point (10 away instead of 7.07 for (10, 0, 0)
-        // on a 45-degree cone), which every Newton/projection search reads.
-        let to_point = *point - self.apex;
-        let h = to_point.dot(&self.axis);
-        let r = (to_point - self.axis * h).magnitude();
-        let (sin_a, cos_a) = self.half_angle.sin_cos();
-        let v = ((h * cos_a + r * sin_a) * cos_a).max(0.0);
-        // Clamp v if finite
-        let v = if let Some(limits) = self.height_limits {
-            v.max(limits[0]).min(limits[1])
-        } else {
-            v
-        };
-
-        // Find radial component
-        let axis_point = self.apex + self.axis * v;
-        let radial = *point - axis_point;
-
-        if radial.magnitude() < consts::EPSILON {
-            return Ok((0.0, v));
-        }
-
-        // Find angle
-        let radial_norm = radial.normalize()?;
-        let x_dir = self.ref_dir;
-        let y_dir = self.axis.cross(&x_dir);
-
-        let cos_u = radial_norm.dot(&x_dir);
-        let sin_u = radial_norm.dot(&y_dir);
-        let u = sin_u.atan2(cos_u);
-
-        // Normalize angle
-        let u = if u < 0.0 { u + consts::TWO_PI } else { u };
-
-        Ok((u, v))
+        self.foot_uv(point, true)
     }
 
-    /// Same computation as `closest_point`, but `v` is never clamped to
-    /// `height_limits` — see `Surface::exact_uv`'s trait doc and the mirror
-    /// override on `Cylinder`. The `.max(0.0)` apex-side floor is kept: it
-    /// is a geometric constraint of the cone equation itself (the nappe
-    /// exists only for `v >= 0`), not a trim, and every `t` this is called
-    /// with already satisfies it (`surface_ray_ts` filters the cone's roots
-    /// to `(p - apex).dot(axis) >= 0` before calling in).
+    /// Same projection as `closest_point` -- the perpendicular foot on the
+    /// generator -- but `v` is never clamped to `height_limits`: see
+    /// `Surface::exact_uv`'s trait doc and the mirror override on `Cylinder`.
+    /// On the cone the foot is the point itself, so a ray hit keeps its own
+    /// `(u, v)`. Off it, the two methods must still agree but for the clamp:
+    /// `queries::point` reads a disagreement as "closest_point clamped" and
+    /// drops the face point. This took the AXIAL projection `v = h` while
+    /// `closest_point` took the foot (80e7ca4d), so the two disagreed at
+    /// every point off a cone, every cone face point was dropped, and a
+    /// rim's pseudonormal decided the side: `classify_point` misread 457 to
+    /// 1114 of ~1700 grid points round cone and frustum primitives
+    /// (`tests/cone_point_classification.rs`).
     fn exact_uv(&self, point: &Point3) -> MathResult<(f64, f64)> {
-        let to_point = *point - self.apex;
-        let v = to_point.dot(&self.axis).max(0.0);
-
-        let axis_point = self.apex + self.axis * v;
-        let radial = *point - axis_point;
-
-        if radial.magnitude() < consts::EPSILON {
-            return Ok((0.0, v));
-        }
-
-        let radial_norm = radial.normalize()?;
-        let x_dir = self.ref_dir;
-        let y_dir = self.axis.cross(&x_dir);
-
-        let cos_u = radial_norm.dot(&x_dir);
-        let sin_u = radial_norm.dot(&y_dir);
-        let u = sin_u.atan2(cos_u);
-
-        let u = if u < 0.0 { u + consts::TWO_PI } else { u };
-
-        Ok((u, v))
+        self.foot_uv(point, false)
     }
 
     fn offset(&self, distance: f64) -> Box<dyn Surface> {

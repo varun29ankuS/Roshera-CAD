@@ -2948,7 +2948,7 @@ fn free_points_splitting_segments(
 /// One constrained triangulation of `pts` with `segments` as boundary,
 /// keeping the triangles inside. Also returns the indices of segments the
 /// triangulation did not keep as single edges (split by a point on them).
-fn triangulate_segments(
+pub(crate) fn triangulate_segments(
     pts: &[(f64, f64)],
     segments: &[[usize; 2]],
 ) -> Result<(Vec<[usize; 3]>, Vec<usize>), CurvedCdtError> {

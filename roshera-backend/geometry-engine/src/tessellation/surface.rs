@@ -1722,7 +1722,26 @@ pub(crate) fn triangulate_planar_polygon(
                         tris
                     })
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| {
+                    // Any other refusal on a contour with long straight
+                    // runs (`CrossingFixedEdge`, `WedgeEscape`): `cdt` read
+                    // the runs' rounding as a crossing (a triangle cut from
+                    // a cone through its apex, turned and moved, its sides
+                    // sampled at 95 and 40 points, came back with no
+                    // triangles and the solid was measured a face short).
+                    // Not the fan: as for a panic below, the contour without
+                    // its run vertices, kept only if `cdt` takes it and the
+                    // triangles tile the polygon, which a self-crossing
+                    // contour does neither of.
+                    (!matches!(e, cdt::Error::PointOnFixedEdge(_)))
+                        .then(|| {
+                            triangulate_past_collinear_runs(&pts2d, outer_range, &inner_ranges)
+                                .filter(|t| tiles_polygon(&pts2d, t, outer_range, &inner_ranges))
+                        })
+                        .flatten()
+                        .inspect(|_| trace("read its straight runs as crossing; triangulated without them and split them back in"))
+                });
             recovered.unwrap_or_else(|| {
                 tracing::warn!(
                     "triangulate_planar_polygon: cdt failed ({:?}); emitting no triangles",
@@ -2785,8 +2804,25 @@ fn tessellate_spherical_central(
     // keeps the historical behavior (ignored here; outer-aware circle cases
     // are owned by `tessellate_spherical_holed_region` upstream).
     let mut loop_ids: Vec<_> = face.inner_loops.clone();
+    // The face's recorded interior point (a boolean's), which says for each
+    // cut circle which side of its plane the face lies on.
+    let inside_hint: Option<Point3> = model.cap_apex_hint.get(&face.id).map(|p| *p);
     if let Some(outer) = model.loops.get(face.outer_loop) {
         if !outer.edges.is_empty() && loop_qsic_bore(outer, model, o, r).is_some() {
+            loop_ids.push(face.outer_loop);
+        } else if !outer.edges.is_empty()
+            && inside_hint.is_some()
+            && loop_cut_circle(outer, model).is_some()
+            && face.inner_loops.iter().all(|&l| {
+                model
+                    .loops
+                    .get(l)
+                    .is_some_and(|lp| loop_cut_circle(lp, model).is_some())
+            })
+        {
+            // A band between cut circles (a ball less two caps, one of them
+            // listed as the outer loop): every circle bounds a cap the face
+            // does not hold, the outer one as much as the holes.
             loop_ids.push(face.outer_loop);
         }
     }
@@ -2868,7 +2904,13 @@ fn tessellate_spherical_central(
         holes.iter().all(|h| match h.kind {
             HoleKind::Circle => {
                 let pp = (p - h.center).dot(&h.axis);
-                let oo = (o - h.center).dot(&h.axis);
+                // The face lies on its interior point's side of each cut
+                // circle's plane; with no point recorded, on the sphere
+                // centre's (a cap smaller than half the ball cut away).
+                let oo = match inside_hint {
+                    Some(q) => (q - h.center).dot(&h.axis),
+                    None => (o - h.center).dot(&h.axis),
+                };
                 pp * oo >= 0.0
             }
             HoleKind::QsicBore { origin, radius } => {
@@ -4837,6 +4879,13 @@ fn tessellate_conical_face(
         return;
     }
 
+    // Any other cone face that holds or touches its apex, trimmed by loops
+    // the grid and the (θ, v) chart below do not take: meshed in the cone's
+    // axial projection.
+    if tessellate_cone_holding_apex(face, model, surface, cache, params, mesh) {
+        return;
+    }
+
     // Get parameter bounds from face loops
     let (u_min, u_max, v_min, v_max) = get_face_parameter_bounds(face, model);
 
@@ -5429,6 +5478,277 @@ fn tessellate_cone_band(
             mesh.add_triangle(a, b, c);
         } else {
             mesh.add_triangle(a, c, b);
+        }
+    }
+    true
+}
+
+/// A cone face that holds or touches its apex, trimmed by any loops on one
+/// nappe: a cap cut round the apex by an oblique curve, the whole cone less
+/// a hole in its side, a wedge between two rulings that meet at the apex.
+///
+/// Neither of the cone's charts takes it: in `(θ, v)` the apex is a line and
+/// a loop round it does not close (curved-CDT), and the apex grid below
+/// assumes its one loop is a circle square to the axis, ignoring every other
+/// trim -- a hole in the side was covered over, and an oblique cut's rows
+/// folded against it (the general boolean's cone-box unions measured 3.6 %
+/// low however fine the mesh). Here the face is meshed in its AXIAL
+/// projection, `p ↦ ((p − apex)·e1, (p − apex)·e2)`: one-to-one on a
+/// nappe, smooth off the apex (which maps to the origin), every ruling a ray
+/// from it, so the trimmed face is a plane polygon with holes. Its boundary
+/// is the cached edge samples, kept verbatim in 3D so the face welds to its
+/// neighbours; the inside is seeded on rings round the apex (the apex itself
+/// where the face holds it inside), the points a constrained Delaunay
+/// triangulation joins are lifted back exactly onto the cone, and a cone is
+/// straight along its rulings, so only the step round each ring bounds the
+/// facet error.
+///
+/// Declines (`false`) for anything else: angular limits, a sample off the
+/// cone or across the apex onto the other nappe, a face that neither holds
+/// nor touches its apex, the plain apex cone (one loop, one edge, all at one
+/// height: its own grid takes it), or a triangulation that does not keep
+/// every boundary segment.
+fn tessellate_cone_holding_apex(
+    face: &Face,
+    model: &BRepModel,
+    surface: &dyn Surface,
+    cache: &EdgeSampleCache,
+    params: &TessellationParams,
+    mesh: &mut TriangleMesh,
+) -> bool {
+    use crate::primitives::surface::Cone;
+    let Some(cone) = surface.as_any().downcast_ref::<Cone>() else {
+        return false;
+    };
+    if cone.angle_limits.is_some() {
+        return false;
+    }
+    let Ok(axis) = cone.axis.normalize() else {
+        return false;
+    };
+    let apex = cone.apex;
+    let (sin_a, cos_a) = cone.half_angle.sin_cos();
+    let tan_a = cone.half_angle.tan();
+    if !(tan_a > 0.0 && tan_a.is_finite()) {
+        return false;
+    }
+    let mut loops: Vec<Vec<Point3>> = Vec::with_capacity(1 + face.inner_loops.len());
+    let mut edge_counts: Vec<usize> = Vec::new();
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        let Some(lp) = model.loops.get(lid) else {
+            return false;
+        };
+        let rim = loop_rim_samples(lp, model, cache);
+        if rim.len() < 3 {
+            return false;
+        }
+        edge_counts.push(lp.edges.len());
+        loops.push(rim);
+    }
+    let scale = loops
+        .iter()
+        .flatten()
+        .map(|p| (*p - apex).magnitude())
+        .fold(0.0_f64, f64::max);
+    if !(scale > 0.0 && scale.is_finite()) {
+        return false;
+    }
+    let tol = Tolerance::default().distance().max(1e-6 * scale);
+    let along = |p: Point3| (p - apex).dot(&axis);
+    let radial = |p: Point3| {
+        let w = p - apex;
+        w - axis * w.dot(&axis)
+    };
+    // Every sample on the cone, on one nappe; the apex itself allowed.
+    let mut nappe = 0.0_f64;
+    let mut touches = false;
+    for &p in loops.iter().flatten() {
+        let h = along(p);
+        if (p - apex).magnitude() <= tol {
+            touches = true;
+            continue;
+        }
+        if (radial(p).magnitude() - h.abs() * tan_a).abs() > tol || h.abs() <= tol {
+            return false;
+        }
+        if nappe == 0.0 {
+            nappe = h.signum();
+        } else if h.signum() != nappe {
+            return false;
+        }
+    }
+    if nappe == 0.0 {
+        return false;
+    }
+    // The plain apex cone: one loop of one edge, a circle square to the axis.
+    if loops.len() == 1 && edge_counts[0] == 1 && !touches {
+        let h0 = along(loops[0][0]);
+        if loops[0].iter().all(|&p| (along(p) - h0).abs() <= tol) {
+            return false;
+        }
+    }
+    let helper = if axis.x.abs() <= axis.y.abs() && axis.x.abs() <= axis.z.abs() {
+        Vector3::X
+    } else if axis.y.abs() <= axis.z.abs() {
+        Vector3::Y
+    } else {
+        Vector3::Z
+    };
+    let Ok(e1) = (helper - axis * helper.dot(&axis)).normalize() else {
+        return false;
+    };
+    let e2 = axis.cross(&e1);
+    let chart = |p: Point3| {
+        let w = p - apex;
+        (w.dot(&e1), w.dot(&e2))
+    };
+    let lift = |(x, y): (f64, f64)| {
+        let rho = x.hypot(y);
+        apex + e1 * x + e2 * y + axis * (nappe * rho / tan_a)
+    };
+
+    // The boundary in the chart: points (3D kept) and segments, loop by loop.
+    let mut pts2: Vec<(f64, f64)> = Vec::new();
+    let mut pts3: Vec<Point3> = Vec::new();
+    let mut segments: Vec<[usize; 2]> = Vec::new();
+    for rim in &loops {
+        let start = pts2.len();
+        for &p in rim {
+            pts2.push(chart(p));
+            pts3.push(p);
+        }
+        let n = rim.len();
+        for i in 0..n {
+            segments.push([start + i, start + (i + 1) % n]);
+        }
+    }
+    let boundary = pts2.len();
+    let outline = pts2.clone();
+    // Even-odd over every loop: inside the outermost, outside each hole.
+    let inside = |q: (f64, f64)| -> bool {
+        let mut odd = false;
+        for &[a, b] in &segments {
+            let (pa, pb) = (outline[a], outline[b]);
+            if (pa.1 > q.1) != (pb.1 > q.1) {
+                let x = pa.0 + (q.1 - pa.1) * (pb.0 - pa.0) / (pb.1 - pa.1);
+                if q.0 < x {
+                    odd = !odd;
+                }
+            }
+        }
+        odd
+    };
+    let distance_to_boundary = |q: (f64, f64)| -> f64 {
+        segments
+            .iter()
+            .map(|&[a, b]| {
+                let (pa, pb) = (outline[a], outline[b]);
+                let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 0.0 {
+                    (((q.0 - pa.0) * dx + (q.1 - pa.1) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (q.0 - pa.0 - t * dx).hypot(q.1 - pa.1 - t * dy)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let rho_max = outline
+        .iter()
+        .map(|q| q.0.hypot(q.1))
+        .fold(0.0_f64, f64::max);
+    if !(rho_max > 0.0) {
+        return false;
+    }
+    let holds = inside((0.0, 0.0)) && distance_to_boundary((0.0, 0.0)) > tol;
+    if !touches && !holds {
+        return false;
+    }
+    if holds {
+        pts2.push((0.0, 0.0));
+        pts3.push(apex);
+    }
+    // Rings round the apex: as many as a ruling of the face's slant takes,
+    // each stepped round as finely as a circle of its radius.
+    let rings = linear_steps_for_quality(rho_max / sin_a.max(1e-12), params).clamp(1, 16);
+    let radial_step = rho_max / rings as f64;
+    for k in 1..=rings {
+        let rho = radial_step * k as f64;
+        let n = arc_steps_for_quality(std::f64::consts::TAU, rho, params).max(8);
+        let step = std::f64::consts::TAU / n as f64;
+        let keep = 0.5 * radial_step.min(rho * step);
+        let phase = if k % 2 == 0 { 0.5 * step } else { 0.0 };
+        for i in 0..n {
+            let t = phase + step * i as f64;
+            let q = (rho * t.cos(), rho * t.sin());
+            if inside(q) && distance_to_boundary(q) > keep {
+                pts2.push(q);
+                pts3.push(lift(q));
+            }
+        }
+    }
+    let Ok((tris, missing)) = super::curved_cdt::triangulate_segments(&pts2, &segments) else {
+        return false;
+    };
+    if !missing.is_empty() || tris.is_empty() {
+        return false;
+    }
+
+    // Normal sense, as for the apex cap.
+    let away = |p: Point3| -> Vector3 {
+        let r = radial(p).normalize().unwrap_or(e1);
+        r * cos_a - axis * (nappe * sin_a)
+    };
+    let Some(&probe) = pts3[..boundary]
+        .iter()
+        .find(|p| (**p - apex).magnitude() > tol)
+    else {
+        return false;
+    };
+    let surface_sign = match surface
+        .closest_point(&probe, Tolerance::default())
+        .and_then(|(u, v)| surface.normal_at(u, v))
+    {
+        Ok(n) if n.dot(&away(probe)).abs() > 1e-9 => n.dot(&away(probe)).signum(),
+        _ => return false,
+    };
+    let sigma = surface_sign * face.orientation.sign();
+    let normal_at = |p: Point3| {
+        if (p - apex).magnitude() <= tol {
+            axis * (-nappe * sigma)
+        } else {
+            away(p) * sigma
+        }
+    };
+    let ids: Vec<u32> = pts3
+        .iter()
+        .map(|&p| {
+            mesh.add_vertex(MeshVertex {
+                position: p,
+                normal: normal_at(p),
+                uv: None,
+            })
+        })
+        .collect();
+    // Wind the whole face by ONE decision.
+    let agreement: f64 = tris
+        .iter()
+        .map(|&[a, b, c]| {
+            let (pa, pb, pc) = (pts3[a], pts3[b], pts3[c]);
+            let centroid = Point3::new(
+                (pa.x + pb.x + pc.x) / 3.0,
+                (pa.y + pb.y + pc.y) / 3.0,
+                (pa.z + pb.z + pc.z) / 3.0,
+            );
+            (pb - pa).cross(&(pc - pa)).dot(&(away(centroid) * sigma))
+        })
+        .sum();
+    for [a, b, c] in tris {
+        if agreement >= 0.0 {
+            mesh.add_triangle(ids[a], ids[b], ids[c]);
+        } else {
+            mesh.add_triangle(ids[a], ids[c], ids[b]);
         }
     }
     true
@@ -12872,8 +13192,16 @@ fn wrapping_side_from_neighbour(
                 .filter_map(|l| model.loops.get(l))
                 .any(|l| l.edges.contains(&eid));
             let surface = model.surfaces.get(other.surface_id)?;
-            (uses_edge && !matches!(surface.surface_type(), SurfaceType::Sphere))
-                .then_some((other, surface))
+            // A torus face is a closed surface whose own membership, with
+            // no recorded interior point, may be confidently wrong (no rule
+            // here fixes its side): it does not decide, and HEAD's reading
+            // stands where nothing else does.
+            let undecided_torus = matches!(surface.surface_type(), SurfaceType::Torus)
+                && !model.cap_apex_hint.contains_key(&fid);
+            (uses_edge
+                && !undecided_torus
+                && !matches!(surface.surface_type(), SurfaceType::Sphere))
+            .then_some((other, surface))
         });
         let Some((other, other_surface)) = neighbour else {
             continue;
@@ -13009,11 +13337,14 @@ enum LoopMembership {
     Fixed(bool),
     /// The loop's polygon in the surface's universal cover.
     Polygon(Vec<(f64, f64)>),
-    /// A loop that goes once around a CYLINDER, or once round a pole of a
-    /// SPHERE (its `u` advances by a whole period): a rim, or a cut curve
-    /// running all the way round. Such a loop encloses nothing by itself in
-    /// `(u, v)`; a face bounded by two of them is the band between, decided
-    /// by [`wrapping_parity`].
+    /// A loop that goes once around a CYLINDER or a CONE, or once round a
+    /// pole of a SPHERE (its `u` advances by a whole period): a rim, or a
+    /// cut curve running all the way round. Such a loop encloses nothing by
+    /// itself in `(u, v)`; a face bounded by two of them is the band
+    /// between, decided by [`wrapping_parity`]. A cone face bounded by one
+    /// is the part holding the apex (`v` is the height from the apex; the
+    /// other side is unbounded): the odd set, as [`wrapping_reads_flipped`]
+    /// reads every surface but a sphere.
     Wrapping {
         loop_id: crate::primitives::r#loop::LoopId,
         polygon: Vec<(f64, f64)>,
@@ -13107,14 +13438,20 @@ impl LoopMembership {
             return Self::Fixed(false);
         };
         let polygon = get_loop_polygon_2d(loop_data, model, surface);
-        // A loop that goes once around a cylinder, or once round a pole of a
-        // sphere: its unwrapped trace ends a whole period from where it
-        // starts. (Its trace never reaches the pole: a loop through the pole
-        // runs along the seam and closes.)
+        // A loop that goes once around a cylinder or a cone, or once round a
+        // pole of a sphere: its unwrapped trace ends a whole period from
+        // where it starts. (Its trace never reaches the pole: a loop through
+        // the pole runs along the seam and closes. A loop through a cone's
+        // apex is opened there by `open_cone_apex` and closes too.) Read as
+        // a polygon, a loop round a cone does not close: a band of a cone
+        // between two circles (a ball seated in a cone, the cone's part
+        // inside the ball) read as holding points far above both circles,
+        // and 196 of 2744 grid points round the intersection were misplaced.
         if matches!(
             surface.surface_type(),
             crate::primitives::surface::SurfaceType::Cylinder
                 | crate::primitives::surface::SurfaceType::Sphere
+                | crate::primitives::surface::SurfaceType::Cone
         ) {
             if let (Some(period), Some(first), Some(last)) =
                 (surface.period_u(), polygon.first(), polygon.last())
@@ -13688,7 +14025,97 @@ fn get_loop_polygon_2d(
 ) -> Vec<(f64, f64)> {
     // Closed loop: drop trailing endpoint of each edge to avoid
     // duplicating the seam vertex with the next edge's start.
-    project_loop_uv_unwrapped(loop_data, &model.edges, &model.curves, surface, 20, false)
+    let polygon =
+        project_loop_uv_unwrapped(loop_data, &model.edges, &model.curves, surface, 20, false);
+    if surface.as_any().is::<crate::primitives::surface::Cone>() {
+        open_cone_apex(polygon, surface.period_u())
+    } else {
+        polygon
+    }
+}
+
+/// A loop through a cone's apex, opened there into the apex row `v = 0`.
+///
+/// Every `u` is the same point at the apex, so `closest_point` gives the
+/// apex `u = 0`, and the trace jumped there and back: a wedge of the cone
+/// between two rulings (a cone cut through its apex by a plane) became a
+/// polygon through `(0, 0)` that no longer bounded the wedge, and points of
+/// the face read outside it -- 695 to 819 of 2742 grid points round the
+/// cut cone misplaced by `classify_point`
+/// (`tests/boolean_general_cones.rs::a_cone_cut_through_its_apex_by_a_plane`).
+///
+/// Here the trace is re-read from just after the apex: its samples are
+/// unwrapped each against the one before, and each passage through the apex
+/// becomes the apex row from the `u` the trace arrives with to the `u` it
+/// leaves with. A loop that passes the apex once is then exact (it starts
+/// and ends at the apex, so it needs no period shift); a loop with no sample
+/// at the apex comes back unchanged.
+fn open_cone_apex(polygon: Vec<(f64, f64)>, period: Option<f64>) -> Vec<(f64, f64)> {
+    let scale = polygon.iter().fold(0.0_f64, |m, &(_, v)| m.max(v.abs()));
+    if !(scale > 0.0 && scale.is_finite()) {
+        return polygon;
+    }
+    let at_apex = |v: f64| v.abs() <= 1e-9 * scale;
+    let n = polygon.len();
+    // Start where an apex run starts: every passage is then an apex run
+    // followed by the samples up to the next one, and the last sample
+    // closes back to the first run. (None: no sample at the apex, or every
+    // sample there.)
+    let Some(first) =
+        (0..n).find(|&i| at_apex(polygon[i].1) && !at_apex(polygon[(i + n - 1) % n].1))
+    else {
+        return polygon;
+    };
+    let rotated = (0..n).map(|k| polygon[(first + k) % n]);
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(n + 4);
+    let mut prev_u: Option<f64> = None;
+    // Index in `out` of the apex point whose leaving `u` is still to come,
+    // and the `v` of the apex run it stands for.
+    let mut pending: Option<(usize, f64)> = None;
+    let mut first_apex: Option<(usize, f64)> = None;
+    for (u, v) in rotated {
+        if at_apex(v) {
+            if pending.is_none() {
+                // The arriving `u` is the last sample's; the leaving one is
+                // filled in by the next sample off the apex.
+                let arriving = prev_u.unwrap_or(f64::NAN);
+                out.push((arriving, v));
+                out.push((f64::NAN, v));
+                pending = Some((out.len() - 1, v));
+                if first_apex.is_none() {
+                    first_apex = Some((out.len() - 2, v));
+                }
+            }
+            continue;
+        }
+        let mut u = u;
+        if let (Some(p), Some(period)) = (prev_u, period) {
+            if period.is_finite() && period > 0.0 {
+                let half = 0.5 * period;
+                while u - p > half {
+                    u -= period;
+                }
+                while u - p < -half {
+                    u += period;
+                }
+            }
+        }
+        if let Some((k, _)) = pending.take() {
+            out[k].0 = u;
+        }
+        out.push((u, v));
+        prev_u = Some(u);
+    }
+    // The first apex point arrives from the trace's last sample (the loop
+    // closes there).
+    if let (Some((k, _)), Some(last)) = (first_apex, prev_u) {
+        out[k].0 = last;
+    }
+    if out.iter().any(|&(u, v)| !(u.is_finite() && v.is_finite())) {
+        // Every sample at the apex: nothing to open.
+        return polygon;
+    }
+    out
 }
 
 /// Project a B-Rep loop into the surface's `(u, v)` parameter space,

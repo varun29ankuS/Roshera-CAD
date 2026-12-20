@@ -45,6 +45,7 @@ use super::planar::{KeptFace, Selected};
 use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
+use crate::primitives::curve::Curve;
 use crate::primitives::face::FaceId;
 
 type Result<T> = std::result::Result<T, GeneralBooleanError>;
@@ -448,11 +449,23 @@ fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
         let area = face_area(f, sel);
         return (area, f.normal.dot(&(f.origin - c)) * area / 3.0);
     }
-    if let Some(m) = cylinder_measure(f, sel, c) {
+    if let Some(m) = exact_measure(f, sel, c) {
         return m;
     }
     let (area, volume, _) = curved_integrals(f, sel, c);
     (area, volume)
+}
+
+/// A curved face's area and share of the volume from its loops alone
+/// ([`cylinder_measure`], [`cone_measure`]); `None` where they do not give
+/// it, and the chart quadrature does.
+fn exact_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    match f.surface {
+        AnalyticSurface::Cylinder { .. } => cylinder_measure(f, sel, c),
+        AnalyticSurface::Cone { .. } => cone_measure(f, sel, c),
+        AnalyticSurface::Sphere { .. } => sphere_measure(f, sel, c),
+        _ => None,
+    }
 }
 
 /// The fraction of a face's share of the volume the chart quadrature
@@ -590,11 +603,265 @@ fn cylinder_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64
                     }
                 }
             }
-            PieceCurve::Swept { .. } => return None,
+            PieceCurve::Swept { .. } | PieceCurve::Conic { .. } => return None,
         }
     }
     let (area, volume) = (s * r * i_area, r * i_volume / 3.0);
     (area.is_finite() && volume.is_finite()).then_some((area, volume))
+}
+
+/// Equal parts of a curved piece's parameter range (or of each of a
+/// conic's knot spans), each integrated by [`GAUSS`], for [`vector_area`].
+const CURVE_PARTS: usize = 32;
+
+/// `∫ (p − o) × dp` along half-edge `h`, from its first vertex to its last:
+/// closed form on a segment and on a circle's arc, Gauss–Legendre along the
+/// curve's own parameter on an ellipse, a conic (span by span: smooth within
+/// each) and a swept branch. `None` where a curve does not evaluate.
+fn loop_moment(sel: &Selected, h: &Half, o: Point3) -> Option<Vector3> {
+    let (first, last) = sel.pieces[h.piece];
+    let along = if h.fwd { 1.0 } else { -1.0 };
+    let gauss = |f: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64, parts: usize| {
+        let step = (t1 - t0) / parts as f64;
+        let mut sum = Vector3::ZERO;
+        for k in 0..parts {
+            let mid = t0 + step * (k as f64 + 0.5);
+            for (node, w) in GAUSS {
+                let (p, d) = f(mid + 0.5 * step * node)?;
+                sum = sum + (p - o).cross(&d) * (w * 0.5 * step);
+            }
+        }
+        Some(sum)
+    };
+    let m = match &sel.shapes[h.piece].curve {
+        PieceCurve::Line => (sel.points[first] - o).cross(&(sel.points[last] - o)),
+        PieceCurve::Circle {
+            centre,
+            normal,
+            radius,
+        } => {
+            // Counter-clockwise about `normal` from the piece's first vertex
+            // to its last, all the way round where they are one.
+            let x = unit(sel.points[first] - *centre)?;
+            let y = normal.cross(&x);
+            let turn = if first == last {
+                std::f64::consts::TAU
+            } else {
+                let d = sel.points[last] - *centre;
+                d.dot(&y).atan2(d.dot(&x)).rem_euclid(std::f64::consts::TAU)
+            };
+            let (s1, c1) = turn.sin_cos();
+            let u1 = x * c1 + y * s1;
+            // ∫ (c' + r u) × r u' dφ = r c' × (u(φ₁) − u(φ₀)) + r² φ₁ n.
+            (*centre - o).cross(&((u1 - x) * *radius)) + *normal * (radius * radius * turn)
+        }
+        PieceCurve::Ellipse {
+            centre,
+            major_axis,
+            minor_axis,
+            major,
+            minor,
+            t0,
+            t1,
+        } => {
+            let at = |t: f64| {
+                let (st, ct) = t.sin_cos();
+                Some((
+                    *centre + *major_axis * (major * ct) + *minor_axis * (minor * st),
+                    *major_axis * (-major * st) + *minor_axis * (minor * ct),
+                ))
+            };
+            gauss(&at, *t0, *t1, CURVE_PARTS)?
+        }
+        PieceCurve::Swept { branch, t0, t1 } => {
+            let at = |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            gauss(&at, *t0, *t1, CURVE_PARTS)?
+        }
+        PieceCurve::Conic { curve, t0, t1 } => {
+            let at = |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            // Span by span: each span is one rational quadratic piece.
+            let mut cuts: Vec<f64> = vec![*t0];
+            cuts.extend(curve.knots.iter().copied().filter(|&k| k > *t0 && k < *t1));
+            cuts.push(*t1);
+            cuts.dedup();
+            let mut sum = Vector3::ZERO;
+            for w in cuts.windows(2) {
+                sum = sum + gauss(&at, w[0], w[1], CURVE_PARTS / 4)?;
+            }
+            sum
+        }
+    };
+    let m = m * along;
+    m.is_finite().then_some(m)
+}
+
+/// A cone face's area and its share of the enclosed volume,
+/// `⅓ ∬ (x − c)·n dA`, from its loops alone.
+///
+/// On a cone `x − apex` runs along a ruling, in the tangent plane, so
+/// `(x − apex)·n = 0` over the whole face and the share is
+/// `⅓ (apex − c)·V`, `V = ∬ n dA` the face's vector area, which is
+/// `½ ∮ (x − apex) × dx` round its loops (counter-clockwise about the
+/// outward normal, as every loop here runs; a ruling adds nothing). The
+/// outward normal makes the constant angle with the axis whose cosine is
+/// `∓ sin α` (`−` where the face is the surface's own way round), so
+/// the face's area is its vector area along the axis over that:
+/// `A = ∓ z·V / sin α`, the projection's area `½ ∮ ρ² dθ` over
+/// `sin α`. No quadrature over the face, and none near the apex: a face
+/// holding it is measured as any other.
+fn cone_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    let AnalyticSurface::Cone { frame, half_angle } = f.surface else {
+        return None;
+    };
+    let apex = frame.origin;
+    let mut twice = Vector3::ZERO;
+    for h in f.loops.iter().flatten() {
+        twice = twice + loop_moment(sel, h, apex)?;
+    }
+    let v = twice * 0.5;
+    let side = if f.reversed { 1.0 } else { -1.0 };
+    let area = side * frame.z.dot(&v) / half_angle.sin();
+    let share = (apex - c).dot(&v) / 3.0;
+    (area.is_finite() && share.is_finite()).then_some((area, share))
+}
+
+/// A sphere face's area and its share of the enclosed volume,
+/// `⅓ ∬ (x − c)·n dA`, from its loops alone.
+///
+/// About the centre `o`, `(x − o)·n = σR` (`σ = −1` on a face turned
+/// against its surface), so the share is `⅓ (σR·A + (o − c)·V)`, `V = ∬ n
+/// dA = ½ ∮ (x − o) × dx` round the loops. The area is `R² ∮ (1 − cos φ)
+/// dθ` about a pole `N` whose antipode `S` is off the face (`φ` from `N`,
+/// `θ` about it): along a loop that is `∮ (w₁ dw₂ − w₂ dw₁) / (1 + w·N)`
+/// for the unit `w = (x − o)/R`, smooth wherever the loop keeps clear of
+/// `S`. `S` is the chart's pole, the point farthest from every piece of
+/// the face; a face holding it is the whole sphere less the region its
+/// loops bound the other way. Gauss–Legendre along each piece's own
+/// parameter. The chart quadrature this replaces erred by up to 3e-2 of a
+/// thin band's share (`a_thin_ball_band_share_is_within_the_quadrature_
+/// bound`).
+fn sphere_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    let AnalyticSurface::Sphere { frame, radius: r } = f.surface else {
+        return None;
+    };
+    let Chart::Sphere { d, .. } = f.chart else {
+        return None;
+    };
+    let o = frame.origin;
+    let sigma = if f.reversed { -1.0 } else { 1.0 };
+    let n = -d;
+    let e1 = unit(n.perpendicular())?;
+    let e2 = n.cross(&e1);
+    let mut twice = Vector3::ZERO;
+    let mut turns = 0.0;
+    for h in f.loops.iter().flatten() {
+        twice = twice + loop_moment(sel, h, o)?;
+        turns += loop_cap_angle(sel, h, o, r, n, e1, e2)?;
+    }
+    let whole = 4.0 * std::f64::consts::PI * r * r;
+    let area = sigma * r * r * turns + if f.unbounded { whole } else { 0.0 };
+    let share = (sigma * r * area + (o - c).dot(&(twice * 0.5))) / 3.0;
+    (area.is_finite() && share.is_finite()).then_some((area, share))
+}
+
+/// `∮ (1 − cos φ) dθ` along half-edge `h` on the sphere about `o` of
+/// radius `r`, `φ` from the pole `n` and `θ` about it from `e1` toward `e2`
+/// ([`sphere_measure`]). `None` where a curve does not evaluate or passes
+/// through the antipode of `n`.
+fn loop_cap_angle(
+    sel: &Selected,
+    h: &Half,
+    o: Point3,
+    r: f64,
+    n: Vector3,
+    e1: Vector3,
+    e2: Vector3,
+) -> Option<f64> {
+    let (first, last) = sel.pieces[h.piece];
+    let along = if h.fwd { 1.0 } else { -1.0 };
+    let form = |p: Point3, d: Vector3| -> Option<f64> {
+        let w = (p - o) * (1.0 / r);
+        let dw = d * (1.0 / r);
+        let den = 1.0 + w.dot(&n);
+        (den > 1e-12).then(|| (w.dot(&e1) * dw.dot(&e2) - w.dot(&e2) * dw.dot(&e1)) / den)
+    };
+    let gauss = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
+        let step = (t1 - t0) / CURVE_PARTS as f64;
+        let mut sum = 0.0;
+        for k in 0..CURVE_PARTS {
+            let mid = t0 + step * (k as f64 + 0.5);
+            for (node, w) in GAUSS {
+                let (p, d) = at(mid + 0.5 * step * node)?;
+                sum += form(p, d)? * w * 0.5 * step;
+            }
+        }
+        Some(sum)
+    };
+    let v = match &sel.shapes[h.piece].curve {
+        PieceCurve::Line => return None,
+        PieceCurve::Circle {
+            centre,
+            normal,
+            radius,
+        } => {
+            let x = unit(sel.points[first] - *centre)?;
+            let y = normal.cross(&x);
+            let turn = if first == last {
+                std::f64::consts::TAU
+            } else {
+                let q = sel.points[last] - *centre;
+                q.dot(&y).atan2(q.dot(&x)).rem_euclid(std::f64::consts::TAU)
+            };
+            let at = |t: f64| {
+                let (st, ct) = t.sin_cos();
+                Some((
+                    *centre + (x * ct + y * st) * *radius,
+                    (y * ct - x * st) * *radius,
+                ))
+            };
+            gauss(&at, 0.0, turn)?
+        }
+        PieceCurve::Ellipse {
+            centre,
+            major_axis,
+            minor_axis,
+            major,
+            minor,
+            t0,
+            t1,
+        } => {
+            let at = |t: f64| {
+                let (st, ct) = t.sin_cos();
+                Some((
+                    *centre + *major_axis * (major * ct) + *minor_axis * (minor * st),
+                    *major_axis * (-major * st) + *minor_axis * (minor * ct),
+                ))
+            };
+            gauss(&at, *t0, *t1)?
+        }
+        PieceCurve::Swept { branch, t0, t1 } => {
+            let at = |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            gauss(&at, *t0, *t1)?
+        }
+        PieceCurve::Conic { curve, t0, t1 } => {
+            let at = |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            gauss(&at, *t0, *t1)?
+        }
+    };
+    let v = v * along;
+    v.is_finite().then_some(v)
 }
 
 /// [`integrate_region`] over a curved face's region (a sphere's unbounded
@@ -807,6 +1074,22 @@ fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
             hi = hi.max(&(frame.origin + r));
         }
     }
+    // A cone face holding its apex reaches it, past every edge.
+    if let AnalyticSurface::Cone { frame, .. } = f.surface {
+        let g = geo(f, sel);
+        let q = f.chart.map(frame.origin);
+        let holds = f
+            .loops
+            .iter()
+            .filter(|l| arrange::inside_polygon(&arrange::loop_polygon(&g, l), q))
+            .count()
+            % 2
+            == 1;
+        if holds {
+            lo = lo.min(&frame.origin);
+            hi = hi.max(&frame.origin);
+        }
+    }
     let pad = Vector3::new(tol::LINEAR, tol::LINEAR, tol::LINEAR);
     (lo - pad, hi + pad)
 }
@@ -822,6 +1105,12 @@ fn ray_surface(f: &KeptFace) -> RaySurface {
         AnalyticSurface::Sphere { frame, radius } => RaySurface::Sphere {
             c: frame.origin,
             r: radius,
+        },
+        AnalyticSurface::Cone { frame, half_angle } => RaySurface::Cone {
+            apex: frame.origin,
+            z: frame.z,
+            sin: half_angle.sin(),
+            cos: half_angle.cos(),
         },
         _ => RaySurface::Plane {
             origin: f.origin,
@@ -1018,7 +1307,7 @@ pub(crate) fn sew(mut sel: Selected) -> Result<Sewn> {
                         .iter()
                         .filter(|&&f| {
                             !faces[f].is_plane()
-                                && cylinder_measure(&faces[f], &sel, centres[sheet_of[f]]).is_none()
+                                && exact_measure(&faces[f], &sel, centres[sheet_of[f]]).is_none()
                         })
                         .map(|&f| QUADRATURE_RESOLVES * measures[f].1.abs())
                         .sum();
@@ -1266,6 +1555,266 @@ mod tests {
             hi = hi.max(&q);
         }
         (faces, sel, (lo + hi) * 0.5)
+    }
+
+    /// `∬ (area, ⅓ (x − c)·n)` over the part of the cone with apex `apex`,
+    /// axis `z`, first axis `e1`, half angle `alpha` where `θ` (about `z`
+    /// from `e1`) runs over `t0..t1` and the slant distance from the apex
+    /// over `s0..s1`, its outward normal the surface's (`side` 1) or
+    /// against it (`side` -1): by Gauss–Legendre over the rectangle, the
+    /// integrand `(x − c)·n` read directly (not through the apex identity
+    /// [`cone_measure`] rests on).
+    #[allow(clippy::too_many_arguments)]
+    fn cone_patch(
+        apex: Point3,
+        z: Vector3,
+        e1: Vector3,
+        alpha: f64,
+        (t0, t1): (f64, f64),
+        (s0, s1): (f64, f64),
+        side: f64,
+        c: Point3,
+    ) -> (f64, f64) {
+        let e2 = z.cross(&e1);
+        let (sa, ca) = alpha.sin_cos();
+        let n = 64;
+        let (dt, ds) = ((t1 - t0) / n as f64, (s1 - s0) / n as f64);
+        let (mut area, mut share) = (0.0, 0.0);
+        for i in 0..n {
+            for (gi, wi) in GAUSS {
+                let t = t0 + dt * (i as f64 + 0.5 + 0.5 * gi);
+                let e = e1 * t.cos() + e2 * t.sin();
+                let normal = (e * ca - z * sa) * side;
+                for j in 0..n {
+                    for (gj, wj) in GAUSS {
+                        let s = s0 + ds * (j as f64 + 0.5 + 0.5 * gj);
+                        let x = apex + (e * sa + z * ca) * s;
+                        let w = wi * wj * 0.25 * dt * ds * s * sa;
+                        area += w;
+                        share += w * (x - c).dot(&normal) / 3.0;
+                    }
+                }
+            }
+        }
+        (area, share)
+    }
+
+    fn cone_solid(
+        m: &mut BRepModel,
+        pose: Matrix4,
+        base: Point3,
+        bottom: f64,
+        top: f64,
+        h: f64,
+    ) -> SolidId {
+        let GeometryId::Solid(id) = TopologyBuilder::new(m)
+            .create_cone_3d(base, Vector3::Z, bottom, top, h)
+            .expect("cone")
+        else {
+            panic!("not a solid")
+        };
+        transform_solid(m, id, pose, TransformOptions::default()).expect("pose");
+        id
+    }
+
+    fn box_solid(m: &mut BRepModel, pose: Matrix4, lo: [f64; 3], hi: [f64; 3]) -> SolidId {
+        let GeometryId::Solid(id) = TopologyBuilder::new(m)
+            .create_box_3d(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+            .expect("box")
+        else {
+            panic!("not a solid")
+        };
+        let centre = Vector3::new(
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        );
+        transform_solid(
+            m,
+            id,
+            pose * Matrix4::from_translation(&centre),
+            TransformOptions::default(),
+        )
+        .expect("pose");
+        id
+    }
+
+    /// A cone face's area and share ([`cone_measure`]) against the same
+    /// integrals taken over the face's rectangle in `(θ, s)`: the wedge a
+    /// plane through the apex leaves (its loop runs through the apex), the
+    /// whole lateral face round the apex turned inside out (a void), and a
+    /// frustum's band between two circles; unrotated and turned, about a
+    /// point off the axis.
+    #[test]
+    fn a_cone_faces_measure_is_exact() {
+        // Apex at the origin opening along z, radius 2 at height 4.
+        let alpha = 0.5_f64.atan();
+        let l = 20.0_f64.sqrt();
+        for (pose_name, pose) in poses() {
+            let map = |v: Vector3| pose.transform_vector(&v);
+            let apex = pose.transform_point(&Point3::ORIGIN);
+            let (z, e1) = (map(Vector3::Z), map(Vector3::X));
+            // The wedge x ≥ 0: θ from -π/2 to π/2.
+            let mut m = BRepModel::new();
+            let a = cone_solid(&mut m, pose, Point3::ORIGIN, 0.0, 2.0, 4.0);
+            let b = box_solid(&mut m, pose, [0.0, -10.0, -1.0], [10.0, 10.0, 5.0]);
+            let (faces, sel, c) = kept(&m, a, b, BooleanOp::Intersection);
+            let c = c + Vector3::new(0.7, -1.3, 0.4);
+            let want = cone_patch(apex, z, e1, alpha, (-0.5 * PI, 0.5 * PI), (0.0, l), 1.0, c);
+            check_cone_faces(&faces, &sel, c, &[want], &format!("wedge {pose_name}"));
+            // The whole face round the apex, a void's (box less cone).
+            let mut m = BRepModel::new();
+            let a = cone_solid(&mut m, pose, Point3::ORIGIN, 0.0, 2.0, 4.0);
+            let b = box_solid(&mut m, pose, [-5.0, -5.0, -1.0], [5.0, 5.0, 5.0]);
+            let (faces, sel, c) = kept(&m, b, a, BooleanOp::Difference);
+            let c = c + Vector3::new(0.7, -1.3, 0.4);
+            let want = cone_patch(apex, z, e1, alpha, (0.0, 2.0 * PI), (0.0, l), -1.0, c);
+            check_cone_faces(&faces, &sel, c, &[want], &format!("void {pose_name}"));
+            // A frustum (radius 1 at z 0, 3 at z 2: apex at z -1, tan 1)
+            // cut by a coaxial cylinder of radius 2 at z 1: the band z 1..2
+            // outside it (the union) is kept.
+            let mut m = BRepModel::new();
+            let a = cone_solid(&mut m, pose, Point3::ORIGIN, 1.0, 3.0, 2.0);
+            let b = rod(
+                &mut m,
+                pose,
+                Point3::new(0.0, 0.0, -1.0),
+                Vector3::Z,
+                2.0,
+                4.0,
+            );
+            let (faces, sel, c) = kept(&m, a, b, BooleanOp::Union);
+            let c = c + Vector3::new(0.7, -1.3, 0.4);
+            let apex = pose.transform_point(&Point3::new(0.0, 0.0, -1.0));
+            let s2 = 2.0_f64.sqrt();
+            let want = cone_patch(
+                apex,
+                z,
+                e1,
+                0.25 * PI,
+                (0.0, 2.0 * PI),
+                (2.0 * s2, 3.0 * s2),
+                1.0,
+                c,
+            );
+            check_cone_faces(&faces, &sel, c, &[want], &format!("band {pose_name}"));
+        }
+    }
+
+    /// A sphere face's area and share ([`sphere_measure`]) against closed
+    /// forms, about a point off the centre: a ball of radius 3 cut by the
+    /// plane z = 1 (the cap kept by an intersection with the box above it,
+    /// and the rest of the ball, holding the chart's far pole, by a
+    /// difference), and the band a rod of radius 2 along the axis leaves
+    /// (ball less rod); unrotated and turned.
+    #[test]
+    fn a_sphere_faces_measure_is_exact() {
+        let r = 3.0_f64;
+        for (pose_name, pose) in poses() {
+            let map = |v: Vector3| pose.transform_vector(&v);
+            let o = pose.transform_point(&Point3::ORIGIN);
+            let z = map(Vector3::Z);
+            let ball = |m: &mut BRepModel| {
+                let GeometryId::Solid(id) = TopologyBuilder::new(m)
+                    .create_sphere_3d(Point3::ORIGIN, r)
+                    .expect("ball")
+                else {
+                    panic!("not a solid")
+                };
+                transform_solid(m, id, pose, TransformOptions::default()).expect("pose");
+                id
+            };
+            let off = Vector3::new(0.7, -1.3, 0.4);
+            // The cap z >= 1 and the rest.
+            let a2 = r * r - 1.0;
+            let cap = 2.0 * PI * r * (r - 1.0);
+            for (op, area, vz) in [
+                (BooleanOp::Intersection, cap, PI * a2),
+                (BooleanOp::Difference, 4.0 * PI * r * r - cap, -PI * a2),
+            ] {
+                let mut m = BRepModel::new();
+                let a = ball(&mut m);
+                let b = box_solid(&mut m, pose, [-5.0, -5.0, 1.0], [5.0, 5.0, 5.0]);
+                let (faces, sel, c) = kept(&m, a, b, op);
+                let c = c + off;
+                let share = (r * area + (o - c).dot(&(z * vz))) / 3.0;
+                check_sphere_faces(
+                    &faces,
+                    &sel,
+                    c,
+                    (area, share),
+                    &format!("{op:?} {pose_name}"),
+                );
+            }
+            // The band |z| <= h a rod of radius 2 leaves.
+            let mut m = BRepModel::new();
+            let a = ball(&mut m);
+            let b = rod(
+                &mut m,
+                pose,
+                Point3::new(0.0, 0.0, -5.0),
+                Vector3::Z,
+                2.0,
+                10.0,
+            );
+            let (faces, sel, c) = kept(&m, a, b, BooleanOp::Difference);
+            let c = c + off;
+            let h = (r * r - 4.0_f64).sqrt();
+            let area = 2.0 * PI * r * 2.0 * h;
+            check_sphere_faces(
+                &faces,
+                &sel,
+                c,
+                (area, r * area / 3.0),
+                &format!("band {pose_name}"),
+            );
+        }
+    }
+
+    /// The one sphere face of `faces` measured against `want`, to 1e-11.
+    fn check_sphere_faces(
+        faces: &[KeptFace],
+        sel: &Selected,
+        c: Point3,
+        want: (f64, f64),
+        what: &str,
+    ) {
+        let got: Vec<(f64, f64)> = faces
+            .iter()
+            .filter(|f| matches!(f.surface, AnalyticSurface::Sphere { .. }))
+            .map(|f| sphere_measure(f, sel, c).expect("measured"))
+            .collect();
+        assert_eq!(got.len(), 1, "{what}: sphere faces {got:?}");
+        let (a, s) = got[0];
+        assert!(
+            (a - want.0).abs() <= 1e-11 * want.0
+                && (s - want.1).abs() <= 1e-11 * want.0.max(want.1.abs()),
+            "{what}: area {a} share {s}, want {want:?}"
+        );
+    }
+
+    /// Every cone face of `faces` measured, against `want` (area, share) in
+    /// any order, to 1e-11 of the area.
+    fn check_cone_faces(
+        faces: &[KeptFace],
+        sel: &Selected,
+        c: Point3,
+        want: &[(f64, f64)],
+        what: &str,
+    ) {
+        let got: Vec<(f64, f64)> = faces
+            .iter()
+            .filter(|f| matches!(f.surface, AnalyticSurface::Cone { .. }))
+            .map(|f| cone_measure(f, sel, c).expect("measured"))
+            .collect();
+        assert_eq!(got.len(), want.len(), "{what}: cone faces");
+        for &(wa, ws) in want {
+            assert!(
+                got.iter().any(|&(a, s)| (a - wa).abs() <= 1e-11 * wa
+                    && (s - ws).abs() <= 1e-11 * wa.max(ws.abs())),
+                "{what}: want area {wa} share {ws}, got {got:?}"
+            );
+        }
     }
 
     /// A thin coaxial sleeve, b - a: b of radius `2(1 + rel)` over z 2..8,

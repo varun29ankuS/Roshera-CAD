@@ -90,6 +90,12 @@ fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve
             ellipse.range = ParameterRange::new(t0, t1);
             Ok((Box::new(ellipse), t0, t1))
         }
+        PieceCurve::Conic { ref curve, t0, t1 } => {
+            // The conic over the edge's own range.
+            let mut part = (**curve).clone();
+            part.range = ParameterRange::new(t0, t1);
+            Ok((Box::new(part), t0, t1))
+        }
         PieceCurve::Swept { ref branch, t0, t1 } => {
             // The branch over the edge's own range, so the curve's range is
             // the edge's (read through its period past a loop's end).

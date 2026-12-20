@@ -58,6 +58,12 @@ pub enum NearestFeature {
     Edge(EdgeId),
     /// A vertex (an edge's endpoint).
     Vertex(VertexId),
+    /// The apex of a cone face that holds its apex inside it (no vertex
+    /// there: the apex cone primitive's lateral face, bounded by its rim
+    /// alone). The surface is singular there, so the face point carries no
+    /// normal of its own; its pseudonormal is the face's normals summed
+    /// round the apex ([`cone_apex_normal`]).
+    ConeApex,
 }
 
 /// The closest boundary point of a solid to a query point, with the feature
@@ -191,6 +197,25 @@ impl<'m> BoundaryIndex<'m> {
                 Ok(uv) => uv,
                 Err(_) => continue,
             };
+            // The foot on a cone is its apex (`p` lies beyond it, in the
+            // apex's normal cone). A face that holds its apex has it as a
+            // face point, but the trim test at the apex row `v = 0` (every
+            // `u` the same point, on the edge of the parameter domain) said
+            // no, the face point was dropped and the rim's pseudonormal
+            // decided: two points beyond an apex cone's tip read Inside
+            // (`tests/cone_point_classification.rs`).
+            if let Some(apex) = held_cone_apex(face, v, model) {
+                let d = (p - apex).magnitude();
+                if best.map(|b| d < b.distance).unwrap_or(true) {
+                    best = Some(NearestBoundary {
+                        face: face.id,
+                        point: apex,
+                        distance: d,
+                        feature: NearestFeature::ConeApex,
+                    });
+                }
+                continue;
+            }
             if !face.membership.contains(u, v) {
                 continue;
             }
@@ -268,6 +293,133 @@ impl<'m> BoundaryIndex<'m> {
         }
         best
     }
+}
+
+/// The `u` values a cone face is read at round its apex: eight directions,
+/// off the seam at `u = 0`.
+fn apex_ring() -> impl Iterator<Item = f64> {
+    (0..8).map(|k| 0.1 + k as f64 * std::f64::consts::FRAC_PI_4)
+}
+
+/// The apex of `face`'s cone when its `closest_point` (at height `v`) is
+/// that apex -- the foot floored at `v = 0` -- and the face holds the apex inside
+/// it: every direction round the apex, a model tolerance up the surface, is
+/// in the face. `None` for any other surface or foot, and for a face whose
+/// boundary reaches the apex (a cone cut through its apex: there the apex is
+/// a vertex, which the edge pass finds).
+fn held_cone_apex(face: &IndexedFace<'_>, v: f64, model: &BRepModel) -> Option<Point3> {
+    let cone = face
+        .surface
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::Cone>()?;
+    if v > 0.0 {
+        return None;
+    }
+    let up = model.tolerance().distance();
+    apex_ring()
+        .all(|ru| face.membership.contains(ru, up))
+        .then_some(cone.apex)
+}
+
+/// The outward pseudonormal of `face` at its cone's apex: its outward
+/// normals summed round the apex. A cone's normal is constant along each
+/// ruling, so the sum over evenly spaced rulings is along the axis, away
+/// from the material: every point whose nearest boundary point is the apex
+/// lies in the apex's normal cone, on the side of that axis direction
+/// exactly when it is outside.
+fn cone_apex_normal(model: &BRepModel, face_id: FaceId) -> Option<Vector3> {
+    let face = model.faces.get(face_id)?;
+    let surface = model.surfaces.get(face.surface_id)?;
+    surface
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::Cone>()?;
+    let mut n = Vector3::ZERO;
+    for u in apex_ring() {
+        n = n + surface.normal_at(u, 1.0).ok()? * face.orientation.sign();
+    }
+    n.normalize().ok()
+}
+
+/// The angle-weighted share of a cone face in the pseudonormal at vertex
+/// `vid` when that vertex is the cone's apex and the face meets it in a
+/// wedge between two of its edges (a cone cut through its apex): the
+/// face's outward normal integrated over the wedge, `∫ n(u) sin a du`.
+///
+/// The surface is singular at the apex, so the face has no one normal
+/// there; read at whatever `u` its `closest_point` gave the apex (`u = 0`),
+/// the face counted as the plane tangent along one arbitrary ruling, and
+/// points below the apex of a half cone read Inside (6 of 2742 grid points,
+/// `a_cone_cut_through_its_apex_by_a_plane`). Cut into thin planar fans
+/// from the apex, the wedge's facets meet the apex at corner angles
+/// `sin a du` (the rulings' directions are `sin a` from the axis), each with
+/// its ruling's normal: this sum is their angle-weighted pseudonormal's
+/// limit. The wedge is the side of the two rulings the face holds, read
+/// from its trim just off the apex.
+///
+/// `None` (the caller keeps the plain face normal) for any other face or
+/// vertex, and where the wedge cannot be read.
+fn cone_apex_corner_normal(
+    model: &BRepModel,
+    face_id: FaceId,
+    vid: VertexId,
+    uses: &[(EdgeId, bool)],
+) -> Option<Vector3> {
+    const STEPS: usize = 64;
+    let face = model.faces.get(face_id)?;
+    let surface = model.surfaces.get(face.surface_id)?;
+    let cone = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::Cone>()?;
+    let vertex = model.vertices.get(vid)?;
+    let at = vertex.point();
+    let tol = model.tolerance();
+    if (at - cone.apex).magnitude() > tol.distance() || uses.len() != 2 {
+        return None;
+    }
+    // Where each edge leaves the apex: its ruling's `u`, and a height just
+    // up it.
+    let leaving = |eid: EdgeId| -> Option<(f64, f64)> {
+        let ed = model.edges.get(eid)?;
+        let curve = model.curves.get(ed.curve_id)?;
+        let (t0, t1) = (ed.param_range.start, ed.param_range.end);
+        let t = if ed.start_vertex == vid {
+            t0 + 1e-3 * (t1 - t0)
+        } else {
+            t1 - 1e-3 * (t1 - t0)
+        };
+        let p = curve.point_at(t).ok()?;
+        surface.closest_point(&p, tol).ok()
+    };
+    let (ua, va) = leaving(uses[0].0)?;
+    let (ub, vb) = leaving(uses[1].0)?;
+    let two_pi = std::f64::consts::TAU;
+    let span = (ub - ua).rem_euclid(two_pi);
+    if !(span > 0.0 && span < two_pi) {
+        return None;
+    }
+    // The face holds the wedge from `ua` round to `ub`, or the other one.
+    let membership = crate::tessellation::surface::FaceMembership::new(face, model);
+    let up = 0.5 * va.min(vb);
+    if !(up > 0.0) {
+        return None;
+    }
+    let (holds_ab, holds_ba) = (
+        membership.contains((ua + 0.5 * span).rem_euclid(two_pi), up),
+        membership.contains((ub + 0.5 * (two_pi - span)).rem_euclid(two_pi), up),
+    );
+    let (start, sweep) = match (holds_ab, holds_ba) {
+        (true, false) => (ua, span),
+        (false, true) => (ub, two_pi - span),
+        _ => return None,
+    };
+    let du = sweep / STEPS as f64;
+    let weight = cone.half_angle.sin() * du;
+    let mut n = Vector3::ZERO;
+    for k in 0..STEPS {
+        let u = (start + (k as f64 + 0.5) * du).rem_euclid(two_pi);
+        n = n + surface.normal_at(u, 1.0).ok()? * (face.orientation.sign() * weight);
+    }
+    Some(n)
 }
 
 /// The parameters of `curve` over its edge's range `[t0, t1]` the edge pass
@@ -450,6 +602,7 @@ pub fn boundary_pseudonormal_in_shells(
 
     let sum = match nearest.feature {
         NearestFeature::Face => outward(nearest.face)?,
+        NearestFeature::ConeApex => cone_apex_normal(model, nearest.face)?,
         NearestFeature::Edge(eid) => {
             let mut n = Vector3::ZERO;
             for (fid, uses) in faces_walking(&|e| e == eid) {
@@ -470,6 +623,11 @@ pub fn boundary_pseudonormal_in_shells(
             };
             let mut n = Vector3::ZERO;
             for (fid, uses) in faces_walking(&incident) {
+                // A cone face whose corner is its apex: no one normal there.
+                if let Some(nc) = cone_apex_corner_normal(model, fid, vid, &uses) {
+                    n = n + nc;
+                    continue;
+                }
                 let Some(nf) = outward(fid) else {
                     continue;
                 };
@@ -1038,5 +1196,277 @@ mod undetermined_tests {
             PointClass::Outside,
             "nearest {detail:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod cone_tests {
+    use super::*;
+    use crate::math::{Matrix4, Vector3};
+    use crate::operations::boolean::{BooleanOp, BooleanOptions};
+    use crate::operations::{transform_solid, TransformOptions};
+    use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    fn sid(g: GeometryId) -> SolidId {
+        match g {
+            GeometryId::Solid(s) => s,
+            o => panic!("expected solid, got {o:?}"),
+        }
+    }
+
+    fn poses() -> [(&'static str, Matrix4); 2] {
+        let turned = Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        [("unrotated", Matrix4::IDENTITY), ("turned", turned)]
+    }
+
+    /// The solid of revolution about z over `0..h` whose radius runs from
+    /// `r0` at z 0 to `r1` at z h: a signed margin, negative inside,
+    /// written from the primitive's parameters, not from any kernel query.
+    fn revolved(q: Point3, r0: f64, r1: f64, h: f64) -> f64 {
+        let r = r0 + (r1 - r0) * q.z / h;
+        (q.x.hypot(q.y) - r).max(-q.z).max(q.z - h)
+    }
+
+    /// Points of a 12³ grid over `lo..hi` (clear of every surface by
+    /// 1e-3) that `classify_point` places on the wrong side of `truth`,
+    /// with the configuration placed by `pose`.
+    fn misplaced(
+        m: &BRepModel,
+        id: SolidId,
+        pose: &Matrix4,
+        lo: [f64; 3],
+        hi: [f64; 3],
+        truth: &dyn Fn(Point3) -> Option<bool>,
+    ) -> (usize, usize) {
+        let n = 12;
+        let (mut wrong, mut total) = (0, 0);
+        for i in 0..n {
+            for j in 0..n {
+                for k in 0..n {
+                    let f = |t: usize, l: f64, h: f64| l + (h - l) * (t as f64 + 0.37) / n as f64;
+                    let q = Point3::new(f(i, lo[0], hi[0]), f(j, lo[1], hi[1]), f(k, lo[2], hi[2]));
+                    let Some(inside) = truth(q) else {
+                        continue;
+                    };
+                    total += 1;
+                    let got = classify_point(m, id, pose.transform_point(&q), 1e-6);
+                    let ok = matches!(
+                        (inside, got),
+                        (true, PointClass::Inside) | (false, PointClass::Outside)
+                    );
+                    wrong += usize::from(!ok);
+                }
+            }
+        }
+        (wrong, total)
+    }
+
+    /// The side of `margin`, `None` within 1e-3 of the surface.
+    fn side(margin: f64) -> Option<bool> {
+        (margin.abs() >= 1e-3).then_some(margin < 0.0)
+    }
+
+    /// Cone and frustum PRIMITIVES, unrotated and turned, against a closed
+    /// form. Before: `Cone::exact_uv` took the axial projection while
+    /// `closest_point` took the foot on the ruling, the nearest-point
+    /// search read the disagreement as a clamp and dropped every cone face
+    /// point, and 457 to 1114 of ~1700 points were misplaced; with that
+    /// fixed, two points beyond each apex still read Inside (the trim test
+    /// at the apex row said no to the apex).
+    #[test]
+    fn cone_primitives_classify_by_closed_form() {
+        let shapes: [(&str, f64, f64, f64); 4] = [
+            ("apex up", 2.0, 0.0, 3.0),
+            ("apex down", 0.0, 2.0, 3.0),
+            ("frustum widening", 1.0, 3.0, 2.0),
+            ("frustum narrowing", 3.0, 1.5, 4.0),
+        ];
+        let mut failures = Vec::new();
+        for (name, r0, r1, h) in shapes {
+            for (pose_name, pose) in poses() {
+                let mut m = BRepModel::new();
+                let id = sid(TopologyBuilder::new(&mut m)
+                    .create_cone_3d(Point3::ZERO, Vector3::Z, r0, r1, h)
+                    .expect("cone"));
+                transform_solid(&mut m, id, pose, TransformOptions::default()).expect("pose");
+                let rmax = r0.max(r1) + 0.5;
+                let (wrong, total) = misplaced(
+                    &m,
+                    id,
+                    &pose,
+                    [-rmax, -rmax, -0.5],
+                    [rmax, rmax, h + 0.5],
+                    &|q| side(revolved(q, r0, r1, h)),
+                );
+                if wrong > 0 {
+                    failures.push(format!("{name}, {pose_name}: {wrong} of {total} misplaced"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Cone faces the general boolean writes, unrotated and turned: a cone
+    /// (apex at the origin, radius 2 at z 4) less the box x >= 0, whose
+    /// cone face is a wedge between two rulings meeting at a VERTEX at the
+    /// apex; and the band of a cone (radius 4 at z 8) inside a ball of
+    /// radius 2.5 about (0, 0, 5), bounded by two circles round the axis
+    /// with no seam. Before: the wedge's trim polygon went through the
+    /// apex at `u = 0` (819 misplaced), the apex vertex's pseudonormal read
+    /// the cone at an arbitrary ruling (6), and the band's circles were
+    /// read as unclosed polygons (196).
+    #[test]
+    fn cone_faces_of_general_boolean_results_classify() {
+        use crate::operations::boolean_general;
+        let mut failures = Vec::new();
+        for (pose_name, pose) in poses() {
+            let mut m = BRepModel::new();
+            let cone = sid(TopologyBuilder::new(&mut m)
+                .create_cone_3d(Point3::ZERO, Vector3::Z, 0.0, 2.0, 4.0)
+                .expect("cone"));
+            let slab = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(10.0, 20.0, 6.0)
+                .expect("box"));
+            transform_solid(&mut m, cone, pose, TransformOptions::default()).expect("pose");
+            let at = pose * Matrix4::from_translation(&Vector3::new(5.0, 0.0, 2.0));
+            transform_solid(&mut m, slab, at, TransformOptions::default()).expect("pose");
+            let half = boolean_general::boolean(
+                &mut m,
+                cone,
+                slab,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("cone less box");
+            let (wrong, total) =
+                misplaced(&m, half, &pose, [-2.5, -2.5, -0.5], [2.5, 2.5, 4.5], &|q| {
+                    let a = revolved(q, 0.0, 2.0, 4.0);
+                    let b = (-q.x).max(q.z - 5.0).max(-1.0 - q.z);
+                    if a.abs() < 1e-3 || b.abs() < 1e-3 {
+                        return None;
+                    }
+                    Some(a < 0.0 && b >= 0.0)
+                });
+            if wrong > 0 {
+                failures.push(format!(
+                    "half cone, {pose_name}: {wrong} of {total} misplaced"
+                ));
+            }
+
+            // A plane through the apex at a slant (x = 0.3 z), not through
+            // the axis: wedges of about 106 and 254 degrees, neither a half.
+            for op in [BooleanOp::Intersection, BooleanOp::Difference] {
+                let mut m = BRepModel::new();
+                let cone = sid(TopologyBuilder::new(&mut m)
+                    .create_cone_3d(Point3::ZERO, Vector3::Z, 0.0, 2.0, 4.0)
+                    .expect("cone"));
+                let slab = sid(TopologyBuilder::new(&mut m)
+                    .create_box_3d(10.0, 20.0, 15.0)
+                    .expect("box"));
+                let tilt =
+                    Matrix4::rotation_axis(Point3::ZERO, Vector3::Y, 0.3_f64.atan()).expect("tilt");
+                let place = tilt * Matrix4::from_translation(&Vector3::new(5.0, 0.0, 2.5));
+                let local = place.inverse().expect("inverse");
+                transform_solid(&mut m, cone, pose, TransformOptions::default()).expect("pose");
+                transform_solid(&mut m, slab, pose * place, TransformOptions::default())
+                    .expect("pose");
+                let wedge =
+                    boolean_general::boolean(&mut m, cone, slab, op, BooleanOptions::default())
+                        .expect("cone and slanted box");
+                let (wrong, total) = misplaced(
+                    &m,
+                    wedge,
+                    &pose,
+                    [-2.5, -2.5, -0.5],
+                    [2.5, 2.5, 4.5],
+                    &|q| {
+                        let a = revolved(q, 0.0, 2.0, 4.0);
+                        let l = local.transform_point(&q);
+                        let b = (l.x.abs() - 5.0).max(l.y.abs() - 10.0).max(l.z.abs() - 7.5);
+                        if a.abs() < 1e-3 || b.abs() < 1e-3 {
+                            return None;
+                        }
+                        Some(a < 0.0 && ((b < 0.0) == (op == BooleanOp::Intersection)))
+                    },
+                );
+                if wrong > 0 {
+                    failures.push(format!(
+                        "slanted wedge {op:?}, {pose_name}: {wrong} of {total} misplaced"
+                    ));
+                }
+                // Close round the apex, where the wedge's trim polygon ran
+                // through `(0, 0)` while the trace jumped to the apex's
+                // `u = 0` and back (the grid above rarely comes that close).
+                let mut near = 0;
+                for z in [0.02, 0.05, 0.1, 0.15] {
+                    for k in 0..36 {
+                        let t = k as f64 * std::f64::consts::PI / 18.0 + 0.05;
+                        let rho = 0.4 * z;
+                        let q = Point3::new(rho * t.cos(), rho * t.sin(), z);
+                        let l = local.transform_point(&q);
+                        let b = (l.x.abs() - 5.0).max(l.y.abs() - 10.0).max(l.z.abs() - 7.5);
+                        if b.abs() < 1e-3 {
+                            continue;
+                        }
+                        let inside = (b < 0.0) == (op == BooleanOp::Intersection);
+                        let got = classify_point(&m, wedge, pose.transform_point(&q), 1e-6);
+                        let ok = matches!(
+                            (inside, got),
+                            (true, PointClass::Inside) | (false, PointClass::Outside)
+                        );
+                        near += usize::from(!ok);
+                    }
+                }
+                if near > 0 {
+                    failures.push(format!(
+                        "slanted wedge {op:?}, {pose_name}: {near} points by the apex misplaced"
+                    ));
+                }
+            }
+
+            let mut m = BRepModel::new();
+            let cone = sid(TopologyBuilder::new(&mut m)
+                .create_cone_3d(Point3::ZERO, Vector3::Z, 0.0, 4.0, 8.0)
+                .expect("cone"));
+            let ball = sid(TopologyBuilder::new(&mut m)
+                .create_sphere_3d(Point3::new(0.0, 0.0, 5.0), 2.5)
+                .expect("ball"));
+            transform_solid(&mut m, cone, pose, TransformOptions::default()).expect("pose");
+            transform_solid(&mut m, ball, pose, TransformOptions::default()).expect("pose");
+            let seated = boolean_general::boolean(
+                &mut m,
+                cone,
+                ball,
+                BooleanOp::Intersection,
+                BooleanOptions::default(),
+            )
+            .expect("cone and ball");
+            let (wrong, total) = misplaced(
+                &m,
+                seated,
+                &pose,
+                [-4.5, -4.5, -0.5],
+                [4.5, 4.5, 8.5],
+                &|q| {
+                    let a = revolved(q, 0.0, 4.0, 8.0);
+                    let b = (q - Point3::new(0.0, 0.0, 5.0)).magnitude() - 2.5;
+                    if a.abs() < 1e-3 || b.abs() < 1e-3 {
+                        return None;
+                    }
+                    Some(a < 0.0 && b < 0.0)
+                },
+            );
+            if wrong > 0 {
+                failures.push(format!(
+                    "ball in cone, {pose_name}: {wrong} of {total} misplaced"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

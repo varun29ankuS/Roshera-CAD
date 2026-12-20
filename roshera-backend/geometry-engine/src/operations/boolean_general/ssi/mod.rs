@@ -645,6 +645,20 @@ fn coaxial(a: &AnalyticSurface, b: &AnalyticSurface, axis: Axis) -> Option<Ssi> 
     let (Some(mut pts), Some(across)) =
         (meridian_points(ma, mb), meridian_points(ma, mirrored(mb)))
     else {
+        // Two cones whose meridians lie on one line share the apex and the
+        // half angle: one double cone. Opening the same way they are one
+        // nappe (`same_domain`); opening opposite ways their nappes meet
+        // at the apex alone.
+        if let (AnalyticSurface::Cone { frame: fa, .. }, AnalyticSurface::Cone { frame: fb, .. }) =
+            (a, b)
+        {
+            if fa.z.dot(&fb.z) < 0.0 {
+                return Some(Ssi::Curves(Curves {
+                    touching: vec![fa.origin],
+                    ..Curves::default()
+                }));
+            }
+        }
         return Some(Ssi::Coincident);
     };
     pts.extend(across);

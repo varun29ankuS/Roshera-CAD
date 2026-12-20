@@ -9,9 +9,12 @@
 //! `crossings`, `contains`) (MIT OR Apache-2.0, Copyright (c) 2026
 //! Springcraft, Inc.). See `geometry-engine/NOTICE`.
 //!
-//! A ray meets a plane in closed form, as phase P3c read it, and a cylinder
-//! or a sphere at the roots of a quadratic; a double root, or a crossing
-//! within the tangent angle of the surface, is a graze and ambiguous.
+//! A ray meets a plane in closed form, as phase P3c read it, and a cylinder,
+//! a sphere or a cone at the roots of a quadratic; a double root, or a
+//! crossing within the tangent angle of the surface, is a graze and
+//! ambiguous. A cone's quadratic holds both nappes: only roots on the
+//! kernel's own nappe are crossings, and a ray through the apex, where the
+//! surface has no one normal, is ambiguous.
 //!
 //! Left out: the contact tie-breaks (`touching`, `in_wedge`,
 //! `contact::side_of`). They decide a piece whose only probe point lies on
@@ -49,6 +52,14 @@ pub(crate) enum RaySurface {
     Cylinder { o: Point3, z: Vector3, r: f64 },
     /// The sphere of radius `r` about `c`.
     Sphere { c: Point3, r: f64 },
+    /// The one nappe from `apex` along the unit `z` at the half angle whose
+    /// sine and cosine are `sin`, `cos`.
+    Cone {
+        apex: Point3,
+        z: Vector3,
+        sin: f64,
+        cos: f64,
+    },
 }
 
 /// A face as a ray reads it: its surface, its box, and where a point of its
@@ -92,6 +103,9 @@ pub(crate) fn ray_box(p: Point3, d: Vector3, bb: &(Point3, Point3)) -> Option<(f
 /// quadric face's surface, with its surface normal there; `None` where it
 /// grazes the surface.
 fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vector3)>> {
+    if let RaySurface::Cone { apex, z, sin, cos } = *s {
+        return cone_hits(apex, z, sin, cos, p, d);
+    }
     // |w + t·e|² = r² with w, e the parts of p − centre and d the surface
     // reads (square to a cylinder's axis; whole for a sphere).
     let (w, e, r, axis) = match *s {
@@ -100,7 +114,7 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
             (w - z * w.dot(&z), d - z * d.dot(&z), r, Some((o, z)))
         }
         RaySurface::Sphere { c, r } => (p - c, d, r, None),
-        RaySurface::Plane { .. } => return Some(Vec::new()),
+        RaySurface::Plane { .. } | RaySurface::Cone { .. } => return Some(Vec::new()),
     };
     let a = e.dot(&e);
     if a <= tol::TANGENT * tol::TANGENT {
@@ -141,6 +155,82 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
             return None;
         }
         let n = n * (1.0 / len);
+        if n.dot(&d).abs() < tol::TANGENT {
+            return None;
+        }
+        out.push((t, n));
+    }
+    Some(out)
+}
+
+/// The parameters along the ray `p + t·d` (unit `d`) where it crosses the
+/// cone's own nappe, with its outward surface normal there; `None` where it
+/// grazes the cone or passes within the tolerance of its apex.
+///
+/// With `w = x − apex`, the double cone is `cos²α |w|² − (w·z)² = 0`; along
+/// the ray that is `A t² + 2B t + C = 0`. Near the surface the left side
+/// grows by `2 |w| sin α cos α` per unit of distance along the normal, which
+/// turns the quadratic's least value into a distance for the graze test.
+fn cone_hits(
+    apex: Point3,
+    z: Vector3,
+    sin: f64,
+    cos: f64,
+    p: Point3,
+    d: Vector3,
+) -> Option<Vec<(f64, Vector3)>> {
+    let w0 = p - apex;
+    let c2 = cos * cos;
+    let (dz, wz) = (d.dot(&z), w0.dot(&z));
+    let a = c2 - dz * dz;
+    let b = c2 * w0.dot(&d) - wz * dz;
+    let c = c2 * w0.dot(&w0) - wz * wz;
+    // The ray's nearest approach to the apex: through it is ambiguous.
+    let t_apex = -w0.dot(&d);
+    if (w0 + d * t_apex).magnitude() <= tol::LINEAR {
+        return None;
+    }
+    let mut roots: Vec<f64> = Vec::with_capacity(2);
+    if a.abs() <= tol::TANGENT * tol::TANGENT {
+        // Along a ruling's direction: one root, or none.
+        if b.abs() <= f64::MIN_POSITIVE {
+            return if c.abs() <= tol::LINEAR * w0.magnitude() {
+                None
+            } else {
+                Some(Vec::new())
+            };
+        }
+        roots.push(-c / (2.0 * b));
+    } else {
+        let disc = b * b - a * c;
+        if disc < 0.0 {
+            let t = -b / a;
+            let s = (w0 + d * t).magnitude();
+            let gap = (-disc / a).abs() / (2.0 * s * sin * cos).max(f64::MIN_POSITIVE);
+            return if gap <= tol::LINEAR || s <= tol::LINEAR {
+                None
+            } else {
+                Some(Vec::new())
+            };
+        }
+        let root = disc.sqrt();
+        roots.push((-b - root) / a);
+        roots.push((-b + root) / a);
+    }
+    let mut out = Vec::with_capacity(2);
+    for t in roots {
+        let w = w0 + d * t;
+        let h = w.dot(&z);
+        if h <= 0.0 {
+            // The other nappe.
+            continue;
+        }
+        let radial = w - z * h;
+        let len = radial.magnitude();
+        if !(len > 0.0) {
+            return None;
+        }
+        let n = radial * (cos / len) - z * sin;
         if n.dot(&d).abs() < tol::TANGENT {
             return None;
         }

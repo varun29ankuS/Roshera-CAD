@@ -284,8 +284,13 @@ impl SweptBranch {
                 let s0 = s.val();
                 let wrapped = s0 - TAU * ((s0 + PI) / TAU).floor();
                 let near0 = Jet::k(wrapped - s0) + s;
+                // About s = π, `s` wrapped into [0, 2π): `cos(s/2)` has the
+                // period 4π, so read unwrapped past the first turn (a piece
+                // of a loop that runs on past 2π) it put the root on the
+                // other side of the turn from the direct root's sign.
+                let near1 = Jet::k(-TAU * (s0 / TAU).floor()) + s;
                 let (sn0, _) = (near0 * Jet::k(0.5)).sc();
-                let (_, cs1) = (s * Jet::k(0.5)).sc();
+                let (_, cs1) = (near1 * Jet::k(0.5)).sc();
                 let w0 = Jet::k(r) * sn0;
                 let w1 = Jet::k(r) * cs1;
                 Some(if w0.val().abs() <= w1.val().abs() {

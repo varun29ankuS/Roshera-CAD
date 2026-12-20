@@ -231,6 +231,11 @@ pub enum GeneralBooleanError {
     /// A pre-flight check or a write to the model refused.
     #[error("general boolean: {0}")]
     Operation(String),
+    /// A result with a cone face the kernel's exact boundary integral does
+    /// not measure: its mesh value would be served in its place, and is not
+    /// held to the exact one's accuracy.
+    #[error("general boolean: {0}")]
+    Unmeasured(&'static str),
 }
 
 impl From<DomainError> for GeneralBooleanError {

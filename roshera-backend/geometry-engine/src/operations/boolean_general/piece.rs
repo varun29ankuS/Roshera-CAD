@@ -18,7 +18,7 @@ use super::error::GeneralBooleanError;
 use super::surface::unit;
 use super::swept::SweptBranch;
 use crate::math::{Point3, Vector2, Vector3};
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{Curve, NurbsCurve};
 
 /// The curve a piece lies on, in the closed form it is written back as.
 #[derive(Clone, Debug)]
@@ -49,6 +49,14 @@ pub enum PieceCurve {
     /// ([`super::swept`]).
     Swept {
         branch: Box<SweptBranch>,
+        t0: f64,
+        t1: f64,
+    },
+    /// A plane's section of a cone that is not an ellipse (a parabola's or a
+    /// hyperbola's arc), exact as the rational quadratic curve it is, over
+    /// `t0..t1` of its own parameter, `t1 > t0`.
+    Conic {
+        curve: Box<NurbsCurve>,
         t0: f64,
         t1: f64,
     },
@@ -115,6 +123,20 @@ impl PartialEq for PieceCurve {
                     && [*t0, 0.5 * (t0 + t1), *t1]
                         .iter()
                         .all(|&t| branch.position(t) == b2.position(t))
+            }
+            (
+                P::Conic { curve, t0, t1 },
+                P::Conic {
+                    curve: c2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => {
+                t0 == s0
+                    && t1 == s1
+                    && curve.control_points == c2.control_points
+                    && curve.weights == c2.weights
+                    && curve.knots == c2.knots
             }
             _ => false,
         }
@@ -201,9 +223,21 @@ impl PieceShape {
                 t0,
                 t1,
             },
+            Form::Spline(_) => match curve.as_any().downcast_ref::<NurbsCurve>() {
+                Some(n) => PieceCurve::Conic {
+                    curve: Box::new(n.clone()),
+                    t0,
+                    t1,
+                },
+                None => {
+                    return Err(GeneralBooleanError::Arrangement(
+                        "a piece's spline is not a NURBS curve",
+                    ))
+                }
+            },
             _ => {
                 return Err(GeneralBooleanError::Arrangement(
-                    "a piece's curve is not a line, circle, ellipse or swept branch",
+                    "a piece's curve is not a line, circle, ellipse, conic or swept branch",
                 ))
             }
         };

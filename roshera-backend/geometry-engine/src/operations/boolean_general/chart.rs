@@ -11,6 +11,12 @@
 //! - **Sphere:** stereographic projection from a pole the caller chooses
 //!   clear of everything on the face: no seam and no pole. The region that
 //!   holds the projection's pole is the chart's unbounded one.
+//! - **Cone:** the projection along the axis onto the plane through the
+//!   apex square to it, `p ↦ ((p − apex)·x, (p − apex)·y)`: one-to-one on
+//!   the kernel's one nappe, with no seam. The apex is the origin and the
+//!   rulings are the rays from it, in their order about the axis, so curves
+//!   through the apex leave it in the chart as they leave it on the surface.
+//!   A frustum's seam edge is a radial slit, as a cylinder's is.
 //!
 //! A curved chart is mirrored where it is needed to keep the material on
 //! the left of loops traced counter-clockwise seen from outside
@@ -49,6 +55,14 @@ pub(crate) enum Chart {
         e2: Vector3,
         mirror: bool,
     },
+    /// The projection along the axis of the cone whose apex and axis are
+    /// `frame`'s origin and `z`, opening at the half angle whose tangent is
+    /// `tan`.
+    Cone {
+        frame: Frame,
+        tan: f64,
+        mirror: bool,
+    },
 }
 
 impl Chart {
@@ -76,6 +90,16 @@ impl Chart {
             d,
             e1,
             e2,
+            mirror: false,
+        }
+    }
+
+    /// The axial chart of the cone with apex and axis `frame` and half angle
+    /// `half_angle` in `(0, π/2)`.
+    pub(crate) fn cone(frame: Frame, half_angle: f64) -> Chart {
+        Chart::Cone {
+            frame,
+            tan: half_angle.tan(),
             mirror: false,
         }
     }
@@ -119,6 +143,11 @@ impl Chart {
                 let y = w.dot(&e2) / den;
                 Vector2::new(w.dot(&e1) / den, if mirror { -y } else { y })
             }
+            Chart::Cone { frame, mirror, .. } => {
+                let w = p - frame.origin;
+                let y = w.dot(&frame.y);
+                Vector2::new(w.dot(&frame.x), if mirror { -y } else { y })
+            }
         }
     }
 
@@ -155,6 +184,11 @@ impl Chart {
                 let s = q.x * q.x + y * y;
                 let w = (e1 * (2.0 * q.x) + e2 * (2.0 * y) + d * (s - 1.0)) * (1.0 / (s + 1.0));
                 c + w * r
+            }
+            Chart::Cone { frame, tan, mirror } => {
+                let y = if mirror { -q.y } else { q.y };
+                let h = q.x.hypot(y) / tan;
+                frame.origin + frame.x * q.x + frame.y * y + frame.z * h
             }
         }
     }
@@ -194,6 +228,11 @@ impl Chart {
                 d,
                 e1,
                 e2,
+                mirror: !mirror,
+            },
+            Chart::Cone { frame, tan, mirror } => Chart::Cone {
+                frame,
+                tan,
                 mirror: !mirror,
             },
         }

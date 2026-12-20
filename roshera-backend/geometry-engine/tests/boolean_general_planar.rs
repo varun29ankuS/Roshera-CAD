@@ -602,8 +602,9 @@ fn a_solid_with_itself() {
     }
 }
 
-/// A box with a cone (a surface phase P3d1 does not take; a box with a
-/// cylinder was refused here until P3d1 took cylinders) is refused, and
+/// A box with a torus (a surface the general boolean does not take yet,
+/// phase P3d4; this test crossed a box with a cylinder until P3d1 took
+/// cylinders, and with a cone until P3d3 took cones) is refused, and
 /// nothing is written to the model.
 #[test]
 fn a_curved_operand_is_refused_and_nothing_is_written() {
@@ -611,8 +612,8 @@ fn a_curved_operand_is_refused_and_nothing_is_written() {
     let a = boxed(&mut m, &POSES[0], [0.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
     let c = solid_of(
         TopologyBuilder::new(&mut m)
-            .create_cone_3d(Point3::new(1.0, 1.0, -1.0), Vector3::Z, 0.5, 0.25, 6.0)
-            .unwrap_or_else(|e| panic!("cone: {e:?}")),
+            .create_torus_3d(Point3::new(1.0, 1.5, 2.0), Vector3::Z, 1.5, 0.4)
+            .unwrap_or_else(|e| panic!("torus: {e:?}")),
     );
     let before = (
         m.faces.len(),
@@ -625,9 +626,9 @@ fn a_curved_operand_is_refused_and_nothing_is_written() {
         assert!(
             matches!(
                 r,
-                Err(GeneralBooleanError::UnsupportedSurface { solid, kind: "cone", .. }) if solid == c
+                Err(GeneralBooleanError::UnsupportedSurface { solid, kind: "torus", .. }) if solid == c
             ),
-            "{op:?}: want UnsupportedSurface (cone), got {r:?}"
+            "{op:?}: want UnsupportedSurface (torus), got {r:?}"
         );
     }
     let after = (

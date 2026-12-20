@@ -197,6 +197,28 @@ pub fn boolean(
                 });
             }
         }
+        // A result with a cone face is measured here, as its next reader
+        // would measure it (the measure is cached for that reader): where the
+        // exact boundary integral does not reach it, the mesh value that would
+        // stand in is not the exact one, and the result is refused.
+        if has_cone_face(model, id) {
+            let exact = model.compute_solid_mass_properties(id).is_some_and(|m| {
+                matches!(
+                    m.method,
+                    crate::primitives::solid::MassPropertiesMethod::Analytical
+                )
+            });
+            if !exact {
+                refusal = Some(GeneralBooleanError::Unmeasured(
+                    "a result with a cone face that the exact boundary integral does not measure",
+                ));
+                return Err(OperationError::InvalidInput {
+                    parameter: "operands".into(),
+                    expected: "a result the exact boundary integral measures".into(),
+                    received: "a result measured from its mesh".into(),
+                });
+            }
+        }
         Ok(id)
     });
     match (out, refusal) {
@@ -204,6 +226,23 @@ pub fn boolean(
         (Err(_), Some(e)) => Err(e),
         (Err(e), None) => Err(refused(e)),
     }
+}
+
+/// Whether any face of solid `id` lies on a cone.
+fn has_cone_face(model: &BRepModel, id: SolidId) -> bool {
+    planar::solid_faces(model, id).is_ok_and(|faces| {
+        faces.iter().any(|&f| {
+            model
+                .faces
+                .get(f)
+                .and_then(|face| model.surfaces.get(face.surface_id))
+                .is_some_and(|s| {
+                    s.as_any()
+                        .downcast_ref::<crate::primitives::surface::Cone>()
+                        .is_some()
+                })
+        })
+    })
 }
 
 /// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result

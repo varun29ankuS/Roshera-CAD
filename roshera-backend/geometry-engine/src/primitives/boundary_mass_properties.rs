@@ -815,6 +815,7 @@ impl<'a> FacePrep<'a> {
         let mut loop_v_count = vec![0usize; self.loops];
         let mut v_min = f64::INFINITY;
         let mut touches_apex = false;
+        let mut loop_at_apex = vec![false; self.loops];
         let mut normal_probe: Option<(f64, Point3, Vector3)> = None;
         for seg in &self.segments {
             let radial_scale = match param {
@@ -864,6 +865,7 @@ impl<'a> FacePrep<'a> {
                 };
                 if singular {
                     touches_apex = true;
+                    loop_at_apex[seg.loop_index] = true;
                     continue;
                 }
                 let cross = ru.cross(&rv);
@@ -927,6 +929,16 @@ impl<'a> FacePrep<'a> {
                 let turns = du / TAU;
                 let k = turns.round();
                 if (turns - k).abs() > 1e-6 {
+                    // A loop through a cone's apex leaves it along another
+                    // ruling: its `u` jumps there by the wedge of the face
+                    // the apex corner holds, which no edge's samples carry.
+                    // Such a loop bounds that wedge and does not wind round
+                    // the axis; integrated from the apex (`v_ref = 0`, where
+                    // `H` vanishes) the jump adds nothing to any moment.
+                    if loop_at_apex[l] {
+                        winding[l] = 0;
+                        continue;
+                    }
                     return Err(BoundaryRefusal::WindingNotIntegral(turns));
                 }
                 winding[l] = k as i64;
@@ -1001,7 +1013,30 @@ impl<'a> FacePrep<'a> {
                     &mut deviation,
                 )
             };
-            let (k, e) = adaptive(&mut eval, seg.s0, seg.s1, &tol)?;
+            // A straight edge on a cone is a ruling: `u` is constant along
+            // it, so every moment (each `H·du`) is zero and only its `v` and
+            // its length change. In closed form, as the quadrature would
+            // give it to rounding were `u` not read from points beside the
+            // apex, where a turned part's rounding swings it (the adaptive
+            // rule then never converges on a ruling that runs to the apex).
+            let ruling = matches!(param, Param::Cone { .. }) && {
+                let (a, b) = (seg.samples[0], seg.samples[PRE_SAMPLES]);
+                let len = a.distance(&b);
+                len > 0.0
+                    && seg.samples.iter().all(|q| {
+                        let t = (*q - a).dot(&(b - a)) / (len * len);
+                        q.distance(&(a + (b - a) * t)) <= 1e-12 * len.max(size)
+                    })
+            };
+            let (k, e) = if ruling {
+                let mut k = [0.0; N];
+                k[C_DV] = dv_pre[idx];
+                k[C_LEN] =
+                    seg.samples[0].distance(&seg.samples[PRE_SAMPLES]) * (seg.s1 - seg.s0).signum();
+                (k, [0.0; N])
+            } else {
+                adaptive(&mut eval, seg.s0, seg.s1, &tol)?
+            };
             // The curve's derivative must reproduce its own parameter change.
             let u_scale = if param.periodic() { 1.0 } else { size };
             let v_scale = if is_sphere { 1.0 } else { size };
@@ -1603,6 +1638,10 @@ where
 
 /// Adaptive bisection of `∫_{s0}^{s1} f` until every value's error estimate
 /// is within its share of `tol` (or at round-off). Refuses at the caps.
+/// The relative accuracy the parameter change `C_DV` and the length
+/// `C_LEN` are driven to ([`adaptive`]).
+const AUX_REL: f64 = 1e-10;
+
 fn adaptive<F>(f: &mut F, s0: f64, s1: f64, tol: &Vals) -> Result<(Vals, Vals), BoundaryRefusal>
 where
     F: FnMut(f64, &mut Vals) -> Result<(), BoundaryRefusal>,
@@ -1628,7 +1667,21 @@ where
         }
         let (k, e, abs) = gk15(f, a, b)?;
         let share = ((b - a) / total).abs();
-        let converged = (0..N).all(|i| e[i] <= (tol[i] * share).max(50.0 * f64::EPSILON * abs[i]));
+        // The parameter change and the length are not moments: they check
+        // the curve against its own parameter (to 1e-8, below) and size the
+        // part, so they are held to 1e-10 of their own magnitude, not the
+        // moments' 1e-13. A swept edge's derivative carries its rounding
+        // (~1e-13 relative of a turned part), which those two read
+        // directly; held to the moments' bound they kept the rule halving
+        // to its panel limit (a cylinder crossed by a cone, turned).
+        let converged = (0..N).all(|i| {
+            let floor = if i == C_DV || i == C_LEN {
+                AUX_REL * abs[i]
+            } else {
+                50.0 * f64::EPSILON * abs[i]
+            };
+            e[i] <= (tol[i] * share).max(floor)
+        });
         if converged {
             for i in 0..N {
                 sum[i] += k[i];

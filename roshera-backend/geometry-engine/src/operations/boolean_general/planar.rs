@@ -378,7 +378,9 @@ struct CurvedNear {
 
 /// How far apart two surfaces of one kind lie from being the same surface:
 /// the largest of their radii's difference and their axes' or centres'
-/// offsets over `reach`; `None` for surfaces of different kinds or planes.
+/// offsets over `reach` (two cones: their apexes' distance and their axes'
+/// and half angles' differences over `reach`); `None` for surfaces of
+/// different kinds, planes, and cones opening opposite ways.
 fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Option<f64> {
     use AnalyticSurface as A;
     match (x, y) {
@@ -409,6 +411,30 @@ fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Optio
                 radius: rb,
             },
         ) => Some((ra - rb).abs().max(fa.origin.distance(&fb.origin))),
+        // Two cones opening one way: their apexes' distance, and how far
+        // apart their rulings run over `reach` for the angle between their
+        // axes and between their half angles. Opening opposite ways they
+        // are two nappes, never one surface.
+        (
+            A::Cone {
+                frame: fa,
+                half_angle: pa,
+            },
+            A::Cone {
+                frame: fb,
+                half_angle: pb,
+            },
+        ) => {
+            if fa.z.dot(&fb.z) <= 0.0 {
+                return None;
+            }
+            let axes = fa.z.cross(&fb.z).magnitude().asin();
+            Some(
+                fa.origin
+                    .distance(&fb.origin)
+                    .max((axes + (pa - pb).abs()) * reach),
+            )
+        }
         _ => None,
     }
 }
@@ -579,6 +605,37 @@ fn curved_near(x: &OpFace<'_>, y: &OpFace<'_>) -> Vec<CurvedNear> {
                 }),
             }
         }
+        (
+            cone @ A::Cone { frame, .. },
+            A::Sphere {
+                frame: fs,
+                radius: rs,
+            },
+        )
+        | (
+            A::Sphere {
+                frame: fs,
+                radius: rs,
+            },
+            cone @ A::Cone { frame, .. },
+        ) => {
+            // The ball against the cone's nearest point: a circle where its
+            // centre lies on the axis, else a point; and against the apex,
+            // where a ball through it meets the cone there alone or crosses it
+            // through its singular point.
+            let w = fs.origin - frame.origin;
+            let off_axis = (w - frame.z * w.dot(&frame.z)).magnitude();
+            let foot = cone.foot(fs.origin);
+            if foot.distance(&frame.origin) > tol::BAND {
+                out.push(CurvedNear {
+                    gap: cone.distance(fs.origin) - rs,
+                    foot,
+                    axis: None,
+                    circle: off_axis <= tol::BAND,
+                });
+            }
+            out.push(point(w.magnitude() - rs, frame.origin));
+        }
         _ => {}
     }
     out
@@ -666,14 +723,33 @@ fn near_steinmetz(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<f64> {
 /// surfaces. `None` for other pairs or a centre farther off.
 fn axis_offset(x: &OpFace<'_>, y: &OpFace<'_>) -> Option<(f64, Point3)> {
     use AnalyticSurface as A;
-    let (frame, fs) = match (&x.surface, &y.surface) {
-        (A::Cylinder { frame, .. }, A::Sphere { frame: fs, .. })
-        | (A::Sphere { frame: fs, .. }, A::Cylinder { frame, .. }) => (frame, fs),
-        _ => return None,
+    let off = |frame: &super::surface::Frame, p: Point3| {
+        let w = p - frame.origin;
+        (w - frame.z * w.dot(&frame.z)).magnitude()
     };
-    let w = fs.origin - frame.origin;
-    let delta = (w - frame.z * w.dot(&frame.z)).magnitude();
-    (delta <= tol::LINEAR).then_some((delta, fs.origin))
+    match (&x.surface, &y.surface) {
+        (A::Cylinder { frame, .. } | A::Cone { frame, .. }, A::Sphere { frame: fs, .. })
+        | (A::Sphere { frame: fs, .. }, A::Cylinder { frame, .. } | A::Cone { frame, .. }) => {
+            let delta = off(frame, fs.origin);
+            (delta <= tol::LINEAR).then_some((delta, fs.origin))
+        }
+        // A cone with a cylinder or a cone whose axes lie within the
+        // tolerance of one line: the SSI takes them as coaxial, its circles
+        // about the first axis; the offset is the second axis's farthest
+        // over the faces' reach.
+        (A::Cone { frame: fa, .. }, A::Cylinder { frame: fb, .. } | A::Cone { frame: fb, .. })
+        | (A::Cylinder { frame: fa, .. }, A::Cone { frame: fb, .. }) => {
+            if fa.z.cross(&fb.z).magnitude() > tol::ANGULAR {
+                return None;
+            }
+            let reach = x.bbox.0.distance(&x.bbox.1) + y.bbox.0.distance(&y.bbox.1);
+            let delta = off(fa, fb.origin)
+                .max(off(fa, fb.origin + fb.z * reach))
+                .max(off(fa, fb.origin - fb.z * reach));
+            (delta <= tol::LINEAR).then_some((delta, fb.origin))
+        }
+        _ => None,
+    }
 }
 
 /// Whether the line through `p` along unit `dir` (or, with no direction,
@@ -703,6 +779,44 @@ fn near_edge(e: &OpEdge<'_>, p: Point3, dir: Option<Vector3>) -> bool {
         }
         None => overlap(&(p, p), &padded(e.bbox, tol::BAND)),
     }
+}
+
+/// A plane whose normal stands within this of square to a cone's ruling
+/// (the sine of the angle between the plane and the ruling) and that comes
+/// within [`tol::BAND`] of it where both faces reach is refused, unless it
+/// touches it exactly ([`Work::plane_cone_contact`]). Not measured against
+/// the suite yet: chosen as P3d2's [`NEAR_CROSSING`] was first set, a
+/// ten-thousandth, so a plane crossing a ruling at a smaller angle (a
+/// section a long sliver along it) is refused rather than answered.
+const NEAR_RULING: f64 = 1e-4;
+
+/// The parameters along the line `p + t·dir` where it lies in both boxes at
+/// once; `None` where it misses either.
+fn line_span(
+    p: Point3,
+    dir: Vector3,
+    a: &(Point3, Point3),
+    b: &(Point3, Point3),
+) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for bb in [a, b] {
+        for (o, d, min, max) in [
+            (p.x, dir.x, bb.0.x, bb.1.x),
+            (p.y, dir.y, bb.0.y, bb.1.y),
+            (p.z, dir.z, bb.0.z, bb.1.z),
+        ] {
+            if d.abs() <= f64::EPSILON {
+                if o < min || o > max {
+                    return None;
+                }
+                continue;
+            }
+            let (t0, t1) = ((min - o) / d, (max - o) / d);
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// Whether the line through `p` along `dir` passes through both boxes at
@@ -1088,16 +1202,32 @@ impl<'m> Work<'m> {
                     }
                     (A::Plane { .. }, A::Cylinder { .. } | A::Sphere { .. })
                     | (A::Cylinder { .. } | A::Sphere { .. }, A::Plane { .. }) => {
-                        let (cut, touched) = self.surface_pair(fa, fb)?;
+                        let (cut, touched, _) = self.surface_pair(fa, fb)?;
                         tangent |= touched;
                         for b in cut {
                             branches.push(b);
                             pairs.push((fa, fb));
                         }
                     }
+                    (A::Plane { .. }, A::Cone { .. }) | (A::Cone { .. }, A::Plane { .. }) => {
+                        tangent |= self.plane_cone_contact(fa, fb)?;
+                        let (cut, touched, points) = self.surface_pair(fa, fb)?;
+                        tangent |= touched;
+                        extra.extend(points);
+                        for b in cut {
+                            if !b.curve.is_exact() {
+                                return Err(GeneralBooleanError::UnsupportedPair {
+                                    a: x.surface.kind(),
+                                    b: y.surface.kind(),
+                                });
+                            }
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
                     (
-                        A::Cylinder { .. } | A::Sphere { .. },
-                        A::Cylinder { .. } | A::Sphere { .. },
+                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. },
+                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. },
                     ) => {
                         let (cut, touched, points) = self.curved_pair(fa, fb)?;
                         tangent |= touched;
@@ -1194,7 +1324,7 @@ impl<'m> Work<'m> {
             if let Some((delta, c)) = axis_offset(x, y) {
                 if !tol::within(delta, TANGENT_EXACT, c) {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "a sphere's centre lies a hair off a cylinder's axis",
+                        "a sphere's centre, or an axis, lies a hair off a cylinder's or a cone's axis",
                     ));
                 }
             }
@@ -1276,7 +1406,7 @@ impl<'m> Work<'m> {
     /// the pair's boxes widened so its lines run well past both faces, and
     /// whether the surfaces touch. A point or a line where they touch cuts
     /// nothing.
-    fn surface_pair(&self, fa: usize, fb: usize) -> Result<(Vec<Branch>, bool)> {
+    fn surface_pair(&self, fa: usize, fb: usize) -> Result<(Vec<Branch>, bool, Vec<Point3>)> {
         let (x, y) = (&self.faces[fa], &self.faces[fb]);
         let mut bb = x.bbox;
         grow(&mut bb, y.bbox.0);
@@ -1286,12 +1416,34 @@ impl<'m> Work<'m> {
             min: bb.0,
             max: bb.1,
         };
-        let meets = match ssi::intersect(&x.surface, &y.surface, &region)? {
-            SurfaceIntersection::Coincident => return Ok((Vec::new(), false)),
-            SurfaceIntersection::Meets { branches, .. } => branches,
+        let (meets, points) = match ssi::intersect(&x.surface, &y.surface, &region)? {
+            SurfaceIntersection::Coincident => return Ok((Vec::new(), false, Vec::new())),
+            SurfaceIntersection::Meets {
+                branches,
+                touching,
+                nodes,
+                ..
+            } => (
+                branches,
+                touching.into_iter().chain(nodes).collect::<Vec<_>>(),
+            ),
         };
         let mut out = Vec::new();
         let mut touched = false;
+        // A plane through a cone's apex meets it there: rulings crossing at
+        // the apex (a node), or the apex alone (a touch). That point cuts the
+        // rulings and is a contact, checked as a touch is, where both faces
+        // reach it. A plane and a cylinder or a sphere have no such point.
+        let cone = matches!(x.surface, AnalyticSurface::Cone { .. })
+            || matches!(y.surface, AnalyticSurface::Cone { .. });
+        let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
+        let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
+        let points: Vec<Point3> = if cone {
+            points.into_iter().filter(|p| reached(p)).collect()
+        } else {
+            Vec::new()
+        };
+        touched |= !points.is_empty();
         for b in meets {
             let range = b.range();
             // Where a plane touches a cylinder along a line, or a sphere at
@@ -1309,7 +1461,78 @@ impl<'m> Work<'m> {
                 closed: b.closed,
             });
         }
-        Ok((out, touched))
+        Ok((out, touched, points))
+    }
+
+    /// Whether the plane of one of faces `fa`, `fb` touches the other's cone
+    /// where both faces reach: at the apex, or along a ruling it lies along
+    /// (a plane tangent to a cone holds the apex and touches along one
+    /// ruling). Exactly ([`TANGENT_EXACT`]): a contact, checked before the
+    /// result is returned. A hair off it (past rounding, within
+    /// [`tol::BAND`]): refused, the section there thinner than the model
+    /// holds. So is a plane within [`NEAR_RULING`] of lying along a ruling
+    /// that it crosses where both faces reach: a sliver between the plane
+    /// and the cone along it.
+    fn plane_cone_contact(&self, fa: usize, fb: usize) -> Result<bool> {
+        let (x, y) = (&self.faces[fa], &self.faces[fb]);
+        let (plane, cone) = if x.is_plane() { (x, y) } else { (y, x) };
+        let AnalyticSurface::Cone { frame, half_angle } = cone.surface else {
+            return Ok(false);
+        };
+        let apex = frame.origin;
+        let n = plane.normal;
+        let h = n.dot(&(apex - plane.origin));
+        let (pb, cb) = (padded(plane.bbox, tol::BAND), padded(cone.bbox, tol::BAND));
+        let mut touch = false;
+        if tol::within(h.abs(), tol::BAND, apex)
+            && overlap(&(apex, apex), &pb)
+            && overlap(&(apex, apex), &cb)
+        {
+            if !tol::within(h.abs(), TANGENT_EXACT, apex) {
+                return Err(GeneralBooleanError::UnsupportedContact(
+                    "a plane passes a hair from a cone's apex",
+                ));
+            }
+            touch = true;
+        }
+        // The ruling nearest to lying in the plane: n·g(θ) = a cos θ + b
+        // about `e1` (as `ssi::conic` reads it), least in size at θ = π
+        // where b > 0, else at 0.
+        let nz = n.dot(&frame.z);
+        let perp = n - frame.z * nz;
+        let Some(e1) = super::surface::unit(perp) else {
+            return Ok(touch);
+        };
+        let (sa, ca) = half_angle.sin_cos();
+        let (a, b) = (sa * perp.magnitude(), ca * nz);
+        if (b.abs() - a).abs() > NEAR_RULING {
+            return Ok(touch);
+        }
+        let e = if b > 0.0 { -e1 } else { e1 };
+        let g = e * sa + frame.z * ca;
+        let Some((s0, s1)) = line_span(apex, g, &pb, &cb) else {
+            return Ok(touch);
+        };
+        let (s0, s1) = (s0.max(0.0), s1.max(0.0));
+        if s1 <= s0 {
+            return Ok(touch);
+        }
+        let ng = n.dot(&g);
+        let (g0, g1) = (h + s0 * ng, h + s1 * ng);
+        let least = if (g0 > 0.0) != (g1 > 0.0) {
+            0.0
+        } else {
+            g0.abs().min(g1.abs())
+        };
+        if !tol::within(least, tol::BAND, apex) {
+            return Ok(touch);
+        }
+        if tol::within(g0.abs().max(g1.abs()), TANGENT_EXACT, apex) {
+            return Ok(true);
+        }
+        Err(GeneralBooleanError::UnsupportedContact(
+            "a plane lies a hair from tangent to a cone along a ruling",
+        ))
     }
 
     /// Stage 4: every edge and every intersection curve cut at the pool's
@@ -1490,6 +1713,14 @@ impl<'m> Work<'m> {
             boundary.push(loops);
         }
         self.boundary = boundary;
+        for f in 0..n {
+            if matches!(
+                self.faces[f].surface,
+                AnalyticSurface::Plane { .. } | AnalyticSurface::Cone { .. }
+            ) {
+                self.orient_bounded_loops(f);
+            }
+        }
         let mut cuts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         let base_count = self.split.of_base.len();
         let lines = self.cut_pairs.len();
@@ -1545,6 +1776,46 @@ impl<'m> Work<'m> {
             self.sphere_chart(f);
         }
         Ok(())
+    }
+
+    /// A face bounded in its chart (a plane's, and a cone's: its chart is
+    /// one-to-one onto the plane and the face is finite) keeps its material
+    /// on the left of
+    /// a loop exactly when the loop runs counter-clockwise at an even depth
+    /// of nesting among the face's loops and clockwise at an odd one: the
+    /// outer boundary round, each hole the other way. The model's loops are
+    /// turned to that where they run the other way (the apex cone's rim is
+    /// drawn against the material-left rule, `face_domain`, and so is the
+    /// cap that shares it). A loop's depth is read at the middle of its
+    /// polygon's first side, which no other loop of a valid face passes
+    /// through.
+    fn orient_bounded_loops(&mut self, f: usize) {
+        let polys: Vec<Vec<Vector2>> = {
+            let geo = self.geo(f);
+            self.boundary[f]
+                .iter()
+                .map(|l| arrange::loop_polygon(&geo, l))
+                .collect()
+        };
+        for (i, poly) in polys.iter().enumerate() {
+            let (Some(&a), Some(&b)) = (poly.first(), poly.get(1)) else {
+                continue;
+            };
+            let q = Vector2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let depth = polys
+                .iter()
+                .enumerate()
+                .filter(|&(j, other)| j != i && arrange::inside_polygon(other, q))
+                .count();
+            let ccw = arrange::polygon_area(poly) > 0.0;
+            if ccw != (depth % 2 == 0) {
+                let l = &mut self.boundary[f][i];
+                l.reverse();
+                for h in l.iter_mut() {
+                    *h = h.reversed();
+                }
+            }
+        }
     }
 
     /// A sphere face's chart: projected from the point of the sphere
@@ -1654,6 +1925,12 @@ impl<'m> Work<'m> {
                     AnalyticSurface::Sphere { frame, radius } => RaySurface::Sphere {
                         c: frame.origin,
                         r: radius,
+                    },
+                    AnalyticSurface::Cone { frame, half_angle } => RaySurface::Cone {
+                        apex: frame.origin,
+                        z: frame.z,
+                        sin: half_angle.sin(),
+                        cos: half_angle.cos(),
                     },
                     _ => RaySurface::Plane {
                         origin: f.origin,
@@ -2008,10 +2285,7 @@ fn read_face<'m>(
         kind,
     };
     let surface = AnalyticSurface::from_surface(ks).map_err(|_| unsupported(ks.type_name()))?;
-    if matches!(
-        surface,
-        AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
-    ) {
+    if matches!(surface, AnalyticSurface::Torus { .. }) {
         return Err(unsupported(surface.kind()));
     }
     let dom = face_domain(model, fid)?;
@@ -2084,6 +2358,27 @@ fn read_face<'m>(
             grow(&mut bbox, frame.origin - r);
             grow(&mut bbox, frame.origin + r);
             Chart::sphere(frame.origin, radius, frame.z)
+        }
+        AnalyticSurface::Cone { half_angle, .. } => {
+            // A face that reaches its apex (the domain's apex pole) holds
+            // it: the box takes it in, which no edge of the face may.
+            if dom
+                .trims()
+                .any(|t| matches!(t.kind, super::domain::TrimKind::Pole { .. }))
+            {
+                grow(&mut bbox, frame.origin);
+            }
+            // Oriented at a point of the face's middle height, outward as
+            // the face is.
+            let side_sign = if dom.reversed { -1.0 } else { 1.0 };
+            let s_mid = 0.5 * (dom.lo.y + dom.hi.y).max(0.0);
+            let (sa, ca) = half_angle.sin_cos();
+            let at = frame.origin + (frame.x * sa + frame.z * ca) * s_mid.max(1e-3);
+            Chart::cone(frame, half_angle).oriented(
+                at,
+                (frame.x * ca - frame.z * sa) * side_sign,
+                1e-3 * s_mid.max(1e-3),
+            )
         }
         _ => return Err(unsupported(surface.kind())),
     };
