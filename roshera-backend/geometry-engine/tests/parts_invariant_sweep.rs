@@ -1559,7 +1559,7 @@ fn section_area_sweep() {
         let mut m = BRepModel::new();
         let s = build(&mut m);
         match render_section(&m, s, *origin, *normal, Tolerance::default()) {
-            Some(f) => {
+            Ok(f) => {
                 let rel = (f.section_area - expected).abs() / expected;
                 if rel > *tol {
                     fails.push(format!(
@@ -1568,8 +1568,8 @@ fn section_area_sweep() {
                     ));
                 }
             }
-            None => fails.push(format!(
-                "{label}: render_section returned None (expected area {expected:.1})"
+            Err(e) => fails.push(format!(
+                "{label}: render_section refused: {e} (expected area {expected:.1})"
             )),
         }
     }
@@ -1638,7 +1638,7 @@ fn axial_cylinder_section_through_seam_85c() {
             Vector3::new(nx, ny, 0.0),
             Tolerance::default(),
         )
-        .unwrap_or_else(|| panic!("{lbl}: axial section must produce a rectangle cap"));
+        .unwrap_or_else(|e| panic!("{lbl}: axial section must produce a rectangle cap: {e}"));
         let rel = (f.section_area - expected).abs() / expected;
         assert!(rel < 0.06, "{lbl}: area {} vs {expected}", f.section_area);
     }

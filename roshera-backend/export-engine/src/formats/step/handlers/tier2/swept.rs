@@ -13,11 +13,10 @@
 //!   (tier-2 B-spline or the complex-entity path) → cloned directly;
 //! - a `CIRCLE` profile → a full kernel [`Circle`] from the cached
 //!   placement + radius;
-//! - a `LINE` profile → a kernel [`Line`] segment from the cached
-//!   origin one unit along the cached direction (STEP `LINE` is
-//!   unbounded; without an owning `TRIMMED_CURVE` the natural unit
-//!   segment is used and a warning is logged so the truncation is
-//!   honest).
+//! - a `LINE` profile → a kernel [`Line`] segment along the cached line
+//!   spanning every point the file places, with a margin of the file's
+//!   extent (STEP `LINE` is unbounded and the swept surface takes all of
+//!   it; the kernel profile is a segment, so it covers every face).
 //!
 //! ## SURFACE_OF_REVOLUTION
 //!
@@ -458,19 +457,65 @@ fn resolve_profile_curve_native(
             return Some(Box::new(e.to_nurbs()));
         }
     }
-    // Unit-length segment from a cached LINE template. STEP's LINE is
-    // unbounded; without an owning TRIMMED_CURVE the unit segment is the
-    // honest default.
+    // A cached LINE template. STEP's LINE is unbounded and a swept surface
+    // takes all of it; the kernel's profile is a segment, so the segment
+    // spans every point the file places, with a margin of the file's whole
+    // extent ([`line_profile_span`]): any face on the surface lies on it.
+    // (A unit segment from the LINE's point left a revolved band 3 long
+    // with only its first unit on its surface: rays went through the rest.)
     if let Some(line) = ctx.caches.step_lines.get(&instance).copied() {
-        let s = Point3::new(line.origin[0], line.origin[1], line.origin[2]);
-        let e = Point3::new(
-            line.origin[0] + line.direction[0],
-            line.origin[1] + line.direction[1],
-            line.origin[2] + line.direction[2],
-        );
-        return Some(Box::new(Line::new(s, e)));
+        let o = Point3::new(line.origin[0], line.origin[1], line.origin[2]);
+        let d = Vector3::new(line.direction[0], line.direction[1], line.direction[2]);
+        let (t0, t1) = line_profile_span(o, d, registry, dispatch, ctx).unwrap_or((0.0, 1.0));
+        return Some(Box::new(Line::new(o + d * t0, o + d * t1)));
     }
     None
+}
+
+/// The span of the unbounded line `o + t·d` a profile segment must cover:
+/// every `CARTESIAN_POINT` of the file projected onto the line, widened on
+/// each side by the diagonal of their box. Every face lies within its own
+/// boundary's reach, whose vertices, curve centres and control points are
+/// those points; the margin covers what an edge reaches past them (a
+/// circle's rim, at most the box's own size from its centre). `None` when
+/// the direction is degenerate or the file places no point.
+fn line_profile_span(
+    o: Point3,
+    d: Vector3,
+    registry: &EntityRegistry,
+    dispatch: &EntityDispatch,
+    ctx: &mut ImportContext<'_>,
+) -> Option<(f64, f64)> {
+    let dd = d.dot(&d);
+    if !(dd > 0.0 && dd.is_finite()) {
+        return None;
+    }
+    let points: Vec<u64> = registry
+        .iter()
+        .filter(|e| e.kind.primary_name() == "CARTESIAN_POINT")
+        .map(|e| e.instance)
+        .collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let (mut t_lo, mut t_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for instance in points {
+        let _ = ensure_resolved(instance, &["CARTESIAN_POINT"], registry, dispatch, ctx);
+        let Some(p) = ctx.caches.points.get(&instance).copied() else {
+            continue;
+        };
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+        let t = (Point3::new(p[0], p[1], p[2]) - o).dot(&d) / dd;
+        t_lo = t_lo.min(t);
+        t_hi = t_hi.max(t);
+    }
+    if !(t_lo.is_finite() && t_hi.is_finite()) {
+        return None;
+    }
+    let diagonal = Vector3::new(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).magnitude();
+    let margin = diagonal.max(1.0) / dd.sqrt();
+    Some((t_lo - margin, t_hi + margin))
 }
 
 /// Resolve an `AXIS1_PLACEMENT('label', #location, #axis?)` into
@@ -648,5 +693,47 @@ mod tests {
             .copied()
             .unwrap_or_else(|| panic!("extrusion surface must resolve: {:?}", report.warnings));
         assert!(model.surfaces.get(sid).is_some());
+    }
+    /// R3 G5: a revolution of a LINE profile is the whole revolved line (a
+    /// cylinder here), and every face the file places on it must lie on the
+    /// imported surface. The profile was cut to one unit from the LINE's
+    /// point, so a band 3 long had only its first unit on its surface and
+    /// rays through the rest passed straight through the wall (the authored
+    /// revolution fixture: 81 of 1726 points on the wrong side).
+    #[test]
+    fn a_revolved_line_covers_every_point_the_file_places() {
+        use geometry_engine::math::{Point3, Tolerance};
+        let mut s = String::new();
+        s += "#1=CARTESIAN_POINT('',(4.,0.,0.));";
+        s += "#2=DIRECTION('',(0.,0.,1.));";
+        s += "#3=VECTOR('',#2,1.);";
+        s += "#4=LINE('',#1,#3);";
+        s += "#6=CARTESIAN_POINT('',(0.,0.,0.));";
+        s += "#7=DIRECTION('',(0.,0.,-1.));";
+        s += "#8=AXIS1_PLACEMENT('',#6,#7);";
+        s += "#9=SURFACE_OF_REVOLUTION('',#4,#8);";
+        // A vertex of a face on it, 3 up the line.
+        s += "#10=CARTESIAN_POINT('',(0.,4.,3.));";
+        s += "#11=VERTEX_POINT('',#10);";
+        let (model, report, caches) = run(&s);
+        let sid =
+            caches.surfaces.get(&9).copied().unwrap_or_else(|| {
+                panic!("revolution surface must resolve: {:?}", report.warnings)
+            });
+        let surface = model.surfaces.get(sid).expect("surface");
+        for p in [
+            Point3::new(4.0, 0.0, 0.0),
+            Point3::new(0.0, -4.0, 1.5),
+            Point3::new(0.0, 4.0, 3.0),
+        ] {
+            let (u, v) = surface
+                .closest_point(&p, Tolerance::default())
+                .expect("foot");
+            let q = surface.point_at(u, v).expect("point");
+            assert!(
+                (q - p).magnitude() < 1e-9,
+                "{p:?} lies on the revolved line; the surface reaches {q:?}"
+            );
+        }
     }
 }

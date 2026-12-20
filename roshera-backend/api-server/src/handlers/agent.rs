@@ -842,8 +842,16 @@ pub async fn part_section(
 
     let f = {
         let model = model_handle.read().await;
-        render_section(&model, id as SolidId, origin, normal, Tolerance::default())
-            .ok_or_else(|| ApiError::solid_not_found(id))?
+        // A section the kernel cannot decide reaches the agent as the
+        // kernel's refusal (422, naming the faces), not as "no solid".
+        render_section(&model, id as SolidId, origin, normal, Tolerance::default()).map_err(
+            |e| match e {
+                geometry_engine::operations::OperationError::InvalidInput {
+                    ref parameter, ..
+                } if parameter == "solid_id" => ApiError::solid_not_found(id),
+                other => ApiError::from(other),
+            },
+        )?
     };
     let png = f
         .to_png()

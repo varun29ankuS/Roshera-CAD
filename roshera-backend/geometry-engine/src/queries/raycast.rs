@@ -3285,4 +3285,138 @@ mod tests {
              pre-0aba6949 regression",
         );
     }
+    /// R3 G4 (survivor M7): a crossing solved on a blend's CARRIER keeps its
+    /// parameters only where they give the point back. A surface of
+    /// revolution of a quarter-circle arc lies on a torus; the torus point
+    /// diametrically across the profile circle from the arc's middle is off
+    /// the surface's own patch, and its inverted parameters (clamped onto the
+    /// patch) must be dropped, not handed to the trim test, which would read
+    /// them as a point on the face. The arc's own middle keeps them.
+    /// Unrotated and turned.
+    #[test]
+    fn a_carrier_crossing_off_the_patch_keeps_no_parameters() {
+        use crate::primitives::surface::SurfaceOfRevolution;
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            let arc = crate::primitives::curve::Arc::new(
+                Point3::new(5.0, 0.0, 0.0),
+                Vector3::Y,
+                1.0,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            )
+            .expect("arc");
+            let rev = SurfaceOfRevolution::new(
+                Point3::ORIGIN,
+                Vector3::Z,
+                Box::new(arc),
+                std::f64::consts::TAU,
+            )
+            .expect("revolution");
+            let surface = rev.transform(&pose);
+            let carrier = RayRoot {
+                t: 1.0,
+                uv: None,
+                on_carrier: true,
+            };
+            let v = 0.7;
+            let mid = surface.point_at(0.5, v).expect("arc middle");
+            let centre = pose.transform_point(&Point3::new(5.0 * v.cos(), 5.0 * v.sin(), 0.0));
+            let across = centre + (centre - mid);
+            let uv = root_uv(surface.as_ref(), mid, &carrier)
+                .unwrap_or_else(|| panic!("{pose_name}: the arc's middle is on the patch"));
+            let back = surface.point_at(uv.0, uv.1).expect("back");
+            assert!(
+                (back - mid).magnitude() < 1e-6,
+                "{pose_name}: {back:?} vs {mid:?}"
+            );
+            assert!(
+                root_uv(surface.as_ref(), across, &carrier).is_none(),
+                "{pose_name}: the torus point across the profile circle is off the patch"
+            );
+        }
+    }
+
+    /// R3 G4 (survivor M9): where Newton's method finds no crossing on a
+    /// settled patch (flat, the ray well clear of tangent) the patch is
+    /// halved on -- only the hull test declares a miss. A flat rational
+    /// biquadratic patch with weights from 0.020 to 89.4 bends its
+    /// parametrisation so hard that Newton from the centre and all four
+    /// corners walks away from a crossing the patch holds; the halves find
+    /// it. Unrotated and turned.
+    #[test]
+    fn a_crossing_newton_misses_on_a_settled_patch_is_found_by_halving() {
+        let net: [[(f64, f64); 3]; 3] = [
+            [
+                (-0.07513801118766694, 0.0936236116505737),
+                (-0.0971293595270813, 0.8304670372032388),
+                (-0.09925404751238043, 2.08517137345936),
+            ],
+            [
+                (1.0345727113343377, 0.12488458285298804),
+                (0.8093422855988719, 1.1551113032016842),
+                (0.9096572996959589, 2.0221917958214144),
+            ],
+            [
+                (1.8190684408486615, -0.16799431318033473),
+                (2.061672556257678, 0.8818480495502725),
+                (1.99929472679855, 2.1369490887604723),
+            ],
+        ];
+        let weights = vec![
+            vec![40.879991820565, 0.2148950719807015, 0.6109098232227412],
+            vec![89.37198565498144, 0.020489579102676778, 0.10702508648819316],
+            vec![0.31538722762641713, 0.5143317462429569, 0.5799240398194973],
+        ];
+        let (ut, vt) = (0.528904658403236, 0.7143607642839186);
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            let points: Vec<Vec<Point3>> = net
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&(x, y)| pose.transform_point(&Point3::new(x, y, 0.0)))
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nurbs = crate::math::nurbs::NurbsSurface::new(
+                points,
+                weights.clone(),
+                knots.clone(),
+                knots,
+                2,
+                2,
+            )
+            .expect("patch");
+            let target = nurbs.evaluate(ut, vt).point;
+            let d = pose.transform_vector(&Vector3::new(0.0, 0.0, -1.0));
+            let o = target - d * 10.0;
+            let n1 = d.perpendicular().normalize().expect("n1");
+            let n2 = d.cross(&n1);
+            let patches = nurbs.to_bezier_patches();
+            assert_eq!(patches.len(), 1, "{pose_name}: fixture: one patch");
+            let scale = nurbs
+                .control_points
+                .iter()
+                .flatten()
+                .fold(1.0_f64, |m, p| m.max((*p - o).magnitude()));
+            assert!(
+                newton_on_patch(&nurbs, &patches[0], o, d, n1, n2, scale).is_none(),
+                "{pose_name}: fixture: Newton on the whole patch misses the crossing"
+            );
+            let roots = nurbs_ray_roots(&nurbs, None, o, d).expect("decided");
+            assert_eq!(roots.len(), 1, "{pose_name}: one crossing: {roots:?}");
+            let (t, (u, v)) = roots[0];
+            assert!((t - 10.0).abs() < 1e-9, "{pose_name}: t {t}");
+            assert!(
+                (u - ut).abs() < 1e-7 && (v - vt).abs() < 1e-7,
+                "{pose_name}: ({u}, {v}) vs ({ut}, {vt})"
+            );
+        }
+    }
 }

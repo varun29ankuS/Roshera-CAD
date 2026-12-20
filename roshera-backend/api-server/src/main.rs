@@ -7663,10 +7663,10 @@ async fn preview_operation(
 ///              indices:  Vec<u32>,
 ///              normals:  Vec<f32> }] }
 ///
-/// Empty result when the plane misses every solid; per-solid kernel
-/// failures are logged via `tracing::warn` and that solid is skipped
-/// (the partial cap set still returns), mirroring the kernel's
-/// degrade-gracefully policy in `section_solid_by_plane`.
+/// Empty result when the plane misses every solid (the kernel proves the
+/// miss before it returns no caps). A solid whose section the kernel cannot
+/// decide refuses the request with the kernel's error (422 `unsupported`,
+/// the faces in `details.faces`): no partial cap set is returned.
 async fn post_section_preview(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -7788,13 +7788,14 @@ async fn post_section_preview(
 
     let mut caps_dto: Vec<serde_json::Value> = Vec::new();
     for (solid_id, uuid) in targets {
-        let caps = match section_solid_by_plane(&model, solid_id, origin, normal, tolerance) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("section_preview: solid {solid_id} ({uuid}) failed: {:?}", e);
-                continue;
-            }
-        };
+        // A solid whose section the kernel cannot decide refuses the whole
+        // preview (422 naming the faces): skipping it drew the scene's other
+        // caps and left this one looking like a plane that misses it.
+        let caps =
+            section_solid_by_plane(&model, solid_id, origin, normal, tolerance).map_err(|e| {
+                tracing::warn!("section_preview: solid {solid_id} ({uuid}) refused: {e}");
+                ApiError::from(e)
+            })?;
         for cap in caps {
             let mut vertices: Vec<f32> = Vec::with_capacity(cap.vertices.len() * 3);
             for v in &cap.vertices {

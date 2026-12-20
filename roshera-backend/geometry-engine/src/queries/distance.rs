@@ -659,7 +659,7 @@ fn box_gap(a: &BBox, b: &BBox) -> f64 {
 /// boundary is bounded through lines, circles and NURBS edges with positive
 /// weights (their control nets); any other edge leaves the face without a
 /// box.
-fn face_enclosure(
+pub(crate) fn face_enclosure(
     model: &BRepModel,
     face_id: FaceId,
     membership: Option<&FaceMembership<'_>>,

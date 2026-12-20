@@ -152,6 +152,7 @@ pub fn section_solid_by_plane(
     shells.extend_from_slice(&solid.peer_shells);
 
     let mut fragments: Vec<Polyline3D> = Vec::new();
+    let mut all_faces: Vec<FaceId> = Vec::new();
     let prof = std::env::var_os("ROSHERA_DRAW_PROFILE").is_some_and(|v| !v.is_empty());
     // Per surface kind: faces, faces that gave fragments, milliseconds.
     let mut by_kind: std::collections::BTreeMap<String, (usize, usize, f64)> =
@@ -162,6 +163,7 @@ pub fn section_solid_by_plane(
             None => continue,
         };
         for face_id in &shell.faces {
+            all_faces.push(*face_id);
             let before = fragments.len();
             let t_face = std::time::Instant::now();
             collect_face_fragments(model, *face_id, plane_origin, normal, &mut fragments)?;
@@ -215,14 +217,38 @@ pub fn section_solid_by_plane(
             eprintln!("[draw-profile]       section faces {kind}: {faces} ({hit} cut), {ms:.0} ms");
         }
     }
+    // No face was cut. That reads "the plane misses the part" only where it
+    // is proven: every face's proven enclosure lies wholly on one side of
+    // the plane. A face whose enclosure the plane crosses (or that has no
+    // proven enclosure) may still be cut where its cut was not found.
     if fragments.is_empty() {
-        return Ok(Vec::new());
+        let crossed = faces_the_plane_may_cut(model, &all_faces, plane_origin, normal, &tolerance);
+        if crossed.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(OperationError::SectionUndecided {
+            reason: format!(
+                "no cut was found, but the plane crosses the bounds of {} face(s), so it is \
+                 not proven to miss the part",
+                crossed.len()
+            ),
+            faces: crossed,
+        });
     }
 
     // Chain fragments into closed 3D loops. A chain that does not close is
     // a section the kernel cannot decide: refuse it, naming the faces at
     // its ends, rather than drop it and hand back what did close.
     let (raw_loops, open) = chain_fragments_into_loops(&fragments, &tolerance);
+    // A chain left over that runs wholly along loops that did close is a
+    // second copy of their boundary (the marcher traces a curve more than
+    // once, and the greedy chaining takes one copy): it adds no boundary,
+    // and dropping it loses nothing. Any other leftover is a gap.
+    let copy_eps = (tolerance.distance() * 100.0).max(1e-4);
+    let open: Vec<OpenChain> = open
+        .into_iter()
+        .filter(|c| !runs_along_loops(&c.points, &raw_loops, copy_eps))
+        .collect();
     if let Some(first) = open.first() {
         let mut faces: Vec<FaceId> = open.iter().flat_map(|c| c.faces.clone()).collect();
         faces.sort_unstable();
@@ -243,6 +269,27 @@ pub fn section_solid_by_plane(
             ),
         });
     }
+    caps_from_closed_loops(
+        solid_id,
+        plane_origin,
+        normal,
+        raw_loops,
+        fragments.len(),
+        &tolerance,
+    )
+}
+
+/// Simplify, deduplicate, nest and triangulate the closed cut loops (each
+/// with the faces it was cut from) into caps. A loop that cannot be
+/// triangulated refuses the section, naming its faces.
+fn caps_from_closed_loops(
+    solid_id: SolidId,
+    plane_origin: Point3,
+    normal: Vector3,
+    raw_loops: Vec<(Vec<Point3>, Vec<FaceId>)>,
+    n_fragments: usize,
+    tolerance: &Tolerance,
+) -> OperationResult<Vec<SectionCap>> {
     let sec_trace = std::env::var("ROSHERA_SEC_TRACE").is_ok();
     let n_raw = raw_loops.len();
     // Dense marching-square output produces ~1000 collinear samples per
@@ -251,16 +298,23 @@ pub fn section_solid_by_plane(
     // triangulation. The chord deviation threshold is
     // `tolerance.distance()` so curved arcs (cylinder caps) keep enough
     // resolution to render as smooth polygons.
+    //
+    // A closed loop that simplifies to fewer than three points has every
+    // point within `simplify_eps` of the chord between two of them: the
+    // region it bounds is narrower than 2 * `simplify_eps` (a cut grazing a
+    // face, a tangency), so it holds no section area at the tolerance the
+    // section is drawn to, and dropping it changes no cap. That is the
+    // proof the drop rests on, not a guess.
     let simplify_eps = tolerance.distance().max(1e-6);
-    let loops: Vec<Vec<Point3>> = raw_loops
+    let (loops, loop_faces): (Vec<Vec<Point3>>, Vec<Vec<FaceId>>) = raw_loops
         .into_iter()
-        .map(|l| simplify_loop_rdp(&l, simplify_eps))
-        .filter(|l| l.len() >= 3)
-        .collect();
+        .map(|(l, faces)| (simplify_loop_rdp(&l, simplify_eps), faces))
+        .filter(|(l, _)| l.len() >= 3)
+        .unzip();
     if sec_trace {
         eprintln!(
             "[sec] frags={} raw_loops={} simplified(>=3)={}",
-            fragments.len(),
+            n_fragments,
             n_raw,
             loops.len()
         );
@@ -288,6 +342,10 @@ pub fn section_solid_by_plane(
         .map(|&i| projected[i].clone())
         .collect();
     let loops: Vec<Vec<Point3>> = dedup_indices.iter().map(|&i| loops[i].clone()).collect();
+    let loop_faces: Vec<Vec<FaceId>> = dedup_indices
+        .iter()
+        .map(|&i| loop_faces[i].clone())
+        .collect();
 
     let nesting = classify_loop_nesting(&projected);
 
@@ -302,8 +360,27 @@ pub fn section_solid_by_plane(
             &loops,
             &projected,
         );
-        if let Some(cap) = cap {
-            caps.push(cap);
+        match cap {
+            Some(cap) => caps.push(cap),
+            // A closed loop the triangulator cannot fill is a cap the
+            // section would silently lose: refuse, naming its faces.
+            None => {
+                let mut faces: Vec<FaceId> = std::iter::once(*outer_idx)
+                    .chain(hole_idxs.iter().copied())
+                    .filter_map(|i| loop_faces.get(i))
+                    .flatten()
+                    .copied()
+                    .collect();
+                faces.sort_unstable();
+                faces.dedup();
+                return Err(OperationError::SectionUndecided {
+                    faces,
+                    reason: format!(
+                        "a closed cut loop of {} points could not be triangulated into a cap",
+                        loops.get(*outer_idx).map_or(0, |l| l.len())
+                    ),
+                });
+            }
         }
     }
 
@@ -1451,10 +1528,14 @@ fn fragment_as_line(frag: &Polyline3D, eps: f64) -> Option<(Vector3, Vector3)> {
 /// of a single generator collapse to one exact-ended segment. Non-straight
 /// fragments (curved arcs) pass through unchanged.
 fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D> {
-    use std::collections::HashMap;
+    // Ordered, not hashed: the merged pieces come out in key order, so the
+    // chaining that follows sees them in the same order on every run (a
+    // hashed map changed the order per process, and with it which of two
+    // overlapping copies a loop took).
+    use std::collections::BTreeMap;
     let q = |x: f64| (x / eps).round() as i64;
     type Group = (Vector3, Vector3, Vec<(f64, f64)>, Vec<FaceId>);
-    let mut groups: HashMap<(i64, i64, i64, i64, i64, i64), Group> = HashMap::new();
+    let mut groups: BTreeMap<(i64, i64, i64, i64, i64, i64), Group> = BTreeMap::new();
     let mut out: Vec<Polyline3D> = Vec::new();
     for f in frags {
         if let Some((foot, dir)) = fragment_as_line(&f, eps) {
@@ -1530,12 +1611,145 @@ fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D
     out
 }
 
+/// The faces the plane may cut: those whose proven enclosure
+/// ([`crate::queries::distance::face_enclosure`]) has corners strictly on
+/// both sides of the plane (beyond `tolerance`), or that have no proven
+/// enclosure. Empty means every face lies on one side: the plane misses.
+fn faces_the_plane_may_cut(
+    model: &BRepModel,
+    faces: &[FaceId],
+    origin: Point3,
+    normal: Vector3,
+    tolerance: &Tolerance,
+) -> Vec<FaceId> {
+    use crate::primitives::surface::{Sphere, Torus};
+    let tol = tolerance.distance();
+    let crosses = |lo: f64, hi: f64| lo < -tol && hi > tol;
+    let face_may_be_cut = |f: FaceId| -> bool {
+        let surface = model
+            .faces
+            .get(f)
+            .and_then(|face| model.surfaces.get(face.surface_id));
+        let any = surface.map(|s| s.as_any());
+        // A sphere or torus face reaches no further along the normal than its
+        // whole surface does: an exact support, tighter than its box when the
+        // plane is oblique.
+        if let Some(sp) = any.and_then(|a| a.downcast_ref::<Sphere>()) {
+            let d = (sp.center - origin).dot(&normal);
+            return crosses(d - sp.radius, d + sp.radius);
+        }
+        if let Some(t) = any.and_then(|a| a.downcast_ref::<Torus>()) {
+            if let Ok(axis) = t.axis.normalize() {
+                let d = (t.center - origin).dot(&normal);
+                let k = axis.dot(&normal);
+                let reach = t.major_radius * (1.0 - k * k).max(0.0).sqrt() + t.minor_radius;
+                return crosses(d - reach, d + reach);
+            }
+        }
+        // A planar face lies in the hull of its boundary: its reach along the
+        // normal is its edges' reach -- a line's ends, a circle's or an
+        // arc's whole circle -- exact where the edges are straight.
+        if any.is_some_and(|a| a.is::<crate::primitives::surface::Plane>()) {
+            if let Some((lo, hi)) = boundary_reach(model, f, origin, normal) {
+                return crosses(lo, hi);
+            }
+        }
+        match crate::queries::distance::face_enclosure(model, f, None) {
+            None => true,
+            Some(b) => {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in 0..8 {
+                    let c = Point3::new(
+                        if i & 1 == 0 { b.min.x } else { b.max.x },
+                        if i & 2 == 0 { b.min.y } else { b.max.y },
+                        if i & 4 == 0 { b.min.z } else { b.max.z },
+                    );
+                    let d = (c - origin).dot(&normal);
+                    lo = lo.min(d);
+                    hi = hi.max(d);
+                }
+                crosses(lo, hi)
+            }
+        }
+    };
+    faces
+        .iter()
+        .copied()
+        .filter(|&f| face_may_be_cut(f))
+        .collect()
+}
+
+/// The least and greatest signed distance from the plane `(origin, normal)`
+/// that face `f`'s boundary reaches: each line's two ends, each circle's or
+/// arc's whole circle. `None` when an edge is neither.
+fn boundary_reach(
+    model: &BRepModel,
+    f: FaceId,
+    origin: Point3,
+    normal: Vector3,
+) -> Option<(f64, f64)> {
+    use crate::primitives::curve::{Arc, Circle, Line};
+    let face = model.faces.get(f)?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        for &eid in &model.loops.get(lid)?.edges {
+            let edge = model.edges.get(eid)?;
+            let curve = model.curves.get(edge.curve_id)?;
+            let c = curve.as_any();
+            if c.is::<Line>() {
+                for t in [edge.param_range.start, edge.param_range.end] {
+                    let d = (curve.point_at(t).ok()? - origin).dot(&normal);
+                    lo = lo.min(d);
+                    hi = hi.max(d);
+                }
+                continue;
+            }
+            let (centre, axis, r) = if let Some(k) = c.downcast_ref::<Circle>() {
+                (k.center(), k.normal(), k.radius())
+            } else if let Some(k) = c.downcast_ref::<Arc>() {
+                (k.center, k.normal, k.radius)
+            } else {
+                return None;
+            };
+            let axis = axis.normalize().ok()?;
+            let k = axis.dot(&normal);
+            let d = (centre - origin).dot(&normal);
+            let spread = r * (1.0 - k * k).max(0.0).sqrt();
+            lo = lo.min(d - spread);
+            hi = hi.max(d + spread);
+        }
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// Whether every point of `points` lies within `eps` of one of the closed
+/// `loops` (their polylines, closed last to first).
+fn runs_along_loops(points: &[Point3], loops: &[(Vec<Point3>, Vec<FaceId>)], eps: f64) -> bool {
+    !points.is_empty()
+        && points.iter().all(|p| {
+            loops.iter().any(|(l, _)| {
+                (0..l.len()).any(|i| {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    let ab = b - a;
+                    let len2 = ab.dot(&ab);
+                    let t = if len2 > 0.0 {
+                        ((*p - a).dot(&ab) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (*p - (a + ab * t)).magnitude() <= eps
+                })
+            })
+        })
+}
+
 /// A cut chain that did not close: its ends and the faces it was cut from.
 #[derive(Debug, Clone)]
 struct OpenChain {
     head: Point3,
     tail: Point3,
     faces: Vec<FaceId>,
+    points: Vec<Point3>,
 }
 
 /// Chain the cut pieces into closed loops. The chains that do not close are
@@ -1544,7 +1758,7 @@ struct OpenChain {
 fn chain_fragments_into_loops(
     fragments: &[Polyline3D],
     tolerance: &Tolerance,
-) -> (Vec<Vec<Point3>>, Vec<OpenChain>) {
+) -> (Vec<(Vec<Point3>, Vec<FaceId>)>, Vec<OpenChain>) {
     let weld_eps = tolerance.distance().max(1e-9);
     let mut frags: Vec<Polyline3D> = fragments
         .iter()
@@ -1571,7 +1785,7 @@ fn chain_fragments_into_loops(
     frags = merge_collinear_fragments(frags, (tolerance.distance() * 1e4).max(1e-2));
 
     let mut used = vec![false; frags.len()];
-    let mut loops: Vec<Vec<Point3>> = Vec::new();
+    let mut loops: Vec<(Vec<Point3>, Vec<FaceId>)> = Vec::new();
     let mut open: Vec<OpenChain> = Vec::new();
 
     for start in 0..frags.len() {
@@ -1606,7 +1820,7 @@ fn chain_fragments_into_loops(
             if gap <= weld_eps || rel < 0.01 {
                 chain.pop();
                 if chain.len() >= 3 {
-                    loops.push(chain);
+                    loops.push((chain, chain_faces));
                 }
                 continue;
             }
@@ -1659,15 +1873,15 @@ fn chain_fragments_into_loops(
                         head,
                         tail,
                         faces: std::mem::take(&mut chain_faces),
+                        points: std::mem::take(&mut chain),
                     });
-                    chain.clear();
                     break;
                 }
             }
         }
 
         if chain.len() >= 3 {
-            loops.push(chain);
+            loops.push((chain, chain_faces));
         }
     }
 
@@ -3376,6 +3590,356 @@ mod tests {
                     "{pose_name} d {d}: area {area:.6}, want {want:.6}"
                 );
             }
+        }
+    }
+    /// A test double for a face the section cannot handle: another surface
+    /// whose evaluation fails for `u` in `fail_u` (a surface its evaluator
+    /// cannot evaluate there), or is moved by `shift` (a face whose cut the
+    /// marcher never finds where the face really is).
+    #[derive(Debug)]
+    struct Patchy {
+        inner: Box<dyn crate::primitives::surface::Surface>,
+        fail_u: Option<(f64, f64)>,
+        shift: Vector3,
+    }
+
+    impl Patchy {
+        fn check(&self, u: f64) -> crate::math::MathResult<()> {
+            match self.fail_u {
+                Some((a, b)) if u > a && u < b => Err(crate::math::MathError::InvalidParameter(
+                    "Patchy: no evaluation here".to_string(),
+                )),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl crate::primitives::surface::Surface for Patchy {
+        fn surface_type(&self) -> SurfaceType {
+            SurfaceType::BSpline
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn crate::primitives::surface::Surface> {
+            Box::new(Patchy {
+                inner: self.inner.clone_box(),
+                fail_u: self.fail_u,
+                shift: self.shift,
+            })
+        }
+        fn evaluate_full(
+            &self,
+            u: f64,
+            v: f64,
+        ) -> crate::math::MathResult<crate::primitives::surface::SurfacePoint> {
+            self.check(u)?;
+            let mut p = self.inner.evaluate_full(u, v)?;
+            p.position = p.position + self.shift;
+            Ok(p)
+        }
+        fn point_at(&self, u: f64, v: f64) -> crate::math::MathResult<Point3> {
+            self.check(u)?;
+            Ok(self.inner.point_at(u, v)? + self.shift)
+        }
+        fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
+            self.inner.parameter_bounds()
+        }
+        fn is_closed_u(&self) -> bool {
+            self.inner.is_closed_u()
+        }
+        fn is_closed_v(&self) -> bool {
+            self.inner.is_closed_v()
+        }
+        fn period_u(&self) -> Option<f64> {
+            self.inner.period_u()
+        }
+        fn period_v(&self) -> Option<f64> {
+            self.inner.period_v()
+        }
+        fn transform(
+            &self,
+            m: &crate::math::Matrix4,
+        ) -> Box<dyn crate::primitives::surface::Surface> {
+            Box::new(Patchy {
+                inner: self.inner.transform(m),
+                fail_u: self.fail_u,
+                shift: m.transform_vector(&self.shift),
+            })
+        }
+        fn type_name(&self) -> &'static str {
+            "Patchy"
+        }
+        fn closest_point(&self, p: &Point3, t: Tolerance) -> crate::math::MathResult<(f64, f64)> {
+            self.inner.closest_point(&(*p - self.shift), t)
+        }
+        fn offset(&self, d: f64) -> Box<dyn crate::primitives::surface::Surface> {
+            self.inner.offset(d)
+        }
+        fn offset_exact(
+            &self,
+            d: f64,
+            t: Tolerance,
+        ) -> crate::math::MathResult<crate::primitives::surface::OffsetSurface> {
+            self.inner.offset_exact(d, t)
+        }
+        fn offset_variable(
+            &self,
+            f: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
+            t: Tolerance,
+        ) -> crate::math::MathResult<Box<dyn crate::primitives::surface::Surface>> {
+            self.inner.offset_variable(f, t)
+        }
+        fn intersect(
+            &self,
+            other: &dyn crate::primitives::surface::Surface,
+            t: Tolerance,
+        ) -> Vec<crate::primitives::surface::SurfaceIntersectionResult> {
+            self.inner.intersect(other, t)
+        }
+    }
+
+    /// The turned pose every geometric test here also runs in.
+    fn turned_pose() -> crate::math::Matrix4 {
+        crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn")
+    }
+
+    /// Put face `face`'s surface inside a [`Patchy`].
+    fn make_patchy(m: &mut BRepModel, face: FaceId, fail_u: Option<(f64, f64)>, shift: Vector3) {
+        let Some(sid) = m.faces.get(face).map(|f| f.surface_id) else {
+            panic!("face {face}");
+        };
+        let inner = m.surfaces.get(sid).expect("surface").clone_box();
+        let patchy = m.surfaces.add(Box::new(Patchy {
+            inner,
+            fail_u,
+            shift,
+        }));
+        if let Some(f) = m.faces.get_mut(face) {
+            f.surface_id = patchy;
+        }
+    }
+
+    /// R3 G1b: a face the plane cannot be intersected with (its surface fails
+    /// to evaluate over part of the cut) refuses the section naming that
+    /// face. It used to be logged and skipped, and the other faces' pieces
+    /// then failed to close (or, on a face the plane only grazes, the section
+    /// came back without it). Unrotated and turned.
+    #[test]
+    fn a_face_the_plane_cannot_be_intersected_with_refuses_the_section() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned_pose()),
+        ] {
+            let mut m = BRepModel::new();
+            let plate = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(40.0, 40.0, 20.0)
+                .expect("plate"));
+            let bore = sid(TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 5.0, 80.0)
+                .expect("bore"));
+            let part = boolean_operation(
+                &mut m,
+                plate,
+                bore,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("difference");
+            crate::operations::transform::transform_solid(
+                &mut m,
+                part,
+                pose,
+                crate::operations::transform::TransformOptions::default(),
+            )
+            .expect("pose");
+            let wall = m
+                .faces
+                .iter()
+                .find(|(_, f)| {
+                    m.surfaces
+                        .get(f.surface_id)
+                        .is_some_and(|s| s.as_any().is::<crate::primitives::surface::Cylinder>())
+                })
+                .map(|(id, _)| id)
+                .expect("the bore wall");
+            make_patchy(&mut m, wall, Some((2.0, 2.6)), Vector3::ZERO);
+            let origin = pose.transform_point(&Point3::new(0.0, 0.0, 0.0));
+            let normal = pose
+                .transform_vector(&Vector3::X)
+                .normalize()
+                .expect("normal");
+            match section_solid_by_plane(&m, part, origin, normal, Tolerance::default()) {
+                Err(OperationError::SectionUndecided { faces, reason }) => {
+                    println!("{pose_name}: {faces:?}: {reason}");
+                    assert_eq!(faces, vec![wall], "{pose_name}: names the wall alone");
+                    assert!(
+                        reason.contains("cannot be intersected"),
+                        "{pose_name}: {reason}"
+                    );
+                }
+                other => panic!("{pose_name}: not refused as undecided: {other:?}"),
+            }
+        }
+    }
+
+    /// R3 G1b: no cut found reads "the plane misses" only where that is
+    /// proven -- every face's proven box on one side of the plane. A sphere
+    /// whose cut the marcher misses (its surface reported 100 away from the
+    /// face, along the plane's normal) refuses a plane through its centre, naming the face; the true
+    /// sphere and a box missed by a plane 1 past them give no caps, proven.
+    /// Unrotated and turned.
+    #[test]
+    fn no_cut_found_is_a_miss_only_where_proven() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned_pose()),
+        ] {
+            let build = |patch: bool| {
+                let mut m = BRepModel::new();
+                let ball = sid(TopologyBuilder::new(&mut m)
+                    .create_sphere_3d(Point3::new(0.0, 0.0, 0.0), 5.0)
+                    .expect("sphere"));
+                crate::operations::transform::transform_solid(
+                    &mut m,
+                    ball,
+                    pose,
+                    crate::operations::transform::TransformOptions::default(),
+                )
+                .expect("pose");
+                let faces: Vec<FaceId> = m.faces.iter().map(|(id, _)| id).collect();
+                if patch {
+                    for f in &faces {
+                        make_patchy(&mut m, *f, None, pose.transform_vector(&Vector3::Z) * 100.0);
+                    }
+                }
+                (m, ball, faces)
+            };
+            let normal = pose
+                .transform_vector(&Vector3::Z)
+                .normalize()
+                .expect("normal");
+            let centre = pose.transform_point(&Point3::new(0.0, 0.0, 0.0));
+            let (m, ball, faces) = build(true);
+            match section_solid_by_plane(&m, ball, centre, normal, Tolerance::default()) {
+                Err(OperationError::SectionUndecided {
+                    faces: named,
+                    reason,
+                }) => {
+                    println!("{pose_name}: {named:?}: {reason}");
+                    assert_eq!(named, faces, "{pose_name}: names the sphere's face");
+                }
+                other => panic!("{pose_name}: a cut not found was read as a miss: {other:?}"),
+            }
+            let (m, ball, _) = build(false);
+            let past = centre + normal * 6.0;
+            let caps = section_solid_by_plane(&m, ball, past, normal, Tolerance::default())
+                .expect("a plane past the sphere is a proven miss");
+            assert!(caps.is_empty(), "{pose_name}");
+            let mut m = BRepModel::new();
+            let block = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(10.0, 10.0, 10.0)
+                .expect("box"));
+            crate::operations::transform::transform_solid(
+                &mut m,
+                block,
+                pose,
+                crate::operations::transform::TransformOptions::default(),
+            )
+            .expect("pose");
+            let caps = section_solid_by_plane(&m, block, past, normal, Tolerance::default())
+                .expect("a plane past the box is a proven miss");
+            assert!(caps.is_empty(), "{pose_name}");
+        }
+    }
+
+    /// R3 G1b: a closed cut loop the triangulator cannot fill (here a
+    /// self-crossing one) refuses the section naming the loop's faces; it
+    /// used to be dropped and the section shipped without that cap.
+    /// Unrotated and turned.
+    #[test]
+    fn a_cut_loop_that_cannot_be_triangulated_refuses_naming_its_faces() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned_pose()),
+        ] {
+            let bow_tie: Vec<Point3> = [(0.0, 0.0), (3.0, 2.0), (3.0, 0.0), (0.0, 1.0)]
+                .iter()
+                .map(|&(x, y)| pose.transform_point(&Point3::new(x, y, 0.0)))
+                .collect();
+            let origin = pose.transform_point(&Point3::new(0.0, 0.0, 0.0));
+            let normal = pose
+                .transform_vector(&Vector3::Z)
+                .normalize()
+                .expect("normal");
+            match caps_from_closed_loops(
+                0,
+                origin,
+                normal,
+                vec![(bow_tie, vec![7, 9])],
+                4,
+                &Tolerance::default(),
+            ) {
+                Err(OperationError::SectionUndecided { faces, reason }) => {
+                    println!("{pose_name}: {faces:?}: {reason}");
+                    assert_eq!(faces, vec![7, 9], "{pose_name}");
+                }
+                other => panic!("{pose_name}: the unfillable loop was not refused: {other:?}"),
+            }
+        }
+    }
+    /// R3: a cut piece traced twice (the marcher's copies) closes one loop
+    /// and leaves its twin over; the twin runs wholly along the loop and is
+    /// no gap, so it must not refuse the section -- on the counterbore grid
+    /// of `drawing_hole_features` the leftover copy changed with the order
+    /// of the merged pieces and the section came and went between runs. A
+    /// piece off the loop is a gap. Unrotated and turned.
+    #[test]
+    fn a_second_copy_of_a_closed_loop_is_no_gap() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned_pose()),
+        ] {
+            let p = |x: f64, y: f64| pose.transform_point(&Point3::new(x, y, 0.0));
+            let piece = |a: Point3, b: Point3, face: FaceId| Polyline3D {
+                points: vec![a, b],
+                faces: vec![face],
+            };
+            let (a, b, c, d) = (p(0.0, 0.0), p(4.0, 0.0), p(4.0, 3.0), p(0.0, 3.0));
+            let pieces = vec![
+                piece(a, b, 1),
+                piece(b, c, 2),
+                piece(c, d, 3),
+                piece(d, a, 4),
+                Polyline3D {
+                    points: vec![p(4.0, 1.5), c, p(2.0, 3.0)],
+                    faces: vec![5],
+                },
+            ];
+            let tol = Tolerance::default();
+            let (loops, open) = chain_fragments_into_loops(&pieces, &tol);
+            assert_eq!(loops.len(), 1, "{pose_name}: the square closes");
+            assert_eq!(
+                open.len(),
+                1,
+                "{pose_name}: the copy across the corner is left over"
+            );
+            let eps = (tol.distance() * 100.0).max(1e-4);
+            assert!(
+                open.iter()
+                    .all(|c| runs_along_loops(&c.points, &loops, eps)),
+                "{pose_name}: the leftover copy runs along the loop: {open:?}"
+            );
+            let gap = [p(1.0, 1.0), p(2.0, 1.5)];
+            assert!(
+                !runs_along_loops(&gap, &loops, eps),
+                "{pose_name}: a piece inside the square is not on its boundary"
+            );
         }
     }
 }

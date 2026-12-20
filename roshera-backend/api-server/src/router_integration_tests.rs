@@ -16745,3 +16745,140 @@ async fn the_finished_sketches_are_listed_with_what_was_built_from_them() {
     );
     assert_eq!(sketches[1]["sequence"], b["sequence"]);
 }
+
+/// A 40 x 40 x 20 plate bored through (r 5) along Z, its bore wall put on a
+/// surface the section cannot cut cleanly (the same cylinder, a two-point
+/// polyline revolved about the bore's axis), registered under a fresh UUID.
+/// Returns the UUID, the solid and the wall's face.
+async fn seed_plate_with_an_uncuttable_bore(state: &AppState) -> (Uuid, SolidId, u32) {
+    use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+    use geometry_engine::primitives::surface::{Cylinder, Surface, SurfaceOfRevolution};
+    let mut guard = state.model.write().await;
+    let model: &mut BRepModel = &mut guard;
+    let solid = |g: GeometryId| match g {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected solid, got {other:?}"),
+    };
+    let plate = solid(
+        TopologyBuilder::new(model)
+            .create_box_3d(40.0, 40.0, 20.0)
+            .expect("plate"),
+    );
+    let bore = solid(
+        TopologyBuilder::new(model)
+            .create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 5.0, 80.0)
+            .expect("bore"),
+    );
+    let part = boolean_operation(
+        model,
+        plate,
+        bore,
+        BooleanOp::Difference,
+        BooleanOptions::default(),
+    )
+    .expect("difference");
+    let walls: Vec<(u32, Cylinder)> = model
+        .faces
+        .iter()
+        .filter_map(|(id, f)| {
+            let c = model
+                .surfaces
+                .get(f.surface_id)?
+                .as_any()
+                .downcast_ref::<Cylinder>()?;
+            Some((id, c.clone()))
+        })
+        .collect();
+    assert_eq!(walls.len(), 1, "fixture: one bore wall");
+    let (wall, cyl) = walls[0].clone();
+    let foot = cyl.origin + cyl.ref_dir * cyl.radius;
+    let rev = SurfaceOfRevolution::new(
+        cyl.origin,
+        cyl.axis,
+        Box::new(
+            geometry_engine::primitives::curve::Polyline::new(vec![
+                foot - cyl.axis * 200.0,
+                foot + cyl.axis * 200.0,
+            ])
+            .expect("profile"),
+        ),
+        std::f64::consts::TAU,
+    )
+    .expect("revolution");
+    let (u, v) = rev
+        .closest_point(&foot, geometry_engine::math::Tolerance::default())
+        .expect("foot");
+    let flip = rev.normal_at(u, v).expect("normal").dot(&cyl.ref_dir) < 0.0;
+    let surface = model.surfaces.add(Box::new(rev));
+    if let Some(f) = model.faces.get_mut(wall) {
+        f.surface_id = surface;
+        if flip {
+            use geometry_engine::primitives::face::FaceOrientation;
+            f.orientation = match f.orientation {
+                FaceOrientation::Forward => FaceOrientation::Backward,
+                FaceOrientation::Backward => FaceOrientation::Forward,
+            };
+        }
+    }
+    drop(guard);
+    let uuid = Uuid::new_v4();
+    state.register_id_mapping(uuid, part);
+    (uuid, part, wall)
+}
+
+/// R3 G1b: a section the kernel cannot decide reaches the agent as the
+/// kernel's refusal (422 `unsupported`, the faces in `details.faces`). The
+/// preview route logged it and returned the other solids' caps, so the
+/// bored plate read as a plane that misses it.
+#[tokio::test]
+async fn section_preview_refuses_a_section_the_kernel_cannot_decide() {
+    let state = make_test_state().await;
+    let (uuid, _part, wall) = seed_plate_with_an_uncuttable_bore(&state).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/section/preview")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "plane_origin": [0.0, 0.0, 0.0],
+                "plane_normal": [1.0, 0.0, 0.0],
+                "solids": [uuid.to_string()],
+            })
+            .to_string(),
+        ))
+        .expect("static request must build");
+    let (status, body) = dispatch(&state, request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    let faces = body["details"]["faces"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the refusal names the faces: {body}"));
+    assert!(
+        faces.iter().any(|f| f.as_u64() == Some(u64::from(wall))),
+        "names the bore wall {wall}: {body}"
+    );
+}
+
+/// R3 G1b: the agent's section picture of the same part is the kernel's
+/// refusal too, not "solid not found" (`render_section` read every refusal
+/// as `None`).
+#[tokio::test]
+async fn part_section_refuses_a_section_the_kernel_cannot_decide() {
+    let state = make_test_state().await;
+    let (_uuid, part, wall) = seed_plate_with_an_uncuttable_bore(&state).await;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/agent/parts/{part}/section?px=0&py=0&pz=0&nx=1&ny=0&nz=0"
+        ))
+        .body(Body::empty())
+        .expect("static request must build");
+    let (status, body) = dispatch(&state, request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    let faces = body["details"]["faces"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the refusal names the faces: {body}"));
+    assert!(
+        faces.iter().any(|f| f.as_u64() == Some(u64::from(wall))),
+        "names the bore wall {wall}: {body}"
+    );
+}

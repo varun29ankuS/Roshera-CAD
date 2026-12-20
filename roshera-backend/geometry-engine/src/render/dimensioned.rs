@@ -570,33 +570,51 @@ impl SectionFrame {
 
 /// Render the cross-section of `solid` cut by the plane (origin, normal).
 /// Reuses the kernel's `section_solid_by_plane` (the cap triangulation is the
-/// source of truth) and draws it true-shape. Returns `None` if the plane
-/// misses the solid or the basis is degenerate.
+/// source of truth) and draws it true-shape.
+///
+/// Errors are the cut's own: `OperationError::SectionUndecided` (naming the
+/// faces) when the kernel cannot decide the section, `InvalidInput` for a
+/// missing solid or a zero normal, and `InvalidInput { parameter: "plane",
+/// .. }` when the plane misses the part (which the cut proves before it
+/// returns no caps). None of them is read as "nothing to draw".
 pub fn render_section(
     model: &BRepModel,
     solid_id: SolidId,
     plane_origin: Point3,
     plane_normal: Vector3,
     tolerance: crate::math::Tolerance,
-) -> Option<SectionFrame> {
+) -> Result<SectionFrame, crate::operations::OperationError> {
     use crate::operations::section::section_solid_by_plane;
+    use crate::operations::OperationError;
 
-    let caps =
-        section_solid_by_plane(model, solid_id, plane_origin, plane_normal, tolerance).ok()?;
+    let caps = section_solid_by_plane(model, solid_id, plane_origin, plane_normal, tolerance)?;
     if caps.is_empty() {
-        return None;
+        return Err(OperationError::InvalidInput {
+            parameter: "plane".to_string(),
+            expected: "a plane that cuts the part".to_string(),
+            received: "a plane that misses it".to_string(),
+        });
     }
+    let degenerate = |what: &str| OperationError::InternalError(format!("section basis: {what}"));
     let unit = model.document_unit();
     let ulabel = unit.label();
 
-    let dir = plane_normal.normalize().ok()?;
+    let dir = plane_normal
+        .normalize()
+        .map_err(|_| degenerate("zero normal"))?;
     let up_hint = if dir.z.abs() > 0.9 {
         Vector3::new(0.0, 1.0, 0.0)
     } else {
         Vector3::new(0.0, 0.0, 1.0)
     };
-    let right = up_hint.cross(&dir).normalize().ok()?;
-    let up = dir.cross(&right).normalize().ok()?;
+    let right = up_hint
+        .cross(&dir)
+        .normalize()
+        .map_err(|_| degenerate("right axis"))?;
+    let up = dir
+        .cross(&right)
+        .normalize()
+        .map_err(|_| degenerate("up axis"))?;
 
     // Project all cap vertices to (u, v); accumulate area in 3D.
     let mut u_min = f64::INFINITY;
@@ -720,7 +738,7 @@ pub fn render_section(
         1,
     );
 
-    Some(SectionFrame {
+    Ok(SectionFrame {
         width: w,
         height: h,
         pixels,
