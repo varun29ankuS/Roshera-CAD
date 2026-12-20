@@ -21,8 +21,8 @@ use crate::primitives::face::{Face, FaceId};
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::queries::raycast::ray_hit_face_t;
+use crate::queries::raycast::{FaceTrimCache, RayUndecided};
 use crate::queries::raycast_solid;
-use crate::tessellation::surface::LoopUvCache;
 
 use super::projection::{view_matrix_for_projection, ProjectionError};
 use super::types::{Polyline2d, ProjectionType};
@@ -71,7 +71,7 @@ pub(crate) fn ray_face_test_counter() -> u64 {
 /// (a candidate whose projection does not really cover the point) is harmless:
 /// the exact per-face ray test simply reports no hit. The drawing is byte-for-
 /// byte the same as the brute path; only the work is smaller.
-struct OcclusionGrid {
+struct OcclusionGrid<'m> {
     /// Into-scene unit view direction (occlusion ray direction).
     w: Vector3,
     /// Ray back-off distance and occlusion epsilon (mirrors [`occluded`]).
@@ -94,22 +94,22 @@ struct OcclusionGrid {
     /// bound is deeper than `m`, the whole face is behind `m` and is skipped.
     /// Indexed by `FaceId as usize`; `f64::NEG_INFINITY` = "never cull".
     near_depth: Vec<f64>,
-    /// Per-view cache of each probed face's trim-loop UV polygon (see
-    /// [`LoopUvCache`]) — a face is probed by [`OcclusionGrid::occluded`] once
+    /// Per-view cache of each probed face's trim membership (see
+    /// [`FaceTrimCache`]) — a face is probed by [`OcclusionGrid::occluded`] once
     /// per candidate sample point, and the polygon it rebuilds from scratch
     /// per probe is the dominant per-test cost (task: `drawing_perf` 11x
     /// regression root-cause). Scoped to this grid's lifetime, i.e. one view
     /// of one `&BRepModel` snapshot.
-    poly_cache: LoopUvCache,
+    poly_cache: FaceTrimCache<'m>,
     /// The face that hid the last occluded probe, tried first next time
     /// (`u32::MAX`: none yet). Shared by the threads classifying a view; a
     /// stale hint only changes which face is tried first.
     last_occluder: std::sync::atomic::AtomicU32,
 }
 
-impl OcclusionGrid {
+impl<'m> OcclusionGrid<'m> {
     fn build(
-        model: &BRepModel,
+        model: &'m BRepModel,
         solid_id: SolidId,
         vm: &Matrix4,
         w: Vector3,
@@ -189,7 +189,7 @@ impl OcclusionGrid {
                 cells: vec![all_faces.clone()],
                 all_faces,
                 near_depth,
-                poly_cache: LoopUvCache::new(),
+                poly_cache: FaceTrimCache::new(model),
                 last_occluder: std::sync::atomic::AtomicU32::new(u32::MAX),
             };
         }
@@ -236,7 +236,7 @@ impl OcclusionGrid {
             cells,
             all_faces,
             near_depth,
-            poly_cache: LoopUvCache::new(),
+            poly_cache: FaceTrimCache::new(model),
             last_occluder: std::sync::atomic::AtomicU32::new(u32::MAX),
         }
     }
@@ -267,7 +267,7 @@ impl OcclusionGrid {
     /// genuinely can't occlude, so the boolean is identical to brute force —
     /// critically, this keeps visible silhouette points (no early-out) cheap on
     /// coaxial parts, where every face projects onto the same region.
-    fn occluded(&self, model: &BRepModel, m: Point3, u: f64, v: f64) -> bool {
+    fn occluded(&self, m: Point3, u: f64, v: f64) -> Result<bool, RayUndecided> {
         let origin = m - self.w * self.back;
         let m_depth = m.x * self.w.x + m.y * self.w.y + m.z * self.w.z;
         let prof = HLR_PROFILE.with(|p| p.borrow().is_some());
@@ -301,9 +301,10 @@ impl OcclusionGrid {
             #[cfg(test)]
             RAY_FACE_TEST_COUNTER.with(|c| c.set(c.get() + 1));
             let t0 = prof.then(std::time::Instant::now);
-            let hit = ray_hit_face_t(model, fid, origin, self.w, &self.poly_cache);
+            let hit = ray_hit_face_t(&self.poly_cache, fid, origin, self.w, self.back - self.eps)?;
             if let Some(t0) = t0 {
                 let ns = t0.elapsed().as_nanos() as u64;
+                let model = self.poly_cache.model();
                 let kind = model
                     .faces
                     .get(fid)
@@ -322,11 +323,11 @@ impl OcclusionGrid {
                 if t < self.back - self.eps {
                     self.last_occluder
                         .store(fid, std::sync::atomic::Ordering::Relaxed);
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 }
 
@@ -775,23 +776,25 @@ fn occluded(
     w: Vector3,
     back: f64,
     eps: f64,
-) -> bool {
+) -> Result<bool, RayUndecided> {
     let origin = m - w * back;
-    match raycast_solid(model, solid_id, origin, w) {
+    Ok(match raycast_solid(model, solid_id, origin, w)? {
         Some(hit) => hit.distance < back - eps,
         None => false,
-    }
+    })
 }
 
 /// Is world point `p` hidden behind the solid in this view? Public so callers /
 /// tests can probe visibility of an arbitrary point directly (the crisp sound
 /// property: a point on the far face is hidden, one on the near face is not).
+/// [`RayUndecided`] when the occlusion ray meets a face whose surface the ray
+/// solver cannot intersect exactly.
 pub fn is_point_hidden(
     model: &BRepModel,
     solid_id: SolidId,
     projection: ProjectionType,
     p: Point3,
-) -> bool {
+) -> Result<bool, RayUndecided> {
     let w = view_direction(projection);
     let diag = solid_diagonal(model, solid_id);
     let back = 2.0 * diag + 10.0;
@@ -1156,24 +1159,35 @@ fn emit_param_silhouette(
 /// and synthesized silhouette curves so both go through IDENTICAL logic —
 /// the accelerator strategy and the `occlude = false` iso shortcut apply
 /// uniformly to every segment classified in a view, real or synthesized.
-struct ViewOcclusionCtx<'a> {
+struct ViewOcclusionCtx<'a, 'm> {
     model: &'a BRepModel,
     solid_id: SolidId,
     w: Vector3,
     back: f64,
     eps: f64,
     occlude: bool,
-    accel: &'a Option<OcclusionGrid>,
+    accel: &'a Option<OcclusionGrid<'m>>,
+    /// The first occlusion ray that could not be answered. Once set, the view
+    /// is refused ([`ProjectionError::OcclusionUndecided`]) when its walk
+    /// ends; the visibility returned meanwhile is never drawn.
+    undecided: std::sync::OnceLock<RayUndecided>,
 }
 
-impl ViewOcclusionCtx<'_> {
+impl ViewOcclusionCtx<'_, '_> {
     fn visible(&self, mid: Point3, mu: f64, mv: f64) -> bool {
         if !self.occlude {
-            true
-        } else if let Some(accel) = self.accel {
-            !accel.occluded(self.model, mid, mu, mv)
-        } else {
-            !occluded(self.model, self.solid_id, mid, self.w, self.back, self.eps)
+            return true;
+        }
+        let hidden = match self.accel {
+            Some(accel) => accel.occluded(mid, mu, mv),
+            None => occluded(self.model, self.solid_id, mid, self.w, self.back, self.eps),
+        };
+        match hidden {
+            Ok(hidden) => !hidden,
+            Err(undecided) => {
+                let _ = self.undecided.set(undecided);
+                true
+            }
         }
     }
 }
@@ -2086,6 +2100,7 @@ pub(crate) fn project_solid_edges_visibility_mode(
         eps,
         occlude,
         accel: &accel,
+        undecided: std::sync::OnceLock::new(),
     };
 
     let mut visited: HashSet<EdgeId> = HashSet::new();
@@ -2506,6 +2521,11 @@ pub(crate) fn project_solid_edges_visibility_mode(
         }
     }
 
+    // A segment whose occlusion ray could not be answered was classified
+    // provisionally; the view is refused rather than drawn with it.
+    if let Some(undecided) = occ_ctx.undecided.into_inner() {
+        return Err(ProjectionError::OcclusionUndecided(undecided));
+    }
     Ok(out)
 }
 
@@ -2719,11 +2739,13 @@ mod tests {
             .create_box_3d(20.0, 20.0, 20.0)
             .expect("box"));
         assert!(
-            !is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0)),
+            !is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0))
+                .expect("decided"),
             "near (+Y) face is visible"
         );
         assert!(
-            is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, -10.0, 0.0)),
+            is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, -10.0, 0.0))
+                .expect("decided"),
             "far (−Y) face is hidden"
         );
     }
@@ -2799,7 +2821,8 @@ mod tests {
         .expect("bore");
         // Far bore wall point: on the cylinder at +Y (y=+10), mid-thickness.
         assert!(
-            is_point_hidden(&m, part, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0)),
+            is_point_hidden(&m, part, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0))
+                .expect("decided"),
             "far bore wall is hidden behind the plate front"
         );
         // The near plate front face is visible.
@@ -2809,7 +2832,8 @@ mod tests {
                 part,
                 ProjectionType::Front,
                 Point3::new(20.0, 25.0, 0.0)
-            ),
+            )
+            .expect("decided"),
             "plate front face is visible"
         );
     }

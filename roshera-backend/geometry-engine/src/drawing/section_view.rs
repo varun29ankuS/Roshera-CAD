@@ -22,7 +22,7 @@ use crate::primitives::solid::SolidId;
 use crate::primitives::surface::Cylinder;
 use crate::primitives::topology_builder::BRepModel;
 use crate::queries::raycast::ray_hit_face_t;
-use crate::tessellation::surface::LoopUvCache;
+use crate::queries::raycast::{FaceTrimCache, RayUndecided};
 
 use super::centerlines::{dedup_centerlines, extend_segment, face_axial_extent, Centerline};
 use super::projection::DEFAULT_CURVE_SAMPLES;
@@ -53,7 +53,7 @@ type SectionKey = (SolidId, [u64; 3], [u64; 3]);
 struct SectionCache {
     /// Address of the model the scope was opened on.
     model: usize,
-    entries: HashMap<SectionKey, Option<Vec<SectionCap>>>,
+    entries: HashMap<SectionKey, Result<Vec<SectionCap>, crate::operations::OperationError>>,
     /// What each cut shows beyond the plane ([`back_of_plane_outline`]), in
     /// the plane's own frame: like the cut, it depends on the part and the
     /// plane only, and seeing it is a ray test per edge sample.
@@ -133,7 +133,7 @@ fn cut_caps(
     solid_id: SolidId,
     plane_origin: Point3,
     plane_normal: Vector3,
-) -> Option<Vec<SectionCap>> {
+) -> Result<Vec<SectionCap>, crate::operations::OperationError> {
     let key = section_key(solid_id, plane_origin, plane_normal);
     let here = model as *const BRepModel as usize;
     let hit = SECTION_CACHE.with(|c| {
@@ -153,8 +153,7 @@ fn cut_caps(
         plane_origin,
         plane_normal,
         Tolerance::default(),
-    )
-    .ok();
+    );
     SECTION_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut().filter(|cache| cache.model == here) {
             cache.entries.insert(key, caps.clone());
@@ -196,7 +195,12 @@ pub(crate) fn hatch_spacing(scale: f64) -> f64 {
 ///
 /// The view's 2D frame is the plane's in-plane basis `(u, v)` with `u =
 /// normal.perpendicular()`; world point `p` maps to `(p−origin)·u, (p−origin)·v`.
-/// Returns `Ok(None)` when the plane misses the solid (no material to section).
+/// Returns `Ok(None)` when the plane misses the solid (no material to section),
+/// and [`ProjectionError::OcclusionUndecided`] when what stands in front of an
+/// edge beyond the cut cannot be decided (a face on a surface the ray solver
+/// cannot intersect exactly): the view is refused, not drawn with that face
+/// transparent.
+#[allow(clippy::too_many_arguments)]
 pub fn section_view(
     model: &BRepModel,
     solid_id: SolidId,
@@ -206,6 +210,42 @@ pub fn section_view(
     name: &str,
     pos: [f64; 2],
     scale: f64,
+) -> Result<Option<ProjectedView>, super::projection::ProjectionError> {
+    let undecided = std::sync::OnceLock::new();
+    let cut_failed = std::sync::OnceLock::new();
+    let view = section_view_inner(
+        model,
+        solid_id,
+        part_id,
+        plane_origin,
+        plane_normal,
+        name,
+        pos,
+        scale,
+        &undecided,
+        &cut_failed,
+    );
+    if let Some(e) = cut_failed.into_inner() {
+        return Err(super::projection::ProjectionError::SectionCut(e));
+    }
+    match undecided.into_inner() {
+        Some(u) => Err(super::projection::ProjectionError::OcclusionUndecided(u)),
+        None => Ok(view),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section_view_inner(
+    model: &BRepModel,
+    solid_id: SolidId,
+    part_id: uuid::Uuid,
+    plane_origin: Point3,
+    plane_normal: Vector3,
+    name: &str,
+    pos: [f64; 2],
+    scale: f64,
+    undecided: &std::sync::OnceLock<RayUndecided>,
+    cut_failed: &std::sync::OnceLock<crate::operations::OperationError>,
 ) -> Option<ProjectedView> {
     // Each stage timed under the profile: part 109's sheet spent over twelve
     // minutes in here with no line printed.
@@ -220,7 +260,13 @@ pub fn section_view(
         }
         t_stage = std::time::Instant::now();
     };
-    let caps = cut_caps(model, solid_id, plane_origin, plane_normal)?;
+    let caps = match cut_caps(model, solid_id, plane_origin, plane_normal) {
+        Ok(caps) => caps,
+        Err(e) => {
+            let _ = cut_failed.set(e);
+            return None;
+        }
+    };
     stage("section_solid_by_plane");
     if caps.is_empty() {
         return None;
@@ -321,12 +367,18 @@ pub fn section_view(
         Some(lines) => lines,
         None => {
             let cut = CutIndex::new(&tris2d, &outline);
-            let lines = back_of_plane_outline(model, solid_id, plane_origin, n, u, v, &cut);
-            SECTION_CACHE.with(|c| {
-                if let Some(cache) = c.borrow_mut().as_mut().filter(|cache| cache.model == here) {
-                    cache.beyond.insert(key, lines.clone());
-                }
-            });
+            let lines =
+                back_of_plane_outline(model, solid_id, plane_origin, n, u, v, &cut, undecided);
+            // Lines classified while an occlusion ray went unanswered are
+            // never kept: the view is refused.
+            if undecided.get().is_none() {
+                SECTION_CACHE.with(|c| {
+                    if let Some(cache) = c.borrow_mut().as_mut().filter(|cache| cache.model == here)
+                    {
+                        cache.beyond.insert(key, lines.clone());
+                    }
+                });
+            }
             lines
         }
     };
@@ -610,13 +662,13 @@ impl<'a> CutIndex<'a> {
 /// trimmed-face ray test HLR uses ([`ray_hit_face_t`]), sharing one trim
 /// cache. Testing every face of the solid per sample made a section of a
 /// 125-face part take 12 s.
-struct Occluders {
+struct Occluders<'m> {
     faces: Vec<(FaceId, [f64; 3], [f64; 3])>,
-    cache: LoopUvCache,
+    cache: FaceTrimCache<'m>,
 }
 
-impl Occluders {
-    fn new(model: &BRepModel, solid_id: SolidId) -> Self {
+impl<'m> Occluders<'m> {
+    fn new(model: &'m BRepModel, solid_id: SolidId) -> Self {
         let mut faces = Vec::new();
         if let Some(solid) = model.solids.get(solid_id) {
             let mut shells = vec![solid.outer_shell];
@@ -649,20 +701,24 @@ impl Occluders {
         }
         Self {
             faces,
-            cache: LoopUvCache::new(),
+            cache: FaceTrimCache::new(model),
         }
     }
 
     /// Does a face of the solid cross the segment from `from`, along the unit
     /// `dir`, before `len - eps`?
-    fn hide(&self, model: &BRepModel, from: Point3, dir: Vector3, len: f64, eps: f64) -> bool {
+    fn hide(&self, from: Point3, dir: Vector3, len: f64, eps: f64) -> Result<bool, RayUndecided> {
         let to = from + dir * len;
         let lo = [from.x.min(to.x), from.y.min(to.y), from.z.min(to.z)];
         let hi = [from.x.max(to.x), from.y.max(to.y), from.z.max(to.z)];
-        self.faces.iter().any(|(f, flo, fhi)| {
-            (0..3).all(|k| flo[k] <= hi[k] && fhi[k] >= lo[k])
-                && ray_hit_face_t(model, *f, from, dir, &self.cache).is_some_and(|t| t < len - eps)
-        })
+        for (f, flo, fhi) in &self.faces {
+            if (0..3).all(|k| flo[k] <= hi[k] && fhi[k] >= lo[k])
+                && ray_hit_face_t(&self.cache, *f, from, dir, len - eps)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -736,6 +792,7 @@ fn back_of_plane_outline(
     u: Vector3,
     v: Vector3,
     cut: &CutIndex,
+    undecided: &std::sync::OnceLock<RayUndecided>,
 ) -> Vec<Polyline2d> {
     let Some(solid) = model.solids.get(solid_id) else {
         return Vec::new();
@@ -788,7 +845,14 @@ fn back_of_plane_outline(
             return false;
         }
         // From the plane in front of `p`, toward it: kept material between.
-        !occluders.hide(model, p - n * d, -n, -d, eps)
+        // An unanswerable ray is recorded (the view is then refused).
+        match occluders.hide(p - n * d, -n, -d, eps) {
+            Ok(hidden) => !hidden,
+            Err(e) => {
+                let _ = undecided.set(e);
+                true
+            }
+        }
     };
 
     let mut visited: HashSet<EdgeId> = HashSet::new();
@@ -1044,6 +1108,7 @@ mod back_of_plane_outline_tests {
                 [0.0, 0.0],
                 scale,
             )
+            .expect("hidden lines decided")
         };
         SECTION_CUTS.with(|c| c.set(0));
         {
@@ -1092,7 +1157,18 @@ mod back_of_plane_outline_tests {
         let u = v.cross(&n);
         // The plane misses the box: nothing is cut.
         let no_cut = CutIndex::new(&[], &[]);
-        let out = back_of_plane_outline(&m, sid, Point3::new(6.0, 0.0, 0.0), n, u, v, &no_cut);
+        let undecided = std::sync::OnceLock::new();
+        let out = back_of_plane_outline(
+            &m,
+            sid,
+            Point3::new(6.0, 0.0, 0.0),
+            n,
+            u,
+            v,
+            &no_cut,
+            &undecided,
+        );
+        assert!(undecided.get().is_none(), "planes are solved");
         assert!(
             !out.is_empty(),
             "a box entirely BEHIND the cutting plane must produce outline edges"
@@ -1113,7 +1189,18 @@ mod back_of_plane_outline_tests {
         let v = Vector3::new(0.0, 0.0, 1.0);
         let u = v.cross(&n);
         let no_cut = CutIndex::new(&[], &[]);
-        let out = back_of_plane_outline(&m, sid, Point3::new(-6.0, 0.0, 0.0), n, u, v, &no_cut);
+        let undecided = std::sync::OnceLock::new();
+        let out = back_of_plane_outline(
+            &m,
+            sid,
+            Point3::new(-6.0, 0.0, 0.0),
+            n,
+            u,
+            v,
+            &no_cut,
+            &undecided,
+        );
+        assert!(undecided.get().is_none(), "planes are solved");
         assert!(
             out.is_empty(),
             "a box entirely IN FRONT of the cutting plane must produce no \

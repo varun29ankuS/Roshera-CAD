@@ -6,9 +6,10 @@
 //! lit pixel is a real ray↔analytic-surface hit recoverable to `(face,
 //! world-xyz, normal)`, and a MISSING face produces no hit — the eye sees
 //! THROUGH the hole to whatever is behind, so defects reveal themselves instead
-//! of being masked.
+//! of being masked. A pixel whose ray meets a face the ray solver cannot
+//! intersect exactly is marked undecided, never drawn as a miss.
 
-use super::raycast::raycast_solid;
+use super::raycast::{raycast_solid_in, FaceTrimCache};
 use crate::math::{Point3, Vector3};
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
@@ -23,6 +24,13 @@ pub struct RaytraceFrame {
     pub face_id: Vec<u32>,
     pub depth: Vec<f64>,
     pub normal: Vec<[f64; 3]>,
+    /// Pixels whose ray could not be answered ([`super::raycast::RayUndecided`]:
+    /// a face on a surface the ray solver cannot intersect exactly). Such a
+    /// pixel is neither a hit nor a miss: `hit` is `false` there and it must
+    /// not be read as see-through.
+    pub undecided: Vec<bool>,
+    /// The faces that left pixels undecided, ascending, each once.
+    pub undecided_faces: Vec<u32>,
 }
 
 impl RaytraceFrame {
@@ -85,23 +93,37 @@ pub fn raytrace_ortho(
         face_id: vec![0; n],
         depth: vec![f64::INFINITY; n],
         normal: vec![[0.0; 3]; n],
+        undecided: vec![false; n],
+        undecided_faces: Vec::new(),
     };
 
+    // One trim cache for the frame: every ray asks the same faces.
+    let cache = FaceTrimCache::new(model);
     for py in 0..height {
         // image-plane v: top row (py=0) is +half_h, bottom is -half_h.
         let sv = 1.0 - (py as f64 + 0.5) / height as f64 * 2.0;
         for px in 0..width {
             let su = (px as f64 + 0.5) / width as f64 * 2.0 - 1.0;
             let origin = center + r * (su * half_w) + u * (sv * half_h) - d * back;
-            if let Some(hit) = raycast_solid(model, solid_id, origin, d) {
-                let i = py * width + px;
-                frame.hit[i] = true;
-                frame.face_id[i] = hit.face_id;
-                frame.depth[i] = hit.distance;
-                frame.normal[i] = [hit.normal.x, hit.normal.y, hit.normal.z];
+            let i = py * width + px;
+            match raycast_solid_in(&cache, solid_id, origin, d) {
+                Ok(Some(hit)) => {
+                    frame.hit[i] = true;
+                    frame.face_id[i] = hit.face_id;
+                    frame.depth[i] = hit.distance;
+                    frame.normal[i] = [hit.normal.x, hit.normal.y, hit.normal.z];
+                }
+                Ok(None) => {}
+                Err(undecided) => {
+                    frame.undecided[i] = true;
+                    if !frame.undecided_faces.contains(&undecided.face) {
+                        frame.undecided_faces.push(undecided.face);
+                    }
+                }
             }
         }
     }
+    frame.undecided_faces.sort_unstable();
     frame
 }
 

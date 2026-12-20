@@ -114,6 +114,7 @@ fn assert_center_point_recoverable(
     label: &str,
 ) {
     let hit = geometry_engine::queries::raycast_solid(m, s, origin, dir)
+        .unwrap_or_else(|e| panic!("{label}: {e}"))
         .unwrap_or_else(|| panic!("{label}: centre ray must hit"));
     assert!(
         point_on_face_surface(m, hit.face_id, hit.point),
@@ -231,13 +232,15 @@ fn every_box_face_reveals_itself_when_removed() {
             .create_box_3d(20.0, 20.0, 20.0)
             .expect("box"));
         let front = geometry_engine::queries::raycast_solid(&m, b, origin, dir)
+            .expect("planes are solved")
             .expect("face seen before removal")
             .face_id;
         let shell_id = m.solids.get(b).unwrap().outer_shell;
         if let Some(shell) = m.shells.get_mut(shell_id) {
             shell.faces.retain(|&f| f != front);
         }
-        let after = geometry_engine::queries::raycast_solid(&m, b, origin, dir);
+        let after =
+            geometry_engine::queries::raycast_solid(&m, b, origin, dir).expect("planes are solved");
         match after {
             None => {}
             Some(h) => assert_ne!(

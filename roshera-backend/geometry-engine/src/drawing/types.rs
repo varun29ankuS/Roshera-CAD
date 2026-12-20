@@ -1136,6 +1136,17 @@ impl ProjectionAngle {
     }
 }
 
+/// Why an owed SECTION A-A is not on the sheet ([`Drawing::section_refusal`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionRefusal {
+    /// The refusal as the kernel words it.
+    pub message: String,
+    /// The faces at the refusal: the face an occlusion ray could not be
+    /// intersected with, or the faces the plane's cut could not be decided
+    /// through. Empty when the refusal names none.
+    pub faces: Vec<u32>,
+}
+
 /// A drawing document — a collection of [`ProjectedView`]s on a single
 /// sheet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1218,6 +1229,17 @@ pub struct Drawing {
     /// `#[serde(default)]` keeps older serialized drawings parsing.
     #[serde(default)]
     pub section: Option<SectionSemantics>,
+    /// The automatic SECTION A-A the sheet should carry (the part has
+    /// internal features) but could not draw: the plane cut through the part
+    /// failed ([`super::projection::ProjectionError::SectionCut`]) or what
+    /// stands in front of an edge beyond the cut could not be decided
+    /// ([`super::projection::ProjectionError::OcclusionUndecided`]).
+    /// The sheet says so -- and its certificate reports the section omitted --
+    /// rather than dropping the view without a word. `None` when the section
+    /// drew or was never owed. `#[serde(default)]` keeps older drawings
+    /// parsing.
+    #[serde(default)]
+    pub section_refusal: Option<SectionRefusal>,
     /// The sheet's DETAIL views, each with its circle on its parent view.
     /// `#[serde(default)]` keeps older serialized drawings parsing.
     #[serde(default)]
@@ -1335,6 +1357,7 @@ impl Drawing {
             datum_symbols: Vec::new(),
             fcf_blocks: Vec::new(),
             section: None,
+            section_refusal: None,
             details: Vec::new(),
             document_unit: LengthUnit::default(),
             general_tolerance: GeneralTolerance::default(),

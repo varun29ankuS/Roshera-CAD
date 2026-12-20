@@ -176,6 +176,7 @@ fn the_section_builder_accepts_an_on_axis_plane_and_only_misses_off_axis() {
             [0.0, 0.0],
             1.0,
         )
+        .expect("hidden lines decided")
     };
 
     for (label, n) in [

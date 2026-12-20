@@ -498,6 +498,7 @@ fn a_section_through_a_weld_neck_draws_nothing_across_its_open_bore() {
         [0.0, 0.0],
         1.0,
     )
+    .expect("hidden lines decided")
     .expect("the plane cuts the flange");
     let r_bore = 107.1 / 2.0;
     // Strictly inside the open bore, half a millimetre clear of its walls and

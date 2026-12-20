@@ -32,6 +32,7 @@ fn printed_pitch(scale: f64) -> f64 {
         [0.0, 0.0],
         scale,
     )
+    .expect("hidden lines decided")
     .expect("the plane cuts the box");
     // Each hatch line is y = x + c in view space.
     let mut cs: Vec<f64> = view

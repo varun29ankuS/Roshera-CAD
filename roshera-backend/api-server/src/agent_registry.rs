@@ -2236,7 +2236,7 @@ fn raw_tools() -> Vec<ToolSpec> {
             Analysis,
             Stable,
             Curated,
-            "Measure two parts' spatial relationship from world AABBs: gap, overlap, center distance, unit direction a->b.",
+            "Measure two parts: true clearance (proven; exact|bounded|undecided), witness points, relation (touching|interfering), centre distance, direction a->b.",
             json!({
                 "type": "object",
                 "properties": {

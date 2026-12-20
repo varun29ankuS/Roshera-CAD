@@ -95,7 +95,8 @@ fn hlr_visible_plus_hidden_covers_the_wireframe() {
             b,
             ProjectionType::Isometric,
             Point3::new(12.0, 6.0, 6.0)
-        ),
+        )
+        .expect("planes are solved"),
         "the near (+X) face is visible in the standard iso (camera at (1,1,1))"
     );
     assert!(
@@ -104,7 +105,8 @@ fn hlr_visible_plus_hidden_covers_the_wireframe() {
             b,
             ProjectionType::Isometric,
             Point3::new(-12.0, -6.0, -6.0)
-        ),
+        )
+        .expect("planes are solved"),
         "the far (−X) face is hidden in the standard iso (camera at (1,1,1))"
     );
 }
@@ -325,13 +327,13 @@ fn edges_seen_along_their_own_face_plane_are_visible() {
         ("flange bottom rim", near(40.0, -10.0, 0.0)),
     ] {
         assert!(
-            !is_point_hidden(&m, part, ProjectionType::Front, p),
+            !is_point_hidden(&m, part, ProjectionType::Front, p).expect("decided"),
             "{what} at {p:?} is in plain sight"
         );
     }
     // And the far half of the flange rim is behind the part.
     let far = Point3::new(-31.0, -(40.0f64 * 40.0 - 31.0 * 31.0).sqrt(), 12.0);
-    assert!(is_point_hidden(&m, part, ProjectionType::Front, far));
+    assert!(is_point_hidden(&m, part, ProjectionType::Front, far).expect("decided"));
 
     // What the sheet draws: a visible line along the flange top (view y = 12)
     // either side of the hub, and along the hub top (view y = 32).

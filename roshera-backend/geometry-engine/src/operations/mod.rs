@@ -266,6 +266,18 @@ pub enum OperationError {
     /// should construct this directly via
     /// `OperationError::BlendFailed(Box::new(failure))`.
     BlendFailed(Box<diagnostics::BlendFailure>),
+
+    /// A plane section the kernel cannot decide: a face the plane cannot be
+    /// intersected with, or cut pieces that do not close into loops. The
+    /// faces are named so the caller reports the section as not drawn,
+    /// rather than drawing what closed or nothing (which reads as "the plane
+    /// misses the part").
+    SectionUndecided {
+        /// The faces whose cut could not be decided.
+        faces: Vec<crate::primitives::face::FaceId>,
+        /// What could not be decided, in the kernel's words.
+        reason: String,
+    },
 }
 
 impl From<crate::math::MathError> for OperationError {
@@ -312,6 +324,9 @@ impl std::fmt::Display for OperationError {
             ),
             OperationError::CoplanarFaces(msg) => write!(f, "Coplanar faces: {}", msg),
             OperationError::BlendFailed(failure) => write!(f, "Blend failed: {}", failure),
+            OperationError::SectionUndecided { faces, reason } => {
+                write!(f, "Section undecided at faces {:?}: {}", faces, reason)
+            }
         }
     }
 }

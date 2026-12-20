@@ -139,14 +139,21 @@ struct IndexedFace<'m> {
 impl<'m> BoundaryIndex<'m> {
     /// Index the faces and boundary edges of `shells`.
     pub fn over_shells(model: &'m BRepModel, shells: &[ShellId]) -> Self {
+        let face_ids: Vec<FaceId> = shells
+            .iter()
+            .filter_map(|&shell_id| model.shells.get(shell_id))
+            .flat_map(|shell| shell.faces.iter().copied())
+            .collect();
+        Self::over_faces(model, &face_ids)
+    }
+
+    /// Index the given faces and their boundary edges (in the order given).
+    pub fn over_faces(model: &'m BRepModel, face_ids: &[FaceId]) -> Self {
         let mut faces = Vec::new();
         let mut edges = Vec::new();
         let mut seen_edges = std::collections::HashSet::new();
-        for &shell_id in shells {
-            let Some(shell) = model.shells.get(shell_id) else {
-                continue;
-            };
-            for &face_id in &shell.faces {
+        {
+            for &face_id in face_ids {
                 let Some(face) = model.faces.get(face_id) else {
                     continue;
                 };
@@ -186,9 +193,32 @@ impl<'m> BoundaryIndex<'m> {
         Some(Self::over_shells(model, &shells))
     }
 
+    /// The prepared trim membership of an indexed face (built when the index
+    /// was), so callers asking more of the face need not build it again.
+    pub(crate) fn membership(&self, face: FaceId) -> Option<&FaceMembership<'m>> {
+        self.faces
+            .iter()
+            .find(|f| f.id == face)
+            .map(|f| &f.membership)
+    }
+
     /// The closest boundary point to `p`, with the feature it lies on.
     /// `None` when no face or edge of the index yields a point.
     pub fn nearest(&self, p: Point3) -> Option<NearestBoundary> {
+        self.nearest_with(p, false)
+    }
+
+    /// [`Self::nearest`] with each face's foot judged on or off the face by
+    /// its trim exactly ([`FaceMembership::contains_exact`]) rather than by
+    /// the 20-chord loop polygons: a foot just inside a curved trim (between
+    /// a chord and its arc) is a face point, one just outside it is not. A
+    /// distance query needs this: through the chords a point beside a disc's
+    /// rim measured to the rim edge, or to a face point off the material.
+    pub fn nearest_exact(&self, p: Point3) -> Option<NearestBoundary> {
+        self.nearest_with(p, true)
+    }
+
+    fn nearest_with(&self, p: Point3, exact: bool) -> Option<NearestBoundary> {
         let model = self.model;
         let mut best: Option<NearestBoundary> = None;
 
@@ -216,7 +246,12 @@ impl<'m> BoundaryIndex<'m> {
                 }
                 continue;
             }
-            if !face.membership.contains(u, v) {
+            let on_face = if exact {
+                face.membership.contains_exact(u, v)
+            } else {
+                face.membership.contains(u, v)
+            };
+            if !on_face {
                 continue;
             }
             let sp = match face.surface.point_at(u, v) {

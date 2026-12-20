@@ -93,6 +93,18 @@ pub enum ProjectionError {
         overflow_x_mm: f64,
         overflow_y_mm: f64,
     },
+    /// Hidden lines could not be decided: an occlusion ray met a face whose
+    /// surface the ray solver cannot intersect exactly. The view is refused
+    /// rather than drawn with that face transparent (wrong hidden lines, no
+    /// warning).
+    #[error("hidden lines undecided: {0}")]
+    OcclusionUndecided(#[from] crate::queries::raycast::RayUndecided),
+    /// A section view's plane cut through the part failed (the kernel could
+    /// not intersect a face with the plane, or the cut pieces do not close:
+    /// `OperationError::SectionUndecided`, naming the faces): the section is
+    /// refused, not read as "the plane misses the part".
+    #[error("section cut failed: {0}")]
+    SectionCut(crate::operations::OperationError),
 }
 
 /// How many samples to draw along a non-linear curve segment. The

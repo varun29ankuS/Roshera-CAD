@@ -120,6 +120,7 @@ fn the_hub_flange_junction_takes_a_fillet() {
         let origin = Point3::new(c_rad * c, c_rad * s, c_z);
         let toward = Vector3::new(-c, -s, -1.0);
         let hit = geometry_engine::queries::raycast::raycast_solid(&m, part, origin, toward)
+            .unwrap_or_else(|e| panic!("at {deg}°: {e}"))
             .unwrap_or_else(|| panic!("at {deg}°: the ray misses the fillet"));
         assert!(
             (hit.distance - r).abs() < 1e-6,

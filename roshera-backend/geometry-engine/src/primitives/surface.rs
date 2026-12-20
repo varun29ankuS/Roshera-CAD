@@ -4020,6 +4020,30 @@ impl Torus {
     }
 }
 
+/// The turn `a + k·2π` of an angle `a ∈ [0, 2π)` lying in `[lo, hi]` (with
+/// 1e-9 rad to spare), `a` itself when it does or when no turn does and it
+/// is the nearest; otherwise the turn nearest the interval.
+fn turn_nearest_limits(a: f64, lo: f64, hi: f64) -> f64 {
+    const SLACK: f64 = 1e-9;
+    let gap = |x: f64| {
+        if x < lo - SLACK {
+            lo - x
+        } else if x > hi + SLACK {
+            x - hi
+        } else {
+            0.0
+        }
+    };
+    let mut best = a;
+    for k in [-1.0, 1.0] {
+        let x = a + k * consts::TWO_PI;
+        if gap(x) < gap(best) {
+            best = x;
+        }
+    }
+    best
+}
+
 impl Surface for Torus {
     fn surface_type(&self) -> SurfaceType {
         SurfaceType::Torus
@@ -4207,22 +4231,25 @@ impl Surface for Torus {
             0.0
         };
 
-        // Normalize angles. u is always normalized to [0, 2π). v is normally
-        // normalized to [0, 2π) too — but a TRIMMED patch whose v-domain dips
-        // below 0 (a blend that straddles the outer-equator seam v=0, e.g. a
+        // Normalize angles to [0, 2π) -- except on a TRIMMED patch, where each
+        // angle is the turn of it that lies in (or nearest) the patch's own
+        // limits. A blend that straddles the outer-equator seam v = 0 (a
         // cone-rim fillet whose lateral contact sits just below the equator)
-        // must keep the raw signed v ∈ (−π, π]; clamping it to 2π−|v| would put
-        // the point on the far side of the periodic seam, off the patch, and the
-        // boundary projection would weld it at the wrong meridian. All untrimmed
-        // tori and positive-domain patches are unchanged.
+        // keeps its signed v; and a point ON a patch's v = 0 rim whose v comes
+        // out a rounding below 0 stays at v = 0, not 2π − 1e-16: read at 2π, the
+        // rim of a quarter-tube fillet (v ∈ [0, π/2], not closed in v, so never
+        // unwrapped) spiked across the whole turn in its trim polygon, and rays
+        // crossed the tube's far side through the face: 207 of 1728 parity
+        // points wrong round a cylinder with its top rim rounded, turned
+        // (`queries::raycast` tests). Untrimmed tori are unchanged.
         let u = if u < 0.0 { u + consts::TWO_PI } else { u };
-        let v_straddles_seam = self.param_limits.map(|l| l[2] < 0.0).unwrap_or(false);
-        let v = if v_straddles_seam {
-            v
-        } else if v < 0.0 {
-            v + consts::TWO_PI
-        } else {
-            v
+        let v = if v < 0.0 { v + consts::TWO_PI } else { v };
+        let (u, v) = match self.param_limits {
+            Some(l) => (
+                turn_nearest_limits(u, l[0], l[1]),
+                turn_nearest_limits(v, l[2], l[3]),
+            ),
+            None => (u, v),
         };
 
         Ok((u, v))

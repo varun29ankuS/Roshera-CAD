@@ -286,20 +286,23 @@ impl BRepModel {
 
     /// Compute a [`DistanceReport`] between two parts.
     ///
-    /// Surfaces four distance/relationship measures so an LLM can
-    /// answer clearance / mating / interference questions in one
-    /// round-trip:
-    /// - `center_to_center` — cheap and stable, falls back to zero
-    ///   for coincident parts.
-    /// - `surface_to_surface` — conservative AABB-gap lower bound on
-    ///   the true closest-face distance (zero when bboxes overlap;
-    ///   otherwise `sqrt(Σ max(0, gap_axis)²)`).
-    /// - `bbox_overlap` — fast collision indicator.
-    /// - `direction` — unit vector from `a`'s center to `b`'s center,
-    ///   `None` when coincident (within 1e-12).
+    /// Surfaces the distance/relationship measures an LLM needs to answer
+    /// clearance / mating / interference questions in one round-trip:
+    /// - `surface_to_surface` / `upper_bound` / `distance_exactness` — the
+    ///   true minimum distance between the parts' material
+    ///   ([`crate::queries::distance::solid_distance`]): proven lower bound,
+    ///   realized upper bound (with its two witness points), and whether
+    ///   they meet (`exact`), bracket it (`bounded`) or only the upper bound
+    ///   holds (`undecided`);
+    /// - `relation` — separated / touching / interfering, with a witness
+    ///   point inside both when interfering;
+    /// - `center_to_center` and `direction` — bbox centres, cheap and
+    ///   stable;
+    /// - `bbox_overlap` and `bbox_gap` — tessellated-box hints, not
+    ///   distances.
     ///
     /// Returns `None` when either solid id is unknown or either solid
-    /// has no reachable vertices.
+    /// has no boundary to measure from.
     pub fn part_distance(&self, a: SolidId, b: SolidId) -> Option<DistanceReport> {
         let bb_a = self.solid_world_bbox(a)?;
         let bb_b = self.solid_world_bbox(b)?;
@@ -328,7 +331,14 @@ impl BRepModel {
         let gz = (bb_a.min.z - bb_b.max.z)
             .max(bb_b.min.z - bb_a.max.z)
             .max(0.0);
-        let surface_to_surface = (gx * gx + gy * gy + gz * gz).sqrt();
+        let bbox_gap = (gx * gx + gy * gy + gz * gz).sqrt();
+        let measured = crate::queries::distance::solid_distance(self, a, b).ok()?;
+        let surface_to_surface = match measured.exactness {
+            crate::queries::distance::DistanceExactness::Exact => measured.distance,
+            crate::queries::distance::DistanceExactness::Bounded => measured.lower_bound,
+            crate::queries::distance::DistanceExactness::Undecided => 0.0,
+        };
+        let arr = |p: crate::math::Point3| [p.x, p.y, p.z];
 
         // Direction unit vector. Numerical floor of 1e-12 — anything
         // below that we treat as coincident and surface `None` so
@@ -343,6 +353,13 @@ impl BRepModel {
         Some(DistanceReport {
             center_to_center,
             surface_to_surface,
+            upper_bound: measured.distance,
+            distance_exactness: measured.exactness,
+            relation: measured.relation,
+            witness_a: Some(arr(measured.witness_a)),
+            witness_b: Some(arr(measured.witness_b)),
+            interference_witness: measured.interference_witness.map(arr),
+            bbox_gap,
             bbox_overlap,
             direction,
         })

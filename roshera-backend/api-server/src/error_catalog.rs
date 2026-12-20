@@ -2058,6 +2058,7 @@ impl IntoResponse for ApiError {
 /// | `DisjointDifference` | `boolean_disjoint` | 400 |
 /// | `InvalidGeometry`, `InvalidInput`, `InvalidRadius`, `OpenProfile`, `IncompatibleProfiles`, `InvalidPattern`, `FeatureTooSmall` | `invalid_parameter` | 400 |
 /// | `NotImplemented`, `CoplanarFaces` | `unsupported` (the case in `details.unsupported`) | 422 |
+/// | `SectionUndecided` | `unsupported` (the reason in `details.unsupported`, the faces in `details.faces`) | 422 |
 /// | `InvalidBRep`, `TopologyError`, `SelfIntersection`, `EmptyResult` | `result_invalid` (the check in `details.check`) | 422 |
 /// | `NumericalError`, `InternalError`, `IntersectionFailed` | `kernel_error` | 500 |
 ///
@@ -2109,6 +2110,23 @@ impl From<geometry_engine::operations::OperationError> for ApiError {
                             .to_string(),
                     )
                     .with_details(details(serde_json::json!({ "unsupported": case })))
+            }
+            OperationError::SectionUndecided {
+                ref faces,
+                ref reason,
+            } => {
+                let faces = faces.clone();
+                let reason = reason.clone();
+                Self::new(ErrorCode::Unsupported, format!("unsupported: {message}"))
+                    .with_hint(
+                        "The kernel cannot decide this section through the named faces -- a \
+                         refusal, not a crash and not an empty cut. Choose another plane or \
+                         rebuild the named faces rather than retrying."
+                            .to_string(),
+                    )
+                    .with_details(details(
+                        serde_json::json!({ "unsupported": reason, "faces": faces }),
+                    ))
             }
             OperationError::InvalidBRep(_)
             | OperationError::TopologyError(_)
@@ -2164,6 +2182,7 @@ fn kernel_variant_name(err: &geometry_engine::operations::OperationError) -> &'s
         OperationError::InvalidInput { .. } => "InvalidInput",
         OperationError::CoplanarFaces(_) => "CoplanarFaces",
         OperationError::BlendFailed(_) => "BlendFailed",
+        OperationError::SectionUndecided { .. } => "SectionUndecided",
     }
 }
 
@@ -2836,6 +2855,14 @@ mod tests {
             ),
             (
                 OperationError::CoplanarFaces("faces 3 and 9".into()),
+                ErrorCode::Unsupported,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                OperationError::SectionUndecided {
+                    faces: vec![11],
+                    reason: "the cut pieces do not close".into(),
+                },
                 ErrorCode::Unsupported,
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),

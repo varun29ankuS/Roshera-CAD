@@ -1772,6 +1772,7 @@ fn render_drawing_demo() {
         [148.0, 105.0],
         1.0,
     )
+    .expect("hidden lines decided")
     .expect("section view of housing");
     let mut sdwg = Drawing::new("Section Demo", SheetSize::A4);
     sdwg.add_view(sv);

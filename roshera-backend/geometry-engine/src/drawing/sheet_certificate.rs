@@ -249,6 +249,11 @@ pub enum ReasonCode {
     FeatureChanged,
     /// The section plane no longer cuts what the sheet shows it cutting.
     SectionChanged,
+    /// The section the part's internal features owe the sheet could not be
+    /// drawn: the plane cut through the part failed, or what stands in front
+    /// of an edge beyond the cut was undecided ([`LiveCheck::detail`] says
+    /// which).
+    SectionUndecided,
     /// The sheet's unit is not the document's.
     UnitMismatch,
     /// A feature control frame the model no longer carries as inked.
@@ -293,6 +298,7 @@ impl ReasonCode {
             ReasonCode::StationMoved => "station_moved",
             ReasonCode::FeatureChanged => "feature_changed",
             ReasonCode::SectionChanged => "section_changed",
+            ReasonCode::SectionUndecided => "section_undecided",
             ReasonCode::UnitMismatch => "unit_mismatch",
             ReasonCode::StaleFrame => "stale_frame",
             ReasonCode::StaleDatum => "stale_datum",
@@ -1831,6 +1837,27 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             live,
         });
         section_cuts = ct;
+    } else if let Some(refusal) = &drawing.section_refusal {
+        // The section the part owes the sheet, not drawn: the sheet omits a
+        // view of the model's internal features, and says why.
+        facts.push(SheetFact {
+            kind: SheetFactKind::Section,
+            owner_view: None,
+            label: "SECTION A-A (not drawn)".to_string(),
+            value: None,
+            unit: String::new(),
+            pid: None,
+            face_ids: refusal.faces.clone(),
+            datum: None,
+            tolerance: None,
+            live: LiveCheck {
+                code: Some(ReasonCode::SectionUndecided),
+                measured: None,
+                deviation: None,
+                verdict: SheetVerdict::Omitted,
+                detail: Some(refusal.message.clone()),
+            },
+        });
     }
 
     // ── Edits whose dimension is gone ─────────────────────────────────────────
@@ -2744,6 +2771,308 @@ mod tests {
             .expect("Ø20 fact");
         assert!(dia.pid.is_none(), "PID-less feature has no PID");
         assert_eq!(dia.live.verdict, SheetVerdict::Unprovenanced);
+    }
+
+    /// A section the part owes the sheet but that cannot be decided (an
+    /// occlusion ray behind the cut meets a face no ray solver reads -- here
+    /// the walls parallel to the cut put on a surface of revolution of a
+    /// polyline profile)
+    /// is not dropped without a word: the sheet records the refusal
+    /// (`section_refusal`, naming the face) and its certificate reports the
+    /// section OMITTED with code `section_undecided`, unrotated and turned.
+    #[test]
+    fn an_undecided_section_is_reported_not_dropped() {
+        use crate::drawing::dimensioning::standard_drawing_auto;
+        use crate::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+        use crate::primitives::surface::{Plane, Surface, SurfaceOfRevolution};
+        let turned = crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned),
+        ] {
+            let mut m = BRepModel::new();
+            let plate = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(40.0, 40.0, 20.0)
+                .expect("plate"));
+            let bore = sid(TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 5.0, 80.0)
+                .expect("bore"));
+            let part = boolean_operation(
+                &mut m,
+                plate,
+                bore,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("difference");
+            crate::operations::transform::transform_solid(
+                &mut m,
+                part,
+                pose,
+                crate::operations::transform::TransformOptions::default(),
+            )
+            .expect("pose");
+            // Drawn as the drawing route draws: squared to the part's frame.
+            let _ = crate::drawing::frame_for_drawing(&mut m, part);
+            let mut drawing = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
+            assert!(
+                drawing.section.is_some(),
+                "{pose_name}: fixture: the bored plate is sectioned"
+            );
+            // The plate's side walls parallel to the cut, put on a surface no
+            // ray solver reads: each the same plane, as a two-point polyline
+            // square to an axis along the wall's normal, revolved about it (a
+            // disc covering the wall). The cut does not reach them; the rays
+            // from the cut to the edges behind it do.
+            let sec = drawing.section.clone().expect("section");
+            let cut_n = Vector3::new(sec.normal[0], sec.normal[1], sec.normal[2]);
+            let walls: Vec<(u32, crate::primitives::surface::Plane)> = m
+                .faces
+                .iter()
+                .filter_map(|(id, f)| {
+                    let p = m
+                        .surfaces
+                        .get(f.surface_id)?
+                        .as_any()
+                        .downcast_ref::<Plane>()?;
+                    (p.normal.dot(&cut_n).abs() > 0.999).then(|| (id, p.clone()))
+                })
+                .collect();
+            assert_eq!(
+                walls.len(),
+                2,
+                "{pose_name}: fixture: two walls parallel to the cut"
+            );
+            let mut swapped = Vec::new();
+            for (wall, plane) in walls {
+                let radial = plane.normal.perpendicular().normalize().expect("unit");
+                let rev = SurfaceOfRevolution::new(
+                    plane.origin,
+                    plane.normal,
+                    Box::new(
+                        crate::primitives::curve::Polyline::new(vec![
+                            plane.origin,
+                            plane.origin + radial * 500.0,
+                        ])
+                        .expect("profile"),
+                    ),
+                    std::f64::consts::TAU,
+                )
+                .expect("revolution");
+                let probe = plane.origin + radial * 3.0;
+                let (u, v) = rev
+                    .closest_point(&probe, crate::math::Tolerance::default())
+                    .expect("foot");
+                let flip = rev.normal_at(u, v).expect("n").dot(&plane.normal) < 0.0;
+                let new_surface = m.surfaces.add(Box::new(rev));
+                if let Some(f) = m.faces.get_mut(wall) {
+                    f.surface_id = new_surface;
+                    if flip {
+                        f.orientation = match f.orientation {
+                            crate::primitives::face::FaceOrientation::Forward => {
+                                crate::primitives::face::FaceOrientation::Backward
+                            }
+                            crate::primitives::face::FaceOrientation::Backward => {
+                                crate::primitives::face::FaceOrientation::Forward
+                            }
+                        };
+                    }
+                }
+                swapped.push(wall);
+            }
+            // Re-attach the section on the changed model.
+            if let Some(sec) = drawing.section.take() {
+                if sec.section_view_idx < drawing.views.len() {
+                    drawing.views.remove(sec.section_view_idx);
+                }
+            }
+            let dims = crate::drawing::arcs::drafting_dimensions(&m, part);
+            crate::drawing::dimensioning::attach_section_view(
+                &m,
+                part,
+                &mut drawing,
+                &dims,
+                None,
+                None,
+            );
+            assert!(
+                drawing.section.is_none(),
+                "{pose_name}: an undecided section is not drawn"
+            );
+            let refusal = drawing
+                .section_refusal
+                .clone()
+                .expect("the sheet records the refusal");
+            assert!(
+                refusal.faces.iter().any(|f| swapped.contains(f)),
+                "{pose_name}: names a changed wall: {refusal:?}"
+            );
+            println!("{pose_name}: {}", refusal.message);
+            let cert = certify_drawing(&m, &drawing);
+            let fact = cert
+                .facts
+                .iter()
+                .find(|f| f.kind == SheetFactKind::Section)
+                .expect("the certificate reports the section");
+            assert_eq!(fact.live.verdict, SheetVerdict::Omitted, "{pose_name}");
+            assert_eq!(
+                fact.live.code,
+                Some(ReasonCode::SectionUndecided),
+                "{pose_name}"
+            );
+        }
+    }
+
+    /// R2.3: the cut itself undecidable. The bore wall the section passes
+    /// through put on a surface the section cannot cut cleanly (the same
+    /// cylinder, a two-point polyline revolved about the bore's axis): the
+    /// cut's pieces do not close, and the section used to come back with no
+    /// caps, so the sheet dropped SECTION A-A without a word. The sheet now
+    /// records the refusal naming the wall, and the certificate reports the
+    /// section OMITTED, `section_undecided`; unrotated and turned.
+    #[test]
+    fn a_section_through_a_wall_it_cannot_cut_is_reported_not_dropped() {
+        use crate::drawing::dimensioning::standard_drawing_auto;
+        use crate::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+        use crate::primitives::surface::{Cylinder, Surface, SurfaceOfRevolution};
+        let turned = crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned),
+        ] {
+            let mut m = BRepModel::new();
+            let plate = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(40.0, 40.0, 20.0)
+                .expect("plate"));
+            let bore = sid(TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 5.0, 80.0)
+                .expect("bore"));
+            let part = boolean_operation(
+                &mut m,
+                plate,
+                bore,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("difference");
+            crate::operations::transform::transform_solid(
+                &mut m,
+                part,
+                pose,
+                crate::operations::transform::TransformOptions::default(),
+            )
+            .expect("pose");
+            let _ = crate::drawing::frame_for_drawing(&mut m, part);
+            let mut drawing = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
+            assert!(
+                drawing.section.is_some(),
+                "{pose_name}: fixture: the bored plate is sectioned"
+            );
+            let walls: Vec<(u32, Cylinder)> = m
+                .faces
+                .iter()
+                .filter_map(|(id, f)| {
+                    let c = m
+                        .surfaces
+                        .get(f.surface_id)?
+                        .as_any()
+                        .downcast_ref::<Cylinder>()?;
+                    Some((id, c.clone()))
+                })
+                .collect();
+            assert_eq!(walls.len(), 1, "{pose_name}: fixture: one bore wall");
+            let mut swapped = Vec::new();
+            for (wall, cyl) in walls {
+                let foot = cyl.origin + cyl.ref_dir * cyl.radius;
+                let rev = SurfaceOfRevolution::new(
+                    cyl.origin,
+                    cyl.axis,
+                    Box::new(
+                        crate::primitives::curve::Polyline::new(vec![
+                            foot - cyl.axis * 200.0,
+                            foot + cyl.axis * 200.0,
+                        ])
+                        .expect("profile"),
+                    ),
+                    std::f64::consts::TAU,
+                )
+                .expect("revolution");
+                let (u, v) = rev
+                    .closest_point(&foot, crate::math::Tolerance::default())
+                    .expect("foot");
+                let flip = rev.normal_at(u, v).expect("n").dot(&cyl.ref_dir) < 0.0;
+                let new_surface = m.surfaces.add(Box::new(rev));
+                if let Some(f) = m.faces.get_mut(wall) {
+                    f.surface_id = new_surface;
+                    if flip {
+                        f.orientation = match f.orientation {
+                            crate::primitives::face::FaceOrientation::Forward => {
+                                crate::primitives::face::FaceOrientation::Backward
+                            }
+                            crate::primitives::face::FaceOrientation::Backward => {
+                                crate::primitives::face::FaceOrientation::Forward
+                            }
+                        };
+                    }
+                }
+                swapped.push(wall);
+            }
+            if let Some(sec) = drawing.section.take() {
+                if sec.section_view_idx < drawing.views.len() {
+                    drawing.views.remove(sec.section_view_idx);
+                }
+            }
+            let dims = crate::drawing::arcs::drafting_dimensions(&m, part);
+            crate::drawing::dimensioning::attach_section_view(
+                &m,
+                part,
+                &mut drawing,
+                &dims,
+                None,
+                None,
+            );
+            assert!(
+                drawing.section.is_none(),
+                "{pose_name}: an undecided cut is not drawn"
+            );
+            let refusal = drawing
+                .section_refusal
+                .clone()
+                .expect("the sheet records the refusal, not a silent drop");
+            println!("{pose_name}: {}", refusal.message);
+            assert!(
+                refusal.faces.contains(&swapped[0]),
+                "{pose_name}: names the bore wall {}: {refusal:?}",
+                swapped[0]
+            );
+            let cert = certify_drawing(&m, &drawing);
+            let fact = cert
+                .facts
+                .iter()
+                .find(|f| f.kind == SheetFactKind::Section)
+                .expect("the certificate reports the section");
+            assert_eq!(fact.live.verdict, SheetVerdict::Omitted, "{pose_name}");
+            assert_eq!(
+                fact.live.code,
+                Some(ReasonCode::SectionUndecided),
+                "{pose_name}"
+            );
+            assert!(
+                swapped.iter().all(|w| fact.face_ids.contains(w)),
+                "{pose_name}: the fact names the wall: {:?}",
+                fact.face_ids
+            );
+        }
     }
 
     /// SLICE 3: a sheet's SECTION certifies its cut-through list, and a bore

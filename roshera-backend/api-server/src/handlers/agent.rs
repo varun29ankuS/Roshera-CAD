@@ -291,8 +291,12 @@ pub async fn part_oriented_bbox(
         .ok_or_else(|| ApiError::solid_not_found(id))
 }
 
-/// `GET /api/agent/parts/distance/{a}/{b}` — bbox-center, AABB-gap,
-/// overlap, and direction unit vector between two parts.
+/// `GET /api/agent/parts/distance/{a}/{b}` — the true minimum distance
+/// between two parts (`surface_to_surface`: proven lower bound, equal to the
+/// distance when `distance_exactness` is `exact`; `upper_bound` with its two
+/// witness points), their relation (separated / touching / interfering), the
+/// bbox-centre distance and direction, and the old tessellated-box hints
+/// (`bbox_overlap`, `bbox_gap`).
 pub async fn part_distance(
     State(_state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -3466,7 +3470,17 @@ pub async fn ray_query(
     if model.solids.get(sid).is_none() {
         return Err(ApiError::solid_not_found(id));
     }
-    let hits: Vec<RayHitWire> = raycast_all(&model, sid, origin, direction)
+    // A face whose surface the ray solver cannot intersect exactly makes the
+    // answer undecided: refused (422), never served as "no hit there".
+    let hits = raycast_all(&model, sid, origin, direction).map_err(|e| {
+        ApiError::new(ErrorCode::Unsupported, e.to_string()).with_details(serde_json::json!({
+            "unsupported": "ray_undecided",
+            "face_id": e.face,
+            "surface": e.surface,
+            "reason": e.reason,
+        }))
+    })?;
+    let hits: Vec<RayHitWire> = hits
         .into_iter()
         .map(|h| RayHitWire {
             face_id: h.face_id,

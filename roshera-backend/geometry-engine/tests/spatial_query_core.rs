@@ -274,6 +274,7 @@ fn region_slab_selects_near_face_not_far_face() {
         Point3::new(0.0, 0.0, 40.0),
         Vector3::new(0.0, 0.0, -1.0),
     )
+    .expect("planes are solved")
     .expect("hit top")
     .face_id;
     let bottom = geometry_engine::queries::raycast_solid(
@@ -282,6 +283,7 @@ fn region_slab_selects_near_face_not_far_face() {
         Point3::new(0.0, 0.0, -40.0),
         Vector3::new(0.0, 0.0, 1.0),
     )
+    .expect("planes are solved")
     .expect("hit bottom")
     .face_id;
 

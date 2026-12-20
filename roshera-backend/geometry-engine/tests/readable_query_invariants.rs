@@ -145,6 +145,12 @@ fn overlapping_boxes_report_overlap_and_zero_gap() {
     }
 }
 
+/// Holds for these boxes because each part's bbox centre lies in its own
+/// material (convex parts): the clearance is at most the centre distance.
+/// It is NOT a general law of the true clearance -- a pin of radius 5 in a
+/// bore of radius 6 has coincident centres and a clearance of 1
+/// (`surface_distance_is_the_true_clearance_not_a_box_gap`) -- which the old
+/// box-gap `surface_to_surface` satisfied only by not being the clearance.
 #[test]
 fn surface_distance_never_exceeds_center_distance() {
     for dx in [0.0, 1.0, 3.0, 7.0, 20.0] {
@@ -160,6 +166,91 @@ fn surface_distance_never_exceeds_center_distance() {
             d.center_to_center
         );
     }
+}
+
+// =====================================================================
+// part_distance reports the true clearance, not a box gap (S1 2026-12-20).
+// =====================================================================
+
+fn make_sphere(model: &mut BRepModel, c: Point3, r: f64) -> SolidId {
+    match TopologyBuilder::new(model)
+        .create_sphere_3d(c, r)
+        .expect("sphere")
+    {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected solid, got {other:?}"),
+    }
+}
+
+fn make_cylinder(model: &mut BRepModel, base: Point3, r: f64, h: f64) -> SolidId {
+    match TopologyBuilder::new(model)
+        .create_cylinder_3d(base, Vector3::Z, r, h)
+        .expect("cylinder")
+    {
+        GeometryId::Solid(id) => id,
+        other => panic!("expected solid, got {other:?}"),
+    }
+}
+
+fn turned() -> Matrix4 {
+    Matrix4::rotation_axis(
+        Point3::new(5.0, 5.0, 5.0),
+        Vector3::new(0.3, -0.7, 0.5),
+        0.83,
+    )
+    .expect("turn")
+}
+
+/// `surface_to_surface` is read by agents as the clearance. It was the gap
+/// between the parts' boxes: for two unit spheres on a diagonal 1.414
+/// against a true 2.243, and for a pin of radius 5 in a bore of radius 6
+/// zero (the boxes overlap; the centres coincide) against a true 1. It is
+/// now the proven clearance -- equal to the distance when exact, a lower
+/// bound close under it otherwise -- unrotated and turned.
+#[test]
+fn surface_distance_is_the_true_clearance_not_a_box_gap() {
+    let mut fails = Vec::new();
+    for (pose_name, pose) in [("unrotated", Matrix4::IDENTITY), ("turned", turned())] {
+        // Two unit spheres, centres (0,0,0) and (3,3,0).
+        let mut model = BRepModel::new();
+        let a = make_sphere(&mut model, Point3::ZERO, 1.0);
+        let b = make_sphere(&mut model, Point3::new(3.0, 3.0, 0.0), 1.0);
+        for id in [a, b] {
+            transform_solid(&mut model, id, pose, TransformOptions::default()).expect("pose");
+        }
+        let truth = 18.0f64.sqrt() - 2.0;
+        let d = model.part_distance(a, b).expect("dist");
+        if (d.surface_to_surface - truth).abs() > 1e-6 {
+            fails.push(format!(
+                "spheres, {pose_name}: surface_to_surface {} != {truth}",
+                d.surface_to_surface
+            ));
+        }
+        // A pin r 5 through a bore r 6 in a 20 x 20 x 10 block.
+        let mut model = BRepModel::new();
+        let block = make_box(&mut model, 20.0, 20.0, 10.0);
+        let bore = make_cylinder(&mut model, Point3::new(0.0, 0.0, -8.0), 6.0, 16.0);
+        let holed = geometry_engine::operations::boolean::boolean_operation(
+            &mut model,
+            block,
+            bore,
+            geometry_engine::operations::boolean::BooleanOp::Difference,
+            geometry_engine::operations::boolean::BooleanOptions::default(),
+        )
+        .expect("bore");
+        let pin = make_cylinder(&mut model, Point3::new(0.0, 0.0, -15.0), 5.0, 30.0);
+        for id in [holed, pin] {
+            transform_solid(&mut model, id, pose, TransformOptions::default()).expect("pose");
+        }
+        let d = model.part_distance(holed, pin).expect("dist");
+        if !(d.surface_to_surface >= 0.9 && d.surface_to_surface <= 1.0 + 1e-6) {
+            fails.push(format!(
+                "pin in bore, {pose_name}: surface_to_surface {} not the clearance 1",
+                d.surface_to_surface
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
 // =====================================================================

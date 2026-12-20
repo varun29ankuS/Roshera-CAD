@@ -485,15 +485,52 @@ pub struct DistanceReport {
     /// parts resolve. The cheapest and most stable measure; falls
     /// back to zero for coincident parts.
     pub center_to_center: f64,
-    /// Conservative axis-aligned bbox gap — zero when the bboxes
-    /// overlap, otherwise the Euclidean distance between the bboxes
-    /// computed as `sqrt(Σ max(0, gap_axis)²)`. This is a lower bound
-    /// on the true surface-to-surface distance: real surfaces inside
-    /// the bboxes can only be at least this far apart, never closer.
-    /// Slice 6 ships this in lieu of true closest-face distance,
-    /// which requires the trimmed-NURBS surface intersection
-    /// machinery to stabilize (queued for a follow-up slice).
+    /// A PROVEN lower bound on the true minimum distance between the two
+    /// parts' material (zero when they touch or interfere), equal to the
+    /// distance itself when `distance_exactness` is `exact` -- the clearance.
+    /// When `bounded` the clearance lies in `[surface_to_surface,
+    /// upper_bound]`; when `undecided` this is zero and only `upper_bound`
+    /// is known.
+    ///
+    /// MEANING CHANGED 2026-12-20 (S1): this used to be the gap between the
+    /// parts' axis-aligned boxes, documented as a lower bound but read by
+    /// agents as the clearance -- wrong by far for two spheres on a diagonal
+    /// or a pin in a bore, and not even a bound (the boxes came from the
+    /// tessellation, inside the curved surfaces). That old value is now
+    /// [`Self::bbox_gap`].
     pub surface_to_surface: f64,
+    /// The least distance found between the parts: the distance between the
+    /// two real boundary points [`Self::witness_a`] and [`Self::witness_b`]
+    /// (zero when they touch or interfere) -- always an upper bound on the
+    /// true distance, equal to it when exact.
+    #[serde(default)]
+    pub upper_bound: f64,
+    /// How far the distance is proven: `exact` (`surface_to_surface` and
+    /// `upper_bound` agree within 1e-9 of the parts' size), `bounded` (both
+    /// proven, the gap not closed) or `undecided` (a face pair had no
+    /// provable bound: only `upper_bound` holds).
+    #[serde(default = "default_exactness")]
+    pub distance_exactness: crate::queries::distance::DistanceExactness,
+    /// `separated` (proven apart: `surface_to_surface` > 0), `touching`
+    /// (the boundaries meet, no shared material found), `interfering` (a
+    /// point of one part lies strictly inside the other, or one encloses the
+    /// other) or `undecided` (not proven apart, no shared material found).
+    #[serde(default = "default_relation")]
+    pub relation: crate::queries::distance::PartRelation,
+    /// The point of part `a` the distance is measured from.
+    #[serde(default)]
+    pub witness_a: Option<[f64; 3]>,
+    /// The point of part `b` the distance is measured to.
+    #[serde(default)]
+    pub witness_b: Option<[f64; 3]>,
+    /// For interfering parts, a point inside both.
+    #[serde(default)]
+    pub interference_witness: Option<[f64; 3]>,
+    /// The gap between the parts' tessellated axis-aligned boxes (the value
+    /// `surface_to_surface` carried before 2026-12-20): a cheap proximity
+    /// hint, NOT a distance and not a bound.
+    #[serde(default)]
+    pub bbox_gap: f64,
     /// World-space AABB overlap on every axis. `true` indicates the
     /// parts may interfere; `false` is a fast, conservative rejection.
     pub bbox_overlap: bool,
@@ -502,6 +539,14 @@ pub struct DistanceReport {
     /// `1e-12` numerical floor) — agents asked to direct motion
     /// should branch on this case rather than dividing by zero.
     pub direction: Option<[f64; 3]>,
+}
+
+fn default_exactness() -> crate::queries::distance::DistanceExactness {
+    crate::queries::distance::DistanceExactness::Undecided
+}
+
+fn default_relation() -> crate::queries::distance::PartRelation {
+    crate::queries::distance::PartRelation::Undecided
 }
 
 /// Agent-facing datum summary for `BRepModel::list_datums`.
@@ -776,6 +821,13 @@ mod tests {
         let report = DistanceReport {
             center_to_center: 12.5,
             surface_to_surface: 8.0,
+            upper_bound: 8.0,
+            distance_exactness: crate::queries::distance::DistanceExactness::Exact,
+            relation: crate::queries::distance::PartRelation::Separated,
+            witness_a: Some([1.0, 0.0, 0.0]),
+            witness_b: Some([9.0, 0.0, 0.0]),
+            interference_witness: None,
+            bbox_gap: 8.0,
             bbox_overlap: false,
             direction: Some([1.0, 0.0, 0.0]),
         };
@@ -784,6 +836,22 @@ mod tests {
         assert!(json.contains("\"surface_to_surface\":8.0"));
         assert!(json.contains("\"bbox_overlap\":false"));
         assert!(json.contains("\"direction\":[1.0,0.0,0.0]"));
+        assert!(json.contains("\"distance_exactness\":\"exact\""));
+        assert!(json.contains("\"relation\":\"separated\""));
+        assert!(json.contains("\"upper_bound\":8.0"));
+    }
+
+    /// A report serialized before the exact-distance fields existed still
+    /// parses: the new fields default (exactness `undecided`, so the old
+    /// box-gap value is never read back as a proven distance).
+    #[test]
+    fn distance_report_from_before_the_exact_fields_parses() {
+        let old = r#"{"center_to_center":3.0,"surface_to_surface":1.0,"bbox_overlap":false,"direction":[1.0,0.0,0.0]}"#;
+        let report: DistanceReport = serde_json::from_str(old).expect("parse");
+        assert_eq!(
+            report.distance_exactness,
+            crate::queries::distance::DistanceExactness::Undecided
+        );
     }
 
     #[test]
@@ -791,6 +859,13 @@ mod tests {
         let report = DistanceReport {
             center_to_center: 0.0,
             surface_to_surface: 0.0,
+            upper_bound: 0.0,
+            distance_exactness: crate::queries::distance::DistanceExactness::Exact,
+            relation: crate::queries::distance::PartRelation::Interfering,
+            witness_a: None,
+            witness_b: None,
+            interference_witness: Some([0.0, 0.0, 0.0]),
+            bbox_gap: 0.0,
             bbox_overlap: true,
             direction: None,
         };

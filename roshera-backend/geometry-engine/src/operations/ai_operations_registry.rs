@@ -1679,6 +1679,7 @@ impl OperationError {
             OperationError::BlendFailed(_) => "blend_failed",
             OperationError::EmptyResult => "empty_result",
             OperationError::DisjointDifference => "disjoint_difference",
+            OperationError::SectionUndecided { .. } => "section_undecided",
         }
     }
 

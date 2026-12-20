@@ -7,6 +7,7 @@
 pub mod bvh;
 pub mod cd;
 pub mod change;
+pub mod distance;
 pub mod erosion;
 pub mod faceting;
 pub mod features;
@@ -25,6 +26,9 @@ pub mod relational;
 pub mod select;
 pub mod trim;
 
+pub use distance::{
+    solid_distance, DistanceExactness, PartRelation, SolidDistance, SolidDistanceError,
+};
 pub use fidelity::{
     box_fidelity, cylinder_fidelity, loft_fidelity, revolve_fidelity, FidelityQuantity,
     FidelityReport, DEFAULT_FIDELITY_TOLERANCE,

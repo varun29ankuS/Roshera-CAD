@@ -143,8 +143,8 @@ export function registerInspectTools(server: ToolHost) {
 
   server.tool(
     "part_distance",
-    "MEASURE two parts from their world AABBs: gap (clearance), overlap " +
-      "(penetration), centre distance, unit direction a→b. For clearance/nudge decisions.",
+    "MEASURE two parts: true clearance (proven; exact|bounded|undecided), witness " +
+      "points, relation (touching|interfering), centre distance, direction a→b.",
     {
       part_a: z.number().int().describe(PART_ID_DOC),
       part_b: z.number().int().describe(PART_ID_DOC),

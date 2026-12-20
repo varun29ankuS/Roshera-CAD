@@ -5,6 +5,9 @@
 //! `classify_point` against cone primitives, judged by a closed-form inside
 //! test written from the primitive's own parameters (apex, axis, radii,
 //! height) and witnessed a second way by ray parity over `raycast_solid`.
+//! Both must place every grid point: the parity once dropped crossings of a
+//! cap just inside its rim (the trim test read the rim as 20 chords; 31
+//! points over the four shapes and two poses).
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
@@ -36,7 +39,7 @@ fn parity_inside(m: &BRepModel, id: u32, p: Point3) -> Option<bool> {
     let mut origin = p;
     let mut hits = 0;
     for _ in 0..64 {
-        match raycast_solid(m, id, origin, dir) {
+        match raycast_solid(m, id, origin, dir).expect("cones are solved") {
             Some(h) => {
                 hits += 1;
                 origin = h.point;
@@ -93,6 +96,9 @@ fn tally(bottom: f64, top: f64, h: f64, pose: Matrix4) -> (usize, usize, usize, 
                 }
                 if r != Some(truth) {
                     wrong_r += 1;
+                    if samples.len() < 12 {
+                        samples.push(format!("q {q:?} truth {truth} ray parity {r:?}"));
+                    }
                 }
             }
         }
@@ -119,7 +125,7 @@ fn cone_primitives_classify_by_closed_form_and_ray_parity() {
             for s in samples {
                 report.push(format!("    {s}"));
             }
-            bad |= wc > 0;
+            bad |= wc > 0 || wr > 0;
         }
     }
     println!("{}", report.join("\n"));

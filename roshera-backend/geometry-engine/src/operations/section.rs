@@ -40,8 +40,11 @@
 //!
 //! 3. Chain trimmed polyline fragments end-to-end with a spatial hash
 //!    keyed on quantized endpoints. The plane-solid intersection of a
-//!    manifold solid is by construction a set of closed loops — open
-//!    chains are dropped with a tracing warn (partial caps still ship).
+//!    manifold solid is by construction a set of closed loops — a chain
+//!    that does not close, like a face the plane cannot be intersected
+//!    with, leaves the section undecided: the call returns
+//!    `OperationError::SectionUndecided` naming the faces, never the caps
+//!    that did close.
 //! 4. Project each closed loop to 2D in the cutting plane's tangent
 //!    basis using [`crate::tessellation::adaptive::compute_plane_axes`].
 //! 5. Classify outer loops vs holes by signed-area sign and pairwise
@@ -105,10 +108,12 @@ pub struct SectionCap {
 /// `Err(OperationError::InvalidInput { … })` when `plane_normal` is
 /// degenerate (zero-length).
 ///
-/// Failures inside the per-face intersection or chaining steps are
-/// logged via `tracing::warn` and the partial cap set is returned;
-/// section preview is a non-mutating display operation and degrading
-/// gracefully beats failing the whole call.
+/// Returns `Err(OperationError::SectionUndecided { faces, .. })` when the
+/// section cannot be decided: the plane cannot be intersected with a face, or
+/// the cut pieces do not close into loops (an open chain). The faces at the
+/// failure are named. Neither case is returned as fewer caps or none: a
+/// partial or empty cap set reads as "this is the section" or "the plane
+/// misses the part", and a drawing would print it as such.
 pub fn section_solid_by_plane(
     model: &BRepModel,
     solid_id: SolidId,
@@ -159,7 +164,10 @@ pub fn section_solid_by_plane(
         for face_id in &shell.faces {
             let before = fragments.len();
             let t_face = std::time::Instant::now();
-            collect_face_fragments(model, *face_id, plane_origin, normal, &mut fragments);
+            collect_face_fragments(model, *face_id, plane_origin, normal, &mut fragments)?;
+            for piece in &mut fragments[before..] {
+                piece.faces = vec![*face_id];
+            }
             if prof {
                 let kind = model
                     .faces
@@ -211,8 +219,30 @@ pub fn section_solid_by_plane(
         return Ok(Vec::new());
     }
 
-    // Chain fragments into closed 3D loops.
-    let raw_loops = chain_fragments_into_loops(&fragments, &tolerance);
+    // Chain fragments into closed 3D loops. A chain that does not close is
+    // a section the kernel cannot decide: refuse it, naming the faces at
+    // its ends, rather than drop it and hand back what did close.
+    let (raw_loops, open) = chain_fragments_into_loops(&fragments, &tolerance);
+    if let Some(first) = open.first() {
+        let mut faces: Vec<FaceId> = open.iter().flat_map(|c| c.faces.clone()).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        return Err(OperationError::SectionUndecided {
+            faces,
+            reason: format!(
+                "{} cut chain(s) do not close; the first runs from ({:.6}, {:.6}, {:.6}) \
+                 to ({:.6}, {:.6}, {:.6}), {:.3e} apart",
+                open.len(),
+                first.head.x,
+                first.head.y,
+                first.head.z,
+                first.tail.x,
+                first.tail.y,
+                first.tail.z,
+                (first.tail - first.head).magnitude()
+            ),
+        });
+    }
     let sec_trace = std::env::var("ROSHERA_SEC_TRACE").is_ok();
     let n_raw = raw_loops.len();
     // Dense marching-square output produces ~1000 collinear samples per
@@ -299,6 +329,11 @@ pub fn section_solid_by_plane(
 #[derive(Debug, Clone)]
 struct Polyline3D {
     points: Vec<Point3>,
+    /// The faces this piece was cut from: one when a face's cut emits it,
+    /// more when pieces on one line from several faces are merged. Set by
+    /// [`section_solid_by_plane`] after each face's cut, so an open chain
+    /// can name the faces at its ends.
+    faces: Vec<FaceId>,
 }
 
 /// Intersect the infinite 2D line `o + t·d` with segment `a→b`; return the line
@@ -455,6 +490,7 @@ fn plane_face_fragments(
             );
             out.push(Polyline3D {
                 points: vec![pa, pb],
+                faces: Vec::new(),
             });
         }
         i += 2;
@@ -569,14 +605,14 @@ fn collect_face_fragments(
     plane_origin: Point3,
     plane_normal: Vector3,
     out: &mut Vec<Polyline3D>,
-) {
+) -> OperationResult<()> {
     let face = match model.faces.get(face_id) {
         Some(f) => f,
-        None => return,
+        None => return Ok(()),
     };
     let surface = match model.surfaces.get(face.surface_id) {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
 
     // SECTION #83: planar faces use the exact Plane×Plane line-clip (robust
@@ -584,7 +620,7 @@ fn collect_face_fragments(
     // through to the marching-square path below.
     if let Some(plane) = surface.as_any().downcast_ref::<Plane>() {
         plane_face_fragments(model, face, plane, plane_origin, plane_normal, out);
-        return;
+        return Ok(());
     }
 
     // Real face UV extent comes from lifting the loop's 3D edges back
@@ -621,20 +657,23 @@ fn collect_face_fragments(
     };
 
     let t_intersect = std::time::Instant::now();
-    let curves = match intersect_surface_plane(surface, plane_origin, plane_normal, &config) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                "section: intersect_surface_plane failed on face {}: {:?}",
-                face_id,
-                e
-            );
-            return;
-        }
-    };
+    // A face the plane cannot be intersected with leaves the section
+    // undecided: its pieces would be missing from the loops.
+    let curves =
+        intersect_surface_plane(surface, plane_origin, plane_normal, &config).map_err(|e| {
+            OperationError::SectionUndecided {
+                faces: vec![face_id],
+                reason: format!(
+                    "the plane cannot be intersected with face {} ({:?}): {:?}",
+                    face_id,
+                    surface.surface_type(),
+                    e
+                ),
+            }
+        })?;
 
     if curves.is_empty() {
-        return;
+        return Ok(());
     }
 
     // SEC.4: dispatch on the face's ACTUAL parameter domain, not on surface
@@ -689,10 +728,19 @@ fn collect_face_fragments(
     let intersect_ms = t_intersect.elapsed().as_secs_f64() * 1e3;
     let t_trim = std::time::Instant::now();
     let samples: usize = curves.iter().map(|c| c.points.len()).sum();
+    // A sphere face bounded by circles (a ball end, a dome) has loops that
+    // collapse to lines of constant `v` in `(u, v)`, so its domain reads as
+    // "rectangular" and the box trim kept the whole great circle: the arc
+    // came back as a stray piece of the sphere's other half and the section
+    // never closed. Its exact membership (the circle trims, through
+    // `point_inside_face_uv_cached`) decides it instead.
+    let sphere = surface.as_any().is::<crate::primitives::surface::Sphere>();
     let trim = if tier2_parametric {
         FaceTrim::Winding
     } else if analytic_trimmed {
         FaceTrim::EvenOdd
+    } else if sphere {
+        FaceTrim::Membership
     } else {
         FaceTrim::UvBox
     };
@@ -712,6 +760,7 @@ fn collect_face_fragments(
             curves.len()
         );
     }
+    Ok(())
 }
 
 /// How a face's section curves are clipped to the face.
@@ -723,6 +772,12 @@ enum FaceTrim {
     EvenOdd,
     /// Analytic faces whose UV domain is its box.
     UvBox,
+    /// Sphere faces: the face's exact membership alone. Unlike
+    /// [`FaceTrim::Winding`], a sample on the parameter box's edge is not
+    /// taken as inside: a sphere's `v` limits are its poles, not edges of
+    /// the face, and a ball end's cut kept a stray piece across the far pole
+    /// that closed no loop.
+    Membership,
 }
 
 /// Clip every curve the plane cuts one face in to that face. The face's trim
@@ -739,7 +794,7 @@ fn trim_face_curves(
     out: &mut Vec<Polyline3D>,
 ) {
     match trim {
-        FaceTrim::Winding => {
+        FaceTrim::Winding | FaceTrim::Membership => {
             let loop_cache = LoopUvCache::new();
             for curve in curves {
                 trim_curve_to_face(
@@ -751,6 +806,7 @@ fn trim_face_curves(
                     v_min,
                     v_max,
                     &loop_cache,
+                    trim == FaceTrim::Winding,
                     out,
                 );
             }
@@ -837,6 +893,7 @@ fn trim_curve_to_uv_bbox(
             if current.len() >= 2 {
                 out.push(Polyline3D {
                     points: std::mem::take(&mut current),
+                    faces: Vec::new(),
                 });
             } else {
                 current.clear();
@@ -847,7 +904,10 @@ fn trim_curve_to_uv_bbox(
     }
 
     if current.len() >= 2 {
-        out.push(Polyline3D { points: current });
+        out.push(Polyline3D {
+            points: current,
+            faces: Vec::new(),
+        });
     }
 }
 
@@ -1150,6 +1210,7 @@ fn trim_curve_to_trimmed_analytic_face(
             if current.len() >= 2 {
                 out.push(Polyline3D {
                     points: std::mem::take(&mut current),
+                    faces: Vec::new(),
                 });
             } else {
                 current.clear();
@@ -1160,7 +1221,10 @@ fn trim_curve_to_trimmed_analytic_face(
     }
 
     if current.len() >= 2 {
-        out.push(Polyline3D { points: current });
+        out.push(Polyline3D {
+            points: current,
+            faces: Vec::new(),
+        });
     }
 }
 
@@ -1197,6 +1261,7 @@ fn trim_curve_to_face(
     v_min: f64,
     v_max: f64,
     loop_cache: &LoopUvCache,
+    domain_edge_is_inside: bool,
     out: &mut Vec<Polyline3D>,
 ) {
     // Boundary tolerance for the parameter-domain rectangle. Relative to the
@@ -1233,7 +1298,7 @@ fn trim_curve_to_face(
     // its fifteen curves. Same winding test, same answer.
     let member = |u: f64, v: f64| -> bool {
         in_bbox(u, v)
-            && (on_domain_boundary(u, v)
+            && ((domain_edge_is_inside && on_domain_boundary(u, v))
                 || point_inside_face_uv_cached(u, v, face, model, loop_cache))
     };
     let inside_face = |p: &ParametricIntersectionPoint| -> bool { member(p.u, p.v) };
@@ -1284,6 +1349,7 @@ fn trim_curve_to_face(
             if current.len() >= 2 {
                 out.push(Polyline3D {
                     points: std::mem::take(&mut current),
+                    faces: Vec::new(),
                 });
             } else {
                 current.clear();
@@ -1294,7 +1360,10 @@ fn trim_curve_to_face(
     }
 
     if current.len() >= 2 {
-        out.push(Polyline3D { points: current });
+        out.push(Polyline3D {
+            points: current,
+            faces: Vec::new(),
+        });
     }
 }
 
@@ -1384,8 +1453,8 @@ fn fragment_as_line(frag: &Polyline3D, eps: f64) -> Option<(Vector3, Vector3)> {
 fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D> {
     use std::collections::HashMap;
     let q = |x: f64| (x / eps).round() as i64;
-    let mut groups: HashMap<(i64, i64, i64, i64, i64, i64), (Vector3, Vector3, Vec<(f64, f64)>)> =
-        HashMap::new();
+    type Group = (Vector3, Vector3, Vec<(f64, f64)>, Vec<FaceId>);
+    let mut groups: HashMap<(i64, i64, i64, i64, i64, i64), Group> = HashMap::new();
     let mut out: Vec<Polyline3D> = Vec::new();
     for f in frags {
         if let Some((foot, dir)) = fragment_as_line(&f, eps) {
@@ -1402,13 +1471,18 @@ fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D
                 q(dir.y),
                 q(dir.z),
             );
-            let e = groups.entry(key).or_insert_with(|| (foot, dir, Vec::new()));
+            let e = groups
+                .entry(key)
+                .or_insert_with(|| (foot, dir, Vec::new(), Vec::new()));
             e.2.push((ta.min(tb), ta.max(tb)));
+            e.3.extend_from_slice(&f.faces);
         } else {
             out.push(f);
         }
     }
-    for (_, (foot, dir, mut spans)) in groups {
+    for (_, (foot, dir, mut spans, mut faces)) in groups {
+        faces.sort_unstable();
+        faces.dedup();
         spans.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut cur: Option<(f64, f64)> = None;
         for (lo, hi) in spans {
@@ -1428,6 +1502,7 @@ fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D
                                 foot.z + dir.z * c1,
                             ),
                         ],
+                        faces: faces.clone(),
                     });
                     cur = Some((lo, hi));
                 }
@@ -1448,13 +1523,28 @@ fn merge_collinear_fragments(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polyline3D
                         foot.z + dir.z * c1,
                     ),
                 ],
+                faces,
             });
         }
     }
     out
 }
 
-fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -> Vec<Vec<Point3>> {
+/// A cut chain that did not close: its ends and the faces it was cut from.
+#[derive(Debug, Clone)]
+struct OpenChain {
+    head: Point3,
+    tail: Point3,
+    faces: Vec<FaceId>,
+}
+
+/// Chain the cut pieces into closed loops. The chains that do not close are
+/// returned beside the loops, not dropped: the caller decides the section
+/// cannot be decided.
+fn chain_fragments_into_loops(
+    fragments: &[Polyline3D],
+    tolerance: &Tolerance,
+) -> (Vec<Vec<Point3>>, Vec<OpenChain>) {
     let weld_eps = tolerance.distance().max(1e-9);
     let mut frags: Vec<Polyline3D> = fragments
         .iter()
@@ -1462,7 +1552,7 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
         .cloned()
         .collect();
     if frags.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // Dedup fragments by endpoint pair. The marching-square seed grid
@@ -1482,6 +1572,7 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
 
     let mut used = vec![false; frags.len()];
     let mut loops: Vec<Vec<Point3>> = Vec::new();
+    let mut open: Vec<OpenChain> = Vec::new();
 
     for start in 0..frags.len() {
         if used[start] {
@@ -1489,6 +1580,7 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
         }
         used[start] = true;
         let mut chain: Vec<Point3> = frags[start].points.clone();
+        let mut chain_faces: Vec<FaceId> = frags[start].faces.clone();
 
         // Self-closed fragment (math layer emitted a complete circle as
         // one polyline): emit immediately rather than trying to grow it
@@ -1549,6 +1641,11 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
             match found {
                 Some((i, reverse)) => {
                     used[i] = true;
+                    for face in &frags[i].faces {
+                        if !chain_faces.contains(face) {
+                            chain_faces.push(*face);
+                        }
+                    }
                     let mut pts = frags[i].points.clone();
                     if reverse {
                         pts.reverse();
@@ -1557,11 +1654,12 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
                     chain.extend(pts.into_iter().skip(1));
                 }
                 None => {
-                    // Open chain — diagnostic, not fatal.
-                    tracing::warn!(
-                        "section: fragment chain did not close (head=({:.3},{:.3},{:.3}) tail=({:.3},{:.3},{:.3}), {} points)",
-                        head.x, head.y, head.z, tail.x, tail.y, tail.z, chain.len()
-                    );
+                    // Open chain: the section is not decided here.
+                    open.push(OpenChain {
+                        head,
+                        tail,
+                        faces: std::mem::take(&mut chain_faces),
+                    });
                     chain.clear();
                     break;
                 }
@@ -1573,7 +1671,7 @@ fn chain_fragments_into_loops(fragments: &[Polyline3D], tolerance: &Tolerance) -
         }
     }
 
-    loops
+    (loops, open)
 }
 
 /// Iterative Ramer–Douglas–Peucker simplification on a closed 3D loop.
@@ -1683,7 +1781,7 @@ fn dedup_fragments_by_endpoints(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polylin
             Some(p) => *p,
             None => continue,
         };
-        let dup = kept.iter().any(|k| {
+        let dup = kept.iter_mut().find(|k| {
             let kf = match k.points.first() {
                 Some(p) => *p,
                 None => return false,
@@ -1695,8 +1793,15 @@ fn dedup_fragments_by_endpoints(frags: Vec<Polyline3D>, eps: f64) -> Vec<Polylin
             (points_close(first, kf, eps) && points_close(last, kl, eps))
                 || (points_close(first, kl, eps) && points_close(last, kf, eps))
         });
-        if !dup {
-            kept.push(f);
+        match dup {
+            Some(k) => {
+                for face in f.faces {
+                    if !k.faces.contains(&face) {
+                        k.faces.push(face);
+                    }
+                }
+            }
+            None => kept.push(f),
         }
     }
     kept
@@ -2815,7 +2920,7 @@ mod tests {
                 .map(|c| c.len())
                 .unwrap_or(usize::MAX);
             let mut frags = Vec::new();
-            collect_face_fragments(&model, fid, origin, normal, &mut frags);
+            collect_face_fragments(&model, fid, origin, normal, &mut frags).expect("face cut");
             eprintln!(
                 "face {fid} {:?} uv=[{u0:.1},{u1:.1}]x[{v0:.1},{v1:.1}] curves={curves} frags={}",
                 surf.surface_type(),
@@ -3013,6 +3118,264 @@ mod tests {
             );
             let r = (v.x * v.x + v.y * v.y).sqrt();
             assert!(r <= 2.0 + 1e-3, "cap vertex outside cylinder: r = {}", r);
+        }
+    }
+
+    /// The plate of `an_undecided_section_is_reported_not_dropped`'s sibling:
+    /// a 40 x 40 x 20 plate bored through (r 5), posed, with every cylinder
+    /// wall put on a surface the section cannot cut cleanly (the same
+    /// cylinder, as a two-point polyline revolved about the bore's axis).
+    /// Returns the model, the part, the cut through the bore's axis, the
+    /// changed walls and the section's area before the change.
+    fn bored_plate_with_an_uncuttable_wall(
+        pose: crate::math::Matrix4,
+    ) -> (BRepModel, SolidId, Point3, Vector3, Vec<FaceId>, f64) {
+        use crate::primitives::surface::{Cylinder, Surface, SurfaceOfRevolution};
+        let mut m = BRepModel::new();
+        let plate = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(40.0, 40.0, 20.0)
+            .expect("plate"));
+        let bore = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 5.0, 80.0)
+            .expect("bore"));
+        let part = boolean_operation(
+            &mut m,
+            plate,
+            bore,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .expect("difference");
+        crate::operations::transform::transform_solid(
+            &mut m,
+            part,
+            pose,
+            crate::operations::transform::TransformOptions::default(),
+        )
+        .expect("pose");
+        let axis_pt = pose.transform_point(&Point3::new(0.0, 0.0, 0.0));
+        let cut_n = pose
+            .transform_vector(&Vector3::X)
+            .normalize()
+            .expect("normal");
+        let area_before: f64 =
+            section_solid_by_plane(&m, part, axis_pt, cut_n, Tolerance::default())
+                .expect("the plain plate sections")
+                .iter()
+                .map(cap_area)
+                .sum();
+        let walls: Vec<(FaceId, Cylinder)> = m
+            .faces
+            .iter()
+            .filter_map(|(id, f)| {
+                let c = m
+                    .surfaces
+                    .get(f.surface_id)?
+                    .as_any()
+                    .downcast_ref::<Cylinder>()?;
+                Some((id, c.clone()))
+            })
+            .collect();
+        let mut changed = Vec::new();
+        for (wall, cyl) in walls {
+            let foot = cyl.origin + cyl.ref_dir * cyl.radius;
+            let rev = SurfaceOfRevolution::new(
+                cyl.origin,
+                cyl.axis,
+                Box::new(
+                    crate::primitives::curve::Polyline::new(vec![
+                        foot - cyl.axis * 200.0,
+                        foot + cyl.axis * 200.0,
+                    ])
+                    .expect("profile"),
+                ),
+                std::f64::consts::TAU,
+            )
+            .expect("revolution");
+            let (u, v) = rev
+                .closest_point(&foot, Tolerance::default())
+                .expect("foot");
+            let flip = rev.normal_at(u, v).expect("normal").dot(&cyl.ref_dir) < 0.0;
+            let surface = m.surfaces.add(Box::new(rev));
+            if let Some(f) = m.faces.get_mut(wall) {
+                f.surface_id = surface;
+                if flip {
+                    f.orientation = match f.orientation {
+                        crate::primitives::face::FaceOrientation::Forward => {
+                            crate::primitives::face::FaceOrientation::Backward
+                        }
+                        crate::primitives::face::FaceOrientation::Backward => {
+                            crate::primitives::face::FaceOrientation::Forward
+                        }
+                    };
+                }
+            }
+            changed.push(wall);
+        }
+        (m, part, axis_pt, cut_n, changed, area_before)
+    }
+
+    /// R2.3: a section the kernel cannot decide is refused, naming the face,
+    /// not returned as no caps (the cut pieces of the changed wall stop 2e-3
+    /// short of the plate's faces, the loops never close, and the cut came
+    /// back `Ok` with nothing in it: "the plane misses the part").
+    #[test]
+    fn a_section_through_a_wall_it_cannot_cut_is_refused_naming_it() {
+        let turned = crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned),
+        ] {
+            let (m, part, origin, normal, walls, area_before) =
+                bored_plate_with_an_uncuttable_wall(pose);
+            assert!(
+                (area_before - 600.0).abs() < 1e-6,
+                "{pose_name}: fixture: the plain plate's section is 40 x 20 less the bore: {area_before}"
+            );
+            assert_eq!(walls.len(), 1, "{pose_name}: fixture: one bore wall");
+            match section_solid_by_plane(&m, part, origin, normal, Tolerance::default()) {
+                Ok(caps) => panic!(
+                    "{pose_name}: an undecidable section came back as {} caps, area {:.4}",
+                    caps.len(),
+                    caps.iter().map(cap_area).sum::<f64>()
+                ),
+                Err(OperationError::SectionUndecided { faces, reason }) => {
+                    println!("{pose_name}: faces {faces:?}: {reason}");
+                    assert!(
+                        faces.contains(&walls[0]),
+                        "{pose_name}: names the wall {}: {faces:?}",
+                        walls[0]
+                    );
+                }
+                Err(other) => panic!("{pose_name}: refused, but not as undecided: {other:?}"),
+            }
+        }
+    }
+    /// A blind hole closed by a ball end (the lower half of a sphere, bounded
+    /// by one circle at its equator), under a counterbore, cut through its
+    /// axis. The sphere face was trimmed as if it covered its whole `(u, v)`
+    /// box (its one loop collapses to a line in `(u, v)`), the arc came back
+    /// as a stray piece near the top of the sphere, the loop did not close
+    /// and the section vanished (`drawing_hole_features`, the ball-end sheet).
+    /// The section is the plate's 60 x 20 less the counterbore (14 x 4), the
+    /// bore (8 x 8) and the half disc of radius 4; unrotated and turned.
+    #[test]
+    fn a_ball_ended_hole_sections_to_its_true_area() {
+        let turned = crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        let want = 60.0 * 20.0 - 14.0 * 4.0 - 8.0 * 8.0 - 0.5 * std::f64::consts::PI * 16.0;
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned),
+        ] {
+            let mut m = BRepModel::new();
+            let plate = sid(TopologyBuilder::new(&mut m)
+                .create_box_3d(80.0, 60.0, 20.0)
+                .expect("plate"));
+            let mut part = plate;
+            let tools = [
+                TopologyBuilder::new(&mut m)
+                    .create_cylinder_3d(Point3::new(0.0, 0.0, -2.0), Vector3::Z, 4.0, 17.0)
+                    .expect("bore"),
+                TopologyBuilder::new(&mut m)
+                    .create_sphere_3d(Point3::new(0.0, 0.0, -2.0), 4.0)
+                    .expect("ball"),
+                TopologyBuilder::new(&mut m)
+                    .create_cylinder_3d(Point3::new(0.0, 0.0, 6.0), Vector3::Z, 7.0, 10.0)
+                    .expect("counterbore"),
+            ];
+            for tool in tools {
+                part = boolean_operation(
+                    &mut m,
+                    part,
+                    sid(tool),
+                    BooleanOp::Difference,
+                    BooleanOptions::default(),
+                )
+                .expect("cut");
+            }
+            crate::operations::transform::transform_solid(
+                &mut m,
+                part,
+                pose,
+                crate::operations::transform::TransformOptions::default(),
+            )
+            .expect("pose");
+            let origin = pose.transform_point(&Point3::new(0.0, 0.0, 0.0));
+            let normal = pose
+                .transform_vector(&Vector3::X)
+                .normalize()
+                .expect("normal");
+            let caps = section_solid_by_plane(&m, part, origin, normal, Tolerance::default())
+                .unwrap_or_else(|e| panic!("{pose_name}: the section is decided: {e}"));
+            let area: f64 = caps.iter().map(cap_area).sum();
+            println!(
+                "{pose_name}: {} caps, area {area:.6} (want {want:.6})",
+                caps.len()
+            );
+            assert!(
+                (area - want).abs() < 0.05,
+                "{pose_name}: area {area:.6}, want {want:.6}"
+            );
+        }
+    }
+    /// A bare sphere (the face `create_sphere_3d` mints, seam and all) cut
+    /// through its centre and 0.6 r off it is the disc of radius
+    /// sqrt(r^2 - d^2): sphere faces are trimmed by their membership
+    /// ([`FaceTrim::Membership`]), which must read a whole sphere as whole.
+    /// Unrotated and turned.
+    #[test]
+    fn a_bare_sphere_sections_to_its_disc() {
+        let turned = crate::math::Matrix4::rotation_axis(
+            Point3::new(5.0, 5.0, 5.0),
+            Vector3::new(0.3, -0.7, 0.5),
+            0.83,
+        )
+        .expect("turn");
+        let r = 5.0;
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned),
+        ] {
+            for d in [0.0, 0.6 * r] {
+                let mut m = BRepModel::new();
+                let ball = sid(TopologyBuilder::new(&mut m)
+                    .create_sphere_3d(Point3::new(1.0, 2.0, 3.0), r)
+                    .expect("sphere"));
+                crate::operations::transform::transform_solid(
+                    &mut m,
+                    ball,
+                    pose,
+                    crate::operations::transform::TransformOptions::default(),
+                )
+                .expect("pose");
+                let normal = pose
+                    .transform_vector(&Vector3::new(0.0, 1.0, 1.0))
+                    .normalize()
+                    .expect("normal");
+                let origin = pose.transform_point(&Point3::new(1.0, 2.0, 3.0)) + normal * d;
+                let caps = section_solid_by_plane(&m, ball, origin, normal, Tolerance::default())
+                    .unwrap_or_else(|e| panic!("{pose_name} d {d}: the section is decided: {e}"));
+                let area: f64 = caps.iter().map(cap_area).sum();
+                let want = std::f64::consts::PI * (r * r - d * d);
+                println!(
+                    "{pose_name} d {d}: {} caps, area {area:.6} (want {want:.6})",
+                    caps.len()
+                );
+                assert!(
+                    (area - want).abs() < 2e-3 * want,
+                    "{pose_name} d {d}: area {area:.6}, want {want:.6}"
+                );
+            }
         }
     }
 }

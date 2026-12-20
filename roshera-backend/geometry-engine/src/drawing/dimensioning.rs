@@ -6218,6 +6218,21 @@ fn section_layout_gaps(drawing: &super::types::Drawing) -> (f64, f64) {
 /// [`SheetChoice::Capped`]): re-fitted freely, part 103's redraw on A0 "at
 /// no larger scale" than 1:2 came out 1:1, its views filled the larger
 /// sheet, and 27 dimensions found no room.
+/// The sheet's record of a section it owed and could not draw.
+fn section_refusal_of(e: &super::projection::ProjectionError) -> super::types::SectionRefusal {
+    let faces = match e {
+        super::projection::ProjectionError::OcclusionUndecided(u) => vec![u.face],
+        super::projection::ProjectionError::SectionCut(
+            crate::operations::OperationError::SectionUndecided { faces, .. },
+        ) => faces.clone(),
+        _ => Vec::new(),
+    };
+    super::types::SectionRefusal {
+        message: e.to_string(),
+        faces,
+    }
+}
+
 pub(crate) fn attach_section_view(
     model: &BRepModel,
     solid_id: SolidId,
@@ -6257,6 +6272,16 @@ pub(crate) fn attach_section_view(
         [0.0, 0.0],
         1.0,
     );
+    // An undecided section (an occlusion ray met a face the ray solver
+    // cannot intersect exactly) is not drawn, and the sheet says so: its
+    // certificate reports the owed section omitted.
+    let section_unit = match section_unit {
+        Ok(s) => s,
+        Err(e) => {
+            drawing.section_refusal = Some(section_refusal_of(&e));
+            return;
+        }
+    };
     let Some(section_unit) = section_unit else {
         // The plane produced no caps. That reads as "the plane missed the
         // solid", and this comment used to say exactly that — but a plane can
@@ -6399,8 +6424,13 @@ pub(crate) fn attach_section_view(
         section_pos,
         section_scale,
     );
-    let Some(section_placed) = section_placed else {
-        return;
+    let section_placed = match section_placed {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(e) => {
+            drawing.section_refusal = Some(section_refusal_of(&e));
+            return;
+        }
     };
 
     // ── Cutting-plane indication in the axial view ────────────────────────────
