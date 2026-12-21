@@ -28,9 +28,11 @@
 //!   by an arrangement traced in the face's chart ([`arrange`], [`chart`]),
 //!   each region classified ([`classify`]) and selected by one table, the
 //!   kept faces sewn into peer bodies ([`sew`]) and written as one solid
-//!   ([`write`]). A plane is intersected against a plane, a cylinder or a
-//!   sphere; a face on a cone or a torus
-//!   ([`GeneralBooleanError::UnsupportedSurface`]), any other pair of faces
+//!   ([`write`]). Faces on planes, cylinders, cones, spheres and tori
+//!   (phase P3d5: a torus face is traced in an annulus chart cut along its
+//!   own seam meridian, [`chart`]); a torus face that winds round its axis
+//!   with no meridian seam ([`GeneralBooleanError::UnsupportedSurface`]),
+//!   any pair of faces
 //!   that come near each other ([`GeneralBooleanError::UnsupportedPair`])
 //!   and a tangent contact ([`GeneralBooleanError::UnsupportedContact`]) are
 //!   refused with a type. It is not yet called by `boolean_operation`.
@@ -88,7 +90,7 @@ use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 
 /// The boolean `op` of solids `a` and `b`, by the general pipeline, for
-/// operands whose faces are planes, cylinders and spheres. Its signature follows
+/// operands whose faces are planes, cylinders, cones, spheres and tori. Its signature follows
 /// `boolean_operation`'s, so that phase P4's switch of the dispatch is one
 /// line: the result is a new solid, the operands are retired, and the
 /// operation is recorded as `boolean_operation` records it. The result
@@ -97,8 +99,9 @@ use crate::primitives::topology_builder::BRepModel;
 /// alone are inner shells.
 ///
 /// Refused, before anything is written, with a [`GeneralBooleanError`]: an
-/// operand face on a cone or a torus
-/// ([`GeneralBooleanError::UnsupportedSurface`]), two faces near each other
+/// operand face off the five surfaces, or a torus face that winds round its
+/// axis with no meridian seam ([`GeneralBooleanError::UnsupportedSurface`]),
+/// two faces near each other
 /// on surfaces not intersected yet ([`GeneralBooleanError::UnsupportedPair`]),
 /// a tangent contact ([`GeneralBooleanError::UnsupportedContact`]), an
 /// empty result ([`GeneralBooleanError::EmptyResult`], as

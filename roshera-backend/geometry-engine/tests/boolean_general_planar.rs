@@ -602,19 +602,111 @@ fn a_solid_with_itself() {
     }
 }
 
-/// A box with a torus (a surface the general boolean does not take yet,
-/// phase P3d4; this test crossed a box with a cylinder until P3d1 took
-/// cylinders, and with a cone until P3d3 took cones) is refused, and
-/// nothing is written to the model.
+/// The torus (R 1.5, r 0.4) about `(1, 1.5, 2)` along z, cut to the slab
+/// `z = 2 ± 0.2`, its two bands round the axis written WITHOUT a seam (each
+/// bounded by its two parallels alone) and its two annuli: a valid solid whose
+/// torus faces wind round the axis with no meridian of their own, so no
+/// annulus chart of them is cut along a seam of the face.
+fn seamless_torus_band(m: &mut BRepModel) -> SolidId {
+    use geometry_engine::operations::boolean_general::probe_write::{
+        write, FaceSurface, PieceCurve, Sewn, SewnEdge, SewnFace,
+    };
+    let (o, big, small, h) = (Point3::new(1.0, 1.5, 2.0), 1.5, 0.4, 0.2);
+    let ring = solid_of(
+        TopologyBuilder::new(m)
+            .create_torus_3d(o, Vector3::Z, big, small)
+            .unwrap_or_else(|e| panic!("torus: {e:?}")),
+    );
+    let face = {
+        let s = m.solids.get(ring).unwrap_or_else(|| panic!("torus solid"));
+        m.shells
+            .get(s.outer_shell)
+            .unwrap_or_else(|| panic!("torus shell"))
+            .faces[0]
+    };
+    let v1 = (h / small).asin();
+    let at = |v: f64| o + Vector3::X * (big + small * v.cos()) + Vector3::Z * (small * v.sin());
+    let parallel = |v: f64| PieceCurve::Circle {
+        centre: o + Vector3::Z * (small * v.sin()),
+        normal: Vector3::Z,
+        radius: big + small * v.cos(),
+    };
+    let pi = std::f64::consts::PI;
+    let points = vec![at(-v1), at(v1), at(pi - v1), at(pi + v1)];
+    let edges = vec![
+        SewnEdge {
+            a: 0,
+            b: 0,
+            curve: parallel(-v1),
+        },
+        SewnEdge {
+            a: 1,
+            b: 1,
+            curve: parallel(v1),
+        },
+        SewnEdge {
+            a: 2,
+            b: 2,
+            curve: parallel(pi - v1),
+        },
+        SewnEdge {
+            a: 3,
+            b: 3,
+            curve: parallel(pi + v1),
+        },
+    ];
+    let torus = |loops: Vec<Vec<(usize, bool)>>, inside: Point3| SewnFace {
+        surface: FaceSurface::Copy {
+            from: face,
+            flipped: false,
+        },
+        loops,
+        inside: Some(inside),
+    };
+    let faces = vec![
+        torus(vec![vec![(0, true)], vec![(1, false)]], at(0.0)),
+        torus(vec![vec![(2, true)], vec![(3, false)]], at(pi)),
+        SewnFace {
+            surface: FaceSurface::Plane {
+                origin: o + Vector3::Z * h,
+                normal: Vector3::Z,
+            },
+            loops: vec![vec![(1, true)], vec![(2, false)]],
+            inside: None,
+        },
+        SewnFace {
+            surface: FaceSurface::Plane {
+                origin: o - Vector3::Z * h,
+                normal: -Vector3::Z,
+            },
+            loops: vec![vec![(0, false)], vec![(3, true)]],
+            inside: None,
+        },
+    ];
+    write(
+        m,
+        &Sewn {
+            points,
+            edges,
+            faces,
+            bodies: vec![vec![0, 1, 2, 3]],
+            voids: Vec::new(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("writing the band: {e:?}"))
+}
+
+/// A box with an operand the general boolean does not take is refused with
+/// its type, and nothing is written to the model. The operand is re-pointed
+/// as the pipeline's reach grows: a cylinder until P3d1 took cylinders, a cone
+/// until P3d3 took cones, a torus primitive until P3d5 took tori; now a torus
+/// face that winds round its axis with no meridian seam (a band written
+/// without a seam), which no annulus chart of the face can be cut along.
 #[test]
 fn a_curved_operand_is_refused_and_nothing_is_written() {
     let mut m = BRepModel::new();
     let a = boxed(&mut m, &POSES[0], [0.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
-    let c = solid_of(
-        TopologyBuilder::new(&mut m)
-            .create_torus_3d(Point3::new(1.0, 1.5, 2.0), Vector3::Z, 1.5, 0.4)
-            .unwrap_or_else(|e| panic!("torus: {e:?}")),
-    );
+    let c = seamless_torus_band(&mut m);
     let before = (
         m.faces.len(),
         m.edges.len(),
@@ -626,9 +718,10 @@ fn a_curved_operand_is_refused_and_nothing_is_written() {
         assert!(
             matches!(
                 r,
-                Err(GeneralBooleanError::UnsupportedSurface { solid, kind: "torus", .. }) if solid == c
+                Err(GeneralBooleanError::UnsupportedSurface { solid, kind, .. })
+                    if solid == c && kind.starts_with("torus face that winds")
             ),
-            "{op:?}: want UnsupportedSurface (torus), got {r:?}"
+            "{op:?}: want UnsupportedSurface (a torus face winding with no seam), got {r:?}"
         );
     }
     let after = (
@@ -639,6 +732,70 @@ fn a_curved_operand_is_refused_and_nothing_is_written() {
     );
     assert_eq!(before, after, "nothing written");
     assert!(m.solids.get(a).is_some() && m.solids.get(c).is_some());
+}
+
+/// A torus (R 1.2, r 0.4) inside a box of 4, every pose: the box with a
+/// torus, which this file refused until P3d5 took tori, now answered. Union
+/// is the box, intersection the torus, difference the box with a toroidal
+/// void; each certified and measured by the exact boundary integral.
+#[test]
+fn a_torus_inside_a_box_is_answered() {
+    use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
+    let pi = std::f64::consts::PI;
+    let (vt, at) = (2.0 * pi * pi * 1.2 * 0.16, 4.0 * pi * pi * 1.2 * 0.4);
+    for (k, pose) in POSES.iter().enumerate() {
+        for (op, volume, area, voids) in [
+            (Union, 64.0, 96.0, 0),
+            (Inter, vt, at, 0),
+            (Diff, 64.0 - vt, 96.0 + at, 1),
+        ] {
+            let mut m = BRepModel::new();
+            let a = boxed(&mut m, pose, [0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+            let c = solid_of(
+                TopologyBuilder::new(&mut m)
+                    .create_torus_3d(Point3::new(2.0, 2.0, 2.0), Vector3::Z, 1.2, 0.4)
+                    .unwrap_or_else(|e| panic!("torus: {e:?}")),
+            );
+            transform_solid(&mut m, c, pose.matrix(), TransformOptions::default())
+                .unwrap_or_else(|e| panic!("placing the torus: {e:?}"));
+            let what = format!("pose {k} box with a torus inside {op:?}");
+            let id = run(&mut m, a, c, op).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bad = certificate_failures(&mut m, id);
+            assert!(bad.is_empty(), "{what}: {bad:?}");
+            let s = m
+                .solids
+                .get(id)
+                .unwrap_or_else(|| panic!("{what}: no solid"));
+            assert_eq!(
+                (s.peer_shells.len(), s.inner_shells.len()),
+                (0, voids),
+                "{what}"
+            );
+            let r = m
+                .mass_properties_for(id)
+                .unwrap_or_else(|| panic!("{what}: not measured"));
+            assert!(
+                matches!(r.method, MassPropertiesMethod::Analytical)
+                    && matches!(
+                        r.provenance.volume,
+                        Exactness::Exact
+                            | Exactness::Approximate {
+                                method: MassPropMethod::AnalyticQuadrature,
+                                ..
+                            }
+                    ),
+                "{what}: measured by {:?}",
+                r.method
+            );
+            let rel = |g: f64, w: f64| (g - w).abs() / w;
+            assert!(
+                rel(r.volume, volume) <= 1e-9 && rel(r.surface_area, area) <= 1e-9,
+                "{what}: volume {} want {volume}, area {} want {area}",
+                r.volume,
+                r.surface_area
+            );
+        }
+    }
 }
 
 /// The arrangement's contract on every face of the families above: the

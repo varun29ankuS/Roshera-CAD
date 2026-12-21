@@ -17,6 +17,16 @@
 //!   rulings are the rays from it, in their order about the axis, so curves
 //!   through the apex leave it in the chart as they leave it on the surface.
 //!   A frustum's seam edge is a radial slit, as a cylinder's is.
+//! - **Torus:** `(u, v) ↦ ρ(u′)·(cos v, sin v)`, `u′ = (u − u_cut) mod 2π` and
+//!   `ρ = ρ₀ + u′`: the torus less its meridian at `u_cut` becomes an
+//!   annulus, seamless round the tube, so a seam along a parallel is a radial
+//!   slit run both ways, as a cylinder's seam is. A meridian is a circle about
+//!   the origin and a parallel a radial segment. The meridian at `u_cut` is
+//!   the face's own seam where it has one (else it lies off the face): it has
+//!   two images, the inner circle `ρ₀` and the outer `ρ₀ + 2π`, and a vertex
+//!   on it is two nodes of the arrangement ([`super::planar`]). A torus is of
+//!   genus one: no chart of a whole torus face is one-to-one onto a plane
+//!   region without such a cut.
 //!
 //! A curved chart is mirrored where it is needed to keep the material on
 //! the left of loops traced counter-clockwise seen from outside
@@ -63,7 +73,19 @@ pub(crate) enum Chart {
         tan: f64,
         mirror: bool,
     },
+    /// The annulus chart of the torus about `frame` (major radius `major`,
+    /// minor `minor`), cut along its meridian at `u_cut`.
+    Torus {
+        frame: Frame,
+        major: f64,
+        minor: f64,
+        u_cut: f64,
+        mirror: bool,
+    },
 }
+
+/// The inner radius of a torus's annulus chart: its outer is a period more.
+pub(crate) const TORUS_RHO0: f64 = std::f64::consts::TAU;
 
 impl Chart {
     /// The annulus chart of the cylinder about `frame` of radius `r`, for a
@@ -104,8 +126,53 @@ impl Chart {
         }
     }
 
+    /// The annulus chart of the torus about `frame`, cut along its meridian
+    /// at `u_cut`.
+    pub(crate) fn torus(frame: Frame, major: f64, minor: f64, u_cut: f64) -> Chart {
+        Chart::Torus {
+            frame,
+            major,
+            minor,
+            u_cut,
+            mirror: false,
+        }
+    }
+
+    /// On a torus chart, `p`'s angles: `u′` from the cut in `[0, 2π)` and
+    /// `v` round the tube; `None` on any other chart.
+    pub(crate) fn torus_angles(&self, p: Point3) -> Option<(f64, f64)> {
+        let Chart::Torus {
+            frame,
+            major,
+            u_cut,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let w = p - frame.origin;
+        let (lx, ly, lz) = (w.dot(&frame.x), w.dot(&frame.y), w.dot(&frame.z));
+        let u = ly.atan2(lx);
+        let up = (u - u_cut).rem_euclid(std::f64::consts::TAU);
+        let up = if up >= std::f64::consts::TAU { 0.0 } else { up };
+        Some((up, lz.atan2(lx.hypot(ly) - major)))
+    }
+
+    /// On a torus chart, the image of the angles `(u′, v)` (`u′` not wrapped:
+    /// a period past the cut is the outer image).
+    pub(crate) fn torus_image(&self, up: f64, v: f64) -> Vector2 {
+        let mirror = matches!(self, Chart::Torus { mirror: true, .. });
+        let rho = TORUS_RHO0 + up;
+        let (s, c) = v.sin_cos();
+        let y = rho * s;
+        Vector2::new(rho * c, if mirror { -y } else { y })
+    }
+
     /// `p`'s image.
     pub(crate) fn map(&self, p: Point3) -> Vector2 {
+        if let Some((up, v)) = self.torus_angles(p) {
+            return self.torus_image(up, v);
+        }
         match *self {
             Chart::Plane { origin, e1, e2 } => {
                 let d = p - origin;
@@ -148,6 +215,8 @@ impl Chart {
                 let y = w.dot(&frame.y);
                 Vector2::new(w.dot(&frame.x), if mirror { -y } else { y })
             }
+            // Read by `torus_angles` above.
+            Chart::Torus { .. } => Vector2::new(0.0, 0.0),
         }
     }
 
@@ -189,6 +258,21 @@ impl Chart {
                 let y = if mirror { -q.y } else { q.y };
                 let h = q.x.hypot(y) / tan;
                 frame.origin + frame.x * q.x + frame.y * y + frame.z * h
+            }
+            Chart::Torus {
+                frame,
+                major,
+                minor,
+                u_cut,
+                mirror,
+            } => {
+                let y = if mirror { -q.y } else { q.y };
+                let u = u_cut + q.x.hypot(y) - TORUS_RHO0;
+                let v = y.atan2(q.x);
+                let (su, cu) = u.sin_cos();
+                let (sv, cv) = v.sin_cos();
+                let e = frame.x * cu + frame.y * su;
+                frame.origin + e * (major + minor * cv) + frame.z * (minor * sv)
             }
         }
     }
@@ -233,6 +317,19 @@ impl Chart {
             Chart::Cone { frame, tan, mirror } => Chart::Cone {
                 frame,
                 tan,
+                mirror: !mirror,
+            },
+            Chart::Torus {
+                frame,
+                major,
+                minor,
+                u_cut,
+                mirror,
+            } => Chart::Torus {
+                frame,
+                major,
+                minor,
+                u_cut,
                 mirror: !mirror,
             },
         }

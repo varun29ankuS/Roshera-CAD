@@ -1281,11 +1281,25 @@ impl<'a> FacePrep<'a> {
     ///   own branch ([`VLift`]) and any `v_ref`; the loop returns the signed
     ///   integral over its disc.
     ///
+    /// * A loop that mixes seams and trims (a band cut open along a seam: the
+    ///   half of a torus between two meridians with a parallel's arc as its
+    ///   seam, or a band round the axis with a meridian's arc) is lifted
+    ///   WHOLE, its seams too, continuously from its first point. Where the
+    ///   lift closes up it is one closed polygon in the parameter plane, the
+    ///   two uses of each seam a period apart, and Green's theorem holds on it
+    ///   as on a disc's track; the uses of a seam along `u` then add
+    ///   `∫ (H(u, v + 2π) − H(u, v)) du`, which is the band's measure
+    ///   (springrep's `face_sum` over every coedge, both uses of each seam
+    ///   included; MIT OR Apache-2.0, see `geometry-engine/NOTICE`). Such a
+    ///   loop must be the face's outer loop.
+    ///
     /// With a seam loop the face is the whole torus less every disc; without
-    /// one it is the outer loop's disc less the others, and the face's
-    /// recorded interior point, when it has one, must lie in that disc. A trim
-    /// loop that winds round the torus, a loop that mixes seams and trims, or
-    /// seams that do not cut the whole torus open are refused, typed.
+    /// one it is the outer loop's region (a disc, or a band cut open along its
+    /// seam) less the others, and the face's recorded interior point, when it
+    /// has one, must lie in a disc outer loop. A trim loop that winds round
+    /// the torus (a band written without a seam: nothing closes it), a seamed
+    /// loop whose lift does not close, a seamed loop that is not the outer
+    /// one, or seams that do not cut the whole torus open are refused, typed.
     fn integrate_torus(
         &self,
         param: &Param,
@@ -1317,9 +1331,23 @@ impl<'a> FacePrep<'a> {
                 seam[j] = true;
             }
         }
+        // A loop with seams and trims both: lifted whole, seams included.
+        let mut mixed = vec![(false, false); self.loops];
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let m = &mut mixed[seg.loop_index];
+            if seam[idx] {
+                m.0 = true;
+            } else {
+                m.1 = true;
+            }
+        }
+        let mixed: Vec<bool> = mixed.into_iter().map(|(s, t)| s && t).collect();
+        // Whether segment `idx` is integrated along its loop's lifted track:
+        // every trim, and a seam of a mixed loop.
+        let tracked = |idx: usize| !seam[idx] || mixed[self.segments[idx].loop_index];
 
         // ── Pre-pass: surface identity, the normal probe, and every trim
-        // loop's continuous (u, v) track.
+        // loop's continuous (u, v) track (a mixed loop's, seams included).
         let mut deviation = 0.0_f64;
         let mut normal_probe: Option<(f64, Point3, Vector3)> = None;
         let mut lifts: Vec<Option<VLift>> = Vec::with_capacity(n);
@@ -1337,7 +1365,7 @@ impl<'a> FacePrep<'a> {
         for (idx, seg) in self.segments.iter().enumerate() {
             let l = seg.loop_index;
             let mut last = match carried {
-                Some((cl, u, v)) if cl == l && !seam[idx] => Some((u, v)),
+                Some((cl, u, v)) if cl == l && tracked(idx) => Some((u, v)),
                 _ => None,
             };
             let mut first = (0.0, 0.0);
@@ -1378,7 +1406,7 @@ impl<'a> FacePrep<'a> {
                 }
                 track[i] = lifted.1;
                 last = Some(lifted);
-                if !seam[idx] {
+                if tracked(idx) {
                     loop_track[l].push(lifted);
                     loop_v_min[l] = loop_v_min[l].min(lifted.1);
                 }
@@ -1388,11 +1416,14 @@ impl<'a> FacePrep<'a> {
             dv_pre[idx] = end.1 - first.1;
             if seam[idx] {
                 loop_seams[l] += 1;
-                seam_du += du_pre[idx].abs();
-                seam_dv += dv_pre[idx].abs();
-                lifts.push(None);
+                if !mixed[l] {
+                    seam_du += du_pre[idx].abs();
+                    seam_dv += dv_pre[idx].abs();
+                }
             } else {
                 loop_trims[l] += 1;
+            }
+            if tracked(idx) {
                 loop_du[l] += du_pre[idx];
                 loop_dv[l] += dv_pre[idx];
                 lifts.push(Some(VLift {
@@ -1401,6 +1432,8 @@ impl<'a> FacePrep<'a> {
                     v: track,
                 }));
                 carried = Some((l, end.0, end.1));
+            } else {
+                lifts.push(None);
             }
         }
         if deviation > dev_tol {
@@ -1413,12 +1446,12 @@ impl<'a> FacePrep<'a> {
         // ── What each loop is.
         let mut seam_loops = 0usize;
         for l in 0..self.loops {
-            if loop_seams[l] > 0 && loop_trims[l] > 0 {
+            if mixed[l] && l != 0 {
                 return Err(BoundaryRefusal::InconsistentDomain(
-                    "a torus loop mixes seam and trim edges",
+                    "a torus face's loop through a seam is not its outer loop",
                 ));
             }
-            if loop_seams[l] > 0 {
+            if loop_seams[l] > 0 && !mixed[l] {
                 seam_loops += 1;
             }
             if loop_trims[l] > 0 {
@@ -1485,8 +1518,14 @@ impl<'a> FacePrep<'a> {
         }
         let sigma = self.face.orientation.sign() * alignment.signum();
 
+        if whole && mixed[0] {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "a torus face's loop through a seam is not its outer loop",
+            ));
+        }
+
         // ── A disc face must hold its own recorded interior point.
-        if !whole {
+        if !whole && !mixed[0] {
             if let Some(q) = self.interior_hint {
                 let (uh, vh) = param.invert(&q);
                 if param.eval(uh, vh).0.distance(&q) > 1e-6 * check_size {

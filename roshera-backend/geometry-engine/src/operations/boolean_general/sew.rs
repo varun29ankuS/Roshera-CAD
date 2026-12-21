@@ -252,6 +252,11 @@ fn same_surface(faces: &[KeptFace], points: &[Point3], f: usize, g: usize) -> bo
     }
 }
 
+/// Whether a kept face lies on a torus.
+fn torus(f: &KeptFace) -> bool {
+    matches!(f.surface, AnalyticSurface::Torus { .. })
+}
+
 /// Faces on one surface merged: faces on one surface, facing one way, that
 /// share a piece only they use, become one face whose loops are traced
 /// again from what is left when each such piece's two uses cancel. A face
@@ -266,6 +271,13 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             continue;
         }
         let (f, g) = (us[0].0, us[1].0);
+        // A torus face is traced in a chart cut along a meridian, where a
+        // vertex on the cut is two nodes: its loops, read back with the
+        // vertices' own ids, are not traced again, and regions either side
+        // of the cut stay two faces sharing the cut's pieces.
+        if torus(&faces[f]) || torus(&faces[g]) {
+            continue;
+        }
         if f == g {
             again[f] = true;
         } else if same_surface(&faces, &sel.points, f, g) {
@@ -497,6 +509,7 @@ fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) 
         AnalyticSurface::Cylinder { .. } => cylinder_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Cone { .. } => cone_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Sphere { .. } => sphere_measure_at(f, sel, c, CURVE_PARTS / 2),
+        AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS / 2),
         _ => None,
     };
     match (exact_measure(f, sel, c), coarse) {
@@ -531,6 +544,7 @@ fn exact_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> 
         AnalyticSurface::Cylinder { .. } => cylinder_measure(f, sel, c),
         AnalyticSurface::Cone { .. } => cone_measure(f, sel, c),
         AnalyticSurface::Sphere { .. } => sphere_measure(f, sel, c),
+        AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS),
         _ => None,
     }
 }
@@ -726,6 +740,179 @@ fn cylinder_measure_at(
         }
     }
     let (area, volume) = (s * r * i_area, r * i_volume / 3.0);
+    (area.is_finite() && volume.is_finite()).then_some((area, volume))
+}
+
+/// Piece `piece` as a curve `at(t) = (point, derivative)` over `(t0, t1)`,
+/// from its first vertex to its last: a circle by its angle from the first
+/// vertex, an ellipse, a swept branch and a conic by their own parameters.
+/// `None` for a straight piece and where a curve has no frame.
+#[allow(clippy::type_complexity)]
+fn piece_curve(
+    sel: &Selected,
+    piece: usize,
+) -> Option<(Box<dyn Fn(f64) -> Option<(Point3, Vector3)> + '_>, f64, f64)> {
+    let (first, last) = sel.pieces[piece];
+    match &sel.shapes[piece].curve {
+        PieceCurve::Line => None,
+        PieceCurve::Circle {
+            centre,
+            normal,
+            radius,
+        } => {
+            let x = unit(sel.points[first] - *centre)?;
+            let y = normal.cross(&x);
+            let turn = if first == last {
+                std::f64::consts::TAU
+            } else {
+                let q = sel.points[last] - *centre;
+                q.dot(&y).atan2(q.dot(&x)).rem_euclid(std::f64::consts::TAU)
+            };
+            let (c, r) = (*centre, *radius);
+            Some((
+                Box::new(move |t: f64| {
+                    let (st, ct) = t.sin_cos();
+                    Some((c + (x * ct + y * st) * r, (y * ct - x * st) * r))
+                }),
+                0.0,
+                turn,
+            ))
+        }
+        PieceCurve::Ellipse {
+            centre,
+            major_axis,
+            minor_axis,
+            major,
+            minor,
+            t0,
+            t1,
+        } => {
+            let (c, ma, mi, a, b) = (*centre, *major_axis, *minor_axis, *major, *minor);
+            Some((
+                Box::new(move |t: f64| {
+                    let (st, ct) = t.sin_cos();
+                    Some((
+                        c + ma * (a * ct) + mi * (b * st),
+                        ma * (-a * st) + mi * (b * ct),
+                    ))
+                }),
+                *t0,
+                *t1,
+            ))
+        }
+        PieceCurve::Swept { branch, t0, t1 } => Some((
+            Box::new(move |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            }),
+            *t0,
+            *t1,
+        )),
+        PieceCurve::Conic { curve, t0, t1 } => Some((
+            Box::new(move |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            }),
+            *t0,
+            *t1,
+        )),
+    }
+}
+
+/// A torus face's area and its share of the enclosed volume,
+/// `⅓ ∬ (x − c)·n dA`, from its loops alone, with `parts` Gauss–Legendre
+/// parts per piece: Green's theorem on the lifted parameter plane, as
+/// springrep's `measure.rs` turns a face integral into a boundary one
+/// (`face_sum` over every coedge, both uses of each seam included;
+/// `coedge_integral` along each coedge's lifted image) with the inner
+/// integral along the tube in closed form (MIT OR Apache-2.0, Copyright (c)
+/// 2026 Springcraft, Inc.; see `geometry-engine/NOTICE`).
+///
+/// With `u` about the axis from `frame.x` and `v` round the tube,
+/// `dA = r(R + r cos v) du dv` and the natural normal `cos v·e(u) + sin
+/// v·z` points out of the tube (`s = −1` on a face turned against it). The
+/// loops run with the face on their left about its outward normal, so
+/// `∬ F du dv = s ∮ −G du` with `G(u, v) = ∫₀^v F(u, t) dt`. The area's
+/// `G` is `r(Rv + r sin v)`. `(x − c)·n = s(K cos v + B sin v + r)` with
+/// `K(u) = (o − c)·e(u) + R` and `B = (o − c)·z`, so the share is
+/// `⅓ ∮ −G_V du` (the two signs `s` cancel), `G_V` the closed form of
+/// `∫₀^v r(R + r cos t)(K cos t + B sin t + r) dt`.
+///
+/// `(u, v)` is lifted continuously round each whole loop, its seams' uses
+/// too: the two uses of a seam along a parallel lie a period of `v` apart,
+/// and they are what measure a band round the tube. A loop whose lift does
+/// not close (it winds round the torus: a band written without a seam)
+/// bounds nothing Green's theorem reads: `None`.
+fn torus_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<(f64, f64)> {
+    let AnalyticSurface::Torus {
+        frame,
+        major: big,
+        minor: r,
+    } = f.surface
+    else {
+        return None;
+    };
+    let s = if f.reversed { -1.0 } else { 1.0 };
+    let tau = std::f64::consts::TAU;
+    let oc = frame.origin - c;
+    let (ga, gb, bz) = (oc.dot(&frame.x), oc.dot(&frame.y), oc.dot(&frame.z));
+    let angles = |p: Point3| {
+        let w = p - frame.origin;
+        let (lx, ly, lz) = (w.dot(&frame.x), w.dot(&frame.y), w.dot(&frame.z));
+        (ly.atan2(lx), lz.atan2(lx.hypot(ly) - big))
+    };
+    let near = |x: f64, prev: f64| x + ((prev - x) / tau).round() * tau;
+    let g_area = |v: f64| r * (big * v + r * v.sin());
+    let g_vol = |u: f64, v: f64| {
+        let k = ga * u.cos() + gb * u.sin() + big;
+        let (sv, cv) = v.sin_cos();
+        r * (big * k * sv
+            + big * bz * (1.0 - cv)
+            + big * r * v
+            + r * k * (0.5 * v + 0.25 * (2.0 * v).sin())
+            + 0.5 * r * bz * sv * sv
+            + r * r * sv)
+    };
+    let mut nodes = GAUSS;
+    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut i_area, mut i_volume) = (0.0, 0.0);
+    for lp in &f.loops {
+        let mut first: Option<(f64, f64)> = None;
+        let mut prev: Option<(f64, f64)> = None;
+        for h in lp {
+            let (at, t0, t1) = piece_curve(sel, h.piece)?;
+            let (a, b) = if h.fwd { (t0, t1) } else { (t1, t0) };
+            let step = (b - a) / parts as f64;
+            for k in 0..parts {
+                let mid = a + step * (k as f64 + 0.5);
+                for &(node, w) in &nodes {
+                    let (p, d) = at(mid + 0.5 * step * node)?;
+                    let (u0, v0) = angles(p);
+                    let (u, v) = match prev {
+                        Some((pu, pv)) => (near(u0, pu), near(v0, pv)),
+                        None => (u0, v0),
+                    };
+                    first.get_or_insert((u, v));
+                    prev = Some((u, v));
+                    let rho = big + r * v.cos();
+                    if !(rho.abs() > 0.0) {
+                        return None;
+                    }
+                    let du = d.dot(&(frame.y * u.cos() - frame.x * u.sin())) / rho;
+                    let weight = w * 0.5 * step * du;
+                    i_area -= g_area(v) * weight;
+                    i_volume -= g_vol(u, v) * weight;
+                }
+            }
+        }
+        // The lift must close: back at its first point on the same branch.
+        if let (Some((fu, fv)), Some((lu, lv))) = (first, prev) {
+            if (near(fu, lu) - fu).abs() > 1.0 || (near(fv, lv) - fv).abs() > 1.0 {
+                return None;
+            }
+        }
+    }
+    let (area, volume) = (s * i_area, i_volume / 3.0);
     (area.is_finite() && volume.is_finite()).then_some((area, volume))
 }
 
@@ -1002,7 +1189,7 @@ fn curved_integrals(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64, Vecto
     let polys: Vec<Vec<Vector2>> = f
         .loops
         .iter()
-        .map(|l| arrange::loop_polygon(&g, l))
+        .map(|l| super::piece::loop_polygon(&g, l))
         .collect();
     if !f.unbounded {
         return integrate_region(f, &polys, c);
@@ -1173,7 +1360,7 @@ fn locate(f: &KeptFace, sel: &Selected, p: Point3) -> Where {
     let q = f.chart.map(p);
     let mut inside = f.unbounded;
     for l in &f.loops {
-        if arrange::inside_polygon(&arrange::loop_polygon(&g, l), q) {
+        if arrange::inside_polygon(&super::piece::loop_polygon(&g, l), q) {
             inside = !inside;
         }
     }
@@ -1205,6 +1392,18 @@ fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
             lo = lo.min(&(frame.origin - r));
             hi = hi.max(&(frame.origin + r));
         }
+    }
+    // A torus face reaches round its tube past its edges: the whole torus's
+    // box.
+    if let AnalyticSurface::Torus {
+        frame,
+        major,
+        minor,
+    } = f.surface
+    {
+        let r = Vector3::new(major + minor, major + minor, major + minor);
+        lo = lo.min(&(frame.origin - r));
+        hi = hi.max(&(frame.origin + r));
     }
     // A cone face holding its apex reaches it, past every edge.
     if let AnalyticSurface::Cone { frame, .. } = f.surface {
@@ -1244,7 +1443,8 @@ fn ray_surface(f: &KeptFace) -> RaySurface {
             sin: half_angle.sin(),
             cos: half_angle.cos(),
         },
-        _ => RaySurface::Plane {
+        AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
+        AnalyticSurface::Plane { .. } => RaySurface::Plane {
             origin: f.origin,
             normal: f.normal,
         },

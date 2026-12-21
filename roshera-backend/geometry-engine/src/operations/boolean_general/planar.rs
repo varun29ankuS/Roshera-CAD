@@ -4,9 +4,11 @@
 //!
 //! The stages, as springrep's `Work::finish` runs them:
 //! 1. **Read.** Every face of both operands as its [`Domain`] (phase P3b),
-//!    its surface and outward normal, and its loops of edges. A face on a
-//!    cone or a torus, or an edge that is not a line, circle or ellipse, is
-//!    refused here with a type (phases P3d2 to P3d4).
+//!    its surface and outward normal, and its loops of edges. A surface off
+//!    the five, a torus face that winds round its axis with no meridian seam
+//!    (no annulus chart of it is cut along a seam of its own), or an edge
+//!    that is not a line, circle, ellipse or exact swept branch, is refused
+//!    here with a type.
 //! 2. **Meet.** Every operand vertex goes into one [`VertexPool`] at
 //!    `LINEAR`. Every edge of one operand meets every face of the other near
 //!    it: a straight edge crosses a plane in closed form, kept where the
@@ -177,6 +179,11 @@ struct OpEdge<'m> {
     straight: bool,
     bbox: (Point3, Point3),
     base: usize,
+    /// The pool vertices at the curve's start and end of the range, as the
+    /// split reads them: `ends`, except on a closed edge whose curve starts
+    /// away from its vertex (a torus primitive's seams), where both are the
+    /// curve's own start, so the split cuts the curve at the vertex.
+    curve_ends: (usize, usize),
 }
 
 /// A face of the result before sewing: a region of an operand face, turned
@@ -437,6 +444,30 @@ fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Optio
                 fa.origin
                     .distance(&fb.origin)
                     .max((axes + (pa - pb).abs()) * reach),
+            )
+        }
+        // Two tori: their centres' distance, their radii's differences, and
+        // how far apart their axes turn the farthest point of the tube (a
+        // torus is its own image with its axis reversed).
+        (
+            A::Torus {
+                frame: fa,
+                major: ra,
+                minor: sa,
+            },
+            A::Torus {
+                frame: fb,
+                major: rb,
+                minor: sb,
+            },
+        ) => {
+            let axes = fa.z.cross(&fb.z).magnitude();
+            Some(
+                fa.origin
+                    .distance(&fb.origin)
+                    .max((ra - rb).abs())
+                    .max((sa - sb).abs())
+                    .max(axes * (ra + sa).max(rb + sb)),
             )
         }
         _ => None,
@@ -1229,9 +1260,25 @@ impl<'m> Work<'m> {
                             pairs.push((fa, fb));
                         }
                     }
+                    (A::Plane { .. }, A::Torus { .. }) | (A::Torus { .. }, A::Plane { .. }) => {
+                        tangent |= self.plane_torus_contact(fa, fb)?;
+                        let (cut, touched, points) = self.surface_pair(fa, fb)?;
+                        tangent |= touched;
+                        extra.extend(points);
+                        for b in cut {
+                            if !b.curve.is_exact() {
+                                return Err(GeneralBooleanError::UnsupportedPair {
+                                    a: x.surface.kind(),
+                                    b: y.surface.kind(),
+                                });
+                            }
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
                     (
-                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. },
-                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. },
+                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. } | A::Torus { .. },
+                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. } | A::Torus { .. },
                     ) => {
                         let (cut, touched, points) = self.curved_pair(fa, fb)?;
                         tangent |= touched;
@@ -1438,8 +1485,16 @@ impl<'m> Work<'m> {
         // the apex (a node), or the apex alone (a touch). That point cuts the
         // rulings and is a contact, checked as a touch is, where both faces
         // reach it. A plane and a cylinder or a sphere have no such point.
-        let cone = matches!(x.surface, AnalyticSurface::Cone { .. })
-            || matches!(y.surface, AnalyticSurface::Cone { .. });
+        // A plane meets a torus at points too: touching its top or its
+        // outside, and crossing itself where it touches the tube's inside
+        // (a figure eight).
+        let cone = matches!(
+            x.surface,
+            AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
+        ) || matches!(
+            y.surface,
+            AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
+        );
         let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
         let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
         let points: Vec<Point3> = if cone {
@@ -1539,6 +1594,81 @@ impl<'m> Work<'m> {
         ))
     }
 
+    /// Whether the plane of one of faces `fa`, `fb` touches the other's
+    /// torus where both faces reach. The torus's normal lies along the
+    /// plane's (either way) at four points, or, where the plane is square to
+    /// the axis, along its top and bottom circles. Where the plane passes
+    /// through one exactly ([`TANGENT_EXACT`]) it touches the torus there (on
+    /// its outside or its top a point or a circle that cuts nothing; on the
+    /// tube's inside the section crosses itself, a figure eight): a contact,
+    /// checked before the result is returned. A hair off one (past rounding,
+    /// within [`tol::BAND`]) is refused: the section there is thinner than
+    /// the model holds, or two of its branches pass a hair apart.
+    fn plane_torus_contact(&self, fa: usize, fb: usize) -> Result<bool> {
+        let (x, y) = (&self.faces[fa], &self.faces[fb]);
+        let (plane, ring) = if x.is_plane() { (x, y) } else { (y, x) };
+        let AnalyticSurface::Torus {
+            frame,
+            major,
+            minor,
+        } = ring.surface
+        else {
+            return Ok(false);
+        };
+        let n = plane.normal;
+        let nz = n.dot(&frame.z);
+        let perp = n - frame.z * nz;
+        let (pb, cb) = (padded(plane.bbox, tol::BAND), padded(ring.bbox, tol::BAND));
+        // The points where the torus's normal is ±n, and whether each stands
+        // for a whole circle about the axis.
+        let mut points: Vec<(Point3, bool)> = Vec::new();
+        match super::surface::unit(perp) {
+            Some(e) if perp.magnitude() > tol::ANGULAR => {
+                for e_u in [e, -e] {
+                    let ne = n.dot(&e_u);
+                    let len = ne.hypot(nz);
+                    for sgn in [1.0, -1.0] {
+                        let (cv, sv) = (sgn * ne / len, sgn * nz / len);
+                        points.push((
+                            frame.origin + e_u * (major + minor * cv) + frame.z * (minor * sv),
+                            false,
+                        ));
+                    }
+                }
+            }
+            _ => {
+                for sgn in [1.0, -1.0] {
+                    points.push((
+                        frame.origin + frame.z * (sgn * minor) + frame.x * major,
+                        true,
+                    ));
+                }
+            }
+        }
+        let mut touch = false;
+        for (p, circle) in points {
+            let d = n.dot(&(p - plane.origin));
+            if !tol::within(d.abs(), tol::BAND, p) {
+                continue;
+            }
+            let reached = if circle {
+                overlap(&pb, &cb)
+            } else {
+                overlap(&(p, p), &pb) && overlap(&(p, p), &cb)
+            };
+            if !reached {
+                continue;
+            }
+            if !tol::within(d.abs(), TANGENT_EXACT, p) {
+                return Err(GeneralBooleanError::UnsupportedContact(
+                    "a plane stands a hair from tangent to a torus",
+                ));
+            }
+            touch = true;
+        }
+        Ok(touch)
+    }
+
     /// Stage 4: every edge and every intersection curve cut at the pool's
     /// vertices; a closed curve no vertex cuts given a vertex of its own;
     /// each piece's shape.
@@ -1553,7 +1683,7 @@ impl<'m> Work<'m> {
                     curve: oe.curve,
                     range: oe.range,
                     closed: false,
-                    ends: Some(oe.ends),
+                    ends: Some(oe.curve_ends),
                     tol: tol::LINEAR,
                     origin: Origin::Edge(eid),
                 });
@@ -1654,6 +1784,17 @@ impl<'m> Work<'m> {
                     let along = fwd == oe.forward;
                     if !along {
                         seq.reverse();
+                    }
+                    // A closed edge whose curve starts away from its vertex
+                    // is run from the piece that leaves the vertex.
+                    if oe.curve_ends != oe.ends {
+                        let v = oe.ends.0;
+                        if let Some(i) = seq.iter().position(|&p| {
+                            self.ends(p)
+                                .is_some_and(|(a, b)| if along { a == v } else { b == v })
+                        }) {
+                            seq.rotate_left(i);
+                        }
                     }
                     let start = if along { oe.ends.0 } else { oe.ends.1 };
                     let start_point = self.point(start);
@@ -1906,6 +2047,9 @@ impl<'m> Work<'m> {
                 })
             })
             .collect();
+        if matches!(self.faces[f].chart, Chart::Torus { .. }) {
+            return self.torus_regions(f, cuts);
+        }
         arrange::split_on(
             &self.geo(f),
             self.boundary[f].clone(),
@@ -1913,6 +2057,140 @@ impl<'m> Work<'m> {
             self.faces[f].unbounded,
         )
         .map_err(|e| GeneralBooleanError::Arrangement(e.what()))
+    }
+
+    /// Stage 5 on a torus face, traced in its annulus chart
+    /// ([`Chart::Torus`]): a half that ends at a vertex on the chart's cut
+    /// ends at the vertex's inner image (its own id) where the piece leaves
+    /// the vertex past the cut (`u′` near 0), at its outer image (the id a
+    /// pool's length on) where it leaves before it (`u′` near 2π); a boundary
+    /// half lying along the cut takes the images its loop's neighbours lead
+    /// to. The regions come back with the vertices' own ids.
+    fn torus_regions(&self, f: usize, cuts: Vec<Half>) -> Result<(Vec<Region>, Option<usize>)> {
+        let geo = self.geo(f);
+        let big = self.pool_points().len();
+        // Of piece `p`'s samples from its start (or end) inward, the first
+        // clear of the cut: whether it lies before the cut (the outer image);
+        // `None` for a piece along the cut.
+        let leaves_outer = |p: usize, from_start: bool| -> Option<bool> {
+            let s = &self.shapes[p];
+            let n = s.samples.len();
+            (1..n).find_map(|k| {
+                let q = s.samples[if from_start { k } else { n - 1 - k }];
+                if geo.on_cut(q) {
+                    return None;
+                }
+                geo.chart
+                    .torus_angles(q)
+                    .map(|(up, _)| up > std::f64::consts::PI)
+            })
+        };
+        // A half's end at vertex `v`, `start` for its first: `None` where
+        // the vertex is on the cut and the piece runs along it.
+        let end_id = |h: &Half, v: usize, start: bool| -> Option<usize> {
+            if !geo.on_cut(self.point(v)) {
+                return Some(v);
+            }
+            // The half's start is its piece's start when it runs forward.
+            let outer = leaves_outer(h.piece, start == h.fwd)?;
+            Some(if outer { v + big } else { v })
+        };
+        let unresolved = || {
+            GeneralBooleanError::Arrangement("a torus face's boundary lies along its chart's cut")
+        };
+        let mut boundary: Vec<Vec<Half>> = Vec::with_capacity(self.boundary[f].len());
+        for lp in &self.boundary[f] {
+            let m = lp.len();
+            let mut ends: Vec<(Option<usize>, Option<usize>)> = lp
+                .iter()
+                .map(|h| (end_id(h, h.from, true), end_id(h, h.to, false)))
+                .collect();
+            // Along the cut: each end as its neighbour's, and a half lying
+            // along it on one image all its length.
+            let image_of = |id: usize, v: usize| if id >= big { v + big } else { v };
+            for _ in 0..m {
+                let mut changed = false;
+                for i in 0..m {
+                    match ends[i] {
+                        (Some(a), None) => {
+                            ends[i].1 = Some(image_of(a, lp[i].to));
+                            changed = true;
+                        }
+                        (None, Some(b)) => {
+                            ends[i].0 = Some(image_of(b, lp[i].from));
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    let (prev, next) = ((i + m - 1) % m, (i + 1) % m);
+                    if ends[i].0.is_none() {
+                        if let Some(t) = ends[prev].1 {
+                            ends[i].0 = Some(t);
+                            changed = true;
+                        }
+                    }
+                    if ends[i].1.is_none() {
+                        if let Some(t) = ends[next].0 {
+                            ends[i].1 = Some(t);
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let mut halves = Vec::with_capacity(m);
+            for (h, e) in lp.iter().zip(&ends) {
+                let (Some(from), Some(to)) = *e else {
+                    return Err(unresolved());
+                };
+                halves.push(Half {
+                    piece: h.piece,
+                    from,
+                    to,
+                    fwd: h.fwd,
+                });
+            }
+            boundary.push(halves);
+        }
+        let mut lifted_cuts = Vec::with_capacity(cuts.len());
+        for c in &cuts {
+            let (Some(from), Some(to)) = (end_id(c, c.from, true), end_id(c, c.to, false)) else {
+                return Err(GeneralBooleanError::Arrangement(
+                    "a cut of a torus face runs along its chart's cut",
+                ));
+            };
+            lifted_cuts.push(Half {
+                piece: c.piece,
+                from,
+                to,
+                fwd: c.fwd,
+            });
+        }
+        let (regions, open) = arrange::split_on(&geo, boundary, lifted_cuts, false)
+            .map_err(|e| GeneralBooleanError::Arrangement(e.what()))?;
+        let own = |v: usize| if v >= big { v - big } else { v };
+        Ok((
+            regions
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|l| {
+                            l.into_iter()
+                                .map(|h| Half {
+                                    piece: h.piece,
+                                    from: own(h.from),
+                                    to: own(h.to),
+                                    fwd: h.fwd,
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect(),
+            open,
+        ))
     }
 
     /// The faces of operand `side` as a ray reads them.
@@ -1936,7 +2214,8 @@ impl<'m> Work<'m> {
                         sin: half_angle.sin(),
                         cos: half_angle.cos(),
                     },
-                    _ => RaySurface::Plane {
+                    AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
+                    AnalyticSurface::Plane { .. } => RaySurface::Plane {
                         origin: f.origin,
                         normal: f.normal,
                     },
@@ -2019,7 +2298,7 @@ impl<'m> Work<'m> {
         let geo = self.geo(f);
         let polys: Vec<Vec<Vector2>> = region
             .iter()
-            .map(|l| arrange::loop_polygon(&geo, l))
+            .map(|l| super::piece::loop_polygon(&geo, l))
             .collect();
         let mut found: Vec<(Vector2, f64)> = arrange::interior_points(&polys)
             .into_iter()
@@ -2169,7 +2448,7 @@ impl<'m> Work<'m> {
         insides: Vec<Option<(Point3, Vector3)>>,
     ) -> FaceSplit {
         let geo = self.geo(f);
-        let poly = |l: &Vec<Half>| -> Vec<Vector2> { arrange::loop_polygon(&geo, l) };
+        let poly = |l: &Vec<Half>| -> Vec<Vector2> { super::piece::loop_polygon(&geo, l) };
         let area = self.boundary[f]
             .iter()
             .map(|l| arrange::polygon_area(&poly(l)))
@@ -2278,7 +2557,8 @@ fn plane_line(x: &OpFace, y: &OpFace) -> Option<Line> {
 }
 
 /// Face `fid` of operand `side` (solid `solid`), read: refused unless its
-/// surface is a plane, a cylinder or a sphere.
+/// surface is one of the five, and a torus face unless its annulus chart has
+/// a meridian to be cut along ([`torus_cut`]).
 fn read_face<'m>(
     model: &'m BRepModel,
     side: usize,
@@ -2299,9 +2579,6 @@ fn read_face<'m>(
         kind,
     };
     let surface = AnalyticSurface::from_surface(ks).map_err(|_| unsupported(ks.type_name()))?;
-    if matches!(surface, AnalyticSurface::Torus { .. }) {
-        return Err(unsupported(surface.kind()));
-    }
     let dom = face_domain(model, fid)?;
     let frame = *surface.frame();
     let (normal, e1, e2) = match surface {
@@ -2394,7 +2671,26 @@ fn read_face<'m>(
                 1e-3 * s_mid.max(1e-3),
             )
         }
-        _ => return Err(unsupported(surface.kind())),
+        AnalyticSurface::Torus { major, minor, .. } => {
+            // A face reaches round its tube past every edge it has: the
+            // whole torus's box, which every test it prunes then reads.
+            let reach = Vector3::new(major + minor, major + minor, major + minor);
+            grow(&mut bbox, frame.origin - reach);
+            grow(&mut bbox, frame.origin + reach);
+            let u_cut = torus_cut(model, &frame, &loops, &dom).ok_or_else(|| {
+                unsupported("torus face that winds round its axis with no seam along a meridian")
+            })?;
+            // Oriented at the point of the chart farthest from the cut, on
+            // the tube's outside, outward as the face is.
+            let side_sign = if dom.reversed { -1.0 } else { 1.0 };
+            let u = u_cut + std::f64::consts::PI;
+            let e = frame.x * u.cos() + frame.y * u.sin();
+            Chart::torus(frame, major, minor, u_cut).oriented(
+                frame.origin + e * (major + minor),
+                e * side_sign,
+                1e-3 * minor,
+            )
+        }
     };
     Ok(OpFace {
         side,
@@ -2410,6 +2706,54 @@ fn read_face<'m>(
         chart,
         unbounded: false,
     })
+}
+
+/// Where a torus face's annulus chart is cut ([`Chart::Torus`]): along the
+/// meridian of the face's own seam there (an edge a loop runs both ways
+/// whose points all lie at one angle about the axis), else, where the face's
+/// angles about the axis leave a gap, along the meridian in the middle of the
+/// gap. `None` for a face that winds round the axis with no meridian seam: no
+/// meridian is off it, and none is its own.
+fn torus_cut(
+    model: &BRepModel,
+    frame: &super::surface::Frame,
+    loops: &[Vec<(u32, bool)>],
+    dom: &Domain<'_>,
+) -> Option<f64> {
+    let angle = |p: Point3| {
+        let w = p - frame.origin;
+        w.dot(&frame.y).atan2(w.dot(&frame.x))
+    };
+    for lp in loops {
+        for &(e, _) in lp {
+            let both =
+                lp.iter().any(|&(x, f)| x == e && f) && lp.iter().any(|&(x, f)| x == e && !f);
+            if !both {
+                continue;
+            }
+            let Some(edge) = model.edges.get(e) else {
+                continue;
+            };
+            let Some(curve) = model.curves.get(edge.curve_id) else {
+                continue;
+            };
+            let (r0, r1) = (edge.param_range.start, edge.param_range.end);
+            let us: Vec<f64> = (0..=8)
+                .filter_map(|k| curve.point_at(r0 + (r1 - r0) * k as f64 / 8.0).ok())
+                .map(angle)
+                .collect();
+            let Some(&u0) = us.first() else { continue };
+            let wrap = |d: f64| {
+                (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+            };
+            if us.len() == 9 && us.iter().all(|&u| wrap(u - u0).abs() <= 1e-9) {
+                return Some(u0);
+            }
+        }
+    }
+    let (lo, hi) = (dom.lo.x, dom.hi.x);
+    let gap = std::f64::consts::TAU - (hi - lo);
+    (gap > 1e-6).then_some(hi + 0.5 * gap)
 }
 
 /// Edge `eid`, read: refused unless it is straight, a circle or arc, or an
@@ -2481,13 +2825,26 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         pool.vertex(vp(edge.end_vertex)?)?,
     );
     let forward = edge.orientation.is_forward();
+    let ends = if forward { (s, e) } else { (e, s) };
+    // A closed edge whose curve starts away from its vertex (a torus
+    // primitive's seam circles): the split runs the curve from its own start,
+    // a vertex of the pool, and cuts it at the edge's vertex.
+    let curve_ends = if edge.start_vertex == edge.end_vertex
+        && c0.distance(&vp(edge.start_vertex)?) > tol::LINEAR
+    {
+        let p = pool.vertex(c0)?;
+        (p, p)
+    } else {
+        ends
+    };
     Ok(OpEdge {
         curve,
         range: (r0, r1),
-        ends: if forward { (s, e) } else { (e, s) },
+        ends,
         forward,
         straight,
         bbox,
         base: usize::MAX,
+        curve_ends,
     })
 }

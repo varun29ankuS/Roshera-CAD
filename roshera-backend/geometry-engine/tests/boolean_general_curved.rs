@@ -400,11 +400,13 @@ fn a_ball_inside_a_box_and_a_ball_apart_from_one() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A cylinder crossed by a torus: a face on a torus is not taken yet
-/// (phase P3d4), so the pair is refused with its type, before anything is
-/// written. (Until P3d2 this test crossed two cylinders, and until P3d3 a
-/// cylinder and a cone, pairs those phases take; it was re-pointed each
-/// time at a pair still refused.)
+/// A cylinder crossed by a torus (their axes square, missing each other):
+/// the pair's intersection has no closed form and no swept family, and the
+/// marcher's fitted branch is not taken, so the pair is refused with its
+/// type, before anything is written. (Until P3d2 this test crossed two
+/// cylinders, until P3d3 a cylinder and a cone, and until P3d5 it was refused
+/// for the torus face itself; it is re-pointed each time at a pair still
+/// refused.)
 #[test]
 fn crossing_cylinders_are_refused_and_nothing_is_written() {
     let mut m = BRepModel::new();
@@ -433,7 +435,10 @@ fn crossing_cylinders_are_refused_and_nothing_is_written() {
         assert!(
             matches!(
                 r,
-                Err(GeneralBooleanError::UnsupportedSurface { kind: "torus", .. })
+                Err(GeneralBooleanError::UnsupportedPair {
+                    a: "cylinder",
+                    b: "torus"
+                })
             ),
             "{op:?}: {r:?}"
         );

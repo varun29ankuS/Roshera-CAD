@@ -386,13 +386,38 @@ fn line_cone(o: Point3, d: Vector3, s: &AnalyticSurface, frame: &Frame, half_ang
 /// every place it can touch. That holds for a tube that reaches its axis as
 /// for a ring: the quartic is the product of the two sheets' own.
 fn line_torus(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> Vec<f64> {
+    match torus_knots(o, d, s, range) {
+        Some(knots) => roots_between(&mut |t: f64| signed_distance(s, o + d * t), &knots),
+        None => Vec::new(),
+    }
+}
+
+/// Where the ray `o + t·d`, `t ≥ 0`, crosses the torus `s` ([`line_torus`]);
+/// `None` where it touches it: where the quartic is stationary within the
+/// tolerance of the surface (a graze, or the ray starting on it), which side
+/// the ray passes is not read.
+pub(crate) fn ray_torus(o: Point3, d: Vector3, s: &AnalyticSurface) -> Option<Vec<f64>> {
+    let Some(knots) = torus_knots(o, d, s, (0.0, f64::INFINITY)) else {
+        return Some(Vec::new());
+    };
+    let mut f = |t: f64| signed_distance(s, o + d * t);
+    if knots.iter().any(|&t| f(t).abs() <= tol::LINEAR) {
+        return None;
+    }
+    Some(roots_between(&mut f, &knots))
+}
+
+/// The line `o + t·d` over `range` against the torus `s`: the stretch within
+/// a sphere a little wider than the torus's, cut at the quartic's stationary
+/// points ([`line_torus`]); `None` where the line misses that sphere.
+fn torus_knots(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> Option<Vec<f64>> {
     let AnalyticSurface::Torus {
         frame,
         major,
         minor,
     } = *s
     else {
-        return Vec::new();
+        return None;
     };
     let (lo, ld) = (to_local(&frame, o), dir_to_local(&frame, d));
     let (big, small) = (major, minor);
@@ -403,14 +428,14 @@ fn line_torus(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> 
     let (b, c) = (lo.dot(&ld), lo.dot(&lo) - reach * reach);
     let disc = b * b - c;
     if disc < 0.0 {
-        return Vec::new();
+        return None;
     }
     let (t0, t1) = (
         (-b - disc.sqrt()).max(range.0),
         (-b + disc.sqrt()).min(range.1),
     );
     if t0 > t1 {
-        return Vec::new();
+        return None;
     }
     let k = big * big - small * small;
     let sq = [lo.dot(&lo) + k, 2.0 * b, 1.0];
@@ -429,7 +454,7 @@ fn line_torus(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> 
     let mut knots = vec![t0];
     knots.extend(edge_curve::stationary_points(&q, t0, t1));
     knots.push(t1);
-    roots_between(&mut |t: f64| signed_distance(s, o + d * t), &knots)
+    Some(knots)
 }
 
 /// A circle (radius `r`, centre `c`, in-plane axes `eu`, `ev`, unit normal

@@ -284,14 +284,160 @@ impl PieceShape {
 }
 
 /// Pieces drawn in a face's chart, between the pool's points.
+///
+/// On a torus's annulus chart ([`Chart::Torus`]) a node id at or past
+/// `points.len()` is the outer image (a period past the cut) of the vertex
+/// `id − points.len()`, and a vertex on the cut with its own id is the inner
+/// image; a half is drawn from its start node's image, each sample's angle
+/// from the cut continued from the last ([`ChartGeo::torus_half`]).
 pub(crate) struct ChartGeo<'a> {
     pub chart: Chart,
     pub shapes: &'a [PieceShape],
     pub points: &'a [Point3],
 }
 
+/// The distance from a torus's cut meridian within which a vertex lies on it.
+const ON_CUT: f64 = 10.0 * super::tol::LINEAR;
+
+impl ChartGeo<'_> {
+    /// The point of node `id` and whether it is a vertex's outer image.
+    fn node_point(&self, id: usize) -> (Point3, bool) {
+        let n = self.points.len();
+        if id >= n {
+            (self.points[id - n], true)
+        } else {
+            (self.points[id], false)
+        }
+    }
+
+    /// On a torus chart, whether `p` lies on the cut meridian (within
+    /// [`ON_CUT`]).
+    pub(crate) fn on_cut(&self, p: Point3) -> bool {
+        let Chart::Torus { frame, .. } = self.chart else {
+            return false;
+        };
+        let Some((up, _)) = self.chart.torus_angles(p) else {
+            return false;
+        };
+        let w = p - frame.origin;
+        let rho = w.dot(&frame.x).hypot(w.dot(&frame.y));
+        up.min(std::f64::consts::TAU - up) * rho <= ON_CUT
+    }
+
+    /// On a torus chart, node `id`'s angles: `u′` 0 for a vertex on the cut
+    /// with its own id, a period for its outer image.
+    fn node_angles(&self, id: usize) -> (f64, f64) {
+        let (p, outer) = self.node_point(id);
+        let (up, v) = self.chart.torus_angles(p).unwrap_or((0.0, 0.0));
+        if outer {
+            (std::f64::consts::TAU, v)
+        } else if self.on_cut(p) {
+            (0.0, v)
+        } else {
+            (up, v)
+        }
+    }
+
+    /// `up`, an angle from the cut, moved by whole periods nearest `prev`.
+    fn continued(up: f64, prev: f64) -> f64 {
+        let t = std::f64::consts::TAU;
+        up + ((prev - up) / t).round() * t
+    }
+
+    /// A half's image on a torus chart: from its start node's image, its
+    /// samples continued one from the last, to its end node's image.
+    fn torus_half(&self, h: &Half) -> Vec<Vector2> {
+        let (u0, v0) = self.node_angles(h.from);
+        let (u1, v1) = self.node_angles(h.to);
+        let s = &self.shapes[h.piece];
+        let n = s.samples.len();
+        let mut out = Vec::with_capacity(n.max(2));
+        out.push(self.chart.torus_image(u0, v0));
+        if !s.straight {
+            let mut prev = u0;
+            for k in 1..n - 1 {
+                let i = if h.fwd { k } else { n - 1 - k };
+                let (up, v) = self.chart.torus_angles(s.samples[i]).unwrap_or((0.0, 0.0));
+                prev = Self::continued(up, prev);
+                out.push(self.chart.torus_image(prev, v));
+            }
+        }
+        out.push(self.chart.torus_image(u1, v1));
+        out
+    }
+
+    /// The angles a half leaves its start at on a torus chart.
+    fn torus_leave(&self, h: &Half) -> (f64, f64) {
+        let (u0, v0) = self.node_angles(h.from);
+        let o = self.chart.torus_image(u0, v0);
+        let s = &self.shapes[h.piece];
+        let at = |p: Point3| {
+            let (up, v) = self.chart.torus_angles(p).unwrap_or((0.0, 0.0));
+            let q = self.chart.torus_image(Self::continued(up, u0), v);
+            direction_angle(Vector2::new(q.x - o.x, q.y - o.y)).unwrap_or(0.0)
+        };
+        if s.straight {
+            let (u1, v1) = self.node_angles(h.to);
+            let q = self.chart.torus_image(u1, v1);
+            let a = direction_angle(Vector2::new(q.x - o.x, q.y - o.y)).unwrap_or(0.0);
+            return (a, a);
+        }
+        let near = if h.fwd { s.near[0] } else { s.near[1] };
+        (at(near[0]), at(near[1]))
+    }
+}
+
+/// A loop's image as one closed polygon in `geo`'s chart. On a torus chart
+/// the loop's ids are the vertices' own (no outer image), so the whole loop
+/// is drawn continued from its point farthest from the cut: a region of the
+/// annulus never crosses the cut, and a stretch along it takes the image its
+/// neighbours lead to.
+pub(crate) fn loop_polygon(geo: &ChartGeo, lp: &[Half]) -> Vec<Vector2> {
+    let Chart::Torus { frame, .. } = geo.chart else {
+        return super::arrange::loop_polygon(geo, lp);
+    };
+    let mut pts: Vec<Point3> = Vec::new();
+    for h in lp {
+        pts.push(geo.points[h.from]);
+        let s = &geo.shapes[h.piece];
+        let n = s.samples.len();
+        if !s.straight {
+            for k in 1..n - 1 {
+                pts.push(s.samples[if h.fwd { k } else { n - 1 - k }]);
+            }
+        }
+    }
+    let angles: Vec<(f64, f64)> = pts
+        .iter()
+        .map(|p| geo.chart.torus_angles(*p).unwrap_or((0.0, 0.0)))
+        .collect();
+    let clear = |i: usize| {
+        let w = pts[i] - frame.origin;
+        let up = angles[i].0;
+        up.min(std::f64::consts::TAU - up) * w.dot(&frame.x).hypot(w.dot(&frame.y))
+    };
+    let Some(k) = (0..pts.len()).max_by(|&a, &b| clear(a).total_cmp(&clear(b))) else {
+        return Vec::new();
+    };
+    let m = pts.len();
+    let mut ups = vec![0.0; m];
+    ups[k] = angles[k].0;
+    let mut prev = ups[k];
+    for j in 1..m {
+        let i = (k + j) % m;
+        prev = ChartGeo::continued(angles[i].0, prev);
+        ups[i] = prev;
+    }
+    (0..m)
+        .map(|i| geo.chart.torus_image(ups[i], angles[i].1))
+        .collect()
+}
+
 impl Geometry for ChartGeo<'_> {
     fn image(&self, h: &Half) -> Vec<Vector2> {
+        if matches!(self.chart, Chart::Torus { .. }) {
+            return self.torus_half(h);
+        }
         let (a, b) = (
             self.chart.map(self.points[h.from]),
             self.chart.map(self.points[h.to]),
@@ -312,6 +458,9 @@ impl Geometry for ChartGeo<'_> {
     }
 
     fn leave(&self, h: &Half) -> (f64, f64) {
+        if matches!(self.chart, Chart::Torus { .. }) {
+            return self.torus_leave(h);
+        }
         let s = &self.shapes[h.piece];
         if s.straight {
             let (p, q) = (

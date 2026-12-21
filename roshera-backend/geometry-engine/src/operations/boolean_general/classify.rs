@@ -1,5 +1,5 @@
-//! Whether a point lies inside a solid bounded by planar, cylindrical and
-//! spherical faces, by the parity of a ray's crossings of its exact faces. A
+//! Whether a point lies inside a solid bounded by planar, cylindrical,
+//! spherical, conical and toroidal faces, by the parity of a ray's crossings of its exact faces. A
 //! ray that passes through a face's boundary, runs along a face, grazes a
 //! curved face, or starts on one is ambiguous, and the next direction is
 //! tried; when every direction is ambiguous the answer is `None`, which the
@@ -25,6 +25,7 @@
 //! first.
 
 use super::domain::Where;
+use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Point3, Vector3};
 
@@ -60,6 +61,8 @@ pub(crate) enum RaySurface {
         sin: f64,
         cos: f64,
     },
+    /// A torus, met at the roots of its quartic along the ray.
+    Torus(AnalyticSurface),
 }
 
 /// A face as a ray reads it: its surface, its box, and where a point of its
@@ -106,6 +109,9 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
     if let RaySurface::Cone { apex, z, sin, cos } = *s {
         return cone_hits(apex, z, sin, cos, p, d);
     }
+    if let RaySurface::Torus(t) = *s {
+        return torus_hits(&t, p, d);
+    }
     // |w + t·e|² = r² with w, e the parts of p − centre and d the surface
     // reads (square to a cylinder's axis; whole for a sphere).
     let (w, e, r, axis) = match *s {
@@ -114,7 +120,9 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
             (w - z * w.dot(&z), d - z * d.dot(&z), r, Some((o, z)))
         }
         RaySurface::Sphere { c, r } => (p - c, d, r, None),
-        RaySurface::Plane { .. } | RaySurface::Cone { .. } => return Some(Vec::new()),
+        RaySurface::Plane { .. } | RaySurface::Cone { .. } | RaySurface::Torus(_) => {
+            return Some(Vec::new())
+        }
     };
     let a = e.dot(&e);
     if a <= tol::TANGENT * tol::TANGENT {
@@ -235,6 +243,23 @@ fn cone_hits(
             return None;
         }
         out.push((t, n));
+    }
+    Some(out)
+}
+
+/// The parameters along the ray `p + t·d` (unit `d`) where it crosses the
+/// torus `t`, with its outward surface normal there; `None` where it touches
+/// the torus (a stationary point of the quartic within the tolerance of the
+/// surface, [`super::csi::ray_torus`]) or crosses it within the tangent angle.
+fn torus_hits(t: &AnalyticSurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vector3)>> {
+    let roots = super::csi::ray_torus(p, d, t)?;
+    let mut out = Vec::with_capacity(roots.len());
+    for r in roots {
+        let n = t.normal_near(p + d * r)?;
+        if n.dot(&d).abs() < tol::TANGENT {
+            return None;
+        }
+        out.push((r, n));
     }
     Some(out)
 }

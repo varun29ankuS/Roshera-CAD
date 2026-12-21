@@ -269,8 +269,20 @@ pub(crate) fn follow(
     hint: Vector2,
     side: &dyn Fn(Vector2) -> f64,
 ) -> Vector2 {
-    follow_at(s, curve, (t0, t1), hint, side, 0)
+    // In equal steps first: a step whose ends are one point (a whole circle
+    // round a torus's tube, its meridian) shows no turn to halve, and the
+    // image would come back where it started, a period short.
+    let mut uv = hint;
+    for k in 0..FOLLOW_STEPS {
+        let a = t0 + (t1 - t0) * k as f64 / FOLLOW_STEPS as f64;
+        let b = t0 + (t1 - t0) * (k + 1) as f64 / FOLLOW_STEPS as f64;
+        uv = follow_at(s, curve, (a, b), uv, side, 0);
+    }
+    uv
 }
+
+/// The equal steps [`follow`] takes before it halves any.
+const FOLLOW_STEPS: usize = 16;
 
 fn follow_at(
     s: &AnalyticSurface,
