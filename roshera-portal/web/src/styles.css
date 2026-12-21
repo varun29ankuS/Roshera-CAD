@@ -452,45 +452,20 @@ progress { width: 100%; height: 6px; accent-color: var(--blue); }
 .door + .door:hover { color: var(--fg); border-color: var(--blue); }
 .wl-signin { margin: 18px 0 0; font-size: 14px; color: var(--mute); }
 
-/* the drawn example: the workspace on a drawing sheet */
-.example { margin: 0; }
-.ex-sheet { position: relative; padding: 112px 22px 22px; border: 1px solid var(--line); border-radius: 18px; background-color: #fbfbf8; background-image: linear-gradient(var(--line-soft) 1px, transparent 1px), linear-gradient(90deg, var(--line-soft) 1px, transparent 1px); background-size: 24px 24px; background-position: -1px -1px; }
-.ex-part { position: absolute; left: 24px; top: 14px; width: 200px; height: auto; }
-.ex-note { position: absolute; left: 236px; top: 34px; font: 400 11px var(--mono); color: var(--mute); }
-.ex-outline { fill: none; stroke: var(--fg); stroke-width: 1.6; stroke-linejoin: round; }
-.ex-dim { fill: none; stroke: var(--blue); stroke-width: 1; }
-.ex-centre { fill: none; stroke: var(--mute); stroke-width: 0.8; stroke-dasharray: 6 2 1 2; }
-.ex-app { position: relative; display: grid; grid-template-columns: 150px minmax(0, 1fr); border: 1px solid var(--line); border-radius: 12px; background: var(--card); overflow: hidden; box-shadow: 0 30px 50px -34px rgba(29, 35, 48, 0.45); font-size: 12px; }
-.ex-rail { display: grid; align-content: start; gap: 3px; padding: 10px 8px; background: var(--rail); border-right: 1px solid var(--line); }
-.ex-rail-h { font-weight: 600; font-size: 12.5px; padding: 0 6px 4px; }
-.ex-ri { display: grid; padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; }
-.ex-ri b { font-weight: 500; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ex-ri em { font-style: normal; font-size: 11px; color: var(--mute); }
-.ex-ri.on { background: var(--card); border-color: var(--line); box-shadow: inset 3px 0 var(--blue); }
-.ex-pane { display: grid; gap: 6px; padding: 14px 14px 14px; min-width: 0; }
-.ex-title { font-weight: 650; font-size: 16px; letter-spacing: -0.01em; }
-.ex-facts { color: var(--mute); }
-.ex-files { display: flex; gap: 5px; margin-bottom: 4px; }
-.ex-files .ft { font: 600 9.5px var(--mono); font-style: normal; padding: 3px 6px; border-radius: 4px; border: 1px solid; }
-.ex-files .step { color: var(--blue); background: var(--blue-wash); border-color: #c9d6f4; }
-.ex-files .pdf { color: var(--bad); background: var(--bad-wash); border-color: #ecc4bd; }
-.ex-quotes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
-.ex-q { display: grid; gap: 2px; padding: 8px 9px 9px; border: 1px solid var(--line); border-radius: 9px; background: #fff; animation: ex-in 0.7s var(--ease) both; }
-.ex-q:nth-child(2) { animation-delay: 0.45s; }
-.ex-q:nth-child(3) { animation-delay: 0.9s; }
-.ex-q.low { border-color: #9fcbb5; box-shadow: inset 0 3px var(--ok); }
-.ex-q.fast { border-color: #b4c7f0; box-shadow: inset 0 3px var(--blue); }
-.ex-q b { font-weight: 600; font-size: 11.5px; }
-.ex-q strong { font: 650 17px/1.15 var(--sans); letter-spacing: -0.02em; }
-.ex-q small { color: var(--mute); font-size: 11px; }
-.ex-flag { justify-self: start; font: 600 9.5px var(--sans); font-style: normal; padding: 2px 5px; border-radius: 4px; white-space: nowrap; }
-.ex-flag.ok { background: var(--ok-wash); color: var(--ok); }
-.ex-flag.blue { background: var(--blue-wash); color: var(--blue); }
-.ex-flag.none { visibility: hidden; }
-.ex-msg { justify-self: end; max-width: 86%; margin-top: 4px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 10px 10px 10px 3px; background: #fff; animation: ex-in 0.6s var(--ease) 1.5s both; }
-.ex-msg b { display: block; font-size: 10.5px; color: var(--mute); font-weight: 500; }
-@keyframes ex-in { from { opacity: 0; transform: translateY(8px); } }
-.example figcaption { margin-top: 12px; font-size: 13px; color: var(--mute); }
+/* the example job, all genuine output: the kernel's render of a part laid over the drawing the
+   kernel made for it, and a screenshot of the quotes that part got on a test portal */
+.show { min-width: 0; }
+.show figure { margin: 0; }
+.show figcaption { display: grid; gap: 2px; font-size: 13px; line-height: 1.45; color: var(--mute); max-width: 44ch; }
+.show figcaption b { color: var(--fg); font-weight: 600; font-size: 14px; letter-spacing: -0.005em; }
+.show-part figcaption { margin: 0 0 14px 14%; }
+.show-stage { position: relative; margin-left: 14%; }
+.show img { display: block; width: 100%; height: auto; }
+.show .show-sheet { border: 1px solid var(--line); border-radius: 3px; background: #fff; box-shadow: 0 1px 2px rgba(29, 35, 48, 0.05), 0 26px 50px -36px rgba(29, 35, 48, 0.45); }
+.show-stage .show-render { position: absolute; z-index: 2; left: -25%; top: 54%; width: 59%; pointer-events: none; }
+.show .show-quotes { position: relative; z-index: 1; width: 68%; margin: 2.5% 0 0 auto; }
+.show-quotes img { border-radius: 1.45% / 2.93%; box-shadow: 0 1px 2px rgba(29, 35, 48, 0.06), 0 30px 46px -30px rgba(29, 35, 48, 0.5); }
+.show-quotes figcaption { margin-top: 14px; }
 
 .wl-how { padding: 56px 0 48px; border-top: 1px solid var(--line); }
 .wl-how h2, .wl-two h2 { font: 600 clamp(22px, 2.2vw, 28px)/1.2 var(--sans); letter-spacing: -0.02em; margin-bottom: 24px; }
@@ -521,6 +496,8 @@ progress { width: 100%; height: 6px; accent-color: var(--blue); }
 
 @media (max-width: 980px) {
   .wl-hero { grid-template-columns: minmax(0, 1fr); gap: 56px; padding-top: 28px; }
+  .show-part figcaption, .show-stage { margin-left: 18%; }
+  .show-stage .show-render { left: -22%; }
   .route { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 28px; }
   .route li:nth-child(2)::before { content: none; }
   .wl-two { grid-template-columns: minmax(0, 1fr); }
@@ -533,13 +510,10 @@ progress { width: 100%; height: 6px; accent-color: var(--blue); }
   .wl-copy h1 { font-size: 34px; }
   .wl-lead { font-size: 16px; }
   .wl-doors { grid-template-columns: minmax(0, 1fr); }
-  .ex-sheet { padding: 92px 10px 12px; }
-  .ex-part { width: 150px; top: 10px; left: 12px; }
-  .ex-note { left: 172px; top: 26px; }
-  .ex-app { grid-template-columns: minmax(0, 1fr); }
-  .ex-rail { display: none; }
-  .ex-q strong { font-size: 14px; }
-  .ex-flag { font-size: 8.5px; }
+  .show-part figcaption { margin-left: 0; }
+  .show-stage { margin-left: 11%; }
+  .show-stage .show-render { left: -13%; top: 58%; width: 58%; }
+  .show .show-quotes { width: 100%; margin-top: 17%; }
   .route { grid-template-columns: minmax(0, 1fr); }
   .route li { padding: 0 0 0 46px; min-height: 30px; }
   .route li::before { left: 14px; right: auto; top: 30px; bottom: -28px; width: 2px; height: auto; }

@@ -18,6 +18,7 @@ beforeAll(async () => {
   mkdirSync(join(web, 'assets'), { recursive: true });
   writeFileSync(join(web, 'index.html'), '<!doctype html><div id="root"></div>');
   writeFileSync(join(web, 'assets', 'index-abc.js'), 'console.log(1)');
+  writeFileSync(join(web, 'assets', 'part-abc.webp'), 'RIFF....WEBP');
   writeFileSync(outside, 'not for the web');
   h = await startPortal({}, { webDistDir: web });
 });
@@ -43,6 +44,12 @@ describe('serving the web app', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toMatch(/javascript/);
     expect(res.headers.get('cache-control')).toContain('immutable');
+  });
+
+  it('serves the welcome page pictures (WebP) as images', async () => {
+    const webp = await h.client().get('/assets/part-abc.webp');
+    expect(webp.status).toBe(200);
+    expect(webp.headers.get('content-type')).toBe('image/webp');
   });
 
   it('never serves anything outside the build folder', async () => {

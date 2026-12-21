@@ -1,10 +1,17 @@
 import { Link } from 'react-router';
 import { Brand } from '../components/Layout';
+import partDrawing from '../assets/bearing-block-drawing.webp';
+import partRender from '../assets/bearing-block.webp';
+import quotesShot from '../assets/quotes-side-by-side.webp';
 
 /**
  * The portal's front door, for signed-out visitors at the bare address: what it is, the two doors
- * in (clients and shops), how a job goes, why it is safe, and a drawn example of the workspace.
- * Everything in the example is illustrative: no real companies, prices or people.
+ * in (clients and shops), how a job goes, why it is safe, and a real example job.
+ *
+ * Every picture is genuine output, nothing drawn by hand: a bearing block modelled with Roshera's
+ * geometry engine, rendered from the engine's own mesh, its sheet as the drawing engine made it
+ * (raster of its SVG sheet), and a screenshot of that part's quotes on a
+ * test portal. The shop and client names and the prices in it are illustrative.
  */
 export function Welcome() {
   return (
@@ -42,7 +49,7 @@ export function Welcome() {
               Already on the portal? <Link to="/signin">Sign in</Link>
             </p>
           </div>
-          <Example />
+          <Showcase />
         </section>
 
         <section className="wl-how" aria-labelledby="how-h">
@@ -118,71 +125,47 @@ export function Welcome() {
   );
 }
 
-/** A drawn miniature of the workspace with an example job. Not a screenshot; every name is illustrative. */
-function Example() {
+/** The example job: the part and its drawing, layered, then the quotes it got. */
+function Showcase() {
   return (
-    <figure className="example" aria-labelledby="ex-cap">
-      <div className="ex-sheet" aria-hidden="true">
-        <svg className="ex-part" viewBox="0 0 240 120" focusable="false">
-          <path className="ex-outline" d="M20 96 H150 V70 H200 V24 H170 V48 H120 V96" />
-          <circle className="ex-outline" cx="185" cy="36" r="6" />
-          <path className="ex-dim" d="M20 108 H200 M20 103 V113 M200 103 V113" />
-          <path className="ex-centre" d="M185 22 V50 M171 36 H199" />
-        </svg>
-        <span className="ex-note">bracket_revB.step
-          <br />
-          bracket_revB.pdf
-        </span>
-        <div className="ex-app">
-          <div className="ex-rail">
-            <span className="ex-rail-h">Jobs</span>
-            <span className="ex-ri on">
-              <b>Bracket, rev B</b>
-              <em>3 quotes · 3 shops</em>
-            </span>
-            <span className="ex-ri">
-              <b>Shaft sleeve</b>
-              <em>Out for quotes</em>
-            </span>
-            <span className="ex-ri">
-              <b>Cover plate</b>
-              <em>Draft</em>
-            </span>
-          </div>
-          <div className="ex-pane">
-            <span className="ex-title">Bracket, rev B</span>
-            <span className="ex-facts">Aluminium 6061 × 50</span>
-            <span className="ex-files">
-              <i className="ft step">STEP</i>
-              <i className="ft pdf">PDF</i>
-            </span>
-            <div className="ex-quotes">
-              <span className="ex-q low">
-                <em className="ex-flag ok">Lowest price</em>
-                <b>Shop A</b>
-                <strong>₹18,400</strong>
-                <small>12 days</small>
-              </span>
-              <span className="ex-q fast">
-                <em className="ex-flag blue">Shortest lead time</em>
-                <b>Shop B</b>
-                <strong>₹21,900</strong>
-                <small>6 days</small>
-              </span>
-              <span className="ex-q">
-                <em className="ex-flag none">&nbsp;</em>
-                <b>Shop C</b>
-                <strong>₹24,500</strong>
-                <small>15 days</small>
-              </span>
-            </div>
-            <span className="ex-msg">
-              <b>Shop B</b> Can we hold ±0.05 on the bore only?
-            </span>
-          </div>
+    <div className="show">
+      <figure className="show-part" aria-labelledby="show-part-cap">
+        <figcaption id="show-part-cap">
+          <b>Modelled and drawn by Roshera</b>
+          <span>A bearing block from our own geometry engine: the 3D part and its drawing, as a client sends them.</span>
+        </figcaption>
+        <div className="show-stage">
+          <img
+            className="show-sheet"
+            src={partDrawing}
+            width={1400}
+            height={990}
+            fetchPriority="high"
+            alt="The bearing block's drawing, sheet RP-1001: section, front, right, top and isometric views with dimensions, a hole table and the title block."
+          />
+          <img
+            className="show-render"
+            src={partRender}
+            width={960}
+            height={654}
+            alt="The bearing block in machined aluminium: a base plate with rounded corners and four counterbored bolt holes, and a round boss with a keyed bore."
+          />
         </div>
-      </div>
-      <figcaption id="ex-cap">An example job, as the client sees it: each shop’s quote side by side. Names and prices are illustrative.</figcaption>
-    </figure>
+      </figure>
+      <figure className="show-quotes" aria-labelledby="show-quotes-cap">
+        <img
+          src={quotesShot}
+          width={1200}
+          height={594}
+          loading="lazy"
+          decoding="async"
+          alt="Three quotes for the bearing block side by side: Shop A, 38,500 rupees in 14 days, marked lowest price; Shop B, 42,000 rupees in 8 days, marked shortest lead time; Shop C, 46,800 rupees in 12 days."
+        />
+        <figcaption id="show-quotes-cap">
+          <b>Quotes side by side, as the client sees them</b>
+          <span>A screenshot of the portal. Shop names and prices are illustrative.</span>
+        </figcaption>
+      </figure>
+    </div>
   );
 }
