@@ -12289,16 +12289,58 @@ async fn an_export_shows_a_feature_that_changes_no_dimension() {
     .await;
     let drawing_id = created["id"].as_str().expect("drawing id").to_string();
     let (_, before) = dispatch(&state, json_get(&format!("/api/drawings/{drawing_id}"))).await;
-    let top_arcs = |sheet: &Value| -> usize {
+    // The TOP view's visible polylines, as (x, y) points in view millimetres.
+    let top_polylines = |sheet: &Value| -> Vec<Vec<(f64, f64)>> {
         sheet["views"]
             .as_array()
             .and_then(|vs| vs.iter().find(|v| v["projection"]["kind"] == "top"))
-            .map(|v| {
-                v["circles"].as_array().map(Vec::len).unwrap_or(0)
-                    + v["polylines"].as_array().map(Vec::len).unwrap_or(0)
+            .and_then(|v| v["polylines"].as_array())
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| {
+                        p["points"]
+                            .as_array()
+                            .map(|pts| {
+                                pts.iter()
+                                    .filter_map(|q| Some((q[0].as_f64()?, q[1].as_f64()?)))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
             })
-            .unwrap_or(0)
+            .unwrap_or_default()
     };
+    // The 20 mm box's corners in the TOP view, and the R2 fillet arc a corner
+    // would get: centred 2 mm in from both sides, from one side to the other.
+    // A count of polylines is not this measure: the far rim of the bore lies
+    // under the near one and leaves a varying number of sub-0.1 mm stubs.
+    let corners = [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)];
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6;
+    let fillet_arc_at = |polys: &[Vec<(f64, f64)>], (x, y): (f64, f64)| -> bool {
+        let (sx, sy) = (x.signum(), y.signum());
+        let centre = (x - 2.0 * sx, y - 2.0 * sy);
+        let ends = [(x - 2.0 * sx, y), (x, y - 2.0 * sy)];
+        polys.iter().any(|p| {
+            p.len() >= 3
+                && p.iter()
+                    .all(|q| ((q.0 - centre.0).hypot(q.1 - centre.1) - 2.0).abs() < 1e-6)
+                && p.first().zip(p.last()).is_some_and(|(f, l)| {
+                    (near(*f, ends[0]) && near(*l, ends[1]))
+                        || (near(*f, ends[1]) && near(*l, ends[0]))
+                })
+        })
+    };
+    let outline_reaches = |polys: &[Vec<(f64, f64)>], corner: (f64, f64)| -> bool {
+        polys.iter().flatten().any(|q| near(*q, corner))
+    };
+    let before_polys = top_polylines(&before);
+    assert!(
+        corners
+            .iter()
+            .all(|c| !fillet_arc_at(&before_polys, *c) && outline_reaches(&before_polys, *c)),
+        "before the fillet the TOP view is a sharp-cornered square: {before_polys:?}"
+    );
 
     // Fillet one vertical edge of the box: no overall size changes.
     let (_, picked) = dispatch(
@@ -12332,10 +12374,19 @@ async fn an_export_shows_a_feature_that_changes_no_dimension() {
         dispatch_raw(&state, json_get(&format!("/api/drawings/{drawing_id}/svg"))).await;
     assert_eq!(es, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let (_, after) = dispatch(&state, json_get(&format!("/api/drawings/{drawing_id}"))).await;
-    assert_ne!(
-        top_arcs(&after),
-        top_arcs(&before),
-        "the exported sheet's TOP view shows the fillet"
+    let after_polys = top_polylines(&after);
+    let rounded: Vec<_> = corners
+        .iter()
+        .filter(|c| fillet_arc_at(&after_polys, **c))
+        .collect();
+    assert_eq!(
+        rounded.len(),
+        1,
+        "the exported sheet's TOP view shows the R2 fillet at one corner: {after_polys:?}"
+    );
+    assert!(
+        !outline_reaches(&after_polys, *rounded[0]),
+        "the filleted corner is no longer drawn sharp: {after_polys:?}"
     );
 }
 
