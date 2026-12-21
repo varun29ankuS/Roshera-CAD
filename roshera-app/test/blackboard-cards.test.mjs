@@ -22,6 +22,13 @@ test('the live verify_part payload validates as a soundness card', () => {
   assert.equal(card.eyes_consistent, 'consistent')
 })
 
+test('the certificate id rides on the card: from verify_part\'s top level, or lifted from its cert (round R)', () => {
+  const id = 'sha256:' + '0f'.repeat(32)
+  assert.equal(parsed('soundness', { ...soundness, certificate_id: id }).certificate_id, id)
+  assert.equal(parsed('soundness', { ...soundness, cert: { ...soundness.cert, certificate_id: id } }).certificate_id, id)
+  assert.equal(parsed('soundness', soundness).certificate_id ?? null, null, 'none sent: none shown')
+})
+
 test('brep_watertight and the nested cert fill the fields the card shows', () => {
   const card = parsed('soundness', soundness)
   assert.equal(card.watertight, true)

@@ -99,6 +99,26 @@ test('a certified check opens its table; the certificate id is greyed until the 
   assert.equal(m['copy-cert'].shortcut, undefined, 'a greyed item shows no key')
 })
 
+test('a check whose certificate carries its id (round R): copy it', () => {
+  const id = 'sha256:' + 'ab'.repeat(32)
+  const m = byId(rowMenu({ title: 'Check', value: '144 853 mm³', hasDetail: true, kind: 'cert', certificateId: id }))
+  assert.equal(m['copy-cert'].enabled, true)
+  assert.equal(m['copy-cert'].why, undefined)
+  const blank = byId(rowMenu({ title: 'Check', hasDetail: true, kind: 'cert', certificateId: '' }))
+  assert.equal(blank['copy-cert'].enabled, false, 'an empty id is no id')
+})
+
+test('the production check row hands its certificate id to the menu and copies it (round R)', async () => {
+  // The disconnection gate: the menu rule above is only half; the card must
+  // pass the id in and run the copy. Read from the component's source, as
+  // card-plain-text.test.mjs reads CardRenderer.tsx.
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../src/components/panels/cards/SoundnessCard.tsx', import.meta.url), 'utf8')
+  assert.match(src, /rowMenu\(\{ kind: 'cert',.*, certificateId \}\)/, 'the cert row passes certificateId to rowMenu')
+  assert.match(src, /id === 'copy-cert' && certificateId\) actions\?\.copyText\?\.\(certificateId\)/, 'copy-cert copies the id')
+  assert.match(src, /certificate_id/, 'the id is read from the card')
+})
+
 test('failed, have-a-look, replaced and undone rows each get their own first item', () => {
   assert.equal(rowMenu({ ...base, kind: 'failed', hasDetail: true }).items[0].label, 'Why it failed')
   assert.equal(rowMenu({ ...base, kind: 'unsure', hasDetail: true }).items[0].label, 'What to look at')

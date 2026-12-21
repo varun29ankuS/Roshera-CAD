@@ -2,7 +2,7 @@
 
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
-import { api, ok, fail, okp, newestPartId, withStructured, resolvePartRef } from "../core.js";
+import { api, ok, fail, okp, newestPartId, withStructured, resolvePartRef, stepOf } from "../core.js";
 import { typedErrorResult } from "../gates.js";
 
 /** Wire shape of a sketch plane: a standard-plane string or a custom
@@ -476,6 +476,7 @@ export function registerPsketchTools(server: ToolHost) {
             object_uuid: r.object?.id ?? null, // pass to `boolean` as an operand
             part_id, // kernel id for render/verify/inspect tools
             solid_id: r.solid_id,
+            ...stepOf(r),
             triangles: r.stats?.triangle_count,
             regions: r.stats?.regions,
           },
@@ -545,6 +546,7 @@ export function registerPsketchTools(server: ToolHost) {
             object_uuid: r.object?.id ?? null,
             part_id,
             solid_id: r.solid_id,
+            ...stepOf(r),
             triangles: r.stats?.triangle_count,
             regions: r.stats?.regions,
             analytic_loops: r.stats?.analytic_loops,

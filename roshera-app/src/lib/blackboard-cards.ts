@@ -552,6 +552,7 @@ function liftSoundnessAliases(input: unknown): unknown {
     fill('errors', cert.errors)
     fill('topology_consistent', cert.topology_consistent)
     fill('topology', cert.topology)
+    fill('certificate_id', cert.certificate_id)
   }
   return out
 }
@@ -592,6 +593,8 @@ export const soundnessCardSchema = z.preprocess(
     errors: z.array(z.string()).nullish(),
     /** The kernel's one-line verdict, verbatim. */
     verdict: z.string().nullish(),
+    /** The certificate's id: SHA-256 of its content (api-server `certificate_json`). */
+    certificate_id: z.string().nullish(),
   }),
 )
 

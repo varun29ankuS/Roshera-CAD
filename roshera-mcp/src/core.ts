@@ -1665,6 +1665,19 @@ function formatDeviation(v: unknown): string {
 }
 
 /**
+ * The timeline step a modelling route answered (`sequence`, api-server
+ * `recorded_step.rs`: the step the request recorded, read from the timeline,
+ * never guessed), as a field to spread into a tool's result -- or nothing when
+ * the server sent none. Every operation tool builds its own result, so each
+ * copies it through this; the Blackboard row reads it from the result
+ * (`step_rows.ts`) to show the part at that step (round R, 2026-12-22).
+ */
+export function stepOf(r: unknown): { sequence?: number } {
+  const s = (r as { sequence?: unknown } | null | undefined)?.sequence;
+  return typeof s === "number" && Number.isInteger(s) && s >= 0 ? { sequence: s } : {};
+}
+
+/**
  * `ok()` plus AMBIENT PERCEPTION for the resulting part — every mutating op
  * carries its verdict with no extra tool call. Modes via
  * `ROSHERA_AMBIENT_PERCEPTION`:

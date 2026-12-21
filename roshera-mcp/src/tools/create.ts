@@ -7,6 +7,7 @@ import {
   ok,
   fail,
   okp,
+  stepOf,
   placement,
   newestPartId,
   PlaneSchema,
@@ -121,12 +122,12 @@ export function registerCreateTools(server: ToolHost) {
     },
     async ({ sketch_id, distance, name }) => {
       try {
-        await api("POST", `/api/sketch/${sketch_id}/extrude`, {
+        const r = await api("POST", `/api/sketch/${sketch_id}/extrude`, {
           distance,
           name: name ?? null,
         });
         const id = await newestPartId();
-        return await okp({ part_id: id, placement: id !== null ? await placement(id) : null }, id);
+        return await okp({ part_id: id, ...stepOf(r), placement: id !== null ? await placement(id) : null }, id);
       } catch (e) {
         return fail(e);
       }
@@ -212,6 +213,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             placement: id !== null ? await placement(id) : null,
           },
           id,
@@ -269,6 +271,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             placement: id !== null ? await placement(id) : null,
           },
           id,
@@ -313,6 +316,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             placement: id !== null ? await placement(id) : null,
           },
           id,
@@ -377,6 +381,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: uuid, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             ...(naming ?? {}),
             placement: id !== null ? await placement(id) : null,
           },
@@ -494,6 +499,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             triangles: r?.stats?.triangle_count ?? null,
             placement: id !== null ? await placement(id) : null,
           },
@@ -548,6 +554,7 @@ export function registerCreateTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null, // operand for boolean / transform
             part_id: id,
+            ...stepOf(r),
             triangles: r?.stats?.triangle_count ?? null,
             placement: id !== null ? await placement(id) : null,
           },

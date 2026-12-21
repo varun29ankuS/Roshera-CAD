@@ -4219,6 +4219,11 @@ pub(crate) async fn create_part(state: &AppState, uri: &str, payload: Value) -> 
         .to_string()
 }
 
+/// The 10-cube with the r = 2 cylinder bored right through it: 1000 - pi * 2^2 * 10.
+/// Exact, since mass properties are measured from the B-rep, not a mesh (the
+/// earlier ~874.35 +/- 0.01 was the mesh estimate, 0.014 off).
+const BORED_CUBE_VOLUME: f64 = 1000.0 - 40.0 * std::f64::consts::PI;
+
 /// main: 10-cube A → (optionally on a side branch B) a cylinder through A →
 /// back on main a 4-cube → on main `difference(A, cylinder)`. Returns the
 /// sequence number of the boolean's first event.
@@ -4266,8 +4271,8 @@ async fn seed_cross_branch_boolean(path: &str, cylinder_on_side_branch: bool) ->
     assert_eq!(s, StatusCode::OK, "difference must apply; body = {body}");
     let volumes = live_volumes(&state).await;
     assert!(
-        volumes.iter().any(|v| (v - 874.35).abs() < 0.01),
-        "sanity: the bored cube is ~874.35 before the restart; got {volumes:?}"
+        volumes.iter().any(|v| (v - BORED_CUBE_VOLUME).abs() < 1e-6),
+        "sanity: the bored cube is 1000 - 40*pi before the restart; got {volumes:?}"
     );
     branch_history(&state, timeline_engine::BranchId::main())
         .await
@@ -4322,7 +4327,7 @@ async fn a_main_boolean_on_a_side_branch_solid_is_a_typed_quarantine() {
 }
 
 /// Control: the same boolean with the cylinder built on main replays exactly
-/// (874.35 and the 4-cube) and stays active.
+/// (`BORED_CUBE_VOLUME` and the 4-cube) and stays active.
 #[tokio::test]
 async fn a_main_boolean_on_a_main_solid_replays_exactly_and_stays_active() {
     let path = temp_db_path();
@@ -4336,7 +4341,7 @@ async fn a_main_boolean_on_a_main_solid_replays_exactly_and_stays_active() {
     assert!(
         volumes.len() == 2
             && (volumes[0] - 64.0).abs() < 1e-6
-            && (volumes[1] - 874.35).abs() < 0.01,
+            && (volumes[1] - BORED_CUBE_VOLUME).abs() < 1e-6,
         "the 4-cube and the bored cube replay exactly; got {volumes:?}"
     );
 }

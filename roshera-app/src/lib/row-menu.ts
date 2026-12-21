@@ -7,10 +7,11 @@ import { stepTitleParts } from './blackboard-cards.ts'
  * own short menu (states.html part 3), drawn by the app's one context menu
  * (`components/ui/context-menu.tsx`). This is the menu as data, so its rules
  * are tested:
- *   - an item that needs something the server does not send yet stays in
- *     the menu, greyed, and its tooltip says what is missing (the timeline
- *     step of a box/hole/fillet/boolean; a certificate id; undoing back to a
- *     chosen step);
+ *   - an item that needs something the row does not carry stays in the
+ *     menu, greyed, and its tooltip says what is missing (a timeline step --
+ *     every operation's result carries one since round R, 2026-12-22, but
+ *     older rows do not; a certificate id, likewise; undoing back to a
+ *     chosen step, which the server cannot do yet);
  *   - a key is shown only where it is bound, and `menuKey` is that binding
  *     (inside the open menu: the menu has the focus while it is open);
  *   - a plan edit that would change nothing (move the top step up) is greyed.
@@ -86,11 +87,13 @@ export interface RowMenuInput {
   /** Questions: the option labels, and whether it is answered. */
   options?: readonly string[]
   answered?: boolean
+  /** Certified checks: the certificate's id (a content hash), when it carries one. */
+  certificateId?: string
 }
 
-const NO_STEP = 'The server does not send the timeline step for this operation yet, so the board cannot find it in the timeline.'
+const NO_STEP = 'This row carries no timeline step (written before the server sent steps, or the operation recorded none), so the board cannot find it in the timeline.'
 const NO_UNDO_TO = 'The server can undo one step at a time, not back to a chosen step yet.'
-const NO_CERT_ID = 'This check carries no certificate id yet: the server would have to give each certificate one.'
+const NO_CERT_ID = 'This check carries no certificate id (written before certificates carried one).'
 
 function header(title: string, value?: string): string {
   const { verb, object } = stepTitleParts(title)
@@ -206,7 +209,9 @@ export function rowMenu(i: RowMenuInput): { header: string; items: MenuItem[] } 
         header: head,
         items: [
           { id: 'open-check', label: 'Open the full check', enabled: true },
-          { id: 'copy-cert', label: 'Copy certificate id', enabled: false, why: NO_CERT_ID },
+          i.certificateId
+            ? { id: 'copy-cert', label: 'Copy certificate id', enabled: true }
+            : { id: 'copy-cert', label: 'Copy certificate id', enabled: false, why: NO_CERT_ID },
         ],
       }
     case 'question': {

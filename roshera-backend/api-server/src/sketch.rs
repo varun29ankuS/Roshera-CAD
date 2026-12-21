@@ -2275,7 +2275,7 @@ pub async fn extrude_sketch(
         broadcast_sketch_deleted(session.id);
     }
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":   true,
         "sketch_id": session.id.to_string(),
         "consumed":  consumed,
@@ -2300,7 +2300,11 @@ pub async fn extrude_sketch(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// `POST /api/sketch/{id}/extrude_cut` — extrude the sketch profile

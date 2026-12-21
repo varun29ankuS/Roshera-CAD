@@ -7,6 +7,7 @@ import {
   ok,
   fail,
   okp,
+  stepOf,
   newestPartId,
   saveBinary,
   defaultSaveDir,
@@ -52,6 +53,7 @@ export function registerIoTools(server: ToolHost) {
         return await okp(
           {
             ok: r.success,
+            ...stepOf(r),
             imported: objects.map((o: any) => ({
               object_uuid: o.id,
               part_id: o.solid_id,

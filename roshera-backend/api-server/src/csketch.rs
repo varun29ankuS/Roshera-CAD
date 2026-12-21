@@ -3176,7 +3176,7 @@ pub async fn extrude_csketch(
     let certificate =
         serde_json::to_value(sketch.certify().compact()).unwrap_or(serde_json::Value::Null);
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":    true,
         "csketch_id": id.to_string(),
         "certificate": certificate,
@@ -3210,7 +3210,11 @@ pub async fn extrude_csketch(
             "analytic_loops":  analytic_loops,
             "sampled_loops":   sampled_loops,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// Serialise one profile loop for the `sketch_extrude` timeline event:
@@ -3815,7 +3819,7 @@ pub async fn revolve_csketch(
     let certificate =
         serde_json::to_value(sketch.certify().compact()).unwrap_or(serde_json::Value::Null);
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":    true,
         "csketch_id": id.to_string(),
         "certificate": certificate,
@@ -3846,7 +3850,11 @@ pub async fn revolve_csketch(
             "analytic_loops":  analytic_loops,
             "sampled_loops":   sampled_loops,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// Materialise every revolution-profile loop (SKETCH-DCM #45

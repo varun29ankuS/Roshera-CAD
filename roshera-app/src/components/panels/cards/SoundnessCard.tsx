@@ -1,9 +1,11 @@
-import { useState, type ComponentType } from 'react'
+import { useContext, useState, type ComponentType } from 'react'
 import { ChevronDown, ChevronRight, ShieldCheck } from '@/components/ui/icons'
 import { rowMenu, type MenuAction } from '@/lib/row-menu'
 import { OpIcon } from './StateMark'
 import { RowMenu, menuAt, type RowMenuState } from './RowMenu'
 import { useRowState } from './row-state-context'
+import { CardActionsContext } from './card-actions-context'
+import { needs } from './StepCard'
 import { rowKey } from '@/lib/blackboard-plan'
 import {
   BrepIcon,
@@ -134,12 +136,19 @@ export function SoundnessCard({ card, source = '' }: { card: SoundnessCardData; 
   const [open, setOpen] = useState(false)
   const [menu, setMenu] = useState<RowMenuState | null>(null)
   const { scope } = useRowState(source)
+  const actions = useContext(CardActionsContext)
   if (card.sound !== true) return <SoundnessTable card={card} />
   const who = card.part ?? (card.part_id != null ? `part ${card.part_id}` : 'the part')
   const volume = card.volume != null ? `${fmtNum(card.volume)} mm³` : undefined
-  const model = rowMenu({ kind: 'cert', title: `Check ${who} · sound`, value: volume, hasDetail: true })
+  const certificateId = card.certificate_id ?? undefined
+  const model = rowMenu({ kind: 'cert', title: `Check ${who} · sound`, value: volume, hasDetail: true, certificateId })
+  // Copying needs the board's clipboard action; opening the table never does.
+  const items = model.items.map((it) => (it.id === 'copy-cert' && it.enabled && !needs(it.id, actions) ? { ...it, enabled: false, why: 'Not available on this board.', shortcut: undefined } : it))
   const run = (id: MenuAction) => {
     if (id === 'open-check') setOpen(true)
+    // The id is SHA-256 of the certificate's content (api-server
+    // `certificate_json`): pasted anywhere, it names exactly this check.
+    if (id === 'copy-cert' && certificateId) actions?.copyText?.(certificateId)
   }
   return (
     <div
@@ -164,7 +173,7 @@ export function SoundnessCard({ card, source = '' }: { card: SoundnessCardData; 
         </span>
       </button>
       {open && <SoundnessTable card={card} />}
-      {menu && <RowMenu at={menu} header={model.header} items={model.items} onClose={() => setMenu(null)} run={run} />}
+      {menu && <RowMenu at={menu} header={model.header} items={items} onClose={() => setMenu(null)} run={run} />}
     </div>
   )
 }

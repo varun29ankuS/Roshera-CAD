@@ -2,7 +2,7 @@
 
 import type { ToolHost } from "../registry.js";
 import { z } from "zod";
-import { api, ok, fail, okp, withStructured, CONFIRM, confirmationRequired, perceive, compactVerdict, perceptionField, placement, newestPartId, uuidForPart, allEdgeIds, resolvePartRef, resolvePartRefs, PlaneSchema, resolvePlane, cross3, unit3, PART_ID_DOC, UUID_NOTE } from "../core.js";
+import { api, ok, fail, okp, stepOf, withStructured, CONFIRM, confirmationRequired, perceive, compactVerdict, perceptionField, placement, newestPartId, uuidForPart, allEdgeIds, resolvePartRef, resolvePartRefs, PlaneSchema, resolvePlane, cross3, unit3, PART_ID_DOC, UUID_NOTE } from "../core.js";
 import { typedErrorResult } from "../gates.js";
 
 /**
@@ -116,6 +116,7 @@ export function registerModifyTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? object, // identity-preserving: same uuid
             part_id,
+            ...stepOf(r),
             triangles: r?.stats?.triangle_count ?? null,
             placement: part_id !== null ? await placement(part_id) : null,
           },
@@ -167,6 +168,7 @@ export function registerModifyTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? object, // identity-preserving: same uuid
             part_id: id,
+            ...stepOf(r),
             // What the kernel BUILT, from its own report — never the request.
             // An explicit list that cannot build every edge is refused by the
             // kernel naming each edge; the ALL-edges mode returns the edges it
@@ -216,6 +218,7 @@ export function registerModifyTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? object, // identity-preserving: same uuid
             part_id: id,
+            ...stepOf(r),
             chamfered_edges: edges,
             all_edges: !(edge_ids && edge_ids.length > 0),
             triangles: r?.stats?.triangle_count ?? null,
@@ -266,6 +269,7 @@ export function registerModifyTools(server: ToolHost) {
           {
             object_uuid: r.object?.id ?? null,
             part_id,
+            ...stepOf(r),
             consumed: r.consumed ?? [object_a, object_b],
             placement: part_id !== null ? await placement(part_id) : null,
           },
@@ -363,6 +367,8 @@ export function registerModifyTools(server: ToolHost) {
         }
         const tools = t.object_uuids;
         let lastId: number | null = null;
+        // The LAST boolean's timeline step: the part at that step is the result.
+        let step: { sequence?: number } = {};
         for (let i = 0; i < tools.length; i++) {
           // NO `fast: true`: the step's own response carries the FULL
           // certificate, which the perceive() below reuses from the stash —
@@ -373,12 +379,14 @@ export function registerModifyTools(server: ToolHost) {
           // runs per-call on /api/geometry/boolean and gates BOTH operands, so
           // an acknowledged repair must carry the flag on each step, not just
           // the first.
-          await api("POST", "/api/geometry/boolean", {
-            operation: op,
-            object_a: base,
-            object_b: tools[i],
-            ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
-          });
+          step = stepOf(
+            await api("POST", "/api/geometry/boolean", {
+              operation: op,
+              object_a: base,
+              object_b: tools[i],
+              ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
+            }),
+          );
           lastId = await newestPartId();
           const p = await perceive(lastId);
           if (!p || p.sound !== true) {
@@ -389,6 +397,7 @@ export function registerModifyTools(server: ToolHost) {
             return typedErrorResult({
               object_uuid: base,
               part_id: lastId,
+              ...step,
               completed: i + 1,
               of: tools.length,
               halted: `step ${i + 1} (${tools[i]}) ${stepHaltReason(p, "base")}`,
@@ -399,6 +408,7 @@ export function registerModifyTools(server: ToolHost) {
         return ok({
           object_uuid: base,
           part_id: lastId,
+          ...step,
           completed: tools.length,
           of: tools.length,
           placement: lastId !== null ? await placement(lastId) : null,
@@ -532,6 +542,8 @@ export function registerModifyTools(server: ToolHost) {
           boreCenters.push(boreCenter);
         }
         let lastId: number | null = null;
+        // The LAST subtract's timeline step: the part at that step has every hole.
+        let step: { sequence?: number } = {};
         for (let k = 0; k < bores.length; k++) {
           // NO `fast: true`: the response carries the FULL certificate, which
           // perceive() below reuses — the single per-hole cert gate.
@@ -539,12 +551,14 @@ export function registerModifyTools(server: ToolHost) {
           // boolean_disjoint refusal — re-throw it naming WHICH hole missed
           // and where it was placed, so the agent can fix center/axis.
           try {
-            await api("POST", "/api/geometry/boolean", {
-              operation: "difference",
-              object_a: object,
-              object_b: bores[k],
-              ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
-            });
+            step = stepOf(
+              await api("POST", "/api/geometry/boolean", {
+                operation: "difference",
+                object_a: object,
+                object_b: bores[k],
+                ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
+              }),
+            );
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
             const at = boreCenters[k].map((c) => c.toFixed(3)).join(", ");
@@ -560,6 +574,7 @@ export function registerModifyTools(server: ToolHost) {
             return typedErrorResult({
               object_uuid: object,
               part_id: lastId,
+              ...step,
               holes_completed: k + 1,
               of: count,
               halted: `hole ${k + 1} ${stepHaltReason(pv, "part")}`,
@@ -570,6 +585,7 @@ export function registerModifyTools(server: ToolHost) {
         return ok({
           object_uuid: object,
           part_id: lastId,
+          ...step,
           holes: count,
           placement: lastId !== null ? await placement(lastId) : null,
           // #37: never a bare null — perceptionField() names WHY when `pv` is
@@ -639,7 +655,7 @@ export function registerModifyTools(server: ToolHost) {
         // and the tool answered `moved: true` (MCP_AUDIT.md 1.6).
         const partId = typeof r?.solid_id === "number" ? r.solid_id : null;
         const result = await okp(
-          { object_uuid: r?.object ?? object, part_id: partId, moved: true },
+          { object_uuid: r?.object ?? object, part_id: partId, ...stepOf(r), moved: true },
           partId,
         );
         const shown = withStructured(result);

@@ -105,6 +105,9 @@ mod policy;
 mod policy_route_tests;
 mod protocol; // ClientMessage/ServerMessage protocol (WebSocket is just transport)
 mod reconcile_task;
+mod recorded_step;
+#[cfg(test)]
+mod recorded_step_tests;
 #[cfg(test)]
 mod refusal_token_tests;
 mod request_values;
@@ -987,7 +990,7 @@ async fn create_geometry(
             durability,
         )
     };
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success": true,
         "solid_id": solid_id,
         "perception": perception,
@@ -1014,7 +1017,11 @@ async fn create_geometry(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 fn capitalize(s: &str) -> String {
@@ -1335,7 +1342,7 @@ pub(crate) fn certificate_json(
 ) -> serde_json::Value {
     let tess = &c.tessellation;
     let mq = &c.mesh_quality;
-    serde_json::json!({
+    let mut cert = serde_json::json!({
         "sound":                   c.is_sound(),
         "brep_valid":              c.brep_valid,
         "watertight":              c.watertight,
@@ -1430,7 +1437,43 @@ pub(crate) fn certificate_json(
         // and NOT ANDed into `sound`; surfaced so debris stays visible without
         // poisoning this part's verdict. `0` on a clean model.
         "model_debris_orphan_faces": c.model_debris_orphan_faces,
-    })
+    });
+    stamp_certificate_id(&mut cert);
+    cert
+}
+
+/// The certificate's id: `sha256:` + the SHA-256 of the certificate's own
+/// serialized content (every field above), put on it as `certificate_id`
+/// (Blackboard round R, 2026-12-22: "Copy certificate id").
+///
+/// A CONTENT hash, not an event-scoped id, because a certificate is not always
+/// an event: `verify_part` reads `/perception?full=1`, which records nothing,
+/// and the ambient certificate on a create reply and the explicit one of the
+/// same unchanged solid must be one certificate with one id. A content hash
+/// is also checkable -- anyone holding the certificate removes the id,
+/// serializes the rest and gets the id back -- so a card whose numbers were
+/// changed no longer matches its id. What it names is the content: a solid
+/// that certifies to the same content (an untouched part re-verified, or a
+/// part moved without changing what was checked) has the same id, and any
+/// change to what was checked gives another.
+fn stamp_certificate_id(cert: &mut serde_json::Value) {
+    use sha2::{Digest, Sha256};
+    // `to_vec` of a `Value` cannot fail (string keys, no custom serializers);
+    // if it ever did, the certificate goes out without an id -- an absent id,
+    // never an invented one.
+    let Ok(bytes) = serde_json::to_vec(&*cert) else {
+        return;
+    };
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let serde_json::Value::Object(map) = cert {
+        map.insert(
+            "certificate_id".to_string(),
+            serde_json::json!(format!("sha256:{hex}")),
+        );
+    }
 }
 
 /// FIDELITY — "is the geometry you asked for the geometry you got?", rendered
@@ -2388,7 +2431,7 @@ async fn boolean_operation(
         )
     };
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -2413,7 +2456,11 @@ async fn boolean_operation(
             "triangle_count": tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// A shell request, read once: commit and the preview run the same plan
@@ -2640,7 +2687,7 @@ async fn shell_solid(
             durability,
         )
     };
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -2665,7 +2712,11 @@ async fn shell_solid(
             "triangle_count": tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// A mirror request, read once: commit and the preview run the same plan
@@ -3514,7 +3565,7 @@ async fn fillet_edges_endpoint(
         )
     };
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": solid_id,
         "perception": perception,
@@ -3543,7 +3594,11 @@ async fn fillet_edges_endpoint(
             "triangle_count": tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// A chamfer request, read once: commit and the preview run the same plan
@@ -3796,7 +3851,7 @@ async fn chamfer_edges_endpoint(
         )
     };
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": solid_id,
         "perception": perception,
@@ -3821,7 +3876,11 @@ async fn chamfer_edges_endpoint(
             "triangle_count": tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// POST /api/geometry/pattern/linear — replicate a solid along a
@@ -3995,12 +4054,16 @@ async fn transform_geometry_endpoint(
             durability,
         )
     };
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success": true,
         "object": object_uuid.to_string(),
         "solid_id": solid_id,
         "perception": perception,
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// A linear-pattern request, read once: commit and the preview make each
@@ -4912,7 +4975,7 @@ async fn create_cylinder_primitive(
         ),
     );
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -4936,7 +4999,11 @@ async fn create_cylinder_primitive(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// POST /api/geometry/box — create an ANALYTIC box primitive placed on a frame.
@@ -5139,7 +5206,7 @@ async fn create_box_primitive(
         ),
     );
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -5163,7 +5230,11 @@ async fn create_box_primitive(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// POST /api/geometry/cone — create an ANALYTIC cone OR frustum primitive with
@@ -5337,7 +5408,7 @@ async fn create_cone_primitive(
             durability,
         )
     };
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -5361,7 +5432,11 @@ async fn create_cone_primitive(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// Parse the typed `profile_segments` wire array (piecewise-analytic revolve,
@@ -6036,7 +6111,7 @@ async fn create_revolve_primitive(
     };
     attach_fidelity(&mut perception, &revolve_report);
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -6060,7 +6135,11 @@ async fn create_revolve_primitive(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// POST /api/geometry/import_step — reconstruct B-Rep solids from a STEP
@@ -6230,11 +6309,15 @@ async fn import_step_geometry(
     // the ids the merged faces still carry -- for `GET /api/lens/{part}`.
     state.lens.record(&report.lens);
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success": report.ok,
         "objects": objects,
         "report": report,
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// IMP-1: merge an imported model into the live session and register every
@@ -6266,6 +6349,14 @@ async fn splice_imported_model(
     let bound_document = timeline_engine::recorder_bridge::DOCUMENT_OVERRIDE
         .try_with(Clone::clone)
         .ok();
+    // The request's ACTION does not cross `tokio::spawn` either. Carried for
+    // the same reason: the import step and the `set_name` steps after it are
+    // this request's one action -- one undo takes them together, and the
+    // reply finds its timeline step by it (`recorded_step`). Without it they
+    // were recorded with no action at all.
+    let action = timeline_engine::recorder_bridge::ACTION_OVERRIDE
+        .try_with(|a| *a)
+        .ok();
     let splice = async move {
         let new_solid_ids: Vec<u32> = {
             let mut model = model_handle.write().await;
@@ -6285,6 +6376,16 @@ async fn splice_imported_model(
             source,
         )
         .await
+    };
+    let splice = async move {
+        match action {
+            Some(id) => {
+                timeline_engine::recorder_bridge::ACTION_OVERRIDE
+                    .scope(id, splice)
+                    .await
+            }
+            None => splice.await,
+        }
     };
     tokio::spawn(async move {
         match bound_document {
@@ -6979,7 +7080,7 @@ async fn create_nurbs_loft_primitive(
     };
     attach_fidelity(&mut perception, &fidelity_report);
 
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
@@ -7003,7 +7104,11 @@ async fn create_nurbs_loft_primitive(
             "triangle_count":  tri_mesh.triangles.len(),
             "tessellation_ms": tessellation_ms,
         }
-    })))
+    });
+    // The timeline step this request recorded (`recorded_step`): the board
+    // row of this operation shows the part at that step.
+    crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
+    Ok(Json(reply))
 }
 
 /// POST /api/geometry/face/extrude — direct-modeling face-pull. Pick a face

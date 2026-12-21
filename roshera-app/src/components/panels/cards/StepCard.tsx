@@ -68,6 +68,7 @@ export function needs(id: MenuAction, a: CardActions | null): boolean {
     case 'edit-step':
       return a.editStep !== undefined
     case 'copy-value':
+    case 'copy-cert':
       return a.copyText !== undefined
     case 'ask-why':
     case 'ask-back':

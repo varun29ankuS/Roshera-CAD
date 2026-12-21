@@ -2622,16 +2622,29 @@ fn raw_tools() -> Vec<ToolSpec> {
             Labels,
             Stable,
             Curated,
-            "Write a line to a Blackboard notebook the human sees live (markdown + $math$). Returns the line id.",
+            "Write a line to a Blackboard notebook the human sees live (markdown + $math$), or one row of work (`step`) no tool logs. Returns the line id.",
             json!({
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "markdown + $math$ source for the line"},
+                    "text": {"type": "string", "description": "markdown + $math$ source for the line; with step, its detail"},
                     "author": {"type": "string", "enum": ["agent", "user"], "default": "agent"},
+                    "step": {
+                        "type": "object",
+                        "description": "one row of work: op, title = verb + object, ONE value, status; title and value over 48 characters is refused",
+                        "properties": {
+                            "op": {"type": "string", "description": "operation (a wrong one is refused with the list)"},
+                            "title": {"type": "string"},
+                            "value": {"type": "string"},
+                            "status": {"type": "string", "enum": ["done", "refused", "failed", "running", "unsure", "unchecked"]},
+                            "reason": {"type": "string"},
+                            "sequence": {"type": "integer", "description": "the timeline step the work made"}
+                        },
+                        "required": ["op", "title", "status"]
+                    },
                     "part_id": {"type": "string", "description": "target THIS part's notebook — a part UUID or integer kernel id. Omit for document-wide."},
                     "scope": {"type": "string", "description": "'document', 'part:<uuid>', or 'assembly:<uuid>'. Wins over part_id."}
                 },
-                "required": ["text"]
+                "required": []
             }),
         ),
         t(
