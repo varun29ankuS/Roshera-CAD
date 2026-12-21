@@ -41,6 +41,12 @@ export interface CardActions {
    */
   buildConcept: ConceptBuildAction
   /**
+   * A step row's "Show the part at step N" (StepCard). Absent on the real
+   * board, where the row moves the viewport to that timeline step itself; a
+   * preview board captures it instead of loading a step from the server.
+   */
+  showStep?: (sequence: number, label: string) => void
+  /**
    * The id of the Blackboard line the card sits on: a concept set the agent
    * gave no id is filed under it, so its build records stay its own
    * (`conceptSetKey`). Absent where there is no line (the fixtures page).
@@ -55,3 +61,11 @@ export interface CardActions {
 }
 
 export const CardActionsContext = createContext<CardActions | null>(null)
+
+/**
+ * A board drawn as a PREVIEW (the fixtures gallery's turn views): its lines'
+ * cards act through these actions instead of their own line's, so a click in
+ * a preview is captured and shown -- never sent to the agent, never written
+ * to the notebook. `null` (the default) everywhere on the real board.
+ */
+export const BoardPreviewContext = createContext<CardActions | null>(null)

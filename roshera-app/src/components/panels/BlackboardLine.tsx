@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react'
+import { useState, useCallback, useContext, useMemo } from 'react'
 import { stringify as yamlStringify } from 'yaml'
 import { cn } from '@/lib/utils'
 import { processBlackboardMessage } from '@/lib/ai-client'
@@ -19,6 +19,7 @@ import { StreamingLineText } from './StreamingLineText'
 import {
   ExpandableProse,
   FailedTurnBlock,
+  LeadAndWorking,
   ToolCallRow,
   type ParsedToolCall,
   type ToolCallStatus,
@@ -26,7 +27,7 @@ import {
 import { RevealContext } from './cards/reveal-context'
 import { printLine, usePrintRun } from './cards/PrintReveal'
 import { shouldPrint } from '@/lib/print-reveal'
-import { CardActionsContext, type CardActions } from './cards/card-actions-context'
+import { BoardPreviewContext, CardActionsContext, type CardActions } from './cards/card-actions-context'
 import { DetectedChoicesCard } from './cards/DetectedChoicesCard'
 import {
   Bot,
@@ -42,6 +43,7 @@ import { splitSelection } from '@/lib/selection-attachment'
 import { LineSelectionChips } from './SelectionChips'
 import { splitAttachments } from '@/lib/prompt-attachments'
 import { LineAttachmentChips } from './AttachmentChips'
+import { isStepOnlyLine, splitWorking } from '@/lib/blackboard-turns'
 
 interface Props {
   line: Line
@@ -298,10 +300,13 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
       }),
     [],
   )
-  const cardActions = useMemo<CardActions>(
+  const preview = useContext(BoardPreviewContext)
+  const ownActions = useMemo<CardActions>(
     () => ({ selectChoice, sendDetectedChoice, buildConcept, lineId: line.id }),
     [selectChoice, sendDetectedChoice, buildConcept, line.id],
   )
+  // A preview board (the fixtures gallery) captures card clicks instead.
+  const cardActions = preview ?? ownActions
 
   const isAgent = line.author === 'agent'
   // `.goosehints` tells the agent to ask a closed-set question as a
@@ -397,6 +402,36 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
   // would blur that. Evidence stays flush, dim and dense — still visibly
   // subordinate to both voices.
   const isUser = !isAgent && !isSystem
+
+  // A line that is only step rows (round B1): drawn as the rows themselves,
+  // with no author marker, so a turn's operations read as one work log.
+  if (!streaming && !isUser && isStepOnlyLine(line.text)) {
+    return (
+      <div data-line-id={line.id} className="group/line flex items-start gap-1 rounded-md px-2 py-0">
+        <div className="min-w-0 flex-1">
+          <CardActionsContext.Provider value={cardActions}>
+            <RevealContext.Provider value={reveal}>
+              <MessageMarkdown content={line.text} />
+            </RevealContext.Provider>
+          </CardActionsContext.Provider>
+        </div>
+        <button
+          type="button"
+          onClick={() => onDelete(line.id)}
+          className="cad-icon-btn mt-0.5 h-5 w-5 shrink-0 opacity-0 transition-opacity group-hover/line:opacity-60 hover:opacity-100"
+          title="Delete line"
+          aria-label="Delete line"
+        >
+          <Trash2 size={11} />
+        </button>
+      </div>
+    )
+  }
+
+  // The agent's words: a lead of one or two sentences, the working behind
+  // "show working" (`splitWorking`). Only settled agent prose; never a card.
+  const split = isAgent && !streaming ? splitWorking(shownText) : null
+
   return (
     <div
       // The evidence strip's marks scroll to their card's line by this id.
@@ -562,9 +597,13 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
                     {/* Only the prose is height-capped; the choice buttons
                         below it are a control and must never sit behind a
  "show more". */}
-                    <ExpandableProse source={shownText}>
-                      <MessageMarkdown content={shownText} />
-                    </ExpandableProse>
+                    {split && split.working !== null ? (
+                      <LeadAndWorking lead={split.lead} working={split.working} render={(md) => <MessageMarkdown content={md} />} />
+                    ) : (
+                      <ExpandableProse source={shownText}>
+                        <MessageMarkdown content={shownText} />
+                      </ExpandableProse>
+                    )}
                     {detectedChoices && <DetectedChoicesCard set={detectedChoices} />}
                   </RevealContext.Provider>
                 </CardActionsContext.Provider>

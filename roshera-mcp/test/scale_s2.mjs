@@ -259,6 +259,8 @@ const table = buildTable();
   // 2026-12-06: 7997 -- kernel round 2 gave psketch_op fillet/chamfer/slot/
   // rounded_rectangle and psketch_add_entity the faceted_arc refusal (+153);
   // paid for by cutting add_entity's bulk-path prose, so the target stands.
+  // 2026-12-21: 7984 -- Blackboard round B1: blackboard_add_entry gained the
+  // `step` row argument, paid for by cutting its description (-13 net).
   const minimalBill = billFor(table, MINIMAL_SURFACE);
   const fullBill = billFor(table, table.names());
   console.log(`      token bill: minimal=${minimalBill}, full=${fullBill}`);

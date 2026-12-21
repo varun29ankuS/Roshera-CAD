@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils'
 import { processBlackboardMessage } from '@/lib/ai-client'
 import { cancelAcpTurn } from '@/lib/acp-blackboard'
 import { groupBlackboardByCheckpoint, type CheckpointMarker } from '@/lib/blackboard-groups'
-import { evidenceByLastLine } from '@/lib/turn-evidence'
+import { turnsByFirstLine } from '@/lib/blackboard-turns'
 import { isAtTail } from '@/lib/blackboard-scroll'
 import {
   loadDraft,
@@ -444,14 +444,15 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
     if (el && followTailRef.current) el.scrollTop = el.scrollHeight
   }, [lines, agentAttention, overrideHeight, isProcessing, approvalCards])
 
-  // The kernel's answer to each turn (`lib/turn-evidence.ts`), computed
-  // over the WHOLE notebook rather than per checkpoint section: the agent
-  // declares checkpoints mid-turn, and the verdict must land after the last
-  // line of the work it covers, whichever section that line sits in.
-  // The streaming line is passed so a turn still in flight is not called
-  // "no certificate shown" before its certificate had the chance to arrive.
-  const evidence = useMemo(
-    () => evidenceByLastLine(lines, streamingLineId),
+  // Every turn's header (`lib/blackboard-turns.ts`): its counts and the
+  // kernel's answer to it (`lib/turn-evidence.ts`), computed over the WHOLE
+  // notebook rather than per checkpoint section -- the agent declares
+  // checkpoints mid-turn, and a turn's verdict covers every line of it,
+  // whichever section that line sits in. The streaming line is passed so a
+  // turn still in flight is not called "not checked" before its certificate
+  // had the chance to arrive.
+  const turns = useMemo(
+    () => turnsByFirstLine(lines, streamingLineId),
     [lines, streamingLineId],
   )
 
@@ -788,9 +789,9 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
                 An engineering notebook, not a chat.
               </p>
               <p className="mt-0.5 max-w-[60ch] text-muted-foreground/70">
-                Ask below — your question, the agent&apos;s reasoning, and the
-                kernel&apos;s certificates all land here as lines, grouped under
-                named checkpoints.
+                Ask below — your question, the agent&apos;s reasoning, each
+                step of the work and the checks on the part all land here as
+                lines, grouped under named checkpoints.
               </p>
               <div className="mt-3 grid gap-1.5 text-[11px] text-muted-foreground/70">
                 <div className="flex items-center gap-2">
@@ -816,7 +817,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-muted-foreground/20">
                     <Wrench size={9} className="text-muted-foreground" />
                   </span>
-                  <span>the kernel — certificates and build steps, never editable</span>
+                  <span>the checks and the build steps, written by the app, never editable</span>
                 </div>
                 {/* A tool call, drawn as the chip row it really renders as. */}
                 <div className="flex items-center gap-2">
@@ -831,16 +832,16 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
                     <span>— one row each, result on a click</span>
                   </span>
                 </div>
-                {/* The turn evidence strip, drawn as it really renders
-                    (`TurnEvidenceStrip.tsx`): every turn that built or
-                    checked geometry ends in the kernel's answer. */}
+                {/* The turn's verdict, drawn as it really renders
+                    (`TurnEvidenceStrip.tsx`, in `TurnHeader.tsx`): every turn
+                    that built or checked geometry opens with it. */}
                 <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 border-l-2 border-l-emerald-500/70 pl-2">
                   <ShieldCheck size={11} className="shrink-0" aria-hidden />
                   <span>Check</span>
                   <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
                     <Check size={10} /> sound
                   </span>
-                  <span>— closes every turn that built or checked geometry; one built without a certificate says so</span>
+                  <span>— heads every turn that built or checked geometry; one built without a certificate says so</span>
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>marker colour is the verdict:</span>
@@ -865,7 +866,7 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
               onDelete={deleteLine}
               streamingLineId={streamingLineId}
               onCancel={cancelAcpTurn}
-              evidence={evidence}
+              turns={turns}
               // Earlier checkpoint sections open collapsed so a long
               // notebook lands the eye on CURRENT work, not on scrollback
               // — collapse is a click with a named header and a visible

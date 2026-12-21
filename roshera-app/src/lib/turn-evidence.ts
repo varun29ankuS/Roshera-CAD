@@ -93,6 +93,9 @@ function markWord(card: BlackboardCard, verdict: LineVerdict): string {
     case 'concept':
       // cardVerdict is null for a concept, so no mark is ever made from one.
       return 'concept'
+    case 'step':
+      // cardVerdict is null for a step: a row of the work log is not evidence.
+      return 'step'
   }
 }
 

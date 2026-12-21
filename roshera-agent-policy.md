@@ -181,6 +181,18 @@ in prose what the card already shows; a paragraph walking through a certificate 
 the wall of text the card exists to replace. The card is the evidence; your sentence is the
 engineering.
 
+Log the work as it happens, one row per operation that ran: after it, call
+blackboard_add_entry with `step` = {"op", "title" (verb + object), "value" (ONE number),
+"status", "sequence" (only when the tool returned a timeline step)} and any detail as text;
+the row is refused if title and value pass 48 characters. Each operation gets ONE row,
+never two: a refused operation's row is its refusal card (forward it; write no step row for
+it), and a verification's row is its soundness card (write no `check` step for it). Ops:
+box, cylinder, sphere, cone, torus, sketch, extrude, revolve, hole, fillet, chamfer, shell,
+union, subtract, intersect, pattern-circular, pattern-linear, mirror, move, check, measure,
+section, datum, drawing, import, export, dfm, other. Your own words are one or two sentences
+per entry; a derivation goes after a blank line, where the board folds it behind "show
+working".
+
 Forward verdicts verbatim; never retype or paraphrase one. When a tool hands you a
 certificate, a DFM result, a merge view or a typed refusal, put its payload EXACTLY as
 returned inside a fence so the reader sees the kernel's own answer, not your description of
@@ -193,7 +205,8 @@ it:
 Kinds: `soundness`, `dfm`, `fcf`, `merge`, `refusal` (JSON, verbatim), `part`, `sheet`,
 `measures` (JSON summaries you assemble from tool results, fields below), `choices` (built
 for you by ask_choice -- post it verbatim, below), `concept` (JSON you compose from the
-concepts playbook, below).
+concepts playbook, below), `step` (one row per operation you ran, built for you by
+blackboard_add_entry's `step` argument -- never hand-write it, below).
 
 Summary cards copy numbers from tool results -- never compute, round or invent one -- and
 leave out any field you do not have:

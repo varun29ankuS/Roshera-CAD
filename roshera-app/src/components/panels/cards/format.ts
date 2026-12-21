@@ -3,9 +3,13 @@
  *  (react-refresh constraint). */
 export function fmtNum(v: number): string {
   if (!Number.isFinite(v)) return String(v)
-  if (v !== 0 && (Math.abs(v) >= 1e5 || Math.abs(v) < 1e-3)) {
-    return v.toExponential(2)
+  // A large value in full, grouped in threes with a thin space: an engineer
+  // reads 144 853 mm³, not 1.45e+5 (B0 defect 4, 2026-12-21).
+  if (Math.abs(v) >= 1e5) {
+    const digits = String(Math.round(Math.abs(v))).replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009')
+    return v < 0 ? `-${digits}` : digits
   }
+  if (v !== 0 && Math.abs(v) < 1e-3) return v.toExponential(2)
   return String(Number(v.toPrecision(5)))
 }
 

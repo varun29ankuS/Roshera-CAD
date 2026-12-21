@@ -777,6 +777,108 @@ export type MeasureRow = z.infer<typeof measureRowSchema>
 
 export type ConceptCard = ConceptSet
 
+// ── Step row (Blackboard round B1, 2026-12-21) ────────────────────────
+//
+// One line of work: the operation's icon, a few words, ONE number and a
+// status, like a line of a work log (Varun 12-21: "each line of work that is
+// executed ... with limited text"). Written by `blackboard_add_entry`'s
+// `step` argument (roshera-mcp tools/blackboard.ts), which builds the JSON by
+// construction and refuses an over-long row before it is written; the same
+// limit is enforced here, so a hand-written fence over it shows its error and
+// is never shown cut short. Not a certificate: a step colours no marker and
+// makes no evidence mark -- the soundness card is still the proof.
+
+/** Every operation a step row can name; each has one icon (the ribbon's). */
+export const STEP_OPS = [
+  'box',
+  'cylinder',
+  'sphere',
+  'cone',
+  'torus',
+  'sketch',
+  'extrude',
+  'revolve',
+  'hole',
+  'fillet',
+  'chamfer',
+  'shell',
+  'union',
+  'subtract',
+  'intersect',
+  'pattern-circular',
+  'pattern-linear',
+  'mirror',
+  'move',
+  'check',
+  'measure',
+  'section',
+  'datum',
+  'drawing',
+  'import',
+  'export',
+  'dfm',
+  'other',
+] as const
+
+/** done, refused (the kernel said no, with a reason), failed (an error),
+ *  running, unsure (ran but could not be decided), unchecked (not verified). */
+export const STEP_STATUSES = ['done', 'refused', 'failed', 'running', 'unsure', 'unchecked'] as const
+
+/** Title and value together, in characters as read (Ø and × count one). */
+export const STEP_TITLE_MAX = 48
+/** The one-line reason a refused or failed row shows under itself. */
+export const STEP_REASON_MAX = 160
+
+export type StepOp = (typeof STEP_OPS)[number]
+export type StepStatus = (typeof STEP_STATUSES)[number]
+
+const chars = (s: string) => [...s].length
+
+/** How long a row reads: the title, a space, and the value. */
+export function stepTitleLength(title: string, value?: string): number {
+  return chars(title) + (value ? 1 + chars(value) : 0)
+}
+
+/** The row's bold verb ("Hole ×4") and quiet object ("counterbored M8"). */
+export function stepTitleParts(title: string): { verb: string; object: string } {
+  const m = /^(\S+(?:\s+×\s?\d+)?)\s*(.*)$/.exec(title.trim())
+  return m ? { verb: m[1], object: m[2] } : { verb: title.trim(), object: '' }
+}
+
+export const stepCardSchema = z
+  .object({
+    op: z.enum(STEP_OPS),
+    /** Verb and object: "Hole ×4 counterbored M8". */
+    title: z.string().min(1),
+    /** ONE number, as the engineer reads it: "Ø15 × 8.6", "R4", "144 853 mm³". */
+    value: z.string().min(1).optional(),
+    status: z.enum(STEP_STATUSES),
+    /** One line: why it was refused, failed or could not be decided. */
+    reason: z
+      .string()
+      .min(1)
+      .max(STEP_REASON_MAX)
+      .refine((r) => !r.includes('\n'), { message: 'a reason is one line' })
+      .optional(),
+    /** The rest -- the full message, the numbers behind it -- behind the row's arrow. */
+    detail: z.string().optional(),
+    /** The timeline step this operation made, when the tool returned it. */
+    sequence: z.number().int().nonnegative().optional(),
+    part_id: z.number().int().optional(),
+  })
+  .superRefine((c, ctx) => {
+    const n = stepTitleLength(c.title, c.value)
+    if (n > STEP_TITLE_MAX) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['title'],
+        message: `title and value are ${n} characters; a step row holds at most ${STEP_TITLE_MAX}`,
+      })
+    }
+  })
+
+export type StepCard = z.infer<typeof stepCardSchema>
+
 // ── Fence parsing ─────────────────────────────────────────────────────
 
 export const CARD_FENCE_PREFIX = 'roshera:'
@@ -792,6 +894,7 @@ export type BlackboardCard =
   | { kind: 'sheet'; card: SheetCard }
   | { kind: 'measures'; card: MeasuresCard }
   | { kind: 'concept'; card: ConceptCard }
+  | { kind: 'step'; card: StepCard }
 
 export type CardKind = BlackboardCard['kind']
 
@@ -809,6 +912,7 @@ export const CARD_KINDS: readonly CardKind[] = [
   'sheet',
   'measures',
   'concept',
+  'step',
 ]
 
 /** `choices` is hand-authored YAML per `.goosehints`; every other card is a
@@ -895,6 +999,10 @@ export function parseCard(kind: CardKind, source: string): CardParseResult {
     }
     case 'concept': {
       const r = conceptSetSchema.safeParse(json)
+      return r.success ? { ok: true, card: { kind, card: r.data } } : fail(r)
+    }
+    case 'step': {
+      const r = stepCardSchema.safeParse(json)
       return r.success ? { ok: true, card: { kind, card: r.data } } : fail(r)
     }
   }

@@ -156,11 +156,15 @@ console.log("(s) SURFACE: kb_lookup in the FULL table only; minimal bill unmoved
   // fillet/chamfer/slot/rounded_rectangle and psketch_add_entity the
   // faceted_arc refusal; add_entity's bulk-path prose was cut to pay for it.
   // Net +1. None touches kb_lookup.
+  // Pin moved 7997 -> 7984 (2026-12-21, Blackboard round B1):
+  // blackboard_add_entry gained the `step` row argument and its description
+  // was cut from 796 to 371 characters to pay for it. Net -13. None touches
+  // kb_lookup.
   const minimalBill = billFor(table, MINIMAL_SURFACE);
-  if (minimalBill === 7997)
-    pass(`minimal bill ${minimalBill} == pin 7997 (kb_lookup's zero marginal cost holds)`);
+  if (minimalBill === 7984)
+    pass(`minimal bill ${minimalBill} == pin 7984 (kb_lookup's zero marginal cost holds)`);
   else
-    fail(`minimal bill ${minimalBill} != 7997 — something moved the resident surface`);
+    fail(`minimal bill ${minimalBill} != 7984 — something moved the resident surface`);
 }
 
 // ── (p) PROVENANCE ──────────────────────────────────────────────────────────

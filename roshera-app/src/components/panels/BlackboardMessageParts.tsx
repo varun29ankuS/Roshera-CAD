@@ -308,3 +308,31 @@ export function ExpandableProse({
     </div>
   )
 }
+
+// ── The agent's lead and its working (round B1) ───────────────────────
+
+/**
+ * An agent's reply shows its lead -- one or two sentences, what it did and
+ * why -- and folds the working-out behind a visible "show working" button
+ * (Varun 12-21: "right now its very text heavy"; the split is
+ * `lib/blackboard-turns.ts` `splitWorking`, which never folds a card or a
+ * question). Nothing is hidden without a word on screen saying it is there.
+ */
+export function LeadAndWorking({ lead, working, render }: { lead: string; working: string; render: (md: string) => ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div>
+      {render(lead)}
+      {open && <div className="mt-1 border-l-2 border-border pl-2 text-foreground/85">{render(working)}</div>}
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="cad-icon-btn mt-0.5 h-5 gap-1 px-1 text-[11px] text-muted-foreground"
+      >
+        {open ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+        {open ? 'hide working' : 'show working'}
+      </button>
+    </div>
+  )
+}

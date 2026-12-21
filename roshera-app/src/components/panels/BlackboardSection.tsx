@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -6,9 +6,10 @@ import {
 import { cn } from '@/lib/utils'
 import type { BlackboardSection as BlackboardSectionData } from '@/lib/blackboard-groups'
 import { BlackboardLine } from './BlackboardLine'
-import type { TurnEvidence } from '@/lib/turn-evidence'
+import { boardItems, type TurnView } from '@/lib/blackboard-turns'
 import { BuildStepStrip } from './BuildStepStrip'
-import { TurnEvidenceStrip } from './TurnEvidenceStrip'
+import { TurnHeader } from './TurnHeader'
+import { LivePartContext } from './cards/part-mesh-context'
 
 /**
  * One notebook section: a sticky, collapsible header naming the checkpoint
@@ -28,7 +29,7 @@ export function BlackboardSection({
   onDelete,
   streamingLineId,
   onCancel,
-  evidence,
+  turns,
   defaultCollapsed = false,
 }: {
   section: BlackboardSectionData
@@ -36,10 +37,11 @@ export function BlackboardSection({
   onDelete: (id: string) => void
   streamingLineId: string | null
   onCancel?: (() => void) | undefined
-  /** Each turn's kernel evidence, keyed by the turn's last line
-   *  (`lib/turn-evidence.ts`'s `evidenceByLastLine`, computed once over the
-   *  whole notebook by `Blackboard.tsx`). */
-  evidence: ReadonlyMap<string, TurnEvidence>
+  /** Every turn on the board, keyed by its first line (`lib/blackboard-turns.ts`
+   *  `turnsByFirstLine`, computed once over the whole notebook by
+   *  `Blackboard.tsx`): its header -- counts and certificate marks -- is drawn
+   *  before that line. */
+  turns: ReadonlyMap<string, TurnView>
   /** Initial state only (Blackboard.tsx passes true for every checkpoint
    *  section except the last, so a long notebook opens on CURRENT work).
    *  The user's toggle always wins afterwards — this never forces a
@@ -59,38 +61,36 @@ export function BlackboardSection({
     0,
   )
 
-  // The turn that ends on this group, if any: its evidence strip is drawn
-  // right after it. A build strip can be a turn's last group (kernel echoes
-  // arrive after the reply), so every line it stands for is checked.
-  const turnEndingAt = (g: (typeof groups)[number]): TurnEvidence | undefined => {
-    if (g.kind === 'line') return evidence.get(g.line.id)
-    for (const l of g.lines) {
-      const t = evidence.get(l.id)
-      if (t) return t
-    }
-    return undefined
-  }
+  // Each turn's header before its first line, and -- in a turn written with
+  // step rows -- its kernel echoes folded into one "build log" row at its end
+  // (`boardItems`). Every line is still drawn exactly once.
+  const items = boardItems(groups, turns)
+  // The lines of the newest turn that names a part: only there may a Part
+  // card draw the part (LivePartContext).
+  const liveLines = new Set([...turns.values()].find((t) => t.latest)?.lineIds ?? [])
 
   const body = collapsed ? null : (
     <div>
-      {groups.map((g) => {
-        const turn = turnEndingAt(g)
-        const key = g.kind === 'build-strip' ? g.lines[0].id : g.line.id
-        return (
-          <Fragment key={key}>
-            {g.kind === 'build-strip' ? (
-              <BuildStepStrip lines={g.lines} onCommit={onCommit} onDelete={onDelete} />
-            ) : (
-              <BlackboardLine
-                line={g.line}
-                onCommit={onCommit}
-                onDelete={onDelete}
-                streaming={g.line.id === streamingLineId}
-                onCancel={g.line.id === streamingLineId ? onCancel : undefined}
-              />
-            )}
-            {turn && <TurnEvidenceStrip evidence={turn} />}
-          </Fragment>
+      {items.map((it) => {
+        if (it.kind === 'header') return <TurnHeader key={`h-${it.turn.firstLineId}`} turn={it.turn} />
+        if (it.kind === 'log') {
+          return (
+            <BuildStepStrip key={`log-${it.lines[0].id}`} lines={it.lines} onCommit={onCommit} onDelete={onDelete} log />
+          )
+        }
+        const g = it.group
+        return g.kind === 'build-strip' ? (
+          <BuildStepStrip key={g.lines[0].id} lines={g.lines} onCommit={onCommit} onDelete={onDelete} />
+        ) : (
+          <LivePartContext.Provider key={g.line.id} value={liveLines.has(g.line.id)}>
+            <BlackboardLine
+              line={g.line}
+              onCommit={onCommit}
+              onDelete={onDelete}
+              streaming={g.line.id === streamingLineId}
+              onCancel={g.line.id === streamingLineId ? onCancel : undefined}
+            />
+          </LivePartContext.Provider>
         )
       })}
     </div>

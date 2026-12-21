@@ -285,6 +285,29 @@ export const MODEL_GLYPHS = {
     )
   })(),
 
+  // ── The Blackboard's step rows (2026-12-21): the two operations a row can
+  // name that no ribbon tool draws -- checking the part (its certificate)
+  // and a GD&T datum. Same language: the part in blue, the act in amber.
+  'board.check': (() => {
+    const [cx, cy] = P([12, 0, 4])
+    return (
+      box([0.5, 2.5, 0.5], 10, 9, 8) +
+      `<circle cx="${f(cx - 1)}" cy="${f(cy - 2)}" r="5.6" fill="${AMBER.top}" stroke="${AMBER.edge}" stroke-width="0.8"/>` +
+      `<path d="M${f(cx - 3.6)},${f(cy - 2)} l2,2.2 l3.8,-4.4" fill="none" stroke="${AMBER.edge}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`
+    )
+  })(),
+  'board.datum': (() => {
+    // A plate, the datum triangle on its top face, and the boxed letter on a leader.
+    const [tx, ty] = P([6, 6, 5])
+    return (
+      box([0.5, 0.5, 0.5], 11, 11, 4.5) +
+      `<path d="M${f(tx - 2.6)},${f(ty)} L${f(tx + 2.6)},${f(ty)} L${f(tx)},${f(ty - 3.2)} Z" fill="${AMBER.right}" stroke="${AMBER.edge}" stroke-width="0.7" stroke-linejoin="round"/>` +
+      `<line x1="${f(tx)}" y1="${f(ty - 3.2)}" x2="${f(tx)}" y2="${f(ty - 7.4)}" stroke="${DARK}" stroke-width="0.9"/>` +
+      `<rect x="${f(tx - 3.4)}" y="${f(ty - 14.2)}" width="6.8" height="6.8" fill="#fff" stroke="${DARK}" stroke-width="0.9"/>` +
+      `<text x="${f(tx)}" y="${f(ty - 8.7)}" text-anchor="middle" font-family="Arial, sans-serif" font-size="5.6" font-weight="700" fill="#0d4a85">A</text>`
+    )
+  })(),
+
   // ── View and pick: the view cube's language ──────────────────────────
   'view.isometric': litCube('corner'),
   'view.front': litCube('front'),

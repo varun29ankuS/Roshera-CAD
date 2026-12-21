@@ -116,33 +116,139 @@ export function buildChoicesFence(question: string, options: AskChoiceOption[]):
   return lines.join("\n");
 }
 
+// ── Step rows: one ```roshera:step``` row per operation, BY CONSTRUCTION ──
+//
+// The board shows each operation the agent ran as one short row: the
+// operation's icon, a title (verb + object), ONE value and a status (Varun
+// 2026-12-21: "each line of work that is executed ... with limited text").
+// `blackboard_add_entry`'s `step` argument builds the JSON fence here, so the
+// agent never hand-writes it, and a row too long to read at a glance is
+// REFUSED with its count -- never cut short on screen. The app's schema
+// (roshera-app src/lib/blackboard-cards.ts `stepCardSchema`) holds the same
+// limit and list; roshera-app test/blackboard-step.test.mjs reads both.
+
+/** Every operation a step row can name; the board draws one icon for each. */
+export const STEP_OPS = ["box", "cylinder", "sphere", "cone", "torus", "sketch", "extrude", "revolve", "hole", "fillet", "chamfer", "shell", "union", "subtract", "intersect", "pattern-circular", "pattern-linear", "mirror", "move", "check", "measure", "section", "datum", "drawing", "import", "export", "dfm", "other"] as const;
+export const STEP_STATUSES = ["done", "refused", "failed", "running", "unsure", "unchecked"] as const;
+/** Title and value together, in characters as read (Ø and × count one). */
+export const STEP_TITLE_MAX = 48;
+export const STEP_REASON_MAX = 160;
+
+export interface StepRow {
+  op: string;
+  title: string;
+  value?: string;
+  status: string;
+  reason?: string;
+  sequence?: number;
+  part_id?: number;
+}
+
+const chars = (s: string) => [...s].length;
+
+/** Why `step` cannot be a row, or `null` when it can. Typed refusals, never repairs. */
+export function stepRefusal(step: StepRow): string | null {
+  if (!(STEP_OPS as readonly string[]).includes(step.op)) {
+    return `op '${step.op}' is not a step operation; use one of: ${STEP_OPS.join(", ")}`;
+  }
+  if (!(STEP_STATUSES as readonly string[]).includes(step.status)) {
+    return `status '${step.status}' is not a step status; use one of: ${STEP_STATUSES.join(", ")}`;
+  }
+  const title = step.title.trim();
+  if (title.length === 0) return "title is empty -- a step row names what was done (verb + object)";
+  const value = step.value?.trim();
+  const n = chars(title) + (value ? 1 + chars(value) : 0);
+  if (n > STEP_TITLE_MAX) {
+    return `title and value are ${n} characters; a step row holds at most ${STEP_TITLE_MAX} -- shorten the title, and put the rest in text (shown behind the row's arrow)`;
+  }
+  if (step.reason !== undefined) {
+    if (step.reason.includes("\n")) return "reason is one line -- put the full message in text";
+    if (chars(step.reason) > STEP_REASON_MAX) {
+      return `reason is ${chars(step.reason)} characters; at most ${STEP_REASON_MAX} -- put the full message in text`;
+    }
+  }
+  if (step.sequence !== undefined && !(Number.isInteger(step.sequence) && step.sequence >= 0)) {
+    return "sequence is the timeline step number a tool returned: a whole number >= 0";
+  }
+  return null;
+}
+
+/** The exact fence the board renders as one row. Callers must have passed
+ *  `stepRefusal` first; `detail` (markdown) opens behind the row's arrow. */
+export function buildStepFence(step: StepRow, detail?: string): string {
+  const row: Record<string, unknown> = { op: step.op, title: step.title.trim() };
+  if (step.value !== undefined && step.value.trim().length > 0) row.value = step.value.trim();
+  row.status = step.status;
+  if (step.reason !== undefined && step.reason.trim().length > 0) row.reason = step.reason.trim();
+  if (detail !== undefined && detail.trim().length > 0) row.detail = detail.trim();
+  if (step.sequence !== undefined) row.sequence = step.sequence;
+  if (step.part_id !== undefined) row.part_id = step.part_id;
+  return ["```roshera:step", JSON.stringify(row), "```"].join("\n");
+}
+
+const STEP_FENCE_RE = /```roshera:step\n([\s\S]*?)\n?```/g;
+
+/** A hand-written step fence in `text` is held to the same rules. */
+export function textStepRefusal(text: string): string | null {
+  for (const m of text.matchAll(STEP_FENCE_RE)) {
+    let row: unknown;
+    try {
+      row = JSON.parse(m[1]);
+    } catch {
+      return "a roshera:step fence must hold JSON -- pass `step` instead and the row is built for you";
+    }
+    const r = row as Partial<StepRow>;
+    if (typeof r?.op !== "string" || typeof r.title !== "string" || typeof r.status !== "string") {
+      return "a roshera:step fence needs op, title and status -- pass `step` instead and the row is built for you";
+    }
+    const why = stepRefusal(r as StepRow);
+    if (why !== null) return why;
+  }
+  return null;
+}
+
 export function registerBlackboardTools(server: ToolHost) {
   server.tool(
     "blackboard_add_entry",
-    "Your notebook TO the human: show your working — given values, derivation, " +
-      "result, design rationale. Write it UNPROMPTED whenever a dimension, " +
-      "tolerance, or shape came from a calculation or a decision worth " +
-      "defending. Always the one document-wide notebook. Returns the line id. " +
-      "RENDERS LaTeX: inline $...$ and display $$...$$ are typeset with KaTeX, " +
-      "so write engineering notation AS notation instead of flattening it to " +
-      "ASCII. A worked line looks like: Base circle " +
-      "$d_b = d\cos\alpha = 48\cos 20^\circ = 45.105$ mm, so the tip " +
-      "pressure angle is $\alpha_a = \arccos(d_b/d_a) = 29.85^\circ$. " +
-      "Symbols the human reads as CAD: \varnothing (diameter), \times, " +
-      "\pm, \le, \ge, \approx, ^\circ, \mu\mathrm{m}. Malformed LaTeX " +
-      "degrades to its own source and never breaks the panel, so an equation " +
-      "is always safe to attempt.",
+    "Your notebook TO the human: show your working, one or two sentences per " +
+      "entry, what you did and why; a derivation goes after a blank " +
+      "line, folded behind 'show working'. For each operation you ran pass `step`: " +
+      "op, title = verb + object, ONE value ('Ø15'), " +
+      "status; over 48 characters is refused. LaTeX renders: $...$, " +
+      "$$...$$, \\varnothing, \\times, \\pm. Returns the line id.",
     {
-      text: z.string().describe("markdown + $math$ source for the line"),
+      text: z.string().optional().describe("markdown + $math$; with step, its detail"),
       author: z.enum(["agent", "user"]).default("agent").describe("who the line is attributed to"),
+      step: z
+        .object({
+          op: z.string().describe("operation (a wrong one is refused with the list)"),
+          title: z.string(),
+          value: z.string().optional(),
+          status: z.enum(STEP_STATUSES),
+          reason: z.string().optional(),
+          sequence: z.number().int().optional(),
+        })
+        .optional(),
     },
-    async ({ text, author }) => {
+    async ({ text, author, step }) => {
+      let line: string;
+      if (step !== undefined) {
+        const why = stepRefusal(step);
+        if (why !== null) return typedErrorResult({ refused: true, reason: why });
+        line = buildStepFence(step, text);
+      } else if (text !== undefined && text.trim().length > 0) {
+        const why = textStepRefusal(text);
+        if (why !== null) return typedErrorResult({ refused: true, reason: why });
+        line = text;
+      } else {
+        return typedErrorResult({ refused: true, reason: "nothing to write -- pass text, or step for one row of work" });
+      }
       try {
-        const line = (await api("POST", "/api/blackboard/entries", {
-          text,
+        const entry = (await api("POST", "/api/blackboard/entries", {
+          text: line,
           author,
         })) as BlackboardLine;
-        return ok({ id: line.id, author: line.author, text: line.text });
+        return ok({ id: entry.id, author: entry.author, text: entry.text });
       } catch (e) {
         return fail(e);
       }
@@ -159,6 +265,8 @@ export function registerBlackboardTools(server: ToolHost) {
       text: z.string().describe("new markdown + $math$ source"),
     },
     async ({ id, text }) => {
+      const why = textStepRefusal(text);
+      if (why !== null) return typedErrorResult({ refused: true, reason: why });
       try {
         const line = (await api(
           "PATCH",

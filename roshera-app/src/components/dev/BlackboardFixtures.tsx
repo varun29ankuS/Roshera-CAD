@@ -7,6 +7,7 @@ import {
 } from '@/components/ui/icons'
 import { Blackboard } from '@/components/panels/Blackboard'
 import { ApprovalFixtures } from './ApprovalFixtures'
+import { BoardTurnFixtures } from './BoardTurnFixtures'
 import { MessageMarkdown } from '@/components/panels/MessageMarkdown'
 import { StreamingLineText } from '@/components/panels/StreamingLineText'
 import { RevealContext } from '@/components/panels/cards/reveal-context'
@@ -1180,6 +1181,13 @@ export function BlackboardFixtures({ onExit }: BlackboardFixturesProps) {
             </p>
           </div>
         </div>
+
+        <Section
+          title="Modelling turn -- one line per step"
+          note="The board's turn view at the docked width (380 px), drawn by the real board components from fixed lines; nothing is written to your notebook, and a click on a card here is captured below, never sent. The part sketch uses a dev mesh of the plate, since no kernel runs on this page."
+        >
+          <BoardTurnFixtures />
+        </Section>
 
         <Section
           title="Attention-following layout"

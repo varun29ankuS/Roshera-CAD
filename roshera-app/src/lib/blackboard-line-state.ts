@@ -125,6 +125,10 @@ export function cardVerdict(card: BlackboardCard): LineVerdict | null {
       // A proposal, not a verdict: a concept is not yet a part, so it has
       // no pass/fail state and never colours the marker.
       return null
+    case 'step':
+      // A line of the work log, not a certificate: the operation ran (or was
+      // refused), which says nothing about whether the part is sound.
+      return null
   }
 }
 

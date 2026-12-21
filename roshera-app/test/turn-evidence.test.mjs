@@ -160,13 +160,16 @@ test('the board follows the tail only while the reader is at it', () => {
 
 // ── production call sites ─────────────────────────────────────────────
 
-test('the evidence strip is computed for the whole notebook and mounted after each turn', () => {
+// Round B1 (2026-12-21): the strip moved from the turn's foot into its
+// header (TurnHeader.tsx), beside the turn's counts -- the approved mockup.
+test('the evidence is computed for the whole notebook and mounted in each turn header', () => {
   const board = src('components/panels/Blackboard.tsx')
-  assert.match(board, /evidenceByLastLine\(lines, streamingLineId\)/)
-  assert.match(board, /evidence=\{evidence\}/)
+  assert.match(board, /turnsByFirstLine\(lines, streamingLineId\)/)
+  assert.match(board, /turns=\{turns\}/)
   const section = src('components/panels/BlackboardSection.tsx')
-  assert.match(section, /<TurnEvidenceStrip\b/)
-  assert.match(section, /evidence\.get\(/)
+  assert.match(section, /boardItems\(groups, turns\)/)
+  assert.match(section, /<TurnHeader\b/)
+  assert.match(src('components/panels/TurnHeader.tsx'), /<TurnEvidenceStrip evidence=\{turn\.evidence\} \/>/)
 })
 
 test('a mark can find its line: every line carries its id in the DOM', () => {
@@ -195,7 +198,7 @@ test('turn ended is not certified: the completed glyph is not emerald', () => {
 })
 
 test('no conversation text below the 11 px floor', () => {
-  for (const f of ['components/panels/Blackboard.tsx', 'components/panels/TurnEvidenceStrip.tsx']) {
+  for (const f of ['components/panels/Blackboard.tsx', 'components/panels/TurnEvidenceStrip.tsx', 'components/panels/TurnHeader.tsx', 'components/panels/cards/StepCard.tsx']) {
     assert.doesNotMatch(src(f), /text-\[(?:[0-9]|10)(?:\.\d+)?px\]/, f)
   }
 })

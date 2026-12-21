@@ -10,6 +10,7 @@ import { PartCard } from './PartCard'
 import { RefusalCard } from './RefusalCard'
 import { SheetCard } from './SheetCard'
 import { SoundnessCard } from './SoundnessCard'
+import { StepCard } from './StepCard'
 
 /**
  * Dispatch a `roshera:*` fence payload to its typed card renderer. A payload
@@ -22,7 +23,7 @@ export function CardRenderer({ kind, source }: { kind: CardKind; source: string 
   const trimmedSource = source.replace(/\n$/, '')
   // A tool's readable result line in a card fence is shown as that line,
   // not as a failed card (an engineer reads it; there is nothing to fix).
-  if (!isStructuredPayload(trimmedSource)) {
+  if (!isStructuredPayload(kind, trimmedSource)) {
     return (
       <pre className="my-1 overflow-x-auto whitespace-pre-wrap rounded border border-border/70 bg-foreground/5 p-2 font-mono text-[0.85em] text-foreground/85">
         {trimmedSource}
@@ -64,5 +65,7 @@ export function CardRenderer({ kind, source }: { kind: CardKind; source: string 
       return <MeasuresCard card={card.card} />
     case 'concept':
       return <ConceptCard card={card.card} />
+    case 'step':
+      return <StepCard card={card.card} />
   }
 }

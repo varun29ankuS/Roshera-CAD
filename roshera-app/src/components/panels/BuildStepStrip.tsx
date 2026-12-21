@@ -38,10 +38,14 @@ export function BuildStepStrip({
   lines,
   onCommit,
   onDelete,
+  log = false,
 }: {
   lines: Line[]
   onCommit: (id: string, text: string) => void
   onDelete: (id: string) => void
+  /** The turn's step rows already show these operations (round B1): the
+   *  echoes are the build log behind them, said as such and drawn quieter. */
+  log?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
   const segments = groupBuildStepsByName(lines)
@@ -57,7 +61,7 @@ export function BuildStepStrip({
           title="Collapse back into one row"
         >
           <ChevronDown size={10} />
-          collapse {lines.length} steps
+          collapse {lines.length} {log ? 'entries' : 'steps'}
         </button>
         {lines.map((line) => (
           <BlackboardLine key={line.id} line={line} onCommit={onCommit} onDelete={onDelete} />
@@ -87,13 +91,14 @@ export function BuildStepStrip({
           type="button"
           onClick={() => setExpanded(true)}
           className="flex w-full items-center gap-1.5 text-left"
-          title={`${full} — ${lines.length} steps — click to expand`}
-          aria-label={`${full} — ${lines.length} steps — click to expand`}
+          title={`${log ? 'Build log: ' : ''}${full} — ${lines.length} ${log ? 'entries' : 'steps'} — click to expand`}
+          aria-label={`${log ? 'Build log: ' : ''}${full} — ${lines.length} ${log ? 'entries' : 'steps'} — click to expand`}
         >
           <ChevronRight size={11} className="shrink-0 text-muted-foreground/60" />
-          <span className="min-w-0 truncate text-[11px] text-foreground/85">{display}</span>
+          {log && <span className="shrink-0 text-[11px] text-muted-foreground">Build log</span>}
+          <span className={log ? 'min-w-0 truncate text-[11px] text-muted-foreground/80' : 'min-w-0 truncate text-[11px] text-foreground/85'}>{display}</span>
           <span className="shrink-0 text-[11px] text-muted-foreground/60">
-            — {lines.length} steps
+            — {lines.length} {log ? 'entries' : 'steps'}
           </span>
         </button>
       </div>

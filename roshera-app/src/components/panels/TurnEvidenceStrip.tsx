@@ -6,9 +6,10 @@ import type { EvidenceMark, TurnEvidence } from '@/lib/turn-evidence'
 /**
  * TURN EVIDENCE STRIP
  * ===================
- * Drawn after the last line of every agent turn that carries kernel
- * evidence or built geometry (`lib/turn-evidence.ts`): the kernel's answer
- * to the turn, readable without reading the turn.
+ * Drawn in the header of every agent turn that carries kernel evidence or
+ * built geometry (`lib/turn-evidence.ts`, `TurnHeader.tsx`; it sat after the
+ * turn's last line until round B1): the kernel's answer to the turn,
+ * readable without reading the turn.
  *
  *   ─ Check  ✓ sound  ✗ GD&T out of spec  ⊘ refused
  *
@@ -80,22 +81,18 @@ function Mark({ mark }: { mark: EvidenceMark }) {
 export function TurnEvidenceStrip({ evidence }: { evidence: TurnEvidence }) {
   if (evidence.verdict === null) return null
   const summary = evidence.marks.map((m) => m.word).join(', ')
+  // In the turn's header (round B1, 2026-12-21): the verdict sits where the
+  // turn starts, beside its counts, instead of at its foot.
   return (
-    <div
+    <span
       role="group"
       aria-label={`Check for this turn, ${VERDICT_WORD[evidence.verdict]}: ${summary}`}
-      className={cn(
-        'ml-9 mr-3 mb-1.5 mt-0.5 flex flex-wrap items-center gap-x-1 gap-y-1 border-l-2 pl-2 text-[11px]',
-        RULE[evidence.verdict],
-      )}
+      className={cn('inline-flex flex-wrap items-center gap-x-0.5 gap-y-1 border-l-2 pl-1.5 text-[11px]', RULE[evidence.verdict])}
     >
-      <span className="mr-1 inline-flex shrink-0 items-center gap-1 text-muted-foreground">
-        <ShieldCheck size={11} className="shrink-0" aria-hidden />
-        Check
-      </span>
+      <ShieldCheck size={11} className="mr-0.5 shrink-0 text-muted-foreground" aria-hidden />
       {evidence.marks.map((m, i) => (
         <Mark key={`${m.lineId}-${i}`} mark={m} />
       ))}
-    </div>
+    </span>
   )
 }

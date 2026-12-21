@@ -66,7 +66,8 @@ export function ChoiceButtons({
           >
             <span className="flex items-center gap-1.5 font-medium">
               {chosen && <Check size={11} className="shrink-0 text-emerald-600 dark:text-emerald-400" />}
-              <span className="min-w-0 truncate">{opt.label}</span>
+              {/* Wraps: at the docked width a cut label could not be read (B0 defect 3). */}
+              <span className="min-w-0 break-words">{opt.label}</span>
             </span>
             {opt.detail && (
               <span className="text-[11px] text-muted-foreground/80">{opt.detail}</span>

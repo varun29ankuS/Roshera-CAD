@@ -19,6 +19,7 @@ import { MAX_LOAD_POINTS } from './concept-recipe.ts'
 import { CONCEPT_VERTEX_SHADER, conceptFragmentShader, type PovCode } from './concept-glsl.ts'
 import { cross, dot, length, normalize, scale, sub, add, type Bounds, type Vec3 } from './concept-sdf.ts'
 import { sketchColors, type SketchColors } from './sketch-style.ts'
+import { applySketchStyle, createSketchUniforms, type SketchUniforms } from './sketch-material.ts'
 
 export interface OrbitView {
   /** Radians about +Z, measured from +X. */
@@ -224,4 +225,130 @@ export function drawSketch(target: HTMLCanvasElement, req: SketchRequest): ViewF
   ctx.clearRect(0, 0, w, h)
   ctx.drawImage(s.renderer.domElement, 0, 0, w, h)
   return frame
+}
+
+// ── The real part, in the same pencil look (Blackboard round B1) ──────
+//
+// A Part card and the newest turn's header draw the part the viewport holds:
+// its own tessellation, never a recipe. The look is the viewport's Sketch
+// mode exactly -- the part's material patched by `applySketchStyle`
+// (sketch-material.ts: tone, hatching, rim ink, the stepped print, all from
+// sketch-style.ts) -- plus the part's creases in ink. Drawn through THIS
+// module's one shared offscreen renderer, on demand, then copied to the
+// card's own canvas, so no card ever owns a WebGL context.
+
+/** The mesh fields a part sketch reads (scene-store `CADMesh`). */
+export interface SketchMesh {
+  vertices: Float32Array
+  indices: Uint32Array
+  normals: Float32Array
+}
+
+export interface MeshSketchRequest {
+  mesh: SketchMesh
+  view: OrbitView
+  /** 0..1 -- the share of rows printed so far (top to bottom). */
+  reveal: number
+  colors: SketchColors
+}
+
+/** Above this angle between two faces, their shared edge is drawn as a crease. */
+const CREASE_ANGLE_DEG = 30
+
+interface MeshShared {
+  scene: THREE.Scene
+  camera: THREE.OrthographicCamera
+  body: THREE.Mesh
+  creases: THREE.LineSegments
+  material: THREE.MeshStandardMaterial
+  ink: THREE.LineBasicMaterial
+  uniforms: SketchUniforms
+}
+
+let meshShared: MeshShared | null = null
+const meshGeometry = new WeakMap<SketchMesh, { body: THREE.BufferGeometry; creases: THREE.BufferGeometry; bounds: Bounds }>()
+
+function getMeshShared(): MeshShared {
+  if (meshShared) return meshShared
+  const uniforms = createSketchUniforms()
+  const material = new THREE.MeshStandardMaterial({
+    side: THREE.DoubleSide,
+    // Pushed back a little so the crease lines on its edges always win.
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  })
+  applySketchStyle(material, uniforms)
+  const ink = new THREE.LineBasicMaterial({ toneMapped: false })
+  const body = new THREE.Mesh(new THREE.BufferGeometry(), material)
+  const creases = new THREE.LineSegments(new THREE.BufferGeometry(), ink)
+  body.frustumCulled = false
+  creases.frustumCulled = false
+  const scene = new THREE.Scene()
+  scene.add(body, creases)
+  meshShared = { scene, camera: new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10), body, creases, material, ink, uniforms }
+  return meshShared
+}
+
+function geometryFor(mesh: SketchMesh) {
+  const hit = meshGeometry.get(mesh)
+  if (hit) return hit
+  const body = new THREE.BufferGeometry()
+  body.setAttribute('position', new THREE.BufferAttribute(mesh.vertices, 3))
+  body.setAttribute('normal', new THREE.BufferAttribute(mesh.normals, 3))
+  body.setIndex(new THREE.BufferAttribute(mesh.indices, 1))
+  body.computeBoundingBox()
+  const box = body.boundingBox ?? new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1))
+  const out = {
+    body,
+    creases: new THREE.EdgesGeometry(body, CREASE_ANGLE_DEG),
+    bounds: { min: [box.min.x, box.min.y, box.min.z] as Vec3, max: [box.max.x, box.max.y, box.max.z] as Vec3 },
+  }
+  meshGeometry.set(mesh, out)
+  return out
+}
+
+/**
+ * Draw a part's mesh as a pencil sketch into `target` (a 2D canvas sized in
+ * device pixels). Returns false when WebGL is not available, so the card can
+ * say so instead of drawing anything.
+ */
+export function drawMeshSketch(target: HTMLCanvasElement, req: MeshSketchRequest): boolean {
+  const s = getShared()
+  const ctx = target.getContext('2d')
+  if (!s || !ctx) return false
+  const w = target.width
+  const h = target.height
+  if (w === 0 || h === 0) return false
+  const m = getMeshShared()
+  const g = geometryFor(req.mesh)
+  m.body.geometry = g.body
+  m.creases.geometry = g.creases
+  const frame = viewFrame(g.bounds, req.view, w / h)
+  const cam = m.camera
+  cam.left = -frame.half * frame.aspect
+  cam.right = frame.half * frame.aspect
+  cam.top = frame.half
+  cam.bottom = -frame.half
+  const back = frame.half * 4
+  cam.near = 0.01 * frame.half
+  cam.far = back * 2
+  cam.position.set(...sub(frame.target, scale(frame.fwd, back)))
+  cam.up.set(...frame.up)
+  cam.lookAt(...frame.target)
+  cam.updateProjectionMatrix()
+  const u = m.uniforms
+  u.uSketchInk.value.set(...req.colors.ink)
+  u.uSketchFace.value.set(...req.colors.face)
+  u.uSketchReveal.value = req.reveal
+  u.uSketchRes.value.set(w, h)
+  m.ink.color.setRGB(req.colors.ink[0], req.colors.ink[1], req.colors.ink[2], THREE.SRGBColorSpace)
+  s.renderer.setPixelRatio(1)
+  s.renderer.setSize(w, h, false)
+  s.renderer.render(m.scene, cam)
+  ctx.clearRect(0, 0, w, h)
+  // The creases print with the faces: only the rows printed so far are copied.
+  const rows = Math.max(1, Math.ceil(h * Math.min(1, Math.max(0, req.reveal))))
+  ctx.drawImage(s.renderer.domElement, 0, 0, w, rows, 0, 0, w, rows)
+  return true
 }
