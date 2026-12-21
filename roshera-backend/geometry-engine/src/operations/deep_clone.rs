@@ -297,6 +297,17 @@ pub fn clone_faces(
         }
 
         let new_id = model.faces.add(new_face);
+        // The face's recorded interior point (`BRepModel::cap_apex_hint`) is
+        // knowledge too: on a closed surface it says which side of its loops
+        // the face is, which the loops alone cannot. Without it a copied
+        // sphere dent of the general boolean fell back to its loop's
+        // direction and read as the cap across its rim (706 of 3000 points
+        // misplaced, `tests/boolean_general_honesty.rs`). Copied where the
+        // original lies; `deep_clone_solid` moves it with its offset.
+        let hint = model.cap_apex_hint.get(&face_id).map(|h| *h.value());
+        if let Some(hint) = hint {
+            model.cap_apex_hint.insert(new_id, hint);
+        }
         context.face_map.insert(face_id, new_id);
         new_ids.push(new_id);
     }
@@ -441,6 +452,14 @@ pub fn deep_clone_solid(
     clone_edges(model, &all_edges, &mut context)?;
     clone_loops(model, &all_loops, &mut context)?;
     clone_faces(model, &all_faces, &mut context)?;
+    // The copied interior points move with the vertices, curves and surfaces.
+    if let Some(offset) = vertex_offset {
+        for new_face in context.face_map.values() {
+            if let Some(mut hint) = model.cap_apex_hint.get_mut(new_face) {
+                *hint += offset;
+            }
+        }
+    }
     let new_shells = clone_shells(model, &all_shells, &mut context)?;
 
     // Create new solid

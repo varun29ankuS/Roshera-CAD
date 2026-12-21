@@ -231,11 +231,26 @@ pub enum GeneralBooleanError {
     /// A pre-flight check or a write to the model refused.
     #[error("general boolean: {0}")]
     Operation(String),
-    /// A result with a cone face the kernel's exact boundary integral does
-    /// not measure: its mesh value would be served in its place, and is not
-    /// held to the exact one's accuracy.
+    /// A result the kernel's exact boundary integral does not measure: its
+    /// mesh value would be served in its place, and is not held to the
+    /// exact one's accuracy. Carries the integral's reason.
     #[error("general boolean: {0}")]
-    Unmeasured(&'static str),
+    Unmeasured(String),
+    /// A result whose certificate does not call it a solid (the flags that
+    /// failed are named), where no tangent, curved or thin contact explains
+    /// it ([`Self::UnsupportedContact`] where one does).
+    #[error("general boolean: the result does not certify as a solid: {0}")]
+    Uncertified(String),
+    /// The exact boundary integral of the written result and the boolean's
+    /// own measure of its faces disagree past both their error bounds: one
+    /// of them is wrong, and the result is not answered.
+    #[error("general boolean: the result's two exact measures disagree: {0}")]
+    MeasureDisagrees(String),
+    /// A witness point just off a region of an operand face is placed by the
+    /// point query on the result other than the operands and the op's table
+    /// place it.
+    #[error("general boolean: a witness disagrees: {0}")]
+    WitnessDisagrees(String),
 }
 
 impl From<DomainError> for GeneralBooleanError {

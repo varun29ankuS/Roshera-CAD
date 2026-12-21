@@ -114,7 +114,9 @@ pub fn nearest_boundary_in_shells(
 ///
 /// The answer is the one the per-query search gave: the same faces in the
 /// same shell / face order, the same membership test (`point_inside_face_uv`
-/// is `FaceMembership::new(face, model).contains(u, v)`), the same edge pass.
+/// is `FaceMembership::new(face, model).contains(u, v)`), the same edge pass,
+/// except where a face's foot lies within reach of a curved trim's chord:
+/// there the trim itself decides ([`FaceMembership::contains_exact`]).
 /// The index is `Sync`, so a batch may ask it from several threads.
 ///
 /// Valid for the model state it was built from; build a new one after any
@@ -203,7 +205,10 @@ impl<'m> BoundaryIndex<'m> {
     }
 
     /// The closest boundary point to `p`, with the feature it lies on.
-    /// `None` when no face or edge of the index yields a point.
+    /// `None` when no face or edge of the index yields a point. A face foot
+    /// within reach of a trim chord is judged by the trim exactly, and only
+    /// when it could be the nearest point; elsewhere the chord polygons
+    /// answer, which agree with the trim there.
     pub fn nearest(&self, p: Point3) -> Option<NearestBoundary> {
         self.nearest_with(p, false)
     }
@@ -221,8 +226,15 @@ impl<'m> BoundaryIndex<'m> {
     fn nearest_with(&self, p: Point3, exact: bool) -> Option<NearestBoundary> {
         let model = self.model;
         let mut best: Option<NearestBoundary> = None;
+        // Every face foot the chord polygons read, `(face, u, v, on the face
+        // by the polygons)`: judged again by the trims themselves at the end
+        // of this function, nearest first, where that can change the answer.
+        let mut feet: Vec<(usize, f64, f64, bool)> = Vec::new();
+        // The nearest point that is not a face foot (a held cone apex, an
+        // edge, a vertex), kept apart for that judgement.
+        let mut other: Option<NearestBoundary> = None;
 
-        for face in &self.faces {
+        for (index, face) in self.faces.iter().enumerate() {
             let (u, v) = match face.surface.closest_point(&p, model.tolerance()) {
                 Ok(uv) => uv,
                 Err(_) => continue,
@@ -236,13 +248,15 @@ impl<'m> BoundaryIndex<'m> {
             // (`tests/cone_point_classification.rs`).
             if let Some(apex) = held_cone_apex(face, v, model) {
                 let d = (p - apex).magnitude();
+                let at_apex = NearestBoundary {
+                    face: face.id,
+                    point: apex,
+                    distance: d,
+                    feature: NearestFeature::ConeApex,
+                };
+                keep_nearer(&mut other, at_apex);
                 if best.map(|b| d < b.distance).unwrap_or(true) {
-                    best = Some(NearestBoundary {
-                        face: face.id,
-                        point: apex,
-                        distance: d,
-                        feature: NearestFeature::ConeApex,
-                    });
+                    best = Some(at_apex);
                 }
                 continue;
             }
@@ -251,6 +265,9 @@ impl<'m> BoundaryIndex<'m> {
             } else {
                 face.membership.contains(u, v)
             };
+            if !exact {
+                feet.push((index, u, v, on_face));
+            }
             if !on_face {
                 continue;
             }
@@ -267,12 +284,8 @@ impl<'m> BoundaryIndex<'m> {
             // cylinder's cap, 0.02 inside its radius, read INSIDE (boolean SDF
             // sweep 2026-12-07, Q3). `exact_uv` is the same projection
             // without the clamp, so the two disagreeing means it clamped.
-            if let Ok((eu, ev)) = face.surface.exact_uv(&p) {
-                if let Ok(unclamped) = face.surface.point_at(eu, ev) {
-                    if (unclamped - sp).magnitude() > model.tolerance().distance() {
-                        continue;
-                    }
-                }
+            if clamped(face, p, sp, model) {
+                continue;
             }
             if best.map(|b| d < b.distance).unwrap_or(true) {
                 best = Some(NearestBoundary {
@@ -308,7 +321,8 @@ impl<'m> BoundaryIndex<'m> {
                     Err(_) => continue,
                 };
                 let d = (p - cp).magnitude();
-                if best.map(|b| d < b.distance).unwrap_or(true) {
+                let nearer = best.map(|b| d < b.distance).unwrap_or(true);
+                if nearer || other.map_or(true, |o| d < o.distance) {
                     // A parameter at the edge's range end is its vertex.
                     let feature = if t == edge.param_range.start {
                         NearestFeature::Vertex(edge.start_vertex)
@@ -317,17 +331,90 @@ impl<'m> BoundaryIndex<'m> {
                     } else {
                         NearestFeature::Edge(eid)
                     };
-                    best = Some(NearestBoundary {
+                    let at_edge = NearestBoundary {
                         face: face_id,
                         point: cp,
                         distance: d,
                         feature,
-                    });
+                    };
+                    keep_nearer(&mut other, at_edge);
+                    if nearer {
+                        best = Some(at_edge);
+                    }
                 }
             }
         }
-        best
+
+        if exact {
+            return best;
+        }
+        // A foot within reach of a trim chord is on the face or off it by
+        // the trim itself ([`FaceMembership::contains_exact`]), not by the
+        // 20-chord loop polygons: between a chord and its arc the polygons
+        // answer wrong, both ways. Read through the chords alone, a foot just
+        // inside a curved trim was dropped and the trim edge taken as the
+        // nearest point; on the thin lens two crossing cylinders a hair apart
+        // cut (the suite's crossing-near-tangent-1f49ac52, 0.28 mm thick),
+        // the edge's pseudonormal then put 7 of 20 000 points outside the
+        // lens inside it (`tests/boolean_general_honesty.rs`). A foot just
+        // past the trim, taken as a face point, reads its surface's side
+        // where the other face decides.
+        //
+        // The nearest boundary point is the nearest foot on its face by the
+        // trims, or the nearest edge point (or held apex) if that is nearer.
+        // So the feet no farther than that point are judged nearest first, the
+        // trims asked only of a foot near a chord (elsewhere the polygons
+        // are right), until one is on its face.
+        let bound = other.map_or(f64::INFINITY, |o| o.distance);
+        let mut ranked: Vec<(f64, usize, f64, f64, bool, Point3)> = feet
+            .into_iter()
+            .filter_map(|(index, u, v, base)| {
+                let face = self.faces.get(index)?;
+                let sp = face.surface.point_at(u, v).ok()?;
+                let d = (p - sp).magnitude();
+                (d <= bound).then_some((d, index, u, v, base, sp))
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (d, index, u, v, base, sp) in ranked {
+            let Some(face) = self.faces.get(index) else {
+                continue;
+            };
+            let on_face = if face.membership.near_a_trim_chord(u, v) {
+                face.membership.contains_exact(u, v)
+            } else {
+                base
+            };
+            if !on_face || clamped(face, p, sp, model) {
+                continue;
+            }
+            return Some(NearestBoundary {
+                face: face.id,
+                point: sp,
+                distance: d,
+                feature: NearestFeature::Face,
+            });
+        }
+        other
     }
+}
+
+/// `b` in `slot` where it is nearer than what `slot` holds.
+fn keep_nearer(slot: &mut Option<NearestBoundary>, b: NearestBoundary) {
+    if slot.map_or(true, |o| b.distance < o.distance) {
+        *slot = Some(b);
+    }
+}
+
+/// Whether `face`'s foot `sp` for `p` is its surface's projection CLAMPED to
+/// the surface's parameter limits (see the face pass of
+/// [`BoundaryIndex::nearest`]): `exact_uv`, the same projection without the
+/// clamp, gives another point.
+fn clamped(face: &IndexedFace<'_>, p: Point3, sp: Point3, model: &BRepModel) -> bool {
+    face.surface
+        .exact_uv(&p)
+        .and_then(|(eu, ev)| face.surface.point_at(eu, ev))
+        .is_ok_and(|unclamped| (unclamped - sp).magnitude() > model.tolerance().distance())
 }
 
 /// The `u` values a cone face is read at round its apex: eight directions,

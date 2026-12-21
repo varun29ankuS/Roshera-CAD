@@ -446,6 +446,9 @@ fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>], c: Point3) -> (f64, f6
 /// Steinmetz pair 3e5 mm out lost its sign and came back empty).
 fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
     if f.is_plane() {
+        if let Some(m) = plane_measure(f, sel, c, CURVE_PARTS) {
+            return m;
+        }
         let area = face_area(f, sel);
         return (area, f.normal.dot(&(f.origin - c)) * area / 3.0);
     }
@@ -454,6 +457,70 @@ fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
     }
     let (area, volume, _) = curved_integrals(f, sel, c);
     (area, volume)
+}
+
+/// What sewing measured of the result: its volume and area as the sum of
+/// its faces' measures ([`face_measure`]), and bounds on their errors
+/// ([`measure_bound`]). An independent measure of the written solid must
+/// agree with it within those bounds (the self-check in `mod.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct SewnMeasure {
+    /// The faces' shares of the volume, summed.
+    pub volume: f64,
+    /// The faces' areas, summed.
+    pub area: f64,
+    /// The sum of the shares' magnitudes: the scale the sum's rounding is
+    /// relative to (shares about a sheet's centre cancel in a thin result).
+    pub share_scale: f64,
+    /// A bound on the error of `volume`, from the faces' measures.
+    pub volume_bound: f64,
+    /// A bound on the error of `area`.
+    pub area_bound: f64,
+}
+
+/// Bounds on the errors of a face's measured `(area, share)`: on a face
+/// measured from its loops (a plane's, a cylinder's, a cone's, a sphere's),
+/// the change from
+/// half the Gauss–Legendre parts (the error of the coarser rule, which
+/// bounds the finer one's on these smooth integrands); on a face measured
+/// by the chart's quadrature, the whole of each ([`QUADRATURE_RESOLVES`]):
+/// nothing finer is known of it.
+fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) -> (f64, f64) {
+    if f.is_plane() {
+        return match plane_measure(f, sel, c, CURVE_PARTS / 2) {
+            Some((a, v)) => ((a - measured.0).abs(), (v - measured.1).abs()),
+            // Measured by its polygons: their error is not bounded here.
+            None => (measured.0.abs(), measured.1.abs()),
+        };
+    }
+    let coarse = match f.surface {
+        AnalyticSurface::Cylinder { .. } => cylinder_measure_at(f, sel, c, CURVE_PARTS / 2),
+        AnalyticSurface::Cone { .. } => cone_measure_at(f, sel, c, CURVE_PARTS / 2),
+        AnalyticSurface::Sphere { .. } => sphere_measure_at(f, sel, c, CURVE_PARTS / 2),
+        _ => None,
+    };
+    match (exact_measure(f, sel, c), coarse) {
+        (Some(_), Some((a, v))) => ((a - measured.0).abs(), (v - measured.1).abs()),
+        _ => (measured.0.abs(), QUADRATURE_RESOLVES * measured.1.abs()),
+    }
+}
+
+/// A planar face's area and share of the volume from its loops alone: its
+/// area is its vector area along its outward normal, `½ n·∮ (x − o) × dx`
+/// ([`loop_moment`]: closed form on segments and circles, Gauss–Legendre
+/// along ellipses, conics and swept pieces), and its share `⅓ (o − c)·n`
+/// times that. Its loops' polygons ([`face_area`]) draw a curved piece by its
+/// samples: a plate's face round a hole of radius 1.25 measured 7.9e-3 mm³
+/// off the plate's volume of 764.2 that way, past every exact check.
+/// `None` where a piece does not evaluate.
+fn plane_measure(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<(f64, f64)> {
+    let mut twice = Vector3::ZERO;
+    for h in f.loops.iter().flatten() {
+        twice = twice + loop_moment(sel, h, f.origin, parts)?;
+    }
+    let area = 0.5 * twice.dot(&f.normal);
+    let share = f.normal.dot(&(f.origin - c)) * area / 3.0;
+    (area.is_finite() && share.is_finite()).then_some((area, share))
 }
 
 /// A curved face's area and share of the volume from its loops alone
@@ -485,10 +552,6 @@ fn exact_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> 
 /// shares together.
 const QUADRATURE_RESOLVES: f64 = 1.0;
 
-/// Equal parts of an ellipse piece's parameter range, each integrated by
-/// [`GAUSS`], for [`cylinder_measure`].
-const ELLIPSE_PARTS: usize = 32;
-
 /// A cylinder face's area and its share of the enclosed volume,
 /// `⅓ ∬ (x − c)·n dA`, from its loops alone by Stokes' theorem on the
 /// cylinder, as springrep's `measure.rs` turns face integrals into loop
@@ -514,6 +577,17 @@ const ELLIPSE_PARTS: usize = 32;
 /// sleeve came back empty. `None` for a face whose loops run along any
 /// other piece (a swept branch): the chart quadrature measures it.
 fn cylinder_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    cylinder_measure_at(f, sel, c, CURVE_PARTS)
+}
+
+/// [`cylinder_measure`] with `parts` Gauss–Legendre parts per curved piece
+/// (a conic's: per knot span, a quarter of them).
+fn cylinder_measure_at(
+    f: &KeptFace,
+    sel: &Selected,
+    c: Point3,
+    parts: usize,
+) -> Option<(f64, f64)> {
     let AnalyticSurface::Cylinder { frame, radius: r } = f.surface else {
         return None;
     };
@@ -533,6 +607,33 @@ fn cylinder_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64
     // `∫ g dθ` from `t0` to `t1`.
     let g_from =
         |t0: f64, t1: f64| r * (t1 - t0) + ga * (t1.sin() - t0.sin()) - gb * (t1.cos() - t0.cos());
+    // `∫ −z dθ` and `∫ −z g(θ) dθ` along a curve `at(t) = (point,
+    // derivative)` from `t0` to `t1`, by Gauss–Legendre on `parts` equal
+    // parts; `None` where it does not evaluate or meets the axis.
+    let along_cylinder = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>,
+                          t0: f64,
+                          t1: f64,
+                          parts: usize|
+     -> Option<(f64, f64)> {
+        let step = (t1 - t0) / parts as f64;
+        let (mut a, mut v) = (0.0, 0.0);
+        for k in 0..parts {
+            let mid = t0 + step * (k as f64 + 0.5);
+            for (node, w) in GAUSS {
+                let (p, d) = at(mid + 0.5 * step * node)?;
+                let (x, y, z) = local(p);
+                let (dx, dy) = (d.dot(&frame.x), d.dot(&frame.y));
+                let rho2 = x * x + y * y;
+                if !(rho2 > 0.0) {
+                    return None;
+                }
+                let weight = w * 0.5 * step * (x * dy - y * dx) / rho2;
+                a -= weight * z;
+                v -= weight * z * g(y.atan2(x));
+            }
+        }
+        Some((a, v))
+    };
     // `∮ −z dθ` and `∮ −z g(θ) dθ` round the loops.
     let (mut i_area, mut i_volume) = (0.0, 0.0);
     for h in f.loops.iter().flatten() {
@@ -582,28 +683,46 @@ fn cylinder_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64
                 t0,
                 t1,
             } => {
-                let step = (t1 - t0) / ELLIPSE_PARTS as f64;
-                for k in 0..ELLIPSE_PARTS {
-                    let mid = t0 + step * (k as f64 + 0.5);
-                    for (node, w) in GAUSS {
-                        let t = mid + 0.5 * step * node;
-                        let (st, ct) = t.sin_cos();
-                        let p = *centre + *major_axis * (major * ct) + *minor_axis * (minor * st);
-                        let d = *major_axis * (-major * st) + *minor_axis * (minor * ct);
-                        let (x, y, z) = local(p);
-                        let (dx, dy) = (d.dot(&frame.x), d.dot(&frame.y));
-                        let rho2 = x * x + y * y;
-                        if !(rho2 > 0.0) {
-                            return None;
-                        }
-                        let dtheta = (x * dy - y * dx) / rho2;
-                        let weight = along * w * 0.5 * step * dtheta;
-                        i_area -= weight * z;
-                        i_volume -= weight * z * g(y.atan2(x));
-                    }
+                let at = |t: f64| {
+                    let (st, ct) = t.sin_cos();
+                    Some((
+                        *centre + *major_axis * (major * ct) + *minor_axis * (minor * st),
+                        *major_axis * (-major * st) + *minor_axis * (minor * ct),
+                    ))
+                };
+                let (a, v) = along_cylinder(&at, *t0, *t1, parts)?;
+                i_area += along * a;
+                i_volume += along * v;
+            }
+            // A cut of this cylinder by a curved surface: the same line
+            // integral along the curve's own parameter. Its share was read
+            // from the chart's quadrature (2e-4 to 1e-3 of it), which hid a
+            // measure the kernel's boundary integral then read 0.48 % low on
+            // two crossing cylinders, and a sum no exact check could hold.
+            PieceCurve::Swept { branch, t0, t1 } => {
+                let at = |t: f64| {
+                    let q = branch.evaluate(t).ok()?;
+                    Some((q.position, q.derivative1))
+                };
+                let (a, v) = along_cylinder(&at, *t0, *t1, parts)?;
+                i_area += along * a;
+                i_volume += along * v;
+            }
+            PieceCurve::Conic { curve, t0, t1 } => {
+                let at = |t: f64| {
+                    let q = curve.evaluate(t).ok()?;
+                    Some((q.position, q.derivative1))
+                };
+                let mut cuts: Vec<f64> = vec![*t0];
+                cuts.extend(curve.knots.iter().copied().filter(|&k| k > *t0 && k < *t1));
+                cuts.push(*t1);
+                cuts.dedup();
+                for w in cuts.windows(2) {
+                    let (a, v) = along_cylinder(&at, w[0], w[1], (parts / 4).max(1))?;
+                    i_area += along * a;
+                    i_volume += along * v;
                 }
             }
-            PieceCurve::Swept { .. } | PieceCurve::Conic { .. } => return None,
         }
     }
     let (area, volume) = (s * r * i_area, r * i_volume / 3.0);
@@ -618,7 +737,7 @@ const CURVE_PARTS: usize = 32;
 /// closed form on a segment and on a circle's arc, Gauss–Legendre along the
 /// curve's own parameter on an ellipse, a conic (span by span: smooth within
 /// each) and a swept branch. `None` where a curve does not evaluate.
-fn loop_moment(sel: &Selected, h: &Half, o: Point3) -> Option<Vector3> {
+fn loop_moment(sel: &Selected, h: &Half, o: Point3, parts: usize) -> Option<Vector3> {
     let (first, last) = sel.pieces[h.piece];
     let along = if h.fwd { 1.0 } else { -1.0 };
     let gauss = |f: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64, parts: usize| {
@@ -671,14 +790,14 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3) -> Option<Vector3> {
                     *major_axis * (-major * st) + *minor_axis * (minor * ct),
                 ))
             };
-            gauss(&at, *t0, *t1, CURVE_PARTS)?
+            gauss(&at, *t0, *t1, parts)?
         }
         PieceCurve::Swept { branch, t0, t1 } => {
             let at = |t: f64| {
                 let q = branch.evaluate(t).ok()?;
                 Some((q.position, q.derivative1))
             };
-            gauss(&at, *t0, *t1, CURVE_PARTS)?
+            gauss(&at, *t0, *t1, parts)?
         }
         PieceCurve::Conic { curve, t0, t1 } => {
             let at = |t: f64| {
@@ -692,7 +811,7 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3) -> Option<Vector3> {
             cuts.dedup();
             let mut sum = Vector3::ZERO;
             for w in cuts.windows(2) {
-                sum = sum + gauss(&at, w[0], w[1], CURVE_PARTS / 4)?;
+                sum = sum + gauss(&at, w[0], w[1], (parts / 4).max(1))?;
             }
             sum
         }
@@ -716,13 +835,18 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3) -> Option<Vector3> {
 /// `sin α`. No quadrature over the face, and none near the apex: a face
 /// holding it is measured as any other.
 fn cone_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    cone_measure_at(f, sel, c, CURVE_PARTS)
+}
+
+/// [`cone_measure`] with `parts` Gauss–Legendre parts per curved piece.
+fn cone_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<(f64, f64)> {
     let AnalyticSurface::Cone { frame, half_angle } = f.surface else {
         return None;
     };
     let apex = frame.origin;
     let mut twice = Vector3::ZERO;
     for h in f.loops.iter().flatten() {
-        twice = twice + loop_moment(sel, h, apex)?;
+        twice = twice + loop_moment(sel, h, apex, parts)?;
     }
     let v = twice * 0.5;
     let side = if f.reversed { 1.0 } else { -1.0 };
@@ -747,6 +871,11 @@ fn cone_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
 /// thin band's share (`a_thin_ball_band_share_is_within_the_quadrature_
 /// bound`).
 fn sphere_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> {
+    sphere_measure_at(f, sel, c, CURVE_PARTS)
+}
+
+/// [`sphere_measure`] with `parts` Gauss–Legendre parts per curved piece.
+fn sphere_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<(f64, f64)> {
     let AnalyticSurface::Sphere { frame, radius: r } = f.surface else {
         return None;
     };
@@ -761,8 +890,8 @@ fn sphere_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)>
     let mut twice = Vector3::ZERO;
     let mut turns = 0.0;
     for h in f.loops.iter().flatten() {
-        twice = twice + loop_moment(sel, h, o)?;
-        turns += loop_cap_angle(sel, h, o, r, n, e1, e2)?;
+        twice = twice + loop_moment(sel, h, o, parts)?;
+        turns += loop_cap_angle(sel, h, o, r, n, e1, e2, parts)?;
     }
     let whole = 4.0 * std::f64::consts::PI * r * r;
     let area = sigma * r * r * turns + if f.unbounded { whole } else { 0.0 };
@@ -774,6 +903,7 @@ fn sphere_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)>
 /// radius `r`, `φ` from the pole `n` and `θ` about it from `e1` toward `e2`
 /// ([`sphere_measure`]). `None` where a curve does not evaluate or passes
 /// through the antipode of `n`.
+#[allow(clippy::too_many_arguments)]
 fn loop_cap_angle(
     sel: &Selected,
     h: &Half,
@@ -782,6 +912,7 @@ fn loop_cap_angle(
     n: Vector3,
     e1: Vector3,
     e2: Vector3,
+    parts: usize,
 ) -> Option<f64> {
     let (first, last) = sel.pieces[h.piece];
     let along = if h.fwd { 1.0 } else { -1.0 };
@@ -792,9 +923,9 @@ fn loop_cap_angle(
         (den > 1e-12).then(|| (w.dot(&e1) * dw.dot(&e2) - w.dot(&e2) * dw.dot(&e1)) / den)
     };
     let gauss = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
-        let step = (t1 - t0) / CURVE_PARTS as f64;
+        let step = (t1 - t0) / parts as f64;
         let mut sum = 0.0;
-        for k in 0..CURVE_PARTS {
+        for k in 0..parts {
             let mid = t0 + step * (k as f64 + 0.5);
             for (node, w) in GAUSS {
                 let (p, d) = at(mid + 0.5 * step * node)?;
@@ -896,7 +1027,8 @@ fn curved_integrals(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64, Vecto
 
 /// How far, on the unit sphere, the kernel's boundary integral wants the
 /// pole it puts at a sphere face's recorded point, and the antipodal pole,
-/// from every boundary point (its `MIN_POLE_CLEARANCE` is 0.05).
+/// from every boundary point (its `MIN_POLE_CLEARANCE` is 1e-5: this asks
+/// far more, where the face allows it).
 const HINT_CLEARANCE: f64 = 0.1;
 
 /// The point a sphere face is recorded by (`cap_apex_hint`), inside the
@@ -1211,7 +1343,7 @@ fn drop_straight_vertices(faces: &mut [KeptFace], sel: &mut Selected) {
 
 /// The kept faces joined into bodies and voids, each with its own copies of
 /// its vertices and edges.
-pub(crate) fn sew(mut sel: Selected) -> Result<Sewn> {
+pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure)> {
     let mut faces = merge_same_surface(sel.faces.clone(), &sel)?;
     drop_straight_vertices(&mut faces, &mut sel);
     loop {
@@ -1365,7 +1497,26 @@ pub(crate) fn sew(mut sel: Selected) -> Result<Sewn> {
             }
             voids.push(k);
         }
-        return Ok(copies(&faces, &sel, &partners, &sheets, &bodies, &voids));
+        // The result's own measure, from the faces' measures above: every
+        // sheet is written (bodies and voids), each face's share about its
+        // sheet's centre, so the sum is the result's volume.
+        let mut measure = SewnMeasure {
+            volume: volumes.iter().sum(),
+            area: measures.iter().map(|m| m.0).sum(),
+            share_scale: measures.iter().map(|m| m.1.abs()).sum(),
+            volume_bound: 0.0,
+            area_bound: 0.0,
+        };
+        for (i, f) in faces.iter().enumerate() {
+            let (area_bound, volume_bound) =
+                measure_bound(f, &sel, centres[sheet_of[i]], measures[i]);
+            measure.area_bound += area_bound;
+            measure.volume_bound += volume_bound;
+        }
+        return Ok((
+            copies(&faces, &sel, &partners, &sheets, &bodies, &voids),
+            measure,
+        ));
     }
 }
 

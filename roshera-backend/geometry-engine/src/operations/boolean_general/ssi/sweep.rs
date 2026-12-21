@@ -93,6 +93,16 @@ impl Swept {
         }
     }
 
+    /// The relative rounding of `h2` at `θ` where the family's closed form
+    /// subtracts nearly equal lengths (a member nearly tangent to the other
+    /// surface, beside a turn); `None` where the family does not report it.
+    pub(crate) fn h2_rounding(&self, th: f64) -> Option<f64> {
+        match self {
+            Swept::GenCyl(f) => Some(f.h2_rounding(th)),
+            _ => None,
+        }
+    }
+
     /// The family's image under a similarity `m` of scale `k`.
     pub(crate) fn transformed(&self, m: &Matrix4, k: f64) -> Option<Swept> {
         Some(match self {
@@ -578,6 +588,19 @@ pub(crate) struct GeneratorsCylinder {
 }
 
 impl GeneratorsCylinder {
+    /// `h2 = (r − d)(r + d)/|h|²`, `d = δ + R·cos θ` the member's distance
+    /// from the other axis. Beside a turn `r − d` is the difference of two
+    /// lengths near `r`, each rounded at `ε` of the lengths forming it
+    /// (`r`, `|δ|`, `R` and `R·θ` through the angle's own rounding): its
+    /// relative rounding is that over `|r − d|`. Crossing rods a hair apart
+    /// read it at 1e-11 of the integrand beside their turns.
+    fn h2_rounding(&self, th: f64) -> f64 {
+        let r = self.other_radius;
+        let d = self.delta + self.radius * th.cos();
+        let rounding = 4.0 * f64::EPSILON * (r + self.delta.abs() + self.radius * (1.0 + th.abs()));
+        rounding / (r - d).abs().max(f64::MIN_POSITIVE)
+    }
+
     fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
         let base = jet::add(
             jet::pk(self.origin),

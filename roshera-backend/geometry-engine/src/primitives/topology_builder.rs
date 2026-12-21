@@ -5185,6 +5185,43 @@ impl BRepModel {
         Some(props)
     }
 
+    /// Install mass properties a caller measured and checked itself (the
+    /// general boolean's self-check: the exact boundary integral of its
+    /// result, held against the boolean's own measure of every face) as the
+    /// solid's cached measure, so that the next reader does not mesh it.
+    /// Refused (`false`, nothing installed) where they fail the physical
+    /// contract every measure here is held to. The certificate cached before
+    /// the install is kept, as [`Self::compute_solid_mass_properties`] keeps
+    /// it.
+    pub(crate) fn install_checked_mass_properties(
+        &mut self,
+        solid_id: u32,
+        props: crate::primitives::solid::SolidMassProperties,
+    ) -> bool {
+        if check_mass_properties_physical(
+            props.volume,
+            props.surface_area,
+            &props.inertia_tensor,
+            props.principal_moments,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let kept = self
+            .solids
+            .get(solid_id)
+            .and_then(|s| s.cached_certificate());
+        let Some(solid) = self.solids.get_mut(solid_id) else {
+            return false;
+        };
+        solid.install_mass_props_cache(props);
+        if let (Some(cert), Some(solid)) = (kept, self.solids.get(solid_id)) {
+            solid.store_certificate(cert);
+        }
+        true
+    }
+
     /// The uncached measurement behind [`Self::compute_solid_mass_properties`]
     /// — read-only, so a batch can run it for many solids in parallel.
     fn measure_mass_properties(

@@ -461,6 +461,27 @@ pub trait Curve: fmt::Debug + Send + Sync {
     /// Get curve type name
     fn type_name(&self) -> &'static str;
 
+    /// Parameters strictly inside the curve's range where its evaluation is
+    /// pieced together (a spline's knots, the switch between two forms of
+    /// one curve): a derivative there, or by rounding the position, may
+    /// jump, so an adaptive rule along the curve integrates between them
+    /// (a rule bisecting across a jump never converges). Ascending; none
+    /// where one smooth form holds throughout.
+    fn breakpoints(&self) -> Vec<f64> {
+        Vec::new()
+    }
+
+    /// The relative accuracy of [`Curve::evaluate`] at `t`: how far, as a
+    /// fraction of their own size, the position and derivatives it returns
+    /// may lie from the curve's, by rounding. `ε` where every value is a
+    /// short closed form of the parameter; more where the evaluation
+    /// subtracts nearly equal lengths (a swept intersection beside a turn).
+    /// An adaptive rule cannot resolve an integrand past it, however finely
+    /// it bisects.
+    fn evaluation_accuracy(&self, _t: f64) -> f64 {
+        f64::EPSILON
+    }
+
     /// Get bounding box
     fn bounding_box(&self) -> (Point3, Point3);
 
@@ -2376,6 +2397,22 @@ impl Curve for NurbsCurve {
 
     fn type_name(&self) -> &'static str {
         "NURBS"
+    }
+
+    /// The distinct interior knots: the curve is one polynomial (rational)
+    /// piece between two of them.
+    fn breakpoints(&self) -> Vec<f64> {
+        let (lo, hi) = (
+            self.range.start.min(self.range.end),
+            self.range.start.max(self.range.end),
+        );
+        let mut out: Vec<f64> = Vec::new();
+        for &k in &self.knots {
+            if k > lo && k < hi && out.last().map_or(true, |&last| k > last) {
+                out.push(k);
+            }
+        }
+        out
     }
 
     fn bounding_box(&self) -> (Point3, Point3) {

@@ -274,6 +274,10 @@ pub(crate) struct FaceSplit {
     pub cuts: Vec<usize>,
     /// Each region's class.
     pub classes: Vec<Class>,
+    /// Each region's interior point with the face's outward normal there,
+    /// where the region was classified at it (`None` for a plane face apart
+    /// from the other operand, read whole without a point of its own).
+    pub insides: Vec<Option<(Point3, Vector3)>>,
 }
 
 fn grow(bb: &mut (Point3, Point3), p: Point3) {
@@ -2097,6 +2101,7 @@ impl<'m> Work<'m> {
             let (regions, open) = self.regions(f)?;
             let apart = !overlap(&padded(face.bbox, tol::LINEAR), &reach[1 - face.side]);
             let mut classes = Vec::with_capacity(regions.len());
+            let mut insides = Vec::with_capacity(regions.len());
             for (ri, region) in regions.iter().enumerate() {
                 let unbounded = open == Some(ri);
                 let (class, inside) = if apart {
@@ -2112,6 +2117,8 @@ impl<'m> Work<'m> {
                     self.classify(f, region, unbounded, &rays[1 - face.side])?
                 };
                 classes.push(class);
+                insides
+                    .push((!(apart && face.is_plane())).then(|| (inside, face.outward_at(inside))));
                 let Some(flip) = choose(op, face.side, class) else {
                     continue;
                 };
@@ -2134,7 +2141,7 @@ impl<'m> Work<'m> {
                 }
                 kept.push(out);
             }
-            accounts.push(self.account(f, &regions, classes));
+            accounts.push(self.account(f, &regions, classes, insides));
         }
         let points = (0..self.pool.len()).map(|v| self.point(v)).collect();
         let pieces = self
@@ -2154,7 +2161,13 @@ impl<'m> Work<'m> {
         ))
     }
 
-    fn account(&self, f: usize, regions: &[Region], classes: Vec<Class>) -> FaceSplit {
+    fn account(
+        &self,
+        f: usize,
+        regions: &[Region],
+        classes: Vec<Class>,
+        insides: Vec<Option<(Point3, Vector3)>>,
+    ) -> FaceSplit {
         let geo = self.geo(f);
         let poly = |l: &Vec<Half>| -> Vec<Vector2> { arrange::loop_polygon(&geo, l) };
         let area = self.boundary[f]
@@ -2186,6 +2199,7 @@ impl<'m> Work<'m> {
             },
             cuts: self.cuts[f].iter().copied().collect(),
             classes,
+            insides,
         }
     }
 

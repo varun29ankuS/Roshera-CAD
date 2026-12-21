@@ -217,9 +217,34 @@ pub(crate) fn spherical_circular_membership(
     }
     lids.extend(face.inner_loops.iter().copied());
 
+    // The face's recorded interior point (`BRepModel::cap_apex_hint`), put
+    // on the sphere: where it lies clear of a loop's plane, the face keeps
+    // the side it lies on. That is the face itself, read without its loops'
+    // direction, and it decides first. The traversal rule below reads the
+    // walk about the SURFACE normal, as the old boolean mints its loops; the
+    // general boolean (and the STEP importer) wind them about the FACE's
+    // outward normal, so on a reversed face the two disagree. A 20 mm cube
+    // less a ball through its top face (long-chains-295b28f3) kept the cap
+    // ABOVE the top face as its dent, and 706 of 3000 points round the dent
+    // read inside the solid (`tests/boolean_general_honesty.rs`). A face
+    // with no recorded point, or one lying in the plane's band, keeps the
+    // traversal's reading.
+    let interior = model.cap_apex_hint.get(&face.id).and_then(|h| {
+        let d = *h.value() - center;
+        let len = d.magnitude();
+        (len > tol).then(|| center + d * (sphere.radius / len))
+    });
+    let interior_kept = |c: Point3, n: Vector3| -> Option<f64> {
+        let s = (interior? - c).dot(&n);
+        (s.abs() > 10.0 * tol).then_some(s.signum())
+    };
+
     for lid in lids {
         let (c, n) = loop_circle(lid)?;
-        let kept = loop_kept_sign(lid, n)?;
+        let kept = match interior_kept(c, n) {
+            Some(kept) => kept,
+            None => loop_kept_sign(lid, n)?,
+        };
         if !on_kept_side(c, n, kept) {
             return Some(false);
         }

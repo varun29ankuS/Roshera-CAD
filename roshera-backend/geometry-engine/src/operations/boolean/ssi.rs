@@ -1,4 +1,5 @@
 use super::*;
+use crate::operations::boolean_general::AnalyticSurface;
 
 /// Compute intersection curves between two surfaces
 ///
@@ -341,8 +342,160 @@ pub(super) fn march_surface_intersection(
     }
     chain_traced_branches(branches, tolerance)
         .into_iter()
-        .map(|b| b.into_curve(tolerance))
+        .map(|b| b.into_curve_on(surface_a, surface_b, tolerance))
         .collect()
+}
+
+/// How far, as a fraction of a traced curve's own size, the curve written
+/// for two quadrics' intersection may lie from either surface: the kernel's
+/// exact boundary integral holds every boundary curve to `1e-9` of the
+/// part's size (which is no smaller than the curve's) before it measures.
+const ON_BOTH_REL: f64 = 1e-9;
+
+/// Rounds of halving the samples' spacing before giving up on
+/// [`ON_BOTH_REL`]: each is about sixteen times closer for a cubic.
+const ON_BOTH_ROUNDS: usize = 8;
+
+/// The samples [`TracedBranch::into_curve_on`] starts from.
+const ON_BOTH_START: usize = 16;
+
+/// The degree of the curve through them: smooth to its fourth derivative,
+/// for the integral's adaptive rule.
+const ON_BOTH_DEGREE: usize = 5;
+
+/// `p` moved onto the intersection of `a` and `b` (Newton on the two signed
+/// distances, each surface's normal at its nearest point): `None` where it
+/// does not settle within `eps` of both, or a normal is undefined (an apex,
+/// a torus's pinch) or the two are parallel there (a tangency).
+fn onto_both(a: &AnalyticSurface, b: &AnalyticSurface, p: Point3, eps: f64) -> Option<Point3> {
+    let mut x = p;
+    for _ in 0..30 {
+        let (na, nb) = (a.normal_near(x)?, b.normal_near(x)?);
+        let (fa, fb) = ((x - a.foot(x)).dot(&na), (x - b.foot(x)).dot(&nb));
+        if fa.abs() <= eps && fb.abs() <= eps {
+            return Some(x);
+        }
+        let c = na.dot(&nb);
+        let det = 1.0 - c * c;
+        if !(det > 1e-12) {
+            return None;
+        }
+        // The least move `λ na + μ nb` cancelling both distances.
+        let lambda = (fa - c * fb) / det;
+        let mu = (fb - c * fa) / det;
+        x = x - na * lambda - nb * mu;
+    }
+    None
+}
+
+impl TracedBranch {
+    /// [`Self::into_curve`] where both surfaces are quadrics or a torus: the
+    /// samples moved onto both surfaces exactly ([`onto_both`]) and the curve
+    /// interpolated through them, with samples added between until it lies on
+    /// both to [`ON_BOTH_REL`] of its size. The marcher's samples lie only
+    /// within its tolerance of the intersection (5.2e-7 mm off on a drill
+    /// across a cone strip), and a curve fitted through them that far off its
+    /// faces is refused by the exact boundary integral (`CurveOffSurface`):
+    /// both results of that drill were served their mesh estimates, and did
+    /// not conserve the part's volume (export-engine
+    /// `step_marched_curves_trimmed_to_faces`). Any other pair, or a curve
+    /// that will not come that close, is fitted as before (its measure then
+    /// stays the labelled mesh estimate).
+    pub(super) fn into_curve_on(
+        self,
+        surface_a: &dyn Surface,
+        surface_b: &dyn Surface,
+        tolerance: &Tolerance,
+    ) -> OperationResult<SurfaceIntersectionCurve> {
+        if let Some(curve) = self.on_both(surface_a, surface_b) {
+            return Ok(SurfaceIntersectionCurve {
+                curve,
+                on_surface_a: create_parametric_curve(&self.params_a),
+                on_surface_b: create_parametric_curve(&self.params_b),
+                crossings: Vec::new(),
+            });
+        }
+        self.into_curve(tolerance)
+    }
+
+    /// The curve of [`Self::into_curve_on`], or `None`.
+    fn on_both(&self, surface_a: &dyn Surface, surface_b: &dyn Surface) -> Option<Box<dyn Curve>> {
+        use crate::primitives::curve::NurbsCurve;
+        let a = AnalyticSurface::from_surface(surface_a).ok()?;
+        let b = AnalyticSurface::from_surface(surface_b).ok()?;
+        if self.points.len() < 4 {
+            return None;
+        }
+        let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = -lo;
+        for p in &self.points {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let size = (hi - lo).magnitude();
+        let reach = lo.magnitude().max(hi.magnitude());
+        if !(size.is_finite() && size > 0.0) {
+            return None;
+        }
+        let allowed = ON_BOTH_REL * size;
+        // Settled well inside the allowance, and not below what the
+        // coordinates can hold.
+        let eps = (1e-3 * allowed).max(4.0 * f64::EPSILON * reach);
+        if eps >= allowed {
+            return None;
+        }
+        let closed = self.points.len() > 1
+            && self
+                .points
+                .first()
+                .zip(self.points.last())
+                .is_some_and(|(f, l)| f == l);
+        // As few samples as hold the curve: the marcher's (thousands, a
+        // chord of its tolerance apart) make a curve of as many spans, which
+        // the integral's adaptive rule does not get through. Every
+        // `stride`-th, and the last; halved below until close enough.
+        let stride = (self.points.len() / ON_BOTH_START).max(1);
+        let mut picked: Vec<Point3> = self.points.iter().step_by(stride).copied().collect();
+        if let (Some(&last), Some(&end)) = (picked.last(), self.points.last()) {
+            if last != end {
+                picked.push(end);
+            }
+        }
+        let mut points: Vec<Point3> = picked
+            .iter()
+            .map(|&p| onto_both(&a, &b, p, eps))
+            .collect::<Option<_>>()?;
+        if closed {
+            let first = *points.first()?;
+            *points.last_mut()? = first;
+        }
+        for _ in 0..=ON_BOTH_ROUNDS {
+            let curve = NurbsCurve::fit_to_points(&points, ON_BOTH_DEGREE, eps).ok()?;
+            // Measured between every pair of samples (four points each),
+            // over the curve's own parameter range.
+            let (t0, t1) = (curve.range.start, curve.range.end);
+            let checks = 4 * points.len();
+            let mut worst = 0.0_f64;
+            for k in 0..=checks {
+                let t = t0 + (t1 - t0) * k as f64 / checks as f64;
+                let q = curve.point_at(t).ok()?;
+                worst = worst.max(a.distance(q)).max(b.distance(q));
+            }
+            if worst <= allowed {
+                return Some(Box::new(curve));
+            }
+            // Halve the spacing: a sample moved onto both surfaces between
+            // every two.
+            let mut finer = Vec::with_capacity(2 * points.len());
+            for w in points.windows(2) {
+                finer.push(w[0]);
+                finer.push(onto_both(&a, &b, (w[0] + w[1]) * 0.5, eps)?);
+            }
+            finer.push(*points.last()?);
+            points = finer;
+        }
+        None
+    }
 }
 
 /// Fit a curve to intersection points

@@ -13152,17 +13152,29 @@ fn membership_v_window(
 /// cylinder's rim is a circle in 3D but a straight line in `(u, v)`, which
 /// its chords follow exactly. Measured in 3D, every crossing of a thin cone
 /// band lay within reach of its rims' chords and was refined.
+#[derive(Clone)]
 struct LoopChord {
     a: (f64, f64),
     b: (f64, f64),
     deviation: f64,
+    /// The edge the chord stands for, and its parameters at `a` and `b`.
+    edge: crate::primitives::edge::EdgeId,
+    ta: f64,
+    tb: f64,
 }
 
 /// The chords [`get_loop_polygon_2d`] samples every loop of `face` into,
 /// [`LOOP_SAMPLES_PER_EDGE`] equal steps per edge, each with its edge's
 /// `(u, v)` deviation from it at the step's middle (the middle and the far
-/// end unwrapped next to the near end).
-fn loop_chords(face: &Face, model: &BRepModel) -> Vec<LoopChord> {
+/// end unwrapped next to the near end). `polygons` holds each loop's
+/// membership polygon where it has one (outer loop first): where it holds
+/// exactly those samples, its points are the chords' ends and only the
+/// middles are projected.
+fn loop_chords(
+    face: &Face,
+    model: &BRepModel,
+    polygons: &[Option<&[(f64, f64)]>],
+) -> Vec<LoopChord> {
     let mut out = Vec::new();
     let Some(surface) = model.surfaces.get(face.surface_id) else {
         return out;
@@ -13173,22 +13185,55 @@ fn loop_chords(face: &Face, model: &BRepModel) -> Vec<LoopChord> {
         _ => x,
     };
     let uv = |p: Point3| surface.closest_point(&p, Tolerance::default()).ok();
-    for loop_id in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+    let straight_in_uv = matches!(
+        surface.surface_type(),
+        crate::primitives::surface::SurfaceType::Plane
+            | crate::primitives::surface::SurfaceType::Cylinder
+            | crate::primitives::surface::SurfaceType::Cone
+    );
+    let is_cone = surface.as_any().is::<crate::primitives::surface::Cone>();
+    let loops = std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied());
+    for (li, loop_id) in loops.enumerate() {
         let Some(loop_data) = model.loops.get(loop_id) else {
             continue;
         };
-        for &edge_id in &loop_data.edges {
+        let n = LOOP_SAMPLES_PER_EDGE;
+        // The membership polygon's own samples, where they are exactly `n`
+        // per edge in loop order (no projection failed; a cone's apex
+        // opening rewrites them).
+        let projected = polygons
+            .get(li)
+            .copied()
+            .flatten()
+            .filter(|p| !is_cone && p.len() == n * loop_data.edges.len() && !p.is_empty());
+        for (k, &edge_id) in loop_data.edges.iter().enumerate() {
             let Some(edge) = model.edges.get(edge_id) else {
                 continue;
             };
             let Some(curve) = model.curves.get(edge.curve_id) else {
                 continue;
             };
-            let (t0, t1) = (edge.param_range.start, edge.param_range.end);
-            let n = LOOP_SAMPLES_PER_EDGE;
+            // A line on a plane, a cylinder or a cone is straight in their
+            // `(u, v)` (a ruling, on the two round ones): its chords are the
+            // edge itself.
+            if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>() {
+                continue;
+            }
+            // In the loop's direction, as the polygon runs.
+            let forward = loop_data.orientations.get(k).copied().unwrap_or(true);
+            let (t0, t1) = if forward {
+                (edge.param_range.start, edge.param_range.end)
+            } else {
+                (edge.param_range.end, edge.param_range.start)
+            };
             let at = |k: f64| t0 + k * (t1 - t0) / (n as f64);
             let sample = |t: f64| curve.point_at(t).ok().and_then(uv);
-            let ends: Vec<Option<(f64, f64)>> = (0..=n).map(|i| sample(at(i as f64))).collect();
+            let ends: Vec<Option<(f64, f64)>> = match projected {
+                Some(p) => (0..=n)
+                    .map(|i| p.get((k * n + i) % p.len()).copied())
+                    .collect(),
+                None => (0..=n).map(|i| sample(at(i as f64))).collect(),
+            };
             for i in 0..n {
                 let (Some(a), Some(b), Some(m)) =
                     (ends[i], ends[i + 1], sample(at(i as f64 + 0.5)))
@@ -13200,7 +13245,14 @@ fn loop_chords(face: &Face, model: &BRepModel) -> Vec<LoopChord> {
                 let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
                 let deviation = (m.0 - mid.0).hypot(m.1 - mid.1);
                 if deviation > 0.0 {
-                    out.push(LoopChord { a, b, deviation });
+                    out.push(LoopChord {
+                        a,
+                        b,
+                        deviation,
+                        edge: edge_id,
+                        ta: at(i as f64),
+                        tb: at(i as f64 + 1.0),
+                    });
                 }
             }
         }
@@ -13211,11 +13263,17 @@ fn loop_chords(face: &Face, model: &BRepModel) -> Vec<LoopChord> {
 /// Whether `(u, v)` (any periodic image) lies within four times a chord's
 /// deviation of that chord.
 fn near_a_chord(chords: &[LoopChord], u: f64, v: f64, pu: Option<f64>, pv: Option<f64>) -> bool {
+    chords.iter().any(|c| chord_near(c, u, v, pu, pv))
+}
+
+/// Whether `(u, v)` (its image nearest the chord's start) lies within four
+/// times chord `c`'s deviation of it.
+fn chord_near(c: &LoopChord, u: f64, v: f64, pu: Option<f64>, pv: Option<f64>) -> bool {
     let near = |x: f64, to: f64, period: Option<f64>| match period {
         Some(p) if p.is_finite() && p > 0.0 => to + (x - to + 0.5 * p).rem_euclid(p) - 0.5 * p,
         _ => x,
     };
-    chords.iter().any(|c| {
+    {
         let (qu, qv) = (near(u, c.a.0, pu), near(v, c.a.1, pv));
         let (dx, dy) = (c.b.0 - c.a.0, c.b.1 - c.a.1);
         let len2 = dx * dx + dy * dy;
@@ -13226,7 +13284,72 @@ fn near_a_chord(chords: &[LoopChord], u: f64, v: f64, pu: Option<f64>, pv: Optio
         };
         let (ex, ey) = (qu - (c.a.0 + s * dx), qv - (c.a.1 + s * dy));
         ex.hypot(ey) <= 4.0 * c.deviation
-    })
+    }
+}
+
+/// Whether the surface point `p` at `(u, v)` lies between chord `c` of a
+/// trim polygon and the arc of its edge, in the surface's `(u, v)`: inside
+/// the region the arc (sampled densely round `p` by [`refined_edge_params`],
+/// so that near `p` its own chords lie within a quarter of `p`'s distance
+/// from the curve) and the chord close. The arc's ends are the chord's, so
+/// the polygon with this region added or taken away is the trim's exactly
+/// round `p`.
+#[allow(clippy::too_many_arguments)]
+fn between_chord_and_arc(
+    model: &BRepModel,
+    surface: &dyn Surface,
+    c: &LoopChord,
+    u: f64,
+    v: f64,
+    p: Point3,
+    pu: Option<f64>,
+    pv: Option<f64>,
+) -> bool {
+    let near = |x: f64, to: f64, period: Option<f64>| match period {
+        Some(per) if per.is_finite() && per > 0.0 => {
+            to + (x - to + 0.5 * per).rem_euclid(per) - 0.5 * per
+        }
+        _ => x,
+    };
+    let Some(curve) = model
+        .edges
+        .get(c.edge)
+        .and_then(|e| model.curves.get(e.curve_id))
+    else {
+        return false;
+    };
+    let mut arc = vec![c.a];
+    for t in refined_edge_params(curve, c.ta, c.tb, 1, p)
+        .into_iter()
+        .skip(1)
+    {
+        let Some(&prev) = arc.last() else {
+            return false;
+        };
+        let Some((au, av)) = curve
+            .point_at(t)
+            .ok()
+            .and_then(|q| surface.closest_point(&q, Tolerance::default()).ok())
+        else {
+            return false;
+        };
+        arc.push((near(au, prev.0, pu), near(av, prev.1, pv)));
+    }
+    arc.push(c.b);
+    // Even-odd crossings of a ray from the point in +u.
+    let (qu, qv) = (near(u, c.a.0, pu), near(v, c.a.1, pv));
+    let n = arc.len();
+    let mut inside = false;
+    for k in 0..n {
+        let (a, b) = (arc[k], arc[(k + 1) % n]);
+        if (a.1 > qv) != (b.1 > qv) {
+            let x = a.0 + (qv - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            if x > qu {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
 
 /// Which parity of [`wrapping_parity`] a face bounded by loops that go round
@@ -13592,12 +13715,11 @@ impl LoopMembership {
         loop_id: crate::primitives::r#loop::LoopId,
         model: &BRepModel,
         surface: Option<&dyn Surface>,
-        focus: Option<Point3>,
     ) -> Self {
         let (Some(loop_data), Some(surface)) = (model.loops.get(loop_id), surface) else {
             return Self::Fixed(false);
         };
-        let polygon = get_loop_polygon_2d(loop_data, model, surface, focus);
+        let polygon = get_loop_polygon_2d(loop_data, model, surface);
         // A loop that goes once around a cylinder or a cone, or once round a
         // pole of a sphere: its unwrapped trace ends a whole period from
         // where it starts. (Its trace never reaches the pole: a loop through
@@ -13651,24 +13773,14 @@ impl LoopMembership {
 
 impl<'a> FaceMembership<'a> {
     pub(crate) fn new(face: &'a Face, model: &'a BRepModel) -> Self {
-        Self::build(face, model, None)
-    }
-
-    /// The membership with each loop's polygon refined round `focus`
-    /// ([`refined_edge_params`]): exact for points near `focus`.
-    fn new_near(face: &'a Face, model: &'a BRepModel, focus: Point3) -> Self {
-        Self::build(face, model, Some(focus))
-    }
-
-    fn build(face: &'a Face, model: &'a BRepModel, focus: Option<Point3>) -> Self {
         let surface = model.surfaces.get(face.surface_id);
-        let outer = LoopMembership::build(face.outer_loop, model, surface, focus);
+        let outer = LoopMembership::build(face.outer_loop, model, surface);
         let outer_complement =
             surface.is_some_and(|s| outer_loop_bounds_complement(face, model, s, &outer));
         let holes: Vec<LoopMembership> = face
             .inner_loops
             .iter()
-            .map(|&hole| LoopMembership::build(hole, model, surface, focus))
+            .map(|&hole| LoopMembership::build(hole, model, surface))
             .collect();
         let v_window =
             surface.and_then(|s| membership_v_window(s, &outer, &holes, outer_complement));
@@ -13691,25 +13803,207 @@ impl<'a> FaceMembership<'a> {
     /// [`Self::contains`] for a point `(u, v)` ON the surface, exact up to
     /// the trim curves themselves: where the point lies within reach of a
     /// chord of a loop polygon (four times the chord's `(u, v)` deviation from
-    /// its edge), the side is read from polygons refined round it
-    /// ([`refined_edge_params`]) instead of the 20-sample chords, which put a
-    /// band along every curved edge on the wrong side. Elsewhere the answer
-    /// is `contains`'s.
+    /// its edge), `contains`'s answer is turned over for each such chord the
+    /// point lies between and its arc ([`between_chord_and_arc`]): the
+    /// 20-sample chords put a band along every curved edge on the wrong side.
+    /// Only the chords near the point are refined, each along its own arc;
+    /// rebuilding every loop's polygon round the point for each query (as
+    /// this did) made a point query round a drilled plate's curved hole walls
+    /// ten times slower. Elsewhere the answer is `contains`'s.
     pub(crate) fn contains_exact(&self, u: f64, v: f64) -> bool {
         let base = self.contains(u, v);
         let Some(surface) = self.surface else {
             return base;
         };
-        let chords = self
-            .chords
-            .get_or_init(|| loop_chords(self.face, self.model));
-        if !near_a_chord(chords, u, v, self.period_u, self.period_v) {
+        let (pu, pv) = (self.period_u, self.period_v);
+        let near = self.chords_near(u, v);
+        if near.is_empty() {
+            return base;
+        }
+        // A sphere face trimmed by circles is read by its circles' planes,
+        // exactly, not by its polygons: no chord stands between.
+        if self.circle_trimmed_answer(surface, u, v).is_some() {
             return base;
         }
         let Ok(p) = surface.point_at(u, v) else {
             return base;
         };
-        Self::new_near(self.face, self.model, p).contains(u, v)
+        // The polygons and the trims differ only between a chord and its
+        // arc: the point is in the face by its trims exactly when it is by
+        // the polygons, unless it lies between an odd number of chords and
+        // their arcs.
+        let between = near
+            .iter()
+            .filter(|c| between_chord_and_arc(self.model, surface, c, u, v, p, pu, pv))
+            .count();
+        base ^ (between % 2 == 1)
+    }
+
+    /// The exact reading of a sphere face trimmed only by circles
+    /// (`spherical_circular_membership`), which [`Self::contains`] takes
+    /// before its polygons; `None` for any other face.
+    fn circle_trimmed_answer(&self, surface: &dyn Surface, u: f64, v: f64) -> Option<bool> {
+        if !surface.as_any().is::<crate::primitives::surface::Sphere>() {
+            return None;
+        }
+        let p = surface.point_at(u, v).ok()?;
+        crate::operations::boolean::spherical_circular_membership(
+            self.model,
+            self.face,
+            surface,
+            &p,
+            &crate::math::Tolerance::default(),
+        )
+    }
+
+    /// [`loop_chords`] of the face, its ends read from the loop polygons.
+    fn build_chords(&self) -> Vec<LoopChord> {
+        fn polygon(lp: &LoopMembership) -> Option<&[(f64, f64)]> {
+            match lp {
+                LoopMembership::Polygon(p) => Some(p.as_slice()),
+                LoopMembership::Wrapping { polygon, .. } => Some(polygon.as_slice()),
+                LoopMembership::Fixed(_) => None,
+            }
+        }
+        let polygons: Vec<Option<&[(f64, f64)]>> = std::iter::once(&self.outer)
+            .chain(self.holes.iter())
+            .map(polygon)
+            .collect();
+        loop_chords(self.face, self.model, &polygons)
+    }
+
+    /// Whether `(u, v)` lies within reach of a chord of a loop polygon (four
+    /// times the chord's `(u, v)` deviation from its edge): where
+    /// [`Self::contains`] may answer differently from
+    /// [`Self::contains_exact`]. Everywhere else the two agree.
+    pub(crate) fn near_a_trim_chord(&self, u: f64, v: f64) -> bool {
+        !self.chords_near(u, v).is_empty()
+    }
+
+    /// The chords of the loop polygons within reach of `(u, v)` (four times
+    /// their deviation, [`chord_near`]).
+    ///
+    /// A chord's deviation costs a projection of its middle; a point query
+    /// builds its memberships afresh, so a chord is measured only where it
+    /// could reach: an arc that turns through less than a half turn between
+    /// two samples lies within half the chord's length of it, so a point
+    /// farther than twice a chord's length from it is not within four of its
+    /// deviations. The segments answer that from the samples already
+    /// projected. Where a loop's polygon is not its edges' samples one for
+    /// one (a projection failed, or a cone's apex opening rewrote it), every
+    /// chord of the face is measured ([`Self::build_chords`]) and kept.
+    fn chords_near(&self, u: f64, v: f64) -> Vec<LoopChord> {
+        let (pu, pv) = (self.period_u, self.period_v);
+        let everything = || -> Vec<LoopChord> {
+            self.chords
+                .get_or_init(|| self.build_chords())
+                .iter()
+                .filter(|c| chord_near(c, u, v, pu, pv))
+                .cloned()
+                .collect()
+        };
+        if let Some(all) = self.chords.get() {
+            return all
+                .iter()
+                .filter(|c| chord_near(c, u, v, pu, pv))
+                .cloned()
+                .collect();
+        }
+        let Some(surface) = self.surface else {
+            return Vec::new();
+        };
+        if surface.as_any().is::<crate::primitives::surface::Cone>() {
+            return everything();
+        }
+        let straight_in_uv = matches!(
+            surface.surface_type(),
+            crate::primitives::surface::SurfaceType::Plane
+                | crate::primitives::surface::SurfaceType::Cylinder
+        );
+        let near = |x: f64, to: f64, period: Option<f64>| match period {
+            Some(p) if p.is_finite() && p > 0.0 => to + (x - to + 0.5 * p).rem_euclid(p) - 0.5 * p,
+            _ => x,
+        };
+        let n = LOOP_SAMPLES_PER_EDGE;
+        let mut out = Vec::new();
+        let loops = std::iter::once((self.face.outer_loop, &self.outer))
+            .chain(self.face.inner_loops.iter().copied().zip(self.holes.iter()));
+        for (loop_id, lp) in loops {
+            let polygon = match lp {
+                LoopMembership::Polygon(p) => p.as_slice(),
+                LoopMembership::Wrapping { polygon, .. } => polygon.as_slice(),
+                LoopMembership::Fixed(_) => continue,
+            };
+            let Some(loop_data) = self.model.loops.get(loop_id) else {
+                continue;
+            };
+            if polygon.is_empty() || polygon.len() != n * loop_data.edges.len() {
+                return everything();
+            }
+            for (k, &edge_id) in loop_data.edges.iter().enumerate() {
+                let Some((edge, curve)) = self
+                    .model
+                    .edges
+                    .get(edge_id)
+                    .and_then(|e| Some((e, self.model.curves.get(e.curve_id)?)))
+                else {
+                    continue;
+                };
+                if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>() {
+                    continue;
+                }
+                let forward = loop_data.orientations.get(k).copied().unwrap_or(true);
+                let (t0, t1) = if forward {
+                    (edge.param_range.start, edge.param_range.end)
+                } else {
+                    (edge.param_range.end, edge.param_range.start)
+                };
+                let at = |i: f64| t0 + i * (t1 - t0) / (n as f64);
+                for i in 0..n {
+                    let (Some(&a), Some(&b)) = (
+                        polygon.get(k * n + i),
+                        polygon.get((k * n + i + 1) % polygon.len()),
+                    ) else {
+                        continue;
+                    };
+                    let b = (near(b.0, a.0, pu), near(b.1, a.1, pv));
+                    let (qu, qv) = (near(u, a.0, pu), near(v, a.1, pv));
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let len2 = dx * dx + dy * dy;
+                    let s = if len2 > 0.0 {
+                        (((qu - a.0) * dx + (qv - a.1) * dy) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (ex, ey) = (qu - (a.0 + s * dx), qv - (a.1 + s * dy));
+                    if ex * ex + ey * ey > 4.0 * len2 {
+                        continue;
+                    }
+                    let Some(m) = curve
+                        .point_at(at(i as f64 + 0.5))
+                        .ok()
+                        .and_then(|q| surface.closest_point(&q, Tolerance::default()).ok())
+                    else {
+                        continue;
+                    };
+                    let m = (near(m.0, a.0, pu), near(m.1, a.1, pv));
+                    let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+                    let deviation = (m.0 - mid.0).hypot(m.1 - mid.1);
+                    let chord = LoopChord {
+                        a,
+                        b,
+                        deviation,
+                        edge: edge_id,
+                        ta: at(i as f64),
+                        tb: at(i as f64 + 1.0),
+                    };
+                    if deviation > 0.0 && chord_near(&chord, u, v, pu, pv) {
+                        out.push(chord);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The loops' polygons, as `(polygon, wraps)` (`wraps`: it goes once
@@ -13730,7 +14024,7 @@ impl<'a> FaceMembership<'a> {
     /// The largest `(u, v)` deviation of an edge from its polygon chords.
     fn max_chord_deviation(&self) -> f64 {
         self.chords
-            .get_or_init(|| loop_chords(self.face, self.model))
+            .get_or_init(|| self.build_chords())
             .iter()
             .fold(0.0_f64, |m, c| m.max(c.deviation))
     }
@@ -13838,17 +14132,8 @@ impl<'a> FaceMembership<'a> {
                 return false;
             }
         }
-        let on_sphere = surface.as_any().is::<crate::primitives::surface::Sphere>();
-        if let Some(p) = on_sphere.then(|| surface.point_at(u, v).ok()).flatten() {
-            if let Some(inside) = crate::operations::boolean::spherical_circular_membership(
-                self.model,
-                self.face,
-                surface,
-                &p,
-                &crate::math::Tolerance::default(),
-            ) {
-                return inside;
-            }
+        if let Some(inside) = self.circle_trimmed_answer(surface, u, v) {
+            return inside;
         }
         let (pu, pv) = (self.period_u, self.period_v);
         // A face bounded by loops that go around a cylinder (a band): the
@@ -14215,7 +14500,7 @@ impl LoopUvCache {
         }
         let loop_data = model.loops.get(loop_id)?;
         let surface = model.surfaces.get(face.surface_id)?;
-        let polygon = get_loop_polygon_2d(loop_data, model, surface, None);
+        let polygon = get_loop_polygon_2d(loop_data, model, surface);
         let is_outer = matches!(
             loop_data.loop_type,
             crate::primitives::r#loop::LoopType::Outer
@@ -14337,22 +14622,17 @@ fn get_loop_polygon_2d(
     loop_data: &crate::primitives::r#loop::Loop,
     model: &BRepModel,
     surface: &dyn Surface,
-    focus: Option<Point3>,
 ) -> Vec<(f64, f64)> {
     // Closed loop: drop trailing endpoint of each edge to avoid
     // duplicating the seam vertex with the next edge's start.
-    let polygon = match focus {
-        None => {
-            project_loop_uv_unwrapped(loop_data, &model.edges, &model.curves, surface, 20, false)
-        }
-        Some(focus) => project_loop_uv_sampled(
-            loop_data,
-            &model.edges,
-            &model.curves,
-            surface,
-            |curve, t_a, t_b| refined_edge_params(curve, t_a, t_b, LOOP_SAMPLES_PER_EDGE, focus),
-        ),
-    };
+    let polygon = project_loop_uv_unwrapped(
+        loop_data,
+        &model.edges,
+        &model.curves,
+        surface,
+        LOOP_SAMPLES_PER_EDGE,
+        false,
+    );
     if surface.as_any().is::<crate::primitives::surface::Cone>() {
         open_cone_apex(polygon, surface.period_u())
     } else {

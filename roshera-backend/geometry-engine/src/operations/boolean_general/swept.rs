@@ -827,6 +827,21 @@ impl Curve for SweptBranch {
         "SweptIntersectionBranch"
     }
 
+    /// Clear of a series window, the direct root `√h2`: half the relative
+    /// rounding of `h2` where the family reports it (a member nearly
+    /// tangent to the other surface subtracts nearly equal lengths), `ε`
+    /// elsewhere and inside a window.
+    fn evaluation_accuracy(&self, t: f64) -> f64 {
+        let s = self.chart_param(t);
+        if self.near_end(s) && self.series_x(Jet::var(s)).is_some() {
+            return f64::EPSILON;
+        }
+        let (theta, _) = chart_theta(self.chart, self.sheet, s);
+        self.family
+            .h2_rounding(theta)
+            .map_or(f64::EPSILON, |rel| (0.5 * rel).max(f64::EPSILON))
+    }
+
     fn bounding_box(&self) -> (Point3, Point3) {
         let n = 256usize;
         let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
