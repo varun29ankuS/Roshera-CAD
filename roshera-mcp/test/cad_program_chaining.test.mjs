@@ -291,11 +291,12 @@ check("'$$' escapes: the backend receives a literal '$prev…' string", () => {
   const j = firstJson(escaped);
   assert.equal(j.ok, true);
   // blackboardTexts[0] is the checkpoint's auto-written intent line; the
-  // program's entry is the last one, with exactly ONE leading '$' left.
-  assert.equal(
-    received.blackboardTexts[received.blackboardTexts.length - 1],
-    "$prev.csketch_id is reserved syntax",
-  );
+  // program's entry is the last one, with exactly ONE leading '$' left. The
+  // server's own step rows (step_rows.ts, one per operation the earlier
+  // programs ran) are written off the call's path and may land in any order
+  // around it, so they are left out of "the last line".
+  const notebookLines = received.blackboardTexts.filter((t) => !String(t).startsWith("```roshera:step"));
+  assert.equal(notebookLines[notebookLines.length - 1], "$prev.csketch_id is reserved syntax");
 });
 
 stub.close();

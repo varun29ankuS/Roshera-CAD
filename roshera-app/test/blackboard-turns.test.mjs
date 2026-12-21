@@ -171,3 +171,51 @@ test('only the newest turn that names a part is the latest (a later Q&A turn doe
   const turns = [...turnsByFirstLine(lines).values()]
   assert.deepEqual(turns.filter((t) => t.latest).map((t) => t.firstLineId), ['new-2'])
 })
+
+// Round B2 (2026-12-21): the MCP server writes one row per operation itself
+// (roshera-mcp src/step_rows.ts), so a modelling turn now holds the SERVER's
+// rows -- a single row, a program's rows in one line, a refused row carrying
+// its reason and code -- beside the kernel's "Created ..." echoes, and no
+// refusal card for the refused operation. These are the lines exactly as the
+// server writes them (its buildStepFence output).
+const AUTO_BOX = '```roshera:step\n{"op":"box","title":"Box","value":"120 × 80 × 16","status":"done","part_id":3}\n```'
+const AUTO_PROGRAM =
+  '```roshera:step\n{"op":"hole","title":"Hole ×4","value":"Ø9","status":"done","part_id":5}\n```\n' +
+  '```roshera:step\n{"op":"cylinder","title":"Cylinder","value":"Ø15 × 8.6","status":"done","part_id":6}\n```'
+const AUTO_REFUSED =
+  '```roshera:step\n{"op":"fillet","title":"Fillet 1 edge","value":"R6","status":"refused",' +
+  '"reason":"blend failed: radius 6 exceeds the local curvature limit 4.2 at edge 23",' +
+  '"detail":"Code: `blend_failed`\\nHint: requested radius 6mm exceeds the local curvature limit at edge 23 — retry with radius ≤ 4.2mm (r_max), or pass edge_ids to blend only the edges that fit at the larger radius."}\n```'
+
+test('server-written rows: steps = the rows (not the echoes), one refused, echoes folded once', () => {
+  const lines = asLines([
+    { id: 'u1', author: 'user', text: 'Plate 120 × 80 × 16 with four M8 counterbores and R6 rims.' },
+    { id: 'e1', author: 'system', text: 'Created **Plate** — 120 × 80 × 16 mm · volume 153600 mm³' },
+    { id: 'r1', author: 'agent', text: AUTO_BOX },
+    { id: 'e2', author: 'system', text: 'Created **cbore 1/4** — 15 × 15 × 16 mm' },
+    { id: 'e3', author: 'system', text: 'Created **cbore 2/4** — 15 × 15 × 16 mm' },
+    { id: 'e4', author: 'system', text: 'Created **cbore 3/4** — 15 × 15 × 16 mm' },
+    { id: 'e5', author: 'system', text: 'Created **cbore 4/4** — 15 × 15 × 16 mm' },
+    { id: 'r2', author: 'agent', text: AUTO_PROGRAM },
+    { id: 'r3', author: 'agent', text: AUTO_REFUSED },
+    { id: 'a1', author: 'agent', text: 'R6 does not fit the rim; the kernel allows at most 4.2 mm there.' },
+  ], 1000)
+  for (const id of ['r1', 'r2', 'r3']) {
+    assert.ok(isStepOnlyLine(lines.find((l) => l.id === id).text), `${id} is drawn as rows alone`)
+  }
+  const turns = turnsByFirstLine(lines)
+  const turn = [...turns.values()].find((t) => t.lineIds.includes('r3'))
+  assert.ok(turn)
+  assert.equal(turn.summary.fromRows, true)
+  assert.equal(turn.summary.steps, 4, 'box + 2 program rows + the refused fillet; the 5 echoes are not counted again')
+  assert.equal(turn.summary.refused, 1, 'the refused row alone: there is no refusal card beside it')
+  assert.equal(turn.summary.failed, 0)
+  assert.equal(turn.summary.partId, 6)
+  const items = boardItems(groupBlackboardLines(lines), turns)
+  const logs = items.filter((i) => i.kind === 'log')
+  assert.equal(logs.length, 1)
+  assert.deepEqual(logs[0].lines.map((l) => l.id), ['e1', 'e2', 'e3', 'e4', 'e5'])
+  const ids = drawnIds(items)
+  assert.deepEqual([...ids].sort(), lines.map((l) => l.id).sort(), 'every line drawn once')
+  assert.deepEqual(turnHeadline(turn.summary).map((w) => w.text).slice(0, 2), ['4 steps', '1 refused'])
+})

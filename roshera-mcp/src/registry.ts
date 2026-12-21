@@ -26,6 +26,7 @@ import {
   attachGatePreflightGaps,
   type GateDecision,
 } from "./gates.js";
+import { logStep, PROGRAM_TOOLS, runProgramCollectingRows } from "./step_rows.js";
 
 // ─── The capture shim ──────────────────────────────────────────────────────
 
@@ -212,20 +213,32 @@ export class ToolTable implements ToolHost {
     // reason: `timeline_checkpoint`'s handler must never take a second,
     // later read of `gates.ts`'s module state to reconstruct a fact this
     // call already decided.
+    //
+    // The same choke point logs each OPERATION as one Blackboard step row
+    // (step_rows.ts), on every path and on the gate's refusal too. `logStep`
+    // returns at once and never throws: the row is built and written off the
+    // call's path, so the result goes back unchanged and unhurried whatever
+    // the board does. A program (cad_program) runs with its steps' rows
+    // collected, and they are written as one line when it returns.
     const rawHandler = t.handler;
+    const runHandler: RegisteredTool["handler"] = PROGRAM_TOOLS.has(t.name)
+      ? (args, extra, decision) => runProgramCollectingRows(async () => rawHandler(args, extra, decision))
+      : rawHandler;
     const wrapped: RegisteredTool["handler"] = async (args, extra) => {
       const turn = nextTurn();
       const decision = await preDispatchGate(t.name, args, turn);
       if ("refusal" in decision) {
         recordDispatchOutcome(t.name, args, decision.refusal, turn);
+        logStep(t.name, args, decision.refusal, true);
         return decision.refusal;
       }
       noteWorkingCall(t.name);
-      let result = await rawHandler(args, extra, decision);
+      let result = await runHandler(args, extra, decision);
       if (decision.preflight && decision.preflight.length > 0) {
         result = attachGatePreflightGaps(result, decision.preflight);
       }
       recordDispatchOutcome(t.name, args, result, turn);
+      logStep(t.name, args, result, false);
       return result;
     };
     // Every tool says what it does to its world (effects.ts); a served tool

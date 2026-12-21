@@ -121,8 +121,10 @@ export function buildChoicesFence(question: string, options: AskChoiceOption[]):
 // The board shows each operation the agent ran as one short row: the
 // operation's icon, a title (verb + object), ONE value and a status (Varun
 // 2026-12-21: "each line of work that is executed ... with limited text").
-// `blackboard_add_entry`'s `step` argument builds the JSON fence here, so the
-// agent never hand-writes it, and a row too long to read at a glance is
+// The server writes the row of every operation a tool runs (step_rows.ts, at
+// the dispatch point); `blackboard_add_entry`'s `step` argument is for work no
+// tool logs. Both build the JSON fence here, so the agent never hand-writes
+// it, and a row too long to read at a glance is
 // REFUSED with its count -- never cut short on screen. The app's schema
 // (roshera-app src/lib/blackboard-cards.ts `stepCardSchema`) holds the same
 // limit and list; roshera-app test/blackboard-step.test.mjs reads both.
@@ -210,11 +212,11 @@ export function textStepRefusal(text: string): string | null {
 export function registerBlackboardTools(server: ToolHost) {
   server.tool(
     "blackboard_add_entry",
-    "Your notebook TO the human: show your working, one or two sentences per " +
-      "entry, what you did and why; a derivation goes after a blank " +
-      "line, folded behind 'show working'. For each operation you ran pass `step`: " +
-      "op, title = verb + object, ONE value ('Ø15'), " +
-      "status; over 48 characters is refused. LaTeX renders: $...$, " +
+    "Your notebook TO the human: one or two sentences per entry, what you " +
+      "did and why; a derivation after a blank line folds behind 'show " +
+      "working'. Tools log each operation, refused or not; `step` is for " +
+      "work no tool logs: op, title = verb + object, ONE value ('Ø15'), " +
+      "status; over 48 characters is refused. LaTeX: $...$, " +
       "$$...$$, \\varnothing, \\times, \\pm. Returns the line id.",
     {
       text: z.string().optional().describe("markdown + $math$; with step, its detail"),

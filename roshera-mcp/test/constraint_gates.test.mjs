@@ -52,6 +52,7 @@ const counts = {
   boolean: 0,
   checkpoint: 0,
   blackboard: 0,
+  stepRows: 0,
   perception2: 0,
 };
 let partSound = false;
@@ -180,7 +181,14 @@ const stub = http.createServer((req, res) => {
       return send({ success: false, can_undo: false });
     }
     if (req.method === "POST" && url === "/api/blackboard/entries") {
-      counts.blackboard++;
+      // Step rows (step_rows.ts) are the server's own record of each
+      // operation, written off the call's path -- the refused builds above
+      // write theirs. This count is the checkpoint's ONE notebook line.
+      if (String(JSON.parse(body || "{}").text ?? "").startsWith("```roshera:step")) {
+        counts.stepRows++;
+      } else {
+        counts.blackboard++;
+      }
       return send({
         id: "bb-1",
         text: JSON.parse(body || "{}").text,
