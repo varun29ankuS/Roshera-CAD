@@ -58,6 +58,7 @@
 {"acts_on":"drawing_rename","concepts":["Sheet"]}
 {"issue":"no_views","summary":"The drawing carries no views at all.","fixed_by":["make_drawing"]}
 {"issue":"empty_view","summary":"A view projected to zero edges: nothing to see.","fixed_by":["drawing_remove_view"]}
+{"issue":"extension_line_detached","summary":"A linear dimension's extension line starts away from the feature it names, or the feature is hidden in that view.","fixed_by":["drawing_move_dimension"]}
 {"issue":"view_outside_frame","summary":"A view's geometry runs past the inner drawing frame.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
 {"issue":"view_overlaps_title_block","summary":"A view's geometry overlaps the title block.","fixed_by":["drawing_move_view","drawing_set_sheet"]}
 {"issue":"view_overlap","summary":"Two views' geometry overlap.","fixed_by":["drawing_move_view"]}

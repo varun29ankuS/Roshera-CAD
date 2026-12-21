@@ -458,6 +458,18 @@ fn main() {
                     "reason": o.reason,
                 })).collect::<Vec<_>>(),
                 "station_completeness": cert.station_completeness,
+                // Every fact that makes the sheet unsound, with its reason
+                // and how far it is off: what a sound-count change is
+                // attributed by, part by part.
+                "unsound": cert.unsound_facts().map(|f| json!({
+                    "kind": f.kind,
+                    "label": f.label,
+                    "verdict": f.live.verdict,
+                    "code": f.live.code,
+                    "deviation": f.live.deviation,
+                    "detail": f.live.detail,
+                })).collect::<Vec<_>>(),
+                "tolerance_checks": cert.tolerance_checks,
             })
         }
         Err(_) => json!({ "ms": certify_ms, "error": "panic" }),

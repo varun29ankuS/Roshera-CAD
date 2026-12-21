@@ -249,6 +249,7 @@ fn check_kind(kind: DrawingIssueKind) -> &'static str {
         DrawingIssueKind::RedundantDimension => "redundant_dimension",
         DrawingIssueKind::IsoOrientationMismatch => "iso_orientation_mismatch",
         DrawingIssueKind::HoleTableCollision => "hole_table_collision",
+        DrawingIssueKind::ExtensionLineDetached => "extension_line_detached",
     }
 }
 
@@ -276,6 +277,7 @@ pub fn issue_kinds() -> Vec<String> {
             DrawingIssueKind::RedundantDimension,
             DrawingIssueKind::IsoOrientationMismatch,
             DrawingIssueKind::HoleTableCollision,
+            DrawingIssueKind::ExtensionLineDetached,
         ]
         .into_iter()
         .map(|k| check_kind(k).to_string()),

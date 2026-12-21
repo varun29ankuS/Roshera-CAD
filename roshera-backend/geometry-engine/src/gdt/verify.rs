@@ -423,6 +423,115 @@ pub fn verify_dimensional(
     }
 }
 
+/// The verdict of a measured size against `tol`'s limits; an unresolved
+/// envelope is never read as a pass.
+fn size_verdict(
+    characteristic: &str,
+    tol: &DimensionalTolerance,
+    size: f64,
+    what: &str,
+) -> ConformanceResult {
+    let Some((lower, upper)) = tol.limit_range() else {
+        return ConformanceResult::not_verified(
+            characteristic,
+            0.0,
+            "fit-class tolerance: class or size outside the tabulated ISO 286 range",
+        );
+    };
+    let in_spec = size >= lower && size <= upper;
+    ConformanceResult {
+        characteristic: characteristic.to_string(),
+        tolerance: upper - lower,
+        actual: Some(size),
+        deviation: Some(size - tol.nominal),
+        verdict: if in_spec {
+            Conformance::InSpec
+        } else {
+            Conformance::OutOfSpec
+        },
+        fit_residual: None,
+        detail: format!("measured {what} {size:.6} mm; limits [{lower:.6}, {upper:.6}]"),
+    }
+}
+
+/// Verify a size tolerance on a RADIUS: the radius of a cylindrical or
+/// spherical face, read off its analytic surface (an `R5 ±0.1` callout on a
+/// fillet or an arc end). Any other surface is not verified -- never a pass.
+pub fn verify_radius(
+    model: &BRepModel,
+    face: FaceId,
+    tol: &DimensionalTolerance,
+) -> ConformanceResult {
+    let band = tol.limit_range().map_or(0.0, |(lo, hi)| hi - lo);
+    let Some(surface) = model
+        .faces
+        .get(face)
+        .and_then(|f| model.surfaces.get(f.surface_id))
+    else {
+        return ConformanceResult::not_verified("RADIUS", band, "unknown face id");
+    };
+    let any = surface.as_any();
+    let radius = any
+        .downcast_ref::<Cylinder>()
+        .map(|c| c.radius)
+        .or_else(|| any.downcast_ref::<Sphere>().map(|s| s.radius));
+    match radius {
+        Some(r) => size_verdict("RADIUS", tol, r, "radius"),
+        None => ConformanceResult::not_verified(
+            "RADIUS",
+            band,
+            format!(
+                "size measurement for a '{}' face not implemented (cylindrical/spherical only)",
+                surface.type_name()
+            ),
+        ),
+    }
+}
+
+/// Verify a size tolerance on a planar WIDTH: the distance between two
+/// parallel planar faces (a slot, a step height, a wall thickness), read off
+/// their analytic planes -- exact, nothing sampled. Two faces that are not
+/// both planes, or planes that are not parallel, have no single width and
+/// are not verified (the angle between them is not a size).
+pub fn verify_planar_width(
+    model: &BRepModel,
+    face_a: FaceId,
+    face_b: FaceId,
+    tol: &DimensionalTolerance,
+) -> ConformanceResult {
+    let band = tol.limit_range().map_or(0.0, |(lo, hi)| hi - lo);
+    let plane_of = |face: FaceId| -> Option<&Plane> {
+        model
+            .faces
+            .get(face)
+            .and_then(|f| model.surfaces.get(f.surface_id))
+            .and_then(|s| s.as_any().downcast_ref::<Plane>())
+    };
+    let (Some(a), Some(b)) = (plane_of(face_a), plane_of(face_b)) else {
+        return ConformanceResult::not_verified(
+            "WIDTH",
+            band,
+            "a width is measured between two planar faces; these are not both planes",
+        );
+    };
+    let (Some(na), Some(nb)) = (a.normal.normalize().ok(), b.normal.normalize().ok()) else {
+        return ConformanceResult::not_verified("WIDTH", band, "a plane has no normal");
+    };
+    // Parallel to the angular tolerance of the kernel's default: a width
+    // between planes that diverge is a different number at every point.
+    // 1 - cos(θ) ≈ θ²/2 for the small angle θ between the normals.
+    let angle = Tolerance::default().angle();
+    if 1.0 - na.dot(&nb).abs() > 0.5 * angle * angle {
+        return ConformanceResult::not_verified(
+            "WIDTH",
+            band,
+            "the two planes are not parallel: no single width",
+        );
+    }
+    let width = (b.origin - a.origin).dot(&na).abs();
+    size_verdict("WIDTH", tol, width, "width")
+}
+
 /// Verify a form FCF against a face (flatness / cylindricity) or edge
 /// (circularity / straightness). The face/edge selector is chosen by the
 /// characteristic. Datum-referenced / non-form characteristics report
@@ -1904,5 +2013,108 @@ mod tests {
             other => panic!("expected NotEvaluable, got {other:?}"),
         }
         assert!(v.measured_mm.is_none());
+    }
+
+    // ── Size measures beside the diameter: width and radius (D1a) ──────────
+
+    /// A 40 x 30 x 20 box centred on the origin, with its planar faces by
+    /// (axis, signed offset), and a Ø10 cylinder.
+    fn box_and_cylinder() -> (BRepModel, Vec<(FaceId, usize, f64)>, FaceId) {
+        use crate::primitives::topology_builder::TopologyBuilder;
+        let mut m = BRepModel::new();
+        TopologyBuilder::new(&mut m)
+            .create_box_3d(40.0, 30.0, 20.0)
+            .expect("box");
+        let planes: Vec<(FaceId, usize, f64)> = m
+            .faces
+            .iter()
+            .filter_map(|(id, f)| {
+                let p = m
+                    .surfaces
+                    .get(f.surface_id)?
+                    .as_any()
+                    .downcast_ref::<Plane>()?;
+                let n = [p.normal.x, p.normal.y, p.normal.z];
+                let axis = (0..3).find(|&i| n[i].abs() > 0.5)?;
+                let o = [p.origin.x, p.origin.y, p.origin.z];
+                Some((id, axis, o[axis]))
+            })
+            .collect();
+        let before: HashSet<FaceId> = m.faces.iter().map(|(id, _)| id).collect();
+        TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(100.0, 0.0, 0.0), Vector3::Z, 5.0, 10.0)
+            .expect("cylinder");
+        let cyl = m
+            .faces
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| !before.contains(id))
+            .find(|&id| {
+                m.faces
+                    .get(id)
+                    .and_then(|f| m.surfaces.get(f.surface_id))
+                    .is_some_and(|s| s.as_any().downcast_ref::<Cylinder>().is_some())
+            })
+            .expect("the cylinder's lateral face");
+        (m, planes, cyl)
+    }
+
+    fn plane_at(planes: &[(FaceId, usize, f64)], axis: usize, offset: f64) -> FaceId {
+        planes
+            .iter()
+            .find(|p| p.1 == axis && (p.2 - offset).abs() < 1e-9)
+            .map(|p| p.0)
+            .expect("a plane at that offset")
+    }
+
+    /// The 20 mm height between two parallel planes is measured exactly:
+    /// in spec under 20 ±0.1, out of spec under limits 19.8 .. 19.9.
+    #[test]
+    fn a_planar_width_is_measured_between_parallel_planes() {
+        let (m, planes, _) = box_and_cylinder();
+        let (bottom, top) = (plane_at(&planes, 2, -10.0), plane_at(&planes, 2, 10.0));
+        let ok = verify_planar_width(&m, bottom, top, &DimensionalTolerance::symmetric(20.0, 0.1));
+        assert_eq!(ok.verdict, Conformance::InSpec, "{ok:?}");
+        assert!((ok.actual.expect("measured") - 20.0).abs() < 1e-9);
+        let out = verify_planar_width(
+            &m,
+            top,
+            bottom,
+            &DimensionalTolerance::limits(19.85, 19.8, 19.9),
+        );
+        assert_eq!(out.verdict, Conformance::OutOfSpec, "{out:?}");
+        assert!((out.actual.expect("measured") - 20.0).abs() < 1e-9);
+    }
+
+    /// Planes that are not parallel, or a face that is not a plane, have no
+    /// width: not verified, never a pass.
+    #[test]
+    fn a_width_between_non_parallel_planes_is_not_verified() {
+        let (m, planes, cyl) = box_and_cylinder();
+        let (bottom, side) = (plane_at(&planes, 2, -10.0), plane_at(&planes, 0, 20.0));
+        let tol = DimensionalTolerance::symmetric(20.0, 0.1);
+        let r = verify_planar_width(&m, bottom, side, &tol);
+        assert_eq!(r.verdict, Conformance::NotYetVerified, "{r:?}");
+        assert!(r.actual.is_none());
+        let r = verify_planar_width(&m, bottom, cyl, &tol);
+        assert_eq!(r.verdict, Conformance::NotYetVerified, "{r:?}");
+    }
+
+    /// A radius is the cylinder's radius, not its diameter: R5 ±0.1 is in
+    /// spec on a Ø10 cylinder, R4.8 ±0.1 is not; a plane has no radius.
+    #[test]
+    fn a_radius_is_read_off_the_analytic_surface() {
+        let (m, planes, cyl) = box_and_cylinder();
+        let ok = verify_radius(&m, cyl, &DimensionalTolerance::symmetric(5.0, 0.1));
+        assert_eq!(ok.verdict, Conformance::InSpec, "{ok:?}");
+        assert!((ok.actual.expect("measured") - 5.0).abs() < 1e-9);
+        let out = verify_radius(&m, cyl, &DimensionalTolerance::symmetric(4.8, 0.1));
+        assert_eq!(out.verdict, Conformance::OutOfSpec, "{out:?}");
+        let flat = verify_radius(
+            &m,
+            plane_at(&planes, 2, 10.0),
+            &DimensionalTolerance::symmetric(5.0, 0.1),
+        );
+        assert_eq!(flat.verdict, Conformance::NotYetVerified, "{flat:?}");
     }
 }

@@ -1224,9 +1224,20 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
                 // span projects to zero and the callout is unreadable.
                 // A hole pattern's location and pitch are dimensioned where the
                 // holes read as circles too: the view along their axis.
+                // A bore's POSITION too: it locates the hole's axis, which
+                // only the view along the axis shows as a point (the circle's
+                // centre); every other view shows the bore as two lines,
+                // hidden ones inside the part (the linkage's FRONT ladder of
+                // locations to dashed holes).
                 let is_axial = matches!(
                     d.kind.as_str(),
-                    "diameter" | "radius" | "hole_callout" | "pcd" | "location" | "pitch"
+                    "diameter"
+                        | "radius"
+                        | "hole_callout"
+                        | "pcd"
+                        | "location"
+                        | "pitch"
+                        | "position"
                 ) && match (d.axis3, vdir) {
                     (Some(ax), Some(vd)) => dot3(ax, vd).abs() > 0.99,
                     _ => false,
@@ -1262,11 +1273,28 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
         }
     }
 
+    // Sheet height, for reading where the views' ink lies on the sheet, and
+    // each view's visible ink indexed once (none without HLR provenance).
+    let sheet_h = drawing.sheet().height();
+    let ink_index: Vec<Option<super::layout::InkIndex>> = drawing
+        .views
+        .iter()
+        .map(|v| super::layout::InkIndex::of(v, sheet_h))
+        .collect();
+    // Every feature group's entries (view, dimension), in a fixed order: the
+    // ladder pass below reads where each was kept.
+    let mut all_groups: Vec<((Vec<u32>, String, i64), Vec<(usize, usize)>)> = entity_groups
+        .iter()
+        .map(|(k, e)| (k.clone(), e.iter().map(|x| (x.0, x.1)).collect()))
+        .collect();
+    all_groups.sort_by(|a, b| a.0.cmp(&b.0));
+
     for ((ents, kind, qval), mut entries) in entity_groups {
         if entries.len() < 2 {
             continue;
         }
         let sized_here = kind == "length";
+        let locates_or_sizes = matches!(kind.as_str(), "position" | "length");
         if entries.iter().all(|e| !e.3) && matches!(kind.as_str(), "position" | "length") {
             movable.push((
                 ents,
@@ -1331,7 +1359,36 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
                         })
                 })
                 .flatten();
-            nearer.map_or(first.0, |(_, view)| view)
+            let keeper = nearer.map_or(first.0, |(_, view)| view);
+            // A location or a length is stated where its feature is
+            // VISIBLE: when the view chosen above shows fewer of its ends on
+            // visible ink of the faces it names than another view that reads
+            // it at the same length, it goes there (ISO 129-1: dimension to
+            // visible lines). Views without hidden-line provenance cannot
+            // tell, and change nothing.
+            let ink = |e: &(usize, usize, f64, bool)| -> Option<usize> {
+                let v = drawing.views.get(e.0)?;
+                super::layout::ends_on_visible_ink(
+                    v,
+                    sheet_h,
+                    ink_index.get(e.0).and_then(Option::as_ref),
+                    v.dimensions.get(e.1)?,
+                )
+            };
+            let kept_ink = entries.iter().find(|e| e.0 == keeper).and_then(|e| ink(e));
+            let seen_better = locates_or_sizes
+                .then(|| {
+                    let kept_span = entries.iter().find(|e| e.0 == keeper).map_or(0.0, |e| e.2);
+                    entries
+                        .iter()
+                        .filter(|e| (e.2 - kept_span).abs() <= SAME_SPAN_MM)
+                        .filter_map(|e| ink(e).map(|n| (n, e.0)))
+                        .filter(|(n, _)| kept_ink.is_some_and(|k| *n > k))
+                        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                        .map(|(_, view)| view)
+                })
+                .flatten();
+            seen_better.unwrap_or(keeper)
         };
         for (vi, di, _, _) in &entries {
             if *vi != keeper_view_idx {
@@ -1391,6 +1448,9 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
         }
     }
 
+    // ── Pass D: one ladder, one view ─────────────────────────────────────────
+    keep_ladders_together(drawing, &all_groups, &ink_index, &mut remove);
+
     // Apply removals.
     for vi in 0..n_views {
         let mut di = 0_usize;
@@ -1399,6 +1459,134 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
             di += 1;
             r
         });
+    }
+}
+
+/// Pass D of [`dedup_dimensions_global`]: the lengths the station graph owes
+/// from one datum along one axis are ONE ladder, stated in one view. Kept
+/// group by group, a staircase's twelve risers were split seven in FRONT and
+/// five in TOP -- two short stacks, neither an ordinate ladder (ten or more),
+/// and the reader must look in two places for one baseline. Each ladder goes
+/// to the view that can state the most of its members (ties: the view
+/// already stating the most, then the lowest index); a member that view
+/// cannot state stays where it was.
+fn keep_ladders_together(
+    drawing: &super::types::Drawing,
+    groups: &[((Vec<u32>, String, i64), Vec<(usize, usize)>)],
+    ink_index: &[Option<super::layout::InkIndex>],
+    remove: &mut std::collections::HashSet<(usize, usize)>,
+) {
+    use std::collections::BTreeMap;
+    let sheet_h = drawing.sheet().height();
+    // (the datum plane's station along the axis, the axis) in hundredths of
+    // a millimetre -> group indices. Only the station: the datum is a plane
+    // square to the axis, and its recorded origin point lies wherever on it
+    // the member's own face is.
+    let mut ladders: BTreeMap<(i64, [i64; 3]), Vec<usize>> = BTreeMap::new();
+    for (gi, (_, entries)) in groups.iter().enumerate() {
+        let Some(d) = entries
+            .first()
+            .and_then(|&(vi, di)| drawing.views.get(vi)?.dimensions.get(di))
+        else {
+            continue;
+        };
+        let (Some(datum), Some(dir)) = (d.datum.as_ref(), d.dir3) else {
+            continue;
+        };
+        if !super::station_graph::is_owed_dimension(Some(datum)) {
+            continue;
+        }
+        let q = |v: f64| (v * 100.0).round() as i64;
+        // The axis, either sense.
+        let s = if dir.iter().find(|c| c.abs() > 1e-9).copied().unwrap_or(0.0) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let axis = unit3_or_zero([s * dir[0], s * dir[1], s * dir[2]]);
+        let key = (
+            q(dot3(datum.origin, axis)),
+            [q(axis[0]), q(axis[1]), q(axis[2])],
+        );
+        ladders.entry(key).or_default().push(gi);
+    }
+    // Which entries a view can state: they read there, with their feature
+    // on visible ink when the view can tell -- measured once per entry.
+    let seen: std::collections::HashMap<(usize, usize), bool> = ladders
+        .values()
+        .flatten()
+        .flat_map(|&gi| groups[gi].1.iter().copied())
+        .map(|e| {
+            let ok = drawing.views.get(e.0).is_some_and(|view| {
+                view.dimensions.get(e.1).is_some_and(|d| {
+                    super::layout::ends_on_visible_ink(
+                        view,
+                        sheet_h,
+                        ink_index.get(e.0).and_then(Option::as_ref),
+                        d,
+                    )
+                    .map_or(true, |n| n > 0)
+                })
+            });
+            (e, ok)
+        })
+        .collect();
+    for members in ladders.values() {
+        let kept_in = |gi: usize| -> Option<usize> {
+            groups[gi]
+                .1
+                .iter()
+                .find(|e| !remove.contains(e))
+                .map(|e| e.0)
+        };
+        let kept: Vec<Option<usize>> = members.iter().map(|&gi| kept_in(gi)).collect();
+        let mut views: Vec<usize> = kept.iter().flatten().copied().collect();
+        views.sort_unstable();
+        views.dedup();
+        if views.len() < 2 {
+            continue;
+        }
+        let n_views = drawing.views.len();
+        let best = (0..n_views).max_by(|&a, &b| {
+            // A member a view can state: it reads there, with its feature on
+            // visible ink when the view can tell.
+            let can = |v: usize| {
+                members
+                    .iter()
+                    .filter(|&&gi| {
+                        groups[gi]
+                            .1
+                            .iter()
+                            .any(|e| e.0 == v && seen.get(e).copied().unwrap_or(false))
+                    })
+                    .count()
+            };
+            let has = |v: usize| kept.iter().filter(|k| **k == Some(v)).count();
+            can(a)
+                .cmp(&can(b))
+                .then(has(a).cmp(&has(b)))
+                .then(b.cmp(&a))
+        });
+        let Some(best) = best else {
+            continue;
+        };
+        for (&gi, k) in members.iter().zip(&kept) {
+            let Some(from) = *k else {
+                continue;
+            };
+            if from == best {
+                continue;
+            }
+            let Some(&to) = groups[gi].1.iter().find(|e| e.0 == best) else {
+                continue;
+            };
+            for e in &groups[gi].1 {
+                if e.0 == from {
+                    remove.insert(*e);
+                }
+            }
+            remove.remove(&to);
+        }
     }
 }
 

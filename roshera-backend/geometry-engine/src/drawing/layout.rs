@@ -1948,11 +1948,47 @@ pub(crate) struct TablePaper {
     pub(crate) h: f64,
 }
 
+/// How wide `text` is drawn in the sheet's sans face at `font_mm`: the sum of
+/// each character's advance in Helvetica (Adobe AFM; Arial shares its
+/// metrics), which is what the PDF inks and the common SVG sans face
+/// renders. A character outside the table is taken as a full em, wider than
+/// any it could be.
+pub(crate) fn sans_text_width_mm(text: &str, font_mm: f64) -> f64 {
+    let em = |c: char| -> f64 {
+        match c {
+            '0'..='9' => 0.556,
+            ' ' | '.' | ',' | '/' | 'f' | 't' | '!' | ':' | ';' => 0.278,
+            'i' | 'j' | 'l' => 0.222,
+            'I' => 0.278,
+            '-' | '(' | ')' | 'r' => 0.333,
+            '+' | '\u{00B1}' | '\u{00D7}' | '=' | '<' | '>' => 0.584,
+            '\u{00B0}' => 0.4,
+            'J' => 0.5,
+            'c' | 'k' | 's' | 'v' | 'x' | 'y' | 'z' => 0.5,
+            'a' | 'b' | 'd' | 'e' | 'g' | 'h' | 'n' | 'o' | 'p' | 'q' | 'u' => 0.556,
+            'L' => 0.556,
+            'F' | 'T' | 'Z' => 0.611,
+            'A' | 'B' | 'E' | 'K' | 'P' | 'S' | 'V' | 'X' | 'Y' => 0.667,
+            'C' | 'D' | 'H' | 'N' | 'R' | 'U' | 'w' => 0.722,
+            'G' | 'O' | 'Q' | '\u{00D8}' => 0.778,
+            'M' | 'm' => 0.833,
+            'W' => 0.944,
+            _ => 1.0,
+        }
+    };
+    text.chars().map(em).sum::<f64>() * font_mm
+}
+
 /// The hole table's column widths: the widest of each column's header and
 /// cells, never under 6 mm. Columns: TAG · X · Y · Ø · DEPTH.
 fn hole_table_columns(sites: &[HoleSite]) -> Vec<f64> {
     const HEADERS: [&str; 5] = ["TAG", "X", "Y", "\u{00D8}", "DEPTH"];
-    let width = |t: &str| t.chars().count() as f64 * GLYPH_ADVANCE_EM * TABLE_TEXT_FONT_MM;
+    // A cell holds its text as the sans face draws it: capitals are wider
+    // than the mean advance (the DEPTH header ran out of its cell).
+    let width = |t: &str| {
+        (t.chars().count() as f64 * GLYPH_ADVANCE_EM * TABLE_TEXT_FONT_MM)
+            .max(sans_text_width_mm(t, TABLE_TEXT_FONT_MM))
+    };
     (0..5)
         .map(|col| {
             let data = sites
@@ -3040,6 +3076,10 @@ pub(crate) fn place_detail_labels(
     placed
 }
 
+/// How far a section letter stands from any text (sheet mm): about a
+/// letter's width, so "A" beside "92" is not read as "92 A".
+pub(crate) const LETTER_TEXT_CLEAR_MM: f64 = 2.0;
+
 pub(crate) fn place_cutting_plane_labels(
     drawing: &Drawing,
     cpl: &super::dimensioning::CuttingPlaneLine,
@@ -3072,7 +3112,8 @@ pub(crate) fn place_cutting_plane_labels(
     let (pdx, pdy) = (-udy, udx);
 
     let label_text = "A";
-    let half_w = GLYPH_ADVANCE_EM * font * 0.5;
+    // The letter is bold: its capital A is about 0.72 em wide.
+    let half_w = 0.72 * font * 0.5;
 
     let bbox_at = |cx: f64, cy: f64| -> Rect2 {
         Rect2 {
@@ -3090,21 +3131,22 @@ pub(crate) fn place_cutting_plane_labels(
     // and checked only against their numbers, and a dimension line ran
     // through it (NIST CTC 03: '211.46' through 'A').
     let lines: Vec<[[f64; 2]; 2]> = dimensions.iter().flat_map(placed_line_segments).collect();
+    // A letter beside a number reads as part of it ("92 A" on the bearing
+    // block's TOP): text is kept a letter's width away
+    // ([`LETTER_TEXT_CLEAR_MM`]); geometry and table borders 0.5 mm
+    // (negative tol = clearance, tighter than the verifier's 0.2 mm).
     let collides = |r: &Rect2| -> bool {
         lines.iter().any(|l| segment_crosses_rect(l, r))
-            || existing.iter().any(|it| {
-                matches!(
-                    it.kind,
-                    SheetItemKind::ViewGeometry
-                        | SheetItemKind::DimensionText
-                        | SheetItemKind::ViewLabel
-                        | SheetItemKind::HoleTag
-                        | SheetItemKind::NoteText
-                        | SheetItemKind::HoleTableText
-                        | SheetItemKind::HoleTableBorder // Negative tol = clearance (see `place_hole_table::fits`):
-                                                         // reject candidates within 0.5 mm of existing ink, tighter
-                                                         // than the verifier's 0.2 mm overlap threshold.
-                ) && r.intersects(&it.bbox, -0.5)
+            || existing.iter().any(|it| match it.kind {
+                SheetItemKind::DimensionText
+                | SheetItemKind::ViewLabel
+                | SheetItemKind::HoleTag
+                | SheetItemKind::NoteText
+                | SheetItemKind::HoleTableText => r.intersects(&it.bbox, -LETTER_TEXT_CLEAR_MM),
+                SheetItemKind::ViewGeometry | SheetItemKind::HoleTableBorder => {
+                    r.intersects(&it.bbox, -0.5)
+                }
+                _ => false,
             })
     };
     // Candidate anchors per end, deterministic order: walk OUTWARD along
@@ -3489,6 +3531,174 @@ fn dim_to_sheet(view: &ProjectedView, sheet_h: f64, p: [f64; 2]) -> [f64; 2] {
         view.position_mm[0] + p[0] * view.scale,
         (sheet_h - view.position_mm[1]) - p[1] * view.scale,
     ]
+}
+
+/// How close (sheet mm) ink must come to an extension line's own line to be
+/// ink it starts from: a point on the line, not one beside it.
+const FOOT_TOL_MM: f64 = 0.05;
+
+/// Is `d` a diameter or pitch circle stated in the view that looks along its
+/// axis -- where its feature is a circle?
+pub(crate) fn diameter_on_circle_view(
+    view: &ProjectedView,
+    d: &crate::drawing::dimensioning::Dimension2d,
+) -> bool {
+    matches!(d.kind.as_str(), "diameter" | "pcd")
+        && match (
+            d.axis3,
+            crate::drawing::dimensioning::view_dir(&view.projection),
+        ) {
+            (Some(ax), Some(vd)) => (ax[0] * vd[0] + ax[1] * vd[1] + ax[2] * vd[2]).abs() > 0.99,
+            _ => false,
+        }
+}
+
+/// How many of a linear dimension's two ends lie on VISIBLE ink of the faces
+/// it names in `view` ([`InkIndex::across`] at each end's extension
+/// line). `None` when the view carries no hidden-line provenance (a view
+/// projected without HLR cannot tell visible from hidden), or the dimension
+/// names no faces.
+pub(crate) fn ends_on_visible_ink(
+    view: &ProjectedView,
+    sheet_h: f64,
+    index: Option<&InkIndex>,
+    d: &crate::drawing::dimensioning::Dimension2d,
+) -> Option<usize> {
+    let ix = index?;
+    if d.entities.is_empty() {
+        return None;
+    }
+    let a = dim_to_sheet(view, sheet_h, d.a);
+    let b = dim_to_sheet(view, sheet_h, d.b);
+    let horizontal = (a[0] - b[0]).abs() >= (a[1] - b[1]).abs();
+    let ai = if horizontal { 0 } else { 1 };
+    Some(
+        [a[ai], b[ai]]
+            .iter()
+            .filter(|&&along| {
+                !ix.across(view, sheet_h, &d.entities, horizontal, along)
+                    .is_empty()
+            })
+            .count(),
+    )
+}
+
+/// Bucket width (sheet mm) of [`InkIndex`].
+const INK_BUCKET_MM: f64 = 2.0;
+
+/// A view's VISIBLE polylines and circles on the sheet, bucketed by x and by
+/// y, built once per placement of the view's dimensions: an extension line's
+/// feet ([`InkIndex::feet`]) read only the ink near its line, not every
+/// segment of the view for every end of every dimension (a 300-face part's
+/// sheet went from 9 s to over 3 minutes reading them all).
+pub(crate) struct InkIndex {
+    /// Sheet-space segments with the index of their polyline.
+    segs: Vec<([f64; 2], [f64; 2], usize)>,
+    /// `[by x, by y]`: bucket -> segment indices whose range covers it.
+    buckets: [std::collections::HashMap<i64, Vec<usize>>; 2],
+}
+
+impl InkIndex {
+    /// The index of `view`'s visible ink. `None` when the view carries no
+    /// hidden-line provenance: a view projected without HLR cannot tell
+    /// visible ink from hidden, so no foot is read from it.
+    pub(crate) fn of(view: &ProjectedView, sheet_h: f64) -> Option<Self> {
+        if view.polyline_sources.is_empty() {
+            return None;
+        }
+        let mut segs = Vec::new();
+        let mut buckets: [std::collections::HashMap<i64, Vec<usize>>; 2] = Default::default();
+        let key = |v: f64| (v / INK_BUCKET_MM).floor() as i64;
+        for (i, pl) in view.polylines.iter().enumerate() {
+            for w in pl.points.windows(2) {
+                let p = dim_to_sheet(view, sheet_h, w[0]);
+                let q = dim_to_sheet(view, sheet_h, w[1]);
+                let si = segs.len();
+                segs.push((p, q, i));
+                for (axis, map) in buckets.iter_mut().enumerate() {
+                    let (lo, hi) = (p[axis].min(q[axis]), p[axis].max(q[axis]));
+                    for k in key(lo - FOOT_TOL_MM)..=key(hi + FOOT_TOL_MM) {
+                        map.entry(k).or_default().push(si);
+                    }
+                }
+            }
+        }
+        Some(InkIndex { segs, buckets })
+    }
+
+    /// Where the VISIBLE ink of `faces` meets the extension line at `along`
+    /// (sheet mm): for a `horizontal` dimension the line `x = along`, else
+    /// `y = along`; the result is the across coordinates (y, else x) of every
+    /// visible polyline of those faces crossing, touching or lying on that line,
+    /// and of every visible circle of them it cuts. With `faces` empty (an
+    /// overall extent names none) every visible polyline counts. Only the
+    /// segments bucketed at `along` are read.
+    pub(crate) fn across(
+        &self,
+        view: &ProjectedView,
+        sheet_h: f64,
+        faces: &[u32],
+        horizontal: bool,
+        along: f64,
+    ) -> Vec<f64> {
+        let named = |fs: &[u32]| faces.is_empty() || fs.iter().any(|f| faces.contains(f));
+        let (ai, ci) = if horizontal { (0, 1) } else { (1, 0) };
+        let mut out = Vec::new();
+        let k = (along / INK_BUCKET_MM).floor() as i64;
+        for &si in self.buckets[ai].get(&k).into_iter().flatten() {
+            let (p, q, pi) = self.segs[si];
+            let ok = faces.is_empty()
+                || view
+                    .polyline_sources
+                    .get(pi)
+                    .is_some_and(|src| named(&src.face_ids));
+            if !ok {
+                continue;
+            }
+            let (pa, qa) = (p[ai] - along, q[ai] - along);
+            if pa.abs() <= FOOT_TOL_MM {
+                out.push(p[ci]);
+            }
+            if qa.abs() <= FOOT_TOL_MM {
+                out.push(q[ci]);
+            }
+            if (pa < -FOOT_TOL_MM && qa > FOOT_TOL_MM) || (pa > FOOT_TOL_MM && qa < -FOOT_TOL_MM) {
+                let t = pa / (pa - qa);
+                out.push(p[ci] + t * (q[ci] - p[ci]));
+            }
+        }
+        for c in view.circles.iter().filter(|c| named(&c.face_ids)) {
+            let centre = dim_to_sheet(view, sheet_h, [c.cx, c.cy]);
+            let r = c.r * view.scale.abs();
+            let off = along - centre[ai];
+            if off.abs() <= r + FOOT_TOL_MM {
+                let half = (r * r - off * off).max(0.0).sqrt();
+                out.push(centre[ci] - half);
+                out.push(centre[ci] + half);
+            }
+        }
+        out
+    }
+
+    /// The feet of an extension line at `along`: the visible ink of the
+    /// dimension's own `faces`, else -- its faces show no visible ink on that
+    /// line (a hidden feature) -- any visible ink there, so the line starts
+    /// at the part, never in empty paper.
+    fn feet(
+        &self,
+        view: &ProjectedView,
+        sheet_h: f64,
+        faces: &[u32],
+        horizontal: bool,
+        along: f64,
+    ) -> Vec<f64> {
+        let own = self.across(view, sheet_h, faces, horizontal, along);
+        if own.is_empty() && !faces.is_empty() {
+            self.across(view, sheet_h, &[], horizontal, along)
+        } else {
+            own
+        }
+    }
 }
 
 /// The angular dimension of an angle measured from an end face
@@ -3877,6 +4087,8 @@ fn place_dimensions_led(
         .filter(|e| e.suppressed.is_none())
         .flat_map(|e| e.counted.iter().map(String::as_str))
         .collect();
+    // The view's visible ink, indexed once for every extension line's feet.
+    let ink_index = InkIndex::of(view, sheet_h);
     let shown: Vec<crate::drawing::dimensioning::Dimension2d> = view
         .dimensions
         .iter()
@@ -3932,12 +4144,19 @@ fn place_dimensions_led(
         /// span ([`clear_text_centre`]); the span's middle until the stack
         /// is known.
         tc: f64,
-        /// A location from a datum (kind `position`): a member an ordinate
-        /// ladder can take ([`super::ordinate::find_ladder`]).
+        /// A location from a datum: a bore's position, or a length the
+        /// station graph owed from the part's end
+        /// ([`super::station_graph::is_owed_dimension`]) -- a member an
+        /// ordinate ladder can take ([`super::ordinate::find_ladder`]).
         position: bool,
         /// Put in a band or lane by a layout verb: kept where it was put,
         /// never taken into an ordinate ladder.
         pinned: bool,
+        /// Where the visible ink of the faces the dimension names meets
+        /// each end's extension line (`[lo end, hi end]`, sheet mm across
+        /// the dimension): the extension line starts a gap off the one
+        /// nearest its lane, at the FEATURE ([`InkIndex::across`]).
+        feet: [Vec<f64>; 2],
         /// How it is stated with the others from its datum, when that was
         /// chosen: an ORDINATE one is written in the band whatever the
         /// ladder's length, a BASELINE one never is.
@@ -4582,32 +4801,59 @@ fn place_dimensions_led(
             });
             continue;
         }
+        // Owed station lengths all run from the part's end: a ladder from
+        // one datum like the bore locations (CADGenBench 103's FRONT stacked
+        // 23 of them, one lane each, and the sheet went to A0).
+        let location =
+            d.kind == "position" || super::station_graph::is_owed_dimension(d.datum.as_ref());
 
+        // A diameter (or pitch circle) stated on its CIRCLE view keeps the
+        // view's edge: from the circle's tangent its extension lines would
+        // run across every ring and hole inside it to the lane (a weld-neck
+        // flange's five diameters through its bore, hub and bolt circle).
+        // It belongs across the circle or on the side view
+        // (DIMENSIONING_AUDIT F7); the quality check reports it detached.
+        let on_circle_view = diameter_on_circle_view(view, d);
+        let feet_at = |horizontal: bool, lo: f64, hi: f64| -> [Vec<f64>; 2] {
+            if on_circle_view {
+                return [Vec::new(), Vec::new()];
+            }
+            match &ink_index {
+                Some(ix) => {
+                    [lo, hi].map(|along| ix.feet(view, sheet_h, &d.entities, horizontal, along))
+                }
+                None => [Vec::new(), Vec::new()],
+            }
+        };
         if dx >= dy {
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
             horiz.push(Lin {
-                lo: a[0].min(b[0]),
-                hi: a[0].max(b[0]),
+                lo,
+                hi,
                 span: dx,
                 label: d.label.clone(),
                 dim_id: d.id.clone(),
                 text_w: drawn_width(d),
                 tc: 0.5 * (a[0] + b[0]),
-                position: d.kind == "position",
+                position: location,
                 pinned: pins.contains_key(&d.id),
                 style: styles.get(&d.id).copied(),
+                feet: feet_at(true, lo, hi),
             });
         } else {
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
             vert.push(Lin {
-                lo: a[1].min(b[1]),
-                hi: a[1].max(b[1]),
+                lo,
+                hi,
                 span: dy,
                 label: d.label.clone(),
                 dim_id: d.id.clone(),
                 text_w: drawn_width(d),
                 tc: 0.5 * (a[1] + b[1]),
-                position: d.kind == "position",
+                position: location,
                 pinned: pins.contains_key(&d.id),
                 style: styles.get(&d.id).copied(),
+                feet: feet_at(false, lo, hi),
             });
         }
     }
@@ -5108,12 +5354,28 @@ fn place_dimensions_led(
                     [0.0, sign]
                 }
             };
+            // Each extension line starts a gap off its FEATURE -- the ink of
+            // the faces the dimension names nearest the lane (ISO 129-1) --
+            // not off the view's edge, which a feature inside the outline
+            // does not reach. No ink on that line: the view's edge.
+            let start = |feet: &[f64]| -> f64 {
+                let nearest = if out > 0.0 {
+                    feet.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                } else {
+                    feet.iter().copied().fold(f64::INFINITY, f64::min)
+                };
+                if nearest.is_finite() {
+                    nearest + out * GAP
+                } else {
+                    edge + out * GAP
+                }
+            };
             result.push(PlacedDimension {
                 line: [at(line_lo, level), at(line_hi, level)],
-                // Extension lines from the part's edge to just past the line.
+                // Extension lines from the feature to just past the line.
                 ext: [
-                    [at(d.lo, edge + out * GAP), at(d.lo, level + out * EXT)],
-                    [at(d.hi, edge + out * GAP), at(d.hi, level + out * EXT)],
+                    [at(d.lo, start(&d.feet[0])), at(d.lo, level + out * EXT)],
+                    [at(d.hi, start(&d.feet[1])), at(d.hi, level + out * EXT)],
                 ],
                 arrows: [
                     ArrowSpec {
@@ -6678,6 +6940,88 @@ mod tests {
                 "the letter at {:?} is on the dimension line",
                 l.bbox
             );
+        }
+    }
+
+    /// S-a (the bearing block's sheet, 12-21): the hole table's DEPTH
+    /// header ran out of its cell. The columns were sized at 0.62 em a
+    /// glyph, and capitals are wider: Helvetica's D and H are 0.722 em
+    /// (Adobe AFM), so "DEPTH" is 3.389 em, not 3.1. Every header must fit
+    /// its cell, padding included, at the advances the sheet's sans face
+    /// draws.
+    ///
+    /// Mutation: size the columns at `GLYPH_ADVANCE_EM` again -> DEPTH
+    /// overflows -> RED.
+    #[test]
+    fn every_hole_table_header_fits_its_cell() {
+        // Helvetica advances (Adobe AFM, em) for the header glyphs.
+        let afm = |c: char| match c {
+            'T' => 0.611,
+            'A' | 'E' | 'P' | 'X' | 'Y' => 0.667,
+            'D' | 'H' => 0.722,
+            'G' | '\u{00D8}' => 0.778,
+            _ => 0.722,
+        };
+        let cols = hole_table_columns(&[]);
+        for (c, header) in ["TAG", "X", "Y", "\u{00D8}", "DEPTH"].iter().enumerate() {
+            let need =
+                header.chars().map(afm).sum::<f64>() * TABLE_TEXT_FONT_MM + 2.0 * TABLE_CELL_PAD;
+            assert!(
+                cols[c] + 1e-9 >= need,
+                "'{header}' needs {need:.2} mm, its column is {:.2}",
+                cols[c]
+            );
+        }
+    }
+
+    /// S-b (the bearing block's sheet, 12-21): the section letter "A" was
+    /// placed 0.7 mm after the number "92" on its baseline -- clear by the
+    /// collision test's 0.5 mm, and read as "92 A". A letter beside a number
+    /// must stand a letter's width clear of it.
+    ///
+    /// Mutation: the 0.5 mm clearance for dimension text -> RED.
+    #[test]
+    fn a_section_letter_stands_clear_of_a_number_beside_it() {
+        let mut d = Drawing::new("letters", SheetSize::A3);
+        d.add_view(simple_view("TOP", ProjectionType::Top, [100.0, 100.0]));
+        let cpl = crate::drawing::dimensioning::CuttingPlaneLine {
+            ax_view_idx: 0,
+            p0: [-10.0, 0.0],
+            p1: [10.0, 0.0],
+            arrow_dir: [0.0, 1.0],
+        };
+        // The p1 end is at sheet (110, 197); its first place is 4 mm beyond,
+        // the letter's box about x 112.9 .. 115.1. A number "92" ends 0.7 mm
+        // before it on the same line, and another just after the second
+        // place, so the letter must look further.
+        let number = |x0: f64, x1: f64| SheetItem {
+            kind: SheetItemKind::DimensionText,
+            bbox: Rect2 {
+                x0,
+                y0: 193.6,
+                x1,
+                y1: 197.2,
+            },
+            owner_view: Some(0),
+            text: Some("92".to_string()),
+        };
+        let existing = vec![number(107.7, 112.2)];
+        let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &existing, &[]);
+        let gap = |a: &Rect2, b: &Rect2| -> f64 {
+            let dx = (a.x0 - b.x1).max(b.x0 - a.x1).max(0.0);
+            let dy = (a.y0 - b.y1).max(b.y0 - a.y1).max(0.0);
+            dx.max(dy)
+        };
+        for l in &letters {
+            for n in &existing {
+                assert!(
+                    gap(&l.bbox, &n.bbox) >= LETTER_TEXT_CLEAR_MM - 1e-9,
+                    "the letter at {:?} is {:.2} mm from '92' at {:?}",
+                    l.bbox,
+                    gap(&l.bbox, &n.bbox),
+                    n.bbox
+                );
+            }
         }
     }
 

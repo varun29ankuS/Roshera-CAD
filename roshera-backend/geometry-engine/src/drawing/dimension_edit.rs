@@ -907,6 +907,17 @@ pub fn validate_dimension_edit(
 /// by its row, not by a dimension line, so what is authored on that
 /// dimension (or on the bore face, in the GD&T sidecar) is inked here.
 pub fn hole_row_ink(drawing: &Drawing, site: &super::hole_table::HoleSite) -> String {
+    let (row, edit) = hole_row_dimension(drawing, site);
+    dimension_ink(&row, edit, drawing.document_unit).label
+}
+
+/// A hole-table row's size cell as the dimension it inks -- the bore's
+/// diameter with the tolerance it carries -- and the edit authored on it:
+/// what [`hole_row_ink`] inks, and what the certificate checks the row by.
+pub(crate) fn hole_row_dimension<'d>(
+    drawing: &'d Drawing,
+    site: &super::hole_table::HoleSite,
+) -> (Dimension2d, Option<&'d DimensionEdit>) {
     let dim = drawing
         .views
         .iter()
@@ -939,7 +950,7 @@ pub fn hole_row_ink(drawing: &Drawing, site: &super::hole_table::HoleSite) -> St
         .key
         .as_ref()
         .and_then(|k| drawing.dimension_edits.get(k));
-    dimension_ink(&row, edit, drawing.document_unit).label
+    (row, edit)
 }
 
 /// Every dimension edit on a sheet, by dimension key.

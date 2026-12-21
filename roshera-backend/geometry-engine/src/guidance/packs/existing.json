@@ -219,6 +219,19 @@
     "status": { "approved": { "by": "varun", "on": "2026-12-03" } }
   },
   {
+    "id": "draft.dim.ext_from_feature", "discipline": "drafting", "pack": "existing",
+    "title": "Extension lines start at the feature",
+    "check": "issue_kind", "params": { "kinds": ["extension_line_detached"] },
+    "grades": [ { "grade": "nudge" } ],
+    "guidance": { "default": "{message}. Move {elements} to the side or the view where its feature is visible, so its extension lines start at the feature." },
+    "why": "An extension line that stops short of its feature, or runs to a hidden one, leaves the reader to guess which edge the number belongs to.",
+    "resolve_with": ["drawing_move_dimension"], "evidence_required": [], "waivable": "by_engineer",
+    "sources": [
+      { "provenance": { "kind": "shop_practice", "note": "an extension line starts a small visible gap from the feature it dimensions (ISO 129-1 practice; clause not yet checked)" }, "equivalent": null, "edition_check_pending": false }
+    ],
+    "status": "draft"
+  },
+  {
     "id": "draft.dim.off_the_outline", "discipline": "drafting", "pack": "existing",
     "title": "Dimensions stand clear of the part",
     "check": "issue_kind", "params": { "kinds": ["dimension_on_geometry"] },
@@ -268,6 +281,7 @@
       { "lifecycle": "in_review", "finding": "label_mismatch", "grade": "stop" },
       { "lifecycle": "in_review", "finding": "stale_value", "grade": "stop" },
       { "lifecycle": "in_review", "finding": "stale_tolerance", "grade": "stop" },
+      { "lifecycle": "in_review", "finding": "out_of_tolerance", "grade": "stop" },
       { "lifecycle": "in_review", "finding": "count_mismatch", "grade": "stop" },
       { "lifecycle": "in_review", "finding": "dangling", "grade": "stop" },
       { "lifecycle": "in_review", "finding": "omitted", "grade": "stop" },
@@ -278,6 +292,7 @@
       { "lifecycle": "released", "finding": "label_mismatch", "grade": "stop" },
       { "lifecycle": "released", "finding": "stale_value", "grade": "stop" },
       { "lifecycle": "released", "finding": "stale_tolerance", "grade": "stop" },
+      { "lifecycle": "released", "finding": "out_of_tolerance", "grade": "stop" },
       { "lifecycle": "released", "finding": "count_mismatch", "grade": "stop" },
       { "lifecycle": "released", "finding": "dangling", "grade": "stop" },
       { "lifecycle": "released", "finding": "omitted", "grade": "stop" },
@@ -290,7 +305,8 @@
     "guidance": {
       "default": "{label} on {view} is not true of the part: {verdict} ({code}). {detail}.",
       "label_mismatch": "The sheet prints {label} but the dimension measures {measured} {unit}. Rebuild the label from the measured value.",
-      "stale_unconfirmed": "{label} cannot be confirmed against the part: {detail}. Confirm it, or ask the engineer to accept it as stated."
+      "stale_unconfirmed": "{label} cannot be confirmed against the part: {detail}. Confirm it, or ask the engineer to accept it as stated.",
+      "out_of_tolerance": "{label} on {view}: the part is outside the limits the sheet prints ({detail}). Change the part or ask the engineer for the tolerance; never widen a tolerance to fit the part."
     },
     "why": "A number that disagrees with the part makes a wrong part, and a sheet must say so before anyone signs it.",
     "resolve_with": ["drawing_certificate", "make_drawing", "drawing_dimension_properties", "gdt_fcf_update", "ask_choice"], "evidence_required": [], "waivable": "no",

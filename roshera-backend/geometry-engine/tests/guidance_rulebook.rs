@@ -63,17 +63,22 @@ fn the_builtin_rulebook_parses_and_has_the_seven_phase1_rules() {
         assert!(ids.contains(&id), "{id} missing from {ids:?}");
     }
     // Task 4b: the kernel's existing checks ride in the `existing` pack (the
-    // 55 approved catalogue records; `draft.dim.stated_twice` waits for phase
-    // 2), and the generic process rule is retired with every pack rule id
-    // wrapped, so no process finding is reported twice.
+    // 55 catalogue records plus `draft.dim.ext_from_feature`, the draft rule
+    // that wraps `extension_line_detached`; `draft.dim.stated_twice` waits
+    // for phase 2), and the generic process rule is retired with every pack
+    // rule id wrapped, so no process finding is reported twice.
     assert!(
         !ids.contains(&"dfm.process_findings"),
         "the generic process rule is retired: {ids:?}"
     );
     assert!(!ids.contains(&"draft.dim.stated_twice"), "phase 2");
     let existing = book.rules.iter().filter(|r| r.pack == "existing").count();
-    assert_eq!(existing, 55, "{ids:?}");
-    assert_eq!(ids.len(), 6 + 55, "{ids:?}");
+    assert!(
+        ids.contains(&"draft.dim.ext_from_feature"),
+        "the extension-line rule wraps extension_line_detached: {ids:?}"
+    );
+    assert_eq!(existing, 56, "{ids:?}");
+    assert_eq!(ids.len(), 6 + 56, "{ids:?}");
     for r in &book.rules {
         assert!(
             matches!(r.status, RuleStatus::Draft | RuleStatus::Approved { .. }),

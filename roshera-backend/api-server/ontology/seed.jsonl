@@ -283,6 +283,7 @@
 {"type":"IssueKind","data":{"kind":"dimension_on_geometry","summary":"A dimension sits on the part silhouette instead of clear of it."}}
 {"type":"IssueKind","data":{"kind":"empty","summary":"The view cells, tables and zones cover under half the frame, or the views fill under 10 % of the printable area: the paper is too big for the scale."}}
 {"type":"IssueKind","data":{"kind":"empty_view","summary":"A view projected to zero edges: nothing to see."}}
+{"type":"IssueKind","data":{"kind":"extension_line_detached","summary":"A linear dimension's extension line starts away from the feature it names, or the feature is hidden in that view."}}
 {"type":"IssueKind","data":{"kind":"gdt_symbol_collision","summary":"Two GD&T items (datum symbols, feature control frames) overlap."}}
 {"type":"IssueKind","data":{"kind":"hole_table_collision","summary":"The hole table sits on other ink: a view, a view title, the notes or the title block."}}
 {"type":"IssueKind","data":{"kind":"iso_orientation_mismatch","summary":"The isometric's shaded raster and its wireframe are drawn through different cameras: a renderer defect, not a layout choice."}}
@@ -426,6 +427,7 @@
 {"edge":"FixedBy","from":"dimension_on_geometry","to":"drawing_move_dimension","data":{}}
 {"edge":"FixedBy","from":"empty","to":"drawing_set_sheet","data":{}}
 {"edge":"FixedBy","from":"empty_view","to":"drawing_remove_view","data":{}}
+{"edge":"FixedBy","from":"extension_line_detached","to":"drawing_move_dimension","data":{}}
 {"edge":"FixedBy","from":"gdt_symbol_collision","to":"drawing_reattach_leader","data":{}}
 {"edge":"FixedBy","from":"hole_table_collision","to":"drawing_move_view","data":{}}
 {"edge":"FixedBy","from":"hole_table_collision","to":"drawing_set_sheet","data":{}}

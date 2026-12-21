@@ -89,6 +89,12 @@ pub enum DrawingIssueKind {
     /// notes) that this check certified clean, because the table was only
     /// ever tested against dimension text.
     HoleTableCollision,
+    /// A linear dimension's extension line starts more than
+    /// [`EXT_DETACHED_MM`] from the visible ink of the faces it names (ISO
+    /// 129-1: an extension line starts a small gap from its feature). A
+    /// feature hidden in its view leaves its line detached too: the warning
+    /// says which.
+    ExtensionLineDetached,
 }
 
 /// A single quality finding.
@@ -453,6 +459,7 @@ pub fn verify_drawing(drawing: &Drawing) -> DrawingQualityReport {
     // ── RedundantDimension detection ─────────────────────────────────────
     check_redundant_dimensions(drawing, &mut issues);
     check_extension_lines_apart(&layout, &mut issues);
+    check_extension_lines_attached(drawing, &layout, &mut issues);
 
     // ── DimensionLabelCollision detection ─────────────────────────────────
     check_dimension_label_collisions(&layout, &mut issues);
@@ -750,6 +757,256 @@ fn check_extension_lines_apart(
                 super::layout::EXT_LINES_APART_MM
             ),
             None,
+        ));
+    }
+}
+
+/// How far (sheet mm) an extension line may start from the visible ink of
+/// its feature: the layout's gap (1.5 mm) and a half millimetre of drawing
+/// slack.
+pub const EXT_DETACHED_MM: f64 = 2.0;
+
+/// The distance (sheet mm) from `p` to the nearest VISIBLE ink of `faces`
+/// in `view`: polylines by their source faces, circles by theirs. With
+/// `faces` empty (an overall extent) or no polyline provenance on the view,
+/// every visible polyline counts. Infinite when the faces show no visible
+/// ink at all.
+pub fn extension_line_detached_mm(
+    view: &super::types::ProjectedView,
+    sheet_h: f64,
+    faces: &[u32],
+    p: [f64; 2],
+) -> f64 {
+    let named = |fs: &[u32]| faces.is_empty() || fs.iter().any(|f| faces.contains(f));
+    let any_sources = !view.polyline_sources.is_empty();
+    let to_sheet = |q: [f64; 2]| -> [f64; 2] {
+        [
+            view.position_mm[0] + q[0] * view.scale,
+            (sheet_h - view.position_mm[1]) - q[1] * view.scale,
+        ]
+    };
+    let seg = |a: [f64; 2], b: [f64; 2]| -> f64 {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 < 1e-18 {
+            0.0
+        } else {
+            (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
+        };
+        ((p[0] - a[0] - t * dx).powi(2) + (p[1] - a[1] - t * dy).powi(2)).sqrt()
+    };
+    let mut best = f64::INFINITY;
+    for (i, pl) in view.polylines.iter().enumerate() {
+        let ok = faces.is_empty()
+            || !any_sources
+            || view
+                .polyline_sources
+                .get(i)
+                .is_some_and(|src| named(&src.face_ids));
+        if !ok {
+            continue;
+        }
+        for w in pl.points.windows(2) {
+            best = best.min(seg(to_sheet(w[0]), to_sheet(w[1])));
+        }
+    }
+    for c in view.circles.iter().filter(|c| named(&c.face_ids)) {
+        let centre = to_sheet([c.cx, c.cy]);
+        let r = c.r * view.scale.abs();
+        let d = ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt();
+        best = best.min((d - r).abs());
+    }
+    best
+}
+
+/// Grid cell (sheet mm) of [`NearInk`].
+const NEAR_CELL_MM: f64 = 4.0;
+
+/// A view's visible polylines on the sheet in a grid, so "is there ink of
+/// these faces within 2 mm of this point" reads a few cells, not every
+/// segment of the view (the check runs on every sheet the search builds).
+struct NearInk {
+    segs: Vec<([f64; 2], [f64; 2], usize)>,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl NearInk {
+    fn of(view: &super::types::ProjectedView, sheet_h: f64) -> Self {
+        let to_sheet = |q: [f64; 2]| -> [f64; 2] {
+            [
+                view.position_mm[0] + q[0] * view.scale,
+                (sheet_h - view.position_mm[1]) - q[1] * view.scale,
+            ]
+        };
+        let cell = |v: f64| (v / NEAR_CELL_MM).floor() as i64;
+        let mut segs = Vec::new();
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, pl) in view.polylines.iter().enumerate() {
+            for w in pl.points.windows(2) {
+                let (a, b) = (to_sheet(w[0]), to_sheet(w[1]));
+                let si = segs.len();
+                segs.push((a, b, i));
+                // The cells the segment passes, walked along it at half a
+                // cell a step (a long diagonal's bounding box would be most
+                // of the view).
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let steps = (len / (0.5 * NEAR_CELL_MM)).ceil().max(1.0) as usize;
+                let mut last = None;
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    let c = (
+                        cell(a[0] + t * (b[0] - a[0])),
+                        cell(a[1] + t * (b[1] - a[1])),
+                    );
+                    if last != Some(c) {
+                        grid.entry(c).or_default().push(si);
+                        last = Some(c);
+                    }
+                }
+            }
+        }
+        NearInk { segs, grid }
+    }
+
+    /// Is there visible ink of `faces` (any, when empty or the view has no
+    /// provenance) within `r` (at most a cell) of `p`?
+    fn near(
+        &self,
+        view: &super::types::ProjectedView,
+        sheet_h: f64,
+        faces: &[u32],
+        p: [f64; 2],
+        r: f64,
+    ) -> bool {
+        let named = |fs: &[u32]| faces.is_empty() || fs.iter().any(|f| faces.contains(f));
+        let any_sources = !view.polyline_sources.is_empty();
+        let (cx, cy) = (
+            (p[0] / NEAR_CELL_MM).floor() as i64,
+            (p[1] / NEAR_CELL_MM).floor() as i64,
+        );
+        let seg = |a: [f64; 2], b: [f64; 2]| -> f64 {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 < 1e-18 {
+                0.0
+            } else {
+                (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0)
+            };
+            ((p[0] - a[0] - t * dx).powi(2) + (p[1] - a[1] - t * dy).powi(2)).sqrt()
+        };
+        for gx in cx - 1..=cx + 1 {
+            for gy in cy - 1..=cy + 1 {
+                for &si in self.grid.get(&(gx, gy)).into_iter().flatten() {
+                    let (a, b, pi) = self.segs[si];
+                    let ok = faces.is_empty()
+                        || !any_sources
+                        || view
+                            .polyline_sources
+                            .get(pi)
+                            .is_some_and(|src| named(&src.face_ids));
+                    if ok && seg(a, b) <= r {
+                        return true;
+                    }
+                }
+            }
+        }
+        view.circles.iter().filter(|c| named(&c.face_ids)).any(|c| {
+            let centre = [
+                view.position_mm[0] + c.cx * view.scale,
+                (sheet_h - view.position_mm[1]) - c.cy * view.scale,
+            ];
+            let d = (p[0] - centre[0]).hypot(p[1] - centre[1]);
+            (d - c.r * view.scale.abs()).abs() <= r
+        })
+    }
+}
+
+/// Every stacked linear dimension's extension lines start at its feature
+/// ([`extension_line_detached_mm`] within [`EXT_DETACHED_MM`]); one
+/// `ExtensionLineDetached` warning per dimension that does not. Ordinate
+/// values, angles' arcs and leaders are not stacked dimensions.
+fn check_extension_lines_attached(
+    drawing: &Drawing,
+    layout: &super::layout::SheetLayout,
+    issues: &mut Vec<DrawingIssue>,
+) {
+    let sheet_h = drawing.sheet().height();
+    let mut grids: HashMap<usize, NearInk> = HashMap::new();
+    for pd in &layout.dimensions {
+        let leader = (pd.ext[1][0][0] - pd.ext[1][1][0]).abs() < 1e-9
+            && (pd.ext[1][0][1] - pd.ext[1][1][1]).abs() < 1e-9;
+        let square = (pd.line[0][0] - pd.line[1][0]).abs() < 1e-9
+            || (pd.line[0][1] - pd.line[1][1]).abs() < 1e-9;
+        if pd.ordinate || pd.arc.is_some() || leader || !square {
+            continue;
+        }
+        let Some(view) = drawing.views.get(pd.owner_view) else {
+            continue;
+        };
+        let Some(dim) = view.dimensions.iter().find(|d| d.id == pd.dim_id) else {
+            continue;
+        };
+        // The fast answer first: every end within reach of its feature (a
+        // location's datum end of any part ink) needs no measuring.
+        let grid = grids
+            .entry(pd.owner_view)
+            .or_insert_with(|| NearInk::of(view, sheet_h));
+        let named_near: Vec<bool> = pd
+            .ext
+            .iter()
+            .map(|e| grid.near(view, sheet_h, &dim.entities, e[0], EXT_DETACHED_MM))
+            .collect();
+        let locates = matches!(dim.kind.as_str(), "position" | "location") && dim.datum.is_some();
+        let attached = if locates && named_near.iter().any(|&n| n) {
+            pd.ext
+                .iter()
+                .zip(&named_near)
+                .all(|(e, &n)| n || grid.near(view, sheet_h, &[], e[0], EXT_DETACHED_MM))
+        } else {
+            named_near.iter().all(|&n| n)
+        };
+        if attached {
+            continue;
+        }
+        let named: Vec<f64> = pd
+            .ext
+            .iter()
+            .map(|e| extension_line_detached_mm(view, sheet_h, &dim.entities, e[0]))
+            .collect();
+        // A location runs from its datum, which names no face: once its
+        // feature end is attached, its datum end starts at the part.
+        let from_datum = matches!(dim.kind.as_str(), "position" | "location")
+            && dim.datum.is_some()
+            && named.iter().any(|&n| n <= EXT_DETACHED_MM);
+        let worst = pd
+            .ext
+            .iter()
+            .zip(&named)
+            .map(|(e, &n)| {
+                if from_datum {
+                    n.min(extension_line_detached_mm(view, sheet_h, &[], e[0]))
+                } else {
+                    n
+                }
+            })
+            .fold(0.0_f64, f64::max);
+        if worst <= EXT_DETACHED_MM {
+            continue;
+        }
+        let why = if super::layout::diameter_on_circle_view(view, dim) {
+            format!(
+                "starts {worst:.1} mm from its circle: a diameter on its circle view is \
+                 stated across the circle or on the side view"
+            )
+        } else if worst.is_finite() {
+            format!("starts {worst:.1} mm from the faces it names")
+        } else {
+            "names faces with no visible ink in this view".to_string()
+        };
+        issues.push(warning(
+            DrawingIssueKind::ExtensionLineDetached,
+            format!("'{}' ({}): an extension line {why}", pd.label, dim.kind),
+            Some(view.name.clone()),
         ));
     }
 }

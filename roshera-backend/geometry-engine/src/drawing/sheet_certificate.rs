@@ -31,8 +31,9 @@
 //! A certificate that stays green when the model is mutated under it is FAKE.
 //! The tests re-measure a bore that moved (→ `stale`) and a datum face that was
 //! consumed (→ `dangling`); a `consistent` fact's live value must match the
-//! built sheet value within the drawing-correctness campaign's 0.1 mm fixture
-//! oracle. No numeric answer is ever presented without either a passing live
+//! built sheet value within its own oracle: a tenth of the band it prints (or
+//! of the general tolerance at that size), and never more than half a unit in
+//! its printed last place. No numeric answer is ever presented without either a passing live
 //! check or an explicit non-`consistent` verdict.
 
 use std::collections::HashMap;
@@ -49,11 +50,14 @@ use super::section_comprehension::{section_cut_through, SectionCutKind, SectionC
 use super::types::{Drawing, ViewSource};
 use super::verify::{verify_drawing, DrawingQualityReport};
 
-/// Consistency oracle for a sheet dimension's live re-measurement, in kernel
-/// millimetres. Matches the drawing-correctness campaign's fixture oracle
-/// (memory `drawing-correctness-campaign.md`): a `consistent` fact's live value
-/// must equal the built sheet value within this bound. The "0.2 mm demo" figure
-/// is anecdote — 0.1 mm is the enforced gate.
+/// The flat consistency oracle, in kernel millimetres: what a re-measurement
+/// is held to when its fact prints neither a band nor a number to read one
+/// from, and the bound the recognised callouts (bolt circle, hole stack,
+/// hole pattern) and the section's bores are still re-measured against.
+/// Dimensions and hole-table rows are held to their OWN oracle (D1b,
+/// `value_oracle`): a tenth of the printed band -- or of the general
+/// tolerance at that size -- and never more than half a unit in the printed
+/// last place. A flat 0.1 mm was coarser than an Ø10 H7's whole band.
 pub const CERT_DIM_ORACLE_MM: f64 = 0.1;
 
 /// The sheet-level verdict on one readable fact — the analogue of GD&T's
@@ -63,8 +67,9 @@ pub const CERT_DIM_ORACLE_MM: f64 = 0.1;
 #[serde(rename_all = "snake_case")]
 pub enum SheetVerdict {
     /// The stored sheet value matches the live re-measurement within the
-    /// dimensioning oracle ([`CERT_DIM_ORACLE_MM`]), and the provenance
-    /// resolves. The fact is TRUE of the current model.
+    /// fact's oracle (its printed band and places; [`CERT_DIM_ORACLE_MM`]
+    /// where it prints neither), any tolerance it prints holds the part, and
+    /// the provenance resolves. The fact is TRUE of the current model.
     Consistent,
     /// The referenced entity is still live but the sheet's claim about it no
     /// longer holds — the ink is stale relative to the current model. Carries
@@ -260,6 +265,11 @@ pub enum ReasonCode {
     StaleFrame,
     /// A datum symbol whose datum is gone or designated elsewhere.
     StaleDatum,
+    /// The part's size lies outside the limits the sheet prints for it:
+    /// the ink states a tolerance the part does not meet
+    /// ([`SheetFact::tolerance_check`] carries the nominal, the limits and
+    /// the measured size).
+    OutOfTolerance,
 }
 
 impl ReasonCode {
@@ -302,6 +312,7 @@ impl ReasonCode {
             ReasonCode::UnitMismatch => "unit_mismatch",
             ReasonCode::StaleFrame => "stale_frame",
             ReasonCode::StaleDatum => "stale_datum",
+            ReasonCode::OutOfTolerance => "out_of_tolerance",
         }
     }
 }
@@ -335,8 +346,74 @@ pub struct SheetFact {
     /// keeps Slice-2 certificates deserializing.
     #[serde(default)]
     pub tolerance: Option<super::types::ToleranceRef>,
+    /// The printed tolerance checked against the live part (D1a): the
+    /// feature's size measured on its analytic surface and compared with the
+    /// limits. `None` when the fact prints no tolerance band (an untoleranced
+    /// dimension, a basic or reference one). A size the check cannot measure
+    /// yet reads `not_verified`, never a pass. `serde(default)` keeps older
+    /// certificates deserializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_check: Option<ToleranceCheck>,
     /// The live re-measurement + verdict.
     pub live: LiveCheck,
+}
+
+/// How a printed tolerance compares with the live part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToleranceStatus {
+    /// Measured, and inside the limits.
+    InSpec,
+    /// Measured, and outside the limits: the fact is unsound
+    /// ([`ReasonCode::OutOfTolerance`]).
+    OutOfTolerance,
+    /// The check cannot measure this size (yet), or the tolerance resolves
+    /// to no limits. Listed and counted, never read as a pass.
+    NotVerified,
+}
+
+/// One printed tolerance checked against the live part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToleranceCheck {
+    /// The verdict.
+    pub status: ToleranceStatus,
+    /// What was measured: `"diameter"`, `"radius"` or `"width"`; empty when
+    /// nothing was.
+    pub measure: String,
+    /// The nominal the limits are stated about, in `unit`.
+    pub nominal: f64,
+    /// The `[lower, upper]` limits checked, in `unit`. `None` when the
+    /// tolerance resolves to none (an ISO 286 class outside the tables).
+    pub limits: Option<[f64; 2]>,
+    /// The size measured on the live part, in `unit`. `None` when not
+    /// measured.
+    pub measured: Option<f64>,
+    /// `"mm"` (a size) or `"deg"` (an angle).
+    pub unit: String,
+    /// Where the limits come from and what was found, in words.
+    pub detail: String,
+}
+
+/// How many printed tolerances the certificate checked, by outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToleranceTally {
+    pub in_spec: usize,
+    pub out_of_tolerance: usize,
+    pub not_verified: usize,
+}
+
+impl ToleranceTally {
+    fn tally(facts: &[SheetFact]) -> Self {
+        let mut t = Self::default();
+        for c in facts.iter().filter_map(|f| f.tolerance_check.as_ref()) {
+            match c.status {
+                ToleranceStatus::InSpec => t.in_spec += 1,
+                ToleranceStatus::OutOfTolerance => t.out_of_tolerance += 1,
+                ToleranceStatus::NotVerified => t.not_verified += 1,
+            }
+        }
+        t
+    }
 }
 
 /// Per-verdict fact tallies over a certificate.
@@ -468,6 +545,12 @@ pub struct SheetReadbackCertificate {
     /// `serde(default)` keeps older certificates deserializing.
     #[serde(default)]
     pub station_completeness: Option<super::station_graph::StationCompleteness>,
+    /// The printed tolerances checked against the live part, by outcome:
+    /// `not_verified` counts the ones the check could not measure, so a
+    /// reader sees how much of "sound" stands on a measured tolerance.
+    /// `serde(default)` keeps older certificates deserializing.
+    #[serde(default)]
+    pub tolerance_checks: ToleranceTally,
 }
 
 impl SheetReadbackCertificate {
@@ -499,6 +582,7 @@ fn dimension_live_check(
     pid: &Option<String>,
     sheet_value: f64,
     live_by_pid: &HashMap<String, f64>,
+    oracle: f64,
 ) -> LiveCheck {
     match pid {
         None => LiveCheck {
@@ -518,7 +602,7 @@ fn dimension_live_check(
             },
             Some(&live) => {
                 let dev = (live - sheet_value).abs();
-                let verdict = if dev <= CERT_DIM_ORACLE_MM {
+                let verdict = if dev <= oracle {
                     SheetVerdict::Consistent
                 } else {
                     SheetVerdict::Stale
@@ -543,6 +627,7 @@ fn owed_live_check(
     model: &BRepModel,
     solid_id: Option<SolidId>,
     dim: &super::dimensioning::Dimension2d,
+    oracle: f64,
 ) -> LiveCheck {
     use super::station_graph::{remeasure_owed, StationRemeasure};
     let refuse = |verdict: SheetVerdict, detail: String| LiveCheck {
@@ -562,10 +647,10 @@ fn owed_live_check(
         Ok(measured) => {
             let dev = (measured - dim.value).abs();
             LiveCheck {
-                code: (dev > CERT_DIM_ORACLE_MM).then_some(ReasonCode::StaleValue),
+                code: (dev > oracle).then_some(ReasonCode::StaleValue),
                 measured: Some(measured),
                 deviation: Some(dev),
-                verdict: if dev <= CERT_DIM_ORACLE_MM {
+                verdict: if dev <= oracle {
                     SheetVerdict::Consistent
                 } else {
                     SheetVerdict::Stale
@@ -590,6 +675,7 @@ fn added_live_check(
     drawing: &Drawing,
     added: &super::added_dimension::AddedDimension,
     dim: &super::dimensioning::Dimension2d,
+    oracle: f64,
 ) -> LiveCheck {
     use super::added_dimension::{is_gone, live_measure, LiveMeasure};
     match live_measure(model, solid_id, drawing, added) {
@@ -598,7 +684,7 @@ fn added_live_check(
             let callout = matches!(dim.kind.as_str(), "hole_callout" | "pcd" | "chamfer");
             let reads_otherwise = callout && label != dim.label;
             LiveCheck {
-                code: if dev > CERT_DIM_ORACLE_MM {
+                code: if dev > oracle {
                     Some(ReasonCode::StaleValue)
                 } else if reads_otherwise {
                     Some(ReasonCode::LabelMismatch)
@@ -607,7 +693,7 @@ fn added_live_check(
                 },
                 measured: Some(value),
                 deviation: Some(dev),
-                verdict: if dev <= CERT_DIM_ORACLE_MM && !reads_otherwise {
+                verdict: if dev <= oracle && !reads_otherwise {
                     SheetVerdict::Consistent
                 } else {
                     SheetVerdict::Stale
@@ -643,6 +729,7 @@ fn explicit_count_check(
     head: &super::dimensioning::Dimension2d,
     edit: Option<&super::dimension_edit::DimensionEdit>,
     value_check: &dyn Fn(&super::dimensioning::Dimension2d) -> LiveCheck,
+    oracle: f64,
     live: &mut LiveCheck,
 ) {
     let Some(edit) = edit else {
@@ -673,7 +760,9 @@ fn explicit_count_check(
                         m.id,
                         check.verdict.label()
                     ));
-                } else if m.kind != head.kind || (m.value - head.value).abs() > CERT_DIM_ORACLE_MM {
+                } else if m.kind != head.kind
+                    || (m.value - head.value).abs() > oracle.max(COUNT_GROUPING_MM)
+                {
                     findings.push(format!(
                         "count: counted feature {} ({}) is not equal to {}",
                         m.id, m.label, head.label
@@ -711,6 +800,7 @@ fn chain_live_check(
     anchor: &str,
     sheet_value: f64,
     live: &HashMap<&str, &DimensionRecord>,
+    oracle: f64,
 ) -> LiveCheck {
     let refuse = |verdict: SheetVerdict, detail: Option<String>| LiveCheck {
         code: None,
@@ -753,10 +843,10 @@ fn chain_live_check(
     let measured = (far.value - near.value * dot(near_dir, axis)).abs();
     let dev = (measured - sheet_value).abs();
     LiveCheck {
-        code: (dev > CERT_DIM_ORACLE_MM).then_some(ReasonCode::StaleValue),
+        code: (dev > oracle).then_some(ReasonCode::StaleValue),
         measured: Some(measured),
         deviation: Some(dev),
-        verdict: if dev <= CERT_DIM_ORACLE_MM {
+        verdict: if dev <= oracle {
             SheetVerdict::Consistent
         } else {
             SheetVerdict::Stale
@@ -797,7 +887,12 @@ fn chain_live_check(
 /// - the row records no depth and its label is [`UNKNOWN_DEPTH_LABEL`] →
 ///   the depth is silent, so there is nothing to contradict. An honest absence
 ///   is not a defect.
-fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck {
+fn hole_live_check(
+    site: &HoleSite,
+    live_dims: &[DimensionRecord],
+    oracle: f64,
+    depth_oracle: f64,
+) -> LiveCheck {
     let face_entities: &[u32] = &site.face_entities;
     let sheet_dia = site.diameter_mm;
     if face_entities.is_empty() {
@@ -823,7 +918,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
         },
         Some(v) => {
             let dev = (v - sheet_dia).abs();
-            if dev > CERT_DIM_ORACLE_MM {
+            if dev > oracle {
                 return LiveCheck {
                     code: Some(ReasonCode::StaleValue),
                     measured: Some(v),
@@ -859,7 +954,7 @@ fn hole_live_check(site: &HoleSite, live_dims: &[DimensionRecord]) -> LiveCheck 
             };
             let depth_stale = match (site.depth_mm, live_depth) {
                 // Recorded depth vs a live one that moved.
-                (Some(sheet_depth), Some(l)) => (l - sheet_depth).abs() > CERT_DIM_ORACLE_MM,
+                (Some(sheet_depth), Some(l)) => (l - sheet_depth).abs() > depth_oracle,
                 // Ink records a depth the model no longer measures.
                 (Some(_), None) => true,
                 // No recorded depth: stale iff the label nonetheless claims one.
@@ -1086,6 +1181,7 @@ fn gdt_live_side_facts(
             face_ids: Vec::new(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live: annotation_check(verdict, Some(detail)),
         };
     let missing = |live: bool| {
@@ -1333,6 +1429,7 @@ fn omitted_bore_facts(
             face_ids: d.entities.clone(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live: LiveCheck {
                 code: None,
                 measured: Some(d.value),
@@ -1354,8 +1451,12 @@ fn omitted_bore_facts(
 fn counted_members_check(
     dim: &super::dimensioning::Dimension2d,
     live: &HashMap<String, (String, f64)>,
+    oracle: f64,
     check: &mut LiveCheck,
 ) {
+    // Members were counted equal by value in hundredths
+    // (`count_equal_features`): within that, they print one label.
+    let equal_within = oracle.max(COUNT_GROUPING_MM);
     let stated = dim.members.len();
     if stated < 2 {
         return;
@@ -1365,7 +1466,7 @@ fn counted_members_check(
         .iter()
         .filter(|m| {
             live.get(*m).is_some_and(|(kind, value)| {
-                *kind == dim.kind && (value - dim.value).abs() <= CERT_DIM_ORACLE_MM
+                *kind == dim.kind && (value - dim.value).abs() <= equal_within
             })
         })
         .count();
@@ -1437,6 +1538,300 @@ pub(crate) fn stated_bore_faces(drawing: &Drawing) -> std::collections::HashSet<
         tabled.extend(stated.into_iter().flatten());
     }
     tabled
+}
+
+/// The share of a printed tolerance band a value may drift by and still be
+/// the value the sheet states (D1b): a tenth of the band, the gauge maker's
+/// rule of ten.
+const ORACLE_BAND_SHARE: f64 = 0.1;
+
+/// The granularity callouts are counted equal at (`count_equal_features`
+/// keys members by value in hundredths): two members that close print one
+/// label, so their equality is judged no finer than this.
+const COUNT_GROUPING_MM: f64 = 0.01;
+
+/// Float noise below any printed place: the floor of every per-fact oracle,
+/// so two exact reads of one analytic size never disagree on rounding.
+const ORACLE_FLOOR: f64 = 1e-6;
+
+/// The oracle from a band (a tolerance band, or the general tolerance's at
+/// that size) and half a unit in the printed last place, both in the fact's
+/// unit: the smaller of a tenth of the band and the half unit. With neither,
+/// the flat [`CERT_DIM_ORACLE_MM`].
+fn oracle_of(band: Option<f64>, half_unit: Option<f64>) -> f64 {
+    let o = match (band.map(|b| b * ORACLE_BAND_SHARE), half_unit) {
+        (Some(b), Some(h)) => b.min(h),
+        (Some(b), None) => b,
+        (None, Some(h)) => h,
+        (None, None) => CERT_DIM_ORACLE_MM,
+    };
+    o.max(ORACLE_FLOOR)
+}
+
+/// Half a unit in the last place `label` prints its value to, times `scale`
+/// (millimetres per printed unit; 1 for degrees). `None` for a label that
+/// prints no number.
+fn half_unit_of(label: &str, scale: f64) -> Option<f64> {
+    super::dimension_edit::label_value(label)
+        .map(|(_, places)| 0.5 * 10f64.powi(-i32::try_from(places).unwrap_or(i32::MAX)) * scale)
+}
+
+/// The value oracle of one dimension AS INKED (D1b), in its own unit (`mm`,
+/// or `deg` for an angle): how far the live re-measurement may lie from the
+/// stored value before the fact is stale. The smaller of a tenth of the
+/// printed band -- the tolerance inked beside it, else the sheet's general
+/// tolerance at that size (ISO 2768 by class) -- and half a unit in the
+/// last place the label prints. A basic dimension has no band: only its
+/// printed places bound it. Replaces the flat 0.1 mm, which was coarser
+/// than an Ø10 H7's whole 0.015 mm band.
+fn value_oracle(
+    dim: &super::dimensioning::Dimension2d,
+    ink: &super::dimension_edit::DimInk,
+    drawing: &Drawing,
+) -> f64 {
+    let angle = dim.unit == "deg";
+    // Millimetres per printed unit; an angle prints in degrees.
+    let scale = if angle {
+        1.0
+    } else {
+        drawing.document_unit.per_mm()
+    };
+    let general = || {
+        if angle {
+            Some(2.0 * drawing.general_tolerance.angular_deg.abs())
+        } else {
+            drawing
+                .general_tolerance
+                .linear_for(dim.value)
+                .map(|t| 2.0 * t.abs())
+        }
+    };
+    let band = match ink.tolerance.as_ref() {
+        Some(t) if t.kind == "basic" => None,
+        Some(t) if t.kind == "reference" => general(),
+        Some(t) => t.limits.map(|[lo, hi]| (hi - lo).abs() * scale),
+        None => general(),
+    };
+    oracle_of(band, half_unit_of(&ink.label, scale))
+}
+
+/// The oracle of a hole row's DEPTH: its general tolerance at that depth and
+/// the places its depth cell prints.
+fn depth_oracle(site: &HoleSite, drawing: &Drawing) -> f64 {
+    let band = site
+        .depth_mm
+        .and_then(|d| drawing.general_tolerance.linear_for(d))
+        .map(|t| 2.0 * t.abs());
+    oracle_of(
+        band,
+        half_unit_of(&site.depth_label, drawing.document_unit.per_mm()),
+    )
+}
+
+/// A tolerance the check could not measure, with why.
+fn tolerance_not_verified(
+    nominal: f64,
+    limits: Option<[f64; 2]>,
+    unit: &str,
+    detail: String,
+) -> ToleranceCheck {
+    ToleranceCheck {
+        status: ToleranceStatus::NotVerified,
+        measure: String::new(),
+        nominal,
+        limits,
+        measured: None,
+        unit: unit.to_string(),
+        detail,
+    }
+}
+
+/// The IN-BAND check of a dimension's printed tolerance (D1a): the size of
+/// its feature measured NOW on the analytic surface
+/// ([`crate::gdt::verify::verify_dimensional`] for a diameter, and the
+/// radius and planar-width measures beside it) against the limits.
+///
+/// The limits are the ones that hold the part: a tolerance authored on the
+/// sheet dimension is checked as inked; a feature's size tolerance (the
+/// GD&T sidecar) is checked as the MODEL carries it now -- its own nominal
+/// and limits, not the ink, which states the class about the measured size.
+///
+/// `None` when the dimension prints no band (untoleranced, basic,
+/// reference). A size the measures do not cover -- an overall extent that
+/// names no faces, a length on one cylinder, an angle -- reads
+/// `not_verified` with why: never a pass.
+fn tolerance_in_band(
+    model: &BRepModel,
+    dim: &super::dimensioning::Dimension2d,
+    edit: Option<&super::dimension_edit::DimensionEdit>,
+    ink: &super::dimension_edit::DimInk,
+    unit: crate::units::LengthUnit,
+    oracle: f64,
+) -> Option<ToleranceCheck> {
+    use crate::gdt::model::{Annotation, DimensionalTolerance, ToleranceBound};
+    use crate::gdt::verify::{verify_dimensional, verify_planar_width, verify_radius, Conformance};
+    let angle = dim.unit == "deg";
+    // `states_basic`: the tolerance is written about a basic size (a fit
+    // class, a plus/minus) rather than as two absolute limits.
+    let (tol, faces, source, states_basic): (DimensionalTolerance, Vec<u32>, &str, bool) =
+        if edit.and_then(|e| e.tolerance.as_ref()).is_some() {
+            let t = ink.tolerance.as_ref()?;
+            if matches!(t.kind.as_str(), "basic" | "reference") {
+                return None;
+            }
+            let (scale, unit_name) = if angle {
+                (1.0, "deg")
+            } else {
+                (unit.per_mm(), "mm")
+            };
+            let Some([lo, hi]) = t.limits else {
+                return Some(tolerance_not_verified(
+                    t.nominal * scale,
+                    None,
+                    unit_name,
+                    format!(
+                        "the {} tolerance on the sheet resolves to no limits at this size",
+                        t.kind
+                    ),
+                ));
+            };
+            (
+                DimensionalTolerance::limits(t.nominal * scale, lo * scale, hi * scale),
+                dim.entities.clone(),
+                "limits authored on the sheet",
+                t.kind != "limits",
+            )
+        } else {
+            let t = dim.tolerance.as_ref()?;
+            let pid = t.feature_pid.as_deref().and_then(parse_pid);
+            let carried = pid
+                .and_then(|p| model.gdt.annotations(p).get(t.annotation_index))
+                .and_then(|a| match a {
+                    Annotation::Dimensional(dt) => Some(dt.clone()),
+                    _ => None,
+                });
+            let Some(dt) = carried else {
+                return Some(tolerance_not_verified(
+                    t.nominal,
+                    t.limits,
+                    "mm",
+                    "the model no longer carries the size tolerance the sheet prints".to_string(),
+                ));
+            };
+            let faces: Vec<u32> = match pid.and_then(|p| model.pid_to_face.get(&p).copied()) {
+                Some(f) => vec![f],
+                None => dim.entities.clone(),
+            };
+            let states_basic = !matches!(dt.bound, ToleranceBound::Limits { .. });
+            (dt, faces, "the feature's size tolerance", states_basic)
+        };
+    let limits = tol.limit_range().map(|(lo, hi)| [lo, hi]);
+    if angle {
+        return Some(tolerance_not_verified(
+            tol.nominal,
+            limits,
+            "deg",
+            "an angle's tolerance is not measured by the check yet".to_string(),
+        ));
+    }
+    let measured = match (dim.kind.as_str(), faces.as_slice()) {
+        ("diameter", [f, ..]) => Some(("diameter", verify_dimensional(model, *f, &tol))),
+        ("radius", [f, ..]) => Some(("radius", verify_radius(model, *f, &tol))),
+        (_, [a, b]) => Some(("width", verify_planar_width(model, *a, *b, &tol))),
+        _ => None,
+    };
+    let Some((what, r)) = measured else {
+        return Some(tolerance_not_verified(
+            tol.nominal,
+            limits,
+            "mm",
+            format!(
+                "a {} naming {} face(s) is not measured by the tolerance check yet",
+                dim.kind,
+                faces.len()
+            ),
+        ));
+    };
+    // A feature modelled at its BASIC size under a class whose zone
+    // excludes that size (a g6 shaft, a G7 or N7 bore drawn at nominal): the
+    // model is the design's nominal geometry, not a made part, so the zone
+    // cannot be judged on it -- not verified, with why. Neither a pass nor
+    // an out-of-tolerance part.
+    // Absolute limits state no basic size: a part outside them is outside.
+    let at_basic_size = states_basic
+        && r.actual.is_some_and(|a| (a - tol.nominal).abs() <= oracle)
+        && limits.is_some_and(|[lo, hi]| tol.nominal < lo || tol.nominal > hi);
+    if r.verdict == Conformance::OutOfSpec && at_basic_size {
+        let zone = limits
+            .map(|[lo, hi]| format!("{lo:.4}..{hi:.4}"))
+            .unwrap_or_default();
+        return Some(ToleranceCheck {
+            status: ToleranceStatus::NotVerified,
+            measure: what.to_string(),
+            nominal: tol.nominal,
+            limits,
+            measured: r.actual,
+            unit: "mm".to_string(),
+            detail: format!(
+                "{source}: the {what} is modelled at its basic size {:.4} mm, which the zone \
+                 {zone} excludes; the zone is for the made part, which the model does not \
+                 represent",
+                tol.nominal
+            ),
+        });
+    }
+    let status = match r.verdict {
+        Conformance::InSpec => ToleranceStatus::InSpec,
+        Conformance::OutOfSpec => ToleranceStatus::OutOfTolerance,
+        Conformance::NotYetVerified => ToleranceStatus::NotVerified,
+    };
+    Some(ToleranceCheck {
+        status,
+        measure: if status == ToleranceStatus::NotVerified {
+            String::new()
+        } else {
+            what.to_string()
+        },
+        nominal: tol.nominal,
+        limits,
+        measured: r.actual,
+        unit: "mm".to_string(),
+        detail: format!("{source}: {}", r.detail),
+    })
+}
+
+/// Write a tolerance check's finding into `live`: a size outside its limits
+/// makes a fact that re-measured true (or could not be re-measured) stale
+/// with [`ReasonCode::OutOfTolerance`]; a tolerance not verified is said in
+/// the detail. A verdict already worse keeps its own reason.
+fn apply_tolerance_check(check: &ToleranceCheck, label: &str, live: &mut LiveCheck) {
+    let note = match check.status {
+        ToleranceStatus::InSpec => return,
+        ToleranceStatus::OutOfTolerance => {
+            if matches!(
+                live.verdict,
+                SheetVerdict::Consistent | SheetVerdict::Unprovenanced
+            ) {
+                live.verdict = SheetVerdict::Stale;
+                live.code = Some(ReasonCode::OutOfTolerance);
+            }
+            let limits = check
+                .limits
+                .map(|[lo, hi]| format!("{lo:.4}..{hi:.4}"))
+                .unwrap_or_default();
+            format!(
+                "tolerance: the part's {} measures {:.4} {}, outside the limits {limits} of '{label}'",
+                check.measure,
+                check.measured.unwrap_or(f64::NAN),
+                check.unit
+            )
+        }
+        ToleranceStatus::NotVerified => format!("tolerance not verified: {}", check.detail),
+    };
+    live.detail = Some(match live.detail.take() {
+        Some(d) => format!("{d}; {note}"),
+        None => note,
+    });
 }
 
 /// Certify a drawing sheet against the LIVE model: build one [`SheetFact`] per
@@ -1539,20 +1934,30 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     // The live check of one dimension's value, by what it measures: an
     // ADDED dimension re-measured from its record, a chain link at both
     // ends, a station the graph owed, else the table's record by pid.
+    // Each against its own oracle: the one its ink sets (D1b).
+    let oracle_of_dim = |dim: &super::dimensioning::Dimension2d| -> f64 {
+        let edit = dim
+            .key
+            .as_ref()
+            .and_then(|k| drawing.dimension_edits.get(k));
+        let ink = super::dimension_edit::dimension_ink(dim, edit, drawing.document_unit);
+        value_oracle(dim, &ink, drawing)
+    };
     let value_check = |dim: &super::dimensioning::Dimension2d| -> LiveCheck {
+        let oracle = oracle_of_dim(dim);
         let added = dim
             .key
             .as_ref()
             .and_then(|k| drawing.added_dimensions.get(k));
         match (added, &dim.chain_from) {
-            (Some(added), _) => added_live_check(model, solid_id, drawing, added, dim),
+            (Some(added), _) => added_live_check(model, solid_id, drawing, added, dim, oracle),
             (None, Some(anchor)) => {
-                chain_live_check(&dim.pid, anchor, dim.value, &live_record_by_pid)
+                chain_live_check(&dim.pid, anchor, dim.value, &live_record_by_pid, oracle)
             }
             (None, None) if super::station_graph::is_owed_dimension(dim.datum.as_ref()) => {
-                owed_live_check(model, solid_id, dim)
+                owed_live_check(model, solid_id, dim, oracle)
             }
-            (None, None) => dimension_live_check(&dim.pid, dim.value, &live_by_pid),
+            (None, None) => dimension_live_check(&dim.pid, dim.value, &live_by_pid, oracle),
         }
     };
     // Members a head states with its count ("3× R5", counted on the sheet):
@@ -1578,14 +1983,21 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             // the tolerance and text authored on it -- from the same function
             // the layout and every renderer ink it with.
             let mut ink = super::dimension_edit::dimension_ink(dim, edit, drawing.document_unit);
+            let oracle = value_oracle(dim, &ink, drawing);
             let mut live = value_check(dim);
-            dimension_ink_check(model, dim, edit, &ink, &mut live);
+            dimension_ink_check(model, dim, edit, &ink, oracle, &mut live);
             label_number_check(dim, drawing.document_unit, &mut live);
-            counted_members_check(dim, &live_members, &mut live);
+            counted_members_check(dim, &live_members, oracle, &mut live);
+            // The printed tolerance against the part's size (D1a).
+            let tolerance_check =
+                tolerance_in_band(model, dim, edit, &ink, drawing.document_unit, oracle);
+            if let Some(check) = &tolerance_check {
+                apply_tolerance_check(check, &ink.label, &mut live);
+            }
             if let Some(head_key) = dim.key.as_deref() {
                 if let Some(n) = super::added_dimension::explicit_count(drawing, head_key) {
                     ink.label = format!("{}{}", super::dimensioning::count_prefix(n), ink.label);
-                    explicit_count_check(drawing, dim, edit, &value_check, &mut live);
+                    explicit_count_check(drawing, dim, edit, &value_check, oracle, &mut live);
                 }
             }
             facts.push(SheetFact {
@@ -1598,6 +2010,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: dim.entities.clone(),
                 datum: dim.datum.clone(),
                 tolerance: ink.tolerance.clone().or_else(|| dim.tolerance.clone()),
+                tolerance_check,
                 live,
             });
         }
@@ -1613,6 +2026,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: Vec::new(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: None,
                     measured: None,
@@ -1634,6 +2048,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: Vec::new(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: None,
                     measured: None,
@@ -1648,22 +2063,35 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     stage("per-view dimensions");
     // ── Hole-table rows ───────────────────────────────────────────────────────
     for hole in &drawing.hole_sites {
-        let live = hole_live_check(hole, &live_dims);
+        // The row as the dimension it inks: its oracle and its tolerance
+        // come from the same ink the sheet prints.
+        let (row, row_edit) = super::dimension_edit::hole_row_dimension(drawing, hole);
+        let row_ink = super::dimension_edit::dimension_ink(&row, row_edit, drawing.document_unit);
+        let row_oracle = value_oracle(&row, &row_ink, drawing);
+        let mut live = hole_live_check(hole, &live_dims, row_oracle, depth_oracle(hole, drawing));
+        let tolerance_check = tolerance_in_band(
+            model,
+            &row,
+            row_edit,
+            &row_ink,
+            drawing.document_unit,
+            row_oracle,
+        );
+        if let Some(check) = &tolerance_check {
+            apply_tolerance_check(check, &row_ink.label, &mut live);
+        }
         facts.push(SheetFact {
             kind: SheetFactKind::Hole,
             owner_view: drawing.axial_view_idx,
             // As inked: the row's size cell with the bore's tolerance.
-            label: format!(
-                "{} {}",
-                hole.tag,
-                super::dimension_edit::hole_row_ink(drawing, hole)
-            ),
+            label: format!("{} {}", hole.tag, row_ink.label),
             value: Some(hole.diameter_mm),
             unit: "mm".to_string(),
             pid: None,
             face_ids: hole.face_entities.clone(),
             datum: hole.datum.clone(),
             tolerance: hole.tolerance.clone(),
+            tolerance_check,
             live,
         });
     }
@@ -1687,6 +2115,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: bc.holes.iter().flatten().copied().collect(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
@@ -1721,6 +2150,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: st.faces(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
@@ -1757,6 +2187,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                     .collect(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: finding.as_ref().map(|_| ReasonCode::FeatureChanged),
                     measured: None,
@@ -1786,6 +2217,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: Vec::new(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live,
         });
     }
@@ -1803,6 +2235,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: Vec::new(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live,
         });
     }
@@ -1834,6 +2267,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: Vec::new(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live,
         });
         section_cuts = ct;
@@ -1850,6 +2284,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: refusal.faces.clone(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live: LiveCheck {
                 code: Some(ReasonCode::SectionUndecided),
                 measured: None,
@@ -1934,6 +2369,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: Vec::new(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: None,
                     measured: None,
@@ -1974,6 +2410,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: Vec::new(),
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: None,
                     measured: None,
@@ -2044,6 +2481,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: o.entities.clone(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live: LiveCheck {
                 code: None,
                 measured: Some(o.value),
@@ -2079,6 +2517,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             face_ids: Vec::new(),
             datum: None,
             tolerance: None,
+            tolerance_check: None,
             live: LiveCheck {
                 code: (!unit_matches).then_some(ReasonCode::UnitMismatch),
                 measured: None,
@@ -2132,6 +2571,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 face_ids: vec![table.face],
                 datum: None,
                 tolerance: None,
+                tolerance_check: None,
                 live: LiveCheck {
                     code: (verdict == SheetVerdict::Stale).then_some(ReasonCode::StaleValue),
                     measured,
@@ -2182,6 +2622,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         }
     }
     let counts = VerdictCounts::tally(&facts);
+    let tolerance_checks = ToleranceTally::tally(&facts);
     let sound = missing_part.is_none()
         && counts.stale == 0
         && counts.dangling == 0
@@ -2210,6 +2651,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         section_cuts,
         missing_part,
         station_completeness,
+        tolerance_checks,
     }
 }
 
@@ -2297,6 +2739,7 @@ fn dimension_ink_check(
     dim: &super::dimensioning::Dimension2d,
     edit: Option<&super::dimension_edit::DimensionEdit>,
     ink: &super::dimension_edit::DimInk,
+    oracle: f64,
     live: &mut LiveCheck,
 ) {
     use crate::gdt::model::{Annotation, ToleranceBound};
@@ -2376,7 +2819,7 @@ fn dimension_ink_check(
             } else {
                 (dim.value / unit.per_mm(), unit.per_mm())
             };
-            if (shown - carried).abs() * to_mm > CERT_DIM_ORACLE_MM {
+            if (shown - carried).abs() * to_mm > oracle {
                 stale = true;
                 cause.get_or_insert(ReasonCode::LabelMismatch);
                 notes.push(format!(
@@ -2561,7 +3004,13 @@ mod tests {
             .map(|r| (r.id.as_str(), r))
             .collect();
         let check = |pid: &str, anchor: &str, value: f64| {
-            chain_live_check(&Some(pid.to_string()), anchor, value, &live)
+            chain_live_check(
+                &Some(pid.to_string()),
+                anchor,
+                value,
+                &live,
+                CERT_DIM_ORACLE_MM,
+            )
         };
         let ok = check("far", "near", 0.99);
         assert_eq!(ok.verdict, SheetVerdict::Consistent, "{ok:?}");
@@ -2575,7 +3024,7 @@ mod tests {
         assert_eq!(check("other", "near", 0.99).verdict, SheetVerdict::Invalid);
         assert_eq!(check("across", "near", 0.99).verdict, SheetVerdict::Invalid);
         assert_eq!(check("gone", "near", 0.99).verdict, SheetVerdict::Dangling);
-        let unprovenanced = chain_live_check(&None, "near", 0.99, &live);
+        let unprovenanced = chain_live_check(&None, "near", 0.99, &live, CERT_DIM_ORACLE_MM);
         assert_eq!(unprovenanced.verdict, SheetVerdict::Unprovenanced);
     }
 
@@ -3345,7 +3794,7 @@ mod tests {
         let live = vec![rec("diameter", 10.0, 7)];
 
         let claims_thru = hole_row(vec![7], 10.0, None, true);
-        let check = hole_live_check(&claims_thru, &live);
+        let check = hole_live_check(&claims_thru, &live, CERT_DIM_ORACLE_MM, CERT_DIM_ORACLE_MM);
         assert_ne!(
             check.verdict,
             SheetVerdict::Consistent,
@@ -3361,7 +3810,13 @@ mod tests {
         // so nothing about it is stale.
         let claims_nothing = hole_row(vec![7], 10.0, None, false);
         assert_eq!(
-            hole_live_check(&claims_nothing, &live).verdict,
+            hole_live_check(
+                &claims_nothing,
+                &live,
+                CERT_DIM_ORACLE_MM,
+                CERT_DIM_ORACLE_MM
+            )
+            .verdict,
             SheetVerdict::Consistent,
             "an unmeasured depth honestly rendered as unknown asserts nothing"
         );
@@ -3370,11 +3825,22 @@ mod tests {
         // whose bore was re-drilled deeper is stale, carrying the new number.
         let live_deep = vec![rec("diameter", 10.0, 7), rec("length", 20.0, 7)];
         assert_eq!(
-            hole_live_check(&hole_row(vec![7], 10.0, Some(20.0), true), &live_deep).verdict,
+            hole_live_check(
+                &hole_row(vec![7], 10.0, Some(20.0), true),
+                &live_deep,
+                CERT_DIM_ORACLE_MM,
+                CERT_DIM_ORACLE_MM
+            )
+            .verdict,
             SheetVerdict::Consistent,
             "a corroborated THRU row is consistent"
         );
-        let moved = hole_live_check(&hole_row(vec![7], 10.0, Some(6.0), false), &live_deep);
+        let moved = hole_live_check(
+            &hole_row(vec![7], 10.0, Some(6.0), false),
+            &live_deep,
+            CERT_DIM_ORACLE_MM,
+            CERT_DIM_ORACLE_MM,
+        );
         assert_eq!(
             moved.verdict,
             SheetVerdict::Stale,
@@ -3410,7 +3876,12 @@ mod tests {
         let live = vec![rec("diameter", 10.0, 7), rec("length", 20.0, 7)];
 
         // Recorded depth that moved.
-        let moved = hole_live_check(&hole_row(vec![7], 10.0, Some(6.0), false), &live);
+        let moved = hole_live_check(
+            &hole_row(vec![7], 10.0, Some(6.0), false),
+            &live,
+            CERT_DIM_ORACLE_MM,
+            CERT_DIM_ORACLE_MM,
+        );
         let d = moved
             .detail
             .as_deref()
@@ -3423,7 +3894,12 @@ mod tests {
 
         // THRU claimed with nothing behind it, and no live depth either.
         let bare = vec![rec("diameter", 10.0, 7)];
-        let thru = hole_live_check(&hole_row(vec![7], 10.0, None, true), &bare);
+        let thru = hole_live_check(
+            &hole_row(vec![7], 10.0, None, true),
+            &bare,
+            CERT_DIM_ORACLE_MM,
+            CERT_DIM_ORACLE_MM,
+        );
         let t = thru
             .detail
             .as_deref()
@@ -3435,7 +3911,12 @@ mod tests {
         assert!(!t.contains("  "), "no absorbed indentation: {t:?}");
 
         // A consistent row asserts nothing extra to explain.
-        let ok = hole_live_check(&hole_row(vec![7], 10.0, Some(20.0), true), &live);
+        let ok = hole_live_check(
+            &hole_row(vec![7], 10.0, Some(20.0), true),
+            &live,
+            CERT_DIM_ORACLE_MM,
+            CERT_DIM_ORACLE_MM,
+        );
         assert_eq!(ok.verdict, SheetVerdict::Consistent);
         assert!(
             ok.detail.is_none(),
@@ -3462,7 +3943,7 @@ mod tests {
         // Pre-Task-17 blind row: label claims 6 mm, no `depth_mm` behind it.
         let mut legacy = hole_row(vec![7], 10.0, None, false);
         legacy.depth_label = "\u{21A7} 6.00".to_string();
-        let check = hole_live_check(&legacy, &live);
+        let check = hole_live_check(&legacy, &live, CERT_DIM_ORACLE_MM, CERT_DIM_ORACLE_MM);
         assert_eq!(
             check.verdict,
             SheetVerdict::Stale,
@@ -3480,7 +3961,7 @@ mod tests {
         let silent = hole_row(vec![7], 10.0, None, false);
         assert_eq!(silent.depth_label, UNKNOWN_DEPTH_LABEL);
         assert_eq!(
-            hole_live_check(&silent, &live).verdict,
+            hole_live_check(&silent, &live, CERT_DIM_ORACLE_MM, CERT_DIM_ORACLE_MM).verdict,
             SheetVerdict::Consistent,
             "a row rendering the unknown glyph asserts nothing to contradict"
         );
@@ -3945,7 +4426,14 @@ mod tests {
             verdict: SheetVerdict::Consistent,
             detail: None,
         };
-        explicit_count_check(&sheet, &head, Some(&edit), &consistent, &mut live);
+        explicit_count_check(
+            &sheet,
+            &head,
+            Some(&edit),
+            &consistent,
+            CERT_DIM_ORACLE_MM,
+            &mut live,
+        );
         assert_eq!(live.verdict, SheetVerdict::Stale);
         expect("count", live.code, ReasonCode::CountMismatch);
         assert!(wrong.is_empty(), "{wrong:#?}");
