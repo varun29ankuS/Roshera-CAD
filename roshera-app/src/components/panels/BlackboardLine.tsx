@@ -1,18 +1,10 @@
-import { useState, useCallback, useContext, useMemo } from 'react'
-import { stringify as yamlStringify } from 'yaml'
+import { useState, useContext, useMemo } from 'react'
 import { cn } from '@/lib/utils'
-import { processBlackboardMessage } from '@/lib/ai-client'
-import { sendPrompt } from '@/lib/blackboard-composer'
 import { detectEnumeratedChoices } from '@/lib/blackboard-cards'
 import { classifyBlackboardContent } from '@/lib/blackboard-content'
 import { lineVerdict, type LineVerdict } from '@/lib/blackboard-line-state'
 import { useSceneStore } from '@/stores/scene-store'
-import { useBlackboardStore, type BlackboardLine as Line } from '@/stores/blackboard-store'
-import { fetchTransport, makeConceptBuildAction } from '@/lib/concept-run'
-import { refreshSceneFromServer } from '@/lib/ws-bridge'
-
-/** The API origin ('' = same origin, through the dev proxy). */
-const API_BASE = import.meta.env.VITE_API_URL || ''
+import type { BlackboardLine as Line } from '@/stores/blackboard-store'
 import { MessageMarkdown } from './MessageMarkdown'
 import { TurnStatusLine } from './TurnStatusLine'
 import { StreamingLineText } from './StreamingLineText'
@@ -27,7 +19,10 @@ import {
 import { RevealContext } from './cards/reveal-context'
 import { printLine, usePrintRun } from './cards/PrintReveal'
 import { shouldPrint } from '@/lib/print-reveal'
-import { BoardPreviewContext, CardActionsContext, type CardActions } from './cards/card-actions-context'
+import { CardActionsContext } from './cards/card-actions-context'
+import { useLineCardActions } from './cards/use-line-actions'
+import { RowScopeContext } from './cards/row-state-context'
+import { planSourceIn, withoutPlanFence, withoutRows } from '@/lib/blackboard-plan'
 import { DetectedChoicesCard } from './cards/DetectedChoicesCard'
 import {
   Bot,
@@ -238,75 +233,13 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
   // own rows. Text still streaming in is already arriving piece by piece.
   const entryPrint = usePrintRun(reveal.animate && !streaming, 1)
 
-  // Answering a Choices card (`cards/ChoicesCard.tsx`) does two things: sends
-  // the clicked option's value as the next turn, and rewrites THIS line's
-  // own text so the fence carries `selected: <value>` — the board's normal
-  // edit path (`onCommit`, same as a manual edit), not extra component
-  // state, so the answer survives reload and shows in the event log like
-  // any other change to the line. `rawSource` is the exact fence body the
-  // card rendered from; if it is not found verbatim in the current text
-  // (the line was edited or reloaded from elsewhere between render and
-  // click), this is a no-op — never guess which fence to rewrite.
-  const selectChoice = useCallback(
-    (rawSource: string, value: string) => {
-      const escaped = rawSource.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const fenceRe = new RegExp('```roshera:choices\\n' + escaped + '\\n?```')
-      const match = fenceRe.exec(line.text)
-      if (match) {
-        const selectedLine = yamlStringify({ selected: value }).trimEnd()
-        const nextBody = `${rawSource}\n${selectedLine}`
-        const nextText =
-          line.text.slice(0, match.index) +
-          '```roshera:choices\n' +
-          nextBody +
-          '\n```' +
-          line.text.slice(match.index + match[0].length)
-        onCommit(line.id, nextText)
-      }
-      // Through the queue-visible wrapper, not the raw transport: a choice
-      // clicked while a turn is in flight is the exact silent-queue case
-      // (Varun, 2026-08-01) — the composer's queue strip now shows it as
-      // received-and-waiting instead of nothing happening for 60–90s.
-      void sendPrompt(value, processBlackboardMessage)
-    },
-    [line.id, line.text, onCommit],
-  )
-  // A DetectedChoicesCard option was clicked (`cards/DetectedChoicesCard.tsx`)
-  // — an "Option A: …" enumeration the agent wrote as prose, not a
-  // `roshera:choices` fence. Unlike `selectChoice`, there is nothing to
-  // rewrite in the line's own text (no fence to mark `selected:` on): the
-  // agent's prose stays exactly as written, and this only sends the
-  // option's own text as the next turn, same as `processBlackboardMessage`
-  // does for anything the user types.
-  const sendDetectedChoice = useCallback((value: string) => {
-    // Queue-visible for the same reason as `selectChoice` above.
-    void sendPrompt(value, processBlackboardMessage)
-  }, [])
-  // A Concept card's "Build this one" (`cards/ConceptCard.tsx`): built
-  // DETERMINISTICALLY -- the playbook's own recipe -> program translation run
-  // against the kernel's REST routes (`lib/concept-run.ts`), never a chat turn
-  // for the agent to reinterpret. The outcome goes on the board as a system
-  // line: the built part's kernel certificate, or the reason it was not built.
-  const buildConcept = useMemo(
-    () =>
-      makeConceptBuildAction({
-        // Looked up per call, so the auth interceptor installed on window.fetch
-        // (lib/auth.ts) always attaches the current token.
-        transport: fetchTransport((input, init) => window.fetch(input, init), API_BASE),
-        post: (text) => {
-          useBlackboardStore.getState().addLine(text, 'system')
-        },
-        refreshScene: refreshSceneFromServer,
-      }),
-    [],
-  )
-  const preview = useContext(BoardPreviewContext)
-  const ownActions = useMemo<CardActions>(
-    () => ({ selectChoice, sendDetectedChoice, buildConcept, lineId: line.id }),
-    [selectChoice, sendDetectedChoice, buildConcept, line.id],
-  )
-  // A preview board (the fixtures gallery) captures card clicks instead.
-  const cardActions = preview ?? ownActions
+  // What the line's cards can do (answer a question, build a concept, the
+  // rows' right-click menus): `cards/use-line-actions.ts`. A preview board
+  // (the fixtures gallery) captures every click instead.
+  const cardActions = useLineCardActions(line, onCommit)
+  // The turn this line is in (round B3): rows its plan draws in their slots
+  // are not drawn again here, and a plan fence is drawn under the line.
+  const rowScope = useContext(RowScopeContext)
 
   const isAgent = line.author === 'agent'
   // `.goosehints` tells the agent to ask a closed-set question as a
@@ -338,6 +271,25 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
     return { prose: selection.prose, attachment: selection.attachment, files: files.records }
   }, [line.author, line.text])
   const shownText = sent ? sent.prose : line.text
+  // Rows of work the turn's plan draws in its slots (every fence drawn once),
+  // then the plan itself, which is drawn below the line's words.
+  const hidden = rowScope?.turn?.drawnInPlan
+  const display = useMemo(
+    () => (hidden && hidden.size > 0 && !streaming ? withoutRows(shownText, line.id, hidden) : shownText),
+    [hidden, streaming, shownText, line.id],
+  )
+  const planSource = !streaming ? planSourceIn(display) : null
+  const prose = planSource !== null ? withoutPlanFence(display) : display
+  const planBlock =
+    planSource !== null ? (
+      <div className="px-2 pb-0.5">
+        <CardActionsContext.Provider value={cardActions}>
+          <RevealContext.Provider value={reveal}>
+            <MessageMarkdown content={'```roshera:plan\n' + planSource + '\n```'} />
+          </RevealContext.Provider>
+        </CardActionsContext.Provider>
+      </div>
+    ) : null
 
   // Content class decides both editability and shape (see
   // `lib/blackboard-content.ts`'s module doc). `evidence` is machine-
@@ -347,7 +299,9 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
   // 2026-08-01. The class still decides how a line READS: `reasoning` gets
   // the readable lane, `evidence` is quieter and denser, `control` reads
   // as interactive.
-  const contentClass = classifyBlackboardContent(line)
+  // A plan line reads as the words around its plan: the plan itself is
+  // drawn below them as rows of work (round B3).
+  const contentClass = classifyBlackboardContent(planSource !== null ? { ...line, text: prose } : line)
   const isEvidence = contentClass === 'evidence'
   const isControl = contentClass === 'control'
 
@@ -403,15 +357,25 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
   // subordinate to both voices.
   const isUser = !isAgent && !isSystem
 
+  // Everything this line held is drawn elsewhere (its rows fill the plan's
+  // slots): nothing is drawn here. The line itself is untouched -- a record.
+  if (!streaming && display.trim().length === 0 && shownText.trim().length > 0 && !sent?.files && !sent?.attachment) {
+    return null
+  }
+  // Only a plan: the plan's rows, with no author marker.
+  if (planBlock && prose.trim().length === 0) {
+    return <div data-line-id={line.id}>{planBlock}</div>
+  }
+
   // A line that is only step rows (round B1): drawn as the rows themselves,
   // with no author marker, so a turn's operations read as one work log.
-  if (!streaming && !isUser && isStepOnlyLine(line.text)) {
+  if (!streaming && !isUser && isStepOnlyLine(display)) {
     return (
       <div data-line-id={line.id} className="group/line flex items-start gap-1 rounded-md px-2 py-0">
         <div className="min-w-0 flex-1">
           <CardActionsContext.Provider value={cardActions}>
             <RevealContext.Provider value={reveal}>
-              <MessageMarkdown content={line.text} />
+              <MessageMarkdown content={display} />
             </RevealContext.Provider>
           </CardActionsContext.Provider>
         </div>
@@ -430,9 +394,10 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
 
   // The agent's words: a lead of one or two sentences, the working behind
   // "show working" (`splitWorking`). Only settled agent prose; never a card.
-  const split = isAgent && !streaming ? splitWorking(shownText) : null
+  const split = isAgent && !streaming ? splitWorking(prose) : null
 
   return (
+    <>
     <div
       // The evidence strip's marks scroll to their card's line by this id.
       data-line-id={line.id}
@@ -517,10 +482,10 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
           <div className="flex w-full items-start gap-1.5 select-text text-left text-[13px] leading-normal text-foreground/80">
             {isAgent && line.turnStatus && <TurnStatusGlyph status={line.turnStatus} />}
             <span className="min-w-0 max-w-[72ch] flex-1">
-              {line.text.trim() ? (
+              {prose.trim() ? (
                 <CardActionsContext.Provider value={cardActions}>
                   <RevealContext.Provider value={reveal}>
-                    <MessageMarkdown content={line.text} />
+                    <MessageMarkdown content={prose} />
                   </RevealContext.Provider>
                 </CardActionsContext.Provider>
               ) : (
@@ -591,7 +556,7 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
             <span className="min-w-0 max-w-[72ch] flex-1">
               {failedTurn ? (
                 <FailedTurnBlock text={line.text} />
-              ) : shownText.trim() ? (
+              ) : prose.trim() ? (
                 <CardActionsContext.Provider value={cardActions}>
                   <RevealContext.Provider value={reveal}>
                     {/* Only the prose is height-capped; the choice buttons
@@ -600,8 +565,8 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
                     {split && split.working !== null ? (
                       <LeadAndWorking lead={split.lead} working={split.working} render={(md) => <MessageMarkdown content={md} />} />
                     ) : (
-                      <ExpandableProse source={shownText}>
-                        <MessageMarkdown content={shownText} />
+                      <ExpandableProse source={prose}>
+                        <MessageMarkdown content={prose} />
                       </ExpandableProse>
                     )}
                     {detectedChoices && <DetectedChoicesCard set={detectedChoices} />}
@@ -642,5 +607,7 @@ export function BlackboardLine({ line, onCommit, onDelete, streaming = false }: 
         </button>
       }
     </div>
+    {planBlock}
+    </>
   )
 }

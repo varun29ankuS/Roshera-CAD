@@ -159,3 +159,18 @@ export function processBlackboardMessage(
   turnQueue = run.catch(() => undefined)
   return run
 }
+
+/**
+ * The engineer edited the agent's plan line (round B3, 2026-12-21: "Do this
+ * next / Skip / Move up / Move down / Remove from plan. These edit the plan
+ * line and tell the agent"). The words go to the agent as the next turn,
+ * through the same serial queue as a typed message; the board records them as
+ * a note from the app, not as a new question from the engineer, so the plan's
+ * turn stays one turn and its plan keeps filling as the agent goes on.
+ */
+export function processPlanChange(text: string): Promise<void> {
+  useBlackboardStore.getState().addLine(text, 'system')
+  const run = turnQueue.then(() => dispatchTurn(text))
+  turnQueue = run.catch(() => undefined)
+  return run
+}

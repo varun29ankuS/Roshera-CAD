@@ -129,6 +129,9 @@ export function cardVerdict(card: BlackboardCard): LineVerdict | null {
       // A line of the work log, not a certificate: the operation ran (or was
       // refused), which says nothing about whether the part is sound.
       return null
+    case 'plan':
+      // What the agent means to do: no verdict until its rows arrive.
+      return null
   }
 }
 

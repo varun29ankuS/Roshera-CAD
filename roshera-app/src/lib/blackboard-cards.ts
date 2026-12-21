@@ -879,6 +879,50 @@ export const stepCardSchema = z
 
 export type StepCard = z.infer<typeof stepCardSchema>
 
+// ── Plan (Blackboard round B3, 2026-12-21) ────────────────────────────
+//
+// The agent states its plan as ONE line: the steps it will take, each a step
+// row's op, title and value (Varun 12-21, decision 5). The board draws the
+// steps dashed and fills each as the server's step rows arrive
+// (`lib/blackboard-plan.ts`); the engineer can reorder, skip or remove a step
+// by right-clicking it, which rewrites this fence and tells the agent. A
+// plan step is held to the step row's 48 characters, so a filled step and a
+// planned one read alike. `ask` is a question to the engineer (filled by a
+// choices card) and `check` the certificate (filled by a soundness card).
+// The agent writes the fence in a line's text; `blackboard_add_entry` and
+// `blackboard_edit_entry` refuse a malformed one (roshera-mcp tools/blackboard.ts).
+
+export const PLAN_OPS = [...STEP_OPS, 'ask'] as const
+export type PlanOp = (typeof PLAN_OPS)[number]
+/** A plan longer than this is a programme, not a turn's plan. */
+export const PLAN_MAX_STEPS = 12
+
+const planStepSchema = z
+  .object({
+    op: z.enum(PLAN_OPS),
+    title: z.string().min(1),
+    value: z.string().min(1).optional(),
+    /** Written by the UI when the engineer skips the step; never by the agent. */
+    skip: z.literal(true).optional(),
+  })
+  .superRefine((c, ctx) => {
+    const n = stepTitleLength(c.title, c.value)
+    if (n > STEP_TITLE_MAX) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['title'],
+        message: `title and value are ${n} characters; a plan step holds at most ${STEP_TITLE_MAX}`,
+      })
+    }
+  })
+
+export const planCardSchema = z.object({
+  steps: z.array(planStepSchema).min(1).max(PLAN_MAX_STEPS),
+})
+
+export type PlanCard = z.infer<typeof planCardSchema>
+export type PlanStep = z.infer<typeof planStepSchema>
+
 // ── Fence parsing ─────────────────────────────────────────────────────
 
 export const CARD_FENCE_PREFIX = 'roshera:'
@@ -895,6 +939,7 @@ export type BlackboardCard =
   | { kind: 'measures'; card: MeasuresCard }
   | { kind: 'concept'; card: ConceptCard }
   | { kind: 'step'; card: StepCard }
+  | { kind: 'plan'; card: PlanCard }
 
 export type CardKind = BlackboardCard['kind']
 
@@ -913,6 +958,7 @@ export const CARD_KINDS: readonly CardKind[] = [
   'measures',
   'concept',
   'step',
+  'plan',
 ]
 
 /** `choices` is hand-authored YAML per `.goosehints`; every other card is a
@@ -1003,6 +1049,10 @@ export function parseCard(kind: CardKind, source: string): CardParseResult {
     }
     case 'step': {
       const r = stepCardSchema.safeParse(json)
+      return r.success ? { ok: true, card: { kind, card: r.data } } : fail(r)
+    }
+    case 'plan': {
+      const r = planCardSchema.safeParse(json)
       return r.success ? { ok: true, card: { kind, card: r.data } } : fail(r)
     }
   }

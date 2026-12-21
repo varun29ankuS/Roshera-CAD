@@ -24,6 +24,8 @@ import {
   sendPrompt,
   useTurnQueue,
   waitingTurns,
+  COMPOSER_TEXT_EVENT,
+  withComposerText,
 } from '@/lib/blackboard-composer'
 import { BlackboardSection } from './BlackboardSection'
 import { ComposerSelectionChips } from './SelectionChips'
@@ -289,6 +291,29 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   const pendingPermissions = useAcpPermissionStore((s) => s.pending)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
+  // A row's "Ask why" / a question's "Ask a question back" (round B3): the
+  // words go in the box, nothing is sent; the cursor waits at their end.
+  useEffect(() => {
+    const onText = (e: Event) => {
+      const text = (e as CustomEvent<string>).detail
+      if (typeof text !== 'string' || text.length === 0) return
+      setDraft((d) => {
+        const next = withComposerText(d, text)
+        saveDraft(next)
+        return next
+      })
+      setHistIdx(null)
+      window.requestAnimationFrame(() => {
+        const el = inputRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(el.value.length, el.value.length)
+      })
+    }
+    window.addEventListener(COMPOSER_TEXT_EVENT, onText)
+    return () => window.removeEventListener(COMPOSER_TEXT_EVENT, onText)
+  }, [])
+
   // Approval requests: the agent asked to change a value and the policy is
   // holding it for a person. Polled while the board is open (see
   // stores/approvals-store.ts for why a poll); the header counts what waits
@@ -452,8 +477,8 @@ export function Blackboard({ docked = false }: { docked?: boolean } = {}) {
   // turn still in flight is not called "not checked" before its certificate
   // had the chance to arrive.
   const turns = useMemo(
-    () => turnsByFirstLine(lines, streamingLineId),
-    [lines, streamingLineId],
+    () => turnsByFirstLine(lines, streamingLineId, isProcessing),
+    [lines, streamingLineId, isProcessing],
   )
 
   useEffect(() => {

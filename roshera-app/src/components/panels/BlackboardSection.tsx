@@ -10,6 +10,7 @@ import { boardItems, type TurnView } from '@/lib/blackboard-turns'
 import { BuildStepStrip } from './BuildStepStrip'
 import { TurnHeader } from './TurnHeader'
 import { LivePartContext } from './cards/part-mesh-context'
+import { PlanScopeContext, RowScopeContext, type PlanScope } from './cards/row-state-context'
 
 /**
  * One notebook section: a sticky, collapsible header naming the checkpoint
@@ -68,6 +69,17 @@ export function BlackboardSection({
   // The lines of the newest turn that names a part: only there may a Part
   // card draw the part (LivePartContext).
   const liveLines = new Set([...turns.values()].find((t) => t.latest)?.lineIds ?? [])
+  // Each line's turn (round B3): its rows' marks, the rows its plan draws in
+  // their slots, and -- on the plan line -- the plan itself.
+  const turnOfLine = new Map<string, TurnView>()
+  for (const t of turns.values()) for (const id of t.lineIds) turnOfLine.set(id, t)
+  const planScopeOf = (lineId: string, t: TurnView | undefined): PlanScope | null => {
+    if (!t) return null
+    const isPlan = t.plan?.lineId === lineId
+    const superseded = t.supersededPlans.has(lineId)
+    if (!isPlan && !superseded) return null
+    return { plan: isPlan ? t.plan : null, superseded, turn: t, lines: new Map(t.run.map((l) => [l.id, l])), onCommit }
+  }
 
   const body = collapsed ? null : (
     <div>
@@ -83,13 +95,17 @@ export function BlackboardSection({
           <BuildStepStrip key={g.lines[0].id} lines={g.lines} onCommit={onCommit} onDelete={onDelete} />
         ) : (
           <LivePartContext.Provider key={g.line.id} value={liveLines.has(g.line.id)}>
-            <BlackboardLine
-              line={g.line}
-              onCommit={onCommit}
-              onDelete={onDelete}
-              streaming={g.line.id === streamingLineId}
-              onCancel={g.line.id === streamingLineId ? onCancel : undefined}
-            />
+            <RowScopeContext.Provider value={{ lineId: g.line.id, turn: turnOfLine.get(g.line.id) ?? null }}>
+              <PlanScopeContext.Provider value={planScopeOf(g.line.id, turnOfLine.get(g.line.id))}>
+                <BlackboardLine
+                  line={g.line}
+                  onCommit={onCommit}
+                  onDelete={onDelete}
+                  streaming={g.line.id === streamingLineId}
+                  onCancel={g.line.id === streamingLineId ? onCancel : undefined}
+                />
+              </PlanScopeContext.Provider>
+            </RowScopeContext.Provider>
           </LivePartContext.Provider>
         )
       })}

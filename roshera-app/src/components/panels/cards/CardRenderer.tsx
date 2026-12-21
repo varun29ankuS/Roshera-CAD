@@ -11,6 +11,7 @@ import { RefusalCard } from './RefusalCard'
 import { SheetCard } from './SheetCard'
 import { SoundnessCard } from './SoundnessCard'
 import { StepCard } from './StepCard'
+import { PlanCard } from './PlanCard'
 
 /**
  * Dispatch a `roshera:*` fence payload to its typed card renderer. A payload
@@ -54,7 +55,7 @@ export function CardRenderer({ kind, source }: { kind: CardKind; source: string 
     case 'merge':
       return <MergeCard card={card.card} />
     case 'soundness':
-      return <SoundnessCard card={card.card} />
+      return <SoundnessCard card={card.card} source={trimmedSource} />
     case 'choices':
       return <ChoicesCard card={card.card} source={trimmedSource} />
     case 'part':
@@ -66,6 +67,8 @@ export function CardRenderer({ kind, source }: { kind: CardKind; source: string 
     case 'concept':
       return <ConceptCard card={card.card} />
     case 'step':
-      return <StepCard card={card.card} />
+      return <StepCard card={card.card} source={trimmedSource} />
+    case 'plan':
+      return <PlanCard card={card.card} source={trimmedSource} />
   }
 }

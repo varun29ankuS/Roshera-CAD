@@ -58,3 +58,69 @@ export const PLATE_TURN_STEPS: readonly FixtureLine[] = [
   { id: "new-17", author: "agent", text: "```roshera:part\n{\n  \"part\": \"Plate\",\n  \"part_id\": 3,\n  \"dimensions_world\": [\n    120,\n    80,\n    16\n  ],\n  \"volume\": 144853,\n  \"surface_area\": 25310,\n  \"mass\": 1.137,\n  \"material\": {\n    \"name\": \"Steel\",\n    \"density\": 7850\n  },\n  \"sound\": true,\n  \"note\": \"Mass at $\\\\rho = 7850\\\\ \\\\mathrm{kg/m^3}$, the house default steel.\"\n}\n```" },
   { id: "new-18", author: "agent", text: "```roshera:choices\nquestion: Which clearance class for the M8 holes?\noptions:\n  - value: close\n    label: Close (H12) - 9.0 mm\n    detail: tighter location, less assembly slop\n  - value: medium\n    label: Medium (H13) - 10.0 mm\n    detail: the usual default for bolted joints\n  - value: free\n    label: Free (H14) - 10.5 mm\n    detail: easiest assembly, most lateral play\n```" },
 ]
+
+/**
+ * The plate turn with a plan line (round B3): the agent states its plan as one
+ * ```roshera:plan``` line, then the server writes one step row per operation
+ * as each one returns (the rows' words are the MCP's own, `step_rows.ts`).
+ * `PLAN_STAGES` cuts it at the four moments of states.html part 2:
+ *   a -- the plan is stated;  b -- mid-way, the R6 fillet next;
+ *   c -- R6 refused and re-run at R4, the corners next;  d -- finished, waiting on you.
+ */
+export const PLATE_PLAN = {
+  steps: [
+    { op: 'box', title: 'Plate block', value: '120 × 80 × 16' },
+    { op: 'hole', title: 'Hole ×4 counterbored M8', value: 'Ø15 × 8.6' },
+    { op: 'fillet', title: 'Fillet 4 bore rims', value: 'R6' },
+    { op: 'fillet', title: 'Fillet 4 corners', value: 'R5' },
+    { op: 'check', title: 'Check closed solid' },
+    { op: 'ask', title: 'Ask clearance class, M8 holes' },
+  ],
+}
+
+const fence = (kind: string, body: unknown) => '```roshera:' + kind + '\n' + JSON.stringify(body) + '\n```'
+
+export const PLATE_TURN_PLAN: readonly FixtureLine[] = [
+  { id: 'plan-1', author: 'user', text: PLATE_TURN_STEPS[0].text },
+  {
+    id: 'plan-2',
+    author: 'agent',
+    text:
+      'Plan: the plate, four counterbored M8 holes, round the bore rims and the corners, check it, then one question for you.\n\n' +
+      'Counterbores sized for M8 socket-head screws (ISO 4762): $\\varnothing 15 \\times 8.6$ deep, leaving $t = 7.4$ mm under the head.\n\n' +
+      fence('plan', PLATE_PLAN),
+  },
+  { id: 'plan-3', author: 'system', text: 'Created **Plate** — 120 × 80 × 16 mm · volume 153600 mm³' },
+  { id: 'plan-4', author: 'agent', text: fence('step', { op: 'box', title: 'Box', value: '120 × 80 × 16', status: 'done', part_id: 3 }) },
+  { id: 'plan-5', author: 'system', text: 'Created **Difference 6** — 120 × 80 × 16 mm · volume 145196 mm³' },
+  {
+    id: 'plan-6',
+    author: 'agent',
+    text: fence('step', { op: 'hole', title: 'Hole ×4', value: 'Ø15', status: 'done', detail: 'Counterbore Ø15 × 8.6, through Ø10, at ±50, ±30 mm.', part_id: 3 }),
+  },
+  {
+    id: 'plan-7',
+    author: 'agent',
+    text: fence('step', {
+      op: 'fillet',
+      title: 'Fillet 4 edges',
+      value: 'R6',
+      status: 'refused',
+      reason: 'Requested radius 6 mm exceeds the local curvature limit at edge 23 (r_max = 4.2 mm).',
+      detail: 'Code: `blend_failed`\nHint: retry with radius ≤ 4.2mm (r_max), or pass edge_ids to blend only the edges that fit at the larger radius.',
+    }),
+  },
+  { id: 'plan-8', author: 'system', text: 'Created **Fillet 7** — 120 × 80 × 16 mm · volume 144853 mm³' },
+  { id: 'plan-9', author: 'agent', text: fence('step', { op: 'fillet', title: 'Fillet 4 edges', value: 'R4', status: 'done', part_id: 3 }) },
+  { id: 'plan-10', author: 'agent', text: fence('step', { op: 'fillet', title: 'Fillet 4 edges', value: 'R5', status: 'done', part_id: 3 }) },
+  { id: 'plan-11', author: 'agent', text: PLATE_TURN_STEPS[15].text },
+  { id: 'plan-12', author: 'agent', text: PLATE_TURN_STEPS[17].text },
+]
+
+/** How many lines of PLATE_TURN_PLAN each stage shows, and whether the turn is still running. */
+export const PLAN_STAGES = {
+  a: { lines: 2, live: true },
+  b: { lines: 6, live: true },
+  c: { lines: 9, live: true },
+  d: { lines: 12, live: false },
+} as const

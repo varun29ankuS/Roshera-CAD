@@ -13,6 +13,7 @@ import {
   splitWorking,
   turnHeadline,
   turnsByFirstLine,
+  turnHasHeader,
 } from '../src/lib/blackboard-turns.ts'
 import { cardsInText } from '../src/lib/blackboard-line-state.ts'
 import { PLATE_TURN_RECORDED, PLATE_TURN_STEPS } from '../src/components/dev/blackboard-turn-fixtures.ts'
@@ -218,4 +219,102 @@ test('server-written rows: steps = the rows (not the echoes), one refused, echoe
   const ids = drawnIds(items)
   assert.deepEqual([...ids].sort(), lines.map((l) => l.id).sort(), 'every line drawn once')
   assert.deepEqual(turnHeadline(turn.summary).map((w) => w.text).slice(0, 2), ['4 steps', '1 refused'])
+})
+
+// ── Round B3: the plan line and the state marks ─────────────────────────
+
+const { PLATE_TURN_PLAN, PLAN_STAGES } = await import('../src/components/dev/blackboard-turn-fixtures.ts')
+const { rowKey } = await import('../src/lib/blackboard-plan.ts')
+const planStage = (k) => asLines(PLATE_TURN_PLAN.slice(0, PLAN_STAGES[k].lines), 1000)
+const sourceOf = (text) => /```roshera:[a-z]+\n([\s\S]*?)```/.exec(text)[1].replace(/\n$/, '')
+
+test('B3: a turn with a plan line fills it from its rows and hides each filled row where it was written', () => {
+  const ls = planStage('d')
+  const [turn] = [...turnsByFirstLine(ls, null).values()]
+  assert.ok(turn.plan, 'the turn has its plan')
+  assert.equal(turn.plan.lineId, 'plan-2')
+  assert.equal(turn.plan.match.done, 5)
+  assert.equal(turn.plan.match.total, 6)
+  for (const id of ['plan-4', 'plan-6', 'plan-7', 'plan-9', 'plan-10', 'plan-11', 'plan-12']) {
+    const l = ls.find((x) => x.id === id)
+    assert.ok(turn.drawnInPlan.has(rowKey(id, sourceOf(l.text))), id)
+  }
+  const r6 = ls.find((x) => x.id === 'plan-7')
+  const state = turn.rows.get(rowKey('plan-7', sourceOf(r6.text)))
+  assert.equal(state.mark, 'replaced')
+  assert.equal(state.replacedBy, 'R4')
+  assert.ok(turnHasHeader(turn))
+})
+
+test('B3: the plan is live only while its turn runs', () => {
+  const ls = planStage('b')
+  const running = [...turnsByFirstLine(ls, null, true).values()][0]
+  assert.equal(running.live, true)
+  assert.equal(running.plan.match.slots[2].mark, 'ongoing')
+  const stopped = [...turnsByFirstLine(ls, null, false).values()][0]
+  assert.equal(stopped.live, false)
+  assert.equal(stopped.plan.match.slots[2].mark, 'todo')
+  // A cancelled turn: the steps it never reached are skipped.
+  const cancelled = ls.map((l) => (l.id === 'plan-6' ? { ...l, turnStatus: 'cancelled' } : l))
+  const c = [...turnsByFirstLine(cancelled, null, false).values()][0]
+  assert.deepEqual(c.plan.match.slots.map((s) => s.mark), ['done', 'done', 'skip', 'skip', 'skip', 'skip'])
+})
+
+test('B3: stored turns with no plan get no plan, hide nothing and infer nothing (records)', () => {
+  for (const fx of [PLATE_TURN_RECORDED, PLATE_TURN_STEPS]) {
+    const ls = asLines(fx, 1000)
+    for (const turn of turnsByFirstLine(ls, null, true).values()) {
+      assert.equal(turn.plan, null)
+      assert.equal(turn.drawnInPlan.size, 0)
+      for (const s of turn.rows.values()) assert.ok(!['todo', 'skip', 'replaced'].includes(s.mark), s.mark)
+    }
+  }
+  // The refused R6 of the step-row turn stays refused: without a plan nothing says R4 replaced it.
+  const ls = asLines(PLATE_TURN_STEPS, 1000)
+  const turn = [...turnsByFirstLine(ls, null).values()][0]
+  const r6 = ls.find((l) => l.id === 'new-11')
+  assert.equal(turn.rows.get(rowKey('new-11', sourceOf(r6.text))).mark, 'refused')
+})
+
+test('B3: a later plan line in the same turn supersedes the earlier one', () => {
+  const plan = (steps) => '```roshera:plan\n' + JSON.stringify({ steps }) + '\n```'
+  const ls = asLines([
+    { id: 'u', author: 'user', text: 'Make a block.' },
+    { id: 'p1', author: 'agent', text: plan([{ op: 'box', title: 'Block' }]) },
+    { id: 'p2', author: 'agent', text: plan([{ op: 'box', title: 'Block' }, { op: 'fillet', title: 'Round it' }]) },
+  ], 1000)
+  const turn = [...turnsByFirstLine(ls, null).values()][0]
+  assert.equal(turn.plan.lineId, 'p2')
+  assert.deepEqual([...turn.supersededPlans], ['p1'])
+})
+
+test('B3: the header reads "3 of 6" with a plan, and the plan size before any row', () => {
+  const words = (k, live) => {
+    const t = [...turnsByFirstLine(planStage(k), null, live).values()][0]
+    return turnHeadline(t.summary, t.plan).map((w) => w.text)
+  }
+  assert.deepEqual(words('a', true), ['0 of 6', 'plan, 6 steps'])
+  assert.equal(words('c', true)[0], '3 of 6')
+  assert.ok(words('c', true).includes('1 refused'))
+  assert.equal(words('d', false)[0], '5 of 6')
+  assert.ok(words('d', false).includes('1 question'))
+  // No plan: the B1 words, unchanged.
+  const t = [...turnsByFirstLine(asLines(PLATE_TURN_STEPS, 1000), null).values()][0]
+  assert.equal(turnHeadline(t.summary, t.plan)[0].text, '6 steps')
+})
+
+test('B3: a finished turn is not made live again by the next message (only the turn holding the last line runs)', () => {
+  const ls = [...planStage('b'), { id: 'next-ask', author: 'user', text: 'Also add a slot.', createdAt: T0 + 99_000, updatedAt: T0 + 99_000 }]
+  const turns = [...turnsByFirstLine(ls, null, true).values()]
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0].live, false, 'the agent is busy with the NEW message, not this turn')
+  assert.equal(turns[0].plan.match.slots[2].mark, 'todo', 'no step of the old plan moves')
+})
+
+test('B3: a running turn is not called "not checked" before its certificate could arrive', () => {
+  const ls = planStage('b')
+  const running = [...turnsByFirstLine(ls, null, true).values()][0]
+  assert.ok(!running.evidence.marks.some((m) => m.source === 'uncertified'), 'no "not checked" while it runs')
+  const settled = [...turnsByFirstLine(ls, null, false).values()][0]
+  assert.ok(settled.evidence.marks.some((m) => m.source === 'uncertified'), 'settled without a certificate: says so')
 })

@@ -58,6 +58,30 @@ export interface CardActions {
    * passes the lines it captured instead, so it shows only its own builds.
    */
   buildLedger?: readonly { author: string; text: string }[]
+  /**
+   * Round B3 (2026-12-21): what a row's right-click menu does. Every one goes
+   * through here, never straight to the transport, so a preview board (the
+   * fixtures gallery) captures it: a click there never sends a turn, never
+   * stops one and never writes the notebook. Absent: the item is greyed.
+   */
+  /** Send words to the agent as the engineer's next message ("Retry at R4.2"). */
+  askAgent?: (text: string) => void
+  /** Put words in the message box, cursor at the end, nothing sent ("Ask why"). */
+  prefillComposer?: (text: string) => void
+  /** End the turn that is running (`session/cancel`). */
+  stopTurn?: () => void
+  /**
+   * The engineer edited this line's plan: write `nextText` as the line (the
+   * plan fence rewritten, `lib/blackboard-plan.ts`) and tell the agent
+   * `message`, recorded on the board as a note, not a new turn.
+   */
+  editPlan?: (nextText: string, message: string) => void
+  /** Copy words to the clipboard. */
+  copyText?: (text: string) => void
+  /** Open the timeline feature at this step (the feature edit panel). */
+  editStep?: (sequence: number) => void
+  /** Look up whether the timeline has an editable feature at this step. */
+  findFeature?: (sequence: number) => Promise<boolean>
 }
 
 export const CardActionsContext = createContext<CardActions | null>(null)

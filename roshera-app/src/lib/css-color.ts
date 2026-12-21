@@ -33,6 +33,12 @@ function getProbe(): HTMLDivElement | null {
   el.style.top = '-9999px'
   el.style.visibility = 'hidden'
   el.style.pointerEvents = 'none'
+  // Never transition: the colour is read back the moment it is set. Under
+  // reduced motion index.css gives every property a 0.01 ms transition, and a
+  // colour mid-transition still reads as the one before -- the paper came
+  // back as the ink and every pencil sketch printed as a solid blob
+  // (2026-12-21). Inline !important outranks the stylesheet's.
+  el.style.setProperty('transition-property', 'none', 'important')
   document.body.appendChild(el)
   probeEl = el
   return el

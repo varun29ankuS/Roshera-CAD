@@ -290,9 +290,13 @@ test('after a reload the board alone says the concept is built: the button stays
 })
 
 test('the board wires Build to the deterministic action, never to a chat turn', () => {
+  // Round B3 moved a line's card actions into one hook (cards/use-line-actions.ts),
+  // shared by the line and by a plan slot drawing that line's row.
   const line = readFileSync(join(here, '..', 'src', 'components', 'panels', 'BlackboardLine.tsx'), 'utf8')
-  assert.match(line, /makeConceptBuildAction\(/, 'BlackboardLine builds through makeConceptBuildAction')
-  assert.doesNotMatch(line, /requestBuild/, 'the old send-a-turn action is gone')
+  assert.match(line, /useLineCardActions\(line, onCommit\)/, 'BlackboardLine takes its card actions from the shared hook')
+  const actions = readFileSync(join(here, '..', 'src', 'components', 'panels', 'cards', 'use-line-actions.ts'), 'utf8')
+  assert.match(actions, /makeConceptBuildAction\(/, 'the line actions build through makeConceptBuildAction')
+  assert.doesNotMatch(line + actions, /requestBuild/, 'the old send-a-turn action is gone')
   const card = readFileSync(join(here, '..', 'src', 'components', 'panels', 'cards', 'ConceptCard.tsx'), 'utf8')
   assert.match(card, /actions\s*\.buildConcept\(/)
   assert.doesNotMatch(card, /buildRequestText|sendPrompt/)

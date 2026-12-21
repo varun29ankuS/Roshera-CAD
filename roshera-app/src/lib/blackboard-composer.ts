@@ -188,3 +188,21 @@ export function savePromptHistory(
     // Non-fatal — recall degrades to this session only.
   }
 }
+
+/**
+ * Put words in the message box without sending them (round B3: a row's "Ask
+ * why" and a question's "Ask a question back"). The board's composer listens
+ * for this event, replaces an empty draft or appends to one, and focuses the
+ * box with the cursor at the end.
+ */
+export const COMPOSER_TEXT_EVENT = 'roshera:composer-text'
+
+export function requestComposerText(text: string): void {
+  window.dispatchEvent(new CustomEvent<string>(COMPOSER_TEXT_EVENT, { detail: text }))
+}
+
+/** The draft after `requestComposerText(text)`: the words alone in an empty
+ *  box, after a space in one that already holds a draft. */
+export function withComposerText(draft: string, text: string): string {
+  return draft.trim().length === 0 ? text : `${draft.replace(/\s+$/, '')} ${text}`
+}

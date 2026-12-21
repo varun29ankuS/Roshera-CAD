@@ -1,6 +1,10 @@
 import { useState, type ComponentType } from 'react'
-import { Check, ChevronDown, ChevronRight, ShieldCheck } from '@/components/ui/icons'
-import { MODEL_GLYPHS } from '@/lib/model-glyphs'
+import { ChevronDown, ChevronRight, ShieldCheck } from '@/components/ui/icons'
+import { rowMenu, type MenuAction } from '@/lib/row-menu'
+import { OpIcon } from './StateMark'
+import { RowMenu, menuAt, type RowMenuState } from './RowMenu'
+import { useRowState } from './row-state-context'
+import { rowKey } from '@/lib/blackboard-plan'
 import {
   BrepIcon,
   ConstructionIcon,
@@ -121,37 +125,46 @@ const INVARIANTS: ReadonlyArray<{
 
 /**
  * A sound certificate reads as one quiet line -- the check, the part, its
- * volume and a tick -- with the full table one click away (round B1,
+ * volume -- with the green inspection stamp on its icon (round B3: the ONLY
+ * green on the board) and the full table one click away (round B1,
  * 2026-12-21: "tick or cross, not prose"). An unsound or partial one stays
  * open: those are the ones the engineer must read.
  */
-export function SoundnessCard({ card }: { card: SoundnessCardData }) {
+export function SoundnessCard({ card, source = '' }: { card: SoundnessCardData; source?: string }) {
   const [open, setOpen] = useState(false)
+  const [menu, setMenu] = useState<RowMenuState | null>(null)
+  const { scope } = useRowState(source)
   if (card.sound !== true) return <SoundnessTable card={card} />
   const who = card.part ?? (card.part_id != null ? `part ${card.part_id}` : 'the part')
+  const volume = card.volume != null ? `${fmtNum(card.volume)} mm³` : undefined
+  const model = rowMenu({ kind: 'cert', title: `Check ${who} · sound`, value: volume, hasDetail: true })
+  const run = (id: MenuAction) => {
+    if (id === 'open-check') setOpen(true)
+  }
   return (
-    <div className="my-px">
+    <div
+      className="my-px"
+      data-mark="cert"
+      data-row-key={scope ? rowKey(scope.lineId, source) : undefined}
+      onContextMenu={(e) => setMenu(menuAt(e))}
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label={`Check ${who}: sound. ${open ? 'Hide' : 'Show'} the certificate`}
-        className="cad-focus grid w-full grid-cols-[18px_auto_minmax(0,1fr)_auto_14px_12px] items-center gap-x-1.5 rounded-sm px-1 py-[3px] text-left text-[13px] leading-snug hover:bg-accent/40"
+        aria-label={`Check ${who}: sound, checked and proven. ${open ? 'Hide' : 'Show'} the certificate`}
+        className="cad-focus grid w-full grid-cols-[18px_auto_minmax(0,1fr)_auto_12px] items-center gap-x-1.5 rounded-sm px-1 py-[3px] text-left text-[13px] leading-snug hover:bg-accent/40"
       >
-        <svg width={18} height={18} viewBox="0 0 24 24" aria-hidden="true" dangerouslySetInnerHTML={{ __html: MODEL_GLYPHS['board.check'] }} />
+        <OpIcon op="check" mark="cert" />
         <span className="whitespace-nowrap font-semibold text-foreground">Check</span>
         <span className="min-w-0 truncate text-muted-foreground" title={`${who}: a closed, sound solid`}>{who} · sound</span>
-        <span className="whitespace-nowrap font-mono text-[12px] tabular-nums text-foreground/90">
-          {card.volume != null ? `${fmtNum(card.volume)} mm³` : ''}
-        </span>
-        <span className="flex w-[14px] justify-center text-emerald-600 dark:text-emerald-400">
-          <Check size={14} aria-hidden />
-        </span>
+        <span className="whitespace-nowrap font-mono text-[12px] tabular-nums text-foreground/90">{volume ?? ''}</span>
         <span className="flex w-3 justify-center text-muted-foreground/70">
           {open ? <ChevronDown size={11} aria-hidden /> : <ChevronRight size={11} aria-hidden />}
         </span>
       </button>
       {open && <SoundnessTable card={card} />}
+      {menu && <RowMenu at={menu} header={model.header} items={model.items} onClose={() => setMenu(null)} run={run} />}
     </div>
   )
 }

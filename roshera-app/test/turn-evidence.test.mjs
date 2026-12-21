@@ -164,7 +164,8 @@ test('the board follows the tail only while the reader is at it', () => {
 // header (TurnHeader.tsx), beside the turn's counts -- the approved mockup.
 test('the evidence is computed for the whole notebook and mounted in each turn header', () => {
   const board = src('components/panels/Blackboard.tsx')
-  assert.match(board, /turnsByFirstLine\(lines, streamingLineId\)/)
+  // Round B3: the agent being busy makes the last turn live (its plan's running step).
+  assert.match(board, /turnsByFirstLine\(lines, streamingLineId, isProcessing\)/)
   assert.match(board, /turns=\{turns\}/)
   const section = src('components/panels/BlackboardSection.tsx')
   assert.match(section, /boardItems\(groups, turns\)/)

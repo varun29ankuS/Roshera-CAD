@@ -58,6 +58,12 @@
   --caution: oklch(0.52 0.11 75);
   --caution-border: oklch(0.82 0.08 78);
   --caution-wash: oklch(0.95 0.035 85);
+  /* The Blackboard's REFUSED mark (round B3, Varun 12-21: "brighten the
+     light-theme amber so the no-entry reads as clear amber, not brown").
+     Mark-only, not --caution: --caution is TEXT across the app and must keep
+     4.5:1 on white (5.6:1 now); a filled glyph needs 3:1 (WCAG 1.4.11). This
+     amber is 3.5:1 on the card and 3.2:1 on the refused row's wash. */
+  --mark-refused: oklch(0.64 0.16 60);
 
   --negative-wash: oklch(0.95 0.02 25);
   --negative-border: oklch(0.80 0.08 25);
@@ -140,6 +146,8 @@
   --caution: oklch(0.78 0.12 78);
   --caution-border: oklch(0.44 0.08 78);
   --caution-wash: oklch(0.28 0.05 80);
+  /* Already bright on the dark ground (8.1:1 on the card). */
+  --mark-refused: var(--caution);
 
   --negative-wash: oklch(0.27 0.05 25);
   --negative-border: oklch(0.45 0.10 25);
@@ -215,6 +223,7 @@
   --color-caution: var(--caution);
   --color-caution-border: var(--caution-border);
   --color-caution-wash: var(--caution-wash);
+  --color-mark-refused: var(--mark-refused);
   --color-negative-wash: var(--negative-wash);
   --color-negative-border: var(--negative-border);
   --color-input: var(--input);
@@ -620,4 +629,25 @@
   .chalk-cursor {
     animation: none;
   }
+}
+
+/* ── Blackboard state marks (round B3, 2026-12-21; lib/step-marks.ts) ──────
+   The ongoing mark fills in FOUR FIXED STEPS (empty, a quarter, a half, three
+   quarters), each shown for a quarter of a 2 s cycle: a stepped, mechanical
+   motion, never a smooth spinner. Under reduced motion -- and on a row that is
+   not running now -- it holds the half frame. */
+.mk-anim .mk-still { display: none; }
+.mk-anim .mk-fr { opacity: 0; animation: mk-frame 2s step-end infinite; }
+.mk-anim .mk-fr0 { animation-delay: 0s; }
+.mk-anim .mk-fr1 { animation-delay: -1.5s; }
+.mk-anim .mk-fr2 { animation-delay: -1s; }
+.mk-anim .mk-fr3 { animation-delay: -0.5s; }
+@keyframes mk-frame {
+  0% { opacity: 1; }
+  25% { opacity: 0; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mk-anim .mk-fr { display: none; }
+  .mk-anim .mk-still { display: inline; }
 }

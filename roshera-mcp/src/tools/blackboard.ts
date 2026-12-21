@@ -209,6 +209,61 @@ export function textStepRefusal(text: string): string | null {
   return null;
 }
 
+// ── The plan line: one ```roshera:plan``` fence, checked before it is written ──
+//
+// The agent states its plan as ONE line (Blackboard round B3, 2026-12-21;
+// Varun's decision 5): the steps it will take, each a step row's op, title
+// and value. The board draws them dashed and fills each as the server's step
+// rows arrive; the engineer can reorder, skip or remove a step, which
+// rewrites the line and tells the agent. The plan is a fence in `text` -- no
+// new tool, no new argument, so the resident tool text does not grow -- and a
+// malformed one is refused here, with the app's own rules (roshera-app
+// src/lib/blackboard-cards.ts `planCardSchema`; test/blackboard_plan.test.mjs
+// reads both).
+
+/** The ops a plan step can name: the step ops, plus `ask` (a question). */
+export const PLAN_OPS = [...STEP_OPS, "ask"] as const;
+export const PLAN_MAX_STEPS = 12;
+
+const PLAN_FENCE_RE = /```roshera:plan\n([\s\S]*?)\n?```/g;
+
+/** Why `text`'s plan fence cannot be drawn, or `null` (also when there is none). */
+export function textPlanRefusal(text: string): string | null {
+  const fences = [...text.matchAll(PLAN_FENCE_RE)];
+  if (fences.length > 1) return "one plan per line -- put the whole plan in one roshera:plan fence";
+  if (fences.length === 0) return null;
+  let plan: unknown;
+  try {
+    plan = JSON.parse(fences[0][1]);
+  } catch {
+    return 'a roshera:plan fence must hold JSON: {"steps": [{"op", "title", "value"?}, ...]}';
+  }
+  const steps = (plan as { steps?: unknown })?.steps;
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > PLAN_MAX_STEPS) {
+    return `a plan has 1 to ${PLAN_MAX_STEPS} steps in "steps"`;
+  }
+  for (const [i, raw] of steps.entries()) {
+    const step = raw as { op?: unknown; title?: unknown; value?: unknown; skip?: unknown };
+    if (typeof step?.op !== "string" || !(PLAN_OPS as readonly string[]).includes(step.op)) {
+      return `steps[${i}].op '${String(step?.op)}' is not a plan step; use one of: ${PLAN_OPS.join(", ")}`;
+    }
+    if (typeof step.title !== "string" || step.title.trim().length === 0) {
+      return `steps[${i}].title is empty -- a plan step names what will be done (verb + object)`;
+    }
+    if (step.value !== undefined && (typeof step.value !== "string" || step.value.trim().length === 0)) {
+      return `steps[${i}].value is ONE value as text ('R5'), or left out`;
+    }
+    if (step.skip !== undefined && step.skip !== true) {
+      return `steps[${i}].skip is written by the board when the engineer skips a step; leave it out`;
+    }
+    const n = chars(step.title.trim()) + (typeof step.value === "string" ? 1 + chars(step.value.trim()) : 0);
+    if (n > STEP_TITLE_MAX) {
+      return `steps[${i}]: title and value are ${n} characters; a plan step holds at most ${STEP_TITLE_MAX}`;
+    }
+  }
+  return null;
+}
+
 export function registerBlackboardTools(server: ToolHost) {
   server.tool(
     "blackboard_add_entry",
@@ -239,7 +294,7 @@ export function registerBlackboardTools(server: ToolHost) {
         if (why !== null) return typedErrorResult({ refused: true, reason: why });
         line = buildStepFence(step, text);
       } else if (text !== undefined && text.trim().length > 0) {
-        const why = textStepRefusal(text);
+        const why = textStepRefusal(text) ?? textPlanRefusal(text);
         if (why !== null) return typedErrorResult({ refused: true, reason: why });
         line = text;
       } else {
@@ -267,7 +322,7 @@ export function registerBlackboardTools(server: ToolHost) {
       text: z.string().describe("new markdown + $math$ source"),
     },
     async ({ id, text }) => {
-      const why = textStepRefusal(text);
+      const why = textStepRefusal(text) ?? textPlanRefusal(text);
       if (why !== null) return typedErrorResult({ refused: true, reason: why });
       try {
         const line = (await api(

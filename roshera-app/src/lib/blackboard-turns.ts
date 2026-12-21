@@ -1,9 +1,12 @@
 import type { BlackboardLine } from '../stores/blackboard-store.ts'
 import { isBuildStepLine } from './blackboard-groups.ts'
 import { cardsInText } from './blackboard-line-state.ts'
-import { turnEvidence, type TurnEvidence } from './turn-evidence.ts'
-import type { StepCard } from './blackboard-cards.ts'
+import { isRunLive, turnEvidence, type TurnEvidence } from './turn-evidence.ts'
+import type { PlanCard, StepCard } from './blackboard-cards.ts'
 import type { BlackboardGroup } from './blackboard-groups.ts'
+import { matchPlan, planSourceIn, workRowsOf, type PlanMatch } from './blackboard-plan.ts'
+import { parseCard } from './blackboard-cards.ts'
+import type { StepMark } from './step-marks.ts'
 
 /**
  * TURNS -- one header per piece of work (Blackboard round B1, 2026-12-21)
@@ -43,6 +46,24 @@ export interface TurnSummary {
   fromRows: boolean
 }
 
+/** A turn's plan line and how far its rows have filled it (round B3). */
+export interface TurnPlan {
+  lineId: string
+  /** The plan fence's body, exactly as drawn (edits rewrite only this fence). */
+  source: string
+  card: PlanCard
+  match: PlanMatch
+}
+
+/** What a drawn row shows (round B3): its mark, and the row that replaced it. */
+export interface RowState {
+  mark: StepMark
+  /** A replaced row: the value (or title) of the row that replaced it. */
+  replacedBy?: string
+  /** The replacing row's key, for "Go to the row that replaced it". */
+  replacedByKey?: string
+}
+
 export interface TurnView {
   /** Line ids in board order. */
   lineIds: string[]
@@ -53,6 +74,20 @@ export interface TurnView {
    *  part, since the viewport holds the part as it is NOW -- an older turn's
    *  card would show today's shape beside that turn's numbers. */
   latest: boolean
+  /** The turn is still running (its line is streaming, or the agent is busy
+   *  and this is the last turn): the ongoing mark moves only then. */
+  live: boolean
+  /** The turn's plan (its last plan line), or null: no plan, no to-do. */
+  plan: TurnPlan | null
+  /** Earlier plan lines of this turn, superseded by `plan`. */
+  supersededPlans: Set<string>
+  /** Every row of work in the turn, by row key (`rowKey`), with its mark. */
+  rows: Map<string, RowState>
+  /** Rows drawn in the plan's slots, so not again where they were written. */
+  drawnInPlan: Set<string>
+  /** The turn's own lines, in board order (a plan slot draws its row inside
+   *  the row's own line, which may sit in another checkpoint section). */
+  run: BlackboardLine[]
 }
 
 export function summarizeTurn(run: readonly BlackboardLine[], evidence: TurnEvidence): TurnSummary {
@@ -95,26 +130,57 @@ export function summarizeTurn(run: readonly BlackboardLine[], evidence: TurnEvid
 /** Whether a turn has anything a header would say: prose-only turns get none. */
 export function turnHasHeader(t: TurnView): boolean {
   const s = t.summary
-  return s.steps > 0 || s.questions > 0 || s.refused > 0 || t.evidence.marks.length > 0
+  return t.plan !== null || s.steps > 0 || s.questions > 0 || s.refused > 0 || t.evidence.marks.length > 0
+}
+
+/** The turn's plan, rows and marks (round B3). No plan: every row keeps the
+ *  mark of its own status, nothing is hidden and nothing is inferred. */
+function planView(run: readonly BlackboardLine[], live: boolean): Pick<TurnView, 'plan' | 'supersededPlans' | 'rows' | 'drawnInPlan'> {
+  const plans = run.filter((l) => planSourceIn(l.text) !== null)
+  const last = plans.length > 0 ? plans[plans.length - 1] : null
+  const rows = new Map<string, RowState>()
+  for (const r of workRowsOf(run)) rows.set(r.key, { mark: r.mark })
+  const supersededPlans = new Set(plans.slice(0, -1).map((l) => l.id))
+  let plan: TurnPlan | null = null
+  if (last) {
+    const source = planSourceIn(last.text) as string
+    const parsed = parseCard('plan', source)
+    if (parsed.ok && parsed.card.kind === 'plan') {
+      const lastAgent = [...run].reverse().find((l) => l.author === 'agent')
+      const cancelled = lastAgent?.turnStatus === 'cancelled'
+      const match = matchPlan(parsed.card.card, workRowsOf(run, last.id), { live, cancelled })
+      plan = { lineId: last.id, source, card: parsed.card.card, match }
+      for (const [oldKey, by] of match.replacedBy) {
+        rows.set(oldKey, { mark: 'replaced', replacedBy: by.value ?? by.title, replacedByKey: by.key })
+      }
+    }
+  }
+  return { plan, supersededPlans, rows, drawnInPlan: new Set(plan ? plan.match.inSlot.keys() : []) }
 }
 
 /** Every turn on the board, keyed by its first line (where the header goes). */
 export function turnsByFirstLine(
   lines: readonly BlackboardLine[],
   streamingLineId: string | null = null,
+  /** The agent is busy (the store's `isProcessing`): the last turn is live. */
+  processing = false,
 ): Map<string, TurnView> {
   const byId = new Map(lines.map((l) => [l.id, l]))
-  const all = turnEvidence(lines, streamingLineId)
+  const all = turnEvidence(lines, streamingLineId, processing)
   const out = new Map<string, TurnView>()
   all.forEach((evidence) => {
     const run = evidence.lineIds.map((id) => byId.get(id)).filter((l): l is BlackboardLine => l !== undefined)
     if (run.length === 0) return
+    const live = isRunLive(run, lines, streamingLineId, processing)
     const view: TurnView = {
       lineIds: evidence.lineIds,
       firstLineId: run[0].id,
       summary: summarizeTurn(run, evidence),
       evidence,
       latest: false,
+      live,
+      ...planView(run, live),
+      run,
     }
     out.set(run[0].id, view)
   })
@@ -125,10 +191,18 @@ export function turnsByFirstLine(
   return out
 }
 
-/** The header's words: "6 steps · 1 refused · 1 question · 38 s". */
-export function turnHeadline(s: TurnSummary): { text: string; tone: 'plain' | 'warn' | 'fail' | 'ask' }[] {
+/** The header's words: "6 steps · 1 refused · 1 question · 38 s". With a
+ *  plan (round B3) the count is the plan's: "3 of 6", and before any row has
+ *  arrived, "plan, 6 steps". */
+export function turnHeadline(s: TurnSummary, plan: TurnPlan | null = null): { text: string; tone: 'plain' | 'warn' | 'fail' | 'ask' }[] {
   const out: { text: string; tone: 'plain' | 'warn' | 'fail' | 'ask' }[] = []
-  if (s.steps > 0) out.push({ text: `${s.steps} ${s.steps === 1 ? 'step' : 'steps'}`, tone: 'plain' })
+  if (plan) {
+    const m = plan.match
+    out.push({ text: `${m.done} of ${m.total}`, tone: 'plain' })
+    if (m.inSlot.size === 0) out.push({ text: `plan, ${m.slots.length} ${m.slots.length === 1 ? 'step' : 'steps'}`, tone: 'plain' })
+    const skipped = m.slots.length - m.total
+    if (skipped > 0) out.push({ text: `${skipped} skipped`, tone: 'plain' })
+  } else if (s.steps > 0) out.push({ text: `${s.steps} ${s.steps === 1 ? 'step' : 'steps'}`, tone: 'plain' })
   if (s.failed > 0) out.push({ text: `${s.failed} failed`, tone: 'fail' })
   if (s.refused > 0) out.push({ text: `${s.refused} refused`, tone: 'warn' })
   if (s.questions > 0) out.push({ text: `${s.questions} ${s.questions === 1 ? 'question' : 'questions'}`, tone: 'ask' })

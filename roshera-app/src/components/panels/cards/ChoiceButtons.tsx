@@ -1,7 +1,5 @@
-import {
-  Check,
-} from '@/components/ui/icons'
 import { cn } from '@/lib/utils'
+import { StateMark } from './StateMark'
 
 /**
  * SHARED CHOICE BUTTON LIST
@@ -57,7 +55,8 @@ export function ChoiceButtons({
             className={cn(
               'flex flex-col items-start gap-0.5 rounded-md border px-2.5 py-1.5 text-left text-[11px] leading-snug transition-colors',
               'disabled:cursor-not-allowed disabled:hover:border-border/40 disabled:hover:bg-transparent',
-              chosen && 'border-emerald-500/60 bg-emerald-500/10 text-foreground',
+              // The chosen answer in ink, not green: green is a proven check (round B3).
+              chosen && 'border-foreground/50 bg-foreground/[0.05] text-foreground',
               !chosen && !clickable && 'border-border/40 text-muted-foreground/50 opacity-60',
               !chosen &&
                 clickable &&
@@ -65,7 +64,7 @@ export function ChoiceButtons({
             )}
           >
             <span className="flex items-center gap-1.5 font-medium">
-              {chosen && <Check size={11} className="shrink-0 text-emerald-600 dark:text-emerald-400" />}
+              {chosen && <StateMark mark="done" size={11} label={false} />}
               {/* Wraps: at the docked width a cut label could not be read (B0 defect 3). */}
               <span className="min-w-0 break-words">{opt.label}</span>
             </span>

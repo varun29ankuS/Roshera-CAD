@@ -1,4 +1,6 @@
-import { Check, CircleSlash, ShieldCheck, X } from '@/components/ui/icons'
+import { ShieldCheck } from '@/components/ui/icons'
+import { StateMark } from './cards/StateMark'
+import type { StepMark } from '@/lib/step-marks'
 import { cn } from '@/lib/utils'
 import type { LineVerdict } from '@/lib/blackboard-line-state'
 import type { EvidenceMark, TurnEvidence } from '@/lib/turn-evidence'
@@ -37,11 +39,16 @@ const MARK: Record<LineVerdict, string> = {
   inconclusive: 'text-caution',
 }
 
-function MarkGlyph({ verdict }: { verdict: LineVerdict }) {
-  if (verdict === 'pass') return <Check size={11} className="shrink-0" aria-hidden />
-  if (verdict === 'fail') return <X size={11} className="shrink-0" aria-hidden />
-  return <CircleSlash size={11} className="shrink-0" aria-hidden />
+/** The turn's evidence in the board's state marks (round B3): a certificate
+ *  is the green stamp, a proven failure the red cross, a refusal the amber
+ *  no-entry, anything else undecided the blue eye ("have a look"). */
+function markOf(mark: EvidenceMark): StepMark {
+  if (mark.verdict === 'pass') return 'cert'
+  if (mark.verdict === 'fail') return 'failed'
+  return mark.source === 'refusal' || mark.source === 'server-refusal' ? 'refused' : 'unsure'
 }
+
+const UNDECIDED_TONE = 'text-sky-700 dark:text-sky-300'
 
 const VERDICT_WORD: Record<LineVerdict, string> = {
   pass: 'certified',
@@ -68,11 +75,11 @@ function Mark({ mark }: { mark: EvidenceMark }) {
       onClick={() => revealLine(mark.lineId)}
       className={cn(
         'cad-focus inline-flex items-center gap-1 rounded px-1 py-[1px] leading-none hover:bg-accent',
-        MARK[mark.verdict],
+        mark.verdict === 'inconclusive' && markOf(mark) === 'unsure' ? UNDECIDED_TONE : MARK[mark.verdict],
       )}
       title={mark.source === 'uncertified' ? 'Geometry was built this turn, but no soundness certificate reached the board. Show the last build step.' : 'Show this evidence'}
     >
-      <MarkGlyph verdict={mark.verdict} />
+      <StateMark mark={markOf(mark)} size={11} heavy label={false} />
       {mark.word}
     </button>
   )
@@ -87,7 +94,12 @@ export function TurnEvidenceStrip({ evidence }: { evidence: TurnEvidence }) {
     <span
       role="group"
       aria-label={`Check for this turn, ${VERDICT_WORD[evidence.verdict]}: ${summary}`}
-      className={cn('inline-flex flex-wrap items-center gap-x-0.5 gap-y-1 border-l-2 pl-1.5 text-[11px]', RULE[evidence.verdict])}
+      className={cn(
+        'inline-flex flex-wrap items-center gap-x-0.5 gap-y-1 border-l-2 pl-1.5 text-[11px]',
+        // The rule takes the colour of the marks it heads: amber only when a
+        // refusal is among them, blue when the undecided ones ask for a look.
+        evidence.verdict === 'inconclusive' && !evidence.marks.some((m) => markOf(m) === 'refused') ? 'border-l-sky-500/70' : RULE[evidence.verdict],
+      )}
     >
       <ShieldCheck size={11} className="mr-0.5 shrink-0 text-muted-foreground" aria-hidden />
       {evidence.marks.map((m, i) => (

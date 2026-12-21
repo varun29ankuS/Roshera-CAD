@@ -1,7 +1,6 @@
-import { useState } from 'react'
+import { useContext, useState } from 'react'
 import {
   ArrowRight,
-  Ban,
   ChevronDown,
   ChevronRight,
   CircleSlash,
@@ -11,6 +10,13 @@ import {
 import type { RefusalCard as RefusalCardData } from '@/lib/blackboard-cards'
 import { Chip } from './card-chrome'
 import { CardText } from './CardText'
+import { CardActionsContext } from './card-actions-context'
+import { StateMark } from './StateMark'
+import { RowMenu, menuAt, type RowMenuState } from './RowMenu'
+import { needs } from './StepCard'
+import { dismissRow, useDismissed, useRowState } from './row-state-context'
+import { retryValue, rowMenu, type MenuAction } from '@/lib/row-menu'
+import { rowKey } from '@/lib/blackboard-plan'
 
 /**
  * TYPED REFUSAL CARD
@@ -37,9 +43,31 @@ export function RefusalCard({ card }: { card: RefusalCardData }) {
   // as the kernel wrote it -- with the code, retry, hint and next steps
   // behind its arrow. The reason is never shortened; it wraps.
   const [open, setOpen] = useState(false)
+  const [menu, setMenu] = useState<RowMenuState | null>(null)
+  const actions = useContext(CardActionsContext)
+  // Its fence body, for "Dismiss" (this screen only; the record stays).
+  const source = JSON.stringify(card)
+  const { scope } = useRowState(source)
+  const key = scope ? rowKey(scope.lineId, source) : null
+  const dismissed = useDismissed(key)
   const more = card.error_code !== undefined || card.retryable !== undefined || card.hint !== undefined || (card.options?.length ?? 0) > 0
+  if (dismissed) return null
+  const what = card.subject ?? 'the refused request'
+  const retry = retryValue(`${card.reason}\n${card.hint ?? ''}`)
+  const model = rowMenu({ kind: 'refused', title: `Refused ${what}`, hasDetail: more, retry })
+  const items = model.items.map((it) => (it.enabled && !needs(it.id, actions) ? { ...it, enabled: false, why: 'Not available on this board.' } : it))
+  const run = (id: MenuAction) => {
+    if (id === 'retry') actions?.askAgent?.(retry ? `Retry ${what} at ${retry}.` : `Retry ${what}.`)
+    else if (id === 'open-detail') setOpen(true)
+    else if (id === 'dismiss' && key) dismissRow(key)
+  }
   return (
-    <div className="my-1 rounded-[4px] border-l-[3px] border-l-caution-border bg-caution-wash/60 px-1.5 py-1" data-refusal>
+    <div
+      className="my-1 rounded-[4px] border-l-[3px] border-l-caution-border bg-caution-wash/60 px-1.5 py-1"
+      data-refusal
+      data-mark="refused"
+      onContextMenu={(e) => setMenu(menuAt(e))}
+    >
       <button
         type="button"
         disabled={!more}
@@ -47,7 +75,7 @@ export function RefusalCard({ card }: { card: RefusalCardData }) {
         aria-expanded={more ? open : undefined}
         className="cad-focus flex w-full items-start gap-1.5 rounded-sm text-left enabled:hover:bg-accent/30"
       >
-        <Ban size={14} className="mt-[2px] shrink-0 text-caution" aria-hidden />
+        <StateMark mark="refused" size={14} className="mt-[2px]" label={false} />
         <span className="min-w-0 flex-1 text-[13px] leading-snug">
           <span className="font-semibold text-foreground">Refused</span>
           {card.subject && <span className="text-muted-foreground"> · {card.subject}</span>}
@@ -103,6 +131,7 @@ export function RefusalCard({ card }: { card: RefusalCardData }) {
           )}
         </div>
       )}
+      {menu && <RowMenu at={menu} header={model.header} items={items} onClose={() => setMenu(null)} run={run} />}
     </div>
   )
 }

@@ -192,6 +192,18 @@ number), "status"}; the row is refused if title and value pass 48 characters, an
 op is refused with the list. Your own words are one or two sentences per entry; a
 derivation goes after a blank line, where the board folds it behind "show working".
 
+State a plan of more than two operations as ONE line before you start: a sentence, then
+```roshera:plan
+{"steps": [{"op": "box", "title": "Plate block", "value": "120 × 80 × 16"},
+           {"op": "fillet", "title": "Fillet 4 corners", "value": "R5"},
+           {"op": "check", "title": "Check closed solid"}, {"op": "ask", "title": "Ask clearance class"}]}
+```
+Each step is a row to come: a step op (or `ask` for a question to the engineer), a title and
+ONE value, 48 characters at most, 12 steps at most. The board draws the steps dashed and
+fills each as its operation's row arrives, matched by op and value -- so give each step the
+value you will use. Never write a row for a plan step yourself. The engineer may reorder,
+skip or remove steps; you are then told "Plan change: ..." -- follow the edited plan line.
+
 Forward verdicts verbatim; never retype or paraphrase one. When a tool hands you a
 certificate, a DFM result, a merge view or a typed refusal (one from a tool that is not an
 operation; an operation's refusal is already its row), put its payload EXACTLY as returned
@@ -206,7 +218,7 @@ Kinds: `soundness`, `dfm`, `fcf`, `merge`, `refusal` (JSON, verbatim), `part`, `
 for you by ask_choice -- post it verbatim, below), `concept` (JSON you compose from the
 concepts playbook, below), `step` (one row of work; the tools write one per operation, and
 blackboard_add_entry's `step` argument builds one for work no tool logs -- never hand-write
-it, above).
+it, above), `plan` (your plan as one line, above).
 
 Summary cards copy numbers from tool results -- never compute, round or invent one -- and
 leave out any field you do not have:

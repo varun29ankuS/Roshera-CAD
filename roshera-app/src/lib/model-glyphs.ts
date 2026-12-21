@@ -152,10 +152,12 @@ export function litCube(lit: 'top' | 'front' | 'right' | 'corner' | 'edge' | 've
 /** The model glyphs, by command id. */
 export const MODEL_GLYPHS = {
   // ── Sketch ────────────────────────────────────────────────────────────
+  // A sketch plane in the part's blue, the drawn profile in amber (round B3,
+  // 2026-12-21: no green -- green is the certified stamp's alone).
   'sketch.new':
-    poly([[0, 0, 2], [14, 0, 2], [14, 14, 2], [0, 14, 2]], 'rgba(32,163,90,0.14)', '#1a8a4c') +
-    disc(7, 7, 2, 3.6, 'none', '#1a8a4c', 'stroke-width="1.4"') +
-    seg([3, 3, 2], [11, 3, 2], '#1a8a4c', 1.4),
+    poly([[0, 0, 2], [14, 0, 2], [14, 14, 2], [0, 14, 2]], 'rgba(47,143,224,0.14)', BLUE.edge) +
+    disc(7, 7, 2, 3.6, 'none', AMBER.right, 'stroke-width="1.6"') +
+    seg([3, 3, 2], [11, 3, 2], AMBER.right, 1.6),
 
   // ── Create ────────────────────────────────────────────────────────────
   'model.extrude':
@@ -288,12 +290,17 @@ export const MODEL_GLYPHS = {
   // ── The Blackboard's step rows (2026-12-21): the two operations a row can
   // name that no ribbon tool draws -- checking the part (its certificate)
   // and a GD&T datum. Same language: the part in blue, the act in amber.
+  // The check is an inspection glass over the part (round B3: no tick -- the
+  // tick is the green certified stamp's alone, drawn as the row's badge).
   'board.check': (() => {
     const [cx, cy] = P([12, 0, 4])
+    const lx = cx - 0.6
+    const ly = cy - 2.2
     return (
       box([0.5, 2.5, 0.5], 10, 9, 8) +
-      `<circle cx="${f(cx - 1)}" cy="${f(cy - 2)}" r="5.6" fill="${AMBER.top}" stroke="${AMBER.edge}" stroke-width="0.8"/>` +
-      `<path d="M${f(cx - 3.6)},${f(cy - 2)} l2,2.2 l3.8,-4.4" fill="none" stroke="${AMBER.edge}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`
+      `<line x1="${f(lx + 3.3)}" y1="${f(ly + 3.3)}" x2="${f(lx + 6.6)}" y2="${f(ly + 6.6)}" stroke="${AMBER.edge}" stroke-width="2.6" stroke-linecap="round"/>` +
+      `<circle cx="${f(lx)}" cy="${f(ly)}" r="4.5" fill="${AMBER.top}" fill-opacity="0.7" stroke="${AMBER.right}" stroke-width="1.8"/>` +
+      `<path d="M${f(lx - 2.4)},${f(ly - 0.6)} A2.6,2.6 0 0 1 ${f(lx - 0.6)},${f(ly - 2.4)}" fill="none" stroke="#fff" stroke-width="1" stroke-linecap="round"/>`
     )
   })(),
   'board.datum': (() => {

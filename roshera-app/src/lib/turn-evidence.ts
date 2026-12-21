@@ -96,6 +96,9 @@ function markWord(card: BlackboardCard, verdict: LineVerdict): string {
     case 'step':
       // cardVerdict is null for a step: a row of the work log is not evidence.
       return 'step'
+    case 'plan':
+      // cardVerdict is null for a plan: intent, not evidence.
+      return 'plan'
   }
 }
 
@@ -137,6 +140,20 @@ function evidenceForRun(run: BlackboardLine[], inFlight: boolean): TurnEvidence 
   }
 }
 
+/** Whether a turn (a run of lines) is still running: it holds the line still
+ *  streaming, or the agent is busy and it holds the board's LAST line (a
+ *  finished turn followed by a new message is not made live again). */
+export function isRunLive(
+  run: readonly BlackboardLine[],
+  lines: readonly BlackboardLine[],
+  streamingLineId: string | null,
+  processing: boolean,
+): boolean {
+  if (streamingLineId !== null && run.some((l) => l.id === streamingLineId)) return true
+  const last = lines[lines.length - 1]
+  return processing && last !== undefined && run.some((l) => l.id === last.id)
+}
+
 /** Every turn on the board, in order — one per maximal run of non-user
  *  lines. User lines are never part of a turn and are never read for
  *  evidence: a person typing a fence or "Server refused:" is content.
@@ -145,12 +162,16 @@ function evidenceForRun(run: BlackboardLine[], inFlight: boolean): TurnEvidence 
 export function turnEvidence(
   lines: readonly BlackboardLine[],
   streamingLineId: string | null = null,
+  /** The agent is busy (the store's `isProcessing`, round B3): the turn that
+   *  holds the board's last line is still running even when no text streams
+   *  -- the server writes its rows while the agent says nothing. */
+  processing = false,
 ): TurnEvidence[] {
   const turns: TurnEvidence[] = []
   let run: BlackboardLine[] = []
   const flush = () => {
     if (run.length === 0) return
-    turns.push(evidenceForRun(run, streamingLineId !== null && run.some((l) => l.id === streamingLineId)))
+    turns.push(evidenceForRun(run, isRunLive(run, lines, streamingLineId, processing)))
     run = []
   }
   for (const line of lines) {

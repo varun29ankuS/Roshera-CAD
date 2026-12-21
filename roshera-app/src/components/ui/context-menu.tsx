@@ -24,6 +24,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '@/lib/utils'
+import { menuHiddenStyle, showMenuAndFocus } from '@/lib/menu-show'
 
 export function ContextMenu({
   x,
@@ -40,7 +41,7 @@ export function ContextMenu({
 }) {
   const ref = useRef<HTMLDivElement>(null)
 
-  // Edge-aware positioning — render hidden at the raw coordinates,
+  // Edge-aware positioning — render transparent at the raw coordinates,
   // measure, then flip inward if the menu would clip. Positioning is a
   // direct DOM mutation (before paint) rather than state: the DOM is the
   // external system being synchronised, and there is nothing for React
@@ -48,27 +49,9 @@ export function ContextMenu({
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
-    const rect = el.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const margin = 8
-    let nx = x
-    let ny = y
-    if (nx + rect.width > vw - margin) nx = Math.max(margin, x - rect.width)
-    if (ny + rect.height > vh - margin) ny = Math.max(margin, y - rect.height)
-    el.style.left = `${nx}px`
-    el.style.top = `${ny}px`
-    el.style.visibility = 'visible'
-  }, [x, y])
-
-  // Focus the first enabled item once positioned (effects run after the
-  // layout effect above), so the menu is keyboard-operable immediately
-  // after a right-click.
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    const first = el.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
-    first?.focus()
+    // Shown with its first enabled item focused, so the keyboard works at
+    // once (lib/menu-show.ts: why opacity, never visibility).
+    showMenuAndFocus(el, x, y, window.innerWidth, window.innerHeight)
   }, [x, y])
 
   useEffect(() => {
@@ -125,7 +108,7 @@ export function ContextMenu({
       aria-label={ariaLabel}
       onKeyDown={handleKeyDown}
       className="cad-panel-floating fixed z-[1000] min-w-[170px] select-none rounded-md py-1 text-[12px]"
-      style={{ left: x, top: y, visibility: 'hidden' }}
+      style={menuHiddenStyle(x, y)}
     >
       {children}
     </div>,
@@ -139,6 +122,7 @@ export function ContextMenuItem({
   danger,
   disabled,
   title,
+  shortcut,
 }: {
   children: React.ReactNode
   onClick: () => void
@@ -147,6 +131,9 @@ export function ContextMenuItem({
   disabled?: boolean
   /** Hover/focus explanation; use it to say WHY an item is disabled. */
   title?: string
+  /** The key that runs this item while the menu is open, shown at the right.
+   *  Show one ONLY where the menu's owner really binds it. */
+  shortcut?: string
 }) {
   return (
     <button
@@ -165,6 +152,11 @@ export function ContextMenuItem({
       )}
     >
       {children}
+      {shortcut && (
+        <kbd className="ml-auto pl-4 font-mono text-[11px] leading-4 text-muted-foreground">
+          <span className="rounded border border-border/60 px-1">{shortcut}</span>
+        </kbd>
+      )}
     </button>
   )
 }
