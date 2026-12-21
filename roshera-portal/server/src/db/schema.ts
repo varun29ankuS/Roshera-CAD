@@ -42,13 +42,14 @@ export type JobVendorStatus = (typeof JOB_VENDOR_STATUSES)[number];
 export const QUOTE_STATUSES = ['submitted', 'withdrawn', 'accepted', 'rejected'] as const;
 export type QuoteStatus = (typeof QUOTE_STATUSES)[number];
 
-export const TOKEN_PURPOSES = ['verify_email', 'reset_password'] as const;
+export const TOKEN_PURPOSES = ['verify_email', 'reset_password', 'invite'] as const;
 export type TokenPurpose = (typeof TOKEN_PURPOSES)[number];
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
   /** Stored lower-cased and trimmed. */
   email: text('email').notNull().unique(),
+  /** Empty for a person who was invited and has not set a password yet: nobody can sign in as them. */
   passwordHash: text('password_hash').notNull(),
   emailVerifiedAt: integer('email_verified_at'),
   createdAt: integer('created_at').notNull(),
@@ -65,6 +66,8 @@ export const profiles = sqliteTable(
     fullName: text('full_name').notNull(),
     company: text('company').notNull(),
     phone: text('phone').notNull(),
+    /** The admin who added this person (they joined from an invitation), or null for a self sign-up. */
+    invitedBy: text('invited_by'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
   },
@@ -129,6 +132,11 @@ export const jobs = sqliteTable(
     notes: text('notes').notNull(),
     status: text('status', { enum: JOB_STATUSES }).notNull(),
     awardedVendorId: text('awarded_vendor_id').references(() => profiles.id),
+    /**
+     * Who created the job: the client, or the admin who posted it in the client's name. Null only
+     * for rows from before this column, which migration 0002 fills with the client.
+     */
+    createdBy: text('created_by'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
   },

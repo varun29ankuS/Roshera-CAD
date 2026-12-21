@@ -4,9 +4,11 @@ import { approvedActor, requireApproved, requireSignedIn } from '../authz.js';
 import type { AppEnv, Deps } from '../context.js';
 import { AppError } from '../lib/errors.js';
 import {
+  acceptInvite,
   accountView,
   changePassword,
   forgotPassword,
+  inviteInfo,
   login,
   logout,
   resendVerification,
@@ -88,6 +90,22 @@ export function authRoutes(deps: Deps): Hono<AppEnv> {
   });
 
   /** The signed-in account, whatever its status: pending and suspended users see their state. */
+  /** Who an invitation link is for (the link is not spent). */
+  r.post('/auth/invite', async (c) => {
+    const { token } = parseBody(tokenSchema, await jsonBody(c));
+    return c.json(inviteInfo(deps, token));
+  });
+
+  /** Set the first password from an invitation link, and sign in (replacing whoever was signed in here). */
+  r.post('/auth/accept-invite', async (c) => {
+    const { token, password } = parseBody(resetSchema, await jsonBody(c));
+    const previous = c.get('sessionToken');
+    const session = await acceptInvite(deps, token, password);
+    if (previous !== null) logout(deps, previous);
+    setSessionCookie(c, deps, session.token, session.expiresAt);
+    return c.json({ ok: true });
+  });
+
   r.get('/me', requireSignedIn, (c) => {
     const actor = c.get('actor');
     if (actor === null) throw new AppError(401, 'not_signed_in', 'Sign in first.');

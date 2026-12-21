@@ -154,5 +154,7 @@ function notifyRecipient(deps: Deps, access: ThreadAccess, sentAt: number): void
     .get();
   if (recipient === undefined || recipient.status !== 'approved') return;
   deps.db.insert(emailLog).values({ jobId, vendorId: access.vendorId, recipientId, sentAt }).run();
-  deps.mailer.send(mails.newMessage(recipient.email, access.job.job.title, jobLink(deps, jobId)));
+  // The client has one conversation per shop, so the client's link opens this one; a shop has one.
+  const link = recipientId === clientId ? jobLink(deps, jobId, access.vendorId) : jobLink(deps, jobId);
+  deps.mailer.send(mails.newMessage(recipient.email, access.job.job.title, link));
 }

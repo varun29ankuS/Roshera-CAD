@@ -64,7 +64,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (dropped) emit({ kind: 'resync' });
       dropped = false;
     });
-    for (const kind of ['message', 'quote', 'job', 'account'] as const) {
+    for (const kind of ['message', 'quote', 'job', 'account', 'accounts'] as const) {
       source.addEventListener(kind, (e) => {
         try {
           emit(JSON.parse((e as MessageEvent<string>).data) as PortalEvent);
@@ -127,7 +127,7 @@ export function useLiveRefresh(jobId: string | null, load: () => void): void {
     () =>
       subscribe((e) => {
         if (e.kind === 'resync') loadRef.current();
-        else if (e.kind !== 'account' && (jobId === null || e.jobId === jobId)) loadRef.current();
+        else if ('jobId' in e && (jobId === null || e.jobId === jobId)) loadRef.current();
       }),
     [subscribe, jobId],
   );

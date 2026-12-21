@@ -48,6 +48,10 @@ export interface Account {
   company: string;
   phone: string;
   createdAt: string;
+  /** Added by an admin rather than signed up. */
+  invited: boolean;
+  /** Has set a password; an invited person who has not is "invited, not joined yet". */
+  joined: boolean;
   vendor: VendorDetails | null;
 }
 
@@ -62,6 +66,8 @@ export interface UserListItem {
   phone: string;
   city: string | null;
   createdAt: string;
+  invited: boolean;
+  joined: boolean;
 }
 
 export interface DirectoryVendor {
@@ -119,7 +125,7 @@ export interface JobVendorView {
 
 export interface OwnerJobView {
   access: 'client' | 'admin';
-  job: JobCore & { awardedVendorId: string | null };
+  job: JobCore & { awardedVendorId: string | null; postedByRoshera: boolean };
   client: { id: string; fullName: string; company: string };
   files: FileView[];
   vendors: JobVendorView[];
@@ -144,10 +150,18 @@ export interface OwnerJobListItem {
   access: 'client' | 'admin';
   id: string;
   title: string;
+  material: string;
+  quantity: number;
   status: JobStatus;
   neededBy: string | null;
+  /** When the job was created. */
+  createdAt: string;
   updatedAt: string;
+  /** The latest change this person can see on the job; the rail is ordered by it. */
+  lastActivityAt: string;
   clientCompany: string;
+  /** An admin posted it in the client's name. */
+  postedByRoshera: boolean;
   vendorCount: number;
   quoteCount: number;
   unread: number;
@@ -157,9 +171,15 @@ export interface VendorJobListItem {
   access: 'vendor';
   id: string;
   title: string;
+  material: string;
+  quantity: number;
   status: JobStatus;
   neededBy: string | null;
+  /** When the job was sent to this shop. */
+  createdAt: string;
   updatedAt: string;
+  /** The latest change this person can see on the job; the rail is ordered by it. */
+  lastActivityAt: string;
   clientCompany: string;
   myStatus: JobVendorStatus;
   unread: number;
@@ -182,4 +202,41 @@ export type PortalEvent =
   | { kind: 'message'; jobId: string; vendorId: string }
   | { kind: 'quote'; jobId: string; vendorId: string }
   | { kind: 'job'; jobId: string }
-  | { kind: 'account' };
+  /** Our own account changed (approved, suspended). */
+  | { kind: 'account' }
+  /** The account list changed: admins only. */
+  | { kind: 'accounts' };
+
+/** Who an invitation link is for. */
+export interface InviteInfo {
+  email: string;
+  fullName: string;
+  company: string;
+  role: Role;
+}
+
+export interface PeopleCount {
+  joined: number;
+  invited: number;
+  waiting: number;
+}
+
+export type ActivityItem =
+  | { kind: 'signup' | 'invited' | 'joined'; at: string; accountId: string; role: 'client' | 'vendor'; company: string }
+  | { kind: 'job_posted'; at: string; jobId: string; title: string; clientCompany: string; byRoshera: boolean }
+  | { kind: 'job_sent'; at: string; jobId: string; title: string; clientCompany: string; shops: number }
+  | { kind: 'quote'; at: string; jobId: string; title: string; vendorId: string; vendorCompany: string }
+  | { kind: 'award'; at: string; jobId: string; title: string; vendorId: string; vendorCompany: string };
+
+/** The admin's home: the experiment's figures, from the server's rows. */
+export interface AdminOverview {
+  shops: PeopleCount;
+  clients: PeopleCount;
+  jobs: { total: number; byStatus: Record<JobStatus, number>; sent: number; awarded: number };
+  /** One per shop per job; a revised quote is not counted again. */
+  quotesLast7Days: number;
+  medianHoursToFirstQuote: number | null;
+  jobsWithAQuote: number;
+  activity: ActivityItem[];
+  signupLinks: { vendor: string; client: string };
+}

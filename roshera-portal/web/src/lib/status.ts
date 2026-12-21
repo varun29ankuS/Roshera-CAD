@@ -33,13 +33,6 @@ export const QUOTE_STATUS: Record<QuoteStatus, { label: string; tone: Tone }> = 
 
 export type VendorGroup = 'new' | 'quoted' | 'awarded' | 'past';
 
-export const VENDOR_GROUPS: Array<{ key: VendorGroup; title: string }> = [
-  { key: 'new', title: 'New: waiting for your quote' },
-  { key: 'quoted', title: 'Quoted' },
-  { key: 'awarded', title: 'Awarded to you' },
-  { key: 'past', title: 'Declined, not selected or closed' },
-];
-
 /** Where a job sits on a vendor's dashboard. */
 export function vendorGroup(item: Pick<VendorJobListItem, 'status' | 'myStatus'>): VendorGroup {
   if (item.myStatus === 'awarded') return 'awarded';

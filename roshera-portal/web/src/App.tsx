@@ -1,18 +1,15 @@
 import type { ReactNode } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router';
-import { AppLayout, AuthLayout } from './components/Layout';
+import { AuthLayout } from './components/Layout';
 import { Loading, Notice } from './components/ui';
-import { AdminAccounts, AdminJobs, AdminUser } from './pages/admin';
-import { ForgotPassword, ResetPassword, SignIn, SignUp, VerifyEmail, Waiting } from './pages/auth';
-import { ClientDashboard, VendorDashboard } from './pages/dashboards';
-import { JobPage } from './pages/JobPage';
-import { NewJob } from './pages/NewJob';
-import { Settings } from './pages/Settings';
+import { isFrontDoor, legacyTarget, safeNext } from './lib/workspace';
+import { AcceptInvite, ForgotPassword, ResetPassword, SignIn, SignUp, VerifyEmail, Waiting } from './pages/auth';
+import { Welcome } from './pages/Welcome';
 import { SessionProvider, useSession } from './session';
-import type { Role } from './types';
+import { Workspace } from './workspace/Workspace';
 
-/** Screens for approved accounts; everyone else is sent to sign in or to the waiting screen. */
-function Gate({ roles, children }: { roles?: Role[]; children: ReactNode }) {
+/** The workspace is for approved accounts; everyone else is sent to sign in or to the waiting screen. */
+function Gate({ children }: { children: ReactNode }) {
   const { state, refresh } = useSession();
   const location = useLocation();
   if (state.kind === 'loading') return <Loading what="your account" />;
@@ -27,32 +24,33 @@ function Gate({ roles, children }: { roles?: Role[]; children: ReactNode }) {
     );
   }
   if (state.kind === 'signed_out') {
+    // The bare address is the portal's front door; a link into the workspace goes to sign-in first.
+    if (isFrontDoor(location.pathname, location.search)) return <Welcome />;
     return <Navigate to={`/signin?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
   }
   if (state.account.status !== 'approved') return <Waiting />;
-  if (roles !== undefined && !roles.includes(state.account.role)) return <Navigate to="/" replace />;
-  return <AppLayout>{children}</AppLayout>;
-}
-
-/** Sign-in and sign-up are for signed-out visitors; a signed-in one goes home. */
-function PublicOnly({ children }: { children: ReactNode }) {
-  const { state } = useSession();
-  if (state.kind === 'loading') return <Loading what="the portal" />;
-  if (state.kind === 'signed_in') return <Navigate to="/" replace />;
   return children;
 }
 
-function Home() {
+/**
+ * Sign-in and sign-up are for signed-out visitors; a signed-in one goes on to the address they
+ * came for (the same `next` the sign-in form follows, so the two never race to different places).
+ */
+function PublicOnly({ children }: { children: ReactNode }) {
   const { state } = useSession();
-  if (state.kind !== 'signed_in') return null;
-  switch (state.account.role) {
-    case 'admin':
-      return <Navigate to="/admin" replace />;
-    case 'vendor':
-      return <VendorDashboard />;
-    case 'client':
-      return <ClientDashboard />;
-  }
+  const { search } = useLocation();
+  if (state.kind === 'loading') return <Loading what="the portal" />;
+  if (state.kind === 'signed_in') return <Navigate to={safeNext(new URLSearchParams(search).get('next'))} replace />;
+  return children;
+}
+
+/**
+ * Addresses from before the one-screen workspace -- bookmarks, and the links in mails already
+ * sent -- lead to the same thing inside it.
+ */
+function Legacy() {
+  const { pathname, search } = useLocation();
+  return <Navigate to={legacyTarget(pathname, search) ?? '/'} replace />;
 }
 
 function ToSignIn() {
@@ -65,7 +63,7 @@ function NotFound() {
     <AuthLayout kicker="Parts portal" title="Page not found">
       <p className="lead">There is nothing at this address.</p>
       <p className="auth-links">
-        <Link to="/">Go to your dashboard</Link>
+        <Link to="/">Go to your workspace</Link>
       </p>
     </AuthLayout>
   );
@@ -84,13 +82,11 @@ export function App() {
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password" element={<ResetPassword />} />
           <Route path="/verify-email" element={<VerifyEmail />} />
-          <Route path="/" element={<Gate><Home /></Gate>} />
-          <Route path="/jobs/new" element={<Gate roles={['client']}><NewJob /></Gate>} />
-          <Route path="/jobs/:id" element={<Gate><JobPage /></Gate>} />
-          <Route path="/settings" element={<Gate><Settings /></Gate>} />
-          <Route path="/admin" element={<Gate roles={['admin']}><AdminAccounts /></Gate>} />
-          <Route path="/admin/jobs" element={<Gate roles={['admin']}><AdminJobs /></Gate>} />
-          <Route path="/admin/users/:id" element={<Gate roles={['admin']}><AdminUser /></Gate>} />
+          <Route path="/accept-invite" element={<AcceptInvite />} />
+          <Route path="/" element={<Gate><Workspace /></Gate>} />
+          <Route path="/jobs/*" element={<Legacy />} />
+          <Route path="/settings" element={<Legacy />} />
+          <Route path="/admin/*" element={<Legacy />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </BrowserRouter>

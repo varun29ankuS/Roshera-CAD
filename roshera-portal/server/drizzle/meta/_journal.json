@@ -15,6 +15,13 @@
       "when": 1797796267367,
       "tag": "0001_quote_expiry_optional",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797825339569,
+      "tag": "0002_invites_and_job_creator",
+      "breakpoints": true
     }
   ]
 }

@@ -27,10 +27,17 @@ export function eventRoutes(deps: Deps): Hono<AppEnv> {
     return streamSSE(c, async (stream) => {
       const queue: PortalEvent[] = [];
       let wake: (() => void) | null = null;
-      const unsubscribe = deps.hub.subscribe(actor.id, (event) => {
+      const listener = (event: PortalEvent): void => {
         queue.push(event);
         wake?.();
-      });
+      };
+      const unsubscribeOwn = deps.hub.subscribe(actor.id, listener);
+      // Admins also watch every job and the account list (each event still passes canReceive).
+      const unobserve = actor.role === 'admin' ? deps.hub.observe(listener) : () => undefined;
+      const unsubscribe = (): void => {
+        unsubscribeOwn();
+        unobserve();
+      };
       let open = true;
       stream.onAbort(() => {
         open = false;

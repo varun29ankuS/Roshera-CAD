@@ -110,7 +110,3 @@ export function Unread({ count }: { count: number }) {
     </span>
   );
 }
-
-export function Kicker({ children }: { children: ReactNode }) {
-  return <div className="mono kicker">{children}</div>;
-}

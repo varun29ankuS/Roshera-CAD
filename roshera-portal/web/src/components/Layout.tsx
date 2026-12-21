@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
-import { Link, NavLink } from 'react-router';
+import type { ReactNode } from 'react';
+import { Link } from 'react-router';
 import { useSession } from '../session';
+import type { Role } from '../types';
 
-function Brand() {
+export function Brand() {
   return (
     <Link className="brand" to="/">
       <img src="/favicon.svg" alt="" width="24" height="24" />
@@ -13,55 +14,41 @@ function Brand() {
   );
 }
 
-/** The bar and page frame for signed-in screens. */
-export function AppLayout({ children }: { children: ReactNode }) {
+const ROLE_LABEL: Record<Role, string> = { client: 'Client', vendor: 'Shop', admin: 'Admin' };
+const LIVE_LABEL = { live: 'Live', offline: 'Reconnecting', connecting: 'Connecting' } as const;
+
+/**
+ * The slim bar over the workspace: the mark, who is signed in (company and role), whether live
+ * updates are flowing, settings and sign out.
+ */
+export function TopBar({ onSettings, settingsOpen }: { onSettings(): void; settingsOpen: boolean }) {
   const { state, signOut, live } = useSession();
-  const [open, setOpen] = useState(false);
   const account = state.kind === 'signed_in' ? state.account : null;
-  const approved = account?.status === 'approved';
   return (
-    <>
+    <header className="topbar">
       <a className="skip" href="#main">
         Skip to content
       </a>
-      <header className="bar">
-        <div className={`wrap bar-in${open ? ' open' : ''}`}>
-          <Brand />
-          <button
-            className="menu-btn mono"
-            type="button"
-            aria-expanded={open}
-            aria-controls="main-nav"
-            onClick={() => setOpen((o) => !o)}
-          >
-            Menu
-          </button>
-          <nav id="main-nav" className="mono" aria-label="Main" onClick={() => setOpen(false)}>
-            {approved && account?.role === 'admin' && <NavLink to="/admin">Accounts</NavLink>}
-            {approved && account?.role === 'admin' && <NavLink to="/admin/jobs">All jobs</NavLink>}
-            {approved && account?.role !== 'admin' && (
-              <NavLink to="/" end>
-                {account?.role === 'vendor' ? 'Jobs for you' : 'My jobs'}
-              </NavLink>
-            )}
-            {approved && account?.role === 'client' && <NavLink to="/jobs/new">New job</NavLink>}
-            {approved && <NavLink to="/settings">Settings</NavLink>}
-            <button type="button" className="linklike" onClick={() => void signOut()}>
-              Sign out
-            </button>
-          </nav>
-          {approved && (
-            <span className={`live mono ${live}`} title={live === 'live' ? 'Live updates on' : 'Reconnecting for live updates'}>
-              <i aria-hidden="true" />
-              {live === 'live' ? 'live' : live === 'offline' ? 'reconnecting' : 'connecting'}
-            </span>
-          )}
-        </div>
-      </header>
-      <main id="main" className="wrap page">
-        {children}
-      </main>
-    </>
+      <Brand />
+      {account !== null && (
+        <span className="who">
+          <span className="who-company">{account.company}</span>
+          <span className={`role role-${account.role}`}>{ROLE_LABEL[account.role]}</span>
+        </span>
+      )}
+      <span className="topbar-end">
+        <span className={`live ${live}`} role="status" title={live === 'live' ? 'New quotes and messages appear as they arrive' : 'Reconnecting; the page refreshes when it is back'}>
+          <i aria-hidden="true" />
+          <span className="live-text">{LIVE_LABEL[live]}</span>
+        </span>
+        <button type="button" className="bar-btn" aria-haspopup="dialog" aria-expanded={settingsOpen} onClick={onSettings}>
+          Settings
+        </button>
+        <button type="button" className="bar-btn" onClick={() => void signOut()}>
+          Sign out
+        </button>
+      </span>
+    </header>
   );
 }
 

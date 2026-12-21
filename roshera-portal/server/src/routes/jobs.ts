@@ -7,6 +7,7 @@ import {
   requireClientJob,
   requireDirectoryAccess,
   requireJobAccess,
+  requirePosterJob,
   requireRole,
   requireThreadAccess,
   requireVendorJob,
@@ -81,13 +82,13 @@ export function jobRoutes(deps: Deps): Hono<AppEnv> {
   });
 
   r.patch('/jobs/:id', async (c) => {
-    const access = requireClientJob(db, approvedActor(c), c.req.param('id'));
+    const access = requirePosterJob(db, approvedActor(c), c.req.param('id'));
     updateJob(deps, access, parseBody(jobInputSchema, await jsonBody(c)));
-    return c.json(jobView(deps, access));
+    return c.json(jobView(deps, requireJobAccess(db, access.actor, access.job.id)));
   });
 
   r.post('/jobs/:id/send', async (c) => {
-    const access = requireClientJob(db, approvedActor(c), c.req.param('id'));
+    const access = requirePosterJob(db, approvedActor(c), c.req.param('id'));
     const { vendorIds } = parseBody(sendJobSchema, await jsonBody(c));
     return c.json(sendJob(deps, access, vendorIds));
   });
@@ -101,13 +102,13 @@ export function jobRoutes(deps: Deps): Hono<AppEnv> {
 
   // ── Job files ──
   r.put('/jobs/:id/files', async (c) => {
-    const access = requireClientJob(db, approvedActor(c), c.req.param('id'));
+    const access = requirePosterJob(db, approvedActor(c), c.req.param('id'));
     const upload = await receiveUpload(deps.config, c.req.query('name'), c.req.header('content-length'), c.req.raw.body);
     return c.json(await addJobFile(deps, access, upload), 201);
   });
 
   r.delete('/jobs/:id/files/:fileId', async (c) => {
-    const access = requireClientJob(db, approvedActor(c), c.req.param('id'));
+    const access = requirePosterJob(db, approvedActor(c), c.req.param('id'));
     await deleteJobFile(deps, access, c.req.param('fileId'));
     return c.json({ ok: true });
   });

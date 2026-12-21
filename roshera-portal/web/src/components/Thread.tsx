@@ -3,6 +3,7 @@ import { api, errorMessage } from '../api';
 import { firstUnreadIndex, formatBytes, formatDateTime } from '../lib/status';
 import { useSession } from '../session';
 import type { MessageView } from '../types';
+import { useArrivals } from '../workspace/parts';
 import { FileDrop } from './files';
 import { Button, Notice } from './ui';
 
@@ -31,10 +32,11 @@ export function Thread({
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
   const [showAttach, setShowAttach] = useState(false);
-  const endRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLOListElement>(null);
   const firstLoad = useRef(true);
   const onReadRef = useRef(onRead);
   onReadRef.current = onRead;
+  const arrived = useArrivals(messages === null ? null : messages.map((m) => m.id));
 
   const load = useCallback(async () => {
     try {
@@ -72,7 +74,9 @@ export function Thread({
 
   useEffect(() => {
     if (messages === null) return;
-    endRef.current?.scrollIntoView({ block: 'nearest', behavior: firstLoad.current ? 'auto' : 'smooth' });
+    // Scroll the conversation's own list to its latest message; never the page around it.
+    const list = listRef.current;
+    list?.scrollTo({ top: list.scrollHeight, behavior: firstLoad.current ? 'auto' : 'smooth' });
     firstLoad.current = false;
   }, [messages]);
 
@@ -99,11 +103,11 @@ export function Thread({
 
   return (
     <section className="thread" aria-label={title}>
-      <h3>{title}</h3>
+      <h3 className="sr-only">{title}</h3>
       {messages === null && error === null && <p className="loading">Loading messages…</p>}
-      {messages !== null && messages.length === 0 && <p className="muted">No messages yet.</p>}
+      {messages !== null && messages.length === 0 && <p className="muted small thread-empty">No messages yet. Questions about the drawing, the material or the delivery go here.</p>}
       {messages !== null && messages.length > 0 && (
-        <ol className="messages" aria-live="polite">
+        <ol className="messages" aria-live="polite" ref={listRef}>
           {messages.map((m, i) => (
             <Fragment key={m.id}>
               {i === unreadAt && (
@@ -111,7 +115,7 @@ export function Thread({
                   New
                 </li>
               )}
-              <li className={`msg${m.mine ? ' mine' : ''}`}>
+              <li className={`msg${m.mine ? ' mine' : ''}${arrived.has(m.id) ? ' arrive' : ''}`}>
                 <div className="meta mono">
                   {m.senderName} · {formatDateTime(m.createdAt)}
                 </div>
@@ -126,7 +130,6 @@ export function Thread({
           ))}
         </ol>
       )}
-      <div ref={endRef} />
       {error !== null && <Notice tone="bad">{error}</Notice>}
       {canWrite && (
         <form className="composer" onSubmit={(e) => void send(e)}>

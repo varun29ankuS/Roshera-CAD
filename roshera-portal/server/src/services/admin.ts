@@ -17,6 +17,10 @@ export interface UserListItem {
   phone: string;
   city: string | null;
   createdAt: string;
+  /** Added by an admin rather than signed up. */
+  invited: boolean;
+  /** Has set a password. An invited person who has not is "invited, not joined yet". */
+  joined: boolean;
 }
 
 /** Every account, newest first, optionally filtered. Admin only (checked by the route). */
@@ -43,6 +47,8 @@ export function listUsers(deps: Deps, filter: { status?: AccountStatus; role?: R
     phone: r.profile.phone,
     city: r.city,
     createdAt: new Date(r.profile.createdAt).toISOString(),
+    invited: r.profile.invitedBy !== null,
+    joined: r.user.passwordHash !== '',
   }));
 }
 
@@ -60,13 +66,15 @@ export function approveUser(deps: Deps, admin: Actor, userId: string): void {
   const view = getUser(deps, userId);
   if (view.role === 'admin') throw conflict('admin_account', 'Admin accounts are managed from the command line.');
   if (view.status === 'approved') throw conflict('already_approved', 'This account is already approved.');
-  if (!view.emailVerified) {
+  // An invited person who has not joined yet confirms their email when they set a password.
+  if (!view.emailVerified && !(view.invited && !view.joined)) {
     throw conflict('email_unverified', 'This person has not confirmed their email address yet.');
   }
   deps.db.update(profiles).set({ status: 'approved', updatedAt: deps.now() }).where(eq(profiles.id, userId)).run();
   deps.log.info('account approved', { userId, by: admin.id });
   deps.mailer.send(mails.accountApproved(view.email, new URL('/', deps.config.portalUrl).toString()));
   deps.hub.publish([userId], { kind: 'account' });
+  deps.hub.publishToAdmins({ kind: 'accounts' });
 }
 
 /** Suspend an account: it keeps its data but sees nothing, and every session is signed out. */
@@ -81,6 +89,7 @@ export function suspendUser(deps: Deps, admin: Actor, userId: string): void {
   });
   deps.log.info('account suspended', { userId, by: admin.id });
   deps.hub.publish([userId], { kind: 'account' });
+  deps.hub.publishToAdmins({ kind: 'accounts' });
 }
 
 export function assertEditable(view: AccountView): void {

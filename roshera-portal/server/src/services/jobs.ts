@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, max, ne, sql, type SQL } from 'drizzle-orm';
 import {
   directoryCondition,
+  postedByRoshera,
   unreadScope,
   vendorScope,
-  type ClientJobAccess,
   type JobAccess,
+  type PosterJobAccess,
   type VendorJobAccess,
 } from '../authz.js';
 import type { Actor, Deps } from '../context.js';
@@ -43,8 +44,15 @@ export interface JobInput {
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
-export function jobLink(deps: Deps, jobId: string): string {
-  return new URL(`/jobs/${jobId}`, deps.config.portalUrl).toString();
+/**
+ * The workspace address of a job, optionally with one conversation open. Mails sent before the
+ * workspace pointed at /jobs/<id>; the web app still redirects those.
+ */
+export function jobLink(deps: Deps, jobId: string, threadVendorId?: string): string {
+  const url = new URL('/', deps.config.portalUrl);
+  url.searchParams.set('job', jobId);
+  if (threadVendorId !== undefined) url.searchParams.set('thread', threadVendorId);
+  return url.toString();
 }
 
 /** Today's calendar date in UTC, the reference for "needed by" and "valid until". */
@@ -65,6 +73,14 @@ function linkedVendorIds(db: DbOrTx, jobId: string): string[] {
     .map((r) => r.id);
 }
 
+/**
+ * A change every shop on the job can see (details, files, status) moves each shop's own activity
+ * time. A shop's activity never reads `jobs.updated_at`, which competing shops' quotes also move.
+ */
+function touchLinks(db: DbOrTx, jobId: string, now: number): void {
+  db.update(jobVendors).set({ updatedAt: now }).where(eq(jobVendors.jobId, jobId)).run();
+}
+
 /** The client and every shop on a job: who may be told that something on it changed. */
 export function jobParticipants(db: DbOrTx, job: JobRow): string[] {
   return [job.clientId, ...linkedVendorIds(db, job.id)];
@@ -72,7 +88,7 @@ export function jobParticipants(db: DbOrTx, job: JobRow): string[] {
 
 // ── Create and edit ──────────────────────────────────────────────────────────
 
-export function createJob(deps: Deps, client: Actor, input: JobInput): { id: string } {
+function insertJob(deps: Deps, clientId: string, createdBy: string, input: JobInput): { id: string } {
   if (input.neededBy !== null && input.neededBy < today(deps)) {
     throw new AppError(400, 'invalid_input', 'Some fields need attention.', { neededBy: 'This date has passed.' });
   }
@@ -80,12 +96,32 @@ export function createJob(deps: Deps, client: Actor, input: JobInput): { id: str
   const id = randomUUID();
   deps.db
     .insert(jobs)
-    .values({ id, clientId: client.id, ...input, status: 'draft', awardedVendorId: null, createdAt: now, updatedAt: now })
+    .values({ id, clientId, ...input, status: 'draft', awardedVendorId: null, createdBy, createdAt: now, updatedAt: now })
     .run();
+  // The client's other tabs, and admins watching the portal, see the new draft at once.
+  deps.hub.publish([clientId], { kind: 'job', jobId: id });
   return { id };
 }
 
-export function updateJob(deps: Deps, access: ClientJobAccess, input: JobInput): void {
+export function createJob(deps: Deps, client: Actor, input: JobInput): { id: string } {
+  return insertJob(deps, client.id, client.id, input);
+}
+
+/**
+ * An admin posts a job in a client's name (a drawing that came by phone or WhatsApp): the job is
+ * the client's own in every way, and records the admin who created it. Admin only (the route).
+ */
+export function createJobForClient(deps: Deps, admin: Actor, clientId: string, input: JobInput): { id: string } {
+  const client = deps.db.select().from(profiles).where(eq(profiles.id, clientId)).get();
+  if (client === undefined || client.role !== 'client' || client.status !== 'approved') {
+    throw new AppError(400, 'invalid_input', 'Choose an approved client.', { clientId: 'Choose an approved client.' });
+  }
+  const created = insertJob(deps, clientId, admin.id, input);
+  deps.log.info('job posted for client', { jobId: created.id, clientId, by: admin.id });
+  return created;
+}
+
+export function updateJob(deps: Deps, access: PosterJobAccess, input: JobInput): void {
   if (!clientCanEdit(access.job.status)) throw conflict('job_locked', 'This job can no longer be edited.');
   if (input.neededBy !== null && input.neededBy !== access.job.neededBy && input.neededBy < today(deps)) {
     throw new AppError(400, 'invalid_input', 'Some fields need attention.', { neededBy: 'This date has passed.' });
@@ -95,7 +131,8 @@ export function updateJob(deps: Deps, access: ClientJobAccess, input: JobInput):
     .set({ ...input, updatedAt: deps.now() })
     .where(and(eq(jobs.id, access.job.id), inArray(jobs.status, ['draft', 'open'])))
     .run();
-  deps.hub.publish(linkedVendorIds(deps.db, access.job.id), { kind: 'job', jobId: access.job.id });
+  touchLinks(deps.db, access.job.id, deps.now());
+  deps.hub.publish(jobParticipants(deps.db, access.job), { kind: 'job', jobId: access.job.id });
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────
@@ -109,7 +146,7 @@ export interface FileView {
 }
 
 /** Attach an uploaded file to a job; the stored file is removed if the job cannot take it. */
-export async function addJobFile(deps: Deps, access: ClientJobAccess, upload: StoredUpload): Promise<FileView> {
+export async function addJobFile(deps: Deps, access: PosterJobAccess, upload: StoredUpload): Promise<FileView> {
   const id = randomUUID();
   const now = deps.now();
   try {
@@ -122,17 +159,18 @@ export async function addJobFile(deps: Deps, access: ClientJobAccess, upload: St
         .values({ id, jobId: access.job.id, ...upload, uploadedBy: access.actor.id, createdAt: now })
         .run();
       tx.update(jobs).set({ updatedAt: now }).where(eq(jobs.id, access.job.id)).run();
+      touchLinks(tx, access.job.id, now);
     });
   } catch (err) {
     await removeStored(deps.config, upload.storageName);
     throw err;
   }
-  deps.hub.publish(linkedVendorIds(deps.db, access.job.id), { kind: 'job', jobId: access.job.id });
+  deps.hub.publish(jobParticipants(deps.db, access.job), { kind: 'job', jobId: access.job.id });
   return { id, fileName: upload.fileName, sizeBytes: upload.sizeBytes, kind: upload.kind, createdAt: iso(now) };
 }
 
 /** Remove a file from a draft (once shops have the job, its files stay as sent). */
-export async function deleteJobFile(deps: Deps, access: ClientJobAccess, fileId: string): Promise<void> {
+export async function deleteJobFile(deps: Deps, access: PosterJobAccess, fileId: string): Promise<void> {
   if (access.job.status !== 'draft') {
     throw conflict('job_locked', 'Files can be removed only while the job is a draft.');
   }
@@ -144,6 +182,7 @@ export async function deleteJobFile(deps: Deps, access: ClientJobAccess, fileId:
   if (file === undefined) throw notFound('File not found.');
   deps.db.delete(jobFiles).where(eq(jobFiles.id, fileId)).run();
   await removeStored(deps.config, file.storageName);
+  deps.hub.publish([access.job.clientId], { kind: 'job', jobId: access.job.id });
 }
 
 function filesOf(db: DbOrTx, jobId: string): FileView[] {
@@ -195,7 +234,7 @@ export function listDirectory(deps: Deps, filter: { process?: Process; city?: st
 // ── Send to shops ────────────────────────────────────────────────────────────
 
 /** Send a job to approved shops. A draft becomes open; shops already on the job are left as they are. */
-export function sendJob(deps: Deps, access: ClientJobAccess, vendorIds: string[]): { added: string[] } {
+export function sendJob(deps: Deps, access: PosterJobAccess, vendorIds: string[]): { added: string[] } {
   const now = deps.now();
   const wanted = [...new Set(vendorIds)];
   const added = deps.db.transaction((tx) => {
@@ -229,7 +268,7 @@ export function sendJob(deps: Deps, access: ClientJobAccess, vendorIds: string[]
     if (email !== null) deps.mailer.send(mails.jobSent(email, access.job.title, jobLink(deps, access.job.id)));
   }
   deps.hub.publish(added, { kind: 'job', jobId: access.job.id });
-  deps.hub.publish([access.actor.id], { kind: 'job', jobId: access.job.id });
+  deps.hub.publish([access.job.clientId], { kind: 'job', jobId: access.job.id });
   return { added };
 }
 
@@ -250,6 +289,7 @@ export function changeStatus(deps: Deps, access: JobAccess, status: keyof typeof
       throw conflict('bad_transition', `A job that is ${job.status.replace('_', ' ')} cannot become ${status.replace('_', ' ')}.`);
     }
     tx.update(jobs).set({ status, updatedAt: now }).where(eq(jobs.id, job.id)).run();
+    touchLinks(tx, job.id, now);
   });
   deps.hub.publish([access.job.clientId, ...linkedVendorIds(deps.db, access.job.id)], { kind: 'job', jobId: access.job.id });
 }
@@ -347,7 +387,7 @@ export interface JobVendorView {
 export type JobView =
   | {
       access: 'client' | 'admin';
-      job: JobCore & { awardedVendorId: string | null };
+      job: JobCore & { awardedVendorId: string | null; postedByRoshera: boolean };
       client: { id: string; fullName: string; company: string };
       files: FileView[];
       vendors: JobVendorView[];
@@ -383,19 +423,23 @@ export function jobView(deps: Deps, access: JobAccess): JobView {
   if (access.kind === 'vendor') {
     let link = access.link;
     if (link.status === 'invited') {
-      const now = deps.now();
+      // Opening a request is not activity on it: the shop's rail order stays as it was.
       db.update(jobVendors)
-        .set({ status: 'viewed', updatedAt: now })
+        .set({ status: 'viewed' })
         .where(and(eq(jobVendors.jobId, job.id), eq(jobVendors.vendorId, access.actor.id), eq(jobVendors.status, 'invited')))
         .run();
-      link = { ...link, status: 'viewed', updatedAt: now };
+      link = { ...link, status: 'viewed' };
       deps.hub.publish([job.clientId], { kind: 'job', jobId: job.id });
     }
     const client = clientOf(db, job.clientId);
     const vendorAccess: VendorJobAccess = { ...access, link };
     return {
       access: 'vendor',
-      job: { ...core(job), awardedToMe: job.awardedVendorId === access.actor.id },
+      job: {
+        ...core(job),
+        updatedAt: iso(vendorActivity(db, access.actor.id, [job.id]).get(job.id) ?? link.updatedAt),
+        awardedToMe: job.awardedVendorId === access.actor.id,
+      },
       client: { fullName: client.fullName, company: client.company },
       files: filesOf(db, job.id),
       myStatus: link.status,
@@ -417,7 +461,7 @@ export function jobView(deps: Deps, access: JobAccess): JobView {
     .all();
   return {
     access: access.kind,
-    job: { ...core(job), awardedVendorId: job.awardedVendorId },
+    job: { ...core(job), awardedVendorId: job.awardedVendorId, postedByRoshera: postedByRoshera(job) },
     client: clientOf(db, job.clientId),
     files: filesOf(db, job.id),
     vendors: vendorRows.map((r) => ({
@@ -434,15 +478,99 @@ export function jobView(deps: Deps, access: JobAccess): JobView {
   };
 }
 
+// ── Activity ─────────────────────────────────────────────────────────────────
+
+function latest(into: Map<string, number>, rows: Array<{ jobId: string; at: number | null }>): void {
+  for (const { jobId, at } of rows) {
+    if (at === null) continue;
+    const seen = into.get(jobId);
+    if (seen === undefined || at > seen) into.set(jobId, at);
+  }
+}
+
+/**
+ * When each of a shop's jobs last changed in a way that shop can see: its own link (sent, status,
+ * job-wide changes), its own quotes and its own thread. Built only from the shop's own rows, so
+ * another shop quoting or writing on the same job never moves it.
+ */
+export function vendorActivity(db: DbOrTx, vendorId: string, jobIds?: string[]): Map<string, number> {
+  const onJobs = <T extends SQL | undefined>(cond: T, column: typeof jobVendors.jobId | typeof messages.jobId | typeof quotes.jobId) =>
+    jobIds === undefined ? cond : and(cond, inArray(column, jobIds));
+  const out = new Map<string, number>();
+  latest(
+    out,
+    db
+      .select({ jobId: jobVendors.jobId, at: jobVendors.updatedAt })
+      .from(jobVendors)
+      .where(onJobs(eq(jobVendors.vendorId, vendorId), jobVendors.jobId))
+      .all(),
+  );
+  latest(
+    out,
+    db
+      .select({ jobId: messages.jobId, at: max(messages.createdAt) })
+      .from(messages)
+      .where(onJobs(eq(messages.vendorId, vendorId), messages.jobId))
+      .groupBy(messages.jobId)
+      .all(),
+  );
+  latest(
+    out,
+    db
+      .select({ jobId: quotes.jobId, at: max(quotes.updatedAt) })
+      .from(quotes)
+      .where(onJobs(eq(quotes.vendorId, vendorId), quotes.jobId))
+      .groupBy(quotes.jobId)
+      .all(),
+  );
+  return out;
+}
+
+/** When each job last changed for its owner (and admins): the job itself, any shop's status, any message. */
+function ownerActivity(db: DbOrTx, jobRows: JobRow[]): Map<string, number> {
+  const out = new Map<string, number>();
+  if (jobRows.length === 0) return out;
+  const ids = jobRows.map((j) => j.id);
+  latest(out, jobRows.map((j) => ({ jobId: j.id, at: j.updatedAt })));
+  latest(
+    out,
+    db
+      .select({ jobId: jobVendors.jobId, at: max(jobVendors.updatedAt) })
+      .from(jobVendors)
+      .where(inArray(jobVendors.jobId, ids))
+      .groupBy(jobVendors.jobId)
+      .all(),
+  );
+  latest(
+    out,
+    db
+      .select({ jobId: messages.jobId, at: max(messages.createdAt) })
+      .from(messages)
+      .where(inArray(messages.jobId, ids))
+      .groupBy(messages.jobId)
+      .all(),
+  );
+  return out;
+}
+
+// ── The workspace list ───────────────────────────────────────────────────────
+
 export type JobListItem =
   | {
       access: 'client' | 'admin';
       id: string;
       title: string;
+      material: string;
+      quantity: number;
       status: JobStatus;
       neededBy: string | null;
+      createdAt: string;
+      /** Same as lastActivityAt; kept for clients of the v1 list. */
       updatedAt: string;
+      lastActivityAt: string;
       clientCompany: string;
+      /** An admin created it in the client's name. */
+      postedByRoshera: boolean;
       vendorCount: number;
       quoteCount: number;
       unread: number;
@@ -451,15 +579,23 @@ export type JobListItem =
       access: 'vendor';
       id: string;
       title: string;
+      material: string;
+      quantity: number;
       status: JobStatus;
       neededBy: string | null;
+      /** When the job was sent to this shop. */
+      createdAt: string;
       updatedAt: string;
+      lastActivityAt: string;
       clientCompany: string;
       myStatus: JobVendorStatus;
       unread: number;
     };
 
-/** The dashboard list: a client's own jobs, a vendor's received jobs, or every job for an admin. */
+const byActivity = (a: { lastActivityAt: string }, b: { lastActivityAt: string }): number =>
+  a.lastActivityAt < b.lastActivityAt ? 1 : a.lastActivityAt > b.lastActivityAt ? -1 : 0;
+
+/** The workspace rail: a client's own jobs, a vendor's received jobs, or every job for an admin; latest activity first. */
 export function listJobs(deps: Deps, actor: Actor): JobListItem[] {
   const db = deps.db;
   if (actor.role === 'vendor') {
@@ -469,7 +605,6 @@ export function listJobs(deps: Deps, actor: Actor): JobListItem[] {
       .innerJoin(jobs, eq(jobs.id, jobVendors.jobId))
       .innerJoin(profiles, eq(profiles.id, jobs.clientId))
       .where(eq(jobVendors.vendorId, actor.id))
-      .orderBy(desc(jobs.updatedAt))
       .all();
     const unread = new Map(
       db
@@ -480,17 +615,27 @@ export function listJobs(deps: Deps, actor: Actor): JobListItem[] {
         .all()
         .map((r) => [r.jobId, Number(r.n)]),
     );
-    return rows.map((r) => ({
-      access: 'vendor' as const,
-      id: r.job.id,
-      title: r.job.title,
-      status: r.job.status,
-      neededBy: r.job.neededBy,
-      updatedAt: iso(r.job.updatedAt),
-      clientCompany: r.clientCompany,
-      myStatus: r.link.status,
-      unread: unread.get(r.job.id) ?? 0,
-    }));
+    const activity = vendorActivity(db, actor.id);
+    return rows
+      .map((r) => {
+        const at = iso(activity.get(r.job.id) ?? r.link.updatedAt);
+        return {
+          access: 'vendor' as const,
+          id: r.job.id,
+          title: r.job.title,
+          material: r.job.material,
+          quantity: r.job.quantity,
+          status: r.job.status,
+          neededBy: r.job.neededBy,
+          createdAt: iso(r.link.invitedAt),
+          updatedAt: at,
+          lastActivityAt: at,
+          clientCompany: r.clientCompany,
+          myStatus: r.link.status,
+          unread: unread.get(r.job.id) ?? 0,
+        };
+      })
+      .sort(byActivity);
   }
 
   const isAdmin = actor.role === 'admin';
@@ -499,7 +644,6 @@ export function listJobs(deps: Deps, actor: Actor): JobListItem[] {
     .from(jobs)
     .innerJoin(profiles, eq(profiles.id, jobs.clientId))
     .where(isAdmin ? undefined : eq(jobs.clientId, actor.id))
-    .orderBy(desc(jobs.updatedAt))
     .all();
   const ids = rows.map((r) => r.job.id);
   if (ids.length === 0) return [];
@@ -532,16 +676,30 @@ export function listJobs(deps: Deps, actor: Actor): JobListItem[] {
           .all()
           .map((r) => [r.jobId, Number(r.n)]),
       );
-  return rows.map((r) => ({
-    access: isAdmin ? ('admin' as const) : ('client' as const),
-    id: r.job.id,
-    title: r.job.title,
-    status: r.job.status,
-    neededBy: r.job.neededBy,
-    updatedAt: iso(r.job.updatedAt),
-    clientCompany: r.clientCompany,
-    vendorCount: vendorCounts.get(r.job.id) ?? 0,
-    quoteCount: quoteCounts.get(r.job.id) ?? 0,
-    unread: unread.get(r.job.id) ?? 0,
-  }));
+  const activity = ownerActivity(
+    db,
+    rows.map((r) => r.job),
+  );
+  return rows
+    .map((r) => {
+      const at = iso(activity.get(r.job.id) ?? r.job.updatedAt);
+      return {
+        access: isAdmin ? ('admin' as const) : ('client' as const),
+        id: r.job.id,
+        title: r.job.title,
+        material: r.job.material,
+        quantity: r.job.quantity,
+        status: r.job.status,
+        neededBy: r.job.neededBy,
+        createdAt: iso(r.job.createdAt),
+        updatedAt: at,
+        lastActivityAt: at,
+        clientCompany: r.clientCompany,
+        postedByRoshera: postedByRoshera(r.job),
+        vendorCount: vendorCounts.get(r.job.id) ?? 0,
+        quoteCount: quoteCounts.get(r.job.id) ?? 0,
+        unread: unread.get(r.job.id) ?? 0,
+      };
+    })
+    .sort(byActivity);
 }

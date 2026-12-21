@@ -6,7 +6,10 @@
 // The rules (v1):
 //   - A job, its files, quotes and messages are visible to: the client who owns it; the vendors the
 //     client sent it to, each seeing ONLY its own quote and thread and never another vendor; admins.
-//   - Admins read everything and act on nothing in a job (they cannot quote, accept or post).
+//   - Admins read everything. In a job they act only as its poster, and only on a job Roshera
+//     posted in a client's name: edit it, add or remove its files, send it to shops. They never
+//     quote, accept, cancel, close or write in a conversation.
+//   - Only admins add people (invitations), read the portal's figures, or post a job for a client.
 //   - Pending and suspended accounts get nothing but their own account status.
 //   - Clients see only approved vendors in the directory.
 //   - Anything a caller may not see answers 404, exactly like something that does not exist.
@@ -134,6 +137,24 @@ export function requireClientJob(db: DbOrTx, actor: Actor, jobId: string): Clien
   return access;
 }
 
+/** The admin acting as the poster of a job Roshera posted in a client's name. */
+export type PosterAdminJobAccess = { kind: 'poster_admin'; actor: Actor; job: JobRow };
+/** Who may shape a job and send it to shops: its client, or the admin on a job Roshera posted for them. */
+export type PosterJobAccess = ClientJobAccess | PosterAdminJobAccess;
+
+/** A job an admin created in a client's name (rather than one the client created). */
+export function postedByRoshera(job: JobRow): boolean {
+  return job.createdBy !== null && job.createdBy !== job.clientId;
+}
+
+export function requirePosterJob(db: DbOrTx, actor: Actor, jobId: string): PosterJobAccess {
+  const access = requireJobAccess(db, actor, jobId);
+  if (access.kind === 'client') return access;
+  if (access.kind === 'admin' && postedByRoshera(access.job)) return { kind: 'poster_admin', actor: access.actor, job: access.job };
+  if (access.kind === 'admin') throw forbidden('Admins can change only the jobs Roshera posted for a client.');
+  throw forbidden('Only the client who owns this job can do this.');
+}
+
 export function requireVendorJob(db: DbOrTx, actor: Actor, jobId: string): VendorJobAccess {
   const access = requireJobAccess(db, actor, jobId);
   if (access.kind !== 'vendor') throw forbidden('Only a shop this job was sent to can do this.');
@@ -231,6 +252,8 @@ export function canReceive(db: DbOrTx, actor: Actor, event: PortalEvent): boolea
   switch (event.kind) {
     case 'account':
       return true;
+    case 'accounts':
+      return actor.role === 'admin';
     case 'job':
       return jobAccess(db, actor, event.jobId) !== null;
     case 'quote':

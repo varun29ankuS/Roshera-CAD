@@ -1,7 +1,7 @@
 // What may happen to a job next, and who may make it happen. The services enforce these; the job
 // views send the same answers to the browser as `actions`, so buttons appear only when they work.
 
-import type { JobAccess } from './authz.js';
+import { postedByRoshera, type JobAccess } from './authz.js';
 import type { JobStatus, JobVendorStatus } from './db/schema.js';
 
 export type JobAction =
@@ -52,6 +52,11 @@ export function allowedActions(access: JobAccess, opts: { hasSubmittedQuote: boo
   const out: JobAction[] = [];
   switch (access.kind) {
     case 'admin':
+      // Only on a job Roshera posted for a client: shape it and send it, as its poster.
+      if (postedByRoshera(access.job)) {
+        if (clientCanEdit(status)) out.push('edit', 'upload', 'send');
+        if (status === 'draft') out.push('delete_file');
+      }
       return out;
     case 'client':
       if (clientCanEdit(status)) out.push('edit', 'upload', 'send');

@@ -42,4 +42,37 @@ describe('migrations', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('0002 (invitations, job creator) keeps every job and marks it created by its client', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'portal-mig-'));
+    const first = join(dir, 'first');
+    cpSync(MIGRATIONS_DIR, first, { recursive: true });
+    const journalPath = join(first, 'meta', '_journal.json');
+    const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as { entries: unknown[] };
+    journal.entries = journal.entries.slice(0, 2);
+    writeFileSync(journalPath, JSON.stringify(journal));
+
+    const database = openDatabase(join(dir, 'portal.sqlite'));
+    try {
+      migrate(database.db, { migrationsFolder: first });
+      const s = database.sqlite;
+      s.prepare("insert into users values ('u1','c@x.test','h',1,1)").run();
+      s.prepare("insert into profiles values ('u1','client','approved','C','C Ltd','123456',1,1)").run();
+      s.prepare("insert into jobs values ('j1','u1','Part','Steel',1,null,'','open',null,1,1)").run();
+      s.prepare("insert into jobs values ('j2','u1','Part 2','Brass',3,'2027-01-31','n','draft',null,2,2)").run();
+      s.prepare("insert into tokens values ('hash1','u1','verify_email',1,99,null)").run();
+
+      runMigrations(database.db);
+      expect(s.prepare('select id, client_id, created_by, title, quantity from jobs order by id').all()).toEqual([
+        { id: 'j1', client_id: 'u1', created_by: 'u1', title: 'Part', quantity: 1 },
+        { id: 'j2', client_id: 'u1', created_by: 'u1', title: 'Part 2', quantity: 3 },
+      ]);
+      expect(s.prepare("select invited_by, status from profiles where id='u1'").get()).toEqual({ invited_by: null, status: 'approved' });
+      expect(s.prepare('select count(*) as n from tokens').get()).toEqual({ n: 1 });
+      expect(s.prepare('pragma foreign_key_check').all()).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

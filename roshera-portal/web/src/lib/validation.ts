@@ -118,6 +118,20 @@ export function validateSignup(f: SignupForm): Errors {
   return errors;
 }
 
+/** The admin adds a client or a shop: what sign-up asks, without a password. */
+export interface InviteForm extends ProfileForm {
+  email: string;
+  vendor: VendorForm;
+}
+
+export function validateInvite(f: InviteForm, as: 'vendor' | 'client'): Errors {
+  const errors = validateProfile(f);
+  const email = validateEmail(f.email);
+  if (email !== null) errors.email = email;
+  if (as === 'vendor') validateVendor(f.vendor, errors);
+  return errors;
+}
+
 export interface JobForm {
   title: string;
   material: string;

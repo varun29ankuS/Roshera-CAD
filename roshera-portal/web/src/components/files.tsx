@@ -1,36 +1,8 @@
 import { useRef, useState, type DragEvent } from 'react';
 import { errorMessage, uploadFile } from '../api';
-import { formatBytes, formatDate } from '../lib/status';
 import { SerialQueue } from '../lib/queue';
 import { ALLOWED_EXTENSIONS, fileProblem } from '../lib/validation';
-import type { FileView } from '../types';
 import { Button, Notice } from './ui';
-
-const KIND_LABEL: Record<FileView['kind'], string> = { model: '3D model', drawing: 'Drawing', image: 'Image' };
-
-export function FileList({ files, onDelete }: { files: FileView[]; onDelete?: ((file: FileView) => void) | undefined }) {
-  if (files.length === 0) return <p className="muted">No files yet.</p>;
-  return (
-    <ul className="files">
-      {files.map((f) => (
-        <li key={f.id}>
-          <span className="mono kind">{KIND_LABEL[f.kind]}</span>
-          <a href={`/api/files/${f.id}`} download={f.fileName}>
-            {f.fileName}
-          </a>
-          <span className="muted">
-            {formatBytes(f.sizeBytes)} · {formatDate(f.createdAt)}
-          </span>
-          {onDelete !== undefined && (
-            <Button variant="ghost" className="small" onClick={() => onDelete(f)} aria-label={`Remove ${f.fileName}`}>
-              Remove
-            </Button>
-          )}
-        </li>
-      ))}
-    </ul>
-  );
-}
 
 interface Upload {
   key: string;

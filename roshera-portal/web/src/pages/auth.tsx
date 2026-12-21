@@ -16,12 +16,8 @@ import {
   type SignupForm,
 } from '../lib/validation';
 import { useSession } from '../session';
-import type { Process } from '../types';
-
-/** Only same-site paths are followed after sign-in. */
-function safeNext(next: string | null): string {
-  return next !== null && next.startsWith('/') && !next.startsWith('//') ? next : '/';
-}
+import type { InviteInfo, Process } from '../types';
+import { safeNext } from '../lib/workspace';
 
 export function SignIn() {
   const { refresh } = useSession();
@@ -400,6 +396,113 @@ export function ResetPassword() {
           </Button>
         </form>
       )}
+    </AuthLayout>
+  );
+}
+
+/**
+ * The page an invitation link opens: the person Roshera added chooses a password, which also
+ * confirms their email, and goes straight into their workspace. Works even if someone else is
+ * signed in on this browser: accepting signs in as the invited person.
+ */
+export function AcceptInvite() {
+  const [params] = useSearchParams();
+  const token = params.get('token') ?? '';
+  const { refresh } = useSession();
+  const navigate = useNavigate();
+  const [info, setInfo] = useState<InviteInfo | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(token === '' ? 'This page needs the link Roshera sent you.' : null);
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [errors, setErrors] = useState<Errors>({});
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (token === '') return;
+    api
+      .post<InviteInfo>('/api/auth/invite', { token })
+      .then(setInfo)
+      .catch((err: unknown) => setLinkError(errorMessage(err)));
+  }, [token]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const found: Errors = {};
+    const pw = validatePassword(password);
+    if (pw !== null) found.password = pw;
+    else if (confirm !== password) found.confirm = 'The passwords do not match.';
+    setErrors(found);
+    if (hasErrors(found)) return;
+    setBusy(true);
+    setServerError(null);
+    try {
+      await api.post('/api/auth/accept-invite', { token, password });
+      await refresh();
+      navigate('/', { replace: true });
+    } catch (err) {
+      setServerError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  if (linkError !== null) {
+    return (
+      <AuthLayout kicker="Invitation" title="This link does not work">
+        <Notice tone="bad">{linkError}</Notice>
+        <p className="lead">
+          Invitation links work once, for 7 days. If you have already set your password, sign in. Otherwise ask Roshera for a new link.
+        </p>
+        <p className="auth-links">
+          <Link to="/signin">Sign in</Link>
+          <Link to="/forgot-password">Forgot your password?</Link>
+        </p>
+      </AuthLayout>
+    );
+  }
+  if (info === null) {
+    return (
+      <AuthLayout kicker="Invitation" title="Set your password">
+        <p className="loading" role="status">
+          Checking your link…
+        </p>
+      </AuthLayout>
+    );
+  }
+  const shop = info.role === 'vendor';
+  return (
+    <AuthLayout kicker="Invitation" title={`Welcome, ${info.fullName.split(/\s+/)[0] ?? info.fullName}`}>
+      <p className="lead">
+        Roshera has added <b>{info.company}</b> to its parts portal as {shop ? 'a machine shop' : 'a client'}.{' '}
+        {shop
+          ? 'Clients send you jobs here with the 3D file and drawing; you quote once and talk to the client directly.'
+          : 'Send your parts to approved shops, compare their quotes side by side and talk to each shop directly.'}
+      </p>
+      <form onSubmit={(e) => void submit(e)} noValidate>
+        <TextInput label="Email" type="email" autoComplete="username" value={info.email} readOnly />
+        <TextInput
+          label="Choose a password"
+          type="password"
+          autoComplete="new-password"
+          hint={`At least ${PASSWORD_MIN} characters.`}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          error={errors.password}
+        />
+        <TextInput
+          label="Password again"
+          type="password"
+          autoComplete="new-password"
+          value={confirm}
+          onChange={(e) => setConfirm(e.target.value)}
+          error={errors.confirm}
+        />
+        {serverError !== null && <Notice tone="bad">{serverError}</Notice>}
+        <Button type="submit" busy={busy} className="wide">
+          Set password and start
+        </Button>
+      </form>
+      <p className="muted small invite-note">This also confirms your email address. The link works once.</p>
     </AuthLayout>
   );
 }

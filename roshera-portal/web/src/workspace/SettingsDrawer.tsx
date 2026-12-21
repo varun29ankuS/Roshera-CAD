@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError, errorMessage } from '../api';
-import { Button, Kicker, Notice, TextInput } from '../components/ui';
+import { Button, Notice, TextInput } from '../components/ui';
 import {
   hasErrors,
   PASSWORD_MIN,
@@ -13,9 +13,75 @@ import {
 } from '../lib/validation';
 import { useAccount, useSession } from '../session';
 import type { Process } from '../types';
-import { VendorFields } from './auth';
+import { VendorFields } from '../pages/auth';
 
-export function Settings() {
+/**
+ * Settings, as a panel over the workspace: what stays on screen behind it is the work. Escape, the
+ * close button or a click outside closes it, and focus returns to where it was.
+ */
+export function SettingsDrawer({ onClose }: { onClose(): void }) {
+  const account = useAccount();
+  const panel = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panel.current?.querySelector<HTMLElement>('h2')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      // Keep Tab inside the panel while it is open.
+      if (e.key !== 'Tab' || panel.current === null) return;
+      const focusable = Array.from(
+        panel.current.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'),
+      ).filter((el) => !el.hasAttribute('disabled'));
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (first === undefined || last === undefined) return;
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      before?.focus();
+    };
+  }, []);
+
+  return (
+    <div className="drawer-wrap">
+      <div className="drawer-scrim" onClick={onClose} aria-hidden="true" />
+      <div className="drawer" role="dialog" aria-modal="true" aria-labelledby="settings-h" ref={panel}>
+        <div className="drawer-head">
+          <div>
+            <h2 id="settings-h" tabIndex={-1}>
+              Settings
+            </h2>
+            <p className="muted small">{account.email}</p>
+          </div>
+          <button type="button" className="bar-btn" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <div className="drawer-body">
+          <ProfileForm />
+          <ChangePassword />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProfileForm() {
   const account = useAccount();
   const { refresh } = useSession();
   const isVendor = account.role === 'vendor';
@@ -75,30 +141,19 @@ export function Settings() {
     }));
 
   return (
-    <>
-      <div className="page-head">
-        <div>
-          <Kicker>{account.email}</Kicker>
-          <h1>Settings</h1>
-        </div>
-      </div>
-      <div className="settings">
-        <form className="panel" onSubmit={(e) => void save(e)} noValidate aria-labelledby="profile-h">
-          <h2 id="profile-h">{isVendor ? 'Your shop' : 'Your details'}</h2>
-          <TextInput label="Your name" autoComplete="name" value={form.fullName} onChange={(e) => setForm({ ...form, fullName: e.target.value })} error={errors.fullName} />
-          <TextInput label="Company" autoComplete="organization" value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} error={errors.company} />
-          <TextInput label="Phone" type="tel" autoComplete="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} error={errors.phone} />
-          {isVendor && (
-            <VendorFields value={form.vendor} errors={errors} onToggle={toggle} onChange={(k, v) => setForm({ ...form, vendor: { ...form.vendor, [k]: v } })} />
-          )}
-          {note !== null && <Notice tone={note.ok ? 'ok' : 'bad'}>{note.text}</Notice>}
-          <Button type="submit" busy={busy}>
-            Save
-          </Button>
-        </form>
-        <ChangePassword />
-      </div>
-    </>
+    <form className="drawer-section" onSubmit={(e) => void save(e)} noValidate aria-labelledby="profile-h">
+      <h3 id="profile-h">{isVendor ? 'Your shop' : 'Your details'}</h3>
+      <TextInput label="Your name" autoComplete="name" value={form.fullName} onChange={(e) => setForm({ ...form, fullName: e.target.value })} error={errors.fullName} />
+      <TextInput label="Company" autoComplete="organization" value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} error={errors.company} />
+      <TextInput label="Phone" type="tel" autoComplete="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} error={errors.phone} />
+      {isVendor && (
+        <VendorFields value={form.vendor} errors={errors} onToggle={toggle} onChange={(k, v) => setForm({ ...form, vendor: { ...form.vendor, [k]: v } })} />
+      )}
+      {note !== null && <Notice tone={note.ok ? 'ok' : 'bad'}>{note.text}</Notice>}
+      <Button type="submit" busy={busy}>
+        Save
+      </Button>
+    </form>
   );
 }
 
@@ -136,8 +191,8 @@ function ChangePassword() {
   }
 
   return (
-    <form className="panel" onSubmit={(e) => void submit(e)} noValidate aria-labelledby="pw-h">
-      <h2 id="pw-h">Password</h2>
+    <form className="drawer-section" onSubmit={(e) => void submit(e)} noValidate aria-labelledby="pw-h">
+      <h3 id="pw-h">Password</h3>
       <TextInput label="Current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} error={errors.currentPassword} />
       <TextInput
         label="New password"

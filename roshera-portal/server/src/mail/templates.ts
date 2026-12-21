@@ -26,6 +26,14 @@ export const mails = {
     subject: 'Reset your Roshera parts portal password',
     text: `Open this link to choose a new password (it works once, for 1 hour):\n\n${link}\n\nIf you did not ask for this, ignore this mail; your password stays as it is.${sign}`,
   }),
+  invite: (to: string, role: 'client' | 'vendor', link: string): Mail => ({
+    to,
+    subject: 'You are invited to the Roshera parts portal',
+    text:
+      role === 'vendor'
+        ? `Roshera has added your shop to its parts portal. Clients send you jobs here with the 3D file and drawing; you quote once and talk to the client directly.\n\nSet your password to start (the link works once, for 7 days):\n\n${link}\n\nIf you were not expecting this, ignore this mail.${sign}`
+        : `Roshera has added you to its parts portal. Send your parts to machine shops approved by Roshera, compare their quotes side by side and talk to each shop directly.\n\nSet your password to start (the link works once, for 7 days):\n\n${link}\n\nIf you were not expecting this, ignore this mail.${sign}`,
+  }),
   accountApproved: (to: string, link: string): Mail => ({
     to,
     subject: 'Your Roshera parts portal account is approved',

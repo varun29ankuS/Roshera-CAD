@@ -80,6 +80,27 @@ export const signupSchema = z
     }
   });
 
+/** An admin adds a client or a shop: what sign-up asks, without a password. */
+export const inviteSchema = z
+  .object({
+    email: emailSchema,
+    fullName: oneLine(120),
+    company: oneLine(120),
+    phone: phoneSchema,
+    role: z.enum(['client', 'vendor']),
+    vendor: vendorDetailsSchema.optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.role === 'vendor' && v.vendor === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['vendor'], message: 'Shops must give their processes and city.' });
+    }
+    if (v.role === 'client' && v.vendor !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['vendor'], message: 'Only shops have processes and materials.' });
+    }
+  });
+
+export const reissueInviteSchema = z.object({ mail: z.boolean().default(false) });
+
 export const loginSchema = z.object({ email: emailSchema, password: z.string().min(1).max(PASSWORD_MAX) });
 export const tokenSchema = z.object({ token: z.string().min(1).max(200) });
 export const forgotSchema = z.object({ email: emailSchema });
@@ -103,6 +124,9 @@ export const jobInputSchema = z.object({
   neededBy: dateString.nullable(),
   notes: longText(5000),
 });
+
+/** An admin posts a job in a client's name. */
+export const adminJobSchema = jobInputSchema.extend({ clientId: z.string().uuid('Choose a client.') });
 
 export const sendJobSchema = z.object({
   vendorIds: z.array(z.string().uuid()).min(1, 'Choose at least one shop.').max(50, 'At most 50 shops at once.'),
