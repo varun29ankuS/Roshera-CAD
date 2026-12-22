@@ -121,6 +121,7 @@ pub fn boolean(
         OperationError::EmptyResult => GeneralBooleanError::EmptyResult,
         other => GeneralBooleanError::Operation(other.to_string()),
     };
+    let mut t = std::time::Instant::now();
     if options.common.validate_before {
         crate::operations::lifecycle::validate_can_apply(
             model,
@@ -141,8 +142,10 @@ pub fn boolean(
     // Every refusal of the pipeline is typed; the snap before it writes to
     // operand B, so the whole runs under the rollback and a refusal leaves
     // the model as it was.
+    lap("validate operands", &mut t);
     let mut refusal: Option<GeneralBooleanError> = None;
     let out = crate::operations::lifecycle::with_rollback(model, |model| {
+        lap("snapshot for rollback", &mut t);
         let (sewn, measure, contact) = match sewn(model, a, b, op, &options) {
             Ok(s) => s,
             Err(e) => {
@@ -154,7 +157,9 @@ pub fn boolean(
                 });
             }
         };
+        t = std::time::Instant::now();
         let id = write::write_solid(model, &sewn)?;
+        lap("write", &mut t);
         // After `finish`, on the final model (operands retired, orphans
         // pruned): `finish` records the operation, which dirties the
         // result's cached certificate, so a certificate taken before it was
@@ -163,6 +168,7 @@ pub fn boolean(
         // the rollback holds every record pending until the body succeeds
         // and drops them on a refusal.
         write::finish(model, a, b, op, id, &contact.taken)?;
+        lap("finish", &mut t);
         if let Err(e) = check::self_check(model, id, &measure, &contact) {
             refusal = Some(e);
             return Err(OperationError::InvalidInput {
@@ -180,6 +186,20 @@ pub fn boolean(
     }
 }
 
+/// Prints a stage's time when `ROSHERA_BOOLEAN_PROFILE` is set (the way
+/// `ROSHERA_CERT_PROFILE` does the certificate's), and starts the next one.
+pub(crate) fn lap(stage: &str, since: &mut std::time::Instant) {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("ROSHERA_BOOLEAN_PROFILE").is_some());
+    if *ON {
+        eprintln!(
+            "[cert-profile] boolean {stage}: {:.3} ms",
+            since.elapsed().as_secs_f64() * 1e3
+        );
+        *since = std::time::Instant::now();
+    }
+}
+
 /// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result
 /// sewn into bodies, ready to write, with sewing's measure of it and the
 /// contact that would explain a result that does not certify
@@ -191,10 +211,14 @@ fn sewn(
     op: BooleanOp,
     options: &BooleanOptions,
 ) -> Result<(sew::Sewn, sew::SewnMeasure, check::Contact), GeneralBooleanError> {
+    let mut t = std::time::Instant::now();
     snap::snap_near_coincident(model, a, b)?;
+    lap("snap", &mut t);
     let model = &*model;
     let work = planar::Work::new(model, a, b)?;
+    t = std::time::Instant::now();
     let (selected, accounts) = work.select(op)?;
+    lap("classify and select", &mut t);
     if options.refuse_disjoint_difference
         && op == BooleanOp::Difference
         && !work.touches()
@@ -212,7 +236,9 @@ fn sewn(
         witnesses: check::witnesses(model, a, b, op, &accounts),
         taken: work.taken_as_contact().to_vec(),
     };
+    lap("read witnesses", &mut t);
     let (sewn, measure) = sew::sew(selected)?;
+    lap("sew", &mut t);
     Ok((sewn, measure, contact))
 }
 

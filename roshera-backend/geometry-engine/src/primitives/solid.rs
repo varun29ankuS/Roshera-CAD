@@ -600,6 +600,10 @@ pub struct Solid {
     /// (identical geometry ⇒ identical certificate) with last-write-wins and
     /// no torn state.
     cached_certificate: RwLock<Option<crate::primitives::provenance::ValidityCertificate>>,
+    /// The half of the certificate that settles validity, kept from the
+    /// operation that made the solid for the certificate read after it.
+    /// Cleared with the certificate.
+    gate_checks: RwLock<Option<Arc<crate::primitives::topology_builder::GateChecks>>>,
     /// **P1 enforcement.** The last FULL certificate computed since this
     /// solid's LAST REAL MUTATION — `None` means mutated (or never
     /// certified) since then. Deliberately a SEPARATE field from
@@ -763,6 +767,7 @@ impl Clone for Solid {
             cached_mass_props: self.cached_mass_props.clone(),
             cached_stats: self.cached_stats.clone(),
             cached_certificate: RwLock::new(self.cached_certificate.read().clone()),
+            gate_checks: RwLock::new(self.gate_checks.read().clone()),
             verified_certificate: RwLock::new(self.verified_certificate.read().clone()),
             display_mesh: RwLock::new(self.display_mesh.read().clone()),
             mutation_epoch: std::sync::atomic::AtomicU64::new(self.mutation_epoch()),
@@ -804,6 +809,7 @@ impl Solid {
             cached_mass_props: None,
             cached_stats: None,
             cached_certificate: RwLock::new(None),
+            gate_checks: RwLock::new(None),
             verified_certificate: RwLock::new(None),
             display_mesh: RwLock::new(None),
             mutation_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -858,6 +864,7 @@ impl Solid {
             cached_mass_props: self.cached_mass_props.clone(),
             cached_stats: self.cached_stats.clone(),
             cached_certificate: RwLock::new(self.cached_certificate.read().clone()),
+            gate_checks: RwLock::new(self.gate_checks.read().clone()),
             verified_certificate: RwLock::new(self.verified_certificate.read().clone()),
             display_mesh: RwLock::new(self.display_mesh.read().clone()),
             mutation_epoch: std::sync::atomic::AtomicU64::new(self.mutation_epoch()),
@@ -1483,9 +1490,11 @@ impl Solid {
         // sees the new epoch and refuses — never stores a mesh of the shape
         // this call is retiring.
         let mut mesh = self.display_mesh.write();
+        let mut checks = self.gate_checks.write();
         self.mutation_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *mesh = None;
+        *checks = None;
     }
 
     /// How many times this solid has been touched (every
@@ -1518,6 +1527,26 @@ impl Solid {
         }
         *slot = Some(mesh);
         true
+    }
+
+    /// The validity checks kept since the last change, if any were made.
+    pub(crate) fn cached_gate_checks(
+        &self,
+    ) -> Option<Arc<crate::primitives::topology_builder::GateChecks>> {
+        self.gate_checks.read().clone()
+    }
+
+    /// Keep the validity checks of the solid as it stood at `epoch`; dropped
+    /// when it has changed since (see [`Self::store_display_mesh`]).
+    pub(crate) fn store_gate_checks(
+        &self,
+        checks: Arc<crate::primitives::topology_builder::GateChecks>,
+        epoch: u64,
+    ) {
+        let mut slot = self.gate_checks.write();
+        if self.mutation_epoch() == epoch {
+            *slot = Some(checks);
+        }
     }
 
     /// The cached certificate snapshot, or `None` when dirty / never computed.

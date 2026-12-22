@@ -656,44 +656,81 @@ fn purge_face_sidecars(model: &mut BRepModel, face_id: FaceId) {
     }
 }
 
+/// Everything the model's own topology refers to, read once: vertices by
+/// edges, edges by loops, loops by faces, faces by shells, shells by solids.
+struct InUse {
+    vertices: std::collections::HashSet<VertexId>,
+    edges: std::collections::HashSet<EdgeId>,
+    loops: std::collections::HashSet<LoopId>,
+    faces: std::collections::HashSet<FaceId>,
+    shells: std::collections::HashSet<ShellId>,
+}
+
+impl InUse {
+    fn of(model: &BRepModel) -> Self {
+        Self {
+            vertices: model
+                .edges
+                .iter()
+                .flat_map(|(_, e)| [e.start_vertex, e.end_vertex])
+                .collect(),
+            edges: model
+                .loops
+                .iter()
+                .flat_map(|(_, l)| l.edges.iter().copied())
+                .collect(),
+            loops: model
+                .faces
+                .iter()
+                .flat_map(|(_, f)| {
+                    std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied())
+                })
+                .collect(),
+            faces: model
+                .shells
+                .iter()
+                .flat_map(|(_, s)| s.faces.iter().copied())
+                .collect(),
+            shells: model
+                .solids
+                .iter()
+                .flat_map(|(_, s)| {
+                    std::iter::once(s.outer_shell)
+                        .chain(s.inner_shells.iter().copied())
+                        .chain(s.peer_shells.iter().copied())
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Entities nothing refers to. One pass over the model: asking of each entity
+/// whether any other uses it took a pass per entity, so every hole drilled in
+/// a plate cost more than the last (0.3 s a hole at 25 holes, 1.3 s at 80).
 fn find_orphaned_entities(model: &BRepModel) -> Vec<(EntityType, u32)> {
+    let used = InUse::of(model);
     let mut orphans = Vec::new();
-
-    // Find orphaned vertices
-    for (vertex_id, _) in model.vertices.iter() {
-        if !is_vertex_used(model, vertex_id) {
-            orphans.push((EntityType::Vertex, vertex_id));
+    let mut keep = |kind: EntityType, id: u32, is_used: bool| {
+        if !is_used {
+            orphans.push((kind, id));
         }
+    };
+    for (id, _) in model.vertices.iter() {
+        keep(EntityType::Vertex, id, used.vertices.contains(&id));
     }
-
-    // Find orphaned edges
-    for (edge_id, _) in model.edges.iter() {
-        if !is_edge_used(model, edge_id) {
-            orphans.push((EntityType::Edge, edge_id));
-        }
+    for (id, _) in model.edges.iter() {
+        keep(EntityType::Edge, id, used.edges.contains(&id));
     }
-
-    // Find orphaned loops
-    for (loop_id, _) in model.loops.iter() {
-        if !is_loop_used(model, loop_id) {
-            orphans.push((EntityType::Loop, loop_id));
-        }
+    for (id, _) in model.loops.iter() {
+        keep(EntityType::Loop, id, used.loops.contains(&id));
     }
-
-    // Find orphaned faces
-    for (face_id, _) in model.faces.iter() {
-        if !is_face_used(model, face_id) {
-            orphans.push((EntityType::Face, face_id));
-        }
+    for (id, _) in model.faces.iter() {
+        keep(EntityType::Face, id, used.faces.contains(&id));
     }
-
-    // Find orphaned shells
-    for (shell_id, _) in model.shells.iter() {
-        if !is_shell_used(model, shell_id) {
-            orphans.push((EntityType::Shell, shell_id));
-        }
+    for (id, _) in model.shells.iter() {
+        keep(EntityType::Shell, id, used.shells.contains(&id));
     }
-
     orphans
 }
 
@@ -833,45 +870,6 @@ fn apply_delete_filter(model: &BRepModel, filter: &DeleteFilter) -> HashSet<(Ent
 fn is_vertex_used(model: &BRepModel, vertex_id: VertexId) -> bool {
     for (_, edge) in model.edges.iter() {
         if edge.start_vertex == vertex_id || edge.end_vertex == vertex_id {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_edge_used(model: &BRepModel, edge_id: EdgeId) -> bool {
-    for (_, loop_) in model.loops.iter() {
-        if loop_.edges.contains(&edge_id) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_loop_used(model: &BRepModel, loop_id: LoopId) -> bool {
-    for (_, face) in model.faces.iter() {
-        if face.outer_loop == loop_id || face.inner_loops.contains(&loop_id) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_face_used(model: &BRepModel, face_id: FaceId) -> bool {
-    for (_, shell) in model.shells.iter() {
-        if shell.faces.contains(&face_id) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_shell_used(model: &BRepModel, shell_id: ShellId) -> bool {
-    for (_, solid) in model.solids.iter() {
-        if solid.outer_shell == shell_id
-            || solid.inner_shells.contains(&shell_id)
-            || solid.peer_shells.contains(&shell_id)
-        {
             return true;
         }
     }
@@ -1065,5 +1063,117 @@ mod tombstone_liveness_tests {
             "a face referencing a removed loop must be reported as a dangling \
              reference, got {result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    fn is_edge_used(model: &BRepModel, edge_id: EdgeId) -> bool {
+        for (_, loop_) in model.loops.iter() {
+            if loop_.edges.contains(&edge_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_loop_used(model: &BRepModel, loop_id: LoopId) -> bool {
+        for (_, face) in model.faces.iter() {
+            if face.outer_loop == loop_id || face.inner_loops.contains(&loop_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_face_used(model: &BRepModel, face_id: FaceId) -> bool {
+        for (_, shell) in model.shells.iter() {
+            if shell.faces.contains(&face_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_shell_used(model: &BRepModel, shell_id: ShellId) -> bool {
+        for (_, solid) in model.solids.iter() {
+            if solid.outer_shell == shell_id
+                || solid.inner_shells.contains(&shell_id)
+                || solid.peer_shells.contains(&shell_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Asked of each entity in turn, as it used to be.
+    fn one_at_a_time(model: &BRepModel) -> Vec<(EntityType, u32)> {
+        let mut out = Vec::new();
+        let v = model.vertices.iter().map(|(i, _)| i);
+        out.extend(
+            v.filter(|&i| !is_vertex_used(model, i))
+                .map(|i| (EntityType::Vertex, i)),
+        );
+        let e = model.edges.iter().map(|(i, _)| i);
+        out.extend(
+            e.filter(|&i| !is_edge_used(model, i))
+                .map(|i| (EntityType::Edge, i)),
+        );
+        let l = model.loops.iter().map(|(i, _)| i);
+        out.extend(
+            l.filter(|&i| !is_loop_used(model, i))
+                .map(|i| (EntityType::Loop, i)),
+        );
+        let f = model.faces.iter().map(|(i, _)| i);
+        out.extend(
+            f.filter(|&i| !is_face_used(model, i))
+                .map(|i| (EntityType::Face, i)),
+        );
+        let s = model.shells.iter().map(|(i, _)| i);
+        out.extend(
+            s.filter(|&i| !is_shell_used(model, i))
+                .map(|i| (EntityType::Shell, i)),
+        );
+        out
+    }
+
+    /// The same entities in the same order at every level: whole solids, then
+    /// a solid, a shell, a face, a loop and an edge taken away in turn.
+    #[test]
+    fn one_pass_finds_what_asking_each_found() {
+        let mut model = BRepModel::new();
+        let mut b = TopologyBuilder::new(&mut model);
+        let made = [
+            b.create_box_3d(20.0, 10.0, 5.0),
+            b.create_cylinder_3d(Point3::ORIGIN, Vector3::Z, 4.0, 12.0),
+            b.create_box_3d(3.0, 3.0, 3.0),
+        ];
+        let ids: Vec<u32> = made
+            .into_iter()
+            .map(|g| match g {
+                Ok(GeometryId::Solid(id)) => id,
+                other => panic!("no solid: {other:?}"),
+            })
+            .collect();
+        assert_eq!(find_orphaned_entities(&model), one_at_a_time(&model));
+        model.solids.remove(ids[2]);
+        let mut found = 0;
+        for level in 0..5 {
+            let fast = find_orphaned_entities(&model);
+            assert_eq!(fast, one_at_a_time(&model), "level {level}");
+            found += fast.len();
+            for (kind, id) in fast {
+                delete_entity(&mut model, kind, id).expect("removed");
+            }
+        }
+        // The third box: 1 shell, 6 faces, 6 loops, 12 edges, 8 vertices.
+        assert_eq!(found, 33);
+        assert!(find_orphaned_entities(&model).is_empty());
+        assert_eq!(model.solids.iter().count(), 2);
     }
 }

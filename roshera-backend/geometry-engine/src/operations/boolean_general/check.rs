@@ -2,8 +2,10 @@
 //! after it is written, and refused with a type where a check fails (the
 //! caller's rollback then leaves the model as it was).
 //!
-//! 1. The certificate's seven solidity flags, on every result (cached for
-//!    the next reader). A result that does not certify is refused:
+//! 1. The certificate's seven solidity flags, on every result
+//!    (`BRepModel::failed_validity_flags`: the certificate's own checks,
+//!    without the half that describes the solid and accepts nothing). A
+//!    result that does not certify is refused:
 //!    [`GeneralBooleanError::UnsupportedContact`] where the operands touch,
 //!    two curved faces cut each other or two coaxial cylinders lie a hair
 //!    apart (the contacts the pipeline is newest at), else
@@ -273,21 +275,7 @@ fn certified(
     id: SolidId,
     contact: &Contact,
 ) -> Result<(), GeneralBooleanError> {
-    let c = model.certify_solid(id);
-    let flags = [
-        (c.brep_valid, "B-rep validation"),
-        (c.watertight, "watertight"),
-        (c.manifold, "manifold"),
-        (c.oriented, "oriented"),
-        (c.shells_outward, "shells outward"),
-        (c.self_intersection_free, "no self-intersection"),
-        (c.topology.consistent.is_sound(), "topology"),
-    ];
-    let failed: Vec<&str> = flags
-        .iter()
-        .filter(|(ok, _)| !ok)
-        .map(|&(_, what)| what)
-        .collect();
+    let failed = model.failed_validity_flags(id);
     if failed.is_empty() {
         return Ok(());
     }

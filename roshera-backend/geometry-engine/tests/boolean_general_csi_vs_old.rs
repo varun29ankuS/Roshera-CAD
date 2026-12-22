@@ -446,8 +446,7 @@ fn bounded(s: &S) -> Box<dyn geometry_engine::primitives::surface::Surface> {
 }
 
 fn write_csv(rows: &[String]) {
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch-conformance/p3a");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).to_path_buf();
     std::fs::create_dir_all(&dir).ok();
     let mut f = std::fs::File::create(dir.join("csi_compare.csv")).expect("csv");
     writeln!(

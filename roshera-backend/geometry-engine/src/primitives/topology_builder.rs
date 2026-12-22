@@ -3408,19 +3408,30 @@ impl BRepModel {
         self.compute_certificate_from_validation(solid_id, labels_consistent, &v.errors, debris)
     }
 
-    /// The certificate body, given the solid's scoped B-Rep validation
-    /// errors and the model's orphan-face count. Both are model-wide sweeps,
-    /// so a batch ([`Self::certify_solids`]) computes them once and hands
-    /// each solid its share; the single-solid path computes them here.
-    fn compute_certificate_from_validation(
-        &self,
-        solid_id: SolidId,
-        labels_consistent: crate::primitives::provenance::LabelsConsistency,
-        brep_errors: &[crate::primitives::validation::ValidationError],
-        model_debris_orphan_faces: usize,
-    ) -> crate::primitives::provenance::ValidityCertificate {
-        use crate::primitives::provenance::ValidityCertificate;
-        let brep_valid = brep_errors.is_empty();
+    /// The checks that settle whether `solid_id` is a valid closed solid: its
+    /// certification mesh closed, manifold, oriented and enclosing the right
+    /// sign, its Betti numbers agreeing, and no face running through another.
+    /// The other half of the certificate (how the DISPLAY mesh looks, the
+    /// recognised features, the linked sketch) describes the solid; it is not
+    /// needed to accept one, and costs as much again or more.
+    ///
+    /// Kept on the solid until it changes: the operation that made it asks
+    /// first, and the certificate read next asks the same.
+    fn gate_checks(&self, solid_id: SolidId) -> std::sync::Arc<GateChecks> {
+        let Some(solid) = self.solids.get(solid_id) else {
+            return std::sync::Arc::new(self.compute_gate_checks(solid_id));
+        };
+        if let Some(kept) = solid.cached_gate_checks() {
+            return kept;
+        }
+        let epoch = solid.mutation_epoch();
+        let checks = std::sync::Arc::new(self.compute_gate_checks(solid_id));
+        solid.store_gate_checks(std::sync::Arc::clone(&checks), epoch);
+        checks
+    }
+
+    /// [`Self::gate_checks`], computed.
+    fn compute_gate_checks(&self, solid_id: SolidId) -> GateChecks {
         let prof = cert_profile_enabled();
         let lap = |label: &str, t: std::time::Instant| {
             if prof {
@@ -3456,8 +3467,13 @@ impl BRepModel {
             let key = |p: &crate::tessellation::TessellationParams| {
                 crate::tessellation::params_key(&crate::tessellation::effective_params(s, self, p))
             };
-            (key(&display_params) == key(&certificate_params))
-                .then(|| crate::tessellation::tessellate_solid(s, self, &display_params))
+            (key(&display_params) == key(&certificate_params)).then(|| {
+                std::sync::Arc::new(crate::tessellation::tessellate_solid(
+                    s,
+                    self,
+                    &display_params,
+                ))
+            })
         });
         // The certification mesh: the shared one, or the solid meshed at the
         // certification chord (what `manifold_and_shell_orientation_report`
@@ -3469,7 +3485,7 @@ impl BRepModel {
                 .get(solid_id)
                 .map(|s| crate::tessellation::tessellate_solid(&s, self, &certificate_params))
         };
-        let certificate_mesh = shared_mesh.as_ref().or(own_certificate_mesh.as_ref());
+        let certificate_mesh = shared_mesh.as_deref().or(own_certificate_mesh.as_ref());
         let analysed = certificate_mesh.and_then(|mesh| {
             crate::harness::watertight::manifold_and_shell_orientation_report_of_mesh(
                 self,
@@ -3489,6 +3505,81 @@ impl BRepModel {
         );
         drop(own_certificate_mesh);
         lap("topology", t);
+        // Self-intersection at a COARSE chord (gross self-overlap is visible at
+        // low density; keeps the O(n²) pair scan cheap for this on-demand check).
+        let t = std::time::Instant::now();
+        let self_intersection =
+            crate::harness::self_intersection::self_intersection_report(self, solid_id, 0.5);
+        lap("self-intersection", t);
+        GateChecks {
+            analysed,
+            topology,
+            self_intersection,
+            shared_mesh,
+        }
+    }
+
+    /// Which of the seven validity flags `solid_id` fails, by name; empty when
+    /// it is a valid closed solid. The same B-Rep validation and the same
+    /// [`Self::gate_checks`] the certificate reads, so the two cannot
+    /// disagree. An operation that must accept or refuse its own result asks
+    /// this. It leaves no certificate and does not mark the solid verified; the
+    /// checks themselves are kept for the certificate to read.
+    pub(crate) fn failed_validity_flags(&self, solid_id: SolidId) -> Vec<&'static str> {
+        use crate::primitives::validation::{validate_solid_scoped, ValidationLevel};
+        let brep = validate_solid_scoped(self, solid_id, self.tolerance, ValidationLevel::Standard);
+        let checks = self.gate_checks(solid_id);
+        let mesh = checks.analysed.as_ref();
+        let flags = [
+            (brep.errors.is_empty(), "B-rep validation"),
+            (mesh.is_some_and(|(r, _)| r.closed), "watertight"),
+            (
+                mesh.is_some_and(|(r, _)| r.nonmanifold_edges == 0),
+                "manifold",
+            ),
+            (mesh.is_some_and(|(r, _)| r.oriented), "oriented"),
+            (
+                mesh.is_some_and(|(_, wrong)| wrong.is_empty()),
+                "shells outward",
+            ),
+            (!checks.self_intersection.intersects, "no self-intersection"),
+            (checks.topology.consistent.is_sound(), "topology"),
+        ];
+        flags
+            .into_iter()
+            .filter(|(ok, _)| !ok)
+            .map(|(_, what)| what)
+            .collect()
+    }
+
+    /// The certificate body, given the solid's scoped B-Rep validation
+    /// errors and the model's orphan-face count. Both are model-wide sweeps,
+    /// so a batch ([`Self::certify_solids`]) computes them once and hands
+    /// each solid its share; the single-solid path computes them here.
+    fn compute_certificate_from_validation(
+        &self,
+        solid_id: SolidId,
+        labels_consistent: crate::primitives::provenance::LabelsConsistency,
+        brep_errors: &[crate::primitives::validation::ValidationError],
+        model_debris_orphan_faces: usize,
+    ) -> crate::primitives::provenance::ValidityCertificate {
+        use crate::primitives::provenance::ValidityCertificate;
+        let brep_valid = brep_errors.is_empty();
+        let prof = cert_profile_enabled();
+        let lap = |label: &str, t: std::time::Instant| {
+            if prof {
+                eprintln!(
+                    "[cert-profile] solid {solid_id} {label}: {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        };
+        let GateChecks {
+            analysed,
+            topology,
+            self_intersection,
+            shared_mesh,
+        } = (*self.gate_checks(solid_id)).clone();
         let (report, misoriented_shells) = match analysed {
             Some((r, w)) => (Some(r), w),
             None => (None, Vec::new()),
@@ -3525,13 +3616,7 @@ impl BRepModel {
             ),
             None => (false, false, false, 0, 0, 0, 0, 0),
         };
-        // Self-intersection at a COARSE chord (gross self-overlap is visible at
-        // low density; keeps the O(n²) pair scan cheap for this on-demand check).
-        let t = std::time::Instant::now();
-        let self_intersection =
-            crate::harness::self_intersection::self_intersection_report(self, solid_id, 0.5);
         let self_intersection_free = !self_intersection.intersects;
-        lap("self-intersection", t);
         let t = std::time::Instant::now();
         // FIX 2 — cross-entity consistency: is the solid's linked construction
         // geometry (source sketch) still co-located with the solid? Tri-state,
@@ -3547,10 +3632,19 @@ impl BRepModel {
         // One display-resolution mesh feeds both quality checks below: meshing
         // an imported part can take tens of seconds, and each check used to
         // mesh it again on its own.
-        let display_mesh = shared_mesh.or_else(|| {
-            self.solids
-                .get(solid_id)
-                .map(|s| crate::tessellation::tessellate_solid(&s, self, &display_params))
+        // It is the mesh the viewport shows, so it is taken from the solid when
+        // it holds one and left there when it does not: the scene used to
+        // mesh the same solid at the same parameters again.
+        let display_mesh = self.solids.get(solid_id).map(|s| {
+            s.cached_display_mesh().unwrap_or_else(|| {
+                let epoch = s.mutation_epoch();
+                let mesh = shared_mesh.unwrap_or_else(|| {
+                    let params = crate::tessellation::TessellationParams::default();
+                    std::sync::Arc::new(crate::tessellation::tessellate_solid(&s, self, &params))
+                });
+                s.store_display_mesh(std::sync::Arc::clone(&mesh), epoch);
+                mesh
+            })
         });
         lap("display mesh", t);
         let t = std::time::Instant::now();
@@ -8459,6 +8553,21 @@ fn cert_profile_enabled() -> bool {
     std::env::var_os("ROSHERA_CERT_PROFILE").is_some_and(|v| !v.is_empty())
 }
 
+/// What [`BRepModel::gate_checks`] found.
+#[derive(Debug, Clone)]
+pub(crate) struct GateChecks {
+    /// The certification mesh's edges and the shells of the wrong sign; `None`
+    /// when the solid does not mesh.
+    analysed: Option<(
+        crate::harness::watertight::ManifoldReport,
+        Vec<crate::primitives::provenance::MisorientedShell>,
+    )>,
+    topology: crate::primitives::provenance::TopologyCertificate,
+    self_intersection: crate::harness::self_intersection::SelfIntersectionReport,
+    /// The display mesh, when it was the certification mesh too.
+    shared_mesh: Option<std::sync::Arc<crate::tessellation::TriangleMesh>>,
+}
+
 /// What [`blocking_evidence`] reads: each gated check's verdict and the
 /// per-face measurements behind it.
 struct BlockingInputs<'a> {
@@ -10621,5 +10730,125 @@ mod mesh_guard_tests {
             !boundary_disagrees_with_mesh(&exact, &mesh, mesh.surface_area, chord, 100.0),
             "the band over the whole area should have hidden it (premise of this test)"
         );
+    }
+}
+
+#[cfg(test)]
+mod validity_gate_tests {
+    use super::*;
+    use crate::math::Point3;
+
+    fn solid(model: &mut BRepModel, kind: usize) -> SolidId {
+        let mut b = TopologyBuilder::new(model);
+        let made = match kind {
+            0 => b.create_box_3d(20.0, 10.0, 5.0),
+            1 => b.create_cylinder_3d(Point3::ORIGIN, crate::math::Vector3::Z, 4.0, 12.0),
+            _ => b.create_sphere_3d(Point3::ORIGIN, 6.0),
+        };
+        match made {
+            Ok(GeometryId::Solid(id)) => id,
+            other => panic!("no solid: {other:?}"),
+        }
+    }
+
+    fn certified_failures(model: &mut BRepModel, id: SolidId) -> Vec<&'static str> {
+        let c = model.certify_solid(id);
+        [
+            (c.brep_valid, "B-rep validation"),
+            (c.watertight, "watertight"),
+            (c.manifold, "manifold"),
+            (c.oriented, "oriented"),
+            (c.shells_outward, "shells outward"),
+            (c.self_intersection_free, "no self-intersection"),
+            (c.topology.consistent.is_sound(), "topology"),
+        ]
+        .into_iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, what)| what)
+        .collect()
+    }
+
+    /// The gate an operation accepts its result by, and the certificate read
+    /// later, are the same checks: on sound solids and on broken ones.
+    #[test]
+    fn the_gate_and_the_certificate_agree() {
+        for kind in 0..3 {
+            let mut model = BRepModel::new();
+            let id = solid(&mut model, kind);
+            assert!(model.failed_validity_flags(id).is_empty(), "kind {kind}");
+            assert!(certified_failures(&mut model, id).is_empty(), "kind {kind}");
+
+            // A face taken out leaves the solid open.
+            let shell = model.solids.get(id).map(|s| s.outer_shell).expect("shell");
+            model.shells.get_mut(shell).expect("shell").faces.pop();
+            model
+                .solids
+                .get(id)
+                .expect("solid")
+                .invalidate_certificate();
+            let gate = model.failed_validity_flags(id);
+            assert!(!gate.is_empty(), "an open solid passed, kind {kind}");
+            assert_eq!(gate, certified_failures(&mut model, id), "kind {kind}");
+        }
+    }
+
+    /// The gate leaves no certificate behind: it has not checked everything
+    /// one states.
+    #[test]
+    fn the_gate_does_not_pass_for_a_certificate() {
+        let mut model = BRepModel::new();
+        let id = solid(&mut model, 0);
+        model
+            .solids
+            .get(id)
+            .expect("solid")
+            .invalidate_certificate();
+        assert!(model.failed_validity_flags(id).is_empty());
+        let solid = model.solids.get(id).expect("solid");
+        assert!(solid.cached_certificate().is_none());
+        // What it did find is kept for the certificate, and only until the
+        // solid changes.
+        let kept = solid.cached_gate_checks().expect("kept");
+        model.certify_solid(id);
+        let solid = model.solids.get(id).expect("solid");
+        let after = solid.cached_gate_checks().expect("still there");
+        assert!(std::sync::Arc::ptr_eq(&kept, &after), "checked again");
+        solid.invalidate_certificate();
+        assert!(solid.cached_gate_checks().is_none());
+    }
+
+    /// The display mesh a certificate judged is the one the viewport gets,
+    /// and one the viewport already has is the one judged: made once.
+    #[test]
+    fn the_certificate_and_the_viewport_share_one_display_mesh() {
+        let mut model = BRepModel::new();
+        let id = solid(&mut model, 2);
+        model.certify_solid(id);
+        let kept = |m: &BRepModel| m.solids.get(id).and_then(|s| s.cached_display_mesh());
+        let first = kept(&model).expect("the certificate leaves its display mesh");
+        let params = crate::tessellation::TessellationParams::default();
+        let fresh = {
+            let s = model.solids.get(id).expect("solid");
+            crate::tessellation::tessellate_solid(&s, &model, &params)
+        };
+        assert_eq!(
+            first.triangles, fresh.triangles,
+            "the viewport's own parameters"
+        );
+
+        model
+            .solids
+            .get(id)
+            .expect("solid")
+            .invalidate_certificate();
+        assert!(kept(&model).is_none(), "a changed solid keeps no mesh");
+        let mine = std::sync::Arc::new(fresh);
+        {
+            let s = model.solids.get(id).expect("solid");
+            assert!(s.store_display_mesh(std::sync::Arc::clone(&mine), s.mutation_epoch()));
+        }
+        model.certify_solid(id);
+        let after = kept(&model).expect("still there");
+        assert!(std::sync::Arc::ptr_eq(&after, &mine), "meshed again");
     }
 }

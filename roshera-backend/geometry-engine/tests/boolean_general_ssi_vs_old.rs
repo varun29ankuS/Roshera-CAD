@@ -694,8 +694,7 @@ fn the_new_ssi_against_the_old_on_quality_and_speed() {
             }
         }
     }
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.scratch-conformance/p2b/ssi_compare.csv");
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ssi_compare.csv");
     std::fs::write(&out, rows.join("\n") + "\n").unwrap();
     println!("written {}", out.display());
     assert!(

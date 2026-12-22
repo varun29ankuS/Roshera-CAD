@@ -290,8 +290,7 @@ fn point_in_face_new_against_old() {
             }
         }
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.scratch-conformance/p3b/domain_compare.csv");
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("domain_compare.csv");
     let mut f = std::fs::File::create(&path).expect("csv");
     writeln!(
         f,

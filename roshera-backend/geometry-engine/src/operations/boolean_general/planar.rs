@@ -991,6 +991,7 @@ pub(crate) struct Work<'m> {
 impl<'m> Work<'m> {
     /// Stages 1 to 5's inputs: the boundary and cuts of every face.
     pub(crate) fn new(model: &'m BRepModel, a: SolidId, b: SolidId) -> Result<Work<'m>> {
+        let mut t = std::time::Instant::now();
         let mut faces: Vec<OpFace<'m>> = Vec::new();
         for (side, solid) in [a, b].into_iter().enumerate() {
             for fid in solid_faces(model, solid)? {
@@ -1038,11 +1039,17 @@ impl<'m> Work<'m> {
             thin: false,
             taken: Vec::new(),
         };
+        super::lap("read faces and edges", &mut t);
         w.find_coplanar()?;
+        super::lap("coplanar pairs", &mut t);
         w.meet()?;
+        super::lap("edge-face meets", &mut t);
         w.face_curves()?;
+        super::lap("face-face curves", &mut t);
         w.split_all()?;
+        super::lap("split", &mut t);
         w.face_pieces()?;
+        super::lap("face pieces", &mut t);
         Ok(w)
     }
 

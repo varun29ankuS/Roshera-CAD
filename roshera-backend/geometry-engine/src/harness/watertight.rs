@@ -1415,11 +1415,39 @@ fn project_uv(
     surface.closest_point(&p, tol).ok()
 }
 
+/// Where a face's mesh vertices land on its surface, each found once.
+///
+/// A vertex belongs to about six facets and both checks ask for every corner
+/// of every facet: some twelve projections of one point. Only a vertex that
+/// carries its own (u, v) is kept: its projection starts there, so it is the
+/// same whoever asks. One without starts from the last answer and is projected
+/// each time, as before.
+#[derive(Default, Clone)]
+struct CornerProjections(HashMap<u32, Option<(f64, f64)>>);
+
+impl CornerProjections {
+    fn project(
+        &mut self,
+        surface: &dyn crate::primitives::surface::Surface,
+        index: u32,
+        vertex: &crate::tessellation::MeshVertex,
+        last: Option<(f64, f64)>,
+    ) -> Option<(f64, f64)> {
+        let Some(own) = vertex.uv else {
+            return project_uv(surface, vertex.position, last);
+        };
+        *self
+            .0
+            .entry(index)
+            .or_insert_with(|| project_uv(surface, vertex.position, Some(own)))
+    }
+}
+
 fn measure_face_u_spans(
     mesh: &TriangleMesh,
     model: &BRepModel,
     has_faces: bool,
-) -> HashMap<u32, f64> {
+) -> (HashMap<u32, f64>, HashMap<u32, CornerProjections>) {
     // Each periodic face's vertices are projected in that face's mesh order
     // (the last projection seeds the next -- see `project_uv`), so faces run
     // in parallel with every projection unchanged.
@@ -1433,7 +1461,7 @@ fn measure_face_u_spans(
         });
         groups[slot].1.push(i);
     }
-    let us_by_face: Vec<(u32, Vec<f64>)> = {
+    let by_face: Vec<(u32, Vec<f64>, CornerProjections)> = {
         use rayon::prelude::*;
         groups
             .par_iter()
@@ -1445,19 +1473,26 @@ fn measure_face_u_spans(
                 let p = surface.period_u()?;
                 let mut last_seed: Option<(f64, f64)> = None;
                 let mut us = Vec::with_capacity(3 * tris.len());
+                let mut corners = CornerProjections::default();
                 for &i in tris {
                     for &vi in mesh.triangles[i].iter() {
                         let v = mesh.vertices[vi as usize];
-                        if let Some(uv) = project_uv(surface, v.position, v.uv.or(last_seed)) {
+                        if let Some(uv) = corners.project(surface, vi, &v, last_seed) {
                             last_seed = Some(uv);
                             us.push(uv.0.rem_euclid(p));
                         }
                     }
                 }
-                Some((*fid, us))
+                Some((*fid, us, corners))
             })
             .collect()
     };
+    let mut corners_by_face = HashMap::new();
+    let mut us_by_face = Vec::with_capacity(by_face.len());
+    for (fid, us, corners) in by_face {
+        corners_by_face.insert(fid, corners);
+        us_by_face.push((fid, us));
+    }
 
     let mut spans = HashMap::new();
     for (fid, mut us) in us_by_face {
@@ -1482,7 +1517,7 @@ fn measure_face_u_spans(
         }
         spans.insert(fid, p - max_gap);
     }
-    spans
+    (spans, corners_by_face)
 }
 
 /// **Mesh-quality** verdict — the render mesh against the CAD tessellation rules:
@@ -1526,7 +1561,7 @@ pub fn mesh_quality_with_normals(
     // Every periodic face's own u-extent, measured before any facet is judged.
     // `is_bridging_facet` cannot decide the exactly-half-period case from the
     // facet alone, and this is the only thing that separates the two readings.
-    let face_spans = measure_face_u_spans(&mesh, model, has_faces);
+    let (face_spans, spans_corners) = measure_face_u_spans(&mesh, model, has_faces);
 
     // How far a facet's centroid may sit off the true surface and still be
     // ON it: the mesh's own chord -- the default chord, floored to the part's
@@ -1586,6 +1621,8 @@ pub fn mesh_quality_with_normals(
         let mut entry: Option<(f64, f64, f64, usize)> = None;
         // The last projection on this face seeds the next (see `project_uv`).
         let mut crossing_seed: Option<(f64, f64)> = None;
+        // The span measure has projected this face's corners already.
+        let mut corners = spans_corners.get(&fid).cloned().unwrap_or_default();
         // Only a face that closes on itself (periodic in u) can be bridged;
         // on any other the corner projections would be read by nothing.
         let face_surface = model
@@ -1651,12 +1688,14 @@ pub fn mesh_quality_with_normals(
             let Some((surface, p)) = face_surface else {
                 continue;
             };
-            let mut corner = |v: crate::tessellation::MeshVertex| {
-                let uv = project_uv(surface, v.position, v.uv.or(crossing_seed))?;
+            let mut corner = |k: usize, v: crate::tessellation::MeshVertex| {
+                let uv = corners.project(surface, tri[k], &v, crossing_seed)?;
                 crossing_seed = Some(uv);
                 Some(uv)
             };
-            let Some((uv0, uv1, uv2)) = (|| Some((corner(v0)?, corner(v1)?, corner(v2)?)))() else {
+            let Some((uv0, uv1, uv2)) =
+                (|| Some((corner(0, v0)?, corner(1, v1)?, corner(2, v2)?)))()
+            else {
                 continue;
             };
             // The face's own u-extent is the discriminator -- see
@@ -1668,12 +1707,14 @@ pub fn mesh_quality_with_normals(
             // be reading noise. Checked only for facets that already passed the
             // span screen -- 4 of 19800 on a sphere -- so the two extra surface
             // evaluations cost nothing on the common path.
-            let at_singularity = [uv0, uv1, uv2]
-                .iter()
-                .any(|uv| u_is_degenerate_at(surface, uv.1, p))
-                || [p0, p1, p2].iter().any(|&q| at_pole_point(surface, q, p))
-                || facet_encloses_pole(surface, [p0, p1, p2], p, on_surface_tol);
-            if !at_singularity && is_bridging_facet(uv0.0, uv1.0, uv2.0, p, span) {
+            let at_singularity = || {
+                [uv0, uv1, uv2]
+                    .iter()
+                    .any(|uv| u_is_degenerate_at(surface, uv.1, p))
+                    || [p0, p1, p2].iter().any(|&q| at_pole_point(surface, q, p))
+                    || facet_encloses_pole(surface, [p0, p1, p2], p, on_surface_tol)
+            };
+            if is_bridging_facet(uv0.0, uv1.0, uv2.0, p, span) && !at_singularity() {
                 // A corner ON a pole that is not an end of the surface's
                 // domain (a cone's apex, with the cone unbounded either
                 // way), and whose projection lands a hair off it: judged at
@@ -3337,5 +3378,61 @@ mod apex_corner_facet_tests {
     #[test]
     fn a_corner_moving_twice_the_bound_is_not_on_the_pole() {
         assert_eq!(bridges(apex_v_moving_by(2e-6)), 4);
+    }
+}
+
+#[cfg(test)]
+mod corner_projection_tests {
+    use super::*;
+    use crate::math::{Point3, Vector3};
+    use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+
+    /// Every corner of every facet, asked for in mesh order as the two checks
+    /// ask: the kept answer is the one a projection made there and then gives,
+    /// to the bit.
+    #[test]
+    fn a_kept_projection_is_the_projection() {
+        let mut model = BRepModel::new();
+        let mut b = TopologyBuilder::new(&mut model);
+        let solids: Vec<_> = [
+            b.create_sphere_3d(Point3::new(3.0, -2.0, 1.0), 6.0),
+            b.create_cylinder_3d(Point3::ORIGIN, Vector3::Z, 4.0, 12.0),
+            b.create_torus_3d(Point3::ORIGIN, Vector3::Z, 10.0, 3.0),
+        ]
+        .into_iter()
+        .map(|g| match g {
+            Ok(GeometryId::Solid(id)) => id,
+            other => panic!("no solid: {other:?}"),
+        })
+        .collect();
+        let mut asked = 0usize;
+        for id in solids {
+            let solid = model.solids.get(id).expect("solid");
+            let mesh = crate::tessellation::tessellate_solid(
+                &solid,
+                &model,
+                &TessellationParams::default(),
+            );
+            let mut kept: HashMap<u32, CornerProjections> = HashMap::new();
+            let mut last: HashMap<u32, Option<(f64, f64)>> = HashMap::new();
+            for (tri, &fid) in mesh.triangles.iter().zip(&mesh.face_map) {
+                let face = model.faces.get(fid).expect("face");
+                let surface = model.surfaces.get(face.surface_id).expect("surface");
+                let last = last.entry(fid).or_default();
+                for &vi in tri {
+                    let v = mesh.vertices[vi as usize];
+                    let direct = project_uv(surface, v.position, v.uv.or(*last));
+                    let got = kept.entry(fid).or_default().project(surface, vi, &v, *last);
+                    assert_eq!(
+                        got.map(|(a, b)| (a.to_bits(), b.to_bits())),
+                        direct.map(|(a, b)| (a.to_bits(), b.to_bits())),
+                        "solid {id} face {fid} vertex {vi}"
+                    );
+                    *last = direct.or(*last);
+                    asked += 1;
+                }
+            }
+        }
+        assert!(asked > 10_000, "only {asked} corners");
     }
 }
