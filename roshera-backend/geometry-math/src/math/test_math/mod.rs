@@ -26,7 +26,4 @@ mod stress_tests;
 mod performance_validation;
 
 #[cfg(test)]
-mod harness;
-
-#[cfg(test)]
 mod properties;

@@ -17,7 +17,8 @@
 
 ## Codebase
 - `roshera-backend/` — Rust workspace root (run cargo commands from here)
-  - `geometry-engine/` — B-Rep kernel: math (incl. exact predicates), primitives, operations (booleans, blends, extrude/revolve), sketch2d constraint solver, tessellation
+  - `geometry-math/` — vectors, tolerances, exact predicates, B-splines/NURBS, solvers; re-exported as `geometry_engine::math`
+  - `geometry-engine/` — B-Rep kernel: primitives, operations (booleans, blends, extrude/revolve), sketch2d constraint solver, tessellation
   - `api-server/` — Axum HTTP/WebSocket server (REST + realtime)
   - `assembly-engine/` — instance + mate model, SE(3) solve, interference checks
   - `ai-integration/` — Claude + OpenAI providers
@@ -35,6 +36,6 @@
 - Workspace lints DENY `unwrap`/`expect`/`panic` in production code
 - Disable debuginfo for test/dev builds — debug artifacts have filled the disk before:
   `CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false cargo test ...`
-- Large test sweeps: run chunked in the foreground (geometry-engine has 180+ test binaries); sweep `target/debug/deps` executables after big gates
+- Large test sweeps: run chunked in the foreground (geometry-engine: 7 grouped test programs, `tests/<group>/`, plus the timed ones that run alone; one file = `cargo test --test <group> <file>::`); sweep `target/debug/deps` executables after big gates
 - The pre-commit hook runs `cargo check --workspace` (~4 min) — use generous commit timeouts
 - Tests are RED-first and mutation-proven: a fix lands with a test that failed before it and provably catches the defect afterward

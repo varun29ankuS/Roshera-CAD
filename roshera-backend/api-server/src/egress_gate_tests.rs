@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 const OWNED_CRATES: &[&str] = &[
     "shared-types",
     "geometry-engine",
+    "geometry-math",
     "session-manager",
     "timeline-engine",
     "api-server",

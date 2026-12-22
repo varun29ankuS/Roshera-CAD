@@ -104,6 +104,8 @@ if ($Scoped -ne "") {
     }
     Write-Host "Scope: $($scopedBinaries -join ', ')" -ForegroundColor Cyan
 } else {
+    # The numerics under the kernel are a crate of their own, and part of this gate.
+    $cargoArgs += @("-p", "geometry-math")
     Write-Host "Scope: full suite" -ForegroundColor Cyan
 }
 

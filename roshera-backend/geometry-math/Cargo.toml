@@ -1,0 +1,22 @@
+[package]
+name = "geometry-math"
+version = "0.1.0"
+edition = "2021"
+description = "Numerics for the Roshera geometry kernel"
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "1.0"
+wide = "0.7"
+
+[dev-dependencies]
+proptest = "1.5"
+
+[features]
+default = []
+# Println-style manual diagnostics (math::test_oslo).
+dev-diagnostics = []
+
+[lints]
+workspace = true

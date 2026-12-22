@@ -164,12 +164,13 @@ how review failed fourteen times.
 
 ## Workspace layout (verified against `roshera-backend/Cargo.toml`)
 
-Eleven crates, resolver = "2":
+Twelve crates, resolver = "2":
 
 | Crate              | Responsibility                                           |
 |--------------------|----------------------------------------------------------|
 | `shared-types`     | `ObjectId`, `Position3D`, common DTOs                    |
-| `geometry-engine`  | B-Rep kernel, math, primitives, operations, tessellation |
+| `geometry-math`    | Numerics under the kernel; `geometry_engine::math` re-exports it |
+| `geometry-engine`  | B-Rep kernel, primitives, operations, tessellation       |
 | `session-manager`  | Multi-user RBAC, session lifecycle                       |
 | `timeline-engine`  | Event-sourced design history, branches, replay           |
 | `api-server`       | Axum HTTP/WebSocket/SSE server                           |

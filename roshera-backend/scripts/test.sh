@@ -24,7 +24,7 @@ run_crate_tests() {
 }
 
 # Unit tests for each crate
-for crate in shared-types geometry-engine session-manager api-server ai-integration export-engine; do
+for crate in shared-types geometry-math geometry-engine session-manager api-server ai-integration export-engine; do
     run_crate_tests $crate
 done
 

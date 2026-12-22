@@ -26,7 +26,7 @@ const STRUCTURES = [
   // The kernel — geometry-engine
   { k: "A",  d: "kernel", n: "Booleans & blends",     pre: "roshera-backend/geometry-engine/src/operations" },
   { k: "B",  d: "kernel", n: "B-Rep topology",        pre: "roshera-backend/geometry-engine/src/primitives" },
-  { k: "C",  d: "kernel", n: "Exact predicates",      pre: "roshera-backend/geometry-engine/src/math" },
+  { k: "C",  d: "kernel", n: "Exact predicates",      pre: "roshera-backend/geometry-math/src" },
   { k: "D",  d: "kernel", n: "Sketch solver",         pre: "roshera-backend/geometry-engine/src/sketch2d" },
   { k: "E",  d: "kernel", n: "Drawings",              pre: "roshera-backend/geometry-engine/src/drawing" },
   { k: "F",  d: "kernel", n: "Meshing",               pre: "roshera-backend/geometry-engine/src/tessellation" },

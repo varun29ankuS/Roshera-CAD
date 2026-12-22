@@ -2357,6 +2357,7 @@ dependencies = [
  "dashmap",
  "dxf",
  "evalexpr",
+ "geometry-math",
  "i_overlay",
  "js-sys",
  "lru 0.12.5",
@@ -2390,6 +2391,16 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "web-sys",
+ "wide",
+]
+
+[[package]]
+name = "geometry-math"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "thiserror 1.0.69",
  "wide",
 ]
 

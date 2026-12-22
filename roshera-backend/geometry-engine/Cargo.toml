@@ -91,6 +91,7 @@ once_cell = "1.19"
 dashmap = "6.0"
 thiserror = "1.0"
 shared-types = { path = "../shared-types" }
+geometry-math = { path = "../geometry-math" }
 
 ## Option 4: glTF export for universal viewing
 # gltf = "1.3"
@@ -131,7 +132,7 @@ gpu = []
 # Opt-in println-style manual diagnostics (math::test_oslo and its bin).
 # Off by default so release builds carry no debug scaffolding in the
 # public surface.
-dev-diagnostics = []
+dev-diagnostics = ["geometry-math/dev-diagnostics"]
 ml = []
 
 # All tests are now in src/math/test_math/

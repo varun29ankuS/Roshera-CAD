@@ -1279,7 +1279,7 @@ pub fn polygon_orientation_2d(pts: &[(f64, f64)]) -> Orientation {
 /// classified as interior, deterministically (Regime-E boundary contract:
 /// exact combinatorics never silently absorbs coincidence — callers that
 /// need an on-boundary verdict test it explicitly, in Regime T).
-pub(crate) fn point_in_polygon_2d_by<F: Fn(usize) -> (f64, f64)>(
+pub fn point_in_polygon_2d_by<F: Fn(usize) -> (f64, f64)>(
     n: usize,
     at: F,
     px: f64,

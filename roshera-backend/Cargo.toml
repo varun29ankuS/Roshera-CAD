@@ -2,6 +2,7 @@
 members = [
     "shared-types",
     "geometry-engine",
+    "geometry-math",
     "session-manager",
     "timeline-engine",
     "api-server",
