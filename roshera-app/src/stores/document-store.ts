@@ -61,10 +61,11 @@
  */
 import { create } from 'zustand'
 import { createDocument, listDocuments, openDocument, renameDocument, type DocumentInfo } from '@/lib/documents-api'
-import { refreshSceneFromServer } from '@/lib/ws-bridge'
+import { leaveScene, refreshSceneFromServer } from '@/lib/ws-bridge'
 import { enterNotebook, flushNotebook } from '@/lib/blackboard-api'
 import { establishAcpSession, getAcpSessionId, resetAcpClient } from '@/lib/acp-blackboard'
-import { enterDocument, onDocumentChange } from '@/lib/document-scope'
+import { currentDocument, enterDocument, isCurrentScope, onDocumentChange, scopeToken } from '@/lib/document-scope'
+import { keepDocumentView } from '@/lib/document-views'
 
 export interface DocumentSwitchResult {
   success: boolean
@@ -77,6 +78,9 @@ interface DocumentStoreState {
    *  busy indicator on its tab — a switch with zero visible feedback reads
    *  as a dead click, not a fast one. */
   switchingId: string | null
+  /** The tab clicked last while another was still loading: it opens next.
+   *  The strip shows it as chosen at once. `null` when nothing waits. */
+  wantedId: string | null
   /** How many times the open document has changed under the app. Moved only
    *  by `lib/document-scope.ts` (see the foot of this file), never set here. */
   epoch: number
@@ -87,7 +91,9 @@ interface DocumentStoreState {
   /** Create a document and switch to it in place. */
   createAndSwitch: (name?: string) => Promise<DocumentSwitchResult>
   /** Switch to an already-registered document in place. No-ops (success)
-   *  if `id` is already active. */
+   *  if `id` is already active. While another switch runs the click waits
+   *  its turn, and only the LAST one waits: a document clicked past on the
+   *  way is not opened, and is not a failure. */
   switchTo: (id: string) => Promise<DocumentSwitchResult>
   /** Rename a document's catalog entry. Display name only — never touches
    *  geometry/timeline, and never requires `id` to be the active document.
@@ -104,19 +110,50 @@ function errorMessage(err: unknown): string {
  *  on `epoch`: the scene and the Blackboard's notebook. Loaded on every
  *  change of document, whoever made it. */
 function loadDocumentContents(): Promise<unknown> {
+  // The part on screen belongs to the document just left. Under the new
+  // tab's name it is a wrong picture, so it goes before the new one loads.
+  leaveScene()
   // `enterNotebook`, not the poll's sync: writes still queued belong to the
   // document that was open and must not be sent into this one.
   return Promise.all([refreshSceneFromServer(), enterNotebook()])
 }
 
+/** The click waiting for the running switch to end. A newer click passes it
+ *  over. */
+let waiting: ((turn: 'go' | 'passed over') => void) | null = null
+
+function waitForTurn(): Promise<'go' | 'passed over'> {
+  waiting?.('passed over')
+  return new Promise((resolve) => {
+    waiting = resolve
+  })
+}
+
+function nextTurn(): void {
+  const next = waiting
+  waiting = null
+  next?.('go')
+}
+
+/** The document being created: pressing + again joins it instead of making
+ *  another. */
+let creating: Promise<DocumentSwitchResult> | null = null
+
 export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
   documents: [],
   switchingId: null,
+  wantedId: null,
   epoch: 0,
 
   refresh: async () => {
     try {
+      // An answer asked for before a switch still names the document that was
+      // open then. Taking it moved the app back to the tab just left, on a
+      // server already in the new one. The switch re-reads the list itself.
+      const asked = scopeToken()
       const docs = await listDocuments()
+      if (get().switchingId || !isCurrentScope(asked)) return
+      const showing = currentDocument()
       set({ documents: docs })
       // A load continues in the document the server has open -- the one you
       // were in, kept across restarts -- as CAD tools do (Varun 2026-11-23:
@@ -132,6 +169,7 @@ export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
       // a tab switch does. (The agent's own session is left alone: it is the
       // one that moved.) A switch of this app's own, still landing, is not
       // second-guessed.
+      if (active && active.id !== showing) keepDocumentView(showing)
       if (active && !get().switchingId && enterDocument(active.id) === 'switched') {
         await loadDocumentContents()
       }
@@ -142,12 +180,18 @@ export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
   },
 
   switchTo: async (id: string) => {
+    // `while`: another click may have taken the turn before this one resumed.
+    while (get().switchingId) {
+      set({ wantedId: id })
+      if ((await waitForTurn()) === 'passed over') return { success: true }
+    }
+    set({ wantedId: null })
     const already = get().documents.find((d) => d.id === id)
     if (already?.active) return { success: true }
-    if (get().switchingId) return { success: false, error: 'a switch is already in progress' }
 
     set({ switchingId: id })
     try {
+      keepDocumentView(currentDocument())
       // Notebook writes still queued were made in the document being left:
       // send them while it is still the server's active one.
       await flushNotebook()
@@ -189,6 +233,7 @@ export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
         if (docs) set({ documents: docs })
       } finally {
         set({ switchingId: null })
+        nextTurn()
       }
       // Open the fresh session NOW if the agent was connected before the
       // switch, rather than lazily on the next message: in between, the
@@ -201,19 +246,25 @@ export const useDocumentStore = create<DocumentStoreState>((set, get) => ({
       return { success: true }
     } catch (err) {
       set({ switchingId: null })
+      nextTurn()
       return { success: false, error: errorMessage(err) }
     }
   },
 
   createAndSwitch: async (name?: string) => {
-    if (get().switchingId) return { success: false, error: 'a switch is already in progress' }
-    try {
-      const doc = await createDocument(name)
-      set((s) => ({ documents: s.documents.some((d) => d.id === doc.id) ? s.documents : [...s.documents, doc] }))
-      return await get().switchTo(doc.id)
-    } catch (err) {
-      return { success: false, error: errorMessage(err) }
-    }
+    if (creating) return creating
+    creating = (async () => {
+      try {
+        const doc = await createDocument(name)
+        set((s) => ({ documents: s.documents.some((d) => d.id === doc.id) ? s.documents : [...s.documents, doc] }))
+        return await get().switchTo(doc.id)
+      } catch (err) {
+        return { success: false, error: errorMessage(err) }
+      } finally {
+        creating = null
+      }
+    })()
+    return creating
   },
 
   rename: async (id: string, name: string) => {

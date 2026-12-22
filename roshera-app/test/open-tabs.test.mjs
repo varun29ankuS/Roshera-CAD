@@ -66,7 +66,12 @@ test('the strip uses the open set, not the old closed-tabs list', () => {
 // the tab being left steps back.
 test('a clicked tab looks selected at once while its document opens', () => {
   const tabs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/components/layout/DocumentTabs.tsx'), 'utf8')
-  assert.match(tabs, /const looksSelected = switchingId \? isSwitchingHere : doc\.active/)
+  // 2026-12-22: the tab chosen is the LAST one clicked, also while another
+  // is still opening (test/document-switching.test.mjs).
+  assert.match(tabs, /const headingTo = wantedId \?\? switchingId/)
+  assert.match(tabs, /const isSwitchingHere = headingTo === doc\.id/)
+  assert.match(tabs, /const looksSelected = headingTo \? isSwitchingHere : doc\.active/)
+  assert.doesNotMatch(tabs, /pointer-events-none opacity-60/, 'other tabs stay clickable while one opens')
   assert.match(tabs, /aria-selected=\{looksSelected\}/)
   assert.match(tabs, /looksSelected\s*\n?\s*\?\s*cn\('bg-background border-border-strong\/70 text-foreground font-semibold shadow-sm'/)
 })

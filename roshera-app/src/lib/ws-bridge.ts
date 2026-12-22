@@ -5,7 +5,8 @@
  */
 import { useAgentShowStore } from '@/stores/agent-show-store'
 import { useUserContextStore } from '@/stores/user-context-store'
-import { currentDocument } from '@/lib/document-scope'
+import { currentDocument, isCurrentScope, scopeToken } from '@/lib/document-scope'
+import { returnToDocumentView } from '@/lib/document-views'
 import { DEFAULT_PART_MATERIAL, partColour } from '@/lib/part-material'
 import { wsClient, setResyncHook } from './ws-client'
 import { useWSStore } from '@/stores/ws-store'
@@ -586,9 +587,19 @@ const API_BASE = `${import.meta.env.VITE_API_URL || ''}/api`
 /// several solids into the live model server-side. Cheap (one
 /// `GET /api/scene/snapshot`) and idempotent (clear + rebuild).
 export async function refreshSceneFromServer(): Promise<void> {
-  // An explicit refresh is a document switch: show the new document's model.
+  // An explicit refresh is a document switch: show the new document's model,
+  // from where it was last looked at, or fitted when it is new here.
+  const entered = scopeToken()
   await resyncSceneFromServer()
-  useSceneStore.getState().setPendingFrameObject(FRAME_ALL)
+  if (!isCurrentScope(entered)) return
+  if (!returnToDocumentView(currentDocument())) useSceneStore.getState().setPendingFrameObject(FRAME_ALL)
+}
+
+/** Take the model of the document being left off the screen, with any change
+ *  to it still queued. The new document's snapshot fills the scene. */
+export function leaveScene(): void {
+  pendingOps.clear()
+  useSceneStore.getState().clearScene()
 }
 
 /** True once the first scene sync after page load has been framed. Later

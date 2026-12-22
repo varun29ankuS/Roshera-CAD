@@ -95,6 +95,9 @@ const RECENT_DOCUMENTS_SHOWN = 6
 export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
   const documents = useDocumentStore((s) => s.documents)
   const switchingId = useDocumentStore((s) => s.switchingId)
+  const wantedId = useDocumentStore((s) => s.wantedId)
+  // The tab the user is on their way to: the last one clicked.
+  const headingTo = wantedId ?? switchingId
   const refresh = useDocumentStore((s) => s.refresh)
   const switchTo = useDocumentStore((s) => s.switchTo)
   const createAndSwitch = useDocumentStore((s) => s.createAndSwitch)
@@ -214,11 +217,13 @@ export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
 
   const handleSwitch = useCallback(
     async (doc: DocumentInfo) => {
-      if (doc.active || switchingId) return
+      // While one document loads the others can still be clicked: the last
+      // click wins (stores/document-store.ts).
+      if (headingTo ? headingTo === doc.id : doc.active) return
       const result = await switchTo(doc.id)
       if (!result.success) reportFailure(`Switching to ${doc.name}`, result.error)
     },
-    [switchingId, switchTo],
+    [headingTo, switchTo],
   )
 
   /** Close `doc`'s tab. If it's the active one, switch to a neighbour
@@ -360,13 +365,13 @@ export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
         aria-label="Open documents"
       >
       {tabs.map((doc) => {
-        const isSwitchingHere = switchingId === doc.id
+        const isSwitchingHere = headingTo === doc.id
         // A click shows at once: while a switch runs, the tab being opened
         // looks selected (its underline pulses until the document is on
         // screen) and the tab being left steps back. Varun 2026-12-12: "why
         // tabs dont change instantly" -- the old tab kept the selected look
         // for the whole server round trip, so the click read as ignored.
-        const looksSelected = switchingId ? isSwitchingHere : doc.active
+        const looksSelected = headingTo ? isSwitchingHere : doc.active
         const onlyTab = tabs.length === 1
         return (
           <div
@@ -403,7 +408,7 @@ export function DocumentTabs({ inline = false }: { inline?: boolean } = {}) {
               looksSelected
                 ? cn('bg-background border-border-strong/70 text-foreground font-semibold shadow-sm', isSwitchingHere ? 'after:bg-primary/70 after:animate-pulse' : 'after:bg-primary')
                 : 'border-transparent text-muted-foreground hover:text-foreground hover:bg-accent/40 after:bg-transparent',
-              switchingId && !isSwitchingHere && 'pointer-events-none opacity-60',
+              headingTo && !isSwitchingHere && 'opacity-70',
             )}
           >
             {isSwitchingHere && (

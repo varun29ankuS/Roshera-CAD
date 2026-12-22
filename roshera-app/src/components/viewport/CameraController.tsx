@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useSketchBench } from '@/stores/sketch-bench-store'
-import { keepCameraPose, keptCameraPose } from '@/lib/camera-memory'
+import { keepCameraPose, keptCameraPose, type CameraPose } from '@/lib/camera-memory'
+import { bindLiveView } from '@/lib/document-views'
 import { FIT_MARGIN, advanceFly, fitDistance, frameView, openingPose } from '@/lib/camera-fit'
 import { CAMERA_PRESETS, FRAME_ALL, FRAME_FIT, FRAME_NEW } from '@/stores/scene-store'
 import { useThree, useFrame } from '@react-three/fiber'
@@ -143,6 +144,20 @@ export function CameraController() {
   // part to arrive is framed by the auto-frame effect below.
   useLayoutEffect(() => {
     const controls = controlsRef.current
+    const show = (pose: CameraPose) => {
+      if (!controls) return
+      for (const cam of [perspRef.current, orthoRef.current]) {
+        if (!cam) continue
+        cam.position.set(...pose.position)
+        cam.up.set(...pose.up)
+        if (cam instanceof THREE.OrthographicCamera) cam.zoom = pose.zoom
+        cam.lookAt(...pose.target)
+        cam.updateProjectionMatrix()
+      }
+      ;(controls.target as THREE.Vector3).set(...pose.target)
+      controls.update()
+      invalidate()
+    }
     let pose = keptCameraPose()
     if (controls && !pose) {
       const bounds = computeSceneBounds(useSceneStore.getState().objects)
@@ -159,31 +174,33 @@ export function CameraController() {
         )
       }
     }
-    if (controls && pose) {
-      for (const cam of [perspRef.current, orthoRef.current]) {
-        if (!cam) continue
-        cam.position.set(...pose.position)
-        cam.up.set(...pose.up)
-        if (cam instanceof THREE.OrthographicCamera) cam.zoom = pose.zoom
-        cam.lookAt(...pose.target)
-        cam.updateProjectionMatrix()
-      }
-      ;(controls.target as THREE.Vector3).set(...pose.target)
-      controls.update()
-      invalidate()
-    }
+    if (pose) show(pose)
     const persp = perspRef.current
     const ortho = orthoRef.current
-    return () => {
+    const read = (): CameraPose | null => {
       const live = useSceneStore.getState().cameraProjection === 'orthographic' ? ortho : persp
       const t = controls?.target as THREE.Vector3 | undefined
-      if (!live || !t) return
-      keepCameraPose({
+      if (!live || !t) return null
+      return {
         position: [live.position.x, live.position.y, live.position.z],
         target: [t.x, t.y, t.z],
         up: [live.up.x, live.up.y, live.up.z],
         zoom: ortho?.zoom ?? 1,
-      })
+      }
+    }
+    // Each document's tab returns to its own view (lib/document-views).
+    const release = bindLiveView({
+      read,
+      show: (p) => {
+        // A fly still running would carry the camera away from it.
+        animRef.current = null
+        show(p)
+      },
+    })
+    return () => {
+      release()
+      const p = read()
+      if (p) keepCameraPose(p)
     }
   }, [invalidate, getThree])
 
