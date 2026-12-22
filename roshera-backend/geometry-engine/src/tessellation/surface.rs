@@ -2788,6 +2788,42 @@ fn tessellate_corner_cap_apex_fan(
     true
 }
 
+/// The loops a patch's one-sided edges make: every directed edge walked in
+/// one direction only, chained end to start; chains of under three keys are
+/// dropped, and none is followed past `limit` steps.
+///
+/// Walked in key order. Each loop's first key sets the phase its rim is
+/// stitched at, and so the triangles themselves: taken in a hash map's order
+/// the same solid meshed differently from run to run, its volume moved in the
+/// last digits, and a union of stacked boxes and a ball certified in one run
+/// and was refused in the next.
+fn open_boundary_loops<N>(dir_edges: &HashMap<(u32, u32), N>, limit: usize) -> Vec<Vec<u32>> {
+    let mut open: Vec<(u32, u32)> = dir_edges
+        .keys()
+        .copied()
+        .filter(|&(a, b)| !dir_edges.contains_key(&(b, a)))
+        .collect();
+    open.sort_unstable();
+    let next: HashMap<u32, u32> = open.iter().copied().collect();
+    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    for &(start, _) in &open {
+        let mut keys = Vec::new();
+        let mut cur = start;
+        while keys.len() <= limit && visited.insert(cur) {
+            keys.push(cur);
+            match next.get(&cur) {
+                Some(&n) => cur = n,
+                None => break,
+            }
+        }
+        if keys.len() >= 3 {
+            loops.push(keys);
+        }
+    }
+    loops
+}
+
 /// Boundary-conforming tessellation of a spherical CENTRAL region (sphere minus
 /// N caps). A full lat-long grid is gated by membership; the OPEN boundary of
 /// the kept triangles is walked into ordered loops, each loop matched to the
@@ -3022,57 +3058,13 @@ fn tessellate_spherical_central(
         }
     }
 
-    // Open boundary directed edges (no reverse twin) → next-vertex chain.
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    for (&(a, b), &cnt) in &dir_edges {
-        if cnt > 0 && !dir_edges.contains_key(&(b, a)) {
-            next.insert(a, b);
-        }
-    }
     // Decode a key back to (mesh id, 3D pos).
     let decode = |k: u32| -> (u32, Point3) {
         let i = (k as usize) / (n_v + 1);
         let j = (k as usize) % (n_v + 1);
         (gid[i][j].unwrap_or(0), gpos[i][j])
     };
-
-    // Walk boundary loops. SORTED starts: `next` is a HashMap, and the walk's
-    // start key decides each chain's phase, which decides the greedy stitch
-    // alignment and therefore the exact triangulation — iterating raw keys
-    // made the drilled-ball volume flicker in its last digits run-to-run
-    // (measured: fingerprint 1723.681417 vs …419 at the 1e-6 grain).
-    let mut starts: Vec<u32> = next.keys().copied().collect();
-    starts.sort_unstable();
-    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut loops: Vec<Vec<u32>> = Vec::new();
-    for start in starts {
-        if visited.contains(&start) {
-            continue;
-        }
-        let mut loop_keys = Vec::new();
-        let mut cur = start;
-        let mut guard = 0;
-        loop {
-            if !visited.insert(cur) {
-                break;
-            }
-            loop_keys.push(cur);
-            cur = match next.get(&cur) {
-                Some(&n) => n,
-                None => break,
-            };
-            guard += 1;
-            if guard > n_u * (n_v + 1) + 4 {
-                break;
-            }
-            if cur == start {
-                break;
-            }
-        }
-        if loop_keys.len() >= 3 {
-            loops.push(loop_keys);
-        }
-    }
+    let loops = open_boundary_loops(&dir_edges, n_u * (n_v + 1) + 4);
 
     // Stitch each boundary loop to its matching hole's rim.
     for loop_keys in &loops {
@@ -3386,47 +3378,12 @@ fn tessellate_spherical_holed_region(
         }
     }
 
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    for (&(a, b), &cnt) in &dir_edges {
-        if cnt > 0 && !dir_edges.contains_key(&(b, a)) {
-            next.insert(a, b);
-        }
-    }
     let decode = |k: u32| -> (u32, Point3) {
         let i = (k as usize) / (n_v + 1);
         let j = (k as usize) % (n_v + 1);
         (gid[i][j].unwrap_or(0), gpos[i][j])
     };
-    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut loops: Vec<Vec<u32>> = Vec::new();
-    for &start in next.keys() {
-        if visited.contains(&start) {
-            continue;
-        }
-        let mut loop_keys = Vec::new();
-        let mut cur = start;
-        let mut guard = 0;
-        loop {
-            if !visited.insert(cur) {
-                break;
-            }
-            loop_keys.push(cur);
-            cur = match next.get(&cur) {
-                Some(&n) => n,
-                None => break,
-            };
-            guard += 1;
-            if guard > n_u * (n_v + 1) + 4 {
-                break;
-            }
-            if cur == start {
-                break;
-            }
-        }
-        if loop_keys.len() >= 3 {
-            loops.push(loop_keys);
-        }
-    }
+    let loops = open_boundary_loops(&dir_edges, n_u * (n_v + 1) + 4);
 
     // Match each walked grid-boundary ring to its nearest rim (mean nearest-
     // sample distance — plane-free, works for the multi-plane outer rim), and
@@ -3684,48 +3641,12 @@ fn tessellate_spherical_large_region(
         }
     }
 
-    // Open boundary directed edges (no reverse twin) → next-vertex chain.
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    for (&(a, b), &cnt) in &dir_edges {
-        if cnt > 0 && !dir_edges.contains_key(&(b, a)) {
-            next.insert(a, b);
-        }
-    }
     let decode = |k: u32| -> (u32, Point3) {
         let i = (k as usize) / (n_v + 1);
         let j = (k as usize) % (n_v + 1);
         (gid[i][j].unwrap_or(0), gpos[i][j])
     };
-    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut loops: Vec<Vec<u32>> = Vec::new();
-    for &start in next.keys() {
-        if visited.contains(&start) {
-            continue;
-        }
-        let mut loop_keys = Vec::new();
-        let mut cur = start;
-        let mut guard = 0;
-        loop {
-            if !visited.insert(cur) {
-                break;
-            }
-            loop_keys.push(cur);
-            cur = match next.get(&cur) {
-                Some(&n) => n,
-                None => break,
-            };
-            guard += 1;
-            if guard > n_u * (n_v + 1) + 4 {
-                break;
-            }
-            if cur == start {
-                break;
-            }
-        }
-        if loop_keys.len() >= 3 {
-            loops.push(loop_keys);
-        }
-    }
+    let loops = open_boundary_loops(&dir_edges, n_u * (n_v + 1) + 4);
     // A single outer-loop hole yields ONE real boundary ring; stitch the largest
     // walked loop to the rim (a degenerate pole-row aliasing artefact, if any,
     // is a tiny loop and is dropped). Stitching only the largest avoids double-

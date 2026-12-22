@@ -23,6 +23,7 @@ use geometry_engine::operations::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
 use geometry_engine::queries::point::{classify_point, side_of_shell, PointClass};
+use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
 use BooleanOp::{Difference as Diff, Intersection as Inter, Union};
 
@@ -1179,4 +1180,76 @@ fn ring(m: &mut BRepModel, pose: Matrix4, c: Point3, big: f64, small: f64) -> u3
     );
     transform_solid(m, id, pose, TransformOptions::default()).unwrap();
     id
+}
+
+/// Five boxes, two of them apart from the rest, and the ball that joins two
+/// others (the suite's `stacked-boxes-aabb3438683a29a0`).
+fn stacked_boxes_and_a_ball(m: &mut BRepModel, pose: Matrix4) -> (u32, u32) {
+    let boxes = [
+        ([3.0, 0.0, 0.0], [7.0, 2.0, 3.0]),
+        ([0.0, 4.0, 3.0], [5.0, 8.0, 6.0]),
+        ([4.0, 3.0, 6.0], [9.0, 7.0, 9.0]),
+        ([1.0, 0.0, 9.0], [3.0, 2.0, 11.0]),
+        ([3.0, 4.0, 11.0], [9.0, 8.0, 12.0]),
+    ];
+    let mut a = boxed(m, pose, boxes[0].0, boxes[0].1);
+    for (lo, hi) in &boxes[1..] {
+        let b = boxed(m, pose, *lo, *hi);
+        a = boolean_general::boolean(m, a, b, Union, BooleanOptions::default()).unwrap();
+    }
+    let c = Point3::new(1.064186731105318, 2.3040176549426, 1.481187387715452);
+    (a, ball(m, pose, c, 2.9923949653418394))
+}
+
+/// One solid has one mesh, however often it is meshed. The sphere meshers
+/// walked their open edges in a hash map's order, so the facets round a rim,
+/// and with them the certificate, differed from run to run: the suite passed
+/// this union one day and refused it the next, on the same program.
+#[test]
+fn a_solid_meshes_the_same_every_time() {
+    let mut failures = Vec::new();
+    for (name, pose) in poses() {
+        let mut m = BRepModel::new();
+        let (a, b) = stacked_boxes_and_a_ball(&mut m, pose);
+        let id = probe_write::unchecked(&mut m, a, b, Union).unwrap();
+        for chord in [0.5, 0.1, 0.02] {
+            let params = TessellationParams {
+                chord_tolerance: chord,
+                ..TessellationParams::default()
+            };
+            let mesh = || {
+                let t = tessellate_solid(m.solids.get(id).unwrap(), &m, &params);
+                let at: Vec<[u64; 3]> = t
+                    .vertices
+                    .iter()
+                    .map(|v| [v.position.x, v.position.y, v.position.z].map(f64::to_bits))
+                    .collect();
+                (at, t.triangles)
+            };
+            let first = mesh();
+            let other = (1..12).filter(|_| mesh() != first).count();
+            if other > 0 {
+                failures.push(format!("{name}, chord {chord}: {other} of 11 differ"));
+            }
+        }
+    }
+    report(failures);
+}
+
+/// The union itself certifies, every time it is made.
+#[test]
+fn stacked_boxes_and_a_ball_unite_every_time() {
+    let mut failures = Vec::new();
+    for (name, pose) in poses() {
+        for k in 0..6 {
+            check(
+                &format!("{name}, time {k}"),
+                &|m| stacked_boxes_and_a_ball(m, pose),
+                Union,
+                want(284.045617787631, 415.1381277214232, 3, 0),
+                &mut failures,
+            );
+        }
+    }
+    report(failures);
 }

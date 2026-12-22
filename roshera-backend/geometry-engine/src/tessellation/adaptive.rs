@@ -590,6 +590,8 @@ pub fn optimize_mesh(mesh: &mut TriangleMesh) {
         if edges_to_flip.is_empty() {
             break;
         }
+        // A flip changes what the next one sees, so their order is the mesh.
+        edges_to_flip.sort_unstable();
 
         // Perform flips
         for (edge, tri1_idx, tri2_idx) in edges_to_flip {
