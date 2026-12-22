@@ -445,7 +445,7 @@ fn intersect_with_line_through_multiple_segments() {
     // Horizontal line y = 0.5 crosses segments 1 (right edge) and
     // 3 (left edge) at (1, 0.5, 0) and (0, 0.5, 0).
     let line = Line::new(point(-5.0, 0.5, 0.0), point(5.0, 0.5, 0.0));
-    let hits = sq.intersect_curve(&line, NORMAL_TOLERANCE);
+    let hits = sq.intersect_curve(&line, NORMAL_TOLERANCE).expect("search");
     assert!(
         hits.len() >= 2,
         "expected ≥2 intersections, got {}",
@@ -469,7 +469,9 @@ fn intersect_plane_returns_segment_crossings() {
     // midpoints (t = 0.125 and t = 0.625 in polyline parameter space).
     let plane =
         Plane::from_point_normal(point(0.5, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)).expect("plane");
-    let ts = sq.intersect_plane(&plane, NORMAL_TOLERANCE);
+    let ts = sq
+        .intersect_plane(&plane, NORMAL_TOLERANCE)
+        .expect("search");
     assert!(
         ts.len() >= 2,
         "expected ≥2 plane crossings, got {}",

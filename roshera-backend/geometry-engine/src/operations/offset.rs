@@ -128,7 +128,8 @@ pub fn offset_face(
         };
 
         // Create offset surface
-        let offset_surface = create_offset_surface(model, &face, distance)?;
+        let offset_surface =
+            create_offset_surface(model, &face, distance, options.common.tolerance)?;
         let surface_id = model.surfaces.add(offset_surface);
 
         // Create offset edges. The standalone offset_face surface does not
@@ -432,18 +433,16 @@ fn create_offset_surface(
     model: &mut BRepModel,
     face: &Face,
     distance: f64,
+    tolerance: Tolerance,
 ) -> OperationResult<Box<dyn Surface>> {
     let surface = model
         .surfaces
         .get(face.surface_id)
         .ok_or_else(|| OperationError::InvalidGeometry("Surface not found".to_string()))?;
 
-    // Create offset based on surface type. Every surviving SurfaceType
-    // variant is handled — analytical types use closed-form constructions,
-    // SurfaceOfRevolution/Ruled/Offset delegate to the trait `offset()`
-    // (which produces an exact result for revolution and a NURBS-grid
-    // approximation for ruled), and BSpline/NURBS use the local-rebuild
-    // path.
+    // The plain kinds have an offset of their own kind; the rest say
+    // themselves how near theirs is.
+    use crate::primitives::surface::OffsetQuality;
     use crate::primitives::surface::SurfaceType;
     match surface.surface_type() {
         SurfaceType::Plane => create_offset_plane(surface, distance),
@@ -451,10 +450,20 @@ fn create_offset_surface(
         SurfaceType::Sphere => create_offset_sphere(surface, distance),
         SurfaceType::Cone => create_offset_cone(surface, distance),
         SurfaceType::Torus => create_offset_torus(surface, distance),
-        SurfaceType::BSpline => create_offset_bspline(surface, distance),
-        SurfaceType::NURBS => create_offset_nurbs(surface, distance),
-        SurfaceType::SurfaceOfRevolution | SurfaceType::Ruled | SurfaceType::Offset => {
-            Ok(surface.offset(distance))
+        SurfaceType::BSpline
+        | SurfaceType::NURBS
+        | SurfaceType::SurfaceOfRevolution
+        | SurfaceType::Ruled
+        | SurfaceType::Offset => {
+            let moved = surface.offset_exact(distance, tolerance)?;
+            if let OffsetQuality::BestEffort { estimated_error } = moved.quality {
+                return Err(OperationError::InvalidGeometry(format!(
+                    "the face offset by {distance} could only be made to within \
+                     {estimated_error:.1e}, not {:.1e}",
+                    tolerance.distance()
+                )));
+            }
+            Ok(moved.surface)
         }
     }
 }
@@ -575,19 +584,6 @@ fn create_offset_torus(surface: &dyn Surface, distance: f64) -> OperationResult<
     let mut offset = Torus::new(tor.center, tor.axis, tor.major_radius, new_minor)?;
     offset.param_limits = tor.param_limits;
     Ok(Box::new(offset))
-}
-
-/// Create offset B-spline / NURBS surface using the Surface::offset trait method
-fn create_offset_bspline(
-    surface: &dyn Surface,
-    distance: f64,
-) -> OperationResult<Box<dyn Surface>> {
-    Ok(surface.offset(distance))
-}
-
-/// Create offset NURBS surface using the Surface::offset trait method
-fn create_offset_nurbs(surface: &dyn Surface, distance: f64) -> OperationResult<Box<dyn Surface>> {
-    Ok(surface.offset(distance))
 }
 
 /// Create offset loop (boundary curves).
@@ -880,12 +876,8 @@ fn create_offset_edge(
         }
     }
 
-    // Offset the curve along the surface normal at its midpoint. For planar
-    // surfaces this is exact (constant normal); for low-curvature surfaces
-    // it is a first-order accurate approximation. Higher-order accuracy
-    // requires per-sample normal variation and is delegated to the
-    // surface-level offset path used for non-planar faces.
-    let offset_curve = curve.offset(signed_distance, &mid_normal).map_err(|e| {
+    let offset_curve = curve_moved_off(curve, surface, signed_distance, options.common.tolerance)
+        .map_err(|e| {
         OperationError::InvalidGeometry(format!(
             "create_offset_edge: curve {} offset failed: {}",
             edge.curve_id, e
@@ -923,6 +915,63 @@ fn create_offset_edge(
     let offset_edge_id = model.edges.add(offset_edge);
 
     Ok(offset_edge_id)
+}
+
+/// `curve`, which lies on `surface`, with every point moved `distance` along
+/// the surface's normal there: the curve shifted where the normal is the same
+/// all along it, an arc where an arc stays one (round a cylinder, a cone, a
+/// ball), and else a spline fitted within the tolerance.
+fn curve_moved_off(
+    curve: &dyn crate::primitives::curve::Curve,
+    surface: &dyn Surface,
+    distance: f64,
+    tolerance: Tolerance,
+) -> crate::math::MathResult<Box<dyn crate::primitives::curve::Curve>> {
+    use crate::primitives::curve::{Arc, Circle, Curve};
+    const LOOKS: usize = 16;
+    let shift = |p: Point3| -> crate::math::MathResult<Vector3> {
+        let (u, v) = surface.closest_point(&p, tolerance)?;
+        Ok(surface.normal_at(u, v)? * distance)
+    };
+    let mut looks = Vec::with_capacity(LOOKS + 1);
+    for i in 0..=LOOKS {
+        let p = curve.point_at_share(i as f64 / LOOKS as f64)?;
+        looks.push((p, shift(p)?));
+    }
+    let same = 1e-9 * (1.0 + distance.abs());
+    let first = looks[0].1;
+    if looks.iter().all(|(_, s)| (*s - first).magnitude() <= same) {
+        return Ok(curve.transform(&crate::math::Matrix4::from_translation(&first)));
+    }
+    let circle = curve.as_any().downcast_ref::<Circle>();
+    let arc = circle
+        .map(|c| c.arc().clone())
+        .or_else(|| curve.as_any().downcast_ref::<Arc>().cloned());
+    if let Some(arc) = arc {
+        let up = arc.normal.normalize()?;
+        let rise = up * first.dot(&up);
+        let radius = arc.radius + first.dot(&(looks[0].0 - arc.center).normalize()?);
+        let moved = Arc {
+            center: arc.center + rise,
+            radius,
+            ..arc
+        };
+        if radius > 0.0
+            && looks.iter().enumerate().all(|(i, (p, s))| {
+                moved
+                    .point_at_share(i as f64 / LOOKS as f64)
+                    .is_ok_and(|q| q.distance(&(*p + *s)) <= same)
+            })
+        {
+            return Ok(if circle.is_some() {
+                Box::new(Circle::from_arc(moved))
+            } else {
+                Box::new(moved)
+            });
+        }
+    }
+    let fit = crate::primitives::offsets::moved_by(curve, &|_, p, _| shift(p), tolerance)?;
+    Ok(Box::new(fit))
 }
 
 /// Compute surface normal at a point by finding the closest parametric location
@@ -1980,7 +2029,12 @@ fn create_interior_offset_faces(
             crate::primitives::face::FaceOrientation::Backward => -thickness,
             crate::primitives::face::FaceOrientation::Forward => thickness,
         };
-        let offset_surface = create_offset_surface(model, &face, oriented_thickness)?;
+        let offset_surface = create_offset_surface(
+            model,
+            &face,
+            oriented_thickness,
+            offset_options.common.tolerance,
+        )?;
         let surface_id = model.surfaces.add(offset_surface);
 
         // `original_to_offset` doubles as the cross-face dedup map: an edge
@@ -3145,7 +3199,7 @@ fn rebuild_offset_rim_curve(
             "rebuild_offset_rim_curve: rim curve {rim_curve_id} not found"
         ))
     })?;
-    let rim_start = rim_curve.point_at(0.0).map_err(|e| {
+    let rim_start = rim_curve.point_at_share(0.0).map_err(|e| {
         OperationError::InvalidGeometry(format!("rebuild_offset_rim_curve: rim eval: {e}"))
     })?;
 
@@ -3181,9 +3235,11 @@ fn rebuild_offset_rim_curve(
     }
     let inset_dir = in_plane * (1.0 / inset);
 
-    // Offset the rim curve in-plane toward the interior by `inset`. For a
-    // closed analytic rim (circle / arc) this is an exact concentric inset.
-    let offset_curve = match rim_curve.offset(inset, &inset_dir) {
+    // Offset the rim curve in-plane toward the interior by `inset`: to its
+    // left about the cap's normal, or to its right, whichever the inset is.
+    let along = rim_curve.tangent_at(rim_curve.parameter_range().start)?;
+    let side = n.cross(&along).dot(&inset_dir).signum();
+    let offset_curve = match rim_curve.offset(inset * side, &n) {
         Ok(c) => c,
         // If the curve cannot be analytically offset (degenerate radius, an
         // unsupported curve type), keep the interior face's existing offset
@@ -3194,7 +3250,7 @@ fn rebuild_offset_rim_curve(
     // Verify the rebuilt curve actually passes through the inset endpoint
     // before committing; an offset whose sign went the wrong way would land
     // on the far (grown) side. Only replace when it matches.
-    if let Ok(test) = offset_curve.point_at(0.0) {
+    if let Ok(test) = offset_curve.point_at_share(0.0) {
         if (test - off_start).magnitude() <= inset.max(1.0) * 1e-3 {
             let new_curve_id = model.curves.add(offset_curve);
             if let Some(e) = model.edges.get_mut(offset_rim_edge_id) {

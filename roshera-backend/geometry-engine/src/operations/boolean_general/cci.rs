@@ -5,7 +5,8 @@
 //! A line against a line, a line against a circle or ellipse, and two
 //! coplanar circles have closed forms. A curve against a conic it does not
 //! share a plane with meets it only where it crosses the conic's plane, which
-//! is a curve × surface intersection. Every other pair is the distance from
+//! is a curve × surface intersection. Two curves that are each exactly a
+//! rational spline are searched as splines. Every other pair is the distance from
 //! one curve to the other sampled along the first, each local least settled
 //! by golden-section search, the nearest point on the second found through
 //! boxes over its spans ([`CurveIndex`]).
@@ -28,8 +29,9 @@ use super::error::CsiError;
 use super::numeric::bisect;
 use super::surface::{unit, AnalyticSurface};
 use super::tol;
-use crate::math::{Point3, Vector3};
+use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::curve::Curve;
+use crate::primitives::curve_meet;
 
 type Result<T> = std::result::Result<T, CsiError>;
 
@@ -433,6 +435,33 @@ fn circle_circle(a: &Trig, ra: f64, b: &Trig, rb: f64, n: Vector3) -> Option<Vec
 
 // --------------------------------------------------------------- sampled
 
+/// Two curves that are each exactly a rational spline, searched as such: no
+/// meeting is passed over between samples. `None` for other kinds, and where
+/// the curves are too entangled for that search.
+fn as_splines(
+    e1: &EdgeCurve,
+    r1: (f64, f64),
+    e2: &EdgeCurve,
+    r2: (f64, f64),
+    out: &mut CurveCurveMeet,
+) -> Option<Vec<Point3>> {
+    if !(curve_meet::is_exactly_a_spline(e1.src) && curve_meet::is_exactly_a_spline(e2.src)) {
+        return None;
+    }
+    let near = Tolerance::from_distance(tol::LINEAR);
+    let found = curve_meet::between(e1.src, r1, e2.src, r2, near).ok()?;
+    let mut points = Vec::new();
+    for m in found {
+        if curve_meet::is_spot(&m) {
+            let (p, q) = (e1.eval(m.at.0), e2.eval(m.at.1));
+            points.push(p + (q - p) * 0.5);
+        } else {
+            out.overlaps.push(CurveOverlap { t1: m.a, t2: m.b });
+        }
+    }
+    Some(points)
+}
+
 /// The distance to `c2` sampled along `c1`, each local least settled by
 /// golden-section search; runs of readings within the tolerance are the
 /// stretches the curves share, whose ends are found by halving.
@@ -604,24 +633,27 @@ pub fn curve_curve(
             };
             match planar {
                 Some(p) => p,
-                None => {
-                    // Sample along the curve with the more pieces.
-                    let more1 =
-                        e1.breakpoints(r1.0, r1.1).len() >= e2.breakpoints(r2.0, r2.1).len();
-                    if more1 {
-                        sampled_curve_curve(&e1, r1, &e2, &i2, &mut out)?
-                    } else {
-                        let mut swapped = CurveCurveMeet::default();
-                        let pts = sampled_curve_curve(&e2, r2, &e1, &i1, &mut swapped)?;
-                        out.overlaps.extend(
-                            swapped
-                                .overlaps
-                                .into_iter()
-                                .map(|o| CurveOverlap { t1: o.t2, t2: o.t1 }),
-                        );
-                        pts
+                None => match as_splines(&e1, r1, &e2, r2, &mut out) {
+                    Some(p) => p,
+                    None => {
+                        // Sample along the curve with the more pieces.
+                        let more1 =
+                            e1.breakpoints(r1.0, r1.1).len() >= e2.breakpoints(r2.0, r2.1).len();
+                        if more1 {
+                            sampled_curve_curve(&e1, r1, &e2, &i2, &mut out)?
+                        } else {
+                            let mut swapped = CurveCurveMeet::default();
+                            let pts = sampled_curve_curve(&e2, r2, &e1, &i1, &mut swapped)?;
+                            out.overlaps.extend(
+                                swapped
+                                    .overlaps
+                                    .into_iter()
+                                    .map(|o| CurveOverlap { t1: o.t2, t2: o.t1 }),
+                            );
+                            pts
+                        }
                     }
-                }
+                },
             }
         }
     };

@@ -19,11 +19,13 @@ pub mod vector3;
 
 // New essential modules
 pub mod bbox;
+pub mod conic;
 pub mod constants;
 pub mod exact_predicates;
 pub mod matrix3;
 // Generalized winding number: robust global point-in-solid classification
 pub mod plane_math;
+pub mod polynomial;
 pub mod quaternion;
 pub mod ray;
 pub mod test_math;
@@ -40,6 +42,11 @@ pub mod continuity_analysis;
 // `math::enclosure::Interval` so the two can never be confused.
 pub mod enclosure;
 pub mod nurbs;
+// Rational spline curves read in place: evaluation, length, nearest point.
+pub mod spline_fit;
+pub mod spline_meet;
+pub mod spline_near;
+pub mod spline_view;
 // Manual Oslo-insertion diagnostic (println-based, no assertions). Kept OUT
 // of the release surface: only test builds and the opt-in `dev-diagnostics`
 // feature (which the `test_oslo` bin target requires) compile it. It was

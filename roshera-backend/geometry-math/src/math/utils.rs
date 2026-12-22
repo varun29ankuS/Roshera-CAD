@@ -10,6 +10,7 @@
 //! numerical-kernel pattern used in nurbs.rs.
 #![allow(clippy::indexing_slicing)]
 
+use super::polynomial::real_roots;
 use super::{consts, MathError, MathResult, Tolerance};
 use std::ops::Range;
 
@@ -51,8 +52,9 @@ pub fn solve_quadratic(a: f64, b: f64, c: f64, tolerance: Tolerance) -> Vec<f64>
     // Robust discriminant (handles the b² ≈ 4ac cancellation internally).
     let discriminant = robust_discriminant(a, b, c);
 
-    if discriminant < -tol {
-        // No real roots.
+    // Two complex roots stand `sqrt(-disc) / 2|a|` off the real line: a
+    // length, so the tolerance measures it whatever the coefficients' scale.
+    if discriminant < 0.0 && (-discriminant).sqrt() > 2.0 * a.abs() * tol {
         return vec![];
     }
 
@@ -116,109 +118,17 @@ fn robust_discriminant(a: f64, b: f64, c: f64) -> f64 {
 }
 
 /// Solve cubic equation ax³ + bx² + cx + d = 0
-/// Returns 1 or 3 real roots in ascending order
 ///
-/// Uses Cardano's method with numerical stability improvements
+/// The distinct real roots in ascending order; roots within `tolerance` of
+/// one another are one ([`real_roots`]).
 pub fn solve_cubic(a: f64, b: f64, c: f64, d: f64, tolerance: Tolerance) -> Vec<f64> {
-    let tol = tolerance.distance();
-
-    // Handle degenerate cases
-    if a.abs() < tol {
-        return solve_quadratic(b, c, d, tolerance);
-    }
-
-    // Normalize and apply Tschirnhaus transformation for stability
-    let inv_a = 1.0 / a;
-    let b = b * inv_a;
-    let c = c * inv_a;
-    let d = d * inv_a;
-
-    // Depress the cubic: x³ + px + q = 0
-    let p = c - b * b / 3.0;
-    let q = (2.0 * b * b * b - 9.0 * b * c + 27.0 * d) / 27.0;
-
-    // Calculate discriminant
-    let discriminant = -(4.0 * p * p * p + 27.0 * q * q);
-
-    let mut roots = if discriminant > tol {
-        // Three distinct real roots - use trigonometric solution
-        solve_cubic_trig(p, q, b)
-    } else if discriminant < -tol {
-        // One real root - use Cardano's formula
-        solve_cubic_cardano(p, q, b)
-    } else {
-        // Multiple roots
-        if p.abs() < tol && q.abs() < tol {
-            // Triple root
-            vec![-b / 3.0]
-        } else {
-            // One single, one double root
-            let single = 3.0 * q / p;
-            let double = -3.0 * q / (2.0 * p);
-            vec![single - b / 3.0, double - b / 3.0, double - b / 3.0]
-        }
-    };
-
-    // Sort and remove near-duplicates
-    // NaN-safe: drop non-finite roots before sorting; total_cmp for determinism.
-    roots.retain(|r| r.is_finite());
-    roots.sort_by(|a, b| a.total_cmp(b));
-    dedup_roots(&mut roots, tol);
-    roots
+    roots_anywhere(&[d, c, b, a], tolerance)
 }
 
-/// Trigonometric solution for three real roots (Viète's casus irreducibilis).
-///
-/// The argument to `acos` is `3q / (p · m)` where `m = 2·√(-p/3)`. Two
-/// numerical hazards must be neutralised:
-///
-/// 1. When `p` is very close to zero, `m ≈ 0` and the division becomes
-///    ill-conditioned; we fall back to Cardano's formula, which is well-
-///    behaved in that regime.
-/// 2. The argument can drift outside [-1, 1] by floating-point rounding
-///    even when the cubic has three real roots; clamping is the
-///    standard safety net (cited in Press et al., *Numerical Recipes*,
-///    §5.6 "Quadratic and Cubic Equations").
-///
-/// Without these guards `acos` returns `NaN`, contaminating all three
-/// roots — which then survive the `is_finite` filter only if NaN is
-/// converted upstream.
-#[inline]
-fn solve_cubic_trig(p: f64, q: f64, b_shift: f64) -> Vec<f64> {
-    let m = 2.0 * (-p / 3.0).sqrt();
-    if m.abs() < 1e-14 || p.abs() < 1e-14 {
-        // Degenerate trigonometric path — Cardano's formula handles
-        // it correctly even when discriminant ≈ 0.
-        return solve_cubic_cardano(p, q, b_shift);
-    }
-    let arg = (3.0 * q / (p * m)).clamp(-1.0, 1.0);
-    let theta = arg.acos() / 3.0;
-    let shift = -b_shift / 3.0;
-
-    vec![
-        m * (theta).cos() + shift,
-        m * (theta - consts::TWO_PI / 3.0).cos() + shift,
-        m * (theta - 4.0 * consts::PI / 3.0).cos() + shift,
-    ]
-}
-
-/// Cardano's formula for one real root
-#[inline]
-fn solve_cubic_cardano(p: f64, q: f64, b_shift: f64) -> Vec<f64> {
-    let sqrt_disc = (q * q / 4.0 + p * p * p / 27.0).sqrt();
-    let u = cbrt(-q / 2.0 + sqrt_disc);
-    let v = cbrt(-q / 2.0 - sqrt_disc);
-    vec![u + v - b_shift / 3.0]
-}
-
-/// Cube root with correct sign handling
-#[inline]
-fn cbrt(x: f64) -> f64 {
-    if x >= 0.0 {
-        x.powf(1.0 / 3.0)
-    } else {
-        -(-x).powf(1.0 / 3.0)
-    }
+/// The real roots of the polynomial with these coefficients, lowest first.
+fn roots_anywhere(c: &[f64], tolerance: Tolerance) -> Vec<f64> {
+    real_roots(c, f64::NEG_INFINITY, f64::INFINITY, tolerance.distance())
+        .map_or_else(Vec::new, |r| r.to_vec())
 }
 
 /// Remove near-duplicate roots
@@ -235,105 +145,11 @@ fn dedup_roots(roots: &mut Vec<f64>, tol: f64) {
 }
 
 /// Solve quartic equation ax⁴ + bx³ + cx² + dx + e = 0
-/// Returns 0, 2, or 4 real roots in ascending order
+///
+/// The distinct real roots in ascending order; roots within `tolerance` of
+/// one another are one ([`real_roots`]).
 pub fn solve_quartic(a: f64, b: f64, c: f64, d: f64, e: f64, tolerance: Tolerance) -> Vec<f64> {
-    let tol = tolerance.distance();
-
-    if a.abs() < tol {
-        return solve_cubic(b, c, d, e, tolerance);
-    }
-
-    // Normalize coefficients
-    let inv_a = 1.0 / a;
-    let b = b * inv_a;
-    let c = c * inv_a;
-    let d = d * inv_a;
-    let e = e * inv_a;
-
-    // Depress the quartic with substitution x = y - b/4:
-    //   y^4 + p·y^2 + q·y + r = 0
-    let p = c - 3.0 * b * b / 8.0;
-    let q = b * b * b / 8.0 - b * c / 2.0 + d;
-    let r = -3.0 * b * b * b * b / 256.0 + c * b * b / 16.0 - b * d / 4.0 + e;
-
-    let shift = -b / 4.0;
-    let mut roots: Vec<f64> = Vec::new();
-
-    // Biquadratic fast path (q ≈ 0): substitute u = y² and solve quadratic in u.
-    if q.abs() < tol {
-        let u_roots = solve_quadratic(1.0, p, r, tolerance);
-        for u in u_roots {
-            if u >= -tol {
-                let sqrt_u = u.max(0.0).sqrt();
-                roots.push(sqrt_u + shift);
-                if sqrt_u > tol {
-                    roots.push(-sqrt_u + shift);
-                }
-            }
-        }
-        // NaN-safe: drop non-finite roots (possible from degenerate
-        // discriminants or cancellation) before sorting. total_cmp gives a
-        // total order on the remaining finite values so dedup_roots works
-        // correctly.
-        roots.retain(|r| r.is_finite());
-        roots.sort_by(|a, b| a.total_cmp(b));
-        dedup_roots(&mut roots, tol);
-        return roots;
-    }
-
-    // Ferrari's method. Add 2m·(y² + p/2) + m² to both sides of
-    // (y² + p/2)² = −q·y − r + p²/4:
-    //   (y² + p/2 + m)² = 2m·y² − q·y + (m² + m·p + p²/4 − r).
-    // The right side is a perfect square when its discriminant vanishes,
-    //   q² = 8m·(m² + m·p + p²/4 − r)  ⇔  m³ + p·m² + (p²/4 − r)·m − q²/8 = 0,
-    // and then, with s = √(2m) (m > 0), it equals (s·y − q/(2s))². (This
-    // branch used s = √(2m − p) and p/2 + m/2 -- the factoring of a different
-    // resolvent -- so every quartic with q ≠ 0 came out wrong.)
-    let resolvent_roots = solve_cubic(1.0, p, p * p / 4.0 - r, -q * q / 8.0, tolerance);
-    let Some(m) = resolvent_roots
-        .iter()
-        .copied()
-        .filter(|&m| m > 0.0 && m.is_finite())
-        .max_by(|a, b| a.total_cmp(b))
-    else {
-        return roots;
-    };
-    let s = (2.0 * m).sqrt();
-    let t = q / (2.0 * s);
-
-    // y² + p/2 + m = ±(s·y − t)
-    //   +: y² − s·y + (p/2 + m + t) = 0
-    //   −: y² + s·y + (p/2 + m − t) = 0
-    let quad1 = solve_quadratic(1.0, -s, p * 0.5 + m + t, tolerance);
-    let quad2 = solve_quadratic(1.0, s, p * 0.5 + m - t, tolerance);
-
-    // Polish each root on the original (monic) quartic: the resolvent and
-    // the square roots above lose a few digits.
-    let f = |x: f64| (((x + b) * x + c) * x + d) * x + e;
-    let df = |x: f64| ((4.0 * x + 3.0 * b) * x + 2.0 * c) * x + d;
-    let polish = |mut x: f64| {
-        for _ in 0..3 {
-            let slope = df(x);
-            if slope.abs() < f64::EPSILON {
-                break;
-            }
-            let step = f(x) / slope;
-            if !step.is_finite() {
-                break;
-            }
-            x -= step;
-        }
-        x
-    };
-    for y in quad1.into_iter().chain(quad2) {
-        roots.push(polish(y + shift));
-    }
-
-    // NaN-safe: drop non-finite roots before sorting; total_cmp for determinism.
-    roots.retain(|r| r.is_finite());
-    roots.sort_by(|a, b| a.total_cmp(b));
-    dedup_roots(&mut roots, tol);
-    roots
+    roots_anywhere(&[e, d, c, b, a], tolerance)
 }
 
 /// Newton-Raphson method with automatic differentiation

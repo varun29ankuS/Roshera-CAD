@@ -1,4 +1,5 @@
 use super::*;
+use crate::primitives::{curve::NurbsCurve, curve_meet};
 
 /// Compute intersections between edges in the intersection graph.
 ///
@@ -477,6 +478,28 @@ pub(super) fn find_edge_crossings(
     range_b: (f64, f64),
     tolerance: &Tolerance,
 ) -> OperationResult<Vec<(f64, f64, f64)>> {
+    // A spline against any curve that is one exactly: the search that leaves
+    // nothing out between samples. A shared stretch gives its two ends.
+    let spline = |c: &dyn Curve| c.as_any().is::<NurbsCurve>();
+    if (spline(curve_a) || spline(curve_b))
+        && curve_meet::is_exactly_a_spline(curve_a)
+        && curve_meet::is_exactly_a_spline(curve_b)
+    {
+        let mut out = Vec::new();
+        for m in curve_meet::between(curve_a, range_a, curve_b, range_b, *tolerance)? {
+            let pairs = if curve_meet::is_spot(&m) {
+                vec![m.at]
+            } else {
+                vec![(m.a.0, m.b.0), (m.a.1, m.b.1)]
+            };
+            for (t_a, t_b) in pairs {
+                let gap = curve_a.point_at(t_a)?.distance(&curve_b.point_at(t_b)?);
+                out.push((t_a, t_b, gap));
+            }
+        }
+        return Ok(out);
+    }
+
     const N: usize = 24;
 
     // The search runs in NORMALISED parameters s in [0, 1] over each stretch

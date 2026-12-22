@@ -559,44 +559,43 @@ impl Edge {
         (first, second)
     }
 
-    /// Find intersection with another edge
+    /// Where this edge and another cross, touch or run together, over their
+    /// own stretches of their curves.
     pub fn intersect_edge(
         &self,
         other: &Edge,
         curves: &CurveStore,
         tolerance: Tolerance,
-    ) -> Vec<EdgeIntersection> {
-        let curve1 = match curves.get(self.curve_id) {
-            Some(c) => c,
-            None => return vec![],
-        };
-
-        let curve2 = match curves.get(other.curve_id) {
-            Some(c) => c,
-            None => return vec![],
-        };
-
-        // Get curve-curve intersections
-        let curve_intersections = curve1.intersect_curve(curve2, tolerance);
-
-        let mut edge_intersections = Vec::new();
-
-        for ci in curve_intersections {
-            // Check if intersection points are within edge parameter ranges
-            if self.param_range.contains(ci.t1) && other.param_range.contains(ci.t2) {
-                let t1 = self.curve_to_edge_parameter(ci.t1);
-                let t2 = other.curve_to_edge_parameter(ci.t2);
-
-                edge_intersections.push(EdgeIntersection {
-                    t1,
-                    t2,
-                    point: ci.point,
-                    intersection_type: EdgeIntersectionType::Crossing,
-                });
-            }
-        }
-
-        edge_intersections
+    ) -> MathResult<Vec<EdgeIntersection>> {
+        let missing = || MathError::InvalidParameter("Curve not found".to_string());
+        let curve1 = curves.get(self.curve_id).ok_or_else(missing)?;
+        let curve2 = curves.get(other.curve_id).ok_or_else(missing)?;
+        let (r1, r2) = (self.param_range, other.param_range);
+        super::curve_meet::between(
+            curve1,
+            (r1.start, r1.end),
+            curve2,
+            (r2.start, r2.end),
+            tolerance,
+        )?
+        .into_iter()
+        .map(|m| {
+            let intersection_type = if super::curve_meet::is_spot(&m) {
+                EdgeIntersectionType::Crossing
+            } else {
+                EdgeIntersectionType::Overlapping {
+                    start: self.curve_to_edge_parameter(m.a.0),
+                    end: self.curve_to_edge_parameter(m.a.1),
+                }
+            };
+            Ok(EdgeIntersection {
+                t1: self.curve_to_edge_parameter(m.at.0),
+                t2: other.curve_to_edge_parameter(m.at.1),
+                point: curve1.point_at(m.at.0)?,
+                intersection_type,
+            })
+        })
+        .collect()
     }
 
     /// Set tolerance for this edge

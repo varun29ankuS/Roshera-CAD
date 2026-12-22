@@ -169,3 +169,33 @@ fn perpendicular_circles_yield_two_crossings() {
         assert!(*dist < tol.distance(), "Hit distance {dist} exceeds tol");
     }
 }
+
+/// A spline crossing an edge twice between two of the search's samples: both
+/// crossings are found.
+#[test]
+fn spline_crossings_closer_than_the_samples_are_found() {
+    use crate::primitives::curve::{Line, NurbsCurve};
+    // One narrow tooth in a long straight run: it crosses y = 0.5 at two
+    // points 0.02 apart on a curve 100 long.
+    let mut points: Vec<Point3> = (0..=100).map(|i| Point3::new(i as f64, 0.0, 0.0)).collect();
+    points.splice(
+        51..51,
+        [
+            Point3::new(50.5, 0.0, 0.0),
+            Point3::new(50.52, 1.0, 0.0),
+            Point3::new(50.54, 0.0, 0.0),
+        ],
+    );
+    let n = points.len();
+    let mut knots = vec![0.0];
+    knots.extend((0..n).map(|i| i as f64));
+    knots.push((n - 1) as f64);
+    let tooth = NurbsCurve::new(1, points, vec![1.0; n], knots).expect("tooth");
+    let line = Line::new(Point3::new(-1.0, 0.5, 0.0), Point3::new(101.0, 0.5, 0.0));
+    let tol = Tolerance::default();
+    let hits = find_curve_curve_intersections(&tooth, &line, &tol).expect("xsect");
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    for (t, _, _) in hits {
+        assert!((tooth.point_at(t).unwrap().y - 0.5).abs() < 1e-6);
+    }
+}

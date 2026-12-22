@@ -1017,54 +1017,20 @@ impl Curve for QsicCurve {
         )
     }
 
-    fn intersect_curve(&self, other: &dyn Curve, tolerance: Tolerance) -> Vec<CurveIntersection> {
-        // Generic curve-curve intersection via the NURBS approximation
-        // (Ellipse precedent); the boolean pipeline does not consume this
-        // for quartic cuts (crossing bookkeeping is analytic there).
-        self.to_nurbs().intersect_curve(other, tolerance)
+    fn intersect_curve(
+        &self,
+        other: &dyn Curve,
+        tolerance: Tolerance,
+    ) -> MathResult<Vec<CurveIntersection>> {
+        crate::primitives::curve_meet::intersections(self, other, tolerance)
     }
 
     fn intersect_plane(
         &self,
         plane: &crate::primitives::surface::Plane,
-        _tolerance: Tolerance,
-    ) -> Vec<f64> {
-        // Sample the signed plane distance and bisect each sign change —
-        // robust for the transversal crossings this curve exhibits.
-        let n = 512usize;
-        let dist = |t: f64| -> Option<f64> {
-            self.eval_branch(t)
-                .ok()
-                .map(|e| plane.distance_to_point(&e.position))
-        };
-        let mut out = Vec::new();
-        let mut prev_t = 0.0;
-        let Some(mut prev_d) = dist(0.0) else {
-            return out;
-        };
-        for i in 1..=n {
-            let t = i as f64 / n as f64;
-            let Some(d) = dist(t) else { continue };
-            if prev_d == 0.0 {
-                out.push(prev_t);
-            } else if prev_d * d < 0.0 {
-                let (mut lo, mut hi, mut flo) = (prev_t, t, prev_d);
-                for _ in 0..60 {
-                    let mid = 0.5 * (lo + hi);
-                    let Some(fm) = dist(mid) else { break };
-                    if flo * fm <= 0.0 {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                        flo = fm;
-                    }
-                }
-                out.push(0.5 * (lo + hi));
-            }
-            prev_t = t;
-            prev_d = d;
-        }
-        out
+        tolerance: Tolerance,
+    ) -> MathResult<Vec<f64>> {
+        crate::primitives::curve_meet::with_plane(self, plane, tolerance)
     }
 
     fn project_point(&self, point: &Point3, tolerance: Tolerance) -> Vec<(f64, Point3)> {
@@ -1072,10 +1038,6 @@ impl Curve for QsicCurve {
             Ok(hit) => vec![hit],
             Err(_) => vec![],
         }
-    }
-
-    fn offset(&self, distance: f64, normal: &Vector3) -> MathResult<Box<dyn Curve>> {
-        self.to_nurbs().offset(distance, normal)
     }
 
     fn clone_box(&self) -> Box<dyn Curve> {

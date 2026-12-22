@@ -668,7 +668,7 @@ pub(super) fn face_outer_polyline_2d(
         for k in 0..n_samples {
             let t_raw = k as f64 / n_samples as f64;
             let t = if fwd { t_raw } else { 1.0 - t_raw };
-            let p = sub.point_at(t)?;
+            let p = sub.point_at_share(t)?;
             poly.push(project(p));
         }
     }

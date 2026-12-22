@@ -99,7 +99,7 @@ fn orient_minted_walk_material_left(
         let mut seg: Vec<Point3> = Vec::with_capacity(WALK_SENSE_SAMPLES_PER_EDGE + 1);
         for k in 0..=WALK_SENSE_SAMPLES_PER_EDGE {
             let t = k as f64 / WALK_SENSE_SAMPLES_PER_EDGE as f64;
-            match sub.point_at(t) {
+            match sub.point_at_share(t) {
                 Ok(p) => seg.push(p),
                 Err(_) => return,
             }

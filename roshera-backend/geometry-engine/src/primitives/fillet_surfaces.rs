@@ -12,9 +12,7 @@ use crate::math::bspline::KnotVector;
 use crate::math::nurbs::NurbsSurface;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
 use crate::primitives::curve::Curve;
-use crate::primitives::surface::{
-    OffsetQuality, OffsetSurface, Surface, SurfaceIntersectionResult, SurfacePoint, SurfaceType,
-};
+use crate::primitives::surface::{Surface, SurfaceIntersectionResult, SurfacePoint, SurfaceType};
 use std::any::Any;
 
 /// Newton-Raphson closest point search on any surface with evaluate_full
@@ -653,40 +651,6 @@ impl Surface for CylindricalFillet {
         Ok((u, v))
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // Create a new cylindrical fillet with adjusted radius
-        let new_radius = (self.radius + distance).abs();
-        Box::new(CylindricalFillet {
-            spine: self.spine.clone_box(),
-            radius: new_radius,
-            contact1: self.contact1.clone_box(),
-            contact2: self.contact2.clone_box(),
-            axis_field: self.axis_field.clone(),
-            frame_x_field: self.frame_x_field.clone(),
-            frame_y_field: self.frame_y_field.clone(),
-            angle_span: self.angle_span.clone(),
-        })
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        Ok(OffsetSurface {
-            surface: Box::new(self.clone()),
-            quality: OffsetQuality::Approximate {
-                max_error: tolerance.distance(),
-            },
-            original: Box::new(self.clone()),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        Ok(Box::new(self.clone()))
-    }
-
     fn intersect(
         &self,
         other: &dyn Surface,
@@ -1007,36 +971,6 @@ impl Surface for ToroidalFillet {
         newton_closest_point(self, point, tolerance)
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        Box::new(ToroidalFillet {
-            major_radius: self.major_radius,
-            minor_radius: (self.minor_radius + distance).abs(),
-            center_curve: self.center_curve.clone_box(),
-            angle_bounds: self.angle_bounds,
-            contact1: self.contact1.clone_box(),
-            contact2: self.contact2.clone_box(),
-        })
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        Ok(OffsetSurface {
-            surface: Box::new(self.clone()),
-            quality: OffsetQuality::Approximate {
-                max_error: tolerance.distance(),
-            },
-            original: Box::new(self.clone()),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        Ok(Box::new(self.clone()))
-    }
-
     fn intersect(
         &self,
         other: &dyn Surface,
@@ -1305,35 +1239,6 @@ impl Surface for SphericalFillet {
         let u = ((theta - self.u_bounds.0) / theta_range).clamp(0.0, 1.0);
         let v = ((phi - self.v_bounds.0) / phi_range).clamp(0.0, 1.0);
         Ok((u, v))
-    }
-
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        Box::new(SphericalFillet {
-            center: self.center,
-            radius: (self.radius + distance).abs(),
-            u_bounds: self.u_bounds,
-            v_bounds: self.v_bounds,
-            edges: self.edges.iter().map(|e| e.clone_box()).collect(),
-        })
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        Ok(OffsetSurface {
-            surface: Box::new(self.clone()),
-            quality: OffsetQuality::Approximate {
-                max_error: tolerance.distance(),
-            },
-            original: Box::new(self.clone()),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        Ok(Box::new(self.clone()))
     }
 
     fn intersect(
@@ -1716,45 +1621,6 @@ impl Surface for VariableRadiusFillet {
 
     fn closest_point(&self, point: &Point3, tolerance: Tolerance) -> MathResult<(f64, f64)> {
         newton_closest_point(self, point, tolerance)
-    }
-
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // Offset the variable radius fillet by adjusting radius samples and rebuilding NURBS
-        let offset_radii: Vec<f64> = self
-            .radius_samples
-            .iter()
-            .map(|r| (r + distance).abs())
-            .collect();
-        // Rebuild the fillet with new radii
-        match VariableRadiusFillet::new(
-            self.spine.clone_box(),
-            *offset_radii.first().unwrap_or(&1.0),
-            *offset_radii.last().unwrap_or(&1.0),
-            self.contact1.clone_box(),
-            self.contact2.clone_box(),
-        ) {
-            Ok(fillet) => Box::new(fillet),
-            Err(_) => Box::new(self.clone()),
-        }
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        Ok(OffsetSurface {
-            surface: Box::new(self.clone()),
-            quality: OffsetQuality::Approximate {
-                max_error: tolerance.distance(),
-            },
-            original: Box::new(self.clone()),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        Ok(Box::new(self.clone()))
     }
 
     fn intersect(

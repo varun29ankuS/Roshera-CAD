@@ -16,9 +16,9 @@
 //! knot-span ranges. Matches the numerical-kernel pattern used in nurbs.rs.
 #![allow(clippy::indexing_slicing)]
 
-use crate::math::nurbs::NurbsSurface;
 use crate::math::{consts, MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{over_unit, Curve};
+use crate::primitives::offsets;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt;
@@ -159,26 +159,6 @@ pub(crate) fn dispatch_via_math_ssi(
     out
 }
 
-/// Picks a per-axis sample count for offset NURBS approximation as a
-/// function of the requested distance tolerance. Returns a sample count in
-/// the closed range `[8, 64]`; tighter tolerances request denser nets.
-///
-/// Heuristic: each halving of the tolerance below 1e-3 adds roughly four
-/// samples. The cap at 64 prevents pathological NURBS dimensionalities from
-/// callers that pass a tolerance near machine epsilon. Used by every
-/// `Surface::offset_variable` implementation that approximates via sample-
-/// and-fit (Plane, Cylinder, Cone, Sphere, Torus, GeneralNurbsSurface, and
-/// the G2/Cubic/Quartic blending surface types).
-pub(crate) fn sample_density_for_tolerance(tol: f64) -> usize {
-    if !tol.is_finite() || tol <= 0.0 {
-        return 16;
-    }
-    let scale = (1.0e-3 / tol).max(1.0).log2();
-    let extra = (scale * 4.0).round() as i64;
-    let n = 16i64.saturating_add(extra).clamp(8, 64);
-    n as usize
-}
-
 /// Quality of offset surface representation
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OffsetQuality {
@@ -295,14 +275,78 @@ pub struct SurfacePoint {
     pub duu: Vector3,
     pub duv: Vector3,
     pub dvv: Vector3,
-    /// Normal vector (du × dv normalized)
+    /// Unit normal: that of du × dv, but for a sphere, whose normal is the
+    /// outward one and opposite to it
     pub normal: Vector3,
-    /// Principal curvatures
+    /// Principal curvatures about `normal`: positive where the surface bends
+    /// towards it, so negative on the outside of a ball
     pub k1: f64,
     pub k2: f64,
     /// Principal directions
     pub dir1: Vector3,
     pub dir2: Vector3,
+}
+
+/// The offset of a surface that has none of its own kind: a spline surface, by
+/// [`offsets::along_normal`].
+fn fitted_offset(
+    original: Box<dyn Surface>,
+    distance: f64,
+    tolerance: Tolerance,
+) -> MathResult<OffsetSurface> {
+    if !distance.is_finite() {
+        return Err(MathError::InvalidParameter(
+            "a surface cannot be offset by a distance that is not finite".to_string(),
+        ));
+    }
+    if distance == 0.0 {
+        return Ok(OffsetSurface {
+            surface: original.clone_box(),
+            quality: OffsetQuality::Exact,
+            original,
+            distance,
+        });
+    }
+    if offsets::folds(original.as_ref(), distance)? {
+        return Err(MathError::InvalidParameter(format!(
+            "offset by {distance} folds: the surface bends more tightly than that"
+        )));
+    }
+    let (fit, error) = offsets::along_normal(original.as_ref(), &|_, _| distance, tolerance)?;
+    Ok(OffsetSurface {
+        surface: Box::new(fit),
+        quality: if error <= tolerance.distance() {
+            OffsetQuality::Approximate { max_error: error }
+        } else {
+            OffsetQuality::BestEffort {
+                estimated_error: error,
+            }
+        },
+        original,
+        distance,
+    })
+}
+
+/// The greater and the lesser principal curvature about `normal`, from the
+/// first and second derivatives. Zero where the surface has no area.
+fn principal_curvatures(
+    du: &Vector3,
+    dv: &Vector3,
+    duu: &Vector3,
+    duv: &Vector3,
+    dvv: &Vector3,
+    normal: &Vector3,
+) -> (f64, f64) {
+    let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
+    let (l, m, n) = (duu.dot(normal), duv.dot(normal), dvv.dot(normal));
+    let area = e * g - f * f;
+    if !(area > 1e-15) {
+        return (0.0, 0.0);
+    }
+    let mean = (e * n - 2.0 * f * m + g * l) / (2.0 * area);
+    let gauss = (l * n - m * m) / area;
+    let apart = (mean * mean - gauss).max(0.0).sqrt();
+    (mean + apart, mean - apart)
 }
 
 impl SurfacePoint {
@@ -809,48 +853,15 @@ pub trait Surface: fmt::Debug + Send + Sync + Any {
         Ok(FundamentalForms { first, second })
     }
 
-    /// Create offset surface at specified distance
+    /// The surface moved `distance` along its normal: of the same kind where
+    /// that is exact, and else a spline fitted to it, with the error measured.
+    /// An error where there is no such surface: it would fold, open at a
+    /// crease, or shrink to nothing.
     ///
-    /// For analytical surfaces, this produces exact offset surfaces.
-    /// For NURBS surfaces, this produces high-quality approximations.
-    ///
-    /// # Arguments
-    /// * `distance` - Offset distance (positive = outward along normals)
-    ///
-    /// # Returns
-    /// New surface offset by the specified distance
-    ///
-    /// # References
-    /// - Piegl & Tiller, "Computing Offsets of NURBS Curves and Surfaces" (1999)
-    /// - Farouki & Neff, "Analytic Properties of Plane Offset Curves" (1990)
-    fn offset(&self, distance: f64) -> Box<dyn Surface>;
-
-    /// Create offset surface with exact representation where possible
-    ///
-    /// This method attempts to create exact offset surfaces for analytical
-    /// surfaces and high-quality approximations for complex surfaces.
-    ///
-    /// # Arguments
-    /// * `distance` - Offset distance
-    /// * `tolerance` - Approximation tolerance for NURBS surfaces
-    ///
-    /// # Returns
-    /// Exact or approximate offset surface with quality information
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface>;
-
-    /// Create variable offset surface
-    ///
-    /// Creates a surface where the offset distance varies according to
-    /// a provided function of the surface parameters.
-    ///
-    /// # Arguments
-    /// * `distance_fn` - Function that returns offset distance for (u,v)
-    /// * `tolerance` - Approximation tolerance
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>>;
+    /// Piegl & Tiller, "Computing Offsets of NURBS Curves and Surfaces" (1999).
+    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
+        fitted_offset(self.clone_box(), distance, tolerance)
+    }
 
     /// Intersect with another surface
     fn intersect(
@@ -1091,87 +1102,6 @@ impl Plane {
         let dist = self.distance_to_point(point);
         *point - self.normal * dist
     }
-
-    /// Create NURBS surface for variable offset
-    fn create_variable_offset_nurbs(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for plane requires NURBS approximation. Sample
-        // density scales with the requested distance tolerance.
-        let samples_u = sample_density_for_tolerance(tolerance.distance());
-        let samples_v = samples_u;
-
-        let mut control_points = Vec::with_capacity((samples_u + 1) * (samples_v + 1));
-        let mut weights = Vec::with_capacity((samples_u + 1) * (samples_v + 1));
-
-        let (u_min, u_max, v_min, v_max) = if let Some([u_min, u_max, v_min, v_max]) = self.bounds {
-            (u_min, u_max, v_min, v_max)
-        } else {
-            (-50.0, 50.0, -50.0, 50.0) // Default bounds
-        };
-
-        for i in 0..=samples_u {
-            let u = u_min + (u_max - u_min) * (i as f64) / (samples_u as f64);
-            let mut row_points = Vec::new();
-            let mut row_weights = Vec::new();
-
-            for j in 0..=samples_v {
-                let v = v_min + (v_max - v_min) * (j as f64) / (samples_v as f64);
-
-                // Evaluate plane at (u, v)
-                let base_point = self.point_at(u, v)?;
-
-                // Calculate variable offset distance
-                let offset_distance = distance_fn(u, v);
-
-                // Apply offset along normal
-                let offset_point = base_point + self.normal * offset_distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0); // Uniform weights for approximation
-            }
-
-            control_points.push(row_points);
-            weights.push(row_weights);
-        }
-
-        // Generate uniform knot vectors for cubic B-spline
-        let degree_u = 3;
-        let degree_v = 3;
-        let n_u = control_points.len();
-        let n_v = control_points[0].len();
-
-        let mut knots_u = vec![0.0; degree_u + 1];
-        for i in 1..n_u - degree_u {
-            knots_u.push(i as f64 / (n_u - degree_u) as f64);
-        }
-        knots_u.extend(vec![1.0; degree_u + 1]);
-
-        let mut knots_v = vec![0.0; degree_v + 1];
-        for i in 1..n_v - degree_v {
-            knots_v.push(i as f64 / (n_v - degree_v) as f64);
-        }
-        knots_v.extend(vec![1.0; degree_v + 1]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points,
-            weights,
-            knots_u,
-            knots_v,
-            degree_u,
-            degree_v,
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap NurbsSurface in a GeneralNurbsSurface that implements Surface trait.
-        // This mirrors the Cone/Torus/Cylinder offset_variable pattern.
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        }))
-    }
 }
 
 /// The reference direction a surface of revolution — Cylinder, Cone, Sphere,
@@ -1286,16 +1216,6 @@ impl Surface for Plane {
         Ok((u, v))
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        Box::new(Plane {
-            origin: self.origin + self.normal * distance,
-            normal: self.normal,
-            u_dir: self.u_dir,
-            v_dir: self.v_dir,
-            bounds: self.bounds,
-        })
-    }
-
     fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
         let offset_plane = Plane {
             origin: self.origin + self.normal * distance,
@@ -1311,15 +1231,6 @@ impl Surface for Plane {
             original: Box::new(*self),
             distance,
         })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // For planes, variable offset creates a NURBS surface
-        self.create_variable_offset_nurbs(distance_fn, tolerance)
     }
 
     fn intersect(
@@ -1913,8 +1824,8 @@ impl Surface for Cylinder {
         // Normal (outward)
         let normal = radial.normalize()?;
 
-        // Principal curvatures (k1 = 1/R in circumferential, k2 = 0 in axial)
-        let k1 = 1.0 / self.radius;
+        // About the outward normal, which it bends away from
+        let k1 = -1.0 / self.radius;
         let k2 = 0.0;
 
         // Principal directions
@@ -2160,12 +2071,6 @@ impl Surface for Cylinder {
         Ok((u, v))
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        let mut offset_cyl = *self;
-        offset_cyl.radius += distance;
-        Box::new(offset_cyl)
-    }
-
     fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
         // Cylinder offset is always exact - just modify the radius
         if self.radius + distance <= 0.0 {
@@ -2189,84 +2094,6 @@ impl Surface for Cylinder {
             original: Box::new(*self),
             distance,
         })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for cylinder requires NURBS approximation
-        let samples_u = 32; // Angular samples
-        let samples_v = 32; // Height samples
-
-        let mut control_points_grid = Vec::with_capacity(samples_u + 1);
-        let mut weights_grid = Vec::with_capacity(samples_u + 1);
-
-        let [u_min, u_max] = self.angle_limits.unwrap_or([0.0, consts::TWO_PI]);
-        let [v_min, v_max] = self.height_limits.unwrap_or([-50.0, 50.0]);
-
-        // Create 2D grid of control points
-        for i in 0..=samples_u {
-            let u = u_min + (u_max - u_min) * (i as f64) / (samples_u as f64);
-            let mut row_points = Vec::with_capacity(samples_v + 1);
-            let mut row_weights = Vec::with_capacity(samples_v + 1);
-
-            for j in 0..=samples_v {
-                let v = v_min + (v_max - v_min) * (j as f64) / (samples_v as f64);
-
-                // Evaluate cylinder at (u, v)
-                let base_point = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-
-                // Calculate variable offset distance
-                let offset_distance = distance_fn(u, v);
-
-                // Apply offset
-                let offset_point = base_point + normal * offset_distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0); // Uniform weights for approximation
-            }
-
-            control_points_grid.push(row_points);
-            weights_grid.push(row_weights);
-        }
-
-        // Generate uniform knot vectors for cubic B-spline
-        let degree_u = 3;
-        let degree_v = 3;
-        let n_u = control_points_grid.len();
-        let n_v = control_points_grid[0].len();
-
-        let mut knots_u = vec![0.0; degree_u + 1];
-        for i in 1..n_u - degree_u {
-            knots_u.push(i as f64 / (n_u - degree_u) as f64);
-        }
-        knots_u.extend(vec![1.0; degree_u + 1]);
-
-        let mut knots_v = vec![0.0; degree_v + 1];
-        for i in 1..n_v - degree_v {
-            knots_v.push(i as f64 / (n_v - degree_v) as f64);
-        }
-        knots_v.extend(vec![1.0; degree_v + 1]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points_grid,
-            weights_grid,
-            knots_u,
-            knots_v,
-            degree_u,
-            degree_v,
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap NurbsSurface in a GeneralNurbsSurface that implements Surface trait.
-        // This mirrors the Cone/Torus offset_variable pattern.
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        }))
     }
 
     fn intersect(
@@ -2814,8 +2641,9 @@ impl Surface for Sphere {
         let duv = x_dir * (-self.radius * cos_v * sin_u) + y_dir * (self.radius * cos_v * cos_u);
 
         // Curvatures (sphere has constant curvature)
-        let k1 = 1.0 / self.radius;
-        let k2 = 1.0 / self.radius;
+        // about the outward normal, which it bends away from
+        let k1 = -1.0 / self.radius;
+        let k2 = k1;
 
         Ok(SurfacePoint {
             position,
@@ -2897,12 +2725,6 @@ impl Surface for Sphere {
         Ok((u, v))
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        let mut offset_sphere = *self;
-        offset_sphere.radius += distance;
-        Box::new(offset_sphere)
-    }
-
     fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
         // Sphere offset is always exact - just modify the radius
         if self.radius + distance <= 0.0 {
@@ -2925,85 +2747,6 @@ impl Surface for Sphere {
             original: Box::new(*self),
             distance,
         })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for sphere requires NURBS approximation
-        let samples_u = 32; // Longitude samples
-        let samples_v = 16; // Latitude samples (less needed due to pole convergence)
-
-        let mut control_points_grid = Vec::with_capacity(samples_u + 1);
-        let mut weights_grid = Vec::with_capacity(samples_u + 1);
-
-        let [u_min, u_max, v_min, v_max] =
-            self.param_limits
-                .unwrap_or([0.0, consts::TWO_PI, 0.0, consts::PI]);
-
-        // Create 2D grid of control points
-        for i in 0..=samples_u {
-            let u = u_min + (u_max - u_min) * (i as f64) / (samples_u as f64);
-            let mut row_points = Vec::with_capacity(samples_v + 1);
-            let mut row_weights = Vec::with_capacity(samples_v + 1);
-
-            for j in 0..=samples_v {
-                let v = v_min + (v_max - v_min) * (j as f64) / (samples_v as f64);
-
-                // Evaluate sphere at (u, v)
-                let base_point = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-
-                // Calculate variable offset distance
-                let offset_distance = distance_fn(u, v);
-
-                // Apply offset
-                let offset_point = base_point + normal * offset_distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0); // Uniform weights for approximation
-            }
-
-            control_points_grid.push(row_points);
-            weights_grid.push(row_weights);
-        }
-
-        // Generate uniform knot vectors
-        let degree_u = 3;
-        let degree_v = 3;
-        let n_u = control_points_grid.len();
-        let n_v = control_points_grid[0].len();
-
-        let mut knots_u = vec![0.0; degree_u + 1];
-        for i in 1..n_u - degree_u {
-            knots_u.push(i as f64 / (n_u - degree_u) as f64);
-        }
-        knots_u.extend(vec![1.0; degree_u + 1]);
-
-        let mut knots_v = vec![0.0; degree_v + 1];
-        for i in 1..n_v - degree_v {
-            knots_v.push(i as f64 / (n_v - degree_v) as f64);
-        }
-        knots_v.extend(vec![1.0; degree_v + 1]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points_grid,
-            weights_grid,
-            knots_u,
-            knots_v,
-            degree_u,
-            degree_v,
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap NurbsSurface in a GeneralNurbsSurface that implements Surface trait.
-        // This mirrors the Cone/Torus offset_variable pattern.
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        }))
     }
 
     fn intersect(
@@ -3256,83 +2999,6 @@ impl Cone {
         cone.height_limits = Some([bottom, top]);
         Ok(cone)
     }
-
-    /// Create NURBS approximation for complex cone offset
-    fn create_nurbs_offset(
-        &self,
-        distance: f64,
-        _tolerance: Tolerance,
-    ) -> MathResult<OffsetSurface> {
-        // Create NURBS approximation for complex cone offset
-        let samples_u = 16;
-        let samples_v = 16;
-
-        let mut control_points = Vec::with_capacity(samples_v + 1);
-        let mut weights = Vec::with_capacity(samples_v + 1);
-
-        let [u_min, u_max] = self.angle_limits.unwrap_or([0.0, consts::TWO_PI]);
-        let [v_min, v_max] = self.height_limits.unwrap_or([0.0, 10.0]);
-
-        for i in 0..=samples_v {
-            let v = v_min + (v_max - v_min) * (i as f64) / (samples_v as f64);
-
-            let mut row_points = Vec::with_capacity(samples_u + 1);
-            let mut row_weights = Vec::with_capacity(samples_u + 1);
-
-            for j in 0..=samples_u {
-                let u = u_min + (u_max - u_min) * (j as f64) / (samples_u as f64);
-
-                // Evaluate cone at (u, v)
-                let base_point = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-
-                // Apply offset
-                let offset_point = base_point + normal * distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0);
-            }
-
-            control_points.push(row_points);
-            weights.push(row_weights);
-        }
-
-        // Create knot vectors for cubic B-spline
-        let mut knots_u = vec![0.0; 4];
-        for i in 1..=(samples_u - 3) {
-            knots_u.push(i as f64 / (samples_u - 3) as f64);
-        }
-        knots_u.extend(vec![1.0; 4]);
-
-        let mut knots_v = vec![0.0; 4];
-        for i in 1..=(samples_v - 3) {
-            knots_v.push(i as f64 / (samples_v - 3) as f64);
-        }
-        knots_v.extend(vec![1.0; 4]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points,
-            weights,
-            knots_u,
-            knots_v,
-            3, // cubic in u
-            3, // cubic in v
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap in GeneralNurbsSurface
-        let general_nurbs = GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        };
-
-        Ok(OffsetSurface {
-            surface: Box::new(general_nurbs),
-            quality: OffsetQuality::Approximate { max_error: 1e-3 },
-            original: Box::new(*self),
-            distance,
-        })
-    }
 }
 
 impl Surface for Cone {
@@ -3428,7 +3094,7 @@ impl Surface for Cone {
 
         // Principal curvatures
         let k1 = 0.0; // Along generators
-        let k2 = self.half_angle.cos() / radius; // Around cone
+        let k2 = -self.half_angle.cos() / radius; // Around it, about the outward normal
 
         Ok(SurfacePoint {
             position,
@@ -3492,22 +3158,7 @@ impl Surface for Cone {
         self.foot_uv(point, false)
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // A parallel offset of a cone is the SAME-half-angle cone with the apex
-        // shifted along the axis (and the height limits shifted with it) — this
-        // is what `offset_exact` below does. Recomputing `half_angle` via
-        // `asin(sin a + d/cos a)` is geometrically wrong and NaN-prone (asin of
-        // an argument > 1 for ordinary offsets). Mirror the apex shift.
-        let apex_offset = distance / self.half_angle.sin();
-        let mut offset_cone = *self;
-        offset_cone.apex = self.apex - self.axis * apex_offset;
-        offset_cone.height_limits = self
-            .height_limits
-            .map(|[bottom, top]| [bottom + apex_offset, top + apex_offset]);
-        Box::new(offset_cone)
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
+    fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
         // Cone offset is analytically complex due to varying normal directions
         // For small offsets, we can approximate with apex displacement
 
@@ -3519,13 +3170,12 @@ impl Surface for Cone {
         let offset_apex = self.apex - self.axis * apex_offset;
 
         // Check if offset is valid (doesn't create degenerate cone)
-        if let Some([bottom, top]) = self.height_limits {
-            let new_bottom = bottom + apex_offset;
+        if let Some([_, top]) = self.height_limits {
             let new_top = top + apex_offset;
-
-            if new_bottom >= new_top {
-                // Degenerate case - use NURBS approximation
-                return self.create_nurbs_offset(distance, tolerance);
+            if new_top <= 0.0 {
+                return Err(MathError::InvalidParameter(
+                    "the offset leaves nothing of this part of the cone".to_string(),
+                ));
             }
         }
 
@@ -3537,7 +3187,7 @@ impl Surface for Cone {
             ref_dir: self.ref_dir,
             height_limits: self
                 .height_limits
-                .map(|[bottom, top]| [bottom + apex_offset, top + apex_offset]),
+                .map(|[bottom, top]| [(bottom + apex_offset).max(0.0), top + apex_offset]),
             angle_limits: self.angle_limits,
         };
 
@@ -3547,79 +3197,6 @@ impl Surface for Cone {
             original: Box::new(*self),
             distance,
         })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for cone requires NURBS approximation.
-        // Sample density scales with the requested distance tolerance.
-        let samples_u = sample_density_for_tolerance(tolerance.distance());
-        let samples_v = samples_u;
-
-        let mut control_points = Vec::with_capacity(samples_v + 1);
-        let mut weights = Vec::with_capacity(samples_v + 1);
-
-        let [u_min, u_max] = self.angle_limits.unwrap_or([0.0, consts::TWO_PI]);
-        let [v_min, v_max] = self.height_limits.unwrap_or([0.0, 100.0]);
-
-        for i in 0..=samples_v {
-            let v = v_min + (v_max - v_min) * (i as f64) / (samples_v as f64);
-
-            let mut row_points = Vec::with_capacity(samples_u + 1);
-            let mut row_weights = Vec::with_capacity(samples_u + 1);
-
-            for j in 0..=samples_u {
-                let u = u_min + (u_max - u_min) * (j as f64) / (samples_u as f64);
-
-                // Evaluate cone at (u, v)
-                let base_point = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-
-                // Calculate variable offset distance
-                let offset_distance = distance_fn(u, v);
-
-                // Apply offset
-                let offset_point = base_point + normal * offset_distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0); // Uniform weights for approximation
-            }
-
-            control_points.push(row_points);
-            weights.push(row_weights);
-        }
-
-        // Create knot vectors for cubic B-spline
-        let mut knots_u = vec![0.0; 4];
-        for i in 1..=(samples_u - 3) {
-            knots_u.push(i as f64 / (samples_u - 3) as f64);
-        }
-        knots_u.extend(vec![1.0; 4]);
-
-        let mut knots_v = vec![0.0; 4];
-        for i in 1..=(samples_v - 3) {
-            knots_v.push(i as f64 / (samples_v - 3) as f64);
-        }
-        knots_v.extend(vec![1.0; 4]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points,
-            weights,
-            knots_u,
-            knots_v,
-            3, // cubic in u
-            3, // cubic in v
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap NurbsSurface in a GeneralNurbsSurface that implements Surface trait
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        }))
     }
 
     fn intersect(
@@ -4255,12 +3832,6 @@ impl Surface for Torus {
         Ok((u, v))
     }
 
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        let mut offset_torus = *self;
-        offset_torus.minor_radius += distance;
-        Box::new(offset_torus)
-    }
-
     fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
         // Torus offset is exact when only modifying the minor radius
         if self.minor_radius + distance <= 0.0 {
@@ -4284,83 +3855,6 @@ impl Surface for Torus {
             original: Box::new(*self),
             distance,
         })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for torus requires NURBS approximation.
-        // Sample density scales with the requested distance tolerance.
-        let samples_u = sample_density_for_tolerance(tolerance.distance());
-        let samples_v = samples_u;
-
-        let mut control_points = Vec::with_capacity(samples_v + 1);
-        let mut weights = Vec::with_capacity(samples_v + 1);
-
-        let (u_min, u_max, v_min, v_max) =
-            if let Some([u_min, u_max, v_min, v_max]) = self.param_limits {
-                (u_min, u_max, v_min, v_max)
-            } else {
-                (0.0, consts::TWO_PI, 0.0, consts::TWO_PI)
-            };
-
-        for i in 0..=samples_v {
-            let v = v_min + (v_max - v_min) * (i as f64) / (samples_v as f64);
-
-            let mut row_points = Vec::with_capacity(samples_u + 1);
-            let mut row_weights = Vec::with_capacity(samples_u + 1);
-
-            for j in 0..=samples_u {
-                let u = u_min + (u_max - u_min) * (j as f64) / (samples_u as f64);
-
-                // Evaluate torus at (u, v)
-                let base_point = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-
-                // Calculate variable offset distance
-                let offset_distance = distance_fn(u, v);
-
-                // Apply offset
-                let offset_point = base_point + normal * offset_distance;
-
-                row_points.push(offset_point);
-                row_weights.push(1.0); // Uniform weights for approximation
-            }
-
-            control_points.push(row_points);
-            weights.push(row_weights);
-        }
-
-        // Create knot vectors for cubic B-spline
-        let mut knots_u = vec![0.0; 4];
-        for i in 1..=(samples_u - 3) {
-            knots_u.push(i as f64 / (samples_u - 3) as f64);
-        }
-        knots_u.extend(vec![1.0; 4]);
-
-        let mut knots_v = vec![0.0; 4];
-        for i in 1..=(samples_v - 3) {
-            knots_v.push(i as f64 / (samples_v - 3) as f64);
-        }
-        knots_v.extend(vec![1.0; 4]);
-
-        // Create NURBS surface from offset points
-        let nurbs_surface = NurbsSurface::new(
-            control_points,
-            weights,
-            knots_u,
-            knots_v,
-            3, // cubic in u
-            3, // cubic in v
-        )
-        .map_err(|_| MathError::InvalidParameter("Failed to create NURBS surface".to_string()))?;
-
-        // Wrap NurbsSurface in a GeneralNurbsSurface that implements Surface trait
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: nurbs_surface,
-        }))
     }
 
     fn intersect(
@@ -5183,154 +4677,6 @@ impl GeneralNurbsSurface {
         }
         (u, v, dist)
     }
-
-    /// Is `(u, v)` a local footpoint of `point`: along each parameter the
-    /// miss is normal to the tangent (to `floor` mm, or 1e-6 of the miss), or
-    /// the parameter sits on its bound with the distance growing into the
-    /// domain? This is the stationarity condition of the squared distance
-    /// on the parameter rectangle. It says nothing about OTHER basins.
-    fn is_local_footpoint(&self, point: &Point3, u: f64, v: f64, floor: f64) -> bool {
-        let ((u_min, u_max), (v_min, v_max)) = self.parameter_bounds();
-        let e = self.nurbs.evaluate_derivatives(u, v, 1, 1);
-        let (Some(su), Some(sv)) = (e.du, e.dv) else {
-            return false;
-        };
-        let r = e.point - *point;
-        let miss = r.magnitude();
-        let slack = floor.max(1e-6 * miss);
-        let settled = |t: Vector3, x: f64, lo: f64, hi: f64| {
-            let len = t.magnitude();
-            if !(len > 0.0) {
-                return true;
-            }
-            // d(|r|^2)/dx = 2 r.t: positive grows the miss as x increases.
-            let g = r.dot(&t) / len;
-            g.abs() <= slack || (x <= lo && g > 0.0) || (x >= hi && g < 0.0)
-        };
-        settled(su, u, u_min, u_max) && settled(sv, v, v_min, v_max)
-    }
-
-    /// The footpoint of `point`, CERTIFIED nearest by the strong convex-hull
-    /// property, starting from the seeded search's answer `best` =
-    /// `(distance, u, v)`.
-    ///
-    /// The seeded search starts from an 11 x 11 grid over the whole domain.
-    /// On a surface with many knot spans that grid can miss the right span
-    /// altogether, and the local solver then settles on a TRUE local
-    /// footpoint in the wrong basin: orthogonal, at a stationary distance,
-    /// and wrong. On CADGenBench part 238, eleven thread flanks (rational
-    /// degree (1, 2), 161 knots in v: twenty turns of 45-degree arcs) sent
-    /// OCCT's face points 1.3 mm away, to the next turn of the thread, and up
-    /// to 7.2 mm away, to a patch corner; part 242's hooked blend (face 848,
-    /// knots crowding u = 1) sent them 0.08 mm away, to a corner. An
-    /// orthogonality test passes every one of those answers, so it cannot be
-    /// the gate. A LOWER BOUND can: with positive weights, the surface over
-    /// one knot span lies inside the box of that span's (p+1) x (q+1)
-    /// control points, so no point of a span whose box is `lb` from `point`
-    /// is nearer than `lb`.
-    ///
-    /// Cost. An answer within `floor` (the tolerance) of the point is
-    /// returned at once: no surface point is nearer than zero. Otherwise each
-    /// span's box is measured (arithmetic on the control points, no
-    /// evaluation); the span(s) holding the answer are covered by the solve
-    /// that settled there when the answer is a local footpoint; and only
-    /// spans whose box is nearer than the answer (less the tolerance) are
-    /// searched, nearest first, each from the best of nine samples inside
-    /// it, stopping as soon as the next box is no nearer than the best
-    /// answer. A right answer from the seeded search leaves no box nearer
-    /// than itself except its own span's, so it costs the box pass alone.
-    fn hull_certified_footpoint(
-        &self,
-        point: &Point3,
-        best: (f64, f64, f64),
-        tolerance: Tolerance,
-    ) -> (f64, f64, f64) {
-        let floor = tolerance.distance();
-        if best.0 <= floor {
-            return best;
-        }
-        let n = &self.nurbs;
-        let (p, q) = (n.degree_u, n.degree_v);
-        let n_u = n.control_points.len();
-        let n_v = n.control_points.first().map_or(0, |r| r.len());
-        let (ku, kv) = (n.knots_u.values(), n.knots_v.values());
-        // The hull bound needs a well-formed net with positive weights;
-        // without them it proves nothing, and the seeded answer stands.
-        let well_formed = n_u > p
-            && n_v > q
-            && ku.len() == n_u + p + 1
-            && kv.len() == n_v + q + 1
-            && n.weights.len() == n_u
-            && n.control_points.iter().all(|r| r.len() == n_v)
-            && n.weights
-                .iter()
-                .all(|r| r.len() == n_v && r.iter().all(|w| w.is_finite() && *w > 0.0));
-        if !well_formed {
-            return best;
-        }
-        // Non-empty knot spans: index k (poles k-p..=k) and its interval.
-        let spans = |knots: &[f64], degree: usize, count: usize| -> Vec<(usize, f64, f64)> {
-            (degree..count)
-                .filter(|&k| knots[k] < knots[k + 1])
-                .map(|k| (k, knots[k], knots[k + 1]))
-                .collect()
-        };
-        let spans_u = spans(ku, p, n_u);
-        let spans_v = spans(kv, q, n_v);
-        let covers_answer = self.is_local_footpoint(point, best.1, best.2, floor);
-        let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
-        for (a, &(k_u, u0, u1)) in spans_u.iter().enumerate() {
-            for (b, &(k_v, v0, v1)) in spans_v.iter().enumerate() {
-                if covers_answer && (u0..=u1).contains(&best.1) && (v0..=v1).contains(&best.2) {
-                    continue;
-                }
-                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                for row in &n.control_points[k_u - p..=k_u] {
-                    for c in &row[k_v - q..=k_v] {
-                        lo[0] = lo[0].min(c.x);
-                        hi[0] = hi[0].max(c.x);
-                        lo[1] = lo[1].min(c.y);
-                        hi[1] = hi[1].max(c.y);
-                        lo[2] = lo[2].min(c.z);
-                        hi[2] = hi[2].max(c.z);
-                    }
-                }
-                let gap = |x: f64, l: f64, h: f64| (l - x).max(x - h).max(0.0);
-                let lb = (gap(point.x, lo[0], hi[0]).powi(2)
-                    + gap(point.y, lo[1], hi[1]).powi(2)
-                    + gap(point.z, lo[2], hi[2]).powi(2))
-                .sqrt();
-                if lb < best.0 - floor {
-                    candidates.push((lb, a, b));
-                }
-            }
-        }
-        candidates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut best = best;
-        for (lb, a, b) in candidates {
-            if lb >= best.0 - floor {
-                break;
-            }
-            let (_, u0, u1) = spans_u[a];
-            let (_, v0, v1) = spans_v[b];
-            let mut seed = (f64::INFINITY, u0, v0);
-            for i in 0..3 {
-                let u = u0 + (u1 - u0) * (2 * i + 1) as f64 / 6.0;
-                for j in 0..3 {
-                    let v = v0 + (v1 - v0) * (2 * j + 1) as f64 / 6.0;
-                    let d = n.evaluate(u, v).point.distance(point);
-                    if d < seed.0 {
-                        seed = (d, u, v);
-                    }
-                }
-            }
-            let (fu, fv, d) = self.footpoint_from(point, (seed.1, seed.2), tolerance);
-            if d < best.0 {
-                best = (d, fu, fv);
-            }
-        }
-        best
-    }
 }
 
 impl Surface for GeneralNurbsSurface {
@@ -5570,73 +4916,11 @@ impl Surface for GeneralNurbsSurface {
     fn closest_point(&self, point: &Point3, tolerance: Tolerance) -> MathResult<(f64, f64)> {
         #[cfg(test)]
         GLOBAL_FOOTPOINT_SEARCHES.with(|n| n.set(n.get() + 1));
-        // Global footpoint: seed from a parameter grid, then run the local
-        // solver from the few best seeds and keep the nearest result. One seed
-        // is not enough on a strongly curved patch -- the nearest grid node
-        // can sit in the wrong basin (the far side of a fold), and a solver
-        // started there converges to a local, not the global, footpoint.
-        //
-        // `evaluate` (order 0) is position-only and never fails on a collapsed
-        // control row, so the grid can consider an apex region too.
-        let ((u_min, u_max), (v_min, v_max)) = self.parameter_bounds();
-        const GRID: usize = 10;
-        const SEEDS: usize = 3;
-        // Grid nodes closer than this (mm) are one point (a pole's row).
-        const SEED_SEPARATION: f64 = 1e-9;
-        let mut seeds: Vec<(f64, f64, f64, Point3)> = Vec::with_capacity((GRID + 1) * (GRID + 1));
-        for i in 0..=GRID {
-            let u = u_min + (u_max - u_min) * (i as f64) / (GRID as f64);
-            for j in 0..=GRID {
-                let v = v_min + (v_max - v_min) * (j as f64) / (GRID as f64);
-                let q = self.nurbs.evaluate(u, v).point;
-                seeds.push((point.distance(&q), u, v, q));
-            }
-        }
-        seeds.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        // The seeds must be DISTINCT points. Along a collapsed side (a pole)
-        // every grid node of that row is the same point; when it is the
-        // nearest node, three copies of it were all the seeds, and the solver
-        // cannot leave a pole (its metric is degenerate there), so the pole
-        // came back as the footpoint -- 0.23 mm off on CADGenBench part 229.
-        // The nearest nodes are all kept, copies included: a seam's two
-        // sides are one point at two parameters, and both are needed to
-        // land a point on the right side of it (CADGenBench part 147). Only
-        // when the nearest nodes are fewer than SEEDS distinct points are
-        // further distinct nodes added.
-        let mut chosen: Vec<(f64, f64, Point3)> = Vec::with_capacity(2 * SEEDS);
-        let mut distinct = 0usize;
-        for (k, &(_, u, v, q)) in seeds.iter().enumerate() {
-            let new_point = chosen.iter().all(|c| c.2.distance(&q) > SEED_SEPARATION);
-            if k < SEEDS {
-                chosen.push((u, v, q));
-                if new_point {
-                    distinct += 1;
-                }
-            } else if distinct >= SEEDS {
-                break;
-            } else if new_point {
-                chosen.push((u, v, q));
-                distinct += 1;
-            }
-        }
-        let mut best: Option<(f64, f64, f64)> = None;
-        for &(u, v, _) in &chosen {
-            let (fu, fv, d) = self.footpoint_from(point, (u, v), tolerance);
-            if best.map_or(true, |(bd, _, _)| d < bd) {
-                best = Some((d, fu, fv));
-            }
-        }
-        // The seeded answer is a local footpoint, not yet the nearest: a
-        // grid this coarse can miss whole knot spans. Certify it against
-        // every span's convex hull, and search the spans that could hold a
-        // nearer point.
-        match best {
-            Some(found) => {
-                let (_, u, v) = self.hull_certified_footpoint(point, found, tolerance);
-                Ok((u, v))
-            }
-            None => Ok(((u_min + u_max) * 0.5, (v_min + v_max) * 0.5)),
-        }
+        // Nearer than this is no nearer: far below any tolerance, and above
+        // the rounding of the points.
+        let slack = (1e-3 * tolerance.distance()).min(1e-9);
+        let (u, v, _) = self.nurbs.closest_point(point, slack);
+        Ok((u, v))
     }
 
     fn closest_point_near(
@@ -5647,137 +4931,6 @@ impl Surface for GeneralNurbsSurface {
     ) -> MathResult<(f64, f64)> {
         let (u, v, _) = self.footpoint_from(point, seed, tolerance);
         Ok((u, v))
-    }
-
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // The exact offset of a degree-p NURBS surface is not itself a
-        // polynomial NURBS. The standard approximation (Piegl & Tiller §10.5,
-        // Maekawa 1999) pushes each control point along the surface normal
-        // evaluated at that control point's parametric location, keeping the
-        // degree/knots/weights — a first-order-accurate offset that converges
-        // as the control net densifies. Delegate to the constant-distance case
-        // of `offset_variable`, which performs exactly that control-net push.
-        // A zero / non-finite distance is the identity. On any failure (an
-        // ill-formed net), fall back to the original so callers never receive
-        // a degenerate surface.
-        if !distance.is_finite() || distance.abs() < f64::EPSILON {
-            return Box::new(self.clone());
-        }
-        let d = distance;
-        match self.offset_variable(Box::new(move |_u, _v| d), Tolerance::default()) {
-            Ok(s) => s,
-            Err(_) => Box::new(self.clone()),
-        }
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        // For NURBS surfaces, we can only approximate offset
-        Ok(OffsetSurface {
-            surface: Box::new(self.clone()),
-            quality: OffsetQuality::Approximate {
-                max_error: tolerance.distance(),
-            },
-            original: Box::new(self.clone()),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset for NURBS preserves the existing knot structure:
-        // for each control-point index (i, j), we evaluate the surface at
-        // the parametric position of that control point and push by the
-        // distance function. The result inherits the same degree, knots and
-        // weights, which is the cheapest correct approach when the existing
-        // net is dense enough for the requested tolerance.
-        //
-        // If the existing net is too sparse for the tolerance, a denser
-        // resample-and-refit would be required (this code does NOT refit;
-        // it logs a warning so the caller can request densification).
-        let (u_bounds, v_bounds) = self.parameter_bounds();
-        let (u_min, u_max) = u_bounds;
-        let (v_min, v_max) = v_bounds;
-        let n_u = self.nurbs.control_points.len();
-        let n_v = self.nurbs.control_points[0].len();
-        let required = sample_density_for_tolerance(tolerance.distance());
-        if n_u < required || n_v < required {
-            tracing::warn!(
-                "GeneralNurbsSurface::offset_variable: control net {}x{} is sparser than \
-                 the {}x{} suggested by tolerance={:.2e}; result may exceed tolerance",
-                n_u,
-                n_v,
-                required,
-                required,
-                tolerance.distance()
-            );
-        }
-
-        let mut offset_control_points = Vec::with_capacity(n_u);
-        let mut offset_weights = Vec::with_capacity(n_u);
-
-        // Create offset control points
-        for i in 0..n_u {
-            let mut row_points = Vec::with_capacity(n_v);
-            let mut row_weights = Vec::with_capacity(n_v);
-
-            for j in 0..n_v {
-                // Get parameter values for this control point
-                let u = u_min + (u_max - u_min) * (i as f64) / ((n_u - 1) as f64);
-                let v = v_min + (v_max - v_min) * (j as f64) / ((n_v - 1) as f64);
-
-                // Evaluate surface at control point location
-                if let Ok(eval) = self.evaluate_full(u, v) {
-                    let offset_dist = distance_fn(u, v);
-                    let offset_point = eval.position + eval.normal * offset_dist;
-                    row_points.push(offset_point);
-                    row_weights.push(self.nurbs.weights[i][j]);
-                } else {
-                    // Fallback to original control point
-                    row_points.push(self.nurbs.control_points[i][j]);
-                    row_weights.push(self.nurbs.weights[i][j]);
-                }
-            }
-
-            offset_control_points.push(row_points);
-            offset_weights.push(row_weights);
-        }
-
-        // Preserve u-periodicity: a surface closed in u (`S(u_min,v) ==
-        // S(u_max,v)`, e.g. a lofted barrel lateral) has its first and last
-        // control-point columns identical. The per-control-point normal push
-        // can break that exact equality — the seam normal evaluated from u_min
-        // and from u_max differs slightly when the clamped knot vector is not
-        // periodic — leaving `is_closed_u()` false. A consumer that special-
-        // cases closed-u surfaces (the watertight skin-lateral tessellator)
-        // then falls off its path and the seam leaks. Force the last column to
-        // equal the first so closure is preserved exactly; the two columns
-        // were coincident on the input, so this only removes numerical drift.
-        if self.is_closed_u() && n_u >= 2 {
-            let first = offset_control_points[0].clone();
-            let first_w = offset_weights[0].clone();
-            offset_control_points[n_u - 1] = first;
-            offset_weights[n_u - 1] = first_w;
-        }
-
-        // Create new NURBS surface with offset control points
-        let offset_nurbs = NurbsSurface::new(
-            offset_control_points,
-            offset_weights,
-            self.nurbs.knots_u.to_vec(),
-            self.nurbs.knots_v.to_vec(),
-            self.nurbs.degree_u,
-            self.nurbs.degree_v,
-        )
-        .map_err(|_| {
-            MathError::InvalidParameter("Failed to create offset NURBS surface".to_string())
-        })?;
-
-        Ok(Box::new(GeneralNurbsSurface {
-            nurbs: offset_nurbs,
-        }))
     }
 
     fn intersect(
@@ -5857,7 +5010,8 @@ impl SurfaceOfRevolution {
         Ok(Self {
             axis_origin,
             axis_direction,
-            profile_curve,
+            // The surface's `u` runs from 0 to 1 along it.
+            profile_curve: over_unit(profile_curve),
             angle,
         })
     }
@@ -5905,112 +5059,45 @@ impl Surface for SurfaceOfRevolution {
         Box::new(self.clone())
     }
 
+    /// The profile's point and derivatives, turned: every derivative along the
+    /// turn is the axis crossed with what is being turned.
     fn evaluate_full(&self, u: f64, v: f64) -> MathResult<SurfacePoint> {
-        // Map u to profile curve parameter (wrapped across the seam of a
-        // closed profile, see `wrap_profile_parameter`).
-        let closed = self.profile_curve.is_closed();
+        // Wrapped across the seam of a closed profile, see
+        // `wrap_profile_parameter`.
         let u = self.wrap_profile_parameter(u);
-        let profile_point = self.profile_curve.point_at(u)?;
-        let (height, radius, radial_dir) = self.decompose_profile_point(profile_point);
+        let e = self.profile_curve.evaluate(u)?;
+        let (sin_v, cos_v) = v.sin_cos();
+        let axis = self.axis_direction;
+        let turned = |w: Vector3| {
+            let along = axis * w.dot(&axis);
+            along + (w - along) * cos_v + axis.cross(&w) * sin_v
+        };
+        let arm = turned(e.position - self.axis_origin);
+        let position = self.axis_origin + arm;
+        let du = turned(e.derivative1);
+        let duu = turned(e.derivative2.unwrap_or(Vector3::ZERO));
+        let dv = axis.cross(&arm);
+        let duv = axis.cross(&du);
+        let dvv = axis.cross(&dv);
 
-        // Rotated radial direction at angle v
-        let cos_v = v.cos();
-        let sin_v = v.sin();
-        let binormal = self.axis_direction.cross(&radial_dir);
-        let radial_v = radial_dir * cos_v + binormal * sin_v;
-
-        // Position
-        let position = self.axis_origin + self.axis_direction * height + radial_v * radius;
-
-        // Partial derivative w.r.t. u (along profile)
-        // We need dP/du of the profile curve, then decompose and rotate
-        let h = 1e-7;
-        // On a closed profile the difference runs ACROSS the seam (both
-        // sides are the surface); on an open one it stops at the ends.
-        let (u_plus, u_minus) = if closed {
-            (u + h, u - h)
+        // On the axis `dv` is nothing; the normal there is the one it comes to
+        // from the side the surface is on.
+        let across = du.cross(&dv);
+        let normal = if dv.magnitude() > 1e-12 * (1.0 + arm.magnitude()) {
+            across.normalize()
+        } else if u <= 0.5 {
+            du.cross(&duv).normalize()
         } else {
-            ((u + h).min(1.0), (u - h).max(0.0))
-        };
-        let p_plus = self
-            .profile_curve
-            .point_at(self.wrap_profile_parameter(u_plus))?;
-        let p_minus = self
-            .profile_curve
-            .point_at(self.wrap_profile_parameter(u_minus))?;
-        let du_scale = 1.0 / (u_plus - u_minus);
-
-        // The radial-direction component of the decomposition (`rd_*`) is
-        // intentionally discarded here: the first-order approximation below
-        // re-uses `radial_v` (the radial direction evaluated at u) for both
-        // p_plus and p_minus, which is accurate to first order for the
-        // surface revolution and avoids cascading rotations through the
-        // finite-difference quotient.
-        let (h_plus, r_plus, _) = self.decompose_profile_point(p_plus);
-        let (h_minus, r_minus, _) = self.decompose_profile_point(p_minus);
-
-        let dh_du = (h_plus - h_minus) * du_scale;
-        let dr_du = (r_plus - r_minus) * du_scale;
-
-        // du = dh/du * axis + dr/du * radial_v
-        // (ignoring the change in radial direction along the profile for first-order approx)
-        let du = self.axis_direction * dh_du + radial_v * dr_du;
-
-        // Partial derivative w.r.t. v (rotation)
-        // dPoint/dv = radius * (-sin(v) * radial_dir + cos(v) * binormal)
-        let dv = (radial_dir * (-sin_v) + binormal * cos_v) * radius;
-
-        // Normal = du × dv (normalized)
-        let normal_raw = du.cross(&dv);
-        let normal = if normal_raw.magnitude() > 1e-15 {
-            normal_raw.normalize()?
-        } else {
-            self.axis_direction // Fallback for degenerate points on axis
-        };
-
-        // Second derivatives. The v-derivative second form `dvv` is
-        // available analytically via the rotation derivative below, so we
-        // only need finite differences in u for `pos_uu`.
-        let pos_uu = {
-            let p1 = p_plus;
-            let p0 = profile_point;
-            let pm = p_minus;
-
-            let (h1, r1, _) = self.decompose_profile_point(p1);
-            let (h0, r0, _) = self.decompose_profile_point(p0);
-            let (hm, rm, _) = self.decompose_profile_point(pm);
-
-            let d2h = (h1 - 2.0 * h0 + hm) * du_scale * du_scale;
-            let d2r = (r1 - 2.0 * r0 + rm) * du_scale * du_scale;
-            self.axis_direction * d2h + radial_v * d2r
-        };
-
-        let dvv = (radial_dir * (-cos_v) + binormal * (-sin_v)) * radius;
-        let duv = (radial_dir * (-sin_v) + binormal * cos_v) * dr_du;
-
-        // Principal curvatures from first/second fundamental forms
-        let e = du.dot(&du);
-        let f = du.dot(&dv);
-        let g = dv.dot(&dv);
-        let l = pos_uu.dot(&normal);
-        let m = duv.dot(&normal);
-        let n_val = dvv.dot(&normal);
-
-        let denom = e * g - f * f;
-        let (k1, k2) = if denom.abs() > 1e-15 {
-            let mean = (e * n_val - 2.0 * f * m + g * l) / (2.0 * denom);
-            let gauss = (l * n_val - m * m) / denom;
-            let discriminant = (mean * mean - gauss).max(0.0);
-            (mean + discriminant.sqrt(), mean - discriminant.sqrt())
-        } else {
-            (0.0, 0.0)
-        };
+            (-du.cross(&duv)).normalize()
+        }
+        .unwrap_or(axis);
+        let (k1, k2) = principal_curvatures(&du, &dv, &duu, &duv, &dvv, &normal);
 
         Ok(SurfacePoint {
             position,
             du,
             dv,
-            duu: pos_uu,
+            duu,
             duv,
             dvv,
             normal,
@@ -6266,136 +5353,7 @@ impl Surface for SurfaceOfRevolution {
                 }
             }
         }
-        Ok((best_u, v.clamp(0.0, self.angle)))
-    }
-
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // Exact constant offset: the surface normal at (u, v) is the
-        // rotation of the profile's in-plane normal at u by angle v
-        // about the axis. Therefore the offset surface is exactly the
-        // surface of revolution of the offset profile curve, rotated
-        // about the same axis through the same sweep angle.
-        //
-        // - Piegl & Tiller, "Computing Offsets of NURBS Curves and
-        //   Surfaces" (1999), §3 (special-form offsets).
-        if !distance.is_finite() || distance.abs() < f64::EPSILON {
-            return Box::new(self.clone());
-        }
-
-        // Determine the binormal of the profile half-plane (axis ×
-        // radial) so we can ask the profile curve to offset itself in
-        // its own plane via Curve::offset(distance, normal).
-        let mid_point = match self.profile_curve.point_at(0.5) {
-            Ok(p) => p,
-            Err(_) => return Box::new(self.clone()),
-        };
-        let (_, radius_mid, radial_dir) = self.decompose_profile_point(mid_point);
-
-        // If the midpoint sits on the axis, sample 1/3 instead.
-        let radial_dir = if radius_mid > 1e-12 {
-            radial_dir
-        } else {
-            match self.profile_curve.point_at(1.0 / 3.0) {
-                Ok(p) => self.decompose_profile_point(p).2,
-                Err(_) => return Box::new(self.clone()),
-            }
-        };
-
-        let plane_binormal = self.axis_direction.cross(&radial_dir);
-        let normal = match plane_binormal.normalize() {
-            Ok(n) => n,
-            Err(_) => return Box::new(self.clone()),
-        };
-
-        let offset_profile = match self.profile_curve.offset(distance, &normal) {
-            Ok(c) => c,
-            Err(_) => return Box::new(self.clone()),
-        };
-
-        match Self::new(
-            self.axis_origin,
-            self.axis_direction,
-            offset_profile,
-            self.angle,
-        ) {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(self.clone()),
-        }
-    }
-
-    fn offset_exact(&self, distance: f64, _tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        // The constant offset is geometrically exact (see `offset` above).
-        Ok(OffsetSurface {
-            surface: self.offset(distance),
-            quality: OffsetQuality::Exact,
-            original: self.clone_box(),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Variable offset is generally not a surface of revolution; we
-        // produce a bicubic NURBS approximation via grid sampling.
-        // Mirrors the Cylinder/Cone/Sphere/Torus pattern: sample the
-        // surface on a regular (u,v) grid, displace each grid point by
-        // its surface normal scaled by distance_fn(u, v), then fit a
-        // tensor-product NURBS through the displaced points.
-        let samples_u: usize = 32;
-        let samples_v: usize = 32;
-
-        let ((u_min, u_max), (v_min, v_max)) = self.parameter_bounds();
-
-        let mut control_points_grid: Vec<Vec<Point3>> = Vec::with_capacity(samples_u + 1);
-        let mut weights_grid: Vec<Vec<f64>> = Vec::with_capacity(samples_u + 1);
-
-        for i in 0..=samples_u {
-            let u = u_min + (u_max - u_min) * (i as f64) / (samples_u as f64);
-            let mut row_pts = Vec::with_capacity(samples_v + 1);
-            let mut row_w = Vec::with_capacity(samples_v + 1);
-            for j in 0..=samples_v {
-                let v = v_min + (v_max - v_min) * (j as f64) / (samples_v as f64);
-                let base = self.point_at(u, v)?;
-                let normal = self.normal_at(u, v)?;
-                let d = distance_fn(u, v);
-                row_pts.push(base + normal * d);
-                row_w.push(1.0);
-            }
-            control_points_grid.push(row_pts);
-            weights_grid.push(row_w);
-        }
-
-        let degree_u = 3;
-        let degree_v = 3;
-        let n_u = control_points_grid.len();
-        let n_v = control_points_grid[0].len();
-
-        let mut knots_u = vec![0.0; degree_u + 1];
-        for i in 1..n_u - degree_u {
-            knots_u.push(i as f64 / (n_u - degree_u) as f64);
-        }
-        knots_u.extend(vec![1.0; degree_u + 1]);
-
-        let mut knots_v = vec![0.0; degree_v + 1];
-        for i in 1..n_v - degree_v {
-            knots_v.push(i as f64 / (n_v - degree_v) as f64);
-        }
-        knots_v.extend(vec![1.0; degree_v + 1]);
-
-        let nurbs = crate::math::nurbs::NurbsSurface::new(
-            control_points_grid,
-            weights_grid,
-            knots_u,
-            knots_v,
-            degree_u,
-            degree_v,
-        )
-        .map_err(|e| MathError::InvalidParameter(format!("variable offset NURBS: {e}")))?;
-
-        Ok(Box::new(GeneralNurbsSurface { nurbs }))
+        Ok((best_u, crate::math::conic::within_sweep(v, self.angle)))
     }
 
     fn intersect(
@@ -6405,99 +5363,54 @@ impl Surface for SurfaceOfRevolution {
     ) -> Vec<SurfaceIntersectionResult> {
         vec![]
     }
+
+    /// The profile offset in its plane and turned about the same axis, where
+    /// it has a plane through the axis and stays to one side of it. A profile
+    /// that twists round the axis, or crosses it, is fitted.
+    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
+        const LOOKS: usize = 32;
+        let mut side: Option<Vector3> = None;
+        let mut planar = distance != 0.0 && distance.is_finite();
+        for i in 0..=LOOKS {
+            let p = self.profile_curve.point_at(i as f64 / LOOKS as f64)?;
+            let (_, radius, out) = self.decompose_profile_point(p);
+            if radius > 1e-9 * (1.0 + (p - self.axis_origin).magnitude()) {
+                planar &= (out - *side.get_or_insert(out)).magnitude() < 1e-7;
+            }
+        }
+        let Some(out) = side.filter(|_| planar) else {
+            return fitted_offset(self.clone_box(), distance, tolerance);
+        };
+        // The surface's normal, profile direction x direction of turning, is
+        // to the profile's right seen along the direction of turning.
+        let turning = self.axis_direction.cross(&out);
+        let profile = self.profile_curve.offset(-distance, &turning)?;
+        let exact = !profile
+            .as_any()
+            .is::<crate::primitives::curve::NurbsCurve>();
+        Ok(OffsetSurface {
+            surface: Box::new(Self::new(
+                self.axis_origin,
+                self.axis_direction,
+                profile,
+                self.angle,
+            )?),
+            quality: if exact {
+                OffsetQuality::Exact
+            } else {
+                OffsetQuality::Approximate {
+                    max_error: Tolerance::default().distance(),
+                }
+            },
+            original: self.clone_box(),
+            distance,
+        })
+    }
 }
 
 // =============================================
 // Generic NURBS-grid offset helpers
 // =============================================
-
-/// Approximate the constant `distance` offset of an arbitrary surface
-/// by sampling a regular `(samples_u + 1) × (samples_v + 1)` grid,
-/// displacing each grid point along the surface normal by `distance`,
-/// and fitting a bicubic NURBS through the resulting control net.
-///
-/// Returns `Err(MathError)` only if surface evaluation fails or the
-/// NURBS construction is rejected (e.g. degree exceeds grid size).
-fn offset_via_nurbs_grid(
-    surface: &dyn Surface,
-    distance: f64,
-    samples_u: usize,
-    samples_v: usize,
-) -> MathResult<Box<dyn Surface>> {
-    offset_variable_via_nurbs_grid(surface, &move |_u, _v| distance, samples_u, samples_v)
-}
-
-/// Approximate a variable offset of an arbitrary surface by sampling a
-/// regular `(samples_u + 1) × (samples_v + 1)` grid, displacing each
-/// grid point along the surface normal by `distance_fn(u, v)`, and
-/// fitting a bicubic NURBS through the resulting control net.
-fn offset_variable_via_nurbs_grid(
-    surface: &dyn Surface,
-    distance_fn: &dyn Fn(f64, f64) -> f64,
-    samples_u: usize,
-    samples_v: usize,
-) -> MathResult<Box<dyn Surface>> {
-    if samples_u < 4 || samples_v < 4 {
-        return Err(MathError::InvalidParameter(
-            "offset grid needs ≥4 samples per direction for cubic fit".to_string(),
-        ));
-    }
-
-    let ((u_min, u_max), (v_min, v_max)) = surface.parameter_bounds();
-    if !(u_max > u_min) || !(v_max > v_min) {
-        return Err(MathError::InvalidParameter(
-            "offset grid: degenerate parameter bounds".to_string(),
-        ));
-    }
-
-    let mut control_points_grid: Vec<Vec<Point3>> = Vec::with_capacity(samples_u + 1);
-    let mut weights_grid: Vec<Vec<f64>> = Vec::with_capacity(samples_u + 1);
-
-    for i in 0..=samples_u {
-        let u = u_min + (u_max - u_min) * (i as f64) / (samples_u as f64);
-        let mut row_pts = Vec::with_capacity(samples_v + 1);
-        let mut row_w = Vec::with_capacity(samples_v + 1);
-        for j in 0..=samples_v {
-            let v = v_min + (v_max - v_min) * (j as f64) / (samples_v as f64);
-            let base = surface.point_at(u, v)?;
-            let normal = surface.normal_at(u, v)?;
-            let d = distance_fn(u, v);
-            row_pts.push(base + normal * d);
-            row_w.push(1.0);
-        }
-        control_points_grid.push(row_pts);
-        weights_grid.push(row_w);
-    }
-
-    let degree_u: usize = 3;
-    let degree_v: usize = 3;
-    let n_u = control_points_grid.len();
-    let n_v = control_points_grid[0].len();
-
-    let mut knots_u = vec![0.0; degree_u + 1];
-    for i in 1..n_u - degree_u {
-        knots_u.push(i as f64 / (n_u - degree_u) as f64);
-    }
-    knots_u.extend(vec![1.0; degree_u + 1]);
-
-    let mut knots_v = vec![0.0; degree_v + 1];
-    for i in 1..n_v - degree_v {
-        knots_v.push(i as f64 / (n_v - degree_v) as f64);
-    }
-    knots_v.extend(vec![1.0; degree_v + 1]);
-
-    let nurbs = crate::math::nurbs::NurbsSurface::new(
-        control_points_grid,
-        weights_grid,
-        knots_u,
-        knots_v,
-        degree_u,
-        degree_v,
-    )
-    .map_err(|e| MathError::InvalidParameter(format!("offset NURBS: {e}")))?;
-
-    Ok(Box::new(GeneralNurbsSurface { nurbs }))
-}
 
 // =============================================
 // RuledSurface (for chamfer, Phase 5)
@@ -6527,7 +5440,11 @@ impl Clone for RuledSurface {
 
 impl RuledSurface {
     pub fn new(curve1: Box<dyn Curve>, curve2: Box<dyn Curve>) -> Self {
-        Self { curve1, curve2 }
+        // The surface's `u` runs from 0 to 1 along both.
+        Self {
+            curve1: over_unit(curve1),
+            curve2: over_unit(curve2),
+        }
     }
 }
 
@@ -6545,65 +5462,20 @@ impl Surface for RuledSurface {
     }
 
     fn evaluate_full(&self, u: f64, v: f64) -> MathResult<SurfacePoint> {
-        let p1 = self.curve1.point_at(u)?;
-        let p2 = self.curve2.point_at(u)?;
+        let (a, b) = (self.curve1.evaluate(u)?, self.curve2.evaluate(u)?);
+        let between = |p: Vector3, q: Vector3| p + (q - p) * v;
+        let position = between(a.position, b.position);
+        let du = between(a.derivative1, b.derivative1);
+        let duu = between(
+            a.derivative2.unwrap_or(Vector3::ZERO),
+            b.derivative2.unwrap_or(Vector3::ZERO),
+        );
+        let dv = b.position - a.position;
+        let duv = b.derivative1 - a.derivative1;
+        let dvv = Vector3::ZERO;
 
-        // Position: linear interpolation
-        let position = p1 + (p2 - p1) * v;
-
-        // Partial derivatives
-        let h = 1e-7;
-        let u_plus = (u + h).min(1.0);
-        let u_minus = (u - h).max(0.0);
-        let du_scale = 1.0 / (u_plus - u_minus);
-
-        let p1_plus = self.curve1.point_at(u_plus)?;
-        let p1_minus = self.curve1.point_at(u_minus)?;
-        let p2_plus = self.curve2.point_at(u_plus)?;
-        let p2_minus = self.curve2.point_at(u_minus)?;
-
-        let dp1_du = (p1_plus - p1_minus) * du_scale;
-        let dp2_du = (p2_plus - p2_minus) * du_scale;
-
-        let du = dp1_du + (dp2_du - dp1_du) * v;
-        let dv = p2 - p1;
-
-        let normal_raw = du.cross(&dv);
-        let normal = if normal_raw.magnitude() > 1e-15 {
-            normal_raw.normalize()?
-        } else {
-            Vector3::Z // Fallback
-        };
-
-        // Second derivatives
-        let p1_uu = {
-            let p0 = self.curve1.point_at(u)?;
-            (p1_plus - p0 * 2.0 + p1_minus) * (du_scale * du_scale)
-        };
-        let p2_uu = {
-            let p0 = self.curve2.point_at(u)?;
-            (p2_plus - p0 * 2.0 + p2_minus) * (du_scale * du_scale)
-        };
-        let duu = p1_uu + (p2_uu - p1_uu) * v;
-        let duv = dp2_du - dp1_du;
-        let dvv = Vector3::ZERO; // Linear in v → zero second derivative
-
-        // Principal curvatures
-        let e = du.dot(&du);
-        let f = du.dot(&dv);
-        let g = dv.dot(&dv);
-        let l = duu.dot(&normal);
-        let m = duv.dot(&normal);
-        let n_val = dvv.dot(&normal);
-        let denom = e * g - f * f;
-        let (k1, k2) = if denom.abs() > 1e-15 {
-            let mean = (e * n_val - 2.0 * f * m + g * l) / (2.0 * denom);
-            let gauss = (l * n_val - m * m) / denom;
-            let disc = (mean * mean - gauss).max(0.0);
-            (mean + disc.sqrt(), mean - disc.sqrt())
-        } else {
-            (0.0, 0.0)
-        };
+        let normal = du.cross(&dv).normalize().unwrap_or(Vector3::Z);
+        let (k1, k2) = principal_curvatures(&du, &dv, &duu, &duv, &dvv, &normal);
 
         Ok(SurfacePoint {
             position,
@@ -6618,6 +5490,12 @@ impl Surface for RuledSurface {
             dir1: du.normalize().unwrap_or(Vector3::X),
             dir2: dv.normalize().unwrap_or(Vector3::Y),
         })
+    }
+
+    /// The point alone, without the derivatives.
+    fn point_at(&self, u: f64, v: f64) -> MathResult<Point3> {
+        let (a, b) = (self.curve1.point_at(u)?, self.curve2.point_at(u)?);
+        Ok(a + (b - a) * v)
     }
 
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
@@ -6692,7 +5570,7 @@ impl Surface for RuledSurface {
         let h = 1.0 / U_SAMPLES as f64;
         let mut lo = (best_u - h).max(0.0);
         let mut hi = (best_u + h).min(1.0);
-        for _ in 0..24 {
+        for _ in 0..60 {
             let m1 = lo + (hi - lo) / 3.0;
             let m2 = hi - (hi - lo) / 3.0;
             let d1 = ruling_proj(m1);
@@ -6720,48 +5598,6 @@ impl Surface for RuledSurface {
         }
 
         Ok((best_u, best_v))
-    }
-
-    fn offset(&self, distance: f64) -> Box<dyn Surface> {
-        // Constant offset of a general ruled surface is NOT a ruled
-        // surface (the surface normal varies with v whenever the rails
-        // are non-parallel), so we produce a bicubic NURBS approximation
-        // via grid sampling. The Cylinder/Cone/Sphere/Torus pattern is
-        // adapted here.
-        //
-        // Reference: Piegl & Tiller, "The NURBS Book" (1997), §11.4
-        // (offset surfaces); Patrikalakis & Maekawa (2002) §11.2.
-        if !distance.is_finite() || distance.abs() < f64::EPSILON {
-            return Box::new(self.clone());
-        }
-        match offset_via_nurbs_grid(self, distance, 32, 8) {
-            Ok(s) => s,
-            Err(_) => Box::new(self.clone()),
-        }
-    }
-
-    fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
-        // Density chosen so chord error stays below `tolerance.distance()`
-        // for typical engineering rails; the result is an approximate NURBS
-        // representation, not a closed-form exact offset.
-        let _ = tolerance;
-        let surface = offset_via_nurbs_grid(self, distance, 32, 8)?;
-        Ok(OffsetSurface {
-            surface,
-            quality: OffsetQuality::Approximate { max_error: 0.0 },
-            original: self.clone_box(),
-            distance,
-        })
-    }
-
-    fn offset_variable(
-        &self,
-        distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-        _tolerance: Tolerance,
-    ) -> MathResult<Box<dyn Surface>> {
-        // Same NURBS grid approximation as constant offset, but with
-        // per-(u,v) displacement.
-        offset_variable_via_nurbs_grid(self, distance_fn.as_ref(), 32, 8)
     }
 
     fn intersect(

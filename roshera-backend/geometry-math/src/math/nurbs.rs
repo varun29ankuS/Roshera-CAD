@@ -27,6 +27,7 @@ use crate::math::bspline::KnotVector;
 use crate::math::{consts, MathError, MathResult, Matrix4, Point3, Vector3};
 
 // SIMD optimizations
+use super::spline_view::{basis_table, CurveView, STACK_DEGREE};
 use wide::f64x4;
 
 /// NURBS curve representation
@@ -240,517 +241,43 @@ impl NurbsCurve {
 
     /// Evaluate curve with derivatives
     pub fn evaluate_derivatives(&self, u: f64, num_derivatives: usize) -> NurbsPoint {
-        let u = u.clamp(
-            self.knots.values()[self.degree],
-            self.knots.values()[self.knots.len() - self.degree - 1],
-        );
-
-        // Find knot span
-        let span = self.find_span(u);
-
-        // Compute basis functions and derivatives
-        let ders = if num_derivatives > 0 {
-            self.basis_functions_derivatives(span, u, num_derivatives)
-        } else {
-            vec![self.basis_functions(span, u)]
-        };
-
-        // Compute curve point and derivatives
-        let mut result = NurbsPoint {
-            point: Point3::ZERO,
-            derivative1: None,
-            derivative2: None,
-            derivative3: None,
-            parameter: u,
-        };
-
-        // Weighted sum for position
-        let mut weight_sum = 0.0;
-        for i in 0..=self.degree {
-            let idx = span - self.degree + i;
-            let w = self.weights[idx];
-            result.point += self.control_points[idx].to_vec() * (ders[0][i] * w);
-            weight_sum += ders[0][i] * w;
+        let view = self.view();
+        let (lo, hi) = view.bounds();
+        let jet = view.jet(u, num_derivatives);
+        let order = |k: usize| (num_derivatives >= k && !jet.degenerate).then(|| jet.d[k - 1]);
+        NurbsPoint {
+            point: jet.point,
+            derivative1: order(1),
+            derivative2: order(2),
+            derivative3: order(3),
+            parameter: u.max(lo).min(hi),
         }
-
-        // Guard against degenerate weight sum (malformed knot vector or boundary evaluation)
-        if weight_sum.abs() < f64::EPSILON {
-            result.point = self.control_points[span];
-            return result;
-        }
-
-        result.point = Point3::from(result.point.to_vec() / weight_sum);
-
-        // First derivative
-        let mut dw1 = 0.0;
-        if num_derivatives >= 1 && ders.len() > 1 {
-            let mut d1 = Vector3::ZERO;
-
-            for i in 0..=self.degree {
-                let idx = span - self.degree + i;
-                let w = self.weights[idx];
-                d1 += self.control_points[idx].to_vec() * (ders[1][i] * w);
-                dw1 += ders[1][i] * w;
-            }
-
-            // Quotient rule for rational derivatives
-            result.derivative1 = Some((d1 - result.point.to_vec() * dw1) / weight_sum);
-        }
-
-        // Second derivative
-        let mut dw2 = 0.0;
-        if num_derivatives >= 2 && ders.len() > 2 {
-            let mut d2 = Vector3::ZERO;
-
-            for i in 0..=self.degree {
-                let idx = span - self.degree + i;
-                let w = self.weights[idx];
-                d2 += self.control_points[idx].to_vec() * (ders[2][i] * w);
-                dw2 += ders[2][i] * w;
-            }
-
-            if let Some(d1) = result.derivative1 {
-                result.derivative2 =
-                    Some((d2 - result.point.to_vec() * dw2 - d1 * (2.0 * dw1)) / weight_sum);
-            }
-        }
-
-        // Third derivative — quotient rule applied to rational curve:
-        //   C'''(u) = (A'''(u) - 3·dw1·C''(u) - 3·dw2·C'(u) - dw3·C(u)) / w(u)
-        // where A(u) = Σ wᵢ · Pᵢ · Nᵢ,p(u) is the weighted control polygon.
-        if num_derivatives >= 3 && ders.len() > 3 {
-            let mut a3 = Vector3::ZERO;
-            let mut dw3 = 0.0;
-
-            for i in 0..=self.degree {
-                let idx = span - self.degree + i;
-                let w = self.weights[idx];
-                a3 += self.control_points[idx].to_vec() * (ders[3][i] * w);
-                dw3 += ders[3][i] * w;
-            }
-
-            if let (Some(d1), Some(d2)) = (result.derivative1, result.derivative2) {
-                result.derivative3 = Some(
-                    (a3 - d2 * (3.0 * dw1) - d1 * (3.0 * dw2) - result.point.to_vec() * dw3)
-                        / weight_sum,
-                );
-            }
-        }
-
-        result
     }
 
-    /// SIMD-optimized single point evaluation (target: <100ns)
-    /// Uses vectorized operations to achieve 10-20x speedup over scalar version
+    /// This curve read in place.
+    pub fn view(&self) -> CurveView<'_> {
+        CurveView::checked(
+            self.degree,
+            &self.control_points,
+            &self.weights,
+            self.knots.values(),
+        )
+    }
+
+    /// The point at `u`: [`Self::evaluate`] under the name the batch
+    /// evaluator's callers know.
     #[inline]
     pub fn evaluate_simd(&self, u: f64) -> NurbsPoint {
-        let u = u.clamp(
-            self.knots.values()[self.degree],
-            self.knots.values()[self.knots.len() - self.degree - 1],
-        );
-
-        // Find knot span (could be SIMD optimized for batch operations)
-        let span = self.find_span(u);
-
-        // Compute basis functions with SIMD optimization
-        let basis = self.basis_functions_simd(span, u);
-
-        // SIMD-optimized weighted sum using 4-wide vectors
-        let mut result_x = f64x4::ZERO;
-        let mut result_y = f64x4::ZERO;
-        let mut result_z = f64x4::ZERO;
-        let mut weight_sum = f64x4::ZERO;
-
-        // Process control points 4 at a time
-        let start_idx = span - self.degree;
-        for i in (0..=self.degree).step_by(4) {
-            let end_idx = (i + 4).min(self.degree + 1);
-            let actual_count = end_idx - i;
-
-            if actual_count > 0 {
-                // Load 4 basis function values (pad with zeros if needed)
-                let mut basis_vals = [0.0; 4];
-                for j in 0..actual_count {
-                    basis_vals[j] = basis[i + j];
-                }
-                let basis_vec = f64x4::new(basis_vals);
-
-                // Load 4 control points and weights
-                let mut x_vals = [0.0; 4];
-                let mut y_vals = [0.0; 4];
-                let mut z_vals = [0.0; 4];
-                let mut w_vals = [0.0; 4];
-
-                for j in 0..actual_count {
-                    let idx = start_idx + i + j;
-                    let cp = self.control_points[idx];
-                    let w = self.weights[idx];
-
-                    x_vals[j] = cp.x;
-                    y_vals[j] = cp.y;
-                    z_vals[j] = cp.z;
-                    w_vals[j] = w;
-                }
-
-                let x_vec = f64x4::new(x_vals);
-                let y_vec = f64x4::new(y_vals);
-                let z_vec = f64x4::new(z_vals);
-                let w_vec = f64x4::new(w_vals);
-
-                // Weighted basis functions
-                let weighted_basis = basis_vec * w_vec;
-
-                // Accumulate: result += basis * weight * control_point
-                result_x += weighted_basis * x_vec;
-                result_y += weighted_basis * y_vec;
-                result_z += weighted_basis * z_vec;
-                weight_sum += weighted_basis;
-            }
-        }
-
-        // Horizontal sum of SIMD registers
-        let sum_x = result_x.as_array_ref().iter().sum::<f64>();
-        let sum_y = result_y.as_array_ref().iter().sum::<f64>();
-        let sum_z = result_z.as_array_ref().iter().sum::<f64>();
-        let sum_w = weight_sum.as_array_ref().iter().sum::<f64>();
-
-        // Guard against a degenerate weight sum, mirroring the scalar
-        // `evaluate_derivatives`. A malformed knot vector, a boundary
-        // evaluation, or legal-but-subnormal weights can underflow `sum_w`
-        // to exactly zero, and `1.0 / 0.0` would hand back an Inf/NaN point
-        // through a public API. The scalar path falls back to the span's
-        // control point; this path must agree, or the same curve evaluates
-        // differently depending on which entry point the caller picked.
-        if sum_w.abs() < f64::EPSILON {
-            return NurbsPoint {
-                point: self.control_points[span],
-                derivative1: None,
-                derivative2: None,
-                derivative3: None,
-                parameter: u,
-            };
-        }
-
-        // Rational curve: divide by weight
-        let inv_w = 1.0 / sum_w;
-        let point = Point3::new(sum_x * inv_w, sum_y * inv_w, sum_z * inv_w);
-
-        NurbsPoint {
-            point,
-            derivative1: None,
-            derivative2: None,
-            derivative3: None,
-            parameter: u,
-        }
+        self.evaluate(u)
     }
 
-    /// SIMD-optimized evaluation with derivatives
-    /// Target: <1000ns for 1st derivative, <1500ns for 2nd derivative
-    #[allow(clippy::expect_used)] // num_derivatives>=2 implies num_derivatives>=1, derivative1=Some
+    /// The point and derivatives at `u`: [`Self::evaluate_derivatives`]. The
+    /// vectorised recurrence that stood here divided by a table it never
+    /// filled from degree 4 up, and its second derivative was wrong wherever
+    /// the weights differed; it was also slower.
+    #[inline]
     pub fn evaluate_derivatives_simd(&self, u: f64, num_derivatives: usize) -> NurbsPoint {
-        let u = u.clamp(
-            self.knots.values()[self.degree],
-            self.knots.values()[self.knots.len() - self.degree - 1],
-        );
-
-        // Find knot span
-        let span = self.find_span(u);
-
-        // Compute basis functions and derivatives with SIMD optimization
-        let ders = self.basis_functions_derivatives_simd(span, u, num_derivatives);
-
-        // SIMD-optimized weighted sum for position and derivatives
-        let start_idx = span - self.degree;
-
-        // Initialize SIMD accumulators for position
-        let mut pos_x = f64x4::ZERO;
-        let mut pos_y = f64x4::ZERO;
-        let mut pos_z = f64x4::ZERO;
-        let mut pos_w = f64x4::ZERO;
-
-        // Initialize SIMD accumulators for 1st derivative
-        let mut d1_x = f64x4::ZERO;
-        let mut d1_y = f64x4::ZERO;
-        let mut d1_z = f64x4::ZERO;
-        let mut d1_w = f64x4::ZERO;
-
-        // Initialize SIMD accumulators for 2nd derivative
-        let mut d2_x = f64x4::ZERO;
-        let mut d2_y = f64x4::ZERO;
-        let mut d2_z = f64x4::ZERO;
-        let mut d2_w = f64x4::ZERO;
-
-        // Process control points 4 at a time
-        for i in (0..=self.degree).step_by(4) {
-            let end_idx = (i + 4).min(self.degree + 1);
-            let actual_count = end_idx - i;
-
-            if actual_count > 0 {
-                // Load basis functions and derivatives (pad with zeros)
-                let mut basis0_vals = [0.0; 4];
-                let mut basis1_vals = [0.0; 4];
-                let mut basis2_vals = [0.0; 4];
-
-                for j in 0..actual_count {
-                    basis0_vals[j] = ders[0][i + j];
-                    if num_derivatives >= 1 {
-                        basis1_vals[j] = ders[1][i + j];
-                    }
-                    if num_derivatives >= 2 {
-                        basis2_vals[j] = ders[2][i + j];
-                    }
-                }
-
-                let basis0_vec = f64x4::new(basis0_vals);
-                let basis1_vec = f64x4::new(basis1_vals);
-                let basis2_vec = f64x4::new(basis2_vals);
-
-                // Load control points and weights
-                let mut x_vals = [0.0; 4];
-                let mut y_vals = [0.0; 4];
-                let mut z_vals = [0.0; 4];
-                let mut w_vals = [0.0; 4];
-
-                for j in 0..actual_count {
-                    let idx = start_idx + i + j;
-                    let cp = self.control_points[idx];
-                    let w = self.weights[idx];
-
-                    x_vals[j] = cp.x;
-                    y_vals[j] = cp.y;
-                    z_vals[j] = cp.z;
-                    w_vals[j] = w;
-                }
-
-                let x_vec = f64x4::new(x_vals);
-                let y_vec = f64x4::new(y_vals);
-                let z_vec = f64x4::new(z_vals);
-                let w_vec = f64x4::new(w_vals);
-
-                // Position: accumulate basis[0] * weight * control_point
-                let weighted_basis0 = basis0_vec * w_vec;
-                pos_x += weighted_basis0 * x_vec;
-                pos_y += weighted_basis0 * y_vec;
-                pos_z += weighted_basis0 * z_vec;
-                pos_w += weighted_basis0;
-
-                // 1st derivative
-                if num_derivatives >= 1 {
-                    let weighted_basis1 = basis1_vec * w_vec;
-                    d1_x += weighted_basis1 * x_vec;
-                    d1_y += weighted_basis1 * y_vec;
-                    d1_z += weighted_basis1 * z_vec;
-                    d1_w += weighted_basis1;
-                }
-
-                // 2nd derivative
-                if num_derivatives >= 2 {
-                    let weighted_basis2 = basis2_vec * w_vec;
-                    d2_x += weighted_basis2 * x_vec;
-                    d2_y += weighted_basis2 * y_vec;
-                    d2_z += weighted_basis2 * z_vec;
-                    d2_w += weighted_basis2;
-                }
-            }
-        }
-
-        // Horizontal sum of SIMD registers
-        let sum_x = pos_x.as_array_ref().iter().sum::<f64>();
-        let sum_y = pos_y.as_array_ref().iter().sum::<f64>();
-        let sum_z = pos_z.as_array_ref().iter().sum::<f64>();
-        let sum_w = pos_w.as_array_ref().iter().sum::<f64>();
-
-        // Guard against a degenerate weight sum before it propagates into
-        // the position AND every derivative below (the quotient rule reuses
-        // `inv_w` three times, so an Inf here poisons the whole result).
-        // Mirrors the scalar `evaluate_derivatives` early return, including
-        // leaving the derivatives as `None` rather than inventing values.
-        if sum_w.abs() < f64::EPSILON {
-            return NurbsPoint {
-                point: self.control_points[span],
-                derivative1: None,
-                derivative2: None,
-                derivative3: None,
-                parameter: u,
-            };
-        }
-
-        // Compute position (rational curve: divide by weight)
-        let inv_w = 1.0 / sum_w;
-        let point = Point3::new(sum_x * inv_w, sum_y * inv_w, sum_z * inv_w);
-
-        // Compute 1st derivative if requested
-        let derivative1 = if num_derivatives >= 1 {
-            let d1_sum_x = d1_x.as_array_ref().iter().sum::<f64>();
-            let d1_sum_y = d1_y.as_array_ref().iter().sum::<f64>();
-            let d1_sum_z = d1_z.as_array_ref().iter().sum::<f64>();
-            let dw1 = d1_w.as_array_ref().iter().sum::<f64>();
-
-            // Quotient rule for rational derivatives: (d(P*w)/du - P*dw/du) / w
-            Some(Vector3::new(
-                (d1_sum_x - sum_x * dw1 * inv_w) * inv_w,
-                (d1_sum_y - sum_y * dw1 * inv_w) * inv_w,
-                (d1_sum_z - sum_z * dw1 * inv_w) * inv_w,
-            ))
-        } else {
-            None
-        };
-
-        // Compute 2nd derivative if requested
-        let derivative2 = if num_derivatives >= 2 {
-            let d2_sum_x = d2_x.as_array_ref().iter().sum::<f64>();
-            let d2_sum_y = d2_y.as_array_ref().iter().sum::<f64>();
-            let d2_sum_z = d2_z.as_array_ref().iter().sum::<f64>();
-            let dw2 = d2_w.as_array_ref().iter().sum::<f64>();
-            let dw1 = d1_w.as_array_ref().iter().sum::<f64>();
-
-            // Second derivative of rational curve (complex quotient rule).
-            // `derivative1` is guaranteed `Some` here because the enclosing
-            // `if num_derivatives >= 2` implies num_derivatives >= 1, which
-            // set `derivative1 = Some(..)` above.
-            let d1 =
-                derivative1.expect("num_derivatives >= 2 implies derivative1 was computed above");
-            let d1_x = d1.x;
-            let d1_y = d1.y;
-            let d1_z = d1.z;
-
-            Some(Vector3::new(
-                (d2_sum_x - sum_x * dw2 * inv_w - 2.0 * d1_x * dw1 * sum_w) * inv_w * inv_w,
-                (d2_sum_y - sum_y * dw2 * inv_w - 2.0 * d1_y * dw1 * sum_w) * inv_w * inv_w,
-                (d2_sum_z - sum_z * dw2 * inv_w - 2.0 * d1_z * dw1 * sum_w) * inv_w * inv_w,
-            ))
-        } else {
-            None
-        };
-
-        NurbsPoint {
-            point,
-            derivative1,
-            derivative2,
-            // SIMD path does not currently compute the 3rd derivative;
-            // callers that need C''' must use the scalar `evaluate_derivatives`.
-            derivative3: None,
-            parameter: u,
-        }
-    }
-
-    /// SIMD-optimized basis function derivatives computation
-    fn basis_functions_derivatives_simd(
-        &self,
-        span: usize,
-        u: f64,
-        num_derivatives: usize,
-    ) -> Vec<Vec<f64>> {
-        let mut ders = vec![vec![0.0; self.degree + 1]; num_derivatives + 1];
-        let mut ndu = vec![vec![0.0; self.degree + 1]; self.degree + 1];
-        let mut a = vec![vec![0.0; self.degree + 1]; 2];
-        let mut left = vec![0.0; self.degree + 1];
-        let mut right = vec![0.0; self.degree + 1];
-
-        ndu[0][0] = 1.0;
-
-        // Compute basis functions (optimized with loop unrolling)
-        for j in 1..=self.degree {
-            left[j] = u - self.knots.values()[span + 1 - j];
-            right[j] = self.knots.values()[span + j] - u;
-
-            let mut saved = 0.0;
-
-            // Unroll inner loop for better performance
-            let mut r = 0;
-            while r + 3 < j {
-                // Process 4 elements at once
-                let temp0 = ndu[r][j - 1] / (right[r + 1] + left[j - r]);
-                let temp1 = ndu[r + 1][j - 1] / (right[r + 2] + left[j - r - 1]);
-                let temp2 = ndu[r + 2][j - 1] / (right[r + 3] + left[j - r - 2]);
-                let temp3 = ndu[r + 3][j - 1] / (right[r + 4] + left[j - r - 3]);
-
-                ndu[r][j] = saved + right[r + 1] * temp0;
-                ndu[r + 1][j] = left[j - r] * temp0 + right[r + 2] * temp1;
-                ndu[r + 2][j] = left[j - r - 1] * temp1 + right[r + 3] * temp2;
-                ndu[r + 3][j] = left[j - r - 2] * temp2 + right[r + 4] * temp3;
-
-                saved = left[j - r - 3] * temp3;
-                r += 4;
-            }
-
-            // Handle remaining elements
-            while r < j {
-                ndu[j][r] = right[r + 1] + left[j - r];
-                let temp = ndu[r][j - 1] / ndu[j][r];
-                ndu[r][j] = saved + right[r + 1] * temp;
-                saved = left[j - r] * temp;
-                r += 1;
-            }
-
-            ndu[j][j] = saved;
-        }
-
-        // Load basis functions into result
-        for j in 0..=self.degree {
-            ders[0][j] = ndu[j][self.degree];
-        }
-
-        // Compute derivatives (Piegl & Tiller A2.3). This block is scalar:
-        // SIMD applies to the basis-function fill above, where four parameter
-        // lanes share the recurrence. `rk = r - k` and `pk = degree - k` are
-        // signed because they legitimately go negative; the `j1`/`j2` bounds
-        // keep every `ndu` access in range, so no `rk >= 0` guard is needed.
-        // (Such a guard silently drops valid terms whenever `rk < 0`, which
-        // only happens at order ≥ 2 — corrupting second derivatives.)
-        if num_derivatives > 0 {
-            let kmax = num_derivatives.min(self.degree);
-            for r in 0..=self.degree {
-                let mut s1 = 0usize;
-                let mut s2 = 1usize;
-                a[0][0] = 1.0;
-
-                for k in 1..=kmax {
-                    let mut d = 0.0;
-                    let rk = r as i32 - k as i32;
-                    let pk = self.degree as i32 - k as i32;
-
-                    if r >= k {
-                        a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
-                        d = a[s2][0] * ndu[rk as usize][pk as usize];
-                    }
-
-                    let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-                    let j2 = if (r as i32 - 1) <= pk {
-                        k - 1
-                    } else {
-                        self.degree - r
-                    };
-
-                    for j in j1..=j2 {
-                        let idx = (rk + j as i32) as usize;
-                        a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][idx];
-                        d += a[s2][j] * ndu[idx][pk as usize];
-                    }
-
-                    if (r as i32) <= pk {
-                        a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
-                        d += a[s2][k] * ndu[r][pk as usize];
-                    }
-
-                    ders[k][r] = d;
-
-                    // Swap s1 and s2
-                    std::mem::swap(&mut s1, &mut s2);
-                }
-            }
-
-            // Multiply through by the falling factorial p·(p-1)···(p-k+1).
-            let mut acc = self.degree as f64;
-            for k in 1..=kmax {
-                for j in 0..=self.degree {
-                    ders[k][j] *= acc;
-                }
-                acc *= (self.degree - k) as f64;
-            }
-        }
-
-        ders
+        self.evaluate_derivatives(u, num_derivatives)
     }
 
     /// SIMD-optimized batch evaluation for multiple parameters
@@ -882,6 +409,9 @@ impl NurbsCurve {
         let ya = y_acc.as_array_ref();
         let za = z_acc.as_array_ref();
         let wa = w_acc.as_array_ref();
+        if wa.iter().any(|w| w.abs() < f64::EPSILON) {
+            return params.map(|u| self.evaluate(u));
+        }
 
         [
             NurbsPoint {
@@ -915,179 +445,10 @@ impl NurbsCurve {
         ]
     }
 
-    /// SIMD-optimized basis function computation
-    /// Uses vectorized Cox-de Boor algorithm for faster evaluation
-    fn basis_functions_simd(&self, span: usize, u: f64) -> Vec<f64> {
-        let mut n = vec![0.0; self.degree + 1];
-        let mut left = vec![0.0; self.degree + 1];
-        let mut right = vec![0.0; self.degree + 1];
-
-        n[0] = 1.0;
-
-        for j in 1..=self.degree {
-            left[j] = u - self.knots.values()[span + 1 - j];
-            right[j] = self.knots.values()[span + j] - u;
-
-            let mut saved = 0.0;
-
-            // Process in SIMD chunks where possible
-            if j >= 4 {
-                // Use SIMD for the bulk of the computation
-                for r_chunk in (0..j).step_by(4) {
-                    let chunk_size = (j - r_chunk).min(4);
-
-                    let mut temp_vals = [0.0; 4];
-                    let mut new_vals = [0.0; 4];
-
-                    for i in 0..chunk_size {
-                        let r = r_chunk + i;
-                        temp_vals[i] = n[r] / (right[r + 1] + left[j - r]);
-                        new_vals[i] = saved + right[r + 1] * temp_vals[i];
-                        saved = left[j - r] * temp_vals[i];
-                    }
-
-                    // Write back results
-                    for i in 0..chunk_size {
-                        let r = r_chunk + i;
-                        n[r] = new_vals[i];
-                    }
-                }
-            } else {
-                // Fall back to scalar for small degrees
-                for r in 0..j {
-                    let temp = n[r] / (right[r + 1] + left[j - r]);
-                    n[r] = saved + right[r + 1] * temp;
-                    saved = left[j - r] * temp;
-                }
-            }
-
-            n[j] = saved;
-        }
-
-        n
-    }
-
     /// Find knot span for parameter
     fn find_span(&self, u: f64) -> usize {
         self.knots
             .find_span(u, self.degree, self.control_points.len())
-    }
-
-    /// Compute basis functions
-    fn basis_functions(&self, span: usize, u: f64) -> Vec<f64> {
-        let mut n = vec![0.0; self.degree + 1];
-        let mut left = vec![0.0; self.degree + 1];
-        let mut right = vec![0.0; self.degree + 1];
-
-        n[0] = 1.0;
-
-        for j in 1..=self.degree {
-            left[j] = u - self.knots.values()[span + 1 - j];
-            right[j] = self.knots.values()[span + j] - u;
-
-            let mut saved = 0.0;
-            for r in 0..j {
-                let temp = n[r] / (right[r + 1] + left[j - r]);
-                n[r] = saved + right[r + 1] * temp;
-                saved = left[j - r] * temp;
-            }
-            n[j] = saved;
-        }
-
-        n
-    }
-
-    /// Compute basis functions and derivatives
-    fn basis_functions_derivatives(
-        &self,
-        span: usize,
-        u: f64,
-        num_derivatives: usize,
-    ) -> Vec<Vec<f64>> {
-        let mut ders = vec![vec![0.0; self.degree + 1]; num_derivatives + 1];
-        let mut ndu = vec![vec![0.0; self.degree + 1]; self.degree + 1];
-        let mut a = vec![vec![0.0; self.degree + 1]; 2];
-        let mut left = vec![0.0; self.degree + 1];
-        let mut right = vec![0.0; self.degree + 1];
-
-        ndu[0][0] = 1.0;
-
-        for j in 1..=self.degree {
-            left[j] = u - self.knots.values()[span + 1 - j];
-            right[j] = self.knots.values()[span + j] - u;
-
-            let mut saved = 0.0;
-            for r in 0..j {
-                ndu[j][r] = right[r + 1] + left[j - r];
-                let temp = ndu[r][j - 1] / ndu[j][r];
-                ndu[r][j] = saved + right[r + 1] * temp;
-                saved = left[j - r] * temp;
-            }
-            ndu[j][j] = saved;
-        }
-
-        // Row 0 holds the basis functions themselves.
-        for j in 0..=self.degree {
-            ders[0][j] = ndu[j][self.degree];
-        }
-
-        // Derivative rows (Piegl & Tiller A2.3). `rk = r - k` and
-        // `pk = degree - k` are signed because they legitimately go negative;
-        // the `j1`/`j2` bounds keep every `ndu` access (`rk + j`, `pk + 1`)
-        // inside `0..=degree`, so no index can escape the table. (A prior
-        // `rk >= 0` guard silently dropped valid terms whenever `rk < 0`,
-        // which only occurs at order ≥ 2 — corrupting second derivatives while
-        // leaving first ones intact.) Orders above `degree` stay zero: a
-        // degree-`p` basis is `C^{p-1}`.
-        let kmax = num_derivatives.min(self.degree);
-        for r in 0..=self.degree {
-            let mut s1 = 0usize;
-            let mut s2 = 1usize;
-            a[0][0] = 1.0;
-
-            for k in 1..=kmax {
-                let mut d = 0.0;
-                let rk = r as i32 - k as i32;
-                let pk = self.degree as i32 - k as i32;
-
-                if r >= k {
-                    a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
-                    d = a[s2][0] * ndu[rk as usize][pk as usize];
-                }
-
-                let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-                let j2 = if (r as i32 - 1) <= pk {
-                    k - 1
-                } else {
-                    self.degree - r
-                };
-
-                for j in j1..=j2 {
-                    let idx = (rk + j as i32) as usize;
-                    a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][idx];
-                    d += a[s2][j] * ndu[idx][pk as usize];
-                }
-
-                if (r as i32) <= pk {
-                    a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
-                    d += a[s2][k] * ndu[r][pk as usize];
-                }
-
-                ders[k][r] = d;
-                std::mem::swap(&mut s1, &mut s2);
-            }
-        }
-
-        // Multiply through by the falling factorial p·(p-1)···(p-k+1).
-        let mut acc = self.degree as f64;
-        for k in 1..=kmax {
-            for i in 0..=self.degree {
-                ders[k][i] *= acc;
-            }
-            acc *= (self.degree - k) as f64;
-        }
-
-        ders
     }
 
     /// Insert knot into curve
@@ -1414,17 +775,7 @@ impl NurbsCurve {
     /// convex hull of the control points, which is contained in this box.
     /// Useful as a coarse rejection test before intersection work.
     pub fn bounding_box(&self) -> (Point3, Point3) {
-        let mut min = self.control_points[0];
-        let mut max = self.control_points[0];
-        for p in self.control_points.iter().skip(1) {
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            min.z = min.z.min(p.z);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-            max.z = max.z.max(p.z);
-        }
-        (min, max)
+        self.view().bounding_box()
     }
 
     /// Test whether all control points are collinear within `tolerance_distance`.
@@ -1433,33 +784,7 @@ impl NurbsCurve {
     /// the convex-hull property of NURBS). The converse is not true in
     /// general, so this test is conservative.
     pub fn is_linear(&self, tolerance_distance: f64) -> bool {
-        if self.control_points.len() < 3 {
-            return true;
-        }
-        let p0 = self.control_points[0];
-        let p1 = self.control_points[self.control_points.len() - 1];
-        let dir = match (p1 - p0).normalize() {
-            Ok(d) => d,
-            // Coincident ends: a closed curve. It is a (degenerate) line only
-            // where it goes nowhere at all; a saddle rim that ends where it
-            // starts was read as a line of no length, and a plane cutting it
-            // four times found no crossing.
-            Err(_) => {
-                return self
-                    .control_points
-                    .iter()
-                    .all(|p| (*p - p0).magnitude() <= tolerance_distance)
-            }
-        };
-        for i in 1..self.control_points.len() - 1 {
-            let to_p = self.control_points[i] - p0;
-            let proj = dir * to_p.dot(&dir);
-            let dist = (to_p - proj).magnitude();
-            if dist > tolerance_distance {
-                return false;
-            }
-        }
-        true
+        self.view().is_linear(tolerance_distance)
     }
 
     /// Best-fit plane through the control polygon, as `(origin, unit_normal)`.
@@ -1706,34 +1031,10 @@ impl NurbsCurve {
         Ok(stage1.split(lo_stage1)?.1)
     }
 
-    /// Speed of the parameterization at `u`, i.e. `|C'(u)|`.
-    #[inline]
-    fn speed(&self, u: f64) -> f64 {
-        self.evaluate_derivatives(u, 1)
-            .derivative1
-            .unwrap_or(Vector3::ZERO)
-            .magnitude()
-    }
-
-    /// Arc length between parameters `u1` and `u2` using adaptive Simpson's rule.
-    ///
-    /// The integration is `∫|C'(u)| du` over the given interval, where
-    /// `C'(u)` is the first derivative of the curve. Adaptive subdivision
-    /// refines until the Simpson error estimate drops below
-    /// `tolerance_distance` per segment.
+    /// Arc length between parameters `u1` and `u2`, to within about
+    /// `tolerance_distance` ([`CurveView::length_between`]).
     pub fn arc_length_between(&self, u1: f64, u2: f64, tolerance_distance: f64) -> f64 {
-        let (u_min, u_max) = self.parameter_bounds();
-        let u1 = u1.clamp(u_min, u_max);
-        let u2 = u2.clamp(u_min, u_max);
-        if (u2 - u1).abs() < consts::EPSILON {
-            return 0.0;
-        }
-        let (a, b) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
-        let fa = self.speed(a);
-        let fm = self.speed((a + b) * 0.5);
-        let fb = self.speed(b);
-        let whole = (b - a) * (fa + 4.0 * fm + fb) / 6.0;
-        self.adaptive_simpson(a, b, tolerance_distance.max(1e-12), whole, 12)
+        self.view().length_between(u1, u2, tolerance_distance)
     }
 
     /// Total arc length of the curve over its parameter domain.
@@ -1742,130 +1043,18 @@ impl NurbsCurve {
         self.arc_length_between(u_min, u_max, tolerance_distance)
     }
 
-    fn adaptive_simpson(&self, a: f64, b: f64, tolerance: f64, whole: f64, depth: u32) -> f64 {
-        let m = (a + b) * 0.5;
-        let fa = self.speed(a);
-        let fm = self.speed(m);
-        let fb = self.speed(b);
-        let fml = self.speed((a + m) * 0.5);
-        let fmr = self.speed((m + b) * 0.5);
-        let left = (m - a) * (fa + 4.0 * fml + fm) / 6.0;
-        let right = (b - m) * (fm + 4.0 * fmr + fb) / 6.0;
-        let combined = left + right;
-        if depth == 0 || (combined - whole).abs() <= 15.0 * tolerance {
-            // Richardson extrapolation improves the estimate.
-            return combined + (combined - whole) / 15.0;
-        }
-        self.adaptive_simpson(a, m, tolerance * 0.5, left, depth - 1)
-            + self.adaptive_simpson(m, b, tolerance * 0.5, right, depth - 1)
-    }
-
-    /// Parameter at which the cumulative arc length from `u_min` equals
-    /// `target_length`. Clamps to the parameter domain at both ends.
-    ///
-    /// Solves `f(u) = L(u) - target_length = 0` with
-    /// `f'(u) = |C'(u)|`. Uses Newton-Raphson with a bisection fallback
-    /// (`crate::math::bisection`): bisection always converges because
-    /// `f` is monotonically non-decreasing on `[u_min, u_max]`, so
-    /// degenerate-speed regions can no longer leave the result stuck on
-    /// the seed.
+    /// Parameter at which the arc length from the start of the curve equals
+    /// `target_length`, held to the curve's own parameters
+    /// ([`CurveView::parameter_at_length`]).
     pub fn parameter_at_length(&self, target_length: f64, tolerance_distance: f64) -> f64 {
-        let (u_min, u_max) = self.parameter_bounds();
-        let total = self.arc_length(tolerance_distance);
-        if target_length <= 0.0 {
-            return u_min;
-        }
-        if target_length >= total {
-            return u_max;
-        }
-        let seed = u_min + (u_max - u_min) * (target_length / total);
-        crate::math::bisection::newton_with_bisection_fallback(
-            |u| self.arc_length_between(u_min, u, tolerance_distance) - target_length,
-            |u| self.speed(u),
-            seed,
-            u_min,
-            u_max,
-            tolerance_distance,
-            20,
-        )
+        self.view()
+            .parameter_at_length(target_length, tolerance_distance)
     }
 
-    /// Closest point on the curve to a given point.
-    ///
-    /// Returns `(parameter, point_on_curve)`. Combines a coarse 20-sample
-    /// search for an initial guess with Newton-Raphson refinement of
-    /// `f(u) = (C(u) - P) · C'(u) = 0`, falling back to bisection
-    /// (`crate::math::bisection`) when the Newton derivative vanishes —
-    /// inflection-point cases that previously stalled and returned the
-    /// seed now converge.
-    pub fn closest_point(&self, point: &Point3, tolerance_distance: f64) -> (f64, Point3) {
-        let (u_min, u_max) = self.parameter_bounds();
-        const N_SAMPLES: usize = 32;
-        let us: Vec<f64> = (0..=N_SAMPLES)
-            .map(|i| u_min + (u_max - u_min) * (i as f64 / N_SAMPLES as f64))
-            .collect();
-        let d2: Vec<f64> = us
-            .iter()
-            .map(|&u| self.evaluate(u).point.distance_squared(point))
-            .collect();
-
-        // f(u) = (C(u) - P) · C'(u)
-        // f'(u) = |C'(u)|² + (C(u) - P) · C''(u)
-        let f = |u: f64| {
-            let ders = self.evaluate_derivatives(u, 1);
-            let c1 = ders.derivative1.unwrap_or(Vector3::ZERO);
-            (ders.point - *point).dot(&c1)
-        };
-        let df = |u: f64| {
-            let ders = self.evaluate_derivatives(u, 2);
-            let c1 = ders.derivative1.unwrap_or(Vector3::ZERO);
-            let c2 = ders.derivative2.unwrap_or(Vector3::ZERO);
-            c1.magnitude_squared() + (ders.point - *point).dot(&c2)
-        };
-        // Each local minimum of the sampled distance is polished inside ITS
-        // OWN bracket (the samples either side). Bracketed by the whole
-        // domain, the bisection fallback could settle on another root of f --
-        // a distance maximum, or the far side of a closed curve whose target
-        // sits next to the seam (2026-12-10: a dome rim's T-junction 0.039
-        // from its seam was never taken).
-        let mut best: Option<(f64, f64, Point3)> = None;
-        for i in 0..=N_SAMPLES {
-            let left = if i == 0 { f64::INFINITY } else { d2[i - 1] };
-            let right = if i == N_SAMPLES {
-                f64::INFINITY
-            } else {
-                d2[i + 1]
-            };
-            if !(d2[i] <= left && d2[i] <= right) {
-                continue;
-            }
-            let lo = us[i.saturating_sub(1)];
-            let hi = us[(i + 1).min(N_SAMPLES)];
-            let u = crate::math::bisection::newton_with_bisection_fallback(
-                &f,
-                &df,
-                us[i],
-                lo,
-                hi,
-                tolerance_distance,
-                20,
-            );
-            let q = self.evaluate(u).point;
-            let dist = q.distance_squared(point);
-            // The polished point, or the sample itself if polishing lost.
-            let (u, q, dist) = if dist <= d2[i] {
-                (u, q, dist)
-            } else {
-                (us[i], self.evaluate(us[i]).point, d2[i])
-            };
-            if best.map_or(true, |(bd, _, _)| dist < bd) {
-                best = Some((dist, u, q));
-            }
-        }
-        match best {
-            Some((_, u, q)) => (u, q),
-            None => (u_min, self.evaluate(u_min).point),
-        }
+    /// Closest point on the curve to a given point: `(parameter,
+    /// point_on_curve)` ([`CurveView::closest_point`]).
+    pub fn closest_point(&self, point: &Point3) -> (f64, Point3) {
+        self.view().closest_point(point)
     }
 }
 
@@ -2032,7 +1221,8 @@ impl NurbsSurface {
         self.evaluate_derivatives(u, v, 0, 0)
     }
 
-    /// Evaluate surface with partial derivatives
+    /// Evaluate surface with partial derivatives, to the second order at most
+    /// each way.
     pub fn evaluate_derivatives(
         &self,
         u: f64,
@@ -2040,66 +1230,115 @@ impl NurbsSurface {
         du_order: usize,
         dv_order: usize,
     ) -> NurbsSurfacePoint {
-        let u = u.clamp(
-            self.knots_u.values()[self.degree_u],
-            self.knots_u.values()[self.knots_u.len() - self.degree_u - 1],
-        );
-        let v = v.clamp(
-            self.knots_v.values()[self.degree_v],
-            self.knots_v.values()[self.knots_v.len() - self.degree_v - 1],
-        );
-
-        // Find knot spans
-        let span_u = self.find_span_u(u);
-        let span_v = self.find_span_v(v);
-
-        // Every surface a real file carries has degree <= STACK_DEGREE: its
-        // basis tables live on the stack (the Vec path below allocated ~26
-        // times per call, the dominant cost of meshing a NURBS face). Same
-        // arithmetic in the same order, so the result is bit-identical.
-        if self.degree_u <= STACK_DEGREE && self.degree_v <= STACK_DEGREE {
-            return self.evaluate_derivatives_stack(u, v, span_u, span_v, du_order, dv_order);
+        // The basis tables stand on the stack, no larger than the degree
+        // calls for: clearing tables for degree 15 cost more than a bicubic
+        // surface's whole evaluation.
+        let orders = (du_order.min(2), dv_order.min(2));
+        match self.degree_u.max(self.degree_v) {
+            0..=3 => self.evaluate_on_stack::<4, 16, 8>(u, v, orders),
+            4..=7 => self.evaluate_on_stack::<8, 64, 16>(u, v, orders),
+            8..=STACK_DEGREE => self.evaluate_on_stack::<16, 256, 32>(u, v, orders),
+            most => {
+                let n = most + 1;
+                self.evaluate_in(
+                    u,
+                    v,
+                    orders,
+                    n,
+                    &mut vec![0.0; n * n],
+                    &mut vec![0.0; 2 * n],
+                    &mut vec![0.0; n],
+                    &mut vec![0.0; n],
+                    [&mut vec![0.0; 3 * n], &mut vec![0.0; 3 * n]],
+                )
+            }
         }
-
-        self.evaluate_derivatives_heap(u, v, span_u, span_v, du_order, dv_order)
     }
 
-    /// The heap-table evaluation: any degree. [`Self::evaluate_derivatives`]
-    /// uses it above `STACK_DEGREE`; a test holds the stack path to it bit
-    /// for bit.
-    pub(crate) fn evaluate_derivatives_heap(
+    #[inline(always)]
+    fn evaluate_on_stack<const N: usize, const NN: usize, const N2: usize>(
         &self,
         u: f64,
         v: f64,
-        span_u: usize,
-        span_v: usize,
-        du_order: usize,
-        dv_order: usize,
+        orders: (usize, usize),
     ) -> NurbsSurfacePoint {
-        // Compute basis functions
-        let nu = self.basis_functions_u(span_u, u);
-        let nv = self.basis_functions_v(span_v, v);
+        let mut nu = [[0.0f64; N]; 3];
+        let mut nv = [[0.0f64; N]; 3];
+        self.evaluate_in(
+            u,
+            v,
+            orders,
+            N,
+            &mut [0.0; NN],
+            &mut [0.0; N2],
+            &mut [0.0; N],
+            &mut [0.0; N],
+            [nu.as_flattened_mut(), nv.as_flattened_mut()],
+        )
+    }
 
-        // Evaluate surface point
-        let mut point = Point3::ZERO;
-        let mut weight_sum = 0.0;
+    /// The evaluation, in tables whose rows are `n` long. Each row of the
+    /// control net is summed along `v` once for every order of `v`, and those
+    /// sums along `u`: the point and all its derivatives come out of one pass
+    /// over the net (Piegl & Tiller A3.6), and the point is the same number
+    /// whatever derivatives are asked for with it.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_in(
+        &self,
+        u: f64,
+        v: f64,
+        (ku, kv): (usize, usize),
+        n: usize,
+        ndu: &mut [f64],
+        a: &mut [f64],
+        left: &mut [f64],
+        right: &mut [f64],
+        [nu, nv]: [&mut [f64]; 2],
+    ) -> NurbsSurfacePoint {
+        let (p, q) = (self.degree_u, self.degree_v);
+        let (us, vs) = (self.knots_u.values(), self.knots_v.values());
+        let u = u.clamp(us[p], us[us.len() - p - 1]);
+        let v = v.clamp(vs[q], vs[vs.len() - q - 1]);
+        let (span_u, span_v) = (self.find_span_u(u), self.find_span_v(v));
+        basis_table(us, p, span_u, u, ku, n, ndu, a, left, right, nu);
+        basis_table(vs, q, span_v, v, kv, n, ndu, a, left, right, nv);
 
-        for i in 0..=self.degree_u {
-            for j in 0..=self.degree_v {
-                let idx_u = span_u - self.degree_u + i;
-                let idx_v = span_v - self.degree_v + j;
-                let w = self.weights[idx_u][idx_v];
-                let basis = nu[i] * nv[j] * w;
-
-                point += self.control_points[idx_u][idx_v].to_vec() * basis;
-                weight_sum += basis;
+        // Weighted x, y, z and the weight, by order in u and in v.
+        let mut sums = [[[0.0f64; 4]; 3]; 3];
+        let columns = span_v - q..span_v + 1;
+        for i in 0..=p {
+            let points = &self.control_points[span_u - p + i][columns.clone()];
+            let weights = &self.weights[span_u - p + i][columns.clone()];
+            let mut row = [[0.0f64; 4]; 3];
+            for (j, (c, w)) in points.iter().zip(weights).enumerate() {
+                let h = [c.x * w, c.y * w, c.z * w, *w];
+                for (l, r) in row.iter_mut().enumerate().take(kv + 1) {
+                    let b = nv[l * n + j];
+                    for x in 0..4 {
+                        r[x] += b * h[x];
+                    }
+                }
+            }
+            for (k, sum) in sums.iter_mut().enumerate().take(ku + 1) {
+                let b = nu[k * n + i];
+                for (s, r) in sum.iter_mut().zip(&row).take(kv + 1) {
+                    for x in 0..4 {
+                        s[x] += b * r[x];
+                    }
+                }
             }
         }
 
-        point = Point3::from(point.to_vec() / weight_sum);
-
+        // The quotient rule (Piegl & Tiller A4.4), written out to order two.
+        let at = |k: usize, l: usize| {
+            let s = &sums[k][l];
+            (Vector3::new(s[0], s[1], s[2]), s[3])
+        };
+        let (c, w) = at(0, 0);
+        let c = c / w;
         let mut result = NurbsSurfacePoint {
-            point,
+            point: Point3::from(c),
             du: None,
             dv: None,
             duu: None,
@@ -2109,239 +1348,30 @@ impl NurbsSurface {
             u,
             v,
         };
-
-        // Analytic rational surface derivatives up to second order in each
-        // parametric direction: the Piegl & Tiller A4.4 `RatSurfaceDerivs`
-        // quotient rule on top of the A2.3 `DersBasisFuns` basis-derivative
-        // recurrence. This replaces the previous central-finite-difference
-        // path (h ≈ 1e-6 / 1e-4) with machine-precision values — the φ.5
-        // closest-point Newton iteration depends on accurate second
-        // derivatives, where the finite-difference O(h²) error dominated.
-        //
-        // Orders ≥ 3 are clamped to 2 (the `NurbsSurfacePoint` carries up to
-        // second order); callers receive whichever of du/dv/duu/dvv/duv they
-        // requested, matching the prior contract.
-        let ku = du_order.min(2);
-        let kv = dv_order.min(2);
-        if ku >= 1 || kv >= 1 {
-            let nu_ders = self.compute_basis_functions_derivatives(
-                &self.knots_u,
-                self.degree_u,
-                span_u,
-                u,
-                ku,
-            );
-            let nv_ders = self.compute_basis_functions_derivatives(
-                &self.knots_v,
-                self.degree_v,
-                span_v,
-                v,
-                kv,
-            );
-
-            // Weighted homogeneous numerator A[k][l] = Σ (w·P) N^(k) M^(l) and
-            // weight-function derivatives W[k][l] = Σ w · N^(k) M^(l), over the
-            // (degree_u + 1) × (degree_v + 1) non-zero basis functions.
-            let mut aders = [[Vector3::ZERO; 3]; 3];
-            let mut wders = [[0.0f64; 3]; 3];
-            for i in 0..=self.degree_u {
-                let idx_u = span_u - self.degree_u + i;
-                for j in 0..=self.degree_v {
-                    let idx_v = span_v - self.degree_v + j;
-                    let w = self.weights[idx_u][idx_v];
-                    let wp = self.control_points[idx_u][idx_v].to_vec() * w;
-                    for k in 0..=ku {
-                        for l in 0..=kv {
-                            let basis = nu_ders[k][i] * nv_ders[l][j];
-                            aders[k][l] = aders[k][l] + wp * basis;
-                            wders[k][l] += w * basis;
-                        }
-                    }
-                }
-            }
-
-            // Binomial coefficient C(a,b) over the small range a,b ∈ {0,1,2}.
-            let bin = |a: usize, b: usize| -> f64 {
-                match (a, b) {
-                    (_, 0) => 1.0,
-                    (1, 1) | (2, 2) => 1.0,
-                    (2, 1) => 2.0,
-                    _ => 0.0,
-                }
-            };
-
-            // Rational quotient rule. SKL[k][l] is built in increasing (k,l)
-            // order so every lower-order term it references is already solved.
-            let w00 = wders[0][0];
-            let mut skl = [[Vector3::ZERO; 3]; 3];
-            for k in 0..=ku {
-                for l in 0..=kv {
-                    let mut val = aders[k][l];
-                    for j in 1..=l {
-                        val = val - skl[k][l - j] * (bin(l, j) * wders[0][j]);
-                    }
-                    for i in 1..=k {
-                        val = val - skl[k - i][l] * (bin(k, i) * wders[i][0]);
-                        let mut inner = Vector3::ZERO;
-                        for j in 1..=l {
-                            inner = inner + skl[k - i][l - j] * (bin(l, j) * wders[i][j]);
-                        }
-                        val = val - inner * bin(k, i);
-                    }
-                    skl[k][l] = val / w00;
-                }
-            }
-
-            if ku >= 1 {
-                result.du = Some(skl[1][0]);
-            }
-            if kv >= 1 {
-                result.dv = Some(skl[0][1]);
-            }
-            // Right-hand rule: normal = dv × du keeps the standard outward
+        let (a10, w10) = at(1, 0);
+        let (a01, w01) = at(0, 1);
+        let du = (a10 - c * w10) / w;
+        let dv = (a01 - c * w01) / w;
+        if ku >= 1 {
+            result.du = Some(du);
+        }
+        if kv >= 1 {
+            result.dv = Some(dv);
+        }
+        if ku >= 1 && kv >= 1 {
+            let (a11, w11) = at(1, 1);
+            result.duv = Some((a11 - c * w11 - dv * w10 - du * w01) / w);
+            // Right-hand rule: normal = dv x du keeps the standard outward
             // orientation for surfaces parametrised (u right, v up).
-            if let (Some(du), Some(dv)) = (result.du, result.dv) {
-                result.normal = dv.cross(&du).normalize().ok();
-            }
-            if ku >= 2 {
-                result.duu = Some(skl[2][0]);
-            }
-            if kv >= 2 {
-                result.dvv = Some(skl[0][2]);
-            }
-            if ku >= 1 && kv >= 1 {
-                result.duv = Some(skl[1][1]);
-            }
+            result.normal = dv.cross(&du).normalize().ok();
         }
-
-        result
-    }
-
-    /// [`Self::evaluate_derivatives`] for degrees `<= STACK_DEGREE`, with the
-    /// basis tables on the stack. `u`, `v` are already clamped and the spans
-    /// found. Mirrors the heap path statement for statement.
-    fn evaluate_derivatives_stack(
-        &self,
-        u: f64,
-        v: f64,
-        span_u: usize,
-        span_v: usize,
-        du_order: usize,
-        dv_order: usize,
-    ) -> NurbsSurfacePoint {
-        let ku = du_order.min(2);
-        let kv = dv_order.min(2);
-        let mut nu_ders = [[0.0f64; STACK_DEGREE + 1]; 3];
-        let mut nv_ders = [[0.0f64; STACK_DEGREE + 1]; 3];
-        basis_ders_stack(
-            self.knots_u.values(),
-            self.degree_u,
-            span_u,
-            u,
-            ku,
-            &mut nu_ders,
-        );
-        basis_ders_stack(
-            self.knots_v.values(),
-            self.degree_v,
-            span_v,
-            v,
-            kv,
-            &mut nv_ders,
-        );
-        // Row 0 of the derivative table IS the basis: the same recurrence,
-        // the same operations, so the position is what the basis-only
-        // routine gives.
-        let (nu, nv) = (&nu_ders[0], &nv_ders[0]);
-
-        let mut point = Point3::ZERO;
-        let mut weight_sum = 0.0;
-        for i in 0..=self.degree_u {
-            for j in 0..=self.degree_v {
-                let idx_u = span_u - self.degree_u + i;
-                let idx_v = span_v - self.degree_v + j;
-                let w = self.weights[idx_u][idx_v];
-                let basis = nu[i] * nv[j] * w;
-                point += self.control_points[idx_u][idx_v].to_vec() * basis;
-                weight_sum += basis;
-            }
+        if ku >= 2 {
+            let (a20, w20) = at(2, 0);
+            result.duu = Some((a20 - c * w20 - du * (2.0 * w10)) / w);
         }
-        point = Point3::from(point.to_vec() / weight_sum);
-
-        let mut result = NurbsSurfacePoint {
-            point,
-            du: None,
-            dv: None,
-            duu: None,
-            dvv: None,
-            duv: None,
-            normal: None,
-            u,
-            v,
-        };
-        if ku >= 1 || kv >= 1 {
-            let mut aders = [[Vector3::ZERO; 3]; 3];
-            let mut wders = [[0.0f64; 3]; 3];
-            for i in 0..=self.degree_u {
-                let idx_u = span_u - self.degree_u + i;
-                for j in 0..=self.degree_v {
-                    let idx_v = span_v - self.degree_v + j;
-                    let w = self.weights[idx_u][idx_v];
-                    let wp = self.control_points[idx_u][idx_v].to_vec() * w;
-                    for k in 0..=ku {
-                        for l in 0..=kv {
-                            let basis = nu_ders[k][i] * nv_ders[l][j];
-                            aders[k][l] = aders[k][l] + wp * basis;
-                            wders[k][l] += w * basis;
-                        }
-                    }
-                }
-            }
-            let bin = |a: usize, b: usize| -> f64 {
-                match (a, b) {
-                    (_, 0) => 1.0,
-                    (1, 1) | (2, 2) => 1.0,
-                    (2, 1) => 2.0,
-                    _ => 0.0,
-                }
-            };
-            let w00 = wders[0][0];
-            let mut skl = [[Vector3::ZERO; 3]; 3];
-            for k in 0..=ku {
-                for l in 0..=kv {
-                    let mut val = aders[k][l];
-                    for j in 1..=l {
-                        val = val - skl[k][l - j] * (bin(l, j) * wders[0][j]);
-                    }
-                    for i in 1..=k {
-                        val = val - skl[k - i][l] * (bin(k, i) * wders[i][0]);
-                        let mut inner = Vector3::ZERO;
-                        for j in 1..=l {
-                            inner = inner + skl[k - i][l - j] * (bin(l, j) * wders[i][j]);
-                        }
-                        val = val - inner * bin(k, i);
-                    }
-                    skl[k][l] = val / w00;
-                }
-            }
-            if ku >= 1 {
-                result.du = Some(skl[1][0]);
-            }
-            if kv >= 1 {
-                result.dv = Some(skl[0][1]);
-            }
-            if let (Some(du), Some(dv)) = (result.du, result.dv) {
-                result.normal = dv.cross(&du).normalize().ok();
-            }
-            if ku >= 2 {
-                result.duu = Some(skl[2][0]);
-            }
-            if kv >= 2 {
-                result.dvv = Some(skl[0][2]);
-            }
-            if ku >= 1 && kv >= 1 {
-                result.duv = Some(skl[1][1]);
-            }
+        if kv >= 2 {
+            let (a02, w02) = at(0, 2);
+            result.dvv = Some((a02 - c * w02 - dv * (2.0 * w01)) / w);
         }
         result
     }
@@ -2396,108 +1426,6 @@ impl NurbsSurface {
         }
 
         n
-    }
-
-    /// Basis-function derivatives via the Piegl & Tiller A2.3 `DersBasisFuns`
-    /// recurrence, parameterised by `(knots, degree)` so one routine serves
-    /// both parametric directions (mirrors the position-only
-    /// `compute_basis_functions` above). Returns a `(num_derivatives + 1) ×
-    /// (degree + 1)` table: row `k` holds the `k`-th derivatives of the
-    /// `degree + 1` non-zero basis functions over `span`. Rows of order
-    /// `> degree` stay zero — a degree-`p` B-spline basis is `C^{p-1}`, so its
-    /// derivatives above order `p` vanish identically. Same hardened index
-    /// guards as the curve-level `basis_functions_derivatives`.
-    fn compute_basis_functions_derivatives(
-        &self,
-        knots: &KnotVector,
-        degree: usize,
-        span: usize,
-        u: f64,
-        num_derivatives: usize,
-    ) -> Vec<Vec<f64>> {
-        let mut ders = vec![vec![0.0; degree + 1]; num_derivatives + 1];
-        let mut ndu = vec![vec![0.0; degree + 1]; degree + 1];
-        let mut a = vec![vec![0.0; degree + 1]; 2];
-        let mut left = vec![0.0; degree + 1];
-        let mut right = vec![0.0; degree + 1];
-
-        ndu[0][0] = 1.0;
-
-        for j in 1..=degree {
-            left[j] = u - knots.values()[span + 1 - j];
-            right[j] = knots.values()[span + j] - u;
-
-            let mut saved = 0.0;
-            for r in 0..j {
-                ndu[j][r] = right[r + 1] + left[j - r];
-                let temp = ndu[r][j - 1] / ndu[j][r];
-                ndu[r][j] = saved + right[r + 1] * temp;
-                saved = left[j - r] * temp;
-            }
-            ndu[j][j] = saved;
-        }
-
-        // Row 0 holds the basis functions themselves.
-        for j in 0..=degree {
-            ders[0][j] = ndu[j][degree];
-        }
-
-        // Derivative rows. `rk = r - k` and `pk = degree - k` are signed
-        // because they legitimately go negative; the `j1`/`j2` bounds keep
-        // every `ndu` access (`rk + j`, `pk + 1`) inside `0..=degree`, so no
-        // index can escape the table. (The previous `rk >= 0` guard silently
-        // dropped valid terms whenever `rk < 0`, which only occurs at order
-        // ≥ 2 — corrupting second derivatives while leaving first ones intact.)
-        // Orders above `degree` stay zero: a degree-`p` basis is `C^{p-1}`.
-        let kmax = num_derivatives.min(degree);
-        for r in 0..=degree {
-            let mut s1 = 0usize;
-            let mut s2 = 1usize;
-            a[0][0] = 1.0;
-
-            for k in 1..=kmax {
-                let mut d = 0.0;
-                let rk = r as i32 - k as i32;
-                let pk = degree as i32 - k as i32;
-
-                if r >= k {
-                    a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
-                    d = a[s2][0] * ndu[rk as usize][pk as usize];
-                }
-
-                let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-                let j2 = if (r as i32 - 1) <= pk {
-                    k - 1
-                } else {
-                    degree - r
-                };
-
-                for j in j1..=j2 {
-                    let idx = (rk + j as i32) as usize;
-                    a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][idx];
-                    d += a[s2][j] * ndu[idx][pk as usize];
-                }
-
-                if (r as i32) <= pk {
-                    a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
-                    d += a[s2][k] * ndu[r][pk as usize];
-                }
-
-                ders[k][r] = d;
-                std::mem::swap(&mut s1, &mut s2);
-            }
-        }
-
-        // Multiply through by the falling factorial p·(p-1)···(p-k+1).
-        let mut acc = degree as f64;
-        for k in 1..=kmax {
-            for i in 0..=degree {
-                ders[k][i] *= acc;
-            }
-            acc *= (degree - k) as f64;
-        }
-
-        ders
     }
 
     /// Get parameter bounds
@@ -3153,72 +2081,9 @@ pub fn interpolate_nurbs_curve_with_params(
     degree: usize,
     params: &[f64],
 ) -> Result<NurbsCurve, &'static str> {
-    if points.len() < degree + 1 {
-        return Err("Not enough points for the requested degree");
-    }
-    if params.len() != points.len() {
-        return Err("interpolate_nurbs_curve_with_params: params/points length mismatch");
-    }
-    let n = points.len() - 1;
-    let params = params.to_vec();
-
-    // Compute knot vector
-    let mut knots = vec![0.0; degree + 1];
-
-    for j in 1..=n - degree {
-        let mut sum = 0.0;
-        for i in j..j + degree {
-            sum += params[i];
-        }
-        knots.push(sum / degree as f64);
-    }
-
-    knots.extend(vec![1.0; degree + 1]);
-
-    // Solve the interpolation system A · P = Q (Piegl & Tiller, *The NURBS
-    // Book*, Algorithm A9.1). With the averaged knot vector built above and the
-    // chosen parameters, the collocation matrix A[i][j] = N_{j,p}(u_i) is
-    // banded and totally positive (Schoenberg–Whitney), so the system has a
-    // unique solution and the resulting curve passes through every data point.
-    // The previous code used the data points directly as control points, which
-    // yields an *approximating* (non-interpolating) curve — only the endpoints
-    // were ever hit.
-    let num = points.len();
-    let weights = vec![1.0; num];
-
-    // A scaffold curve carries the knot vector so basis functions can be
-    // evaluated before the control points are known; its control points are
-    // placeholders, touched only for span/length bookkeeping.
-    let scaffold = NurbsCurve::new(points.to_vec(), weights.clone(), knots.clone(), degree)
-        .map_err(|_| "Failed to build interpolation scaffold")?;
-
-    // Build the (num × num) collocation matrix: row i evaluates the degree-p
-    // basis at parameter u_i, scattering the p+1 nonzero values into their
-    // control-point columns.
-    let mut a = vec![vec![0.0; num]; num];
-    for (i, &u) in params.iter().enumerate() {
-        let span = scaffold.find_span(u);
-        let basis = scaffold.basis_functions(span, u);
-        for (k, &b) in basis.iter().enumerate() {
-            // span is the index of the last nonzero basis function; the block
-            // spans columns [span - degree, span].
-            let col = span - degree + k;
-            a[i][col] = b;
-        }
-    }
-
-    // Solve once per spatial coordinate against the shared matrix.
-    let solve_axis = |coord: &dyn Fn(&Point3) -> f64| -> Result<Vec<f64>, &'static str> {
-        let rhs: Vec<f64> = points.iter().map(coord).collect();
-        crate::math::linear_solver::solve(a.clone(), rhs)
-            .map_err(|_| "NURBS interpolation linear system is singular")
-    };
-    let xs = solve_axis(&|p| p.x)?;
-    let ys = solve_axis(&|p| p.y)?;
-    let zs = solve_axis(&|p| p.z)?;
-
-    let control_points: Vec<Point3> = (0..num).map(|i| Point3::new(xs[i], ys[i], zs[i])).collect();
-
+    let (control_points, knots) = super::spline_fit::interpolate(points, params, degree)
+        .map_err(|_| "the points and parameters admit no interpolating curve")?;
+    let weights = vec![1.0; control_points.len()];
     NurbsCurve::new(control_points, weights, knots, degree)
 }
 
@@ -3252,21 +2117,8 @@ pub fn interpolate_periodic_cubic_nurbs(points: &[Point3]) -> Result<NurbsCurve,
     // P_{i+2}) / 6 = D_i (indices mod n). That alignment makes the skinned
     // surface interpolate section point i at u = i/n — matching the loft's
     // interpolation convention without a param shift.
-    let mut a = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        a[i][i] += 1.0 / 6.0;
-        a[i][(i + 1) % n] += 4.0 / 6.0;
-        a[i][(i + 2) % n] += 1.0 / 6.0;
-    }
-    let solve_axis = |coord: &dyn Fn(&Point3) -> f64| -> Result<Vec<f64>, &'static str> {
-        let rhs: Vec<f64> = points.iter().map(coord).collect();
-        crate::math::linear_solver::solve(a.clone(), rhs)
-            .map_err(|_| "periodic interpolation linear system is singular")
-    };
-    let xs = solve_axis(&|p| p.x)?;
-    let ys = solve_axis(&|p| p.y)?;
-    let zs = solve_axis(&|p| p.z)?;
-    let ctrl: Vec<Point3> = (0..n).map(|i| Point3::new(xs[i], ys[i], zs[i])).collect();
+    let ctrl = super::spline_fit::interpolate_closed_uniform(points)
+        .map_err(|_| "periodic interpolation linear system is singular")?;
 
     // Periodic control net: wrap DEG control points so the uniform B-spline
     // closes smoothly (C2). `m = n + DEG` control points; uniform integer knots
@@ -3514,83 +2366,6 @@ pub fn skin_surface_periodic_u(
 
     let weights = vec![vec![1.0; n_v]; m_u];
     NurbsSurface::new(control_points, weights, knots_u, knots_v, DEG_U, degree_v)
-}
-
-/// Highest degree whose basis tables [`NurbsSurface::evaluate_derivatives`]
-/// keeps on the stack. Higher degrees take the heap path (same values).
-const STACK_DEGREE: usize = 15;
-
-/// Piegl & Tiller A2.3 `DersBasisFuns` into a stack table: row `k` holds the
-/// `k`-th derivatives (`k <= nd <= 2`) of the `degree + 1` non-zero basis
-/// functions over `span`. Statement for statement the heap routine
-/// `compute_basis_functions_derivatives`, so the values are bit-identical.
-fn basis_ders_stack(
-    knots: &[f64],
-    degree: usize,
-    span: usize,
-    u: f64,
-    nd: usize,
-    ders: &mut [[f64; STACK_DEGREE + 1]; 3],
-) {
-    let mut ndu = [[0.0f64; STACK_DEGREE + 1]; STACK_DEGREE + 1];
-    let mut a = [[0.0f64; STACK_DEGREE + 1]; 2];
-    let mut left = [0.0f64; STACK_DEGREE + 1];
-    let mut right = [0.0f64; STACK_DEGREE + 1];
-    ndu[0][0] = 1.0;
-    for j in 1..=degree {
-        left[j] = u - knots[span + 1 - j];
-        right[j] = knots[span + j] - u;
-        let mut saved = 0.0;
-        for r in 0..j {
-            ndu[j][r] = right[r + 1] + left[j - r];
-            let temp = ndu[r][j - 1] / ndu[j][r];
-            ndu[r][j] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
-        }
-        ndu[j][j] = saved;
-    }
-    for j in 0..=degree {
-        ders[0][j] = ndu[j][degree];
-    }
-    let kmax = nd.min(degree);
-    for r in 0..=degree {
-        let mut s1 = 0usize;
-        let mut s2 = 1usize;
-        a[0][0] = 1.0;
-        for k in 1..=kmax {
-            let mut d = 0.0;
-            let rk = r as i32 - k as i32;
-            let pk = degree as i32 - k as i32;
-            if r >= k {
-                a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
-                d = a[s2][0] * ndu[rk as usize][pk as usize];
-            }
-            let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-            let j2 = if (r as i32 - 1) <= pk {
-                k - 1
-            } else {
-                degree - r
-            };
-            for j in j1..=j2 {
-                let idx = (rk + j as i32) as usize;
-                a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][idx];
-                d += a[s2][j] * ndu[idx][pk as usize];
-            }
-            if (r as i32) <= pk {
-                a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
-                d += a[s2][k] * ndu[r][pk as usize];
-            }
-            ders[k][r] = d;
-            std::mem::swap(&mut s1, &mut s2);
-        }
-    }
-    let mut acc = degree as f64;
-    for k in 1..=kmax {
-        for i in 0..=degree {
-            ders[k][i] *= acc;
-        }
-        acc *= (degree - k) as f64;
-    }
 }
 
 #[cfg(test)]
@@ -4240,6 +3015,55 @@ mod tests {
         }
     }
 
+    /// The two derivative evaluators are one calculation: at every degree and
+    /// with weights that differ (the second derivative was off by up to 40 %
+    /// there, and infinite from degree 4 up).
+    #[test]
+    fn simd_derivatives_match_at_every_degree_and_weight() {
+        for degree in 1..=7usize {
+            let n = degree + 4;
+            let points = (0..n)
+                .map(|i| Point3::new(i as f64, (i as f64).sin(), (2.0 * i as f64).cos()))
+                .collect();
+            let weights = (0..n).map(|i| 1.0 + 0.4 * (i as f64).sin()).collect();
+            let mut knots = vec![0.0; degree + 1];
+            knots.extend([1.0, 2.0, 3.0]);
+            knots.extend(vec![4.0; degree + 1]);
+            let curve = NurbsCurve::new(points, weights, knots, degree).unwrap();
+            for i in 0..=20 {
+                let u = 0.2 * i as f64;
+                let a = curve.evaluate_derivatives(u, 2);
+                let b = curve.evaluate_derivatives_simd(u, 2);
+                for (x, y) in [
+                    (a.derivative1, b.derivative1),
+                    (a.derivative2, b.derivative2),
+                ] {
+                    let (x, y) = (x.unwrap(), y.unwrap());
+                    assert!(
+                        (x - y).magnitude() <= 1e-9 * (1.0 + x.magnitude()),
+                        "degree {degree} at {u}: {x:?} against {y:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Four at a time answers a vanished weight sum as one at a time does.
+    #[test]
+    fn a_batch_agrees_with_single_points_on_a_degenerate_weight_sum() {
+        let points = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let curve = NurbsCurve::new(points, vec![5e-324; 3], knots, 2).unwrap();
+        let us = [0.1, 0.3, 0.6, 0.9];
+        for (u, got) in us.iter().zip(curve.evaluate_batch_simd(&us)) {
+            assert_eq!(got.point, curve.evaluate(*u).point);
+        }
+    }
+
     /// Same ground truth through the SIMD evaluation path, which uses
     /// `basis_functions_derivatives_simd`. The derivative recurrence there is
     /// scalar (SIMD applies only to the basis-function fill), so it must yield
@@ -4686,7 +3510,7 @@ mod tests {
         let curve = sample_quadratic();
         // A point far to the right of the curve end → closest should be near end.
         let target = Point3::new(10.0, 0.0, 0.0);
-        let (u, p) = curve.closest_point(&target, 1e-8);
+        let (u, p) = curve.closest_point(&target);
         assert!(
             u > 0.99,
             "expected parameter near 1.0 for far-right target, got {}",
@@ -4701,7 +3525,7 @@ mod tests {
         let curve = sample_quadratic();
         let u_target = 0.37;
         let on_curve = curve.evaluate(u_target).point;
-        let (u_found, p_found) = curve.closest_point(&on_curve, 1e-10);
+        let (u_found, p_found) = curve.closest_point(&on_curve);
         assert!(
             (u_found - u_target).abs() < 1e-4,
             "parameter recovery: got {}, expected {}",
@@ -4712,13 +3536,269 @@ mod tests {
     }
 }
 
-/// The stack evaluation path must give exactly what the heap path gives --
-/// every coordinate of the point and of every derivative, bit for bit -- on
-/// rational surfaces of many degrees and knot layouts.
+/// The one-pass evaluation against the textbook one it replaced (Piegl &
+/// Tiller A2.3 and A4.4 term by term), kept here as the reference.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod stack_evaluation_tests {
+mod surface_evaluation_tests {
     use super::*;
+
+    impl NurbsSurface {
+        /// The heap-table evaluation: any degree. [`Self::evaluate_derivatives`]
+        /// uses it above `STACK_DEGREE`; a test holds the stack path to it bit
+        /// for bit.
+        pub(crate) fn evaluate_derivatives_heap(
+            &self,
+            u: f64,
+            v: f64,
+            span_u: usize,
+            span_v: usize,
+            du_order: usize,
+            dv_order: usize,
+        ) -> NurbsSurfacePoint {
+            // Compute basis functions
+            let nu = self.basis_functions_u(span_u, u);
+            let nv = self.basis_functions_v(span_v, v);
+
+            // Evaluate surface point
+            let mut point = Point3::ZERO;
+            let mut weight_sum = 0.0;
+
+            for i in 0..=self.degree_u {
+                for j in 0..=self.degree_v {
+                    let idx_u = span_u - self.degree_u + i;
+                    let idx_v = span_v - self.degree_v + j;
+                    let w = self.weights[idx_u][idx_v];
+                    let basis = nu[i] * nv[j] * w;
+
+                    point += self.control_points[idx_u][idx_v].to_vec() * basis;
+                    weight_sum += basis;
+                }
+            }
+
+            point = Point3::from(point.to_vec() / weight_sum);
+
+            let mut result = NurbsSurfacePoint {
+                point,
+                du: None,
+                dv: None,
+                duu: None,
+                dvv: None,
+                duv: None,
+                normal: None,
+                u,
+                v,
+            };
+
+            // Analytic rational surface derivatives up to second order in each
+            // parametric direction: the Piegl & Tiller A4.4 `RatSurfaceDerivs`
+            // quotient rule on top of the A2.3 `DersBasisFuns` basis-derivative
+            // recurrence. This replaces the previous central-finite-difference
+            // path (h ≈ 1e-6 / 1e-4) with machine-precision values — the φ.5
+            // closest-point Newton iteration depends on accurate second
+            // derivatives, where the finite-difference O(h²) error dominated.
+            //
+            // Orders ≥ 3 are clamped to 2 (the `NurbsSurfacePoint` carries up to
+            // second order); callers receive whichever of du/dv/duu/dvv/duv they
+            // requested, matching the prior contract.
+            let ku = du_order.min(2);
+            let kv = dv_order.min(2);
+            if ku >= 1 || kv >= 1 {
+                let nu_ders = self.compute_basis_functions_derivatives(
+                    &self.knots_u,
+                    self.degree_u,
+                    span_u,
+                    u,
+                    ku,
+                );
+                let nv_ders = self.compute_basis_functions_derivatives(
+                    &self.knots_v,
+                    self.degree_v,
+                    span_v,
+                    v,
+                    kv,
+                );
+
+                // Weighted homogeneous numerator A[k][l] = Σ (w·P) N^(k) M^(l) and
+                // weight-function derivatives W[k][l] = Σ w · N^(k) M^(l), over the
+                // (degree_u + 1) × (degree_v + 1) non-zero basis functions.
+                let mut aders = [[Vector3::ZERO; 3]; 3];
+                let mut wders = [[0.0f64; 3]; 3];
+                for i in 0..=self.degree_u {
+                    let idx_u = span_u - self.degree_u + i;
+                    for j in 0..=self.degree_v {
+                        let idx_v = span_v - self.degree_v + j;
+                        let w = self.weights[idx_u][idx_v];
+                        let wp = self.control_points[idx_u][idx_v].to_vec() * w;
+                        for k in 0..=ku {
+                            for l in 0..=kv {
+                                let basis = nu_ders[k][i] * nv_ders[l][j];
+                                aders[k][l] = aders[k][l] + wp * basis;
+                                wders[k][l] += w * basis;
+                            }
+                        }
+                    }
+                }
+
+                // Binomial coefficient C(a,b) over the small range a,b ∈ {0,1,2}.
+                let bin = |a: usize, b: usize| -> f64 {
+                    match (a, b) {
+                        (_, 0) => 1.0,
+                        (1, 1) | (2, 2) => 1.0,
+                        (2, 1) => 2.0,
+                        _ => 0.0,
+                    }
+                };
+
+                // Rational quotient rule. SKL[k][l] is built in increasing (k,l)
+                // order so every lower-order term it references is already solved.
+                let w00 = wders[0][0];
+                let mut skl = [[Vector3::ZERO; 3]; 3];
+                for k in 0..=ku {
+                    for l in 0..=kv {
+                        let mut val = aders[k][l];
+                        for j in 1..=l {
+                            val = val - skl[k][l - j] * (bin(l, j) * wders[0][j]);
+                        }
+                        for i in 1..=k {
+                            val = val - skl[k - i][l] * (bin(k, i) * wders[i][0]);
+                            let mut inner = Vector3::ZERO;
+                            for j in 1..=l {
+                                inner = inner + skl[k - i][l - j] * (bin(l, j) * wders[i][j]);
+                            }
+                            val = val - inner * bin(k, i);
+                        }
+                        skl[k][l] = val / w00;
+                    }
+                }
+
+                if ku >= 1 {
+                    result.du = Some(skl[1][0]);
+                }
+                if kv >= 1 {
+                    result.dv = Some(skl[0][1]);
+                }
+                // Right-hand rule: normal = dv × du keeps the standard outward
+                // orientation for surfaces parametrised (u right, v up).
+                if let (Some(du), Some(dv)) = (result.du, result.dv) {
+                    result.normal = dv.cross(&du).normalize().ok();
+                }
+                if ku >= 2 {
+                    result.duu = Some(skl[2][0]);
+                }
+                if kv >= 2 {
+                    result.dvv = Some(skl[0][2]);
+                }
+                if ku >= 1 && kv >= 1 {
+                    result.duv = Some(skl[1][1]);
+                }
+            }
+
+            result
+        }
+
+        /// Basis-function derivatives via the Piegl & Tiller A2.3 `DersBasisFuns`
+        /// recurrence, parameterised by `(knots, degree)` so one routine serves
+        /// both parametric directions (mirrors the position-only
+        /// `compute_basis_functions` above). Returns a `(num_derivatives + 1) ×
+        /// (degree + 1)` table: row `k` holds the `k`-th derivatives of the
+        /// `degree + 1` non-zero basis functions over `span`. Rows of order
+        /// `> degree` stay zero — a degree-`p` B-spline basis is `C^{p-1}`, so its
+        /// derivatives above order `p` vanish identically. Same hardened index
+        /// guards as the curve-level `basis_functions_derivatives`.
+        fn compute_basis_functions_derivatives(
+            &self,
+            knots: &KnotVector,
+            degree: usize,
+            span: usize,
+            u: f64,
+            num_derivatives: usize,
+        ) -> Vec<Vec<f64>> {
+            let mut ders = vec![vec![0.0; degree + 1]; num_derivatives + 1];
+            let mut ndu = vec![vec![0.0; degree + 1]; degree + 1];
+            let mut a = vec![vec![0.0; degree + 1]; 2];
+            let mut left = vec![0.0; degree + 1];
+            let mut right = vec![0.0; degree + 1];
+
+            ndu[0][0] = 1.0;
+
+            for j in 1..=degree {
+                left[j] = u - knots.values()[span + 1 - j];
+                right[j] = knots.values()[span + j] - u;
+
+                let mut saved = 0.0;
+                for r in 0..j {
+                    ndu[j][r] = right[r + 1] + left[j - r];
+                    let temp = ndu[r][j - 1] / ndu[j][r];
+                    ndu[r][j] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                ndu[j][j] = saved;
+            }
+
+            // Row 0 holds the basis functions themselves.
+            for j in 0..=degree {
+                ders[0][j] = ndu[j][degree];
+            }
+
+            // Derivative rows. `rk = r - k` and `pk = degree - k` are signed
+            // because they legitimately go negative; the `j1`/`j2` bounds keep
+            // every `ndu` access (`rk + j`, `pk + 1`) inside `0..=degree`, so no
+            // index can escape the table. (The previous `rk >= 0` guard silently
+            // dropped valid terms whenever `rk < 0`, which only occurs at order
+            // ≥ 2 — corrupting second derivatives while leaving first ones intact.)
+            // Orders above `degree` stay zero: a degree-`p` basis is `C^{p-1}`.
+            let kmax = num_derivatives.min(degree);
+            for r in 0..=degree {
+                let mut s1 = 0usize;
+                let mut s2 = 1usize;
+                a[0][0] = 1.0;
+
+                for k in 1..=kmax {
+                    let mut d = 0.0;
+                    let rk = r as i32 - k as i32;
+                    let pk = degree as i32 - k as i32;
+
+                    if r >= k {
+                        a[s2][0] = a[s1][0] / ndu[(pk + 1) as usize][rk as usize];
+                        d = a[s2][0] * ndu[rk as usize][pk as usize];
+                    }
+
+                    let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
+                    let j2 = if (r as i32 - 1) <= pk {
+                        k - 1
+                    } else {
+                        degree - r
+                    };
+
+                    for j in j1..=j2 {
+                        let idx = (rk + j as i32) as usize;
+                        a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][idx];
+                        d += a[s2][j] * ndu[idx][pk as usize];
+                    }
+
+                    if (r as i32) <= pk {
+                        a[s2][k] = -a[s1][k - 1] / ndu[(pk + 1) as usize][r];
+                        d += a[s2][k] * ndu[r][pk as usize];
+                    }
+
+                    ders[k][r] = d;
+                    std::mem::swap(&mut s1, &mut s2);
+                }
+            }
+
+            // Multiply through by the falling factorial p·(p-1)···(p-k+1).
+            let mut acc = degree as f64;
+            for k in 1..=kmax {
+                for i in 0..=degree {
+                    ders[k][i] *= acc;
+                }
+                acc *= (degree - k) as f64;
+            }
+
+            ders
+        }
+    }
 
     struct Lcg(u64);
     impl Lcg {
@@ -4777,29 +3857,31 @@ mod stack_evaluation_tests {
         NurbsSurface::new(cps, ws, ku, kv, du, dv).expect("valid surface")
     }
 
-    fn bits(p: &NurbsSurfacePoint) -> Vec<u64> {
-        let v = |o: Option<Vector3>| {
-            o.map_or([u64::MAX; 3], |v| {
-                [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
-            })
-        };
-        let mut out = vec![
-            p.point.x.to_bits(),
-            p.point.y.to_bits(),
-            p.point.z.to_bits(),
-        ];
-        for d in [p.du, p.dv, p.duu, p.dvv, p.duv, p.normal] {
-            out.extend(v(d));
+    fn off(a: &NurbsSurfacePoint, b: &NurbsSurfacePoint) -> f64 {
+        let mut worst = a.point.distance(&b.point);
+        for (x, y) in [
+            (a.du, b.du),
+            (a.dv, b.dv),
+            (a.duu, b.duu),
+            (a.dvv, b.dvv),
+            (a.duv, b.duv),
+            (a.normal, b.normal),
+        ] {
+            worst = worst.max(match (x, y) {
+                (None, None) => 0.0,
+                (Some(x), Some(y)) => (x - y).magnitude() / (1.0 + y.magnitude()),
+                _ => f64::INFINITY,
+            });
         }
-        out
+        worst
     }
 
     #[test]
-    fn stack_evaluation_is_bit_identical_to_the_heap_path() {
+    fn one_pass_agrees_with_the_textbook() {
         let mut rng = Lcg(0xBA515);
         let mut checked = 0;
         for du in 1..=5 {
-            for dv in 1..=5 {
+            for dv in [1, 2, 3, 5, 9, 16] {
                 for _ in 0..4 {
                     let s = surface(&mut rng, du, dv);
                     let mut params: Vec<(f64, f64)> =
@@ -4819,9 +3901,8 @@ mod stack_evaluation_tests {
                             let span_v = s.find_span_v(fast.v);
                             let slow =
                                 s.evaluate_derivatives_heap(fast.u, fast.v, span_u, span_v, a, b);
-                            assert_eq!(
-                                bits(&fast),
-                                bits(&slow),
+                            assert!(
+                                off(&fast, &slow) < 1e-9 && fast.point == s.evaluate(u, v).point,
                                 "degree ({du},{dv}) at ({u},{v}) order ({a},{b})"
                             );
                             checked += 1;

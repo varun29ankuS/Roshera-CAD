@@ -2161,9 +2161,8 @@ fn build_analytic_bands(
             let mut seam_curve = base_curve.clone_box().transform(&rot);
             // Orient the seam from ring_seamv[s] → ring_seamv[en].
             let c0p = seam_curve
-                .evaluate(0.0)
-                .map_err(|e| OperationError::NumericalError(format!("revolve curved seam: {e}")))?
-                .position;
+                .point_at_share(0.0)
+                .map_err(|e| OperationError::NumericalError(format!("revolve curved seam: {e}")))?;
             let want = model.vertices.get_position(ring_seamv[&s]).ok_or_else(|| {
                 OperationError::InvalidGeometry("revolve: curved seam start".into())
             })?;

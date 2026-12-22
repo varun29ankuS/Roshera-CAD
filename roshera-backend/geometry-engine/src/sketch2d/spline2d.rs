@@ -780,7 +780,7 @@ impl NurbsCurve2d {
             description: format!("Failed to create 3D NURBS: {:?}", e),
         })?;
         let p3 = Point3::new(point.x, point.y, 0.0);
-        let (u, foot3) = curve_3d.closest_point(&p3, tolerance.distance);
+        let (u, foot3) = curve_3d.closest_point(&p3);
         Ok((Point2d::new(foot3.x, foot3.y), u))
     }
 }

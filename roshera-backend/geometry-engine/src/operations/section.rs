@@ -1787,22 +1787,12 @@ mod tests {
         fn closest_point(&self, p: &Point3, t: Tolerance) -> crate::math::MathResult<(f64, f64)> {
             self.inner.closest_point(&(*p - self.shift), t)
         }
-        fn offset(&self, d: f64) -> Box<dyn crate::primitives::surface::Surface> {
-            self.inner.offset(d)
-        }
         fn offset_exact(
             &self,
             d: f64,
             t: Tolerance,
         ) -> crate::math::MathResult<crate::primitives::surface::OffsetSurface> {
             self.inner.offset_exact(d, t)
-        }
-        fn offset_variable(
-            &self,
-            f: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            t: Tolerance,
-        ) -> crate::math::MathResult<Box<dyn crate::primitives::surface::Surface>> {
-            self.inner.offset_variable(f, t)
         }
         fn intersect(
             &self,

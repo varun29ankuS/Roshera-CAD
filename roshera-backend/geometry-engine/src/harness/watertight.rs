@@ -2600,18 +2600,8 @@ mod footpoint_choice_tests {
         ) -> MathResult<(f64, f64)> {
             Ok((point.x, point.y + SHORT))
         }
-        fn offset(&self, distance: f64) -> Box<dyn Surface> {
-            self.plane.offset(distance)
-        }
         fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
             self.plane.offset_exact(distance, tolerance)
-        }
-        fn offset_variable(
-            &self,
-            distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            tolerance: Tolerance,
-        ) -> MathResult<Box<dyn Surface>> {
-            self.plane.offset_variable(distance_fn, tolerance)
         }
         fn intersect(
             &self,
@@ -2758,18 +2748,8 @@ mod mesh_quality_cost_tests {
             self.projections.fetch_add(1, Ordering::Relaxed);
             self.inner.closest_point_near(point, seed, tolerance)
         }
-        fn offset(&self, distance: f64) -> Box<dyn Surface> {
-            self.inner.offset(distance)
-        }
         fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
             self.inner.offset_exact(distance, tolerance)
-        }
-        fn offset_variable(
-            &self,
-            distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            tolerance: Tolerance,
-        ) -> MathResult<Box<dyn Surface>> {
-            self.inner.offset_variable(distance_fn, tolerance)
         }
         fn intersect(
             &self,

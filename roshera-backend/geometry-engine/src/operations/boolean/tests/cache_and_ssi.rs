@@ -373,18 +373,8 @@ mod ssi_work_budget {
             self.charge()?;
             self.inner.closest_point(point, tolerance)
         }
-        fn offset(&self, distance: f64) -> Box<dyn Surface> {
-            self.inner.offset(distance)
-        }
         fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
             self.inner.offset_exact(distance, tolerance)
-        }
-        fn offset_variable(
-            &self,
-            distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            tolerance: Tolerance,
-        ) -> MathResult<Box<dyn Surface>> {
-            self.inner.offset_variable(distance_fn, tolerance)
         }
         fn intersect(
             &self,

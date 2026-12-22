@@ -16424,9 +16424,6 @@ mod tests {
                     .to_string(),
             ))
         }
-        fn offset(&self, _distance: f64) -> Box<dyn Surface> {
-            unreachable!("offset is not modelled by RefusingPlane")
-        }
         fn offset_exact(
             &self,
             _distance: f64,
@@ -16434,16 +16431,6 @@ mod tests {
         ) -> crate::math::MathResult<crate::primitives::surface::OffsetSurface> {
             Err(crate::math::MathError::InvalidParameter(
                 "RefusingPlane is a decline-path fixture; offset_exact is not modelled".to_string(),
-            ))
-        }
-        fn offset_variable(
-            &self,
-            _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            _tolerance: Tolerance,
-        ) -> crate::math::MathResult<Box<dyn Surface>> {
-            Err(crate::math::MathError::InvalidParameter(
-                "RefusingPlane is a decline-path fixture; offset_variable is not modelled"
-                    .to_string(),
             ))
         }
         fn intersect(
@@ -17595,18 +17582,8 @@ mod face_membership_cost_tests {
             self.projections.fetch_add(1, Ordering::Relaxed);
             self.inner.closest_point(point, tolerance)
         }
-        fn offset(&self, distance: f64) -> Box<dyn Surface> {
-            self.inner.offset(distance)
-        }
         fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
             self.inner.offset_exact(distance, tolerance)
-        }
-        fn offset_variable(
-            &self,
-            distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            tolerance: Tolerance,
-        ) -> MathResult<Box<dyn Surface>> {
-            self.inner.offset_variable(distance_fn, tolerance)
         }
         fn intersect(
             &self,

@@ -17,7 +17,7 @@
 use crate::math::{consts, MathError, MathResult, Point3, Tolerance, Vector3};
 use crate::primitives::{
     curve::CurveStore,
-    edge::{EdgeId, EdgeStore},
+    edge::{EdgeId, EdgeIntersectionType, EdgeStore},
     vertex::{VertexId, VertexStore},
 };
 use std::collections::HashMap;
@@ -461,8 +461,16 @@ impl Loop {
                     .get(self.edges[j])
                     .ok_or(MathError::InvalidParameter("Edge not found".to_string()))?;
 
-                let intersections = edge1.intersect_edge(edge2, curve_store, Tolerance::default());
-                count += intersections.len();
+                // A seam is walked once each way: that is one edge, or two
+                // along each other, and not a loop crossing itself.
+                if self.edges[i] == self.edges[j] {
+                    continue;
+                }
+                count += edge1
+                    .intersect_edge(edge2, curve_store, Tolerance::default())?
+                    .iter()
+                    .filter(|x| x.intersection_type == EdgeIntersectionType::Crossing)
+                    .count();
             }
         }
 

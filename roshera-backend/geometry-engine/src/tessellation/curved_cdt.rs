@@ -6026,23 +6026,11 @@ mod tests {
         ) -> crate::math::MathResult<(f64, f64)> {
             Ok((point.x, point.y))
         }
-        fn offset(&self, _distance: f64) -> Box<dyn crate::primitives::surface::Surface> {
-            Box::new(FlippedNormalPlane)
-        }
         fn offset_exact(
             &self,
             _distance: f64,
             _tolerance: Tolerance,
         ) -> crate::math::MathResult<crate::primitives::surface::OffsetSurface> {
-            Err(crate::math::MathError::InvalidParameter(
-                "test mock".to_string(),
-            ))
-        }
-        fn offset_variable(
-            &self,
-            _distance_fn: Box<dyn Fn(f64, f64) -> f64 + Send + Sync>,
-            _tolerance: Tolerance,
-        ) -> crate::math::MathResult<Box<dyn crate::primitives::surface::Surface>> {
             Err(crate::math::MathError::InvalidParameter(
                 "test mock".to_string(),
             ))

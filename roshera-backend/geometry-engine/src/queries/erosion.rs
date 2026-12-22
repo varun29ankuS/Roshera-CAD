@@ -20,7 +20,7 @@ use crate::primitives::topology_builder::BRepModel;
 
 /// The supporting surface of `face_id` offset **inward** (into the solid) by
 /// `eps` — the exact erosion of that face's geometry. `None` if the face or
-/// surface is missing. Works for every surface type; exact for canonical
+/// surface is missing, or it has no such offset. Works for every surface type; exact for canonical
 /// surfaces, an offset surface for free-form.
 pub fn erode_face_surface(
     model: &BRepModel,
@@ -33,7 +33,10 @@ pub fn erode_face_surface(
     // normal. The face's *outward* normal is the surface normal times the
     // orientation sign, so moving inward by `eps` is `offset(-eps · sign)`.
     let distance = -eps * face.orientation.sign();
-    Some(surface.offset(distance))
+    let moved = surface
+        .offset_exact(distance, crate::math::Tolerance::default())
+        .ok()?;
+    Some(moved.surface)
 }
 
 /// Every boundary face of `solid_id` paired with its inward-eroded surface — the

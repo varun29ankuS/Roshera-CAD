@@ -133,7 +133,7 @@ pub(crate) fn spherical_circular_membership(
             let mut pts: Vec<Point3> = Vec::with_capacity(KEPT_SIGN_SAMPLES_PER_EDGE + 1);
             for k in 0..=KEPT_SIGN_SAMPLES_PER_EDGE {
                 pts.push(
-                    sub.point_at(k as f64 / KEPT_SIGN_SAMPLES_PER_EDGE as f64)
+                    sub.point_at_share(k as f64 / KEPT_SIGN_SAMPLES_PER_EDGE as f64)
                         .ok()?,
                 );
             }

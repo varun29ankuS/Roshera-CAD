@@ -863,46 +863,20 @@ impl Curve for SweptBranch {
         (lo - pad, hi + pad)
     }
 
-    fn intersect_curve(&self, other: &dyn Curve, tolerance: Tolerance) -> Vec<CurveIntersection> {
-        self.to_nurbs().intersect_curve(other, tolerance)
+    fn intersect_curve(
+        &self,
+        other: &dyn Curve,
+        tolerance: Tolerance,
+    ) -> MathResult<Vec<CurveIntersection>> {
+        crate::primitives::curve_meet::intersections(self, other, tolerance)
     }
 
     fn intersect_plane(
         &self,
         plane: &crate::primitives::surface::Plane,
-        _tolerance: Tolerance,
-    ) -> Vec<f64> {
-        // Sample the plane's signed distance and bisect each change of sign.
-        let n = 512usize;
-        let dist = |t: f64| plane.distance_to_point(&self.position(t));
-        let mut out = Vec::new();
-        let mut prev: Option<(f64, f64)> = None;
-        for t in self.sample_params(n) {
-            let d = dist(t);
-            if let Some((pt, pd)) = prev {
-                if pd == 0.0 {
-                    out.push(pt);
-                } else if pd * d < 0.0 {
-                    let (mut a, mut b, mut fa) = (pt, t, pd);
-                    for _ in 0..60 {
-                        let m = 0.5 * (a + b);
-                        let fm = dist(m);
-                        if fa * fm <= 0.0 {
-                            b = m;
-                        } else {
-                            a = m;
-                            fa = fm;
-                        }
-                    }
-                    out.push(0.5 * (a + b));
-                }
-            }
-            prev = Some((t, d));
-        }
-        if let Some((pt, 0.0)) = prev {
-            out.push(pt);
-        }
-        out
+        tolerance: Tolerance,
+    ) -> MathResult<Vec<f64>> {
+        crate::primitives::curve_meet::with_plane(self, plane, tolerance)
     }
 
     fn project_point(&self, point: &Point3, tolerance: Tolerance) -> Vec<(f64, Point3)> {
@@ -910,10 +884,6 @@ impl Curve for SweptBranch {
             Ok(hit) => vec![hit],
             Err(_) => vec![],
         }
-    }
-
-    fn offset(&self, distance: f64, normal: &Vector3) -> MathResult<Box<dyn Curve>> {
-        self.to_nurbs().offset(distance, normal)
     }
 
     fn clone_box(&self) -> Box<dyn Curve> {

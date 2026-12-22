@@ -36,7 +36,7 @@ fn quad(a: Point3, c: Point3, b: Point3) -> NurbsCurve {
 /// Every reported intersection point must coincide with both curves evaluated
 /// at the returned parameters (the defining property of an intersection).
 fn assert_points_on_both(a: &NurbsCurve, b: &NurbsCurve, tol: Tolerance) {
-    for h in a.intersect_curve(b, tol) {
+    for h in a.intersect_curve(b, tol).expect("search") {
         let pa = a.evaluate(h.t1).expect("a eval").position;
         let pb = b.evaluate(h.t2).expect("b eval").position;
         assert!(
@@ -56,7 +56,7 @@ fn crossing_lines_intersect_once_at_the_crossing() {
     let tol = Tolerance::default();
     let a = lin(p(0.0, 0.0, 0.0), p(2.0, 2.0, 0.0));
     let b = lin(p(0.0, 2.0, 0.0), p(2.0, 0.0, 0.0));
-    let hits = a.intersect_curve(&b, tol);
+    let hits = a.intersect_curve(&b, tol).expect("search");
     assert_eq!(hits.len(), 1, "expected exactly one crossing");
     assert!(
         (hits[0].point - p(1.0, 1.0, 0.0)).magnitude() < 1e-6,
@@ -73,7 +73,7 @@ fn crossing_parabolas_intersect_twice() {
     // 6t(1-t) = 1.5(1-2t)^2 ⇒ 8t^2 - 8t + 1 = 0 ⇒ t = (2 ± √2)/4.
     let c = quad(p(0.0, 0.0, 0.0), p(1.0, 3.0, 0.0), p(2.0, 0.0, 0.0));
     let d = quad(p(0.0, 1.5, 0.0), p(1.0, -1.5, 0.0), p(2.0, 1.5, 0.0));
-    let hits = c.intersect_curve(&d, tol);
+    let hits = c.intersect_curve(&d, tol).expect("search");
     assert_eq!(hits.len(), 2, "expected two crossings, got {}", hits.len());
     // Both crossings sit at y = 0.75.
     for h in &hits {
@@ -92,7 +92,7 @@ fn parallel_non_crossing_lines_have_no_intersection() {
     let a = lin(p(0.0, 0.0, 0.0), p(2.0, 0.0, 0.0));
     let b = lin(p(0.0, 1.0, 0.0), p(2.0, 1.0, 0.0));
     assert!(
-        a.intersect_curve(&b, tol).is_empty(),
+        a.intersect_curve(&b, tol).expect("search").is_empty(),
         "disjoint parallel lines should not intersect"
     );
 }
@@ -104,7 +104,7 @@ fn skew_lines_in_3d_do_not_intersect() {
     let a = lin(p(0.0, 0.0, 0.0), p(2.0, 2.0, 0.0));
     let b = lin(p(0.0, 2.0, 1.0), p(2.0, 0.0, 1.0));
     assert!(
-        a.intersect_curve(&b, tol).is_empty(),
+        a.intersect_curve(&b, tol).expect("search").is_empty(),
         "skew lines (z=0 vs z=1) should not intersect"
     );
 }
@@ -114,8 +114,8 @@ fn intersection_is_order_independent() {
     let tol = Tolerance::default();
     let a = lin(p(-1.0, 0.0, 0.0), p(1.0, 0.0, 0.0));
     let b = lin(p(0.0, -1.0, 0.0), p(0.0, 1.0, 0.0));
-    let ab = a.intersect_curve(&b, tol);
-    let ba = b.intersect_curve(&a, tol);
+    let ab = a.intersect_curve(&b, tol).expect("search");
+    let ba = b.intersect_curve(&a, tol).expect("search");
     assert_eq!(ab.len(), ba.len(), "A∩B and B∩A disagree on count");
     assert_eq!(ab.len(), 1);
     assert!(
@@ -133,7 +133,7 @@ fn line_through_parabola_finds_both_roots() {
     // y=1.0 cuts it transversally at two points (6t(1-t)=1 ⇒ 6t²-6t+1=0).
     let c = quad(p(0.0, 0.0, 0.0), p(1.0, 3.0, 0.0), p(2.0, 0.0, 0.0));
     let line = lin(p(-1.0, 1.0, 0.0), p(3.0, 1.0, 0.0));
-    let hits = c.intersect_curve(&line, tol);
+    let hits = c.intersect_curve(&line, tol).expect("search");
     assert_eq!(
         hits.len(),
         2,
@@ -155,7 +155,7 @@ fn line_tangent_to_parabola_apex_terminates_quickly() {
     let tol = Tolerance::default();
     let c = quad(p(0.0, 0.0, 0.0), p(1.0, 3.0, 0.0), p(2.0, 0.0, 0.0));
     let line = lin(p(-1.0, 1.5, 0.0), p(3.0, 1.5, 0.0));
-    let hits = c.intersect_curve(&line, tol);
+    let hits = c.intersect_curve(&line, tol).expect("search");
     // Every reported point must at least lie on both curves.
     for h in &hits {
         let pa = c.evaluate(h.t1).expect("c").position;
