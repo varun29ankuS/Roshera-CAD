@@ -6201,8 +6201,15 @@ mod tests {
         let sources: Vec<(String, String)> = files
             .iter()
             .filter_map(|p| {
-                let text = std::fs::read_to_string(p).ok()?;
                 let name = p.to_string_lossy().replace('\\', "/");
+                // A `*_tests.rs` file is test code by definition (backend
+                // CLAUDE.md "Tests vs. production"): it is declared
+                // `#[cfg(test)] mod x_tests;` from its parent, so the file
+                // itself carries no `#[cfg(test)]` block to cut.
+                if name.ends_with("_tests.rs") {
+                    return None;
+                }
+                let text = std::fs::read_to_string(p).ok()?;
                 Some((name, production_code(&text)))
             })
             .collect();
@@ -6224,6 +6231,15 @@ mod tests {
         let dynamic_sites: &[(&str, &str, fn(&str) -> Vec<String>)] = &[
             // `let op_kind = match operation { BooleanOp::X => "boolean_x" … }`.
             ("operations/boolean/mod.rs", "op_kind", |code| {
+                literals_of(code)
+                    .into_iter()
+                    .filter(|s| s.starts_with("boolean_") && is_kind_literal(s))
+                    .collect()
+            }),
+            // The general boolean's writer: `let op_kind = match op {
+            // BooleanOp::X => "boolean_x" … }`, the same three kinds the
+            // classic boolean records, so the same replay arms.
+            ("operations/boolean_general/write.rs", "op_kind", |code| {
                 literals_of(code)
                     .into_iter()
                     .filter(|s| s.starts_with("boolean_") && is_kind_literal(s))

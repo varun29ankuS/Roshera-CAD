@@ -3095,7 +3095,7 @@ pub async fn extrude_csketch(
     // input errors must not leave orphan topology behind). Analytic
     // typed edges wherever the entity kinds allow (SKETCH-DCM #45
     // Slice 5); explicit chord-sampled fallback otherwise.
-    let (regions, analytic_loops, sampled_loops) = extrusion_regions(&sketch)?;
+    let (regions, analytic_loops, sampled_loops, profile_loops) = extrusion_regions(&sketch)?;
 
     // Suppress the kernel's inner events (extrude_face + region
     // Unions) for the duration of the build: they are not replayable
@@ -3146,6 +3146,7 @@ pub async fn extrude_csketch(
         vertex_count,
         triangle_count,
         tessellation_ms,
+        profile_check,
     } = build_sketch_extrude(
         &state,
         &model_handle,
@@ -3209,7 +3210,11 @@ pub async fn extrude_csketch(
             // silently passed off as analytic.
             "analytic_loops":  analytic_loops,
             "sampled_loops":   sampled_loops,
-        }
+        },
+        // Every closed loop of the sketch and the boundary it became, and
+        // the solid held to them: bodies, holes and exact volume.
+        "profile_loops": profile_loops,
+        "profile_check": profile_check,
     });
     // The timeline step this request recorded (`recorded_step`): the board
     // row of this operation shows the part at that step.
@@ -3222,11 +3227,25 @@ pub async fn extrude_csketch(
 /// replayable, old and new readers agree); analytic loops carry
 /// `{"edges": [...]}` with the typed `ProfileEdge` wire format.
 
+/// `(regions, analytic_loop_count, sampled_loop_count, profile_loops)`:
+/// the last is every closed loop of the sketch and the boundary it became
+/// (`SketchTopology::loop_ledger`), for the reply.
 type MaterialisedRegions = (
     Vec<geometry_engine::operations::extrude::ProfileRegion>,
     usize,
     usize,
+    serde_json::Value,
 );
+
+/// Every closed loop of the sketch, by entity, and the boundary it became.
+fn profile_loops_json(
+    topology: &geometry_engine::sketch2d::sketch_topology::SketchTopology,
+) -> Result<serde_json::Value, ApiError> {
+    let ledger = topology
+        .loop_ledger()
+        .map_err(|e| ApiError::new(ErrorCode::InvalidParameter, e.to_string()))?;
+    Ok(serde_json::to_value(ledger).unwrap_or(serde_json::Value::Null))
+}
 
 /// A sketch's topology, checked fit to become a feature: constraints met,
 /// no profile contacts, closed non-self-intersecting regions. Refusals
@@ -3319,7 +3338,8 @@ fn extrusion_regions(sketch: &Sketch) -> Result<MaterialisedRegions, ApiError> {
             "sketch contains no closed regions to extrude",
         ));
     }
-    materialise_profile_regions(sketch, &topology, &profiles)
+    let (regions, analytic, sampled) = materialise_profile_regions(sketch, &topology, &profiles)?;
+    Ok((regions, analytic, sampled, profile_loops_json(&topology)?))
 }
 
 /// The closed regions a revolve about `axis_origin` / `axis_direction`
@@ -3346,7 +3366,9 @@ fn revolution_regions(
     }
     let profiles: Vec<geometry_engine::sketch2d::sketch_topology::ExtrusionProfile> =
         revolution_profiles.into_iter().map(|p| p.profile).collect();
-    materialise_revolve_profile_regions(sketch, &topology, &profiles)
+    let (regions, analytic, sampled) =
+        materialise_revolve_profile_regions(sketch, &topology, &profiles)?;
+    Ok((regions, analytic, sampled, profile_loops_json(&topology)?))
 }
 
 /// Regions as a sketch feature's history step records them (`regions`).
@@ -3373,7 +3395,7 @@ pub(crate) fn feature_regions(
     sketch: &Sketch,
     revolve_axis: Option<([f64; 2], [f64; 2])>,
 ) -> Result<serde_json::Value, ApiError> {
-    let (regions, _, _) = match revolve_axis {
+    let (regions, _, _, _) = match revolve_axis {
         Some((o, d)) => revolution_regions(sketch, o, d)?,
         None => extrusion_regions(sketch)?,
     };
@@ -3676,7 +3698,7 @@ pub async fn revolve_csketch(
     Json(req): Json<RevolveCSketchRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use geometry_engine::math::Tolerance;
-    use geometry_engine::operations::revolve::revolve_profile_regions;
+    use geometry_engine::operations::revolve::revolve_profile_regions_checked;
     use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
     use std::time::Instant;
 
@@ -3705,7 +3727,8 @@ pub async fn revolve_csketch(
 
     let sketch = require_sketch(&state, id)?;
     require_sketch_step(&state, req.from_sketch).await?;
-    let (regions, analytic_loops, sampled_loops) = revolution_regions(&sketch, [ax, ay], [dx, dy])?;
+    let (regions, analytic_loops, sampled_loops, profile_loops) =
+        revolution_regions(&sketch, [ax, ay], [dx, dy])?;
 
     let frame_origin = plane.lift(0.0, 0.0);
     let u_pt = plane.lift(1.0, 0.0);
@@ -3723,8 +3746,9 @@ pub async fn revolve_csketch(
     let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
     let build_result = {
         let mut model = model_handle.write().await;
-        // The SAME kernel entry the timeline replay arm uses.
-        revolve_profile_regions(
+        // The SAME kernel build the timeline replay arm uses, with the
+        // check of the result against its profile.
+        revolve_profile_regions_checked(
             &mut model,
             frame_origin,
             u_axis,
@@ -3739,7 +3763,7 @@ pub async fn revolve_csketch(
         .map_err(ApiError::from)
     };
     drop(suppress);
-    let result_solid_id = build_result?;
+    let (result_solid_id, profile_check) = build_result?;
 
     // The replayable record — everything needed to rebuild this solid
     // from an empty model, applied through the same kernel path.
@@ -3849,7 +3873,9 @@ pub async fn revolve_csketch(
             // no typed revolve path); everything else stays analytic.
             "analytic_loops":  analytic_loops,
             "sampled_loops":   sampled_loops,
-        }
+        },
+        "profile_loops": profile_loops,
+        "profile_check": serde_json::to_value(&profile_check).unwrap_or(serde_json::Value::Null),
     });
     // The timeline step this request recorded (`recorded_step`): the board
     // row of this operation shows the part at that step.
@@ -5591,7 +5617,7 @@ pub async fn finish_csketch(
     let u = plane.lift(1.0, 0.0);
     let v = plane.lift(0.0, 1.0);
     let (regions, profile_note) = match extrusion_regions(&sketch) {
-        Ok((regions, _, _)) => (regions_json(&regions), serde_json::Value::Null),
+        Ok((regions, _, _, _)) => (regions_json(&regions), serde_json::Value::Null),
         Err(e) => (serde_json::json!([]), serde_json::json!(e.error)),
     };
     let mut record = geometry_engine::operations::recorder::RecordedOperation::new("sketch_create")
@@ -5772,6 +5798,8 @@ pub(crate) struct BuiltExtrude {
     pub vertex_count: usize,
     pub triangle_count: usize,
     pub tessellation_ms: u64,
+    /// The solid held to its profile (`profile_check::ProfileCheck`).
+    pub profile_check: serde_json::Value,
 }
 
 /// Build a sketch profile into a solid and record ONE self-contained
@@ -5788,15 +5816,16 @@ pub(crate) async fn build_sketch_extrude(
     input: SketchExtrudeInput<'_>,
 ) -> Result<BuiltExtrude, ApiError> {
     use geometry_engine::math::Tolerance;
-    use geometry_engine::operations::extrude::extrude_profile_regions;
+    use geometry_engine::operations::extrude::extrude_profile_regions_checked;
     use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
     use std::time::Instant;
     let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
     let build_result = {
         let mut model = model_handle.write().await;
-        // The SAME kernel entry the timeline replay arm uses — live
-        // and replayed builds cannot drift.
-        extrude_profile_regions(
+        // The SAME kernel build the timeline replay arm uses — live
+        // and replayed builds cannot drift; this entry also hands back
+        // the check of the result against its profile.
+        extrude_profile_regions_checked(
             &mut model,
             input.origin,
             input.u_axis,
@@ -5811,7 +5840,8 @@ pub(crate) async fn build_sketch_extrude(
     // Close the suppression window (drop = abort_pending) before the
     // consolidated event below is recorded for real.
     drop(suppress);
-    let result_solid_id = build_result?;
+    let (result_solid_id, profile_check) = build_result?;
+    let profile_check = serde_json::to_value(&profile_check).unwrap_or(serde_json::Value::Null);
 
     // Per-event certificate producer (certified timeline, Move 02 / spec
     // §5.2(i)): certify the solid this op ACTUALLY produced, under the write
@@ -5903,6 +5933,7 @@ pub(crate) async fn build_sketch_extrude(
         vertex_count: tri_mesh.vertices.len(),
         triangle_count: tri_mesh.triangles.len(),
         tessellation_ms,
+        profile_check,
     })
 }
 
@@ -6117,7 +6148,8 @@ pub async fn sketch_extrude_from_step(
             "triangle_count": built.triangle_count,
             "tessellation_ms": built.tessellation_ms,
             "regions": plan.regions.len(),
-        }
+        },
+        "profile_check": built.profile_check,
     })))
 }
 

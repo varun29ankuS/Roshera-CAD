@@ -2220,7 +2220,30 @@ pub fn extrude_profile_regions(
     direction: Option<Vector3>,
     tolerance: crate::math::Tolerance,
 ) -> OperationResult<u32> {
-    use crate::primitives::r#loop::{Loop, LoopType};
+    extrude_profile_regions_checked(
+        model, origin, u_axis, v_axis, regions, distance, direction, tolerance,
+    )
+    .map(|(solid, _)| solid)
+}
+
+/// [`extrude_profile_regions`], returning with the solid the check that it
+/// is what the regions describe ([`crate::operations::profile_check`]):
+/// one body per region, one through-hole per hole loop, and the exact
+/// swept volume. A result that fails it is refused with
+/// [`OperationError::ProfileMismatch`] -- a valid solid is not enough --
+/// and any failure leaves `model` as it was.
+#[allow(clippy::too_many_arguments)] // Reason: the same frame+payload signature as extrude_profile_regions.
+pub fn extrude_profile_regions_checked(
+    model: &mut BRepModel,
+    origin: Point3,
+    u_axis: Vector3,
+    v_axis: Vector3,
+    regions: &[ProfileRegion],
+    distance: f64,
+    direction: Option<Vector3>,
+    tolerance: crate::math::Tolerance,
+) -> OperationResult<(u32, crate::operations::profile_check::ProfileCheck)> {
+    use crate::operations::profile_check::{check_against_profile, predict_extrude, refusal};
 
     if regions.is_empty() {
         return Err(OperationError::InvalidGeometry(
@@ -2229,6 +2252,45 @@ pub fn extrude_profile_regions(
     }
     let normal = u_axis.cross(&v_axis);
     let direction = direction.unwrap_or(normal);
+    // Predicted before anything is built: the profile alone decides it.
+    let predicted = predict_extrude(regions, distance, direction, u_axis, v_axis)
+        .map_err(|why| OperationError::InvalidGeometry(format!("extrude profile: {why}")))?;
+
+    let snapshot = crate::primitives::snapshot::ModelSnapshot::take(model);
+    let solid = match build_profile_regions_extrude(
+        model, origin, u_axis, v_axis, regions, distance, direction, tolerance,
+    ) {
+        Ok(solid) => solid,
+        Err(e) => {
+            snapshot.restore(model);
+            return Err(e);
+        }
+    };
+    let check = check_against_profile(model, solid, "extrude", predicted);
+    if check.passed() {
+        Ok((solid, check))
+    } else {
+        snapshot.restore(model);
+        Err(refusal(check))
+    }
+}
+
+/// The build behind [`extrude_profile_regions_checked`]: every region's
+/// face extruded, then Union-folded.
+#[allow(clippy::too_many_arguments)] // Reason: the same frame+payload signature as extrude_profile_regions.
+fn build_profile_regions_extrude(
+    model: &mut BRepModel,
+    origin: Point3,
+    u_axis: Vector3,
+    v_axis: Vector3,
+    regions: &[ProfileRegion],
+    distance: f64,
+    direction: Vector3,
+    tolerance: crate::math::Tolerance,
+) -> OperationResult<u32> {
+    use crate::primitives::r#loop::{Loop, LoopType};
+
+    let normal = u_axis.cross(&v_axis);
 
     let build = |model: &mut BRepModel,
                  lp: &ProfileLoop|

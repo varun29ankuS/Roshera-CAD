@@ -79,6 +79,132 @@ pub struct TopologyEdge {
     /// classify exactly. `None` for straight edges, whose endpoints
     /// already carry the geometry (SKETCH-DCM #45 follow-ups A).
     pub interior_hint: Option<Point2d>,
+    /// The edge's true point set, for every question that must not read
+    /// the chord `start → end` as the edge: whether a point lies inside a
+    /// loop ([`SketchTopology`] region nesting) and which side of a
+    /// revolve axis the edge reaches.
+    pub curve: EdgeCurve,
+}
+
+/// The exact geometry of a [`TopologyEdge`].
+///
+/// History (2026-12-22, CADGenBench 105 #39 and 110 #67): region nesting
+/// cast its ray against each edge's CHORD. An arc that bulges past its
+/// chord read as its chord, so a bore circle sitting in the bulge of an
+/// outline lobe was judged OUTSIDE the outline, became a region of its
+/// own, was extruded as a solid disc and union-folded into the plate,
+/// filling its own hole -- six bores sketched, two made, `sound: true`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EdgeCurve {
+    /// A straight segment: the chord IS the edge.
+    Straight,
+    /// A circular arc: `center + radius·(cos θ, sin θ)` for
+    /// `θ = start_angle + f·sweep`, `f ∈ [0, 1]`. `sweep` is signed:
+    /// positive counter-clockwise. `start_angle + sweep` lands on the
+    /// edge's `end`.
+    Arc {
+        center: Point2d,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+    },
+    /// A full circle (a single-edge closed loop).
+    Circle { center: Point2d, radius: f64 },
+    /// A full ellipse (a single-edge closed loop); `rotation` is the
+    /// major axis' angle from +x.
+    Ellipse {
+        center: Point2d,
+        semi_major: f64,
+        semi_minor: f64,
+        rotation: f64,
+    },
+    /// A spline, flattened: `points` run from the edge's `start` to its
+    /// `end` along the curve, and no point of the curve lies further than
+    /// `deviation` from that polyline as measured at every interval's
+    /// mid-parameter. Containment never decides a point closer to the
+    /// polyline than twice `deviation` (see `point_in_loop`).
+    Flattened {
+        points: Vec<Point2d>,
+        deviation: f64,
+    },
+}
+
+/// Samples per spline edge for [`EdgeCurve::Flattened`].
+const SPLINE_FLATTEN_SAMPLES: usize = 256;
+
+impl EdgeCurve {
+    /// The point at fraction `f ∈ [0, 1]` along the edge from `start` to
+    /// `end` (closed curves: from their parametric origin round once).
+    fn point_at(&self, start: Point2d, end: Point2d, f: f64) -> Point2d {
+        match self {
+            EdgeCurve::Straight => Point2d::new(
+                start.x + f * (end.x - start.x),
+                start.y + f * (end.y - start.y),
+            ),
+            EdgeCurve::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let a = start_angle + f * sweep;
+                Point2d::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+            }
+            EdgeCurve::Circle { center, radius } => {
+                let a = f * std::f64::consts::TAU;
+                Point2d::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+            }
+            EdgeCurve::Ellipse {
+                center,
+                semi_major,
+                semi_minor,
+                rotation,
+            } => {
+                let t = f * std::f64::consts::TAU;
+                let (x, y) = (semi_major * t.cos(), semi_minor * t.sin());
+                let (s, c) = rotation.sin_cos();
+                Point2d::new(center.x + x * c - y * s, center.y + x * s + y * c)
+            }
+            EdgeCurve::Flattened { points, .. } => {
+                let n = points.len();
+                if n == 0 {
+                    return start;
+                }
+                let x = f.clamp(0.0, 1.0) * (n - 1) as f64;
+                let i = (x.floor() as usize).min(n.saturating_sub(2));
+                let (a, b) = (points[i], points[(i + 1).min(n - 1)]);
+                let t = x - i as f64;
+                Point2d::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+            }
+        }
+    }
+}
+
+/// Even-odd crossing of the +x ray from `p` with the segment `a → b`,
+/// half-open in y so a ray through a shared vertex counts once.
+fn ray_crosses_segment(p: Point2d, a: Point2d, b: Point2d) -> bool {
+    let (y_min, y_max, x_at_min, x_at_max) = if a.y <= b.y {
+        (a.y, b.y, a.x, b.x)
+    } else {
+        (b.y, a.y, b.x, a.x)
+    };
+    if y_min == y_max || p.y < y_min || p.y >= y_max {
+        return false;
+    }
+    let t = (p.y - y_min) / (y_max - y_min);
+    x_at_min + t * (x_at_max - x_at_min) > p.x
+}
+
+/// Distance from `p` to the segment `a → b`.
+fn distance_to_segment(p: Point2d, a: Point2d, b: Point2d) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
 }
 
 /// A vertex in the topology graph
@@ -269,6 +395,7 @@ impl SketchTopology {
                         param_range: Some((0.0, 1.0)),
                         bounds_hint: None,
                         interior_hint: None,
+                        curve: EdgeCurve::Straight,
                     });
                 }
             }
@@ -292,6 +419,16 @@ impl SketchTopology {
                 param_range: Some((arc.arc.start_angle, arc.arc.end_angle)),
                 bounds_hint: Some(arc.bounding_box()),
                 interior_hint: Some(arc.arc.midpoint()),
+                curve: EdgeCurve::Arc {
+                    center: arc.arc.center,
+                    radius: arc.arc.radius,
+                    start_angle: arc.arc.start_angle,
+                    sweep: if arc.arc.ccw {
+                        arc.arc.sweep_angle()
+                    } else {
+                        -arc.arc.sweep_angle()
+                    },
+                },
             });
         }
 
@@ -322,6 +459,10 @@ impl SketchTopology {
                 // Single-edge closed loop: winding is set by kernel
                 // convention in `find_loops`, no witness needed.
                 interior_hint: None,
+                curve: EdgeCurve::Circle {
+                    center: circle.circle.center,
+                    radius: circle.circle.radius,
+                },
             });
         }
 
@@ -344,6 +485,7 @@ impl SketchTopology {
                     param_range: Some((i as f64, next as f64)),
                     bounds_hint: None,
                     interior_hint: None,
+                    curve: EdgeCurve::Straight,
                 });
             }
         }
@@ -374,6 +516,7 @@ impl SketchTopology {
                     param_range: Some((i as f64, next as f64)),
                     bounds_hint: None,
                     interior_hint: None,
+                    curve: EdgeCurve::Straight,
                 });
             }
         }
@@ -396,6 +539,34 @@ impl SketchTopology {
                 (Ok(s), Ok(e)) => (s, e),
                 _ => continue, // unevaluable spline cannot bound a profile
             };
+            // Flattened for containment: the polyline through
+            // SPLINE_FLATTEN_SAMPLES + 1 curve points, and the largest
+            // distance of an interval's mid-parameter point from its chord.
+            let n = SPLINE_FLATTEN_SAMPLES;
+            let mut points = Vec::with_capacity(n + 1);
+            let mut deviation: f64 = 0.0;
+            let mut evaluable = true;
+            for i in 0..=n {
+                match spline.spline.evaluate(i as f64 / n as f64) {
+                    Ok(p) => points.push(p),
+                    Err(_) => evaluable = false,
+                }
+            }
+            for i in 0..n {
+                match (
+                    spline.spline.evaluate((i as f64 + 0.5) / n as f64),
+                    points.get(i),
+                    points.get(i + 1),
+                ) {
+                    (Ok(m), Some(&a), Some(&b)) => {
+                        deviation = deviation.max(distance_to_segment(m, a, b));
+                    }
+                    _ => evaluable = false,
+                }
+            }
+            if !evaluable {
+                continue; // unevaluable spline cannot bound a profile
+            }
             self.edges.push(TopologyEdge {
                 entity: EntityRef::Spline(spline.id),
                 edge_type: EdgeType::Spline,
@@ -405,6 +576,7 @@ impl SketchTopology {
                 param_range: Some((0.0, 1.0)),
                 bounds_hint: Some(spline.bounding_box()),
                 interior_hint: spline.spline.evaluate(0.5).ok(),
+                curve: EdgeCurve::Flattened { points, deviation },
             });
         }
 
@@ -427,6 +599,12 @@ impl SketchTopology {
                 bounds_hint: Some(ellipse.bounding_box()),
                 // Single-edge closed loop: CCW by kernel convention.
                 interior_hint: None,
+                curve: EdgeCurve::Ellipse {
+                    center: ellipse.ellipse.center,
+                    semi_major: ellipse.ellipse.semi_major,
+                    semi_minor: ellipse.ellipse.semi_minor,
+                    rotation: ellipse.ellipse.rotation,
+                },
             });
         }
 
@@ -759,14 +937,35 @@ impl SketchTopology {
         // inside it (depth exactly one greater). Mirrors the
         // api-server click-draft `detect_regions`, which is the
         // production-proven implementation of the same rule.
+        //
+        // Containment is decided on the loops' TRUE curves
+        // (`point_in_loop`), never their chords: see [`EdgeCurve`] for the
+        // bore-in-a-lobe defect the chord test caused. A containment the
+        // geometry cannot decide is a typed refusal naming both loops --
+        // never a guess that silently turns a hole into a region.
         let n = self.loops.len();
-        let mut depth = vec![0usize; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i != j && self.loop_contains_loop(j, i) {
-                    depth[i] += 1;
+        let mut contains = vec![vec![false; n]; n];
+        for (i, row) in contains.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                if i == j {
+                    continue;
                 }
+                *cell = self.loop_contains_loop(i, j).ok_or_else(|| {
+                    Sketch2dError::InvalidTopology {
+                        reason: format!(
+                            "cannot decide whether the loop of {} lies inside the loop of {}: \
+                             its sample points read differently, or lie on the other loop's \
+                             curve -- the loops touch or nearly touch; move one clear of the other",
+                            self.loop_entity_names(j),
+                            self.loop_entity_names(i)
+                        ),
+                    }
+                })?;
             }
+        }
+        let mut depth = vec![0usize; n];
+        for (i, d) in depth.iter_mut().enumerate() {
+            *d = (0..n).filter(|&j| contains[j][i]).count();
         }
 
         let mut regions = Vec::new();
@@ -781,7 +980,7 @@ impl SketchTopology {
                 depth: depth[i],
             };
             for &j in &loop_indices {
-                if i != j && depth[j] == depth[i] + 1 && self.loop_contains_loop(i, j) {
+                if i != j && depth[j] == depth[i] + 1 && contains[i][j] {
                     region.inner_loops.push(j);
                     region.area -= self.loops[j].area;
                 }
@@ -793,88 +992,168 @@ impl SketchTopology {
         Ok(())
     }
 
-    /// Check if loop i contains loop j.
+    /// The sketch entities a loop is made of, for messages: `Line2d_…,
+    /// Arc2d_…`.
+    pub fn loop_entity_names(&self, loop_index: usize) -> String {
+        self.loops
+            .get(loop_index)
+            .map(|lp| {
+                let mut names: Vec<String> = Vec::new();
+                for e in lp.edges.iter().filter_map(|&k| self.edges.get(k)) {
+                    let name = e.entity.to_string();
+                    // A rectangle / polyline contributes one edge per side.
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                names.join(", ")
+            })
+            .unwrap_or_else(|| format!("loop {loop_index}"))
+    }
+
+    /// Whether loop `i` contains loop `j` (`None`: undecidable).
     ///
-    /// Uses an axis-aligned bounds prune followed by an even-odd ray-cast
-    /// point-in-polygon test against loop_i's edge polyline. Since the
-    /// detected loops are non-self-intersecting and pairwise disjoint at
-    /// this stage, testing a single sample point on loop_j (the start of
-    /// its first edge) is sufficient to decide containment.
-    ///
-    /// The ray is cast in the +X direction; horizontal edges (y_a == y_b)
-    /// are skipped because they cannot produce a transverse crossing,
-    /// and the half-open interval `[y_min, y_max)` convention prevents
-    /// double-counting at vertex grazes.
-    fn loop_contains_loop(&self, i: usize, j: usize) -> bool {
+    /// The detected loops do not cross or touch (the profile-contact check
+    /// refuses that before any extrude or revolve), so every point of loop
+    /// `j` has the same answer. Three points spread along loop `j` are read
+    /// against loop `i`'s true curves and the majority decides: a point
+    /// that happens to sit on one of loop `i`'s chord lines cannot flip the
+    /// verdict. An axis-aligned bounds prune answers `false` first.
+    fn loop_contains_loop(&self, i: usize, j: usize) -> Option<bool> {
         let loop_i = &self.loops[i];
         let loop_j = &self.loops[j];
 
-        // Axis-aligned bounds prune.
         let (min_i, max_i) = loop_i.bounds;
         let (min_j, max_j) = loop_j.bounds;
-
         if min_j.x < min_i.x || max_j.x > max_i.x || min_j.y < min_i.y || max_j.y > max_i.y {
-            return false;
+            return Some(false);
         }
 
-        // Sample point: start vertex of loop_j's first edge.
-        let Some(&first_edge_idx) = loop_j.edges.first() else {
-            return false;
+        let (mut inside, mut outside) = (0usize, 0usize);
+        for p in self.loop_sample_points(j) {
+            match self.point_in_loop(i, p) {
+                Some(true) => inside += 1,
+                Some(false) => outside += 1,
+                None => {}
+            }
+        }
+        match inside.cmp(&outside) {
+            std::cmp::Ordering::Greater => Some(true),
+            std::cmp::Ordering::Less => Some(false),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+
+    /// Three points on loop `j`, spread along it (never its walk joins,
+    /// never one point twice).
+    fn loop_sample_points(&self, j: usize) -> Vec<Point2d> {
+        let Some(lp) = self.loops.get(j) else {
+            return Vec::new();
         };
-        let Some(first_edge) = self.edges.get(first_edge_idx) else {
-            return false;
-        };
-        let test = first_edge.start;
+        let n = lp.edges.len();
+        const FRACTIONS: [f64; 3] = [0.293, 0.531, 0.779];
+        (0..3)
+            .filter_map(|k| {
+                let edge = self.edges.get(*lp.edges.get(k * n / 3)?)?;
+                // Several samples on one edge: spread them over the whole
+                // edge; one sample per edge: its middle.
+                let f = if n >= 3 { 0.5 } else { FRACTIONS[k] };
+                Some(edge.curve.point_at(edge.start, edge.end, f))
+            })
+            .collect()
+    }
 
-        // A single-edge closed loop (full circle / ellipse) has a
-        // degenerate chord polyline — the even-odd ray cast below
-        // would see zero crossings and report "contains nothing".
-        // Decide analytically from its bounds instead: an ellipse
-        // inscribed in the box, (dx/rx)^2 + (dy/ry)^2 < 1. Exact for
-        // circles and axis-aligned ellipses; for ROTATED ellipses the
-        // AABB-inscribed ellipse over-approximates the true curve, so
-        // containment of points near the rotated corners can
-        // misclassify — acceptable until topology edges carry sampled
-        // boundary polylines.
-        if loop_i.edges.len() == 1 {
-            let (min_i, max_i) = loop_i.bounds;
-            let cx = (min_i.x + max_i.x) / 2.0;
-            let cy = (min_i.y + max_i.y) / 2.0;
-            let rx = (max_i.x - min_i.x) / 2.0;
-            let ry = (max_i.y - min_i.y) / 2.0;
-            if rx <= 0.0 || ry <= 0.0 {
-                return false;
-            }
-            let dx = (test.x - cx) / rx;
-            let dy = (test.y - cy) / ry;
-            return dx * dx + dy * dy < 1.0;
-        }
-
-        // Even-odd ray cast in +X against loop_i's edge polyline.
-        let mut crossings = 0usize;
-        for &edge_idx in &loop_i.edges {
-            let Some(edge) = self.edges.get(edge_idx) else {
-                continue;
-            };
-            let (a, b) = (edge.start, edge.end);
-            let (y_min, y_max, x_at_min, x_at_max) = if a.y <= b.y {
-                (a.y, b.y, a.x, b.x)
-            } else {
-                (b.y, a.y, b.x, a.x)
-            };
-            // Skip horizontal segments and edges entirely above or below test.y.
-            if y_min == y_max || test.y < y_min || test.y >= y_max {
-                continue;
-            }
-            // Linear-interpolate x at the ray's y level.
-            let t = (test.y - y_min) / (y_max - y_min);
-            let x_cross = x_at_min + t * (x_at_max - x_at_min);
-            if x_cross > test.x {
-                crossings += 1;
+    /// Whether `p` lies inside loop `i` by the even-odd rule, on the
+    /// loop's TRUE curves (`None` when `p` lies on the loop, or inside a
+    /// spline's flattening band, where no reading is a decision).
+    ///
+    /// The region bounded by a closed curve made of straight edges and
+    /// arcs is the even-odd region of its chord polygon XOR, for each
+    /// arc, the circular segment between that arc and its chord (the part
+    /// of the arc's disc on the arc's side of the chord line): swapping a
+    /// chord for its arc toggles exactly the points between the two. This
+    /// holds for minor and major arcs, bulging out or in. A spline edge
+    /// contributes its flattened polyline instead of its chord. Single-
+    /// edge loops (circle, ellipse) are decided by their equations.
+    fn point_in_loop(&self, i: usize, p: Point2d) -> Option<bool> {
+        let lp = self.loops.get(i)?;
+        if let [only] = lp.edges.as_slice() {
+            let edge = self.edges.get(*only)?;
+            match &edge.curve {
+                EdgeCurve::Circle { center, radius } => {
+                    let q = (p.x - center.x).powi(2) + (p.y - center.y).powi(2) - radius * radius;
+                    return if q == 0.0 { None } else { Some(q < 0.0) };
+                }
+                EdgeCurve::Ellipse {
+                    center,
+                    semi_major,
+                    semi_minor,
+                    rotation,
+                } => {
+                    let (s, c) = rotation.sin_cos();
+                    let (dx, dy) = (p.x - center.x, p.y - center.y);
+                    let (x, y) = (dx * c + dy * s, -dx * s + dy * c);
+                    let q = (x / semi_major).powi(2) + (y / semi_minor).powi(2) - 1.0;
+                    return if q == 0.0 { None } else { Some(q < 0.0) };
+                }
+                _ => {}
             }
         }
-
-        crossings % 2 == 1
+        let mut inside = false;
+        for edge in lp.edges.iter().filter_map(|&k| self.edges.get(k)) {
+            match &edge.curve {
+                EdgeCurve::Flattened { points, deviation } => {
+                    for w in points.windows(2) {
+                        if distance_to_segment(p, w[0], w[1]) <= 2.0 * deviation {
+                            return None;
+                        }
+                        if ray_crosses_segment(p, w[0], w[1]) {
+                            inside = !inside;
+                        }
+                    }
+                    // A closed spline's polyline closes on itself; an open
+                    // one ends where its chord would: nothing more to add.
+                }
+                EdgeCurve::Arc { center, radius, .. } => {
+                    if ray_crosses_segment(p, edge.start, edge.end) {
+                        inside = !inside;
+                    }
+                    let q = (p.x - center.x).powi(2) + (p.y - center.y).powi(2) - radius * radius;
+                    if q > 0.0 {
+                        continue; // outside the arc's disc: not in its segment
+                    }
+                    let mid = edge
+                        .interior_hint
+                        .unwrap_or_else(|| edge.curve.point_at(edge.start, edge.end, 0.5));
+                    let (ax, ay) = (edge.end.x - edge.start.x, edge.end.y - edge.start.y);
+                    let side_p = ax * (p.y - edge.start.y) - ay * (p.x - edge.start.x);
+                    let side_m = ax * (mid.y - edge.start.y) - ay * (mid.x - edge.start.x);
+                    if side_p == 0.0 || (q == 0.0 && side_p * side_m > 0.0) {
+                        return None; // on the chord inside the disc, or on the arc
+                    }
+                    if side_p * side_m > 0.0 {
+                        inside = !inside;
+                    }
+                }
+                EdgeCurve::Circle { center, radius } => {
+                    // A full circle inside a multi-edge walk does not occur
+                    // (it closes on itself); read it as its own region.
+                    let q = (p.x - center.x).powi(2) + (p.y - center.y).powi(2) - radius * radius;
+                    if q == 0.0 {
+                        return None;
+                    }
+                    if q < 0.0 {
+                        inside = !inside;
+                    }
+                }
+                EdgeCurve::Straight | EdgeCurve::Ellipse { .. } => {
+                    if ray_crosses_segment(p, edge.start, edge.end) {
+                        inside = !inside;
+                    }
+                }
+            }
+        }
+        Some(inside)
     }
 
     /// Classify the profile type
@@ -1001,6 +1280,58 @@ impl SketchTopology {
         ) && self.issues.is_empty()
     }
 
+    /// Every closed loop of the sketch and the boundary it became: the
+    /// outline of a region, or a hole of one. Nothing is dropped without a
+    /// word: a loop that is not exactly one region's outline or one
+    /// region's hole is refused by name (the extrude and revolve profile
+    /// extraction call this first).
+    pub fn loop_ledger(&self) -> Sketch2dResult<Vec<LoopUse>> {
+        let mut uses: Vec<Vec<(LoopRole, usize)>> = vec![Vec::new(); self.loops.len()];
+        for (k, region) in self.regions.iter().enumerate() {
+            if let Some(u) = uses.get_mut(region.outer_loop) {
+                u.push((LoopRole::Outline, k));
+            }
+            for &h in &region.inner_loops {
+                if let Some(u) = uses.get_mut(h) {
+                    u.push((LoopRole::Hole, k));
+                }
+            }
+        }
+        let mut ledger = Vec::with_capacity(uses.len());
+        for (i, u) in uses.iter().enumerate() {
+            match u.as_slice() {
+                [(role, region)] => ledger.push(LoopUse {
+                    loop_index: i,
+                    entities: self.loop_entity_names(i),
+                    role: *role,
+                    region: *region,
+                    depth: self.regions.get(*region).map_or(0, |r| r.depth)
+                        + usize::from(*role == LoopRole::Hole),
+                }),
+                [] => {
+                    return Err(Sketch2dError::InvalidTopology {
+                        reason: format!(
+                            "the closed loop of {} is neither the outline of a region nor a hole \
+                             of one: it would be dropped from the solid",
+                            self.loop_entity_names(i)
+                        ),
+                    })
+                }
+                many => {
+                    return Err(Sketch2dError::InvalidTopology {
+                        reason: format!(
+                            "the closed loop of {} bounds {} regions at once: {:?}",
+                            self.loop_entity_names(i),
+                            many.len(),
+                            many
+                        ),
+                    })
+                }
+            }
+        }
+        Ok(ledger)
+    }
+
     /// Get outer profiles (for extrusion/revolution)
     pub fn get_outer_profiles(&self) -> Vec<&SketchLoop> {
         self.regions
@@ -1008,6 +1339,32 @@ impl SketchTopology {
             .map(|r| &self.loops[r.outer_loop])
             .collect()
     }
+}
+
+/// What became of one closed loop of a sketch in its profile
+/// ([`SketchTopology::loop_ledger`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoopUse {
+    /// Index into [`SketchTopology::loops`].
+    pub loop_index: usize,
+    /// The sketch entities the loop is made of.
+    pub entities: String,
+    /// The boundary it became.
+    pub role: LoopRole,
+    /// Index into [`SketchTopology::regions`] of the region it bounds.
+    pub region: usize,
+    /// How many other loops enclose it.
+    pub depth: usize,
+}
+
+/// The boundary a sketch loop became.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopRole {
+    /// The outer boundary of a region (material inside).
+    Outline,
+    /// A hole of a region (no material inside).
+    Hole,
 }
 
 /// Profile extraction for 3D operations
@@ -1023,6 +1380,8 @@ impl ProfileExtractor {
                 reason: "Sketch topology is not valid for extrusion".to_string(),
             });
         }
+        // Every closed loop accounted for, or a refusal naming it.
+        topology.loop_ledger()?;
 
         let mut profiles = Vec::new();
 
@@ -1057,8 +1416,10 @@ impl ProfileExtractor {
             for edge_idx in &profile.outer_boundary.edges {
                 let edge = &topology.edges[*edge_idx];
 
-                // Check if edge crosses axis
-                if Self::segment_crosses_line(&edge.start, &edge.end, axis_origin, axis_direction) {
+                // Check if the edge -- its true curve, not its chord: an
+                // arc can bulge across the axis between two ends on one
+                // side -- crosses the axis.
+                if Self::edge_crosses_line(edge, axis_origin, axis_direction) {
                     return Err(Sketch2dError::InvalidTopology {
                         reason: "Profile crosses revolution axis".to_string(),
                     });
@@ -1075,6 +1436,72 @@ impl ProfileExtractor {
                 axis_direction: *axis_direction,
             })
             .collect())
+    }
+
+    /// Whether the edge's true curve has points strictly on both sides of
+    /// the line through `line_origin` along `line_dir`.
+    fn edge_crosses_line(edge: &TopologyEdge, line_origin: &Point2d, line_dir: &Vector2d) -> bool {
+        // Signed (unnormalised) distance from the line.
+        let side =
+            |p: &Point2d| line_dir.cross(&Vector2d::new(p.x - line_origin.x, p.y - line_origin.y));
+        let (lo, hi) = match &edge.curve {
+            EdgeCurve::Straight => {
+                return Self::segment_crosses_line(&edge.start, &edge.end, line_origin, line_dir)
+            }
+            EdgeCurve::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let (a, b) = (side(&edge.start), side(&edge.end));
+                let (mut lo, mut hi) = (a.min(b), a.max(b));
+                // side(θ) = side(center) + r·|d|·sin(θ − φ): extremes at
+                // φ ± π/2, where they lie on the arc.
+                let phi = line_dir.y.atan2(line_dir.x);
+                let on_arc = |theta: f64| {
+                    let tau = std::f64::consts::TAU;
+                    let off = if *sweep >= 0.0 {
+                        (theta - start_angle).rem_euclid(tau)
+                    } else {
+                        (start_angle - theta).rem_euclid(tau)
+                    };
+                    off <= sweep.abs()
+                };
+                let mag = radius * (line_dir.x.hypot(line_dir.y));
+                let sc = side(center);
+                if on_arc(phi + std::f64::consts::FRAC_PI_2) {
+                    hi = hi.max(sc + mag);
+                }
+                if on_arc(phi - std::f64::consts::FRAC_PI_2) {
+                    lo = lo.min(sc - mag);
+                }
+                (lo, hi)
+            }
+            EdgeCurve::Circle { center, radius } => {
+                let (sc, mag) = (side(center), radius * line_dir.x.hypot(line_dir.y));
+                (sc - mag, sc + mag)
+            }
+            EdgeCurve::Ellipse {
+                center,
+                semi_major,
+                semi_minor,
+                rotation,
+            } => {
+                let (sn, cs) = rotation.sin_cos();
+                let along_major = line_dir.cross(&Vector2d::new(cs, sn)) * semi_major;
+                let along_minor = line_dir.cross(&Vector2d::new(-sn, cs)) * semi_minor;
+                let (sc, mag) = (side(center), along_major.hypot(along_minor));
+                (sc - mag, sc + mag)
+            }
+            EdgeCurve::Flattened { points, .. } => points
+                .iter()
+                .map(|p| side(p))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                }),
+        };
+        lo < 0.0 && hi > 0.0
     }
 
     /// Check if line segment crosses a line
@@ -2024,5 +2451,178 @@ mod join_tolerance_tests {
         let topo = analyze(&s);
         assert_eq!(topo.profile_type(), ProfileType::Open);
         assert_eq!(topo.open_endpoints().len(), 2);
+    }
+}
+
+/// Region nesting and the revolve axis check read the TRUE curves, never
+/// their chords (2026-12-22, CADGenBench 105 #39 / 110 #67: bores in the
+/// bulge of an outline lobe were read as outside it). The part-level
+/// reproductions live in `tests/sketch_extrude_keeps_every_loop.rs`; these
+/// pin each curve kind's containment on its own.
+#[cfg(test)]
+mod true_curve_containment_tests {
+    use super::*;
+    use crate::sketch2d::{Sketch, SketchAnchor, Tolerance2d};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    fn analyze(s: &Sketch) -> SketchTopology {
+        SketchTopology::analyze(s, &Tolerance2d::default()).expect("analysis succeeds")
+    }
+
+    fn sketch() -> Sketch {
+        Sketch::new("t".to_string(), SketchAnchor::xy())
+    }
+
+    /// A stadium: flats y = ±5 for x ∈ [-10, 10], R5 end arcs. Its chord
+    /// polygon is the 20 x 10 rectangle; the arcs bulge to x = ±15.
+    fn stadium(s: &Sketch) {
+        let a = s.add_point(Point2d::new(-10.0, -5.0));
+        let b = s.add_point(Point2d::new(10.0, -5.0));
+        let c = s.add_point(Point2d::new(10.0, 5.0));
+        let d = s.add_point(Point2d::new(-10.0, 5.0));
+        s.add_line(a, b).expect("bottom");
+        s.add_line(c, d).expect("top");
+        s.add_arc_center_angles(Point2d::new(10.0, 0.0), 5.0, -FRAC_PI_2, FRAC_PI_2)
+            .expect("right end");
+        s.add_arc_center_angles(Point2d::new(-10.0, 0.0), 5.0, FRAC_PI_2, 3.0 * FRAC_PI_2)
+            .expect("left end");
+    }
+
+    #[test]
+    fn a_circle_in_an_arc_bulge_is_a_hole() {
+        let s = sketch();
+        stadium(&s);
+        // Wholly in the right bulge, outside the chord rectangle.
+        s.add_circle(Point2d::new(12.5, 0.0), 1.0).expect("bore");
+        let topo = analyze(&s);
+        assert_eq!(topo.regions().len(), 1, "{:?}", topo.regions());
+        assert_eq!(topo.regions()[0].inner_loops.len(), 1);
+    }
+
+    #[test]
+    fn a_circle_beside_an_arc_bulge_is_its_own_region() {
+        let s = sketch();
+        stadium(&s);
+        // Inside the stadium's box, outside the arc: x = 14.6 at y = 4.
+        s.add_circle(Point2d::new(14.6, 4.6), 0.3).expect("island");
+        let topo = analyze(&s);
+        assert_eq!(topo.regions().len(), 2, "{:?}", topo.regions());
+        assert!(topo.regions().iter().all(|r| r.inner_loops.is_empty()));
+    }
+
+    /// A circle reaching the chord line of an arc (centred at (8, 0), r 2:
+    /// it touches the right arc's chord x = 10 at (10, 0)) still nests.
+    #[test]
+    fn a_circle_touching_a_chord_line_still_nests() {
+        let s = sketch();
+        stadium(&s);
+        s.add_circle(Point2d::new(8.0, 0.0), 2.0).expect("bore");
+        let topo = analyze(&s);
+        assert_eq!(topo.regions().len(), 1);
+        assert_eq!(topo.regions()[0].inner_loops.len(), 1);
+    }
+
+    /// A rotated ellipse holds only what is inside its true curve: the old
+    /// test used the ellipse inscribed in its bounding box, which is far
+    /// wider than a slim 45° ellipse at its waist.
+    #[test]
+    fn a_circle_beside_a_rotated_ellipse_waist_is_not_its_hole() {
+        let s = sketch();
+        s.add_ellipse(Point2d::new(0.0, 0.0), 20.0, 5.0, FRAC_PI_4)
+            .expect("ellipse");
+        // 8 mm off-centre along the minor axis: outside (b = 5).
+        s.add_circle(Point2d::new(-5.657, 5.657), 1.0)
+            .expect("island");
+        // 12 mm along the major axis: inside.
+        s.add_circle(Point2d::new(8.485, 8.485), 1.0).expect("bore");
+        let topo = analyze(&s);
+        assert_eq!(topo.regions().len(), 2, "{:?}", topo.regions());
+        let holes: usize = topo.regions().iter().map(|r| r.inner_loops.len()).sum();
+        assert_eq!(holes, 1, "only the circle on the major axis is a hole");
+    }
+
+    /// A spline bulge holds a circle its chord does not reach: the
+    /// D-shape of a straight edge and a cubic bulging to y ≈ 18.75.
+    #[test]
+    fn a_circle_in_a_spline_bulge_is_a_hole() {
+        let s = sketch();
+        s.add_bspline(
+            3,
+            vec![
+                Point2d::new(0.0, 0.0),
+                Point2d::new(10.0, 25.0),
+                Point2d::new(30.0, 25.0),
+                Point2d::new(40.0, 0.0),
+            ],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .expect("bspline");
+        let a = s.add_point(Point2d::new(40.0, 0.0));
+        let b = s.add_point(Point2d::new(0.0, 0.0));
+        s.add_line(a, b).expect("closing line");
+        s.add_circle(Point2d::new(20.0, 10.0), 2.0).expect("bore");
+        let topo = analyze(&s);
+        assert_eq!(topo.regions().len(), 1, "{:?}", topo.regions());
+        assert_eq!(topo.regions()[0].inner_loops.len(), 1);
+    }
+
+    /// Every loop is in the ledger exactly once, by name and role.
+    #[test]
+    fn the_loop_ledger_names_every_loop_and_its_role() {
+        let s = sketch();
+        stadium(&s);
+        s.add_circle(Point2d::new(12.5, 0.0), 1.0).expect("bore");
+        s.add_circle(Point2d::new(-12.5, 0.0), 1.0).expect("bore");
+        let topo = analyze(&s);
+        let ledger = topo.loop_ledger().expect("every loop accounted for");
+        assert_eq!(ledger.len(), 3);
+        let outlines: Vec<_> = ledger
+            .iter()
+            .filter(|u| u.role == LoopRole::Outline)
+            .collect();
+        assert_eq!(outlines.len(), 1);
+        assert!(
+            outlines[0].entities.contains("Line2d_") && outlines[0].entities.contains("Arc2d_")
+        );
+        assert_eq!(
+            ledger.iter().filter(|u| u.role == LoopRole::Hole).count(),
+            2
+        );
+        assert!(ledger.iter().all(|u| u.region == 0));
+    }
+
+    /// An arc whose ends lie on one side of a revolve axis but which bulges
+    /// across it crosses the axis: the old chord test let it through.
+    #[test]
+    fn an_arc_bulging_across_the_revolve_axis_is_refused() {
+        let s = sketch();
+        // Ends at x = 3, bulging to x = -2 (centre (3, 0), R5, left half).
+        let a = s.add_point(Point2d::new(3.0, 5.0));
+        let b = s.add_point(Point2d::new(10.0, 5.0));
+        let c = s.add_point(Point2d::new(10.0, -5.0));
+        let d = s.add_point(Point2d::new(3.0, -5.0));
+        s.add_line(a, b).expect("top");
+        s.add_line(b, c).expect("right");
+        s.add_line(c, d).expect("bottom");
+        s.add_arc_center_angles(Point2d::new(3.0, 0.0), 5.0, FRAC_PI_2, 3.0 * FRAC_PI_2)
+            .expect("bulge");
+        let topo = analyze(&s);
+        assert!(topo.is_valid_for_extrusion(), "{:?}", topo.issues());
+        let about_y = ProfileExtractor::extract_for_revolution(
+            &topo,
+            &Point2d::new(0.0, 0.0),
+            &Vector2d::new(0.0, 1.0),
+        );
+        assert!(
+            about_y.is_err(),
+            "the arc reaches x = -2 across the axis x = 0"
+        );
+        // The same profile about x = -3 stays clear of the axis.
+        assert!(ProfileExtractor::extract_for_revolution(
+            &topo,
+            &Point2d::new(-3.0, 0.0),
+            &Vector2d::new(0.0, 1.0),
+        )
+        .is_ok());
     }
 }

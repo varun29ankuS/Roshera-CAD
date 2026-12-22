@@ -2128,6 +2128,28 @@ impl From<geometry_engine::operations::OperationError> for ApiError {
                         serde_json::json!({ "unsupported": reason, "faces": faces }),
                     ))
             }
+            OperationError::ProfileMismatch(ref check) => {
+                let check = serde_json::to_value(check.as_ref()).unwrap_or(Value::Null);
+                Self::new(
+                    ErrorCode::ResultInvalid,
+                    format!(
+                        "the result failed the kernel's own validation (matches_profile): \
+                         {message}"
+                    ),
+                )
+                .with_hint(
+                    "The solid built is valid but is not what the sketch describes, so the \
+                     kernel refused it; the model is unchanged. details.profile_check names \
+                     every disagreement (bodies, holes, volume). Look for a loop that sits \
+                     where the sketch did not mean it -- a hole outside its outline, or two \
+                     regions that overlap."
+                        .to_string(),
+                )
+                .with_details(details(serde_json::json!({
+                    "check": "matches_profile",
+                    "profile_check": check,
+                })))
+            }
             OperationError::InvalidBRep(_)
             | OperationError::TopologyError(_)
             | OperationError::SelfIntersection
@@ -2183,6 +2205,7 @@ fn kernel_variant_name(err: &geometry_engine::operations::OperationError) -> &'s
         OperationError::CoplanarFaces(_) => "CoplanarFaces",
         OperationError::BlendFailed(_) => "BlendFailed",
         OperationError::SectionUndecided { .. } => "SectionUndecided",
+        OperationError::ProfileMismatch(_) => "ProfileMismatch",
     }
 }
 

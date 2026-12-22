@@ -15534,6 +15534,114 @@ async fn k2_arc_and_line_profile_extrudes_to_a_sound_solid() {
     );
 }
 
+/// CADGenBench 105 #39 (2026-12-04): a housing outline (flats at y = ±42,
+/// R50 lobes) with six bores. Four bores sat in the lobes' bulge, outside
+/// the lobes' chords, were filed as regions of their own and filled their
+/// own holes: `betti [1,2,0]`, `sound: true`. Through the route the agent
+/// calls, every bore is a hole, the reply names every loop and the boundary
+/// it became, and the solid is held to the profile.
+#[tokio::test]
+async fn every_sketched_bore_is_a_hole_and_the_reply_accounts_for_every_loop() {
+    use geometry_engine::sketch2d::Point2d;
+    let state = make_test_state().await;
+    let sid = state.csketches.create(crate::part_mgr::ModelKey::Legacy {
+        document_id: crate::durability::DURABILITY_SESSION_ID.to_string(),
+    });
+    let sketch = state.csketches.get(&sid).expect("sketch exists");
+    let p = |x: f64, y: f64| sketch.add_point(Point2d::new(x, y));
+    let (p1, p2) = (p(27.1293199325, 42.0), p(-27.1293199325, 42.0));
+    let (p3, p4) = (p(-27.1293199325, -42.0), p(27.1293199325, -42.0));
+    sketch.add_line(p1, p2).expect("top flat");
+    sketch.add_line(p3, p4).expect("bottom flat");
+    let lobe = |a0: f64, a1: f64| {
+        sketch
+            .add_arc_center_angles(Point2d::new(0.0, 0.0), 50.0, a0, a1)
+            .expect("lobe");
+    };
+    lobe(-0.997283222749451, 0.997283222749451);
+    lobe(2.14430943084034, 4.13887587633924);
+    for (cx, cy, r) in [
+        (25.74, 30.94, 6.0),
+        (-25.74, 30.94, 6.0),
+        (-25.74, -30.94, 6.0),
+        (25.74, -30.94, 6.0),
+        (44.5, 0.0, 3.0),
+        (-44.5, 0.0, 3.0),
+    ] {
+        sketch.add_circle(Point2d::new(cx, cy), r).expect("bore");
+    }
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            &format!("/api/csketch/{}/extrude", sid.0),
+            json!({ "distance": 45.0 }),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body["stats"]["regions"], 1, "one outline: {body}");
+    let loops = body["profile_loops"].as_array().expect("profile_loops");
+    assert_eq!(loops.len(), 7, "{body}");
+    let holes = loops.iter().filter(|l| l["role"] == "hole").count();
+    assert_eq!(holes, 6, "every bore is a hole: {}", body["profile_loops"]);
+    let check = &body["profile_check"];
+    assert_eq!(check["predicted"]["betti"], json!([1, 6, 0]), "{check}");
+    assert_eq!(check["actual_betti"], json!([1, 6, 0]), "{check}");
+    assert_eq!(check["mismatches"], json!([]), "{check}");
+}
+
+/// CADGenBench 105 #175/#176 (2026-12-04): `revolve` with `segments: 36`
+/// (named `top_port_poly36`) came back a smooth solid, and nothing said the
+/// argument had changed nothing. `segments` never shapes a revolve -- every
+/// revolved wall is an exact surface of revolution -- so a request that
+/// sends it is told so in the reply the agent reads (`perception`).
+#[tokio::test]
+async fn a_revolve_says_its_segments_argument_does_not_shape_the_solid() {
+    let state = make_test_state().await;
+    let profile = json!([
+        [0.0, 10.0],
+        [7.5, 10.0],
+        [7.5, 30.0],
+        [10.0, 30.0],
+        [10.0, 40.0],
+        [15.0, 40.0],
+        [15.0, 46.0],
+        [0.0, 46.0]
+    ]);
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/revolve",
+            json!({
+                "profile": profile,
+                "axis_direction": [0.0, 1.0, 0.0],
+                "segments": 36,
+                "name": "top_port_poly36",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let notes = &body["perception"]["argument_notes"];
+    assert_eq!(notes[0]["argument"], "segments", "{body}");
+    assert_eq!(notes[0]["requested"], 36, "{notes}");
+    assert_eq!(notes[0]["shapes_the_solid"], false, "{notes}");
+
+    let (status, body) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/revolve",
+            json!({ "profile": profile, "axis_direction": [0.0, 1.0, 0.0] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["perception"].get("argument_notes").is_none(),
+        "no note when segments was not sent: {body}"
+    );
+}
+
 /// N5/K2: a real gap is refused naming both curves, both ends and the gap --
 /// and the open ends are listed (never `open_endpoints: []` beside "open").
 #[tokio::test]

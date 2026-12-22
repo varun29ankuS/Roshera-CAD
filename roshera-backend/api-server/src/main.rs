@@ -6111,6 +6111,31 @@ async fn create_revolve_primitive(
     };
     attach_fidelity(&mut perception, &revolve_report);
 
+    // An argument the build does not honour is said so, never silently
+    // dropped (CADGenBench 105 #175/#176: `segments: 36` for a part named
+    // `..._poly36` came back smooth, and nothing said so). `segments` never
+    // shapes a revolve: every revolved wall is an exact surface of
+    // revolution, split into `segments` faces on the per-segment path and
+    // not split at all on the analytic-band path.
+    if let (Some(requested), serde_json::Value::Object(map)) = (
+        payload.get("segments").filter(|v| !v.is_null()),
+        &mut perception,
+    ) {
+        map.insert(
+            "argument_notes".to_string(),
+            serde_json::json!([{
+                "argument": "segments",
+                "requested": requested,
+                "shapes_the_solid": false,
+                "why": "every revolved wall is an exact surface of revolution: `segments` only \
+                        splits a wall into faces on the per-segment build path (the analytic \
+                        path does not split it at all), so it never makes a faceted or \
+                        polygonal solid. For an N-sided body, sketch the polygon and extrude \
+                        it, or cut flats into the revolved part.",
+            }]),
+        );
+    }
+
     let mut reply = serde_json::json!({
         "success":  true,
         "solid_id": result_solid_id,

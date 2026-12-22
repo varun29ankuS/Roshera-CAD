@@ -1680,6 +1680,7 @@ impl OperationError {
             OperationError::EmptyResult => "empty_result",
             OperationError::DisjointDifference => "disjoint_difference",
             OperationError::SectionUndecided { .. } => "section_undecided",
+            OperationError::ProfileMismatch(_) => "profile_mismatch",
         }
     }
 

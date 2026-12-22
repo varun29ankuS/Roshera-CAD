@@ -30,6 +30,7 @@ pub mod mould;
 pub mod nurbs_loft;
 pub mod offset;
 pub mod pattern;
+pub mod profile_check;
 pub mod revolve;
 pub mod sweep;
 pub mod transform;
@@ -278,6 +279,13 @@ pub enum OperationError {
         /// What could not be decided, in the kernel's words.
         reason: String,
     },
+
+    /// A sketch-based extrude or revolve built a valid solid that is NOT
+    /// the one its profile describes: fewer bodies or holes than its
+    /// regions, or a volume other than the profile sweeps. Every
+    /// disagreement is named; the model is left as it was (see
+    /// [`profile_check`]).
+    ProfileMismatch(Box<profile_check::ProfileCheck>),
 }
 
 impl From<crate::math::MathError> for OperationError {
@@ -327,6 +335,7 @@ impl std::fmt::Display for OperationError {
             OperationError::SectionUndecided { faces, reason } => {
                 write!(f, "Section undecided at faces {:?}: {}", faces, reason)
             }
+            OperationError::ProfileMismatch(check) => write!(f, "{check}"),
         }
     }
 }

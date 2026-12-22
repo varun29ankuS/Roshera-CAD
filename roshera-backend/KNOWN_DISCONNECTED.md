@@ -586,7 +586,6 @@ timeline-engine::get_current_state  # class=dead-symbol file=roshera-backend/tim
 timeline-engine::get_dependencies  # class=dead-symbol file=roshera-backend/timeline-engine/src/dependency_graph.rs:128 date=2026-08-10
 timeline-engine::get_entity_deps  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/dependency_cache.rs:52 date=2026-08-10
 timeline-engine::get_event_helper  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline_impl.rs:169 date=2026-08-10
-timeline-engine::get_event_internal  # class=dead-symbol file=roshera-backend/timeline-engine/src/timeline.rs:1745 date=2026-08-10
 timeline-engine::get_parallel_groups  # class=dead-symbol file=roshera-backend/timeline-engine/src/dependency_graph.rs:245 date=2026-08-10
 timeline-engine::IntoTimelineError  # class=dead-symbol file=roshera-backend/timeline-engine/src/error.rs:111 date=2026-08-10
 timeline-engine::invalidate_entities  # class=dead-symbol file=roshera-backend/timeline-engine/src/cache/operation_cache.rs:139 date=2026-08-10

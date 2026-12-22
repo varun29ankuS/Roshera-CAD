@@ -240,6 +240,41 @@ pub fn revolve_profile_regions(
         tolerance,
         false,
     )
+    .map(|(solid, _)| solid)
+}
+
+/// [`revolve_profile_regions`], returning with the solid the check that it
+/// is what the regions describe ([`crate::operations::profile_check`]):
+/// one body per region, the tunnels and voids the revolve sweeps where the
+/// geometry decides them, and the exact Pappus volume. A result that fails
+/// it is refused with [`OperationError::ProfileMismatch`], and any failure
+/// leaves `model` as it was.
+#[allow(clippy::too_many_arguments)] // Reason: same established signature as revolve_profile_regions.
+pub fn revolve_profile_regions_checked(
+    model: &mut BRepModel,
+    origin: Point3,
+    u_axis: Vector3,
+    v_axis: Vector3,
+    regions: &[crate::operations::extrude::ProfileRegion],
+    axis_origin_2d: [f64; 2],
+    axis_direction_2d: [f64; 2],
+    angle: f64,
+    segments: u32,
+    tolerance: crate::math::Tolerance,
+) -> OperationResult<(SolidId, crate::operations::profile_check::ProfileCheck)> {
+    revolve_profile_regions_impl(
+        model,
+        origin,
+        u_axis,
+        v_axis,
+        regions,
+        axis_origin_2d,
+        axis_direction_2d,
+        angle,
+        segments,
+        tolerance,
+        false,
+    )
 }
 
 /// Strict variant of [`revolve_profile_regions`] for callers whose
@@ -276,10 +311,72 @@ pub fn revolve_profile_regions_strict(
         tolerance,
         true,
     )
+    .map(|(solid, _)| solid)
 }
 
 #[allow(clippy::too_many_arguments)] // Reason: same established signature as revolve_profile_regions plus the strict flag.
 fn revolve_profile_regions_impl(
+    model: &mut BRepModel,
+    origin: Point3,
+    u_axis: Vector3,
+    v_axis: Vector3,
+    regions: &[crate::operations::extrude::ProfileRegion],
+    axis_origin_2d: [f64; 2],
+    axis_direction_2d: [f64; 2],
+    angle: f64,
+    segments: u32,
+    tolerance: crate::math::Tolerance,
+    strict_analytic: bool,
+) -> OperationResult<(SolidId, crate::operations::profile_check::ProfileCheck)> {
+    use crate::operations::profile_check::{check_against_profile, predict_revolve, refusal};
+    if regions.is_empty() {
+        return Err(OperationError::InvalidGeometry(
+            "revolve_profile_regions: no regions supplied".to_string(),
+        ));
+    }
+    // Predicted before anything is built: the profile alone decides it.
+    let predicted = predict_revolve(
+        regions,
+        axis_origin_2d,
+        axis_direction_2d,
+        angle,
+        u_axis,
+        v_axis,
+    )
+    .map_err(|why| OperationError::InvalidGeometry(format!("revolve profile: {why}")))?;
+    let snapshot = crate::primitives::snapshot::ModelSnapshot::take(model);
+    let solid = match build_profile_regions_revolve(
+        model,
+        origin,
+        u_axis,
+        v_axis,
+        regions,
+        axis_origin_2d,
+        axis_direction_2d,
+        angle,
+        segments,
+        tolerance,
+        strict_analytic,
+    ) {
+        Ok(solid) => solid,
+        Err(e) => {
+            snapshot.restore(model);
+            return Err(e);
+        }
+    };
+    let check = check_against_profile(model, solid, "revolve", predicted);
+    if check.passed() {
+        Ok((solid, check))
+    } else {
+        snapshot.restore(model);
+        Err(refusal(check))
+    }
+}
+
+/// The build behind [`revolve_profile_regions_impl`]: every region
+/// revolved, its holes subtracted, the regions Union-folded.
+#[allow(clippy::too_many_arguments)] // Reason: same established signature as revolve_profile_regions plus the strict flag.
+fn build_profile_regions_revolve(
     model: &mut BRepModel,
     origin: Point3,
     u_axis: Vector3,
