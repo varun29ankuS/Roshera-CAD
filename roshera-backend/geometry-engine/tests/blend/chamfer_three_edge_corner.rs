@@ -28,7 +28,7 @@
 //!     deliberately non-watertight (V − E + F = 1) — flips back to
 //!     2 once Chamfer-β.5 lands.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{

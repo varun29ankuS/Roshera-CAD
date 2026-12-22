@@ -31,7 +31,7 @@
 //!    previously-blended edge proceeds without a false-positive
 //!    rejection.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{make_cube, vertex_at};

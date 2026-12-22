@@ -29,7 +29,7 @@
 //! `exact_pip_matches_oracle_on_full_corpus` test then covers the shared
 //! implementation the call sites delegate to.
 
-#[path = "common/adversarial.rs"]
+#[path = "../common/adversarial.rs"]
 mod adversarial;
 
 use adversarial::{

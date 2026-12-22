@@ -13,7 +13,7 @@
 //! misses either side of the tolerance; curves lying in surfaces; edge × edge
 //! crossings, touches, grazes and overlaps; and the pool's merging.
 
-#[path = "csi_cases/mod.rs"]
+#[path = "../csi_cases/mod.rs"]
 mod csi_cases;
 
 use csi_cases::{at, curves, nurbs, oracle, poses, surfaces, unit, Pose, C, S};

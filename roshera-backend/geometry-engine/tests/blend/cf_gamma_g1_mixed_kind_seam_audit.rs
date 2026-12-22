@@ -47,7 +47,7 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::panic)]
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::*;

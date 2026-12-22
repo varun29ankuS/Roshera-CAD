@@ -16,6 +16,7 @@
 #
 # Entry format (one per line; all comment lines start with #):
 #   <binary>::<test_name>  # diag: <doc>#<section>
+# A test in a group (tests/<group>/<file>.rs) is <group>::<file>::<test_name>.
 #
 # PARKED ENTRIES
 # An entry whose test is #[ignore]d is PARKED: red-gate.ps1 reports it as PARKED

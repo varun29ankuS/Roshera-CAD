@@ -289,10 +289,13 @@ foreach ($file in $files) {
         $target = ""
         if ($rel -match '^tests/([^/]+)\.rs$') {
             $target = $Matches[1]
+        } elseif ($rel -match '^tests/([^/]+)/([^/]+)\.rs$' -and (Test-Path (Join-Path $GeDir "tests/$($Matches[1])/main.rs"))) {
+            # tests/<group>/<stem>.rs is module <stem> of the program <group>.
+            $target = $Matches[1]
         } elseif ($rel -match '^src/') {
             $target = "__lib__"
         } else {
-            $refusals.Add(("{0}:{1} -- site is in '{2}', which is not a top-level tests/<name>.rs nor src/**" -f $file.FullName, ($i + 1), $rel)) | Out-Null
+            $refusals.Add(("{0}:{1} -- site is in '{2}', which is not tests/<name>.rs, tests/<group>/<name>.rs nor src/**" -f $file.FullName, ($i + 1), $rel)) | Out-Null
             $i = $j
             continue
         }
@@ -309,6 +312,9 @@ foreach ($file in $files) {
             if ($fileMod -ne "") {
                 if ($prefix -ne "") { $prefix = "$fileMod::$prefix" } else { $prefix = $fileMod }
             }
+        }
+        if ($rel -match '^tests/[^/]+/([^/]+)\.rs$' -and $Matches[1] -ne 'main') {
+            if ($prefix -ne "") { $prefix = "$($Matches[1])::$prefix" } else { $prefix = $Matches[1] }
         }
         $fullPath = $name
         if ($prefix -ne "") { $fullPath = "$prefix::$name" }

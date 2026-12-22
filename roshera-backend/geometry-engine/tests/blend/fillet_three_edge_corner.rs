@@ -69,7 +69,7 @@
 //! interim and `cargo test -- --ignored fillet_three_edge_corner`
 //! re-arms the contract for the next slice.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{edges_at_vertex, faces_referencing_edge, make_cube, shell_census, vertex_at};

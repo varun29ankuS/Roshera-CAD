@@ -26,7 +26,7 @@
 //! The table goes to `.scratch-conformance/p3b/domain_compare.csv`. The test
 //! asserts only that the new side is right; the comparison is a report.
 
-#[path = "domain_cases/mod.rs"]
+#[path = "../domain_cases/mod.rs"]
 mod domain_cases;
 
 use std::collections::BTreeMap;

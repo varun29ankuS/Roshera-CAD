@@ -35,7 +35,7 @@
 //! N=3, which is the identity case of `verify_cap_edges_form_closed_polygon`'s
 //! chain walk.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{

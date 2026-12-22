@@ -82,7 +82,7 @@
 
 use std::collections::HashMap;
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{edges_at_vertex, make_cube, shell_census, vertex_at};

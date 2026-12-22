@@ -20,7 +20,7 @@
  *
  *   B. THE SECOND THROUGH-BORE IN A BOX MAKES IT UNSOUND — pinned as a RED
  *      kernel-level test in
- *      `roshera-backend/geometry-engine/tests/boolean_multibody.rs`
+ *      `roshera-backend/geometry-engine/tests/boolean/boolean_multibody.rs`
  *      (`second_through_bore_stays_sound_and_volume_matches_analytic`),
  *      which calls `boolean_operation` directly against a `BRepModel` and
  *      gets a dropped face / open boundary edges / a volume that RISES on

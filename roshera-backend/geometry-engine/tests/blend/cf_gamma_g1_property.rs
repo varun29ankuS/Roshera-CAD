@@ -46,7 +46,7 @@
 // unreachable here.
 #![allow(clippy::indexing_slicing)]
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::*;

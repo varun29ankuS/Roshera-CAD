@@ -30,7 +30,7 @@
 
 .PARAMETER Scoped
     Comma-separated list of test binary names to run instead of the full suite.
-    Example: -Scoped cf_beta_property,cf_beta_replay_determinism
+    Example: -Scoped blend,boolean
     Useful for quick per-family checks without the full multi-hour run.
 
 .PARAMETER AllowlistPath
@@ -39,8 +39,8 @@
     a modified copy.
 
 .EXAMPLE
-    powershell -File red-gate.ps1 -Scoped drawing_quality_oracle,gdt_oracle
-    powershell -File red-gate.ps1 -Scoped cf_beta_property
+    powershell -File red-gate.ps1 -Scoped drawing,model
+    powershell -File red-gate.ps1 -Scoped blend
     powershell -File red-gate.ps1   # full suite (runs long)
 #>
 
@@ -163,7 +163,7 @@ $orderedBinaries = [System.Collections.Generic.List[string]]::new()
 foreach ($line in $stderrLines) {
     if ($line -match "Running unittests\s") {
         $orderedBinaries.Add("__lib__") | Out-Null
-    } elseif ($line -match "Running tests[/\\]([^./\\]+)\.rs\b") {
+    } elseif ($line -match "Running tests[/\\]([^./\\]+)(?:[/\\]main)?\.rs\b") {
         $orderedBinaries.Add($Matches[1]) | Out-Null
     } elseif ($line -match "^\s*Doc-tests\s") {
         $orderedBinaries.Add("__doctest__") | Out-Null

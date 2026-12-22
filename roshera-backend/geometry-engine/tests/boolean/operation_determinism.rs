@@ -120,7 +120,7 @@ fn cylinder_tessellation_is_deterministic() {
 // stable to 1e-6 relative (gross/topological non-determinism — a different blend
 // result — moves it far more; sub-1e-6 FP-summation noise is tolerated).
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 use blend_fixtures::{make_cube, vertex_at};
 use geometry_engine::operations::chamfer::{

@@ -13,7 +13,7 @@
 //! The table is written to `.scratch-conformance/p3a/csi_compare.csv`. The
 //! test asserts only that the new side is right; the comparison is a report.
 
-#[path = "csi_cases/mod.rs"]
+#[path = "../csi_cases/mod.rs"]
 mod csi_cases;
 
 use csi_cases::{at, curves, nurbs, oracle, poses, surfaces, Pose, S};

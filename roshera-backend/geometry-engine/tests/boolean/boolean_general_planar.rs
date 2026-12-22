@@ -9,7 +9,9 @@
 //! manifoldness, orientation, outward shells, no self-intersection, and
 //! consistent topology.
 
+#[path = "../planar_suite_cases/mod.rs"]
 mod planar_suite_cases;
+#[path = "../planar_tolerance_cases/mod.rs"]
 mod planar_tolerance_cases;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};

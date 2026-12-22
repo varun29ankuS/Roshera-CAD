@@ -19,7 +19,7 @@
 //! - point location against the face's own oracle: random points of the
 //!   surface, and points 0.5·LINEAR (On) and 2·LINEAR (In, Out) off its edges.
 
-#[path = "domain_cases/mod.rs"]
+#[path = "../domain_cases/mod.rs"]
 mod domain_cases;
 
 use domain_cases::{build_all, margin, poses, Built, CaseFace, Rng};

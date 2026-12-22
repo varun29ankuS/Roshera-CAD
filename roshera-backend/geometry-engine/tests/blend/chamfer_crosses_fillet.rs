@@ -20,7 +20,7 @@
 //! vertex at chamfer time — the fillet already consumed it. The chamfer's
 //! far end must TERMINATE AGAINST A CURVED FACE, not cap a planar corner.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 use blend_fixtures::*;
 

@@ -23,7 +23,7 @@
 //! 3. `reverifying_clears_staleness` — the remedy (`certify_solid`, what
 //!    `verify_part` calls) actually heals the reading back to current truth.
 
-#[path = "blend_fixtures/mod.rs"]
+#[path = "../blend_fixtures/mod.rs"]
 mod blend_fixtures;
 
 use blend_fixtures::{edges_at_vertex, make_cube, vertex_at};

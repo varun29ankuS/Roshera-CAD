@@ -15,6 +15,7 @@
 //! path; asserts that the new path is never worse than the old on quality
 //! in any family.
 
+#[path = "../planar_suite_cases/mod.rs"]
 mod planar_suite_cases;
 
 use std::collections::BTreeMap;
