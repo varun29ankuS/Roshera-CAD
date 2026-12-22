@@ -31,6 +31,7 @@ pub mod nurbs_loft;
 pub mod offset;
 pub mod pattern;
 pub mod profile_check;
+pub(crate) mod result_names;
 pub mod revolve;
 pub mod sweep;
 pub mod transform;

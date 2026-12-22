@@ -41,7 +41,7 @@ use super::classify::{self, RayFace, RaySurface};
 use super::domain::Where;
 use super::error::GeneralBooleanError;
 use super::piece::{ChartGeo, PieceCurve, PieceShape};
-use super::planar::{KeptFace, Selected};
+use super::planar::{loop_centre, KeptFace, Part, Selected};
 use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
@@ -264,6 +264,8 @@ fn torus(f: &KeptFace) -> bool {
 fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFace>> {
     let n = faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
+    // The same, joined only where both faces are pieces of one operand face.
+    let mut piece_of: Vec<usize> = (0..n).collect();
     let mut again = vec![false; n];
     let all = uses(&faces);
     for us in all.values() {
@@ -282,6 +284,9 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             again[f] = true;
         } else if same_surface(&faces, &sel.points, f, g) {
             join(&mut parent, f, g);
+            if faces[f].from == faces[g].from {
+                join(&mut piece_of, f, g);
+            }
         }
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -328,15 +333,74 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             arrange::trace_on(&geo(base, sel), hs, Vec::new(), sphere).map_err(|e| {
                 GeneralBooleanError::Sew(format!("merging faces on one surface: {}", e.what()))
             })?;
+        let whole = regions.len() == 1;
         for (ri, loops) in regions.into_iter().enumerate() {
+            // Its members: the whole group, or those bounding this region
+            // where the group falls apart at a vertex.
+            let bounds = |f: usize| {
+                let own = |h: &Half| faces[f].loops.iter().flatten().any(|k| k == h);
+                loops.iter().flatten().any(own)
+            };
+            let members: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|&f| whole || bounds(f))
+                .collect();
+            let parts = parts_of(&faces, &members, &mut piece_of, &loops, sel);
             out.push(KeptFace {
                 loops,
+                parts,
                 unbounded: open == Some(ri),
                 ..base.clone()
             });
         }
     }
     Ok(out)
+}
+
+/// The parts of a face merged from `members`, whose loops are now `loops`:
+/// one for each operand face's pieces that are joined to each other
+/// (`piece_of`).
+fn parts_of(
+    faces: &[KeptFace],
+    members: &[usize],
+    piece_of: &mut [usize],
+    loops: &[Vec<Half>],
+    sel: &Selected,
+) -> Vec<Part> {
+    let at = |v: usize| sel.points[v];
+    let mut joined: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &f in members {
+        joined.entry(find(piece_of, f)).or_default().push(f);
+    }
+    let alone = joined.len() == 1;
+    joined
+        .into_values()
+        .map(|fs| {
+            let first = &faces[fs[0]];
+            let area = fs
+                .iter()
+                .map(|&f| face_measure(&faces[f], sel, faces[f].inside).0.abs())
+                .sum();
+            // One operand face's pieces, joined again, have the merged
+            // face's own outline; beside another's they keep what they had.
+            let centre = if alone {
+                loop_centre(loops, at)
+            } else {
+                let sum = fs
+                    .iter()
+                    .fold(Vector3::ZERO, |s, &f| s + loop_centre(&faces[f].loops, at));
+                sum * (1.0 / fs.len() as f64)
+            };
+            Part {
+                from: first.from,
+                // Grown by another operand face, it is no longer the face it was.
+                cut: !alone || fs.iter().any(|&f| faces[f].parts.iter().any(|p| p.cut)),
+                centre,
+                area,
+            }
+        })
+        .collect()
 }
 
 /// Every piece used twice in opposite directions, or by pairs of uses that
@@ -1543,7 +1607,9 @@ fn drop_straight_vertices(faces: &mut [KeptFace], sel: &mut Selected) {
 
 /// The kept faces joined into bodies and voids, each with its own copies of
 /// its vertices and edges.
-pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure)> {
+///
+/// Also what each written face came from, in the order of [`Sewn::faces`].
+pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure, Vec<Vec<Part>>)> {
     let mut faces = merge_same_surface(sel.faces.clone(), &sel)?;
     drop_straight_vertices(&mut faces, &mut sel);
     loop {
@@ -1716,6 +1782,7 @@ pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure)> {
         return Ok((
             copies(&faces, &sel, &partners, &sheets, &bodies, &voids),
             measure,
+            faces.into_iter().map(|f| f.parts).collect(),
         ));
     }
 }

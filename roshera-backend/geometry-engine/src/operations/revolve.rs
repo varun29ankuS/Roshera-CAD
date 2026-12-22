@@ -10,7 +10,7 @@ use crate::math::{Matrix4, Point3, Vector3};
 use crate::primitives::{
     curve::ParameterRange,
     edge::{Edge, EdgeId, EdgeOrientation},
-    face::{Face, FaceId},
+    face::{Face, FaceId, FaceOrientation},
     r#loop::Loop,
     shell::{Shell, ShellType},
     solid::{Solid, SolidId},
@@ -1198,11 +1198,7 @@ fn create_revolution(
         )));
     }
 
-    let base_loop = model
-        .loops
-        .get(base_face.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("Loop not found".to_string()))?
-        .clone();
+    let (base_loop, turned_over) = outward_profile(model, base_face, axis_origin, axis)?;
     let base_surface_id = base_face.surface_id;
 
     // Rotation about the axis line (through axis_origin), reused throughout.
@@ -1226,7 +1222,20 @@ fn create_revolution(
         } else {
             (e.end_vertex, e.start_vertex)
         };
-        prof.push((e.curve_id, s, en));
+        // The arcs below run start to end along their curve, so an edge the
+        // loop takes backwards gives its curve turned round.
+        let mut curve_id = e.curve_id;
+        if fwd != e.orientation.is_forward() {
+            let back = model
+                .curves
+                .get(curve_id)
+                .ok_or_else(|| {
+                    OperationError::InvalidGeometry("revolve: profile curve not found".to_string())
+                })?
+                .reversed();
+            curve_id = model.curves.add(back);
+        }
+        prof.push((curve_id, s, en));
     }
 
     // Unique profile vertices, first-seen order.
@@ -1468,6 +1477,7 @@ fn create_revolution(
             axis,
             &rot_about_axis(0.0)?,
             true, // start cap faces back along -sweep
+            turned_over,
         )?);
         shell_faces.push(build_revolution_cap(
             model,
@@ -1480,6 +1490,7 @@ fn create_revolution(
             axis,
             &rot_about_axis(seg_angle * segments as f64)?,
             false, // end cap faces along +sweep
+            turned_over,
         )?);
     }
 
@@ -1515,6 +1526,56 @@ fn create_revolution(
     let shell_id = model.shells.add(shell);
     let solid = Solid::new(0, shell_id);
     Ok(model.solids.add(solid))
+}
+
+/// The profile's outer loop, run counter-clockwise in its (radius, height)
+/// half-plane. Every face takes its outward side from the direction the
+/// profile runs, so one drawn the other way round made a body inside out.
+/// Also whether it was turned over.
+fn outward_profile(
+    model: &BRepModel,
+    base_face: &Face,
+    axis_origin: Point3,
+    axis: Vector3,
+) -> OperationResult<(Loop, bool)> {
+    const STEPS: usize = 16;
+    let missing = |what: &str| OperationError::InvalidGeometry(format!("revolve: {what}"));
+    let mut profile = model
+        .loops
+        .get(base_face.outer_loop)
+        .ok_or_else(|| missing("base loop not found"))?
+        .clone();
+    let mut outline: Vec<(f64, f64)> = Vec::with_capacity(profile.edges.len() * STEPS);
+    for (&eid, &forward) in profile.edges.iter().zip(&profile.orientations) {
+        let edge = model
+            .edges
+            .get(eid)
+            .ok_or_else(|| missing("profile edge"))?;
+        let curve = model
+            .curves
+            .get(edge.curve_id)
+            .ok_or_else(|| missing("profile curve"))?;
+        let along = forward == edge.orientation.is_forward();
+        let range = &edge.param_range;
+        for k in 0..STEPS {
+            let step = k as f64 / STEPS as f64;
+            let at = if along { step } else { 1.0 - step };
+            let rel = curve.point_at(range.start + (range.end - range.start) * at)? - axis_origin;
+            let height = rel.dot(&axis);
+            outline.push(((rel - axis * height).magnitude(), height));
+        }
+    }
+    let next = outline.iter().skip(1).chain(outline.first());
+    let twice_area: f64 = outline
+        .iter()
+        .zip(next)
+        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+        .sum();
+    let turned_over = twice_area < 0.0;
+    if turned_over {
+        profile.reverse();
+    }
+    Ok((profile, turned_over))
 }
 
 /// Ring geometry of a profile vertex: `(center_on_axis, radius, axial_param)`.
@@ -1752,6 +1813,19 @@ fn classify_full_sphere_band(
     crate::primitives::surface::Sphere::with_orientation(center, a.radius, ref_dir, axis).ok()
 }
 
+/// The stored sense a band's face walks one of its rings in: `at_start` for
+/// the ring of the profile edge's start, else the ring of its end.
+///
+/// A loop is stored with the material on its left about the SURFACE normal.
+/// Every ring runs counter-clockwise about the axis, and `outward` is taken to
+/// the same side of each directed profile edge, so seen from outside a band
+/// leaves its start ring forward and returns along its end ring backward, a
+/// flat ring's two circles included; a face whose surface normal points into
+/// the material stores both the other way.
+fn ring_sense(at_start: bool, orientation: FaceOrientation) -> bool {
+    at_start == orientation.is_forward()
+}
+
 /// #19 analytic-band revolve (v1: Cylinder walls + annular Plane caps).
 ///
 /// Returns `Some(solid)` when the profile is a full-revolution rectilinear
@@ -1773,11 +1847,7 @@ fn try_analytic_band_revolution(
     if !base_face.inner_loops.is_empty() {
         return Ok(None);
     }
-    let base_loop = model
-        .loops
-        .get(base_face.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("revolve: base loop not found".into()))?
-        .clone();
+    let (base_loop, turned_over) = outward_profile(model, base_face, axis_origin, axis)?;
 
     // Oriented profile vertex pairs, each carrying its curve id + whether it is
     // linear. Linear edges → Cylinder / Cone / annular-Plane bands; a CURVED edge
@@ -1827,6 +1897,7 @@ fn try_analytic_band_revolution(
             base_face,
             base_face_id,
             &base_loop,
+            turned_over,
             &prof,
             axis_origin,
             axis,
@@ -1853,6 +1924,7 @@ fn build_analytic_bands(
     base_face: &Face,
     base_face_id: FaceId,
     base_loop: &Loop,
+    turned_over: bool,
     prof: &[(VertexId, VertexId, u32, bool)],
     axis_origin: Point3,
     axis: Vector3,
@@ -2155,16 +2227,21 @@ fn build_analytic_bands(
                 }
             }
             let target = target;
+            let surf = model
+                .surfaces
+                .get(surf_id)
+                .ok_or_else(|| OperationError::InvalidGeometry("revolve: sor surface".into()))?;
+            let orient = orient_face_for_outward(surf, target)?;
 
             // Lateral loop. A pole end → the revolution surface closes to its
             // apex: the ONLY boundary is the rim circle (the apex is the surface's
             // singularity, not topology — mirrors ConePrimitive's single-edge apex
             // loop), no seam. Two finite ends → a periodic band with a seam
-            // meridian: bottom_circle(fwd) seam(fwd) top_circle(bwd) seam(bwd).
+            // meridian: start ring, seam up, end ring, seam down ([`ring_sense`]).
             let lp_id = if apex_s || apex_en {
                 let rim_v = if apex_s { en } else { s };
                 let mut lp = Loop::new(0, LoopType::Outer);
-                lp.add_edge(ring_edge[&rim_v], true);
+                lp.add_edge(ring_edge[&rim_v], ring_sense(rim_v == s, orient));
                 model.loops.add(lp)
             } else {
                 let seam_cid = model.curves.add(seam_curve);
@@ -2177,18 +2254,13 @@ fn build_analytic_bands(
                     ParameterRange::new(0.0, 1.0),
                 ));
                 let mut lp = Loop::new(0, LoopType::Outer);
-                lp.add_edge(ring_edge[&s], true);
+                lp.add_edge(ring_edge[&s], ring_sense(true, orient));
                 lp.add_edge(seam_eid, true);
-                lp.add_edge(ring_edge[&en], false);
+                lp.add_edge(ring_edge[&en], ring_sense(false, orient));
                 lp.add_edge(seam_eid, false);
                 model.loops.add(lp)
             };
 
-            let surf = model
-                .surfaces
-                .get(surf_id)
-                .ok_or_else(|| OperationError::InvalidGeometry("revolve: sor surface".into()))?;
-            let orient = orient_face_for_outward(surf, target)?;
             let mut f = Face::new(0, surf_id, lp_id, orient);
             f.outer_loop = lp_id;
             let face_id = model.faces.add(f);
@@ -2204,23 +2276,22 @@ fn build_analytic_bands(
             let surf_id = model.surfaces.add(Box::new(plane));
             let rim_v = if r0 >= r1 { s } else { en };
 
-            let mut lp = Loop::new(0, LoopType::Outer);
-            lp.add_edge(ring_edge[&rim_v], true);
-            let lp_id = model.loops.add(lp);
-
             // Plane outward0 is constant ±axis over the whole face → sample midpoint.
             let surf = model
                 .surfaces
                 .get(surf_id)
                 .ok_or_else(|| OperationError::InvalidGeometry("revolve: plane surface".into()))?;
             let orient = orient_face_for_outward(surf, outward0)?;
+            let mut lp = Loop::new(0, LoopType::Outer);
+            lp.add_edge(ring_edge[&rim_v], ring_sense(rim_v == s, orient));
+            let lp_id = model.loops.add(lp);
             let mut f = Face::new(0, surf_id, lp_id, orient);
             f.outer_loop = lp_id;
             if !(apex_s || apex_en) {
                 // Annular ring: the smaller-radius circle is the central hole.
                 let inner_v = if r0 >= r1 { en } else { s };
                 let mut inner = Loop::new(0, LoopType::Inner);
-                inner.add_edge(ring_edge[&inner_v], true);
+                inner.add_edge(ring_edge[&inner_v], ring_sense(inner_v == s, orient));
                 let inner_id = model.loops.add(inner);
                 f.add_inner_loop(inner_id);
             }
@@ -2268,15 +2339,25 @@ fn build_analytic_bands(
                 model.surfaces.add(Box::new(cone))
             };
 
+            // orient_face_for_outward samples u = π from ref_dir; the
+            // profile (where outward0 lives) sits at azimuth θ_p, so
+            // rotate by π − θ_p (= π for the historical θ_p = 0 case).
+            let target = Matrix4::from_axis_angle(&axis, PI - theta_p)?.transform_vector(&outward0);
+            let surf = model
+                .surfaces
+                .get(surf_id)
+                .ok_or_else(|| OperationError::InvalidGeometry("revolve: band surface".into()))?;
+            let orient = orient_face_for_outward(surf, target)?;
+
             // Lateral loop. A pole end → a cone closing to its apex: its ONLY
             // boundary is the rim circle (the apex is the surface's singularity,
             // not topology — mirrors ConePrimitive's single-edge apex loop), no
             // seam. Two finite ends → a periodic band with a seam meridian:
-            // bottom_circle(fwd) seam(fwd) top_circle(bwd) seam(bwd).
+            // start ring, seam up, end ring, seam down ([`ring_sense`]).
             let lp_id = if apex_s || apex_en {
                 let rim_v = if apex_s { en } else { s };
                 let mut lp = Loop::new(0, LoopType::Outer);
-                lp.add_edge(ring_edge[&rim_v], true);
+                lp.add_edge(ring_edge[&rim_v], ring_sense(rim_v == s, orient));
                 model.loops.add(lp)
             } else {
                 let svs = model
@@ -2301,22 +2382,13 @@ fn build_analytic_bands(
                     ParameterRange::new(0.0, 1.0),
                 ));
                 let mut lp = Loop::new(0, LoopType::Outer);
-                lp.add_edge(ring_edge[&s], true);
+                lp.add_edge(ring_edge[&s], ring_sense(true, orient));
                 lp.add_edge(seam_eid, true);
-                lp.add_edge(ring_edge[&en], false);
+                lp.add_edge(ring_edge[&en], ring_sense(false, orient));
                 lp.add_edge(seam_eid, false);
                 model.loops.add(lp)
             };
 
-            // orient_face_for_outward samples u = π from ref_dir; the
-            // profile (where outward0 lives) sits at azimuth θ_p, so
-            // rotate by π − θ_p (= π for the historical θ_p = 0 case).
-            let target = Matrix4::from_axis_angle(&axis, PI - theta_p)?.transform_vector(&outward0);
-            let surf = model
-                .surfaces
-                .get(surf_id)
-                .ok_or_else(|| OperationError::InvalidGeometry("revolve: band surface".into()))?;
-            let orient = orient_face_for_outward(surf, target)?;
             let mut f = Face::new(0, surf_id, lp_id, orient);
             f.outer_loop = lp_id;
             let face_id = model.faces.add(f);
@@ -2353,8 +2425,15 @@ fn build_analytic_bands(
         use crate::primitives::persistent_id::{PersistentId, Role};
         let solid_pid = PersistentId::root(&model.next_root_seed("revolve"));
         model.set_solid_pid(sid, solid_pid);
-        for (i, &face_id) in faces.iter().enumerate() {
-            let base_edge_pid = match base_loop.edges.get(i).and_then(|&e| model.edge_pid(e)) {
+        // Positions are the drawn profile's, so a profile turned over names
+        // its faces as it always has.
+        let mut drawn = base_loop.edges.clone();
+        if turned_over {
+            drawn.reverse();
+        }
+        for (k, &face_id) in faces.iter().enumerate() {
+            let i = if turned_over { faces.len() - 1 - k } else { k };
+            let base_edge_pid = match drawn.get(i).and_then(|&e| model.edge_pid(e)) {
                 Some(p) => p,
                 None => PersistentId::derive(
                     &[solid_pid],
@@ -2416,6 +2495,7 @@ fn build_revolution_cap(
     axis: Vector3,
     station_xform: &Matrix4,
     is_start: bool,
+    turned_over: bool,
 ) -> OperationResult<FaceId> {
     use crate::primitives::r#loop::LoopType;
 
@@ -2451,6 +2531,10 @@ fn build_revolution_cap(
     }
     if n > 0.0 {
         centroid = centroid * (1.0 / n);
+    }
+    // The profile's plane faces the way it was drawn, and so must the loop.
+    if turned_over {
+        fl.reverse();
     }
     let loop_id = model.loops.add(fl);
 

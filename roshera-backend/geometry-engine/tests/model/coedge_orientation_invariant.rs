@@ -1202,3 +1202,231 @@ fn blast_radius_survey() {
         eff_dirty
     );
 }
+
+// ---------------------------------------------------------------------------
+// Turned parts: every ring edge walked with the material on the left
+// ---------------------------------------------------------------------------
+
+/// A closed (r, z) profile revolved about Z.
+fn turned(model: &mut BRepModel, profile: &[(f64, f64)]) -> SolidId {
+    turned_by(model, profile, 2.0 * PI)
+}
+
+fn turned_by(model: &mut BRepModel, profile: &[(f64, f64)], angle: f64) -> SolidId {
+    let verts: Vec<_> = profile
+        .iter()
+        .map(|&(r, z)| model.vertices.add(r, 0.0, z))
+        .collect();
+    let n = profile.len();
+    let edges = (0..n)
+        .map(|i| {
+            let (a, b) = (profile[i], profile[(i + 1) % n]);
+            let line = Line::new(Point3::new(a.0, 0.0, a.1), Point3::new(b.0, 0.0, b.1));
+            let curve = model.curves.add(Box::new(line));
+            model.edges.add(Edge::new_auto_range(
+                0,
+                verts[i],
+                verts[(i + 1) % n],
+                curve,
+                EdgeOrientation::Forward,
+            ))
+        })
+        .collect();
+    revolve_profile(
+        model,
+        edges,
+        RevolveOptions {
+            axis_origin: Point3::ZERO,
+            axis_direction: Vector3::Z,
+            angle,
+            ..Default::default()
+        },
+    )
+    .expect("revolve")
+}
+
+/// The profiles of turned parts, drawn both ways round.
+fn turned_profiles() -> Vec<(String, Vec<(f64, f64)>)> {
+    let shapes: [(&str, Vec<(f64, f64)>); 5] = [
+        // EN 1092-1 slip-on flange DN50 PN16: ring, raised face, bore.
+        (
+            "slip-on flange",
+            vec![
+                (30.5, 0.0),
+                (82.5, 0.0),
+                (82.5, 20.0),
+                (51.0, 20.0),
+                (51.0, 22.0),
+                (30.5, 22.0),
+            ],
+        ),
+        (
+            "washer",
+            vec![(5.0, 0.0), (9.0, 0.0), (9.0, 2.0), (5.0, 2.0)],
+        ),
+        (
+            "bush with chamfers inside and out",
+            vec![
+                (6.0, 0.0),
+                (9.0, 0.0),
+                (10.0, 1.0),
+                (10.0, 12.0),
+                (5.0, 12.0),
+                (5.0, 1.0),
+            ],
+        ),
+        (
+            "grooved ring",
+            vec![
+                (8.0, 0.0),
+                (14.0, 0.0),
+                (14.0, 4.0),
+                (11.0, 4.0),
+                (11.0, 6.0),
+                (14.0, 6.0),
+                (14.0, 10.0),
+                (8.0, 10.0),
+            ],
+        ),
+        (
+            "stepped shaft",
+            vec![
+                (0.0, 0.0),
+                (6.0, 0.0),
+                (6.0, 5.0),
+                (3.0, 5.0),
+                (3.0, 12.0),
+                (0.0, 12.0),
+            ],
+        ),
+    ];
+    let mut all = Vec::new();
+    for (name, p) in shapes {
+        let mut back = p.clone();
+        back.reverse();
+        all.push((name.to_string(), p));
+        all.push((format!("{name}, drawn the other way round"), back));
+    }
+    all
+}
+
+#[test]
+fn turned_faces_walk_every_ring_with_the_material_on_the_left() {
+    let mut wrong = Vec::new();
+    for (name, profile) in turned_profiles() {
+        let mut model = BRepModel::new();
+        let s = turned(&mut model, &profile);
+        let r = coedge_report(&model, s);
+        assert!(r.eff_opposed > 0, "{name}: no shared edge was measured");
+        if !r.eff_clean() || !r.boundary.is_empty() {
+            wrong.push(format!("{name}: {}", r.one_line()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The general boolean reads which side of a loop the face is on from the
+/// loop's direction, so a ring face whose hole ran the outline's way could not
+/// be drilled at all (the DN50 flange of a stored document).
+#[test]
+fn a_turned_flange_takes_a_bolt_hole_on_the_general_boolean() {
+    // A bolt hole, and a drill that only passes down the bore.
+    let drills = [(62.5, 9.0, PI * 81.0 * 20.0), (7.0, 1.0, 0.0)];
+    let mut wrong = Vec::new();
+    for (name, profile) in turned_profiles().into_iter().take(2) {
+        for (x, r, hole) in drills {
+            let mut model = BRepModel::new();
+            let flange = turned(&mut model, &profile);
+            let before = model.calculate_solid_volume(flange).expect("volume");
+            let drill = sid(TopologyBuilder::new(&mut model)
+                .create_cylinder_3d(Point3::new(x, 0.0, -1.0), Vector3::Z, r, 24.0)
+                .expect("drill"));
+            let out = geometry_engine::operations::boolean_general::boolean(
+                &mut model,
+                flange,
+                drill,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            );
+            let out = match out {
+                Ok(s) => s,
+                Err(e) => {
+                    wrong.push(format!("{name}, drill at {x}: {e}"));
+                    continue;
+                }
+            };
+            let after = model.calculate_solid_volume(out).expect("volume");
+            if (before - after - hole).abs() > 1e-6 * before || !model.certify_solid(out).is_sound()
+            {
+                wrong.push(format!(
+                    "{name}, drill at {x}: removed {}, the hole is {hole}",
+                    before - after
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A turned body's faces look out of it whichever way round its profile was
+/// drawn.
+#[test]
+fn turned_faces_look_outward_whichever_way_the_profile_runs() {
+    let mut wrong = Vec::new();
+    for (name, profile) in turned_profiles() {
+        let mut model = BRepModel::new();
+        let s = turned(&mut model, &profile);
+        let shell = model.solids.get(s).expect("solid").outer_shell;
+        let faces = model.shells.get(shell).expect("shell").faces.clone();
+        // Every face of these profiles is a flat ring, a cylinder or a cone:
+        // step off it along its own normal, in the half-plane it is drawn in.
+        let n = profile.len();
+        let inside = |r: f64, z: f64| {
+            (0..n).fold(false, |odd, i| {
+                let ((r0, z0), (r1, z1)) = (profile[i], profile[(i + 1) % n]);
+                let crosses = (z0 > z) != (z1 > z) && r < r0 + (r1 - r0) * (z - z0) / (z1 - z0);
+                odd != crosses
+            })
+        };
+        for f in faces {
+            let face = model.faces.get(f).expect("face");
+            let surface = model.surfaces.get(face.surface_id).expect("surface");
+            let on = profile
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let b = profile[(i + 1) % n];
+                    (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))
+                })
+                .filter(|&(r, _)| r > 0.0)
+                .filter_map(|(r, z)| {
+                    let p = Point3::new(r, 0.0, z);
+                    let (u, v) = surface.closest_point(&p, Default::default()).ok()?;
+                    let q = surface.point_at(u, v).ok()?;
+                    (q.distance(&p) < 1e-9).then_some((r, z, surface.normal_at(u, v).ok()?))
+                });
+            for (r, z, normal) in on {
+                let out = normal * face.orientation.sign() * 1e-3;
+                if inside(r + out.x, z + out.z) || !inside(r - out.x, z - out.z) {
+                    wrong.push(format!("{name}: face {f} at r {r}, z {z} looks inward"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Part of a turn too: the segmented walls and the two end caps.
+#[test]
+fn a_part_turn_encloses_its_volume_whichever_way_the_profile_runs() {
+    let mut wrong = Vec::new();
+    for (name, profile) in turned_profiles() {
+        let mut model = BRepModel::new();
+        let s = turned_by(&mut model, &profile, 1.5 * PI);
+        let c = model.certify_solid(s);
+        if !c.is_sound() {
+            wrong.push(format!("{name}: {:?}", c.errors));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

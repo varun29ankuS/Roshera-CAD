@@ -634,6 +634,9 @@ pub(crate) struct Domain<'a> {
     /// Whether the face's outward normal is against the surface's natural
     /// normal.
     pub reversed: bool,
+    /// Whether the model's loops run with the face on their right, seen from
+    /// outside.
+    pub against: bool,
     /// Each loop's trims, the face on their left in the parameter plane.
     pub loops: Vec<Vec<Trim<'a>>>,
     pub lo: Vector2,
@@ -680,6 +683,7 @@ impl<'a> Domain<'a> {
         Domain {
             surface,
             reversed,
+            against: false,
             loops,
             lo,
             hi,

@@ -28,6 +28,14 @@
 //! (a band cannot run off an open end), that one is taken, as the apex cone's
 //! rim is drawn against the material-left rule.
 //!
+//! The model holds loops drawn by two rules: a STEP file's keep the material
+//! on their left seen from outside, the kernel's own operations about the
+//! surface's normal. They part on a face whose outward normal is against its
+//! surface's, and there a dent's or a groove's loops alone leave open which
+//! part of the ball or ring the face is. Its recorded interior point says, or
+//! a neighbour whose own side is certain (`settled_side`); else it is
+//! refused.
+//!
 //! Refused, with a [`DomainError`]: a surface not one of the five, a loop
 //! whose edges do not meet, a loop that does not close in the parameter
 //! plane after lifting (by whole periods or at a pole), and loops that
@@ -49,7 +57,7 @@ use super::pcurve::{follow, project_on, TrimCurve};
 use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Tolerance, Vector2};
-use crate::primitives::face::FaceId;
+use crate::primitives::face::{Face, FaceId};
 use crate::primitives::topology_builder::BRepModel;
 
 type Result<T> = std::result::Result<T, DomainError>;
@@ -85,8 +93,121 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
         let raw = read_loop(model, lp)?;
         lifted.push(lift_loop(&s, raw, index)?);
     }
-    let loops = close(&s, reversed, lifted)?;
-    Ok(Domain::new(s, reversed, loops))
+    let closed = matches!(
+        s,
+        AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
+    );
+    let seamed = lifted
+        .iter()
+        .any(|l| l.has_seam && matches!(l.closure, Closure::Ordinary(_)));
+    let default = if closed && !seamed && !lifted.is_empty() && !face.orientation.is_forward() {
+        settled_side(model, face_id, face, &s, reversed, &lifted)?
+    } else if reversed {
+        -1.0
+    } else {
+        1.0
+    };
+    let (loops, side) = close(&s, default, lifted)?;
+    let mut domain = Domain::new(s, reversed, loops);
+    domain.against = (side < 0.0) != reversed;
+    Ok(domain)
+}
+
+/// Which way round `lifted`, the seamless loops of a sphere's or torus's face
+/// that looks against its surface's normal, keep the face on their left in
+/// the parameter plane: +1 as they run, −1 against. The way that takes in the
+/// face's recorded interior point; else the way that runs an edge against a
+/// neighbour whose own side is certain.
+fn settled_side(
+    model: &BRepModel,
+    face_id: FaceId,
+    face: &Face,
+    s: &AnalyticSurface,
+    reversed: bool,
+    lifted: &[Lifted<'_>],
+) -> Result<f64> {
+    if let Some(p) = model.cap_apex_hint.get(&face_id).map(|h| *h.value()) {
+        let holds = |side: f64| {
+            close(s, side, lifted.to_vec()).is_ok_and(|(loops, _)| {
+                matches!(
+                    Domain::new(*s, reversed, loops).locate(p),
+                    super::domain::Where::Inside(_)
+                )
+            })
+        };
+        match (holds(1.0), holds(-1.0)) {
+            (true, false) => return Ok(1.0),
+            (false, true) => return Ok(-1.0),
+            _ => {}
+        }
+    }
+    let loops_of = |f: &Face| -> Vec<u32> {
+        std::iter::once(f.outer_loop)
+            .chain(f.inner_loops.iter().copied())
+            .collect()
+    };
+    let mine = loops_of(face);
+    for t in lifted.iter().flat_map(|l| &l.trims) {
+        if t.kind != TrimKind::Edge || t.piece == NONE {
+            continue;
+        }
+        let eid = t.piece as u32;
+        for (gid, g) in model.faces.iter() {
+            if gid == face_id {
+                continue;
+            }
+            let theirs = loops_of(g);
+            let stored = theirs
+                .iter()
+                .filter(|l| !mine.contains(l))
+                .filter_map(|&l| model.loops.get(l))
+                .find_map(|l| {
+                    let k = l.edges.iter().position(|&e| e == eid)?;
+                    l.orientations.get(k).copied()
+                });
+            let Some(stored) = stored else {
+                continue;
+            };
+            // Whether `g`, seen from outside with its material on the left,
+            // runs along the edge's curve.
+            let Some(along) = certain_run(model, gid, g, eid, stored) else {
+                continue;
+            };
+            // This face runs it the other way, seen from outside: in the
+            // parameter plane too, unless its outside is the plane's back.
+            let left = !along != reversed;
+            return Ok(if left == t.forward { 1.0 } else { -1.0 });
+        }
+    }
+    Err(DomainError::Unbounded(
+        "nothing says which part of its closed surface the face is",
+    ))
+}
+
+/// Whether face `g`, with its material on the left seen from outside, runs
+/// along the curve of its edge `eid`, where its side is certain: a plane's, a
+/// cylinder's or a cone's is read from the geometry, and one that looks along
+/// its surface's normal has its loop (which runs along the edge as `stored`
+/// says) drawn the same way by either rule.
+fn certain_run(model: &BRepModel, gid: FaceId, g: &Face, eid: u32, stored: bool) -> Option<bool> {
+    let ks = model.surfaces.get(g.surface_id)?;
+    let open = AnalyticSurface::from_surface(ks).is_ok_and(|s| {
+        !matches!(
+            s,
+            AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
+        )
+    });
+    if open {
+        let d = face_domain(model, gid).ok()?;
+        let t = d
+            .trims()
+            .find(|t| t.piece == eid as usize && t.kind == TrimKind::Edge)?;
+        return Some(t.forward != d.reversed);
+    }
+    let edge = model.edges.get(eid)?;
+    g.orientation
+        .is_forward()
+        .then(|| stored == edge.orientation.is_forward())
 }
 
 /// Whether the surface's natural normal is against the kernel surface's
@@ -206,6 +327,7 @@ enum Closure {
 }
 
 /// A loop lifted into the parameter plane.
+#[derive(Clone)]
 struct Lifted<'m> {
     trims: Vec<Trim<'m>>,
     closure: Closure,
@@ -391,12 +513,13 @@ fn lift_loop<'m>(s: &AnalyticSurface, raw: Vec<Raw<'m>>, index: usize) -> Result
 /// The loops with the face on their left, closed into a domain: winding
 /// loops joined into bands by seams or closed at a pole, and a face with no
 /// outer loop on a closed surface given the whole surface as its outside.
+/// Where the surface allows either side the loops run `default` way round.
+/// With them, which way they were found to run.
 fn close<'m>(
     s: &AnalyticSurface,
-    reversed: bool,
+    default: f64,
     lifted: Vec<Lifted<'m>>,
-) -> Result<Vec<Vec<Trim<'m>>>> {
-    let default = if reversed { -1.0 } else { 1.0 };
+) -> Result<(Vec<Vec<Trim<'m>>>, f64)> {
     let winding = lifted
         .iter()
         .any(|l| matches!(l.closure, Closure::Winds { .. }));
@@ -487,7 +610,7 @@ fn close<'m>(
         if outer_count == 0 {
             out.push(whole_surface(s)?);
         }
-        return Ok(out);
+        return Ok((out, side));
     }
     if outer_count > 0 {
         return Err(DomainError::Unbounded(
@@ -495,7 +618,7 @@ fn close<'m>(
         ));
     }
     out.extend(bands(s, &winders, 1.0)?);
-    Ok(out)
+    Ok((out, side))
 }
 
 /// The whole of a closed surface as one loop: a sphere's `u` window between

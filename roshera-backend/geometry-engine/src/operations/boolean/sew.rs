@@ -770,120 +770,31 @@ fn boolean_face_centroid(model: &BRepModel, face_id: FaceId) -> [f64; 3] {
     }
 }
 
-/// Assign persistent-id lineage to a boolean's result faces (#11 slice 40-D).
-///
-/// Every result face derives from its TRUE parent input face (`original_face`,
-/// tracked soundly through split/merge/select) via [`Role::BooleanFromA`] /
-/// [`Role::BooleanFromB`], plus the operand solid PIDs as derivation parents —
-/// so a face that survives the boolean (and a later mould of an operand) keeps a
-/// stable PID traceable to where it came from. When one input face SPLITS into
-/// several result fragments (sharing one `original_face`), the fragments are
-/// ordered by centroid and the ordinal is folded into the op tag so each gets a
-/// distinct PID. The ordering is geometric — stable under a structure-preserving
-/// mould, best-effort under a split-reordering edit (a fully topological
-/// fragment key — bounding cut-face set — is the documented deepening, needing
-/// per-result-edge source-face lineage).
-///
-/// Inheritance vs derivation: a TRUE passthrough — `was_split == false`
-/// (copied whole by `add_non_intersecting_faces`), exactly one result face,
-/// and a parent that already carries a PID — INHERITS that PID, so identity
-/// follows the entity across unrelated successive booleans (dimension pids
-/// must not drift). Anything that went through the split pipeline gets a
-/// freshly DERIVED pid even when it produced a single fragment: a plate top
-/// face that gained a bore's inner loop is a geometrically different entity,
-/// and inheriting there would silently re-bind labels/GD&T anchored to the
-/// pre-cut face.
+/// Names the result faces ([`super::super::result_names::boolean_face_ids`]):
+/// each `(result face, operand face, its solid, went through the split)`.
 fn assign_boolean_face_pids(
     model: &mut BRepModel,
     lineage: &[(FaceId, FaceId, SolidId, bool)],
     operation: BooleanOp,
     solid_b: SolidId,
 ) {
-    use crate::primitives::persistent_id::{PersistentId, Role};
-    use std::collections::HashMap;
-
-    let op_tag = format!("boolean_{operation:?}");
-
-    // Group result faces by their (parent input face, operand); a parent's
-    // fragments all come from ONE origin path, so `was_split` is OR-folded
-    // (conservative: any split evidence forces derivation).
-    let mut groups: HashMap<(FaceId, SolidId), (Vec<FaceId>, bool)> = HashMap::new();
-    for &(result, parent, from, was_split) in lineage {
-        let entry = groups.entry((parent, from)).or_default();
-        entry.0.push(result);
-        entry.1 |= was_split;
-    }
-
-    // Uniqueness guard (test builds only): the same PersistentId must never
-    // be assigned to two DIFFERENT result faces within one boolean's pass —
-    // a collision here means `pid_to_face` silently lost an entry.
-    let mut assigned_this_pass: HashMap<PersistentId, FaceId> = HashMap::new();
-    let mut guard_and_set = |model: &mut BRepModel, face: FaceId, pid: PersistentId| {
-        if let Some(prev) = assigned_this_pass.insert(pid, face) {
-            debug_assert_eq!(
-                prev, face,
-                "assign_boolean_face_pids: PID {pid:?} assigned to two different \
-                 result faces ({prev} and {face}) in one boolean pass"
-            );
-        }
-        model.set_face_pid(face, pid);
-    };
-
-    for ((parent, from), (mut result_faces, was_split)) in groups {
-        // Parent face PID — the real source identity. Fall back to a mint keyed
-        // on the operand PID when the input carried no lineage (e.g. a solid
-        // built without an event key); still traceable, just not mould-stable.
-        let parent_pid = model.face_pid(parent).unwrap_or_else(|| {
-            let seed = match model.solid_pid(from) {
-                Some(sp) => format!("{}|origface|{}", sp.as_u128(), parent),
-                None => format!("origface|{}|{}", from, parent),
-            };
-            PersistentId::root(seed.as_bytes())
-        });
-        let role = if from == solid_b {
-            Role::BooleanFromB {
-                source_face_pid: parent_pid,
-            }
-        } else {
-            Role::BooleanFromA {
-                source_face_pid: parent_pid,
-            }
-        };
-        // Derivation parents: the operand solid PID (binds the face to THIS
-        // boolean of THIS operand) + the parent face PID.
-        let mut parents: Vec<PersistentId> = Vec::with_capacity(2);
-        if let Some(sp) = model.solid_pid(from) {
-            parents.push(sp);
-        }
-        parents.push(parent_pid);
-
-        if result_faces.len() == 1 {
-            // Inherit ONLY for a true passthrough: the face was copied whole
-            // (never entered the split pipeline) AND its parent carries a
-            // real PID. A single-fragment SPLIT survivor is a different
-            // entity (e.g. an annular top face after a bore) and must be
-            // derived, or labels/GD&T bound to the pre-cut face silently
-            // re-bind to the trimmed one.
-            let pid = if !was_split && model.face_pids.contains_key(&parent) {
-                parent_pid
-            } else {
-                PersistentId::derive(&parents, &op_tag, &role)
-            };
-            guard_and_set(model, result_faces[0], pid);
-        } else {
-            // Several fragments of one parent: order by centroid for a stable
-            // discriminator, fold the ordinal into the op tag.
-            result_faces.sort_by(|&a, &b| {
-                let ca = boolean_face_centroid(model, a);
-                let cb = boolean_face_centroid(model, b);
-                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for (i, &face) in result_faces.iter().enumerate() {
-                let tag = format!("{op_tag}#{i}");
-                let pid = PersistentId::derive(&parents, &tag, &role);
-                guard_and_set(model, face, pid);
-            }
-        }
+    use crate::operations::result_names::{boolean_face_ids, Offspring};
+    // Every piece of one operand face comes by one path, so any evidence of a
+    // split holds for all of them.
+    let cut: std::collections::HashSet<(FaceId, SolidId)> =
+        lineage.iter().filter(|l| l.3).map(|l| (l.1, l.2)).collect();
+    let faces: Vec<Offspring> = lineage
+        .iter()
+        .map(|&(face, parent, from, _)| Offspring {
+            parent,
+            from,
+            cut: cut.contains(&(parent, from)),
+            centre: boolean_face_centroid(model, face),
+        })
+        .collect();
+    let ids = boolean_face_ids(model, &faces, operation, solid_b);
+    for (l, id) in lineage.iter().zip(ids) {
+        model.set_face_pid(l.0, id);
     }
 }
 

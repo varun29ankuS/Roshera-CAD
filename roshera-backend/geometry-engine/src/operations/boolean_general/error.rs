@@ -210,6 +210,15 @@ pub enum GeneralBooleanError {
     /// A face's pieces could not be traced into regions.
     #[error("general boolean: face split: {0}")]
     Arrangement(&'static str),
+    /// A face's boundary and cuts could not be traced into regions.
+    #[error("general boolean: face {face} of solid {solid} does not split: {what}")]
+    Split {
+        /// The operand solid and its face.
+        solid: u32,
+        face: u32,
+        /// What stopped the trace.
+        what: &'static str,
+    },
     /// No ray from a region told whether it lies inside the other solid.
     #[error("general boolean: could not tell whether a piece of face {face} lies inside the other solid")]
     Undecided {

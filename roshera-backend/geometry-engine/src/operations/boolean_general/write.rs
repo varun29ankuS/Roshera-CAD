@@ -30,12 +30,14 @@
 use std::f64::consts::TAU;
 
 use super::piece::PieceCurve;
+use super::planar::Part;
 use super::sew::{FaceSurface, Sewn, SewnEdge};
 use crate::math::Point3;
+use crate::operations::result_names::{boolean_face_ids, Offspring};
 use crate::operations::{BooleanOp, OperationError, OperationResult};
 use crate::primitives::curve::{Circle, Curve, Ellipse, Line, ParameterRange};
 use crate::primitives::edge::{Edge, EdgeOrientation};
-use crate::primitives::face::{Face, FaceOrientation};
+use crate::primitives::face::{Face, FaceId, FaceOrientation};
 use crate::primitives::r#loop::{Loop, LoopType};
 use crate::primitives::shell::{Shell, ShellType};
 use crate::primitives::solid::{Solid, SolidId};
@@ -107,8 +109,11 @@ fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve
     }
 }
 
-/// The sewn bodies as one new solid.
-pub(crate) fn write_solid(model: &mut BRepModel, sewn: &Sewn) -> OperationResult<SolidId> {
+/// The sewn bodies as one new solid, and its faces in `sewn`'s order.
+pub(crate) fn write_solid(
+    model: &mut BRepModel,
+    sewn: &Sewn,
+) -> OperationResult<(SolidId, Vec<FaceId>)> {
     let vertices: Vec<u32> = sewn
         .points
         .iter()
@@ -228,7 +233,41 @@ pub(crate) fn write_solid(model: &mut BRepModel, sewn: &Sewn) -> OperationResult
     let mut solid = Solid::new(0, outer);
     solid.peer_shells = peers.to_vec();
     solid.inner_shells = voids;
-    Ok(model.solids.add(solid))
+    Ok((model.solids.add(solid), faces))
+}
+
+/// Gives the result's faces and edges their persistent ids, before the
+/// operands retire. A face merged from several operand faces takes the id its
+/// largest part would have had, as `merge_coplanar` keeps its largest face's.
+pub(crate) fn name(
+    model: &mut BRepModel,
+    a: SolidId,
+    b: SolidId,
+    op: BooleanOp,
+    faces: &[FaceId],
+    parts: &[Vec<Part>],
+) {
+    let offspring: Vec<Offspring> = parts
+        .iter()
+        .flatten()
+        .map(|p| Offspring {
+            parent: p.from.1,
+            from: if p.from.0 == 0 { a } else { b },
+            cut: p.cut,
+            centre: [p.centre.x, p.centre.y, p.centre.z],
+        })
+        .collect();
+    let mut ids = boolean_face_ids(model, &offspring, op, b).into_iter();
+    for (&face, parts) in faces.iter().zip(parts) {
+        let kept = parts
+            .iter()
+            .zip(ids.by_ref())
+            .max_by(|(p, _), (q, _)| p.area.total_cmp(&q.area));
+        if let Some((_, id)) = kept {
+            model.set_face_pid(face, id);
+        }
+    }
+    model.assign_canonical_edge_pids(faces);
 }
 
 /// `boolean_operation`'s bookkeeping after the result is built, in its
@@ -247,6 +286,9 @@ pub(crate) fn finish(
         crate::primitives::provenance::OperationKind::Boolean,
         vec![a, b],
     );
+    if let Some(solid) = model.solids.get_mut(result) {
+        solid.attributes.role = crate::primitives::solid::SolidRole::Derived;
+    }
     if let Some(pid) = model.solid_pid(a) {
         model.solid_pids.remove(&a);
         model.set_solid_pid(result, pid);

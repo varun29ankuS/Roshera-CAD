@@ -186,6 +186,21 @@ struct OpEdge<'m> {
     curve_ends: (usize, usize),
 }
 
+/// What one operand face gave a face of the result: all of the result face,
+/// or the part of it that came from there where faces of several operand
+/// faces were merged into one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Part {
+    /// The operand face: its side and its id.
+    pub from: (usize, FaceId),
+    /// Whether the boolean cut it.
+    pub cut: bool,
+    /// The mean of its outer loop's edge ends.
+    pub centre: Point3,
+    /// Its area (measured only where parts are merged and must be compared).
+    pub area: f64,
+}
+
 /// A face of the result before sewing: a region of an operand face, turned
 /// inside out where the table says.
 #[derive(Clone, Debug)]
@@ -213,6 +228,21 @@ pub(crate) struct KeptFace {
     pub inside: Point3,
     /// Whether it is its chart's unbounded region (its loops all holes).
     pub unbounded: bool,
+    /// The operand faces it came from, which its persistent id is derived
+    /// from.
+    pub parts: Vec<Part>,
+}
+
+/// The mean of the ends of the first (outer) loop's edges, `at` giving a pool
+/// vertex's point.
+pub(crate) fn loop_centre(loops: &[Vec<Half>], at: impl Fn(usize) -> Point3) -> Point3 {
+    let Some(outer) = loops.first().filter(|l| !l.is_empty()) else {
+        return Point3::ZERO;
+    };
+    let sum = outer
+        .iter()
+        .fold(Vector3::ZERO, |s, h| s + at(h.from) + at(h.to));
+    sum * (0.5 / outer.len() as f64)
 }
 
 impl KeptFace {
@@ -955,6 +985,8 @@ struct Branch {
 
 /// The whole read-and-compute pass.
 pub(crate) struct Work<'m> {
+    /// The operands.
+    solids: [SolidId; 2],
     pub faces: Vec<OpFace<'m>>,
     edges: [BTreeMap<u32, OpEdge<'m>>; 2],
     pub pool: VertexPool,
@@ -1016,6 +1048,7 @@ impl<'m> Work<'m> {
         }
         let scale = reach.0.distance(&reach.1);
         let mut w = Work {
+            solids: [a, b],
             faces,
             edges,
             pool,
@@ -1929,9 +1962,19 @@ impl<'m> Work<'m> {
         for f in 0..n {
             if matches!(
                 self.faces[f].surface,
-                AnalyticSurface::Plane { .. } | AnalyticSurface::Cone { .. }
+                AnalyticSurface::Plane { .. }
+                    | AnalyticSurface::Cylinder { .. }
+                    | AnalyticSurface::Cone { .. }
             ) {
                 self.orient_bounded_loops(f);
+            } else if self.faces[f].dom.against {
+                // A sphere's or torus's: turned as its domain was.
+                for l in &mut self.boundary[f] {
+                    l.reverse();
+                    for h in l.iter_mut() {
+                        *h = h.reversed();
+                    }
+                }
             }
         }
         let mut cuts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -1991,15 +2034,16 @@ impl<'m> Work<'m> {
         Ok(())
     }
 
-    /// A face bounded in its chart (a plane's, and a cone's: its chart is
-    /// one-to-one onto the plane and the face is finite) keeps its material
-    /// on the left of
-    /// a loop exactly when the loop runs counter-clockwise at an even depth
-    /// of nesting among the face's loops and clockwise at an odd one: the
-    /// outer boundary round, each hole the other way. The model's loops are
-    /// turned to that where they run the other way (the apex cone's rim is
-    /// drawn against the material-left rule, `face_domain`, and so is the
-    /// cap that shares it). A loop's depth is read at the middle of its
+    /// A face bounded in its chart (a plane's, a cylinder's and a cone's: the
+    /// chart is one-to-one onto the plane and the face is finite) keeps its
+    /// material on the left of a loop exactly when the loop runs
+    /// counter-clockwise at an even depth of nesting among the face's loops
+    /// and clockwise at an odd one: the outer boundary round, each hole the
+    /// other way. The model's loops are turned to that where they run the
+    /// other way: the chart is seen from the face's outward side, while the
+    /// kernel's own operations draw a loop round the surface's normal, so a
+    /// bore's runs against it (the apex cone's rim, and the cap that shares
+    /// it, do too). A loop's depth is read at the middle of its
     /// polygon's first side, which no other loop of a valid face passes
     /// through.
     fn orient_bounded_loops(&mut self, f: usize) {
@@ -2101,6 +2145,15 @@ impl<'m> Work<'m> {
         self.pool.points()
     }
 
+    /// The refusal of face `f`, whose graph could not be traced.
+    fn unsplit(&self, f: usize, e: arrange::ArrangeError) -> GeneralBooleanError {
+        GeneralBooleanError::Split {
+            solid: self.solids[self.faces[f].side],
+            face: self.faces[f].id,
+            what: e.what(),
+        }
+    }
+
     /// Stage 5: face `f`'s regions, and which is its chart's unbounded one.
     pub(crate) fn regions(&self, f: usize) -> Result<(Vec<Region>, Option<usize>)> {
         let cuts: Vec<Half> = self.cuts[f]
@@ -2124,7 +2177,7 @@ impl<'m> Work<'m> {
             cuts,
             self.faces[f].unbounded,
         )
-        .map_err(|e| GeneralBooleanError::Arrangement(e.what()))
+        .map_err(|e| self.unsplit(f, e))
     }
 
     /// Stage 5 on a torus face, traced in its annulus chart
@@ -2237,7 +2290,7 @@ impl<'m> Work<'m> {
             });
         }
         let (regions, open) = arrange::split_on(&geo, boundary, lifted_cuts, false)
-            .map_err(|e| GeneralBooleanError::Arrangement(e.what()))?;
+            .map_err(|e| self.unsplit(f, e))?;
         let own = |v: usize| if v >= big { v - big } else { v };
         Ok((
             regions
@@ -2482,6 +2535,12 @@ impl<'m> Work<'m> {
                     reversed: face.dom.reversed,
                     inside,
                     unbounded,
+                    parts: vec![Part {
+                        from: (face.side, face.id),
+                        cut: !self.cuts[f].is_empty(),
+                        centre: loop_centre(region, |v| self.point(v)),
+                        area: 0.0,
+                    }],
                 };
                 if flip {
                     out.flip();

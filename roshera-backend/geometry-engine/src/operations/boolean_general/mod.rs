@@ -146,7 +146,7 @@ pub fn boolean(
     let mut refusal: Option<GeneralBooleanError> = None;
     let out = crate::operations::lifecycle::with_rollback(model, |model| {
         lap("snapshot for rollback", &mut t);
-        let (sewn, measure, contact) = match sewn(model, a, b, op, &options) {
+        let (sewn, measure, contact, parts) = match sewn(model, a, b, op, &options) {
             Ok(s) => s,
             Err(e) => {
                 refusal = Some(e);
@@ -158,7 +158,8 @@ pub fn boolean(
             }
         };
         t = std::time::Instant::now();
-        let id = write::write_solid(model, &sewn)?;
+        let (id, faces) = write::write_solid(model, &sewn)?;
+        write::name(model, a, b, op, &faces, &parts);
         lap("write", &mut t);
         // After `finish`, on the final model (operands retired, orphans
         // pruned): `finish` records the operation, which dirties the
@@ -210,7 +211,15 @@ fn sewn(
     b: SolidId,
     op: BooleanOp,
     options: &BooleanOptions,
-) -> Result<(sew::Sewn, sew::SewnMeasure, check::Contact), GeneralBooleanError> {
+) -> Result<
+    (
+        sew::Sewn,
+        sew::SewnMeasure,
+        check::Contact,
+        Vec<Vec<planar::Part>>,
+    ),
+    GeneralBooleanError,
+> {
     let mut t = std::time::Instant::now();
     snap::snap_near_coincident(model, a, b)?;
     lap("snap", &mut t);
@@ -237,9 +246,9 @@ fn sewn(
         taken: work.taken_as_contact().to_vec(),
     };
     lap("read witnesses", &mut t);
-    let (sewn, measure) = sew::sew(selected)?;
+    let (sewn, measure, parts) = sew::sew(selected)?;
     lap("sew", &mut t);
-    Ok((sewn, measure, contact))
+    Ok((sewn, measure, contact, parts))
 }
 
 /// The P3c arrangement as its tests reach it.
@@ -401,7 +410,7 @@ pub mod probe_write {
 
     /// `sewn` written into `model` as one new solid.
     pub fn write(model: &mut BRepModel, sewn: &Sewn) -> OperationResult<SolidId> {
-        super::write::write_solid(model, sewn)
+        super::write::write_solid(model, sewn).map(|w| w.0)
     }
 
     /// `op` of `a` and `b` written into `model` as one new solid, with no
@@ -414,8 +423,9 @@ pub mod probe_write {
         b: SolidId,
         op: BooleanOp,
     ) -> Result<SolidId, GeneralBooleanError> {
-        let (sewn, _, _) = super::sewn(model, a, b, op, &BooleanOptions::default())?;
+        let (sewn, _, _, _) = super::sewn(model, a, b, op, &BooleanOptions::default())?;
         super::write::write_solid(model, &sewn)
+            .map(|w| w.0)
             .map_err(|e| GeneralBooleanError::Operation(e.to_string()))
     }
 }
