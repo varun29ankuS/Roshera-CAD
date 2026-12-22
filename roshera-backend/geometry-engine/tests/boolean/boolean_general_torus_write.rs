@@ -36,6 +36,7 @@ use geometry_engine::primitives::boundary_mass_properties::{
 use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
 use geometry_engine::primitives::surface::Torus;
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+use geometry_engine::primitives::torus_primitive::{TorusParameters, TorusPrimitive};
 
 const BIG: f64 = 6.0;
 const SMALL: f64 = 2.0;
@@ -85,6 +86,57 @@ fn solid(g: GeometryId) -> u32 {
         GeometryId::Solid(id) => id,
         other => panic!("expected a solid, got {other:?}"),
     }
+}
+
+/// The torus of radii `big` and `small` about `r`'s own centre and axis, put
+/// under `r`'s face.
+fn reshaped(m: &mut BRepModel, r: &Ring, big: f64, small: f64) -> Torus {
+    let t = Torus::new(r.o, r.z, big, small).unwrap();
+    let surface = m.surfaces.add(Box::new(t.clone()));
+    m.faces.get_mut(r.face).unwrap().surface_id = surface;
+    t
+}
+
+/// A dome: the disc of radius `big` at `z = small`, rounded down to the disc
+/// of radius `big + small` at `z = 0` by the quarter `v ∈ [0, π/2]` of the
+/// torus. The round never comes nearer the axis than `big`, whatever the
+/// torus does beyond it.
+fn dome(m: &mut BRepModel, t: &Torus, from: u32) -> u32 {
+    let (big, small, z) = (t.major_radius, t.minor_radius, t.axis);
+    let (x, y) = (t.ref_dir, z.cross(&t.ref_dir));
+    let top = t.center + z * small;
+    let mut plan = Plan::default();
+    let a = plan.vertex(t.center + x * (big + small));
+    let b = plan.vertex(top + x * big);
+    let ring = |centre, radius| PieceCurve::Circle {
+        centre,
+        normal: z,
+        radius,
+    };
+    let lo = plan.edge(a, a, ring(t.center, big + small));
+    let hi = plan.edge(b, b, ring(top, big));
+    let seam = plan.edge(
+        a,
+        b,
+        PieceCurve::Circle {
+            centre: t.center + x * big,
+            normal: x.cross(&z),
+            radius: small,
+        },
+    );
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2 * small;
+    let inside = t.center + y * (big + diagonal) + z * diagonal;
+    plan.faces.push(SewnFace {
+        surface: FaceSurface::Copy {
+            from,
+            flipped: false,
+        },
+        loops: vec![vec![(lo, true), (seam, true), (hi, false), (seam, false)]],
+        inside: Some(inside),
+    });
+    plan.plane_face(top, z, vec![vec![(hi, true)]]);
+    plan.plane_face(t.center, -z, vec![vec![(lo, false)]]);
+    write(m, &plan.sewn()).unwrap()
 }
 
 /// The poses: unrotated (as the suite places operands) and turned.
@@ -426,4 +478,56 @@ fn a_band_without_a_seam_is_refused_by_the_exact_integral_not_measured() {
             ),
         }
     }
+}
+
+/// A round whose radius equals its ring's radius (13 of the 81 CADGenBench
+/// parts hold one) or exceeds it lies on a torus that meets its own axis, far
+/// from the round itself. The measure is exact there as on any torus: it was
+/// refused for the whole surface, so every cut of such a part was refused.
+#[test]
+fn a_round_on_a_torus_that_meets_its_axis_measures_exactly() {
+    for (kind, big, small) in [
+        ("ring", 8.0, 2.0),
+        ("horn", 5.0, 5.0),
+        ("spindle", 2.0, 5.0),
+    ] {
+        for (pose, at) in poses() {
+            let mut m = BRepModel::new();
+            let r = ring(&mut m, at);
+            let t = reshaped(&mut m, &r, big, small);
+            let id = dome(&mut m, &t, r.face);
+            let volume = PI
+                * (big * big * small
+                    + 0.5 * PI * big * small * small
+                    + 2.0 / 3.0 * small * small * small);
+            let area = 2.0 * PI * (0.5 * PI * big * small + small * small)
+                + PI * (big + small) * (big + small)
+                + PI * big * big;
+            assert_exact_solid(&format!("a {kind} dome, {pose}"), &mut m, id, volume, area);
+        }
+    }
+}
+
+/// A whole torus wider than its ring passes through itself, and its seam
+/// across the tube runs through the axis: refused, never measured. The builder
+/// refuses to make one; a file can still hold one, so it is made here past
+/// that check.
+#[test]
+fn a_whole_torus_that_crosses_itself_is_not_measured() {
+    assert!(TorusParameters::new(Point3::ORIGIN, Vector3::Z, SMALL, BIG).is_err());
+    let mut m = BRepModel::new();
+    let crossing = TorusParameters {
+        center: Point3::ORIGIN,
+        axis: Vector3::Z,
+        major_radius: SMALL,
+        minor_radius: BIG,
+        major_angle_range: None,
+        minor_angle_range: None,
+    };
+    let id = TorusPrimitive::create(&crossing, &mut m).expect("built past the check");
+    let got = integrate_solid_exact_boundary(id, &m, 1.0);
+    assert!(
+        matches!(got, Err(BoundaryRefusal::SingularBoundary)),
+        "a whole spindle torus: {got:?}"
+    );
 }

@@ -94,7 +94,7 @@
 //!
 //! # Scope
 //!
-//! Planes, cylinders, cones and spheres, trimmed or not; and a ring torus,
+//! Planes, cylinders, cones and spheres, trimmed or not; and a torus,
 //! whole or trimmed by loops that each bound a disc on it (see
 //! `FacePrep::integrate_torus`). Every other surface type, and a torus face
 //! with a loop that winds round the torus, REFUSE the whole solid with a typed
@@ -831,10 +831,8 @@ impl<'a> FacePrep<'a> {
                     .downcast_ref::<Torus>()
                     .ok_or(BoundaryRefusal::UnsupportedSurface("Torus"))?;
                 if !(unit(&t.axis) && unit(&t.ref_dir) && t.axis.dot(&t.ref_dir).abs() < 1e-9)
-                    || !(t.minor_radius > 0.0 && t.major_radius > t.minor_radius)
+                    || !(t.minor_radius > 0.0 && t.major_radius > 0.0)
                 {
-                    // A horn or spindle torus passes through its own axis,
-                    // where `u` is undefined on the surface itself.
                     return Err(BoundaryRefusal::NonOrthonormalFrame("Torus"));
                 }
                 Ok(Param::Torus {
@@ -1377,7 +1375,7 @@ impl<'a> FacePrep<'a> {
         })
     }
 
-    /// A face on a ring torus. Both parameters are periodic, so a face is read
+    /// A face on a torus. Both parameters are periodic, so a face is read
     /// from what its loops are on the torus:
     ///
     /// * A SEAM is an edge the face traverses twice, once each way. A loop of
@@ -1411,6 +1409,16 @@ impl<'a> FacePrep<'a> {
     /// the torus (a band written without a seam: nothing closes it), a seamed
     /// loop whose lift does not close, a seamed loop that is not the outer
     /// one, or seams that do not cut the whole torus open are refused, typed.
+    ///
+    /// A torus as wide as its ring (horn) or wider (spindle) meets its own
+    /// axis at one or two points, where `u` is undefined. A boundary sample
+    /// there is refused. Everywhere else `R + r cos v > 0` holds along the
+    /// boundary, since `v` is read from the distance to the axis and the
+    /// sample is checked to lie at the point that `v` names; `v` then stays on
+    /// one side of the crossing, so it holds over every disc and seamed band
+    /// too, and the integrals are a ring torus's. A whole horn torus only
+    /// touches itself, at a point of no area; a whole spindle torus crosses
+    /// itself and is refused.
     fn integrate_torus(
         &self,
         param: &Param,
@@ -1419,6 +1427,16 @@ impl<'a> FacePrep<'a> {
         rel: f64,
         check_size: f64,
     ) -> Result<FaceOut, BoundaryRefusal> {
+        let Param::Torus {
+            c: centre,
+            a: axis,
+            big,
+            r: tube,
+            ..
+        } = *param
+        else {
+            return Err(BoundaryRefusal::UnsupportedSurface("Torus"));
+        };
         let dev_tol = CURVE_ON_SURFACE_REL_TOL * check_size;
         let n = self.segments.len();
         if n == 0 {
@@ -1485,6 +1503,9 @@ impl<'a> FacePrep<'a> {
                 let (u, v) = param.invert(p);
                 let (r, ru, rv) = param.eval(u, v);
                 deviation = deviation.max(p.distance(&r));
+                if (*p - centre).cross(&axis).magnitude() <= MIN_POLE_CLEARANCE * tube {
+                    return Err(BoundaryRefusal::SingularBoundary);
+                }
                 if i % 8 == 0 {
                     // The boundary must lie on the KERNEL's torus too.
                     let (uk, vk) = self
@@ -1602,6 +1623,11 @@ impl<'a> FacePrep<'a> {
                 ))
             }
         };
+        if whole && tube > big {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "a whole torus that passes through itself",
+            ));
+        }
         if !whole && loop_trims[0] == 0 {
             return Err(BoundaryRefusal::InconsistentDomain(
                 "a torus face whose outer loop bounds nothing",

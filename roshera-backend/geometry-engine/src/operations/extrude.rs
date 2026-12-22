@@ -595,7 +595,19 @@ pub fn extrude_face(
                 )?,
                 "unified",
             ),
-            (None, _) => (
+            // The fresh path builds straight walls only. It used to take these
+            // options, build a straight prism and record it as drafted.
+            (None, true) => {
+                return Err(OperationError::InvalidInput {
+                    parameter: "draft_angle, twist_angle, end_scale".into(),
+                    expected: "0, 0 and 1 for a profile extruded into a new body".into(),
+                    received: format!(
+                        "{}, {} and {}",
+                        options.draft_angle, options.twist_angle, options.end_scale
+                    ),
+                })
+            }
+            (None, false) => (
                 create_fresh_extrusion(
                     model,
                     &face,
@@ -1726,7 +1738,26 @@ fn create_straight_edge(
     Ok(edge_id)
 }
 
-/// Create a ruled surface between two edges
+/// The ends of a curve that is one straight segment: a `Line`, or the piece of
+/// a `Polyline` one of its edges runs over.
+fn straight_ends(curve: &dyn Curve) -> Option<(Point3, Point3)> {
+    use crate::primitives::curve::{Line, Polyline};
+    let any = curve.as_any();
+    let straight_polyline = any
+        .downcast_ref::<Polyline>()
+        .is_some_and(|p| p.is_linear(crate::math::Tolerance::default()));
+    if !any.is::<Line>() && !straight_polyline {
+        return None;
+    }
+    let range = curve.parameter_range();
+    Some((
+        curve.point_at(range.start).ok()?,
+        curve.point_at(range.end).ok()?,
+    ))
+}
+
+/// The surface between two edges: a cylinder or a plane where that is what it
+/// is, else a ruled surface.
 fn create_ruled_surface(
     model: &mut BRepModel,
     bottom_edge: EdgeId,
@@ -1841,34 +1872,24 @@ fn create_ruled_surface(
                 top_edge, top_range.start, top_range.end, e
             ))
         })?;
-    // A STRAIGHT wall — both rails are `Line`s (a box/prism side, or one
-    // segment of a polyline-extruded profile) — is geometrically a PLANE.
-    // Emit an analytic `Plane` (matching create_box_3d's walls) instead of a
-    // generic `RuledSurface`: the boolean's split + coincident-face handling is
-    // exact on Planes, whereas a flat `RuledSurface` routes through the generic-
-    // face path and MIS-SPLITS (a malformed multi-edge wall) — the defect that
-    // makes two sketch-extruded boxes union non-manifold. Curved rails
-    // (Arc/NURBS) keep the `RuledSurface`. (B fix 2026-06-27; gate:
-    // api-server sketch::mcp_sketch_extrude_lbracket_union_repro.)
+    // An edge over part of an arc: its wall is the cylinder's own strip.
+    if let Some(cyl) = try_build_cylinder_from_arcs(&*bottom_curve, &*top_curve) {
+        return Ok(Box::new(cyl));
+    }
+    // A STRAIGHT wall — both rails straight (a box/prism side, or one segment
+    // of a polyline-extruded profile), all four corners on one plane — IS a
+    // plane, and is stored as one: a flat `RuledSurface` has no exact split or
+    // coincident-face handling (two sketch-extruded boxes joined non-manifold),
+    // and the general boolean takes no `RuledSurface`. Corners off one plane
+    // (a twisted wall) are ruled.
+    if let (Some((b0, b1)), Some((t0, t1))) =
+        (straight_ends(&*bottom_curve), straight_ends(&*top_curve))
     {
-        use crate::primitives::curve::Line;
         use crate::primitives::surface::Plane;
-        if bottom_curve.as_any().downcast_ref::<Line>().is_some()
-            && top_curve.as_any().downcast_ref::<Line>().is_some()
-        {
-            let bp = bottom_curve.parameter_range();
-            let tp = top_curve.parameter_range();
-            if let (Ok(s_b), Ok(e_b), Ok(s_t)) = (
-                bottom_curve.point_at(bp.start),
-                bottom_curve.point_at(bp.end),
-                top_curve.point_at(tp.start),
-            ) {
-                let along = e_b - s_b; // bottom-rail direction
-                let up = s_t - s_b; // extrusion direction
-                if let Ok(normal) = along.cross(&up).normalize() {
-                    if let Ok(plane) = Plane::from_point_normal(s_b, normal) {
-                        return Ok(Box::new(plane));
-                    }
+        if let Ok(normal) = (b1 - b0).cross(&(t0 - b0)).normalize() {
+            if (t1 - b0).dot(&normal).abs() <= crate::math::Tolerance::default().distance() {
+                if let Ok(plane) = Plane::from_point_normal(b0, normal) {
+                    return Ok(Box::new(plane));
                 }
             }
         }

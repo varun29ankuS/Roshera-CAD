@@ -7505,21 +7505,25 @@ fn tessellate_blend_torus_conforming(
     // Map each cached ring to its torus v-parameter so interior rows can be
     // sampled BETWEEN them. `closest_point` returns the signed v the blend
     // window uses (`v_straddles_seam`). Average over a few ring points for
-    // robustness against per-sample noise.
+    // robustness against per-sample noise. `v` is an angle: on a ring at
+    // v = 0 some samples read 0 and others 2*pi, so what is averaged is each
+    // sample's turn from the first, not the readings themselves.
     let v_of_ring = |ring: &[Point3]| -> f64 {
-        let mut acc = 0.0;
-        let mut n = 0.0;
-        for &p in ring.iter().take(8) {
-            if let Ok((_, v)) = surface.closest_point(&p, Tolerance::default()) {
-                acc += v;
-                n += 1.0;
-            }
-        }
-        if n > 0.0 {
-            acc / n
-        } else {
-            0.0
-        }
+        let pi = std::f64::consts::PI;
+        let vs: Vec<f64> = ring
+            .iter()
+            .take(8)
+            .filter_map(|p| surface.closest_point(p, Tolerance::default()).ok())
+            .map(|(_, v)| v)
+            .collect();
+        let Some(&first) = vs.first() else {
+            return 0.0;
+        };
+        let turn: f64 = vs
+            .iter()
+            .map(|v| (v - first + pi).rem_euclid(2.0 * pi) - pi)
+            .sum();
+        first + turn / vs.len() as f64
     };
     let va = v_of_ring(&ring_a);
     let vb = v_of_ring(&ring_b);

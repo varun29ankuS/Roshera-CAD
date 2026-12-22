@@ -302,6 +302,81 @@ fn count_mesh_non_manifold_edges(mesh: &geometry_engine::tessellation::TriangleM
 }
 
 // ---------------------------------------------------------------------
+// Phase 0 — a straight side is a plane
+// ---------------------------------------------------------------------
+
+/// Whichever way a profile's straight sides are drawn, one line each or one
+/// polyline shared by all of them, each wall is stored as the plane it is. A
+/// flat ruled surface has no exact boolean, so the shared-polyline prism was
+/// refused by the general boolean and cut by sampling in the old one.
+#[test]
+fn every_straight_side_is_a_plane_however_it_is_drawn() {
+    type Build = fn(&mut BRepModel, &[Point3]) -> Vec<EdgeId>;
+    let ways: [(&str, Build); 2] = [
+        ("shared polyline", build_polyline_loop_edges),
+        ("a line each", build_per_edge_line_loop_edges),
+    ];
+    // Seven sides: `i/7` is not a binary fraction, so an edge's ends come
+    // back a rounding off its polyline's corners.
+    for (shape, corners) in [
+        ("heptagon", regular_ngon(7, 3.0)),
+        ("L", lshape()),
+        ("star", star_8()),
+    ] {
+        for (way, build) in ways {
+            let mut model = BRepModel::new();
+            let edges = build(&mut model, &corners);
+            let id = extrude_profile(&mut model, edges, standard_extrude_opts(2.0))
+                .expect("the prism extrudes");
+            let shell = model.solids.get(id).expect("solid").outer_shell;
+            let faces = model.shells.get(shell).expect("shell").faces.clone();
+            assert_eq!(faces.len(), corners.len() + 2, "{shape}, {way}");
+            for f in faces {
+                let surface = model.faces.get(f).expect("face").surface_id;
+                let surface = model.surfaces.get(surface).expect("surface");
+                assert_eq!(surface.type_name(), "Plane", "{shape}, {way}: face {f}");
+            }
+        }
+    }
+}
+
+/// A profile extruded into a new body has straight walls only. Draft, twist and
+/// taper were taken, dropped and recorded as if they had been built; they are
+/// refused, and the refusal leaves nothing behind.
+#[test]
+fn a_draft_twist_or_taper_that_is_not_built_is_refused() {
+    let straight = standard_extrude_opts(5.0);
+    let asked = [
+        ExtrudeOptions {
+            draft_angle: 0.1,
+            ..straight.clone()
+        },
+        ExtrudeOptions {
+            twist_angle: 0.4,
+            ..straight.clone()
+        },
+        ExtrudeOptions {
+            end_scale: 0.8,
+            ..straight
+        },
+    ];
+    for options in asked {
+        let mut model = BRepModel::new();
+        let edges = build_per_edge_line_loop_edges(&mut model, &regular_ngon(4, 3.0));
+        let what = format!("{options:?}");
+        let refusal = extrude_profile(&mut model, edges, options);
+        assert!(
+            matches!(
+                refusal,
+                Err(geometry_engine::operations::OperationError::InvalidInput { .. })
+            ),
+            "{what}: {refusal:?}"
+        );
+        assert_eq!(model.solids.iter().count(), 0, "{what}");
+    }
+}
+
+// ---------------------------------------------------------------------
 // Phase 1 — TERMINATE under watchdog
 // ---------------------------------------------------------------------
 
