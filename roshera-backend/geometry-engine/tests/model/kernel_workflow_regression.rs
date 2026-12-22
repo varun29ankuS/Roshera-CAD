@@ -954,23 +954,33 @@ fn mass_props_method_discriminates_analytical_vs_tessellated() {
         torus_mp.method
     );
 
-    // A torus trimmed by fitted intersection curves keeps the mesh estimate.
+    // A torus trimmed by fitted intersection curves, a little off it, too.
     let cut = torus_cut_by_a_slab(&mut model);
     let cut_mp = model
         .mass_properties_for(cut)
         .expect("torus ∩ slab mass props must resolve");
     assert!(
-        matches!(cut_mp.method, MassPropertiesMethod::Tessellated { .. }),
-        "a torus trimmed by fitted curves must use the tessellated path, got {:?}",
+        matches!(cut_mp.method, MassPropertiesMethod::Analytical),
+        "a torus trimmed by fitted curves must use the analytic path, got {:?}",
         cut_mp.method
+    );
+
+    // An edge too far from its faces to stand for their border: the mesh.
+    let (mut model, loose) = crate::mass_properties_gapped_edges::rod_with_a_loose_rim(0.02, true);
+    let loose_mp = model
+        .mass_properties_for(loose)
+        .expect("a loose rod's mass props must resolve");
+    assert!(
+        matches!(loose_mp.method, MassPropertiesMethod::Tessellated { .. }),
+        "a rod with a loose rim must use the tessellated path, got {:?}",
+        loose_mp.method
     );
 }
 
 /// Suite case torus-parallel-cuts-e9f7d26bdf6720d1, `a ∩ b`: a torus (R = 6,
 /// r = 2) on a turned frame cut by a 3 mm slab whose face is parallel to the
 /// torus axis. The result's trimmed torus face is bounded by the boolean's
-/// fitted intersection curves, which leave the torus by ~7.5e-6 mm, so the
-/// boundary integrator refuses it and the mesh estimate is served.
+/// fitted intersection curves, which leave the torus by ~7.5e-6 mm.
 fn torus_cut_by_a_slab(model: &mut BRepModel) -> SolidId {
     let v = |a: [f64; 3]| Vector3::new(a[0], a[1], a[2]);
     let frame = |o: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]| {

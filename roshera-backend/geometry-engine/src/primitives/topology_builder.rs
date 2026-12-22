@@ -5389,8 +5389,14 @@ impl BRepModel {
         )
         .ok()?;
 
-        let chord =
-            crate::tessellation::TessellationParams::mass_properties(solid, self).chord_tolerance;
+        // The chord the mesh was made to, not the one asked for: the mesher
+        // floors it to the part's size.
+        let chord = crate::tessellation::effective_params(
+            solid,
+            self,
+            &crate::tessellation::TessellationParams::mass_properties(solid, self),
+        )
+        .chord_tolerance;
         let disagrees = boundary_disagrees_with_mesh(
             &props,
             mesh,
@@ -10662,7 +10668,8 @@ mod oriented_certificate_gate {
 /// overlap by a hair, 0.25 mm³ under 22 mm², reads 1% low). A plane meshes
 /// exactly, so only the curved area `curved_area` widens the band. An
 /// orientation slip moves the volume by a whole region's volume, far past
-/// both.
+/// both; and one that turns a region of a face round leaves the boundary
+/// open, which the integral refuses by itself.
 pub(crate) fn boundary_disagrees_with_mesh(
     exact: &crate::primitives::solid::SolidMassProperties,
     mesh: &crate::primitives::solid::SolidMassProperties,

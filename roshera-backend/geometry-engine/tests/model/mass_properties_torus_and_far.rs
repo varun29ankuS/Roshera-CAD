@@ -244,14 +244,12 @@ const PARALLEL_CUT_SLAB: Frame = Frame {
 /// disc bounded by four intersection curves) and a plane face. The suite's
 /// value is 11.444411571 mm³; the mesh serves 11.4257.
 ///
-/// The torus face is now integrated, but its trim curves are the boolean's
-/// FITTED intersection curves, which leave the torus by about 7.5e-6 mm,
-/// far outside the 1e-9-of-size band an exact boundary needs. That is a
-/// boolean-side defect: the integrator refuses with the typed
-/// `CurveOffSurface` (before, it refused the surface itself) and the solid
-/// keeps the honestly labelled mesh estimate, never a number called exact.
+/// The torus face's trim curves are the old boolean's FITTED intersection
+/// curves, which leave the torus by about 7.5e-6 mm. The strips between them
+/// and the torus close the body, so its volume is known to about the square
+/// of that, and is served as the boundary's own.
 #[test]
-fn torus_cut_parallel_to_its_axis_is_refused_on_its_fitted_curves() {
+fn torus_cut_parallel_to_its_axis_is_exact_on_its_fitted_curves() {
     let mut m = BRepModel::new();
     let a = build(&mut m, &Prim::Torus(6.0, 2.0), &PARALLEL_CUT_TORUS);
     let b = build(&mut m, &Prim::Box([20.0, 20.0, 3.0]), &PARALLEL_CUT_SLAB);
@@ -263,30 +261,15 @@ fn torus_cut_parallel_to_its_axis_is_refused_on_its_fitted_curves() {
         BooleanOptions::default(),
     )
     .expect("torus ∩ slab");
-    match integrate_solid_exact_boundary(cut, &m, DENSITY) {
-        Err(BoundaryRefusal::CurveOffSurface {
-            deviation,
-            tolerance,
-        }) => assert!(
-            deviation > tolerance,
-            "deviation {deviation} within {tolerance}"
-        ),
-        other => panic!("torus ∩ slab: expected the fitted-curve refusal, got {other:?}"),
-    }
-    let r = measure(&mut m, cut, "torus ∩ slab");
+    let exact = integrate_solid_exact_boundary(cut, &m, DENSITY).expect("torus ∩ slab");
     assert!(
-        matches!(r.method, MassPropertiesMethod::Tessellated { .. })
-            && matches!(
-                r.provenance.volume,
-                Exactness::Approximate {
-                    method: MassPropMethod::MeshTonon,
-                    ..
-                }
-            ),
-        "torus ∩ slab: served {:?} / {:?}, not the labelled mesh estimate",
-        r.method,
-        r.provenance.volume
+        exact.max_curve_deviation > 1e-7,
+        "the fitted curves are off the torus by only {:e}",
+        exact.max_curve_deviation
     );
+    let r = measure(&mut m, cut, "torus ∩ slab");
+    assert_analytical("torus ∩ slab", &r);
+    assert!(rel(r.volume, 11.444_411_571) < 1e-9, "{}", r.volume);
 }
 
 /// A void is an inner shell whose faces point INTO the cavity (the kernel's

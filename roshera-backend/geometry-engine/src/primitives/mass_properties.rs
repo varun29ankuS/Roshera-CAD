@@ -57,6 +57,8 @@ pub struct FaceMoments {
     pub m2_diag: [f64; 3],
     /// ∫xy dV, ∫yz dV, ∫zx dV
     pub m2_prod: [f64; 3],
+    /// ∫n dA: zero over a closed boundary, whatever its shape.
+    pub flux: [f64; 3],
     /// Accumulated absolute error estimate from bounded trim cells.
     pub achieved_err: f64,
 }
@@ -70,6 +72,7 @@ impl std::ops::AddAssign for FaceMoments {
             self.m1[i] += o.m1[i];
             self.m2_diag[i] += o.m2_diag[i];
             self.m2_prod[i] += o.m2_prod[i];
+            self.flux[i] += o.flux[i];
         }
     }
 }
@@ -82,6 +85,7 @@ impl FaceMoments {
             self.m1[i] *= s;
             self.m2_diag[i] *= s;
             self.m2_prod[i] *= s;
+            self.flux[i] *= s;
         }
         self
     }
@@ -101,6 +105,9 @@ pub(crate) fn accumulate_node(
     out.area += w * cross.magnitude(); // area uses the magnitude, no sign
     let (x, y, z) = (r.x, r.y, r.z);
     let (nx, ny, nz) = (sign * cross.x, sign * cross.y, sign * cross.z);
+    for (f, n) in out.flux.iter_mut().zip([nx, ny, nz]) {
+        *f += w * n;
+    }
     // Volume (symmetric form): ⅓(x·nx + y·ny + z·nz)
     out.volume += w * (x * nx + y * ny + z * nz) / 3.0;
     // First moments: ∫x dV = ½ x² nx, etc.
@@ -593,6 +600,7 @@ pub fn assemble(m: FaceMoments, density: f64) -> SolidMassProperties {
         method: MassPropertiesMethod::Analytical,
         provenance: MassPropertiesProvenance {
             volume: est,
+            surface_area: est,
             center_of_mass: est,
             inertia: est,
         },

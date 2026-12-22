@@ -374,6 +374,42 @@ impl<'a> CurveView<'a> {
         })
     }
 
+    /// How far rounding may put the derivative at `u`, as a fraction of its
+    /// own size. The derivative's control points are differences of the
+    /// curve's over spans of the knots, each carrying the rounding of the
+    /// points themselves: on a short span far from the origin that is many
+    /// times `ε`. The parameter is rounded too, by `ε·|u|`, which counts where
+    /// the derivative changes fast along a short span.
+    ///
+    /// Where the curve all but stands still the fraction is of a thousandth of
+    /// its usual speed on the span: a rule over a stretch that starts at such
+    /// a point is not let off its work for that one point. At most
+    /// [`Self::WORST_NOISE`].
+    pub fn derivative_noise(&self, u: f64) -> f64 {
+        let d = self.degree;
+        let span = find_span(self.knots, d, self.points.len(), u);
+        let (mut off, mut usual) = (0.0_f64, 0.0_f64);
+        for i in span - d..span {
+            let over = self.knots[i + d + 1] - self.knots[i + 1];
+            if over > 0.0 {
+                let (a, b) = (self.points[i], self.points[i + 1]);
+                off = off.max(d as f64 * a.magnitude().max(b.magnitude()) / over);
+                usual = usual.max(d as f64 * a.distance(&b) / over);
+            }
+        }
+        let jet = self.jet(u, 2);
+        let speed = jet.d[0].magnitude().max(1e-3 * usual);
+        off += u.abs() * jet.d[1].magnitude();
+        if off * f64::EPSILON < Self::WORST_NOISE * speed {
+            f64::EPSILON * (1.0 + off / speed)
+        } else {
+            Self::WORST_NOISE
+        }
+    }
+
+    /// The most [`Self::derivative_noise`] answers.
+    pub const WORST_NOISE: f64 = 1e-5;
+
     /// The spans the curve has a piece on, in order.
     pub(crate) fn spans(&self) -> impl Iterator<Item = usize> + '_ {
         (self.degree..self.points.len()).filter(|&i| self.knots[i] < self.knots[i + 1])
@@ -1094,6 +1130,48 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Carried far from the origin a curve's derivative is the same but for
+    /// rounding: what rounding does to it is within what is said, and what is
+    /// said is not a thousand times too much.
+    #[test]
+    fn rounding_moves_a_derivative_by_no_more_than_is_said() {
+        let away = Vector3::new(3.0e4, -7.0e4, 5.0e4);
+        for s in splines().iter().filter(|s| s.d < 10) {
+            // One span a ten-thousandth of the others.
+            let mut near = Spline {
+                d: s.d,
+                p: s.p.clone(),
+                w: s.w.clone(),
+                k: s.k.clone(),
+            };
+            let first = near.view().spans().next().unwrap();
+            let shut = 0.9999 * (near.k[first + 1] - near.k[first]);
+            near.k[first + 1..].iter_mut().for_each(|k| *k -= shut);
+            let far = Spline {
+                p: near.p.iter().map(|p| *p + away).collect(),
+                w: near.w.clone(),
+                k: near.k.clone(),
+                d: near.d,
+            };
+            let (a, b) = (near.view(), far.view());
+            let (mut seen, mut said) = (0.0_f64, 0.0_f64);
+            for span in a.spans() {
+                for i in 1..40 {
+                    let u = near.k[span] + (near.k[span + 1] - near.k[span]) * i as f64 / 40.0;
+                    let (d, e) = (a.jet(u, 1).d[0], b.jet(u, 1).d[0]);
+                    let (off, noise) = ((d - e).magnitude() / d.magnitude(), b.derivative_noise(u));
+                    assert!(
+                        off <= 8.0 * noise || noise == CurveView::WORST_NOISE,
+                        "degree {} at {u}: {off:e}, said {noise:e}",
+                        s.d
+                    );
+                    (seen, said) = (seen.max(off), said.max(noise));
+                }
+            }
+            assert!(said < 1e3 * seen, "degree {}: {said:e} for {seen:e}", s.d);
         }
     }
 

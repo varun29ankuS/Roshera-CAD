@@ -250,6 +250,9 @@ pub enum Exactness {
 pub struct MassPropertiesProvenance {
     /// Provenance of `volume` (and, transitively, `mass = volume × density`).
     pub volume: Exactness,
+    /// Provenance of `surface_area`: where edges stand off their faces the
+    /// area is known far less closely than the volume.
+    pub surface_area: Exactness,
     /// Provenance of `center_of_mass`.
     pub center_of_mass: Exactness,
     /// Provenance of `inertia_tensor` / `principal_moments` /
@@ -267,6 +270,7 @@ impl MassPropertiesProvenance {
         };
         Self {
             volume: e,
+            surface_area: e,
             center_of_mass: e,
             inertia: e,
         }
@@ -277,6 +281,7 @@ impl MassPropertiesProvenance {
     pub fn all_exact() -> Self {
         Self {
             volume: Exactness::Exact,
+            surface_area: Exactness::Exact,
             center_of_mass: Exactness::Exact,
             inertia: Exactness::Exact,
         }
@@ -1423,6 +1428,10 @@ impl Solid {
                 // has no meaningful tight ceiling.
                 provenance: MassPropertiesProvenance {
                     volume: Exactness::Approximate {
+                        method: MassPropMethod::AnalyticQuadrature,
+                        rel_error_bound: 1.0,
+                    },
+                    surface_area: Exactness::Approximate {
                         method: MassPropMethod::AnalyticQuadrature,
                         rel_error_bound: 1.0,
                     },

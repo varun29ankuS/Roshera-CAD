@@ -45,6 +45,7 @@ mod kernel_workflow_regression;
 mod mass_inertia_gate;
 mod mass_properties_exact;
 mod mass_properties_exact_boundary;
+mod mass_properties_gapped_edges;
 mod mass_properties_honesty;
 mod mass_properties_inertia_invariants;
 mod mass_properties_mesh_budget;

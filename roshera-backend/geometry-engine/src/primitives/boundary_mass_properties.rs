@@ -77,10 +77,10 @@
 //! `+∫_0^{2π} H(u, π) du`. Which sphere region a face is cannot be read from
 //! its loops at all — one loop bounds two caps — so the integrator takes the
 //! kernel's recorded interior point of the face (`cap_apex_hint`, the point
-//! the tessellator also builds the face from) and puts the top pole THERE.
+//! the tessellator also builds the face from), or finds one on the side of a
+//! shared edge where the face beside it is not, and puts the top pole THERE.
 //! The face then holds the top pole by construction; no boundary point may
-//! come near either pole. A face with loops but no recorded interior point is
-//! refused. Where one of its loops winds round the poles, the face holds the
+//! come near either pole. A face with loops but no such point is refused. Where one of its loops winds round the poles, the face holds the
 //! top pole only, and its inner integral starts THERE instead (`v_ref = π`,
 //! no closing line): the same integral, without the whole sphere's terms a
 //! small cap would otherwise be the difference of.
@@ -106,10 +106,11 @@
 //! is the convention the tessellator and the mesh pass use; negating an inner
 //! shell on top of it added every void instead of removing it.
 
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use crate::math::{Point3, Vector3};
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{Curve, Line};
 use crate::primitives::face::Face;
 use crate::primitives::mass_properties::{accumulate_node, assemble, FaceMoments};
 use crate::primitives::solid::{
@@ -134,8 +135,8 @@ pub enum BoundaryRefusal {
     /// A face with no boundary edges on a surface that has no closed form for
     /// its whole domain (only a whole sphere does).
     EdgelessFace(&'static str),
-    /// A boundary curve leaves its face's surface by more than the tolerance,
-    /// so the trimmed domain is not known exactly.
+    /// A boundary curve leaves its face's surface by more than the tolerance:
+    /// too far for the strip between them to stand for the face's edge.
     CurveOffSurface { deviation: f64, tolerance: f64 },
     /// A curve's derivative does not reproduce the change of its own sampled
     /// surface parameters (a mis-scaled or inconsistent curve).
@@ -152,6 +153,9 @@ pub enum BoundaryRefusal {
     /// The face's loops contradict the kernel's orientation convention or
     /// describe no valid domain (e.g. a cylinder face that winds once).
     InconsistentDomain(&'static str),
+    /// The faces do not close: their outward normals over the whole boundary
+    /// add up to `open` of its area, not to nothing.
+    OpenBoundary { open: f64 },
     /// The solid encloses no positive volume.
     EmptySolid,
     /// A trim loop on a torus face winds round the torus (`u_turns` times
@@ -213,14 +217,15 @@ const WG: [f64; 4] = [
     0.417_959_183_673_469_4,
 ];
 
-/// Values carried along an edge: the eleven moment integrals, then
-/// `∫u' ds`, `∫v' ds` and the arc length.
-const N: usize = 14;
+/// Values carried along an edge: the eleven moment integrals, the three of
+/// `∫n dA`, then `∫u' ds`, `∫v' ds` and the arc length.
+const N: usize = 17;
 const C_AREA: usize = 0;
 const C_VOL: usize = 1;
-const C_DU: usize = 11;
-const C_DV: usize = 12;
-const C_LEN: usize = 13;
+const C_FLUX: usize = 11;
+const C_DU: usize = 14;
+const C_DV: usize = 15;
+const C_LEN: usize = 16;
 type Vals = [f64; N];
 
 /// Relative accuracy each edge integral is driven to, of the part's scale.
@@ -243,8 +248,14 @@ const MAX_INTERVALS: usize = 20_000;
 const INITIAL_PIECES: usize = 4;
 /// Samples per edge for the winding / parameter-change pre-pass.
 const PRE_SAMPLES: usize = 32;
-/// Largest admissible boundary-to-surface distance, of the part's size.
-const CURVE_ON_SURFACE_REL_TOL: f64 = 1e-9;
+/// How closely the closed form used must be the kernel's own surface, of the
+/// part's size; and the gap between two edges' ends too small to be joined.
+const SAME_SURFACE_REL_TOL: f64 = 1e-9;
+/// Largest admissible distance from an edge to its face, of the part's size.
+/// The edges of real STEP files stand up to 1.6e-4 of it off their faces.
+const EDGE_GAP_REL_TOL: f64 = 1e-3;
+/// Largest `|∫n dA|` over the whole boundary, of its area, for it to close.
+const CLOSURE_REL_TOL: f64 = 1e-6;
 /// Trapezoid nodes for a sphere's closing pole-line integral. The integrand
 /// is a trigonometric polynomial of degree < 8 in `u`, which the periodic
 /// trapezoid rule integrates exactly at this count.
@@ -390,6 +401,38 @@ impl Param {
         }
     }
 
+    /// [`Self::invert`] of a point `p` moving with velocity `d`: its
+    /// parameters and their rates. The rates are those of the inversion
+    /// itself, right for a point off the surface too.
+    fn invert_rate(&self, p: &Point3, d: &Vector3) -> ((f64, f64), (f64, f64)) {
+        let at = self.invert(p);
+        let (x, y, a, from) = match *self {
+            Param::Plane { o, .. } => {
+                // Linear: the parameters of `o + d` are the rates.
+                return (at, self.invert(&(o + *d)));
+            }
+            Param::Cylinder { o, x, y, a, .. } => (x, y, a, o),
+            Param::Cone { apex, x, y, a, .. } => (x, y, a, apex),
+            Param::Sphere { c, x, y, z, .. } => (x, y, z, c),
+            Param::Torus { c, x, y, a, .. } => (x, y, a, c),
+        };
+        let q = *p - from;
+        let (lx, ly, lz) = (q.dot(&x), q.dot(&y), q.dot(&a));
+        let (dx, dy, dz) = (d.dot(&x), d.dot(&y), d.dot(&a));
+        let rho = lx.hypot(ly);
+        let du = (lx * dy - ly * dx) / (rho * rho);
+        let drho = (lx * dx + ly * dy) / rho;
+        let dv = match *self {
+            Param::Sphere { .. } => (lz * drho - rho * dz) / (rho * rho + lz * lz),
+            Param::Torus { big, .. } => {
+                let h = rho - big;
+                (h * dz - lz * drho) / (h * h + lz * lz)
+            }
+            _ => dz,
+        };
+        (at, (du, dv))
+    }
+
     fn periodic(&self) -> bool {
         !matches!(self, Param::Plane { .. })
     }
@@ -405,12 +448,31 @@ impl Param {
     }
 }
 
+/// What a segment runs along.
+enum Along<'a> {
+    /// The edge's own curve.
+    Edge(&'a dyn Curve),
+    /// The chord between a vertex and the end of a curve that stops short of
+    /// it. Both faces at an edge take its chords, once each way, so what is
+    /// joined through them stays closed.
+    Join(Line),
+}
+
+impl Along<'_> {
+    fn curve(&self) -> &dyn Curve {
+        match self {
+            Along::Edge(c) => *c,
+            Along::Join(l) => l,
+        }
+    }
+}
+
 /// One boundary edge as traversed by its loop: the curve from `s0` to `s1`.
 struct Segment<'a> {
     /// The edge this segment traverses; a seam is an edge a face traverses
     /// twice, once each way.
     edge_id: u32,
-    curve: &'a dyn Curve,
+    curve: Along<'a>,
     s0: f64,
     s1: f64,
     loop_index: usize,
@@ -481,6 +543,21 @@ impl VLift {
     }
 }
 
+/// The even samples of a segment along `curve`.
+fn sampled(
+    curve: &dyn Curve,
+    s0: f64,
+    s1: f64,
+) -> Result<[Point3; PRE_SAMPLES + 1], BoundaryRefusal> {
+    let mut samples = [Point3::ZERO; PRE_SAMPLES + 1];
+    for (i, slot) in samples.iter_mut().enumerate() {
+        *slot = curve
+            .point_at(s0 + (s1 - s0) * (i as f64 / PRE_SAMPLES as f64))
+            .map_err(|_| BoundaryRefusal::CurveEvaluation)?;
+    }
+    Ok(samples)
+}
+
 /// Winding number of the closed polygon `track` (its last point joined back
 /// to its first) round the point `q`, in the parameter plane.
 fn winding_number(track: &[(f64, f64)], q: (f64, f64)) -> i64 {
@@ -528,6 +605,28 @@ struct FaceOut {
     vals: Vals,
     err: Vals,
     deviation: f64,
+    gaps: Gaps,
+    /// For each segment, +1 where the face lies on its left, seen from
+    /// outside the solid, as the segment is walked, and −1 on its right; 0
+    /// where the loop is too small to tell.
+    senses: Vec<f64>,
+}
+
+/// What a face's edges leave open by standing off it. An edge `g` off its
+/// face could as well have been drawn anywhere that near: over its length `l`
+/// that moves the area by `g·l`, and the volume, the strip between edge and
+/// face being part of the boundary, by a tube's `π g² l`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Gaps {
+    area: f64,
+    volume: f64,
+}
+
+impl Gaps {
+    fn add(&mut self, off: f64, length: f64) {
+        self.area += off * length;
+        self.volume += PI * off * off * length;
+    }
 }
 
 /// Mass properties of `solid_id` from its exact face boundaries, at unit
@@ -608,20 +707,58 @@ pub fn integrate_solid_exact_boundary(
     let mut total = [0.0; N];
     let mut total_err = [0.0; N];
     let mut deviation = 0.0_f64;
+    let mut gaps = Gaps::default();
     let mut curved_area = 0.0_f64;
-    for prep in &preps {
-        let out = prep.integrate(p0, size, rel, check_size)?;
-        if !matches!(prep.surface.surface_type(), SurfaceType::Plane) {
-            curved_area += out.vals[C_AREA].abs();
+    for prep in &mut preps {
+        gaps.area += prep.drop_short_joins(SAME_SURFACE_REL_TOL * check_size) * size;
+    }
+    // Which side of its loops a trimmed sphere's face lies on, where the
+    // kernel has not recorded it, is read from the faces beside it: those
+    // are integrated first.
+    let mut along: HashMap<u32, f64> = HashMap::new();
+    let mut waiting: Vec<usize> = (0..preps.len()).collect();
+    while !waiting.is_empty() {
+        let mut later = Vec::new();
+        for &i in &waiting {
+            let prep = &mut preps[i];
+            if prep.side_unknown() && !prep.find_interior(&along) {
+                later.push(i);
+                continue;
+            }
+            let out = prep.integrate(p0, size, rel, check_size)?;
+            if !matches!(prep.surface.surface_type(), SurfaceType::Plane) {
+                curved_area += out.vals[C_AREA].abs();
+            }
+            deviation = deviation.max(out.deviation);
+            gaps.area += out.gaps.area;
+            gaps.volume += out.gaps.volume;
+            total[C_AREA] += out.vals[C_AREA];
+            for i in C_VOL..C_DU {
+                total[i] += out.vals[i];
+            }
+            for i in 0..N {
+                total_err[i] += out.err[i];
+            }
+            for (seg, sense) in prep.segments.iter().zip(&out.senses) {
+                if matches!(seg.curve, Along::Edge(_)) && *sense != 0.0 {
+                    along.insert(seg.edge_id, sense * (seg.s1 - seg.s0).signum());
+                }
+            }
         }
-        deviation = deviation.max(out.deviation);
-        total[C_AREA] += out.vals[C_AREA];
-        for i in C_VOL..C_DU {
-            total[i] += out.vals[i];
+        if later.len() == waiting.len() {
+            return Err(BoundaryRefusal::InconsistentDomain(
+                "a trimmed sphere face has no recorded interior point",
+            ));
         }
-        for i in 0..N {
-            total_err[i] += out.err[i];
-        }
+        waiting = later;
+    }
+    let open = total[C_FLUX..C_FLUX + 3]
+        .iter()
+        .fold(0.0_f64, |a, &b| a.hypot(b));
+    if !(open <= CLOSURE_REL_TOL * total[C_AREA]) {
+        return Err(BoundaryRefusal::OpenBoundary {
+            open: open / total[C_AREA],
+        });
     }
     if !(total[C_VOL] > 0.0) {
         return Err(BoundaryRefusal::EmptySolid);
@@ -633,6 +770,7 @@ pub fn integrate_solid_exact_boundary(
         m1: [total[2], total[3], total[4]],
         m2_diag: [total[5], total[6], total[7]],
         m2_prod: [total[8], total[9], total[10]],
+        flux: [total[C_FLUX], total[C_FLUX + 1], total[C_FLUX + 2]],
         achieved_err: 0.0,
     };
     let mut props = assemble(moments, density);
@@ -650,22 +788,22 @@ pub fn integrate_solid_exact_boundary(
     // estimates, made of the same rounded values, do not see it: a cap 1e-9
     // mm³ on a ball of radius 9 is the sum of terms that carry it at 2.5e-10
     // of the cap, where they read 4e-12 (`tests/boolean_general_honesty.rs`).
-    let perimeter = total[C_LEN].abs();
-    let dev_area = deviation * perimeter;
+    // What the boundary leaves open moves the volume by at most that times
+    // the part's size.
     let rounding =
         ROUNDING_ULPS * f64::EPSILON * (p0.magnitude() + check_size) * total[C_AREA].abs();
-    let e_area = total_err[C_AREA] + dev_area;
-    let e_vol = total_err[C_VOL] + dev_area * size + rounding;
-    let e_m1 =
-        total_err[2..5].iter().fold(0.0_f64, |a, &b| a.max(b)) + (dev_area + rounding) * size;
-    let e_m2 = total_err[5..11].iter().fold(0.0_f64, |a, &b| a.max(b))
-        + (dev_area + rounding) * size * size;
+    let loose = gaps.volume + open * size + rounding;
+    let e_area = total_err[C_AREA] + gaps.area;
+    let e_vol = total_err[C_VOL] + loose;
+    let e_m1 = total_err[2..5].iter().fold(0.0_f64, |a, &b| a.max(b)) + loose * size;
+    let e_m2 = total_err[5..11].iter().fold(0.0_f64, |a, &b| a.max(b)) + loose * size * size;
     let volume = props.volume;
     let c = com_rel.magnitude();
     // Never claim more than the rules were driven to: far from the origin
     // that is the coordinate-rounding floor `rel`, not 1e-13.
     let floor = rel.max(1e-12);
-    let vol_bound = (e_vol / volume).max(e_area / props.surface_area).max(floor);
+    let vol_bound = (e_vol / volume).max(floor);
+    let area_bound = (e_area / props.surface_area).max(floor);
     let com_bound = ((e_m1 + c * e_vol) / (volume * size)).max(floor);
     let i_max = props
         .principal_moments
@@ -684,6 +822,7 @@ pub fn integrate_solid_exact_boundary(
     props.method = MassPropertiesMethod::Analytical;
     props.provenance = MassPropertiesProvenance {
         volume: label(vol_bound),
+        surface_area: label(area_bound),
         center_of_mass: label(com_bound),
         inertia: label(inertia_bound),
     };
@@ -731,29 +870,52 @@ impl<'a> FacePrep<'a> {
                 } else {
                     (b, a)
                 };
-                let mut samples = [Point3::ZERO; PRE_SAMPLES + 1];
-                for (i, slot) in samples.iter_mut().enumerate() {
-                    let s = s0 + (s1 - s0) * (i as f64 / PRE_SAMPLES as f64);
-                    *slot = curve
-                        .point_at(s)
-                        .map_err(|_| BoundaryRefusal::CurveEvaluation)?;
-                }
+                let corner = |id| {
+                    model
+                        .vertices
+                        .get_position(id)
+                        .map(Point3::from)
+                        .ok_or(BoundaryRefusal::MissingEntity("vertex"))
+                };
+                let (from, to) = if along {
+                    (corner(edge.start_vertex)?, corner(edge.end_vertex)?)
+                } else {
+                    (corner(edge.end_vertex)?, corner(edge.start_vertex)?)
+                };
+                let join = |a: Point3, b: Point3| Segment {
+                    edge_id: eid,
+                    curve: Along::Join(Line::new(a, b)),
+                    s0: 0.0,
+                    s1: 1.0,
+                    loop_index,
+                    samples: std::array::from_fn(|i| a + (b - a) * (i as f64 / PRE_SAMPLES as f64)),
+                };
+                let samples = sampled(curve, s0, s1)?;
                 // A zero-length edge (a collapsed pole edge) bounds nothing.
                 let spread = samples
                     .iter()
                     .map(|p| p.distance(&samples[0]))
                     .fold(0.0_f64, f64::max);
                 if spread <= 1e-14 * (1.0 + samples[0].magnitude()) {
+                    segments.push(join(from, to));
                     continue;
+                }
+                let last = samples[PRE_SAMPLES];
+                // Round a closed edge the way out to its vertex is the way
+                // back: only what the curve itself leaves open is joined.
+                let closed = edge.start_vertex == edge.end_vertex;
+                if !closed {
+                    segments.push(join(from, samples[0]));
                 }
                 segments.push(Segment {
                     edge_id: eid,
-                    curve,
+                    curve: Along::Edge(curve),
                     s0,
                     s1,
                     loop_index,
                     samples,
                 });
+                segments.push(join(last, if closed { samples[0] } else { to }));
             }
         }
         Ok(Self {
@@ -763,6 +925,98 @@ impl<'a> FacePrep<'a> {
             loops: loops.len(),
             interior_hint: model.cap_apex_hint.get(&face_id).map(|h| *h.value()),
         })
+    }
+
+    /// Whether this is part of a sphere whose side of its loops is not known.
+    fn side_unknown(&self) -> bool {
+        matches!(self.surface.surface_type(), SurfaceType::Sphere)
+            && self.interior_hint.is_none()
+            && !self.segments.is_empty()
+    }
+
+    /// Finds a point inside this sphere face from the faces beside it.
+    /// `along` tells, for an edge of a face already measured, whether that
+    /// face lies on the left of the edge's curve (+1) or the right (−1),
+    /// seen from outside the solid; this face lies on the other side.
+    ///
+    /// From a point of such an edge it steps square to the edge, over the
+    /// sphere, by a distance no boundary comes nearer than: the disc about
+    /// where it lands reaches the edge at that point and holds no boundary,
+    /// so the whole step stays on this face's side. The longest such step is
+    /// taken. `false` where no edge has a measured neighbour yet.
+    fn find_interior(&mut self, along: &HashMap<u32, f64>) -> bool {
+        let Some(s) = self.surface.as_any().downcast_ref::<Sphere>() else {
+            return false;
+        };
+        let out = self.face.orientation.sign();
+        let mut best: Option<(f64, Point3)> = None;
+        for seg in &self.segments {
+            let (Along::Edge(curve), Some(other)) = (&seg.curve, along.get(&seg.edge_id)) else {
+                continue;
+            };
+            for k in [8, 16, 24] {
+                let at = seg.s0 + (seg.s1 - seg.s0) * (k as f64 / PRE_SAMPLES as f64);
+                let Ok(c) = curve.evaluate(at) else {
+                    continue;
+                };
+                let (Ok(up), Ok(ahead)) = (
+                    (c.position - s.center).normalize(),
+                    c.derivative1.normalize(),
+                ) else {
+                    continue;
+                };
+                let Ok(aside) = up.cross(&ahead).normalize() else {
+                    continue;
+                };
+                let aside = aside * (-other * out);
+                let mut turn = 0.5 * PI;
+                while turn > MIN_POLE_CLEARANCE && best.is_none_or(|(b, _)| turn > b) {
+                    let q = s.center + (up * turn.cos() + aside * turn.sin()) * s.radius;
+                    // The samples stand off the curve between them, and the
+                    // edge off the sphere: a little nearer is as near.
+                    let step = 2.0 * s.radius * (0.5 * turn).sin();
+                    if self.boundary_distance(&q) >= 0.95 * step {
+                        best = Some((turn, q));
+                    }
+                    turn *= 0.8;
+                }
+            }
+        }
+        self.interior_hint = best.map(|(_, q)| q);
+        best.is_some()
+    }
+
+    /// How near the face's boundary comes to `q`, along its samples.
+    fn boundary_distance(&self, q: &Point3) -> f64 {
+        self.segments
+            .iter()
+            .flat_map(|seg| seg.samples.windows(2))
+            .map(|w| {
+                let (a, d) = (w[0], w[1] - w[0]);
+                let len2 = d.dot(&d);
+                let t = if len2 > 0.0 {
+                    ((*q - a).dot(&d) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                q.distance(&(a + d * t))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Drops the joins no longer than `shortest`, and says how long they were
+    /// together.
+    fn drop_short_joins(&mut self, shortest: f64) -> f64 {
+        let mut dropped = 0.0;
+        self.segments.retain(|seg| {
+            let length = seg.samples[0].distance(&seg.samples[PRE_SAMPLES]);
+            let keep = matches!(seg.curve, Along::Edge(_)) || length > shortest;
+            if !keep {
+                dropped += length;
+            }
+            keep
+        });
+        dropped
     }
 
     /// The closed-form parametrization for this face's surface.
@@ -1016,7 +1270,9 @@ impl<'a> FacePrep<'a> {
         if matches!(param, Param::Torus { .. }) {
             return self.integrate_torus(&param, p0, size, rel, check_size);
         }
-        let dev_tol = CURVE_ON_SURFACE_REL_TOL * check_size;
+        let dev_tol = EDGE_GAP_REL_TOL * check_size;
+        let same = SAME_SURFACE_REL_TOL * check_size;
+        let mut gaps = Gaps::default();
         let is_sphere = matches!(param, Param::Sphere { .. });
 
         if self.segments.is_empty() && !is_sphere {
@@ -1034,7 +1290,9 @@ impl<'a> FacePrep<'a> {
         let mut touches_apex = false;
         let mut loop_at_apex = vec![false; self.loops];
         let mut normal_probe: Option<(f64, Point3, Vector3)> = None;
+        let mut on_surface = Vec::with_capacity(self.segments.len());
         for seg in &self.segments {
+            let mut off = 0.0_f64;
             let radial_scale = match param {
                 Param::Cone { apex, a, .. } => seg
                     .samples
@@ -1052,19 +1310,23 @@ impl<'a> FacePrep<'a> {
             for (i, p) in seg.samples.iter().enumerate() {
                 let (u, v) = param.invert(p);
                 let (r, ru, rv) = param.eval(u, v);
-                deviation = deviation.max(p.distance(&r));
+                off = off.max(p.distance(&r));
                 if i % 8 == 0 {
-                    // The boundary must lie on the KERNEL's surface too: this
+                    // The point below it must be on the KERNEL's surface: this
                     // ties the closed form above to the stored geometry.
                     let (uk, vk) = self
                         .surface
-                        .exact_uv(p)
+                        .exact_uv(&r)
                         .map_err(|_| BoundaryRefusal::SingularBoundary)?;
                     let q = self
                         .surface
                         .point_at(uk, vk)
                         .map_err(|_| BoundaryRefusal::SingularBoundary)?;
-                    deviation = deviation.max(p.distance(&q));
+                    if r.distance(&q) > same {
+                        return Err(BoundaryRefusal::InconsistentDomain(
+                            "the closed form is not the face's own surface",
+                        ));
+                    }
                 }
                 if i == 0 {
                     v_first = v;
@@ -1102,7 +1364,7 @@ impl<'a> FacePrep<'a> {
                         let at =
                             |k: usize| seg.s0 + (seg.s1 - seg.s0) * (k as f64 / PRE_SAMPLES as f64);
                         turn_between(
-                            seg.curve,
+                            seg.curve.curve(),
                             &param,
                             (at(i - 1), pu),
                             (at(i), u),
@@ -1114,6 +1376,8 @@ impl<'a> FacePrep<'a> {
                 }
                 prev_u = Some(u);
             }
+            deviation = deviation.max(off);
+            on_surface.push(off <= same);
             du_pre.push(du);
             dv_pre.push(v_last - v_first);
             loop_du[seg.loop_index] += du;
@@ -1246,9 +1510,10 @@ impl<'a> FacePrep<'a> {
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
         for (idx, seg) in self.segments.iter().enumerate() {
+            let mut off = 0.0_f64;
             let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
                 edge_integrand(
-                    seg.curve,
+                    seg.curve.curve(),
                     &param,
                     sigma,
                     p0,
@@ -1256,7 +1521,7 @@ impl<'a> FacePrep<'a> {
                     None,
                     s,
                     out,
-                    &mut deviation,
+                    &mut off,
                 )
             };
             // A straight edge on a cone is a ruling: `u` is constant along
@@ -1265,15 +1530,21 @@ impl<'a> FacePrep<'a> {
             // give it to rounding were `u` not read from points beside the
             // apex, where a turned part's rounding swings it (the adaptive
             // rule then never converges on a ruling that runs to the apex).
-            let ruling = matches!(param, Param::Cone { .. }) && {
-                let (a, b) = (seg.samples[0], seg.samples[PRE_SAMPLES]);
-                let len = a.distance(&b);
-                len > 0.0
-                    && seg.samples.iter().all(|q| {
-                        let t = (*q - a).dot(&(b - a)) / (len * len);
-                        q.distance(&(a + (b - a) * t)) <= 1e-12 * len.max(size)
-                    })
-            };
+            // It must point at the apex: a short enough straight join lies
+            // on the cone too, whichever way it runs.
+            let ruling = on_surface[idx]
+                && if let Param::Cone { apex, .. } = &param {
+                    let (a, b) = (seg.samples[0], seg.samples[PRE_SAMPLES]);
+                    let len = a.distance(&b);
+                    len > 0.0
+                        && (b - a).cross(&(*apex - a)).magnitude() <= same * len
+                        && seg.samples.iter().all(|q| {
+                            let t = (*q - a).dot(&(b - a)) / (len * len);
+                            q.distance(&(a + (b - a) * t)) <= 1e-12 * len.max(size)
+                        })
+                } else {
+                    false
+                };
             let (k, e) = if ruling {
                 let mut k = [0.0; N];
                 k[C_DV] = dv_pre[idx];
@@ -1281,7 +1552,7 @@ impl<'a> FacePrep<'a> {
                     seg.samples[0].distance(&seg.samples[PRE_SAMPLES]) * (seg.s1 - seg.s0).signum();
                 (k, [0.0; N])
             } else {
-                along_spans(&mut eval, seg.curve, seg.s0, seg.s1, &tol)?
+                along_spans(&mut eval, seg.curve.curve(), seg.s0, seg.s1, &tol)?
             };
             // The curve's derivative must reproduce its own parameter change.
             let u_scale = if param.periodic() { 1.0 } else { check_size };
@@ -1297,6 +1568,8 @@ impl<'a> FacePrep<'a> {
             }
             // A reversed traversal integrates |C'| over a descending range.
             lv[C_LEN] += k[C_LEN].abs();
+            deviation = deviation.max(off);
+            gaps.add(off.max(join_length(seg)), k[C_LEN].abs());
             for i in 0..N {
                 err[i] += e[i];
             }
@@ -1310,7 +1583,15 @@ impl<'a> FacePrep<'a> {
 
         // ── Non-winding loops: the outer loop encloses positive area, every
         // hole negative. On a sphere (the face holds a pole) each is a hole.
+        // Elsewhere the outer one is the one that holds the others, so the
+        // largest: a file may list a hole before it.
         let area_floor = rel * size * size;
+        let extent = |l: usize| loop_vals[l][C_AREA].abs();
+        let outer = (0..self.loops)
+            .filter(|&l| loop_v_count[l] != 0)
+            .max_by(|&a, &b| extent(a).total_cmp(&extent(b)))
+            .filter(|_| !is_sphere && winding_loops.is_empty());
+        let mut doubtful = vec![false; self.loops];
         for l in 0..self.loops {
             // A winding loop is already signed; an edgeless loop (a whole
             // sphere's) bounds nothing.
@@ -1319,18 +1600,31 @@ impl<'a> FacePrep<'a> {
             }
             let own = loop_vals[l][C_AREA];
             if !(own.abs() > area_floor) {
-                return Err(BoundaryRefusal::InconsistentDomain(
-                    "a loop encloses no area",
-                ));
+                // A sliver, too small to tell which way round it runs: it
+                // may count either way, and is that much error.
+                doubtful[l] = true;
+                for (e, v) in err.iter_mut().zip(&loop_vals[l]).take(C_DU) {
+                    *e += 2.0 * v.abs();
+                }
             }
-            let is_outer = l == 0 && !is_sphere && winding_loops.is_empty();
-            eps[l] = if is_outer {
+            eps[l] = if outer == Some(l) {
                 own.signum()
             } else {
                 -own.signum()
             };
         }
 
+        let senses = self
+            .segments
+            .iter()
+            .map(|seg| {
+                if doubtful[seg.loop_index] {
+                    0.0
+                } else {
+                    sigma * eps[seg.loop_index]
+                }
+            })
+            .collect();
         let mut vals = [0.0; N];
         for (l, lv) in loop_vals.iter().enumerate() {
             for i in 0..C_DU {
@@ -1362,7 +1656,8 @@ impl<'a> FacePrep<'a> {
                 ));
             }
         }
-        if !(vals[C_AREA] > 0.0) {
+        let sliver = outer.is_some_and(|l| doubtful[l]);
+        if !(vals[C_AREA] > 0.0 || sliver) {
             return Err(BoundaryRefusal::InconsistentDomain(
                 "face area is not positive",
             ));
@@ -1372,6 +1667,8 @@ impl<'a> FacePrep<'a> {
             vals,
             err,
             deviation,
+            gaps,
+            senses,
         })
     }
 
@@ -1437,17 +1734,24 @@ impl<'a> FacePrep<'a> {
         else {
             return Err(BoundaryRefusal::UnsupportedSurface("Torus"));
         };
-        let dev_tol = CURVE_ON_SURFACE_REL_TOL * check_size;
+        let dev_tol = EDGE_GAP_REL_TOL * check_size;
+        let same = SAME_SURFACE_REL_TOL * check_size;
+        let mut gaps = Gaps::default();
         let n = self.segments.len();
         if n == 0 {
             return Err(BoundaryRefusal::EdgelessFace("Torus"));
         }
 
         // ── Seams: an edge traversed twice by this face, once each way.
-        let mut seam = vec![false; n];
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let (a, b) = (&self.segments[i], &self.segments[j]);
+        // The joins at its ends go with it.
+        let mut seams: Vec<u32> = Vec::new();
+        let edges: Vec<&Segment> = self
+            .segments
+            .iter()
+            .filter(|seg| matches!(seg.curve, Along::Edge(_)))
+            .collect();
+        for (i, a) in edges.iter().enumerate() {
+            for b in &edges[i + 1..] {
                 if a.edge_id != b.edge_id {
                     continue;
                 }
@@ -1456,10 +1760,14 @@ impl<'a> FacePrep<'a> {
                         "a face traverses one edge twice the same way",
                     ));
                 }
-                seam[i] = true;
-                seam[j] = true;
+                seams.push(a.edge_id);
             }
         }
+        let seam: Vec<bool> = self
+            .segments
+            .iter()
+            .map(|seg| seams.contains(&seg.edge_id))
+            .collect();
         // A loop with seams and trims both: lifted whole, seams included.
         let mut mixed = vec![(false, false); self.loops];
         for (idx, seg) in self.segments.iter().enumerate() {
@@ -1507,16 +1815,20 @@ impl<'a> FacePrep<'a> {
                     return Err(BoundaryRefusal::SingularBoundary);
                 }
                 if i % 8 == 0 {
-                    // The boundary must lie on the KERNEL's torus too.
+                    // The point below it must be on the KERNEL's torus.
                     let (uk, vk) = self
                         .surface
-                        .exact_uv(p)
+                        .exact_uv(&r)
                         .map_err(|_| BoundaryRefusal::SingularBoundary)?;
                     let q = self
                         .surface
                         .point_at(uk, vk)
                         .map_err(|_| BoundaryRefusal::SingularBoundary)?;
-                    deviation = deviation.max(p.distance(&q));
+                    if r.distance(&q) > same {
+                        return Err(BoundaryRefusal::InconsistentDomain(
+                            "the closed form is not the face's own surface",
+                        ));
+                    }
                 }
                 let cross = ru.cross(&rv);
                 let m = cross.magnitude();
@@ -1696,9 +2008,10 @@ impl<'a> FacePrep<'a> {
                 continue;
             };
             let v_ref = loop_v_min[seg.loop_index];
+            let mut off = 0.0_f64;
             let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
                 edge_integrand(
-                    seg.curve,
+                    seg.curve.curve(),
                     param,
                     sigma,
                     p0,
@@ -1706,10 +2019,10 @@ impl<'a> FacePrep<'a> {
                     Some(lift),
                     s,
                     out,
-                    &mut deviation,
+                    &mut off,
                 )
             };
-            let (k, e) = along_spans(&mut eval, seg.curve, seg.s0, seg.s1, &tol)?;
+            let (k, e) = along_spans(&mut eval, seg.curve.curve(), seg.s0, seg.s1, &tol)?;
             if (k[C_DU] - du_pre[idx]).abs() > 1e-8 * (1.0 + du_pre[idx].abs())
                 || (k[C_DV] - dv_pre[idx]).abs() > 1e-8 * (1.0 + dv_pre[idx].abs())
             {
@@ -1720,6 +2033,8 @@ impl<'a> FacePrep<'a> {
                 lv[i] += k[i];
             }
             lv[C_LEN] += k[C_LEN].abs();
+            deviation = deviation.max(off);
+            gaps.add(off.max(join_length(seg)), k[C_LEN].abs());
             for i in 0..N {
                 err[i] += e[i];
             }
@@ -1746,6 +2061,7 @@ impl<'a> FacePrep<'a> {
         if whole {
             vals[..C_DU].copy_from_slice(&full[..C_DU]);
         }
+        let mut signs = vec![0.0; self.loops];
         for (l, lv) in loop_vals.iter().enumerate() {
             if loop_trims[l] == 0 {
                 continue;
@@ -1761,11 +2077,17 @@ impl<'a> FacePrep<'a> {
             } else {
                 -own.signum()
             };
+            signs[l] = eps;
             for i in 0..C_DU {
                 vals[i] += eps * lv[i];
             }
             vals[C_LEN] += lv[C_LEN];
         }
+        let senses = self
+            .segments
+            .iter()
+            .map(|seg| sigma * signs[seg.loop_index])
+            .collect();
         if !(vals[C_AREA] > 0.0 && vals[C_AREA] <= full[C_AREA] * (1.0 + 1e-12)) {
             return Err(BoundaryRefusal::InconsistentDomain(
                 "torus face area is not between nothing and the whole torus",
@@ -1776,6 +2098,8 @@ impl<'a> FacePrep<'a> {
             vals,
             err,
             deviation,
+            gaps,
+            senses,
         })
     }
 }
@@ -1803,6 +2127,9 @@ fn component_tolerances(param: &Param, size: f64, rel: f64) -> Vals {
     }
     for t in &mut tol[5..11] {
         *t = rel * size.powi(5);
+    }
+    for t in &mut tol[C_FLUX..C_FLUX + 3] {
+        *t = AUX_REL * size.powi(2);
     }
     let u_scale = if param.periodic() { TAU } else { size };
     let v_scale = match param {
@@ -1847,6 +2174,43 @@ fn kronrod_node(k: usize) -> (f64, f64) {
     }
 }
 
+/// Abscissae and weights of the three-point Gauss rule on [0, 1], exact to
+/// the fifth degree: a strip's integrands are of the fourth.
+const ACROSS: [(f64, f64); 3] = [
+    (0.112_701_665_379_258_31, 5.0 / 18.0),
+    (0.5, 4.0 / 9.0),
+    (0.887_298_334_620_741_7, 5.0 / 18.0),
+];
+
+/// The strip between a face and an edge that stands off it, per unit of the
+/// edge's parameter: straight across from the point `r` below the edge, which
+/// moves with `dr`, to the edge's own `c`, which moves with `dc`. The face runs
+/// along its side of the strip with the face on its left, so the strip runs
+/// along it the other way: its normal is across × along. Both faces' strips
+/// end on the edge, so faces and strips together close. The strip's area is
+/// not the part's and is left out.
+fn strip(r: Point3, dr: Vector3, c: Point3, dc: Vector3, sigma: f64) -> FaceMoments {
+    let mut acc = FaceMoments::default();
+    let across = c - r;
+    if across == Vector3::ZERO {
+        return acc;
+    }
+    for (t, w) in ACROSS {
+        let along = dr + (dc - dr) * t;
+        accumulate_node(r + across * t, across, along, sigma, w, &mut acc);
+    }
+    acc.area = 0.0;
+    acc
+}
+
+/// How long a join is; 0 for an edge.
+fn join_length(seg: &Segment) -> f64 {
+    match seg.curve {
+        Along::Edge(_) => 0.0,
+        Along::Join(_) => seg.samples[0].distance(&seg.samples[PRE_SAMPLES]),
+    }
+}
+
 fn add_moments(out: &mut Vals, m: &FaceMoments, w: f64) {
     out[C_AREA] += w * m.area;
     out[C_VOL] += w * m.volume;
@@ -1854,10 +2218,13 @@ fn add_moments(out: &mut Vals, m: &FaceMoments, w: f64) {
         out[2 + i] += w * m.m1[i];
         out[5 + i] += w * m.m2_diag[i];
         out[8 + i] += w * m.m2_prod[i];
+        out[C_FLUX + i] += w * m.flux[i];
     }
 }
 
-/// The edge integrand at curve parameter `s`: `−H(u, v) u'` for the moments
+/// The edge integrand at curve parameter `s`: `−H(u, v) u'` for the moments,
+/// `(u, v)` the parameters of the point below the edge, and the strip from
+/// that point to the edge
 /// (`σ` already signs `H`'s volume and moment terms; the loop's sign `ε` is
 /// applied to the integrated loop), then `u'`, `v'` and `|C'|`.
 #[allow(clippy::too_many_arguments)]
@@ -1876,7 +2243,7 @@ fn edge_integrand(
         .evaluate(s)
         .map_err(|_| BoundaryRefusal::CurveEvaluation)?;
     let (c, cd) = (cp.position, cp.derivative1);
-    let (u, v) = param.invert(&c);
+    let ((u, v), (du, dv)) = param.invert_rate(&c, &cd);
     // On a torus `v` is periodic too: put it on the branch the loop's own
     // continuous track has at this point of the curve.
     let v = match lift {
@@ -1887,22 +2254,21 @@ fn edge_integrand(
     *deviation = deviation.max(c.distance(&r));
     let (e, f, g) = (ru.dot(&ru), ru.dot(&rv), rv.dot(&rv));
     let det = e * g - f * f;
-    let (bu, bv) = (ru.dot(&cd), rv.dot(&cd));
     *out = [0.0; N];
     out[C_LEN] = cd.magnitude();
     if !(det > 1e-24 * g * g) {
         // Only a cone's apex, integrated FROM the apex (H = 0 there), may be
         // met: its generator has u' = 0 and contributes nothing.
         if matches!(param, Param::Cone { .. }) && v_ref == 0.0 && g > 0.0 {
-            out[C_DV] = bv / g;
+            out[C_DV] = dv;
             return Ok(());
         }
         return Err(BoundaryRefusal::SingularBoundary);
     }
-    let du = (g * bu - f * bv) / det;
-    let dv = (e * bv - f * bu) / det;
     let h = inner(param, sigma, p0, u, v_ref, v);
     add_moments(out, &h, -du);
+    let strip = strip(r - p0, ru * du + rv * dv, c - p0, cd, sigma);
+    add_moments(out, &strip, 1.0);
     out[C_DU] = du;
     out[C_DV] = dv;
     if out.iter().all(|x| x.is_finite()) {
@@ -2003,8 +2369,8 @@ where
 
 /// Adaptive bisection of `∫_{s0}^{s1} f` until every value's error estimate
 /// is within its share of `tol` (or at round-off). Refuses at the caps.
-/// The relative accuracy the parameter change `C_DV` and the length
-/// `C_LEN` are driven to ([`adaptive`]).
+/// The relative accuracy the parameter change `C_DV`, the length `C_LEN` and
+/// the closure `C_FLUX` are driven to ([`adaptive`]): checks, not measures.
 const AUX_REL: f64 = 1e-10;
 /// A panel's error estimate `|K15 − G7|` from integrand values each off by
 /// up to `accuracy·|f|` is at most about twice that of `∫|f|`; four times
@@ -2056,12 +2422,17 @@ where
         // directly; held to the moments' bound they kept the rule halving
         // to its panel limit (a cylinder crossed by a cone, turned).
         let converged = (0..N).all(|i| {
-            let floor = if i == C_DV || i == C_LEN {
+            let floor = if (C_FLUX..C_DU).contains(&i) || i == C_DV || i == C_LEN {
                 AUX_REL.max(NOISE_PANELS * noise) * abs[i]
             } else {
                 (50.0 * f64::EPSILON).max(NOISE_PANELS * noise) * abs[i]
             };
-            e[i] <= (tol[i] * share).max(floor)
+            // Every value is the curve's derivative times something no larger
+            // than the part allows, so the noise on it is that of the length,
+            // however small the value itself: the height of a flat rim does
+            // not change, and what is read of it is noise alone.
+            let of_length = NOISE_PANELS * noise * abs[C_LEN] * (tol[i] / tol[C_LEN]);
+            e[i] <= (tol[i] * share).max(floor).max(of_length)
         });
         if converged {
             for i in 0..N {

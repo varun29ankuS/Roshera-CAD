@@ -331,7 +331,7 @@ fn measured(
         + own(&props.provenance.volume, props.volume);
     let area_allowed = AGREE * measure.area.abs().max(props.surface_area.abs())
         + measure.area_bound
-        + own(&props.provenance.volume, props.surface_area);
+        + own(&props.provenance.surface_area, props.surface_area);
     let volume_gap = (props.volume - measure.volume).abs();
     let area_gap = (props.surface_area - measure.area).abs();
     if !(volume_gap <= volume_allowed && area_gap <= area_allowed) {

@@ -1605,6 +1605,12 @@ impl Curve for NurbsCurve {
         "NURBS"
     }
 
+    /// Its derivative's: the position is as good as its control points.
+    fn evaluation_accuracy(&self, t: f64) -> f64 {
+        self.view()
+            .map_or(f64::EPSILON, |v| v.derivative_noise(self.range.clamp(t)))
+    }
+
     /// The distinct interior knots: the curve is one polynomial (rational)
     /// piece between two of them.
     fn breakpoints(&self) -> Vec<f64> {

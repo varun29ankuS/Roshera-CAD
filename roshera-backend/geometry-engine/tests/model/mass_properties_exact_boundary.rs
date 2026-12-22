@@ -416,3 +416,35 @@ fn sphere_cap_rotated_after_the_boolean_is_exact() {
     assert_closed_form("rotated cap", &rep, volume, area, [0.0, 0.0, -zbar], r);
     assert_boundary_label("rotated cap", &rep);
 }
+
+/// A ball cut by a plane, both halves, its caps' recorded interior points
+/// taken away: an imported file has none, and one circle bounds two caps. The
+/// flat face beside it tells which.
+#[test]
+fn a_ball_face_with_no_recorded_side_reads_it_from_the_face_beside_it() {
+    let (r, h) = (6.0_f64, 2.5_f64);
+    // The cap above z = h.
+    let cap = PI * (r - h).powi(2) * (2.0 * r + h) / 3.0;
+    let whole = 4.0 / 3.0 * PI * r.powi(3);
+    for (op, want) in [
+        (BooleanOp::Intersection, cap),
+        (BooleanOp::Difference, whole - cap),
+    ] {
+        let mut m = BRepModel::new();
+        let ball = sid(TopologyBuilder::new(&mut m)
+            .create_sphere_3d(Point3::ZERO, r)
+            .unwrap());
+        let slab = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(40.0, 40.0, 20.0)
+            .unwrap());
+        translate(&mut m, slab, 0.0, 0.0, h + 10.0);
+        let id = boolean_operation(&mut m, ball, slab, op, BooleanOptions::default()).unwrap();
+        m.cap_apex_hint.clear();
+        let got = integrate_solid_exact_boundary(id, &m, 1.0).unwrap();
+        assert!(
+            rel(got.properties.volume, want) < 1e-11,
+            "{op:?}: {} not {want}",
+            got.properties.volume
+        );
+    }
+}
