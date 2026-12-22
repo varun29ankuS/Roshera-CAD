@@ -16,6 +16,7 @@ use crate::primitives::face::Face;
 use crate::primitives::surface::{Surface, SurfaceStore};
 use crate::primitives::topology_builder::BRepModel;
 use dashmap::DashMap;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing;
@@ -15403,7 +15404,8 @@ pub(crate) fn weld_mesh_watertight_range(
     // under-welded mesh announces itself instead of passing silently.
     let mut refusals = WeldRefusals::default();
 
-    let mut spatial_hash: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::with_capacity(n - v_start);
+    let mut spatial_hash: FxHashMap<(i64, i64, i64), Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(n - v_start, Default::default());
     for i in v_start..n {
         match weld_cell(mesh.vertices[i].position, inv_grid) {
             Ok(cell) => spatial_hash.entry(cell).or_default().push(i as u32),
@@ -15527,7 +15529,8 @@ pub(crate) fn weld_mesh_watertight_range(
     // `weld_mesh_watertight` is preserved — only the canonical's
     // `MeshVertex.normal` is mutated in place.
     const G1_SMOOTHNESS_THRESHOLD: f64 = 0.95;
-    let mut normal_accum: HashMap<u32, (Vector3, u32)> = HashMap::with_capacity(n - v_start);
+    let mut normal_accum: FxHashMap<u32, (Vector3, u32)> =
+        FxHashMap::with_capacity_and_hasher(n - v_start, Default::default());
     for i in v_start..n {
         let canon = remap[i];
         let ni = mesh.vertices[i].normal;
@@ -15608,7 +15611,7 @@ pub(crate) fn weld_mesh_watertight_range(
             let inv = (t[0] > t[1]) as u8 + (t[0] > t[2]) as u8 + (t[1] > t[2]) as u8;
             inv % 2 == 0
         };
-        let mut groups: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        let mut groups: FxHashMap<[u32; 3], Vec<usize>> = FxHashMap::default();
         for i in t_start..new_triangles.len() {
             let mut k = new_triangles[i];
             k.sort_unstable();

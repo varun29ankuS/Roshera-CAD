@@ -18,7 +18,7 @@ use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 use crate::tessellation::mesh::TriangleMesh;
 use crate::tessellation::{tessellate_solid, TessellationParams};
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The analytic (mass-properties) volume of a solid, or `None` if it can't be
 /// computed.
@@ -309,7 +309,7 @@ pub(crate) fn manifold_report_mesh_by_body(
     }
     let mut used = vec![false; welded_vertices];
     let mut inconsistent_directed_edges = 0usize;
-    let mut flip_by_face: HashMap<u32, usize> = HashMap::new();
+    let mut flip_by_face: FxHashMap<u32, usize> = FxHashMap::default();
     for &(u, v, uses, f0, f1) in &directed {
         let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
         if ru != rv {
@@ -386,8 +386,8 @@ pub(crate) fn manifold_report_mesh_by_body(
     let mut boundary_edges = 0usize;
     let mut nonmanifold_edges = 0usize;
     let mut undirected_edges = 0usize;
-    let mut open_by_face: HashMap<u32, usize> = HashMap::new();
-    let mut fan_by_face: HashMap<u32, usize> = HashMap::new();
+    let mut open_by_face: FxHashMap<u32, usize> = FxHashMap::default();
+    let mut fan_by_face: FxHashMap<u32, usize> = FxHashMap::default();
     let mut start = 0usize;
     while start < undirected.len() {
         let mut end = start + 1;
@@ -436,7 +436,7 @@ pub(crate) fn manifold_report_mesh_by_body(
         }
         start = end;
     }
-    let sorted = |m: HashMap<u32, usize>| {
+    let sorted = |m: FxHashMap<u32, usize>| {
         let mut v: Vec<(u32, usize)> = m.into_iter().collect();
         v.sort_unstable();
         v
@@ -620,7 +620,7 @@ fn vertex_bodies(model: &BRepModel, solid: SolidId, mesh: &TriangleMesh) -> Opti
     if shells.len() < 2 {
         return None;
     }
-    let mut shell_of_face: HashMap<u32, u32> = HashMap::new();
+    let mut shell_of_face: FxHashMap<u32, u32> = FxHashMap::default();
     for (index, &shell_id) in shells.iter().enumerate() {
         if let Some(shell) = model.shells.get(shell_id) {
             for &face_id in &shell.faces {
@@ -672,7 +672,7 @@ pub fn misoriented_shells(
     shells.extend(solid_ref.inner_shells.iter().map(|&s| (s, ShellRole::Void)));
     shells.extend(solid_ref.peer_shells.iter().map(|&s| (s, ShellRole::Peer)));
 
-    let mut shell_of_face: HashMap<u32, usize> = HashMap::new();
+    let mut shell_of_face: FxHashMap<u32, usize> = FxHashMap::default();
     for (index, &(shell_id, _)) in shells.iter().enumerate() {
         if let Some(shell) = model.shells.get(shell_id) {
             for &face_id in &shell.faces {
@@ -743,7 +743,7 @@ pub fn boundary_edge_positions(
         ..TessellationParams::default()
     };
     let mesh = tessellate_solid(solid_ref, model, &params);
-    let mut weld_map: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let mut weld_map: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
     let mut welded_index: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
     let mut pos_of: Vec<crate::math::vector3::Point3> = Vec::new();
     for v in &mesh.vertices {
@@ -755,7 +755,7 @@ pub fn boundary_edge_positions(
         }
         welded_index.push(id);
     }
-    let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut directed: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for tri in &mesh.triangles {
         let a = welded_index[tri[0] as usize];
         let b = welded_index[tri[1] as usize];
@@ -767,7 +767,7 @@ pub fn boundary_edge_positions(
             *directed.entry((u, v)).or_insert(0) += 1;
         }
     }
-    let mut undirected: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut undirected: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for (&(u, v), &count) in &directed {
         let key = if u < v { (u, v) } else { (v, u) };
         *undirected.entry(key).or_insert(0) += count;
@@ -836,7 +836,7 @@ pub fn tessellation_quality_with_normals(
     let has_faces = mesh.face_map.len() == mesh.triangles.len();
 
     // Per-face: (triangles, degenerate, stored_agree, analytic_agree, comparable).
-    let mut per_face: HashMap<u32, (usize, usize, usize, usize, usize)> = HashMap::new();
+    let mut per_face: FxHashMap<u32, (usize, usize, usize, usize, usize)> = FxHashMap::default();
     let mut degenerate_triangles = 0usize;
     let mut stored_agree = 0usize;
     let mut analytic_agree = 0usize;
@@ -1423,7 +1423,7 @@ fn project_uv(
 /// same whoever asks. One without starts from the last answer and is projected
 /// each time, as before.
 #[derive(Default, Clone)]
-struct CornerProjections(HashMap<u32, Option<(f64, f64)>>);
+struct CornerProjections(FxHashMap<u32, Option<(f64, f64)>>);
 
 impl CornerProjections {
     fn project(
@@ -1447,11 +1447,11 @@ fn measure_face_u_spans(
     mesh: &TriangleMesh,
     model: &BRepModel,
     has_faces: bool,
-) -> (HashMap<u32, f64>, HashMap<u32, CornerProjections>) {
+) -> (FxHashMap<u32, f64>, FxHashMap<u32, CornerProjections>) {
     // Each periodic face's vertices are projected in that face's mesh order
     // (the last projection seeds the next -- see `project_uv`), so faces run
     // in parallel with every projection unchanged.
-    let mut face_order: HashMap<u32, usize> = HashMap::new();
+    let mut face_order: FxHashMap<u32, usize> = FxHashMap::default();
     let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
     for i in 0..mesh.triangles.len() {
         let fid = if has_faces { mesh.face_map[i] } else { 0 };
@@ -1487,14 +1487,14 @@ fn measure_face_u_spans(
             })
             .collect()
     };
-    let mut corners_by_face = HashMap::new();
+    let mut corners_by_face = FxHashMap::default();
     let mut us_by_face = Vec::with_capacity(by_face.len());
     for (fid, us, corners) in by_face {
         corners_by_face.insert(fid, corners);
         us_by_face.push((fid, us));
     }
 
-    let mut spans = HashMap::new();
+    let mut spans = FxHashMap::default();
     for (fid, mut us) in us_by_face {
         let Some(p) = model
             .faces
@@ -1606,7 +1606,7 @@ pub fn mesh_quality_with_normals(
     // Each face is judged on its own facets, in their mesh order: a face's
     // projections seed only from that face's previous one, so faces run in
     // parallel with every projection -- and so the verdict -- unchanged.
-    let mut face_order: HashMap<u32, usize> = HashMap::new();
+    let mut face_order: FxHashMap<u32, usize> = FxHashMap::default();
     let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
     for i in 0..mesh.triangles.len() {
         let fid = if has_faces { mesh.face_map[i] } else { 0 };
@@ -1742,7 +1742,7 @@ pub fn mesh_quality_with_normals(
     let mut min_angle = 180.0_f64;
     let mut max_dev = 0.0_f64;
     let mut boundary_crossing = 0usize;
-    let mut per_face: HashMap<u32, (f64, f64, f64, usize)> = HashMap::new();
+    let mut per_face: FxHashMap<u32, (f64, f64, f64, usize)> = FxHashMap::default();
     for (fid, e) in judged {
         worst_aspect = worst_aspect.max(e.0);
         min_angle = min_angle.min(e.1);
@@ -1816,7 +1816,7 @@ pub fn score_mesh_tessellation(
     let has_faces = mesh.face_map.len() == mesh.triangles.len();
 
     // Per-face accumulators: (triangles, degenerate, agree, comparable).
-    let mut per_face: HashMap<u32, (usize, usize, usize, usize)> = HashMap::new();
+    let mut per_face: FxHashMap<u32, (usize, usize, usize, usize)> = FxHashMap::default();
     let mut degenerate_triangles = 0usize;
     let mut agree = 0usize;
     let mut comparable = 0usize;
@@ -2822,7 +2822,7 @@ mod manifold_report_sort_tests {
         }
 
         // Weld vertices by quantised position.
-        let mut weld_map: HashMap<(i64, i64, i64), u32> = HashMap::new();
+        let mut weld_map: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
         let mut welded_index: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
         for v in &mesh.vertices {
             let key = weld_key(&v.position, weld_eps);
@@ -2833,7 +2833,7 @@ mod manifold_report_sort_tests {
         let welded_vertices = weld_map.len();
 
         // Directed-edge multiset over welded indices; skip degenerate triangles.
-        let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut directed: FxHashMap<(u32, u32), u32> = FxHashMap::default();
         let mut degenerate_triangles = 0usize;
         let mut live_triangles = 0usize;
         // Union-find over welded vertices for component counting.
@@ -2855,7 +2855,7 @@ mod manifold_report_sort_tests {
 
         // The face of each directed edge's triangles (first and last seen), so a
         // defect can be put on the face it is on without a second pass.
-        let mut edge_face: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        let mut edge_face: FxHashMap<(u32, u32), (u32, u32)> = FxHashMap::default();
         let has_faces = mesh.face_map.len() == mesh.triangles.len();
         for (ti, tri) in mesh.triangles.iter().enumerate() {
             let a = welded_index[tri[0] as usize];
@@ -2880,7 +2880,7 @@ mod manifold_report_sort_tests {
         }
 
         // Aggregate undirected edges from the directed multiset.
-        let mut undirected: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut undirected: FxHashMap<(u32, u32), u32> = FxHashMap::default();
         let mut inconsistent_directed_edges = 0usize;
         for (&(u, v), &count) in &directed {
             if count > 1 {
@@ -2892,9 +2892,9 @@ mod manifold_report_sort_tests {
 
         let mut boundary_edges = 0usize;
         let mut nonmanifold_edges = 0usize;
-        let mut open_by_face: HashMap<u32, usize> = HashMap::new();
-        let mut fan_by_face: HashMap<u32, usize> = HashMap::new();
-        let mut flip_by_face: HashMap<u32, usize> = HashMap::new();
+        let mut open_by_face: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut fan_by_face: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut flip_by_face: FxHashMap<u32, usize> = FxHashMap::default();
         // The faces on either directed side of the undirected edge (u, v).
         let faces_of = |u: u32, v: u32| -> Vec<u32> {
             let mut out = Vec::new();
@@ -2933,14 +2933,14 @@ mod manifold_report_sort_tests {
                 }
             }
         }
-        let sorted = |m: HashMap<u32, usize>| {
+        let sorted = |m: FxHashMap<u32, usize>| {
             let mut v: Vec<(u32, usize)> = m.into_iter().collect();
             v.sort_unstable();
             v
         };
 
         // Components over vertices actually referenced by a live triangle.
-        let mut roots = std::collections::HashSet::new();
+        let mut roots = FxHashSet::default();
         for (&(u, v), _) in &directed {
             roots.insert(find(&mut parent, u));
             roots.insert(find(&mut parent, v));
@@ -2948,7 +2948,7 @@ mod manifold_report_sort_tests {
         let components = roots.len().max(1);
 
         let v_count = {
-            let mut used = std::collections::HashSet::new();
+            let mut used = FxHashSet::default();
             for (&(u, v), _) in &directed {
                 used.insert(u);
                 used.insert(v);
@@ -3393,8 +3393,8 @@ mod corner_projection_tests {
                 &model,
                 &TessellationParams::default(),
             );
-            let mut kept: HashMap<u32, CornerProjections> = HashMap::new();
-            let mut last: HashMap<u32, Option<(f64, f64)>> = HashMap::new();
+            let mut kept: FxHashMap<u32, CornerProjections> = FxHashMap::default();
+            let mut last: FxHashMap<u32, Option<(f64, f64)>> = FxHashMap::default();
             for (tri, &fid) in mesh.triangles.iter().zip(&mesh.face_map) {
                 let face = model.faces.get(fid).expect("face");
                 let surface = model.surfaces.get(face.surface_id).expect("surface");

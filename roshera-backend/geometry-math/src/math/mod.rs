@@ -43,6 +43,7 @@ pub mod continuity_analysis;
 pub mod enclosure;
 pub mod nurbs;
 // Rational spline curves read in place: evaluation, length, nearest point.
+pub mod spacing;
 pub mod spline_fit;
 pub mod spline_meet;
 pub mod spline_near;

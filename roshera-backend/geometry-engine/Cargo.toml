@@ -12,6 +12,7 @@ num-traits = "0.2"
 # exact arithmetic over a variable→kernel-measurement context.
 evalexpr = "11"
 arrayvec = "0.7"
+rustc-hash = "2"
 parking_lot = "0.12"
 lru = "0.12"
 rayon = "1.8"

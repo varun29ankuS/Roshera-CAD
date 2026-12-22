@@ -40,6 +40,7 @@ use super::edge_cache::{BoundaryClashKind, EdgeSampleCache};
 use super::surface::polygon_signed_area_uv;
 use super::trim_index::TrimIndex;
 use super::{MeshVertex, TessellationParams, TriangleMesh};
+use crate::math::spacing::SpacedPoints;
 use crate::math::{MathResult, Point3, Tolerance, Vector3};
 use crate::primitives::development::Development;
 use crate::primitives::face::Face;
@@ -47,6 +48,7 @@ use crate::primitives::r#loop::{Loop, LoopType};
 use crate::primitives::surface::Surface;
 use crate::primitives::surface::SurfacePoint;
 use crate::primitives::topology_builder::BRepModel;
+use rustc_hash::FxHashMap;
 
 /// Failure modes for `tessellate_curved_cdt`.
 ///
@@ -2713,8 +2715,8 @@ pub(crate) fn run_cdt(
     // triangle indices BACK to the original `pts2d` layout so the downstream
     // boundary/steiner index→3D resolution is unchanged.
     const WELD_UV: f64 = 1e-9;
-    let mut canon: std::collections::HashMap<(i64, i64), usize> =
-        std::collections::HashMap::with_capacity(pts2d.len());
+    let mut canon: FxHashMap<(i64, i64), usize> =
+        FxHashMap::with_capacity_and_hasher(pts2d.len(), Default::default());
     let mut orig_to_compact: Vec<usize> = Vec::with_capacity(pts2d.len());
     let mut compact_to_orig: Vec<usize> = Vec::new();
     let mut compact_pts: Vec<(f64, f64)> = Vec::new();
@@ -2894,7 +2896,7 @@ fn segments_overlapping_others(
     if missing.is_empty() {
         return 0;
     }
-    let mut next: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut next: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for &[a, b] in segments {
         next.entry(a).or_default().push(b);
     }
@@ -3458,8 +3460,7 @@ fn flip_edges_under_turned_facets<S: MeshChart + ?Sized>(
     };
     let edge_key = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
     for _pass in 0..TURNED_FACET_FLIP_PASSES {
-        let mut users: std::collections::HashMap<(usize, usize), Vec<usize>> =
-            std::collections::HashMap::new();
+        let mut users: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
         for (t, tri) in triangles.iter().enumerate() {
             for k in 0..3 {
                 users
@@ -3615,8 +3616,7 @@ fn walk_points_out_from_under_facets<S: MeshChart + ?Sized>(
     };
     let edge_key = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
     for _pass in 0..TURNED_FACET_WALK_PASSES {
-        let mut users: std::collections::HashMap<(usize, usize), Vec<usize>> =
-            std::collections::HashMap::new();
+        let mut users: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
         for (t, tri) in triangles.iter().enumerate() {
             for k in 0..3 {
                 users
@@ -3898,9 +3898,9 @@ fn collect_refinement_centroids<S: MeshChart + ?Sized>(
 /// positions are stored.
 #[derive(Default)]
 pub(crate) struct FidelityCache {
-    positions: std::collections::HashMap<(u64, u64), Option<Point3>>,
-    normals: std::collections::HashMap<(u64, u64), Option<Vector3>>,
-    verdicts: std::collections::HashMap<[(u64, u64); 3], Option<((f64, f64), f64)>>,
+    positions: FxHashMap<(u64, u64), Option<Point3>>,
+    normals: FxHashMap<(u64, u64), Option<Vector3>>,
+    verdicts: FxHashMap<[(u64, u64); 3], Option<((f64, f64), f64)>>,
     /// Time in each refinement-scan stage, for `ROSHERA_TESS_PROFILE`:
     /// fidelity scan, skinny scan, batch conflict filter, encroachment.
     stage: [std::time::Duration; 4],
@@ -4284,17 +4284,11 @@ fn scan_one_pass<S: MeshChart + ?Sized>(
     //     no-short-edge guarantee within the batch — without it the
     //     batch cascaded into ever-finer slivers.
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut additions: Vec<(f64, f64)> = Vec::with_capacity(candidates.len());
-    for &((u, v), r) in &candidates {
-        let min_sep = BATCH_SPACING_FACTOR * r;
-        let min_sep_sq = min_sep * min_sep;
-        let clear = additions
-            .iter()
-            .all(|&(au, av)| (au - u).powi(2) + (av - v).powi(2) >= min_sep_sq);
-        if clear {
-            additions.push((u, v));
-        }
+    let mut spaced = SpacedPoints::default();
+    for &(p, r) in &candidates {
+        spaced.offer(p, BATCH_SPACING_FACTOR * r);
     }
+    let mut additions = spaced.into_points();
 
     cache.stage[2] += t_stage.elapsed();
     // (4) Drop any candidate equal to (or within dedup tolerance of)

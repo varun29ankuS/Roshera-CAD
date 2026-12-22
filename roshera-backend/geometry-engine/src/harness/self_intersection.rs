@@ -19,7 +19,7 @@ use crate::primitives::topology_builder::BRepModel;
 use crate::tessellation::edge_cache::EdgeSampleCache;
 use crate::tessellation::mesh::TriangleMesh;
 use crate::tessellation::{tessellate_solid, TessellationParams};
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const EPS: f64 = 1.0e-9;
 
@@ -108,7 +108,7 @@ pub fn mesh_self_intersects_mesh(mesh: &TriangleMesh) -> bool {
 /// [`mesh_self_intersects_mesh`].
 fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
     let mut found: Vec<(usize, usize)> = Vec::new();
-    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
     if mesh.triangles.len() < 2 || cap == 0 {
         return found;
     }
@@ -129,7 +129,7 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
             (p.z * Q).round() as i64,
         )
     };
-    let mut canon: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let mut canon: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
     let mut next = 0u32;
     let welded: Vec<u32> = mesh
         .vertices
@@ -180,7 +180,7 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
             plan.oversized.len()
         );
     }
-    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut grid: FxHashMap<(i64, i64, i64), Vec<u32>> = FxHashMap::default();
     for (idx, span) in plan.spans.iter().enumerate() {
         let Some([(x0, x1), (y0, y1), (z0, z1)]) = *span else {
             continue;
@@ -633,7 +633,7 @@ fn judge_crossings(
     // joined by a crossing; a part with four separate shallow contacts is
     // four small questions, each with the whole budget, not one large one.
     let face_of = |t: usize| first.face_map.get(t).copied();
-    let mut group: HashMap<u32, u32> = HashMap::new(); // face -> group's lowest face
+    let mut group: FxHashMap<u32, u32> = FxHashMap::default(); // face -> group's lowest face
     for &(i, j) in &crossing {
         let (Some(fa), Some(fb)) = (face_of(i), face_of(j)) else {
             return stands();
@@ -902,14 +902,14 @@ fn shared_corner_crossings(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize
             [key(&c[0]), key(&c[1]), key(&c[2])]
         })
         .collect();
-    let mut at_corner: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut at_corner: FxHashMap<(i64, i64, i64), Vec<usize>> = FxHashMap::default();
     for (t, ks) in keys.iter().enumerate() {
         for k in ks {
             at_corner.entry(*k).or_default().push(t);
         }
     }
     let mut found = Vec::new();
-    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
     for sharing in at_corner.values() {
         for (x, &i) in sharing.iter().enumerate() {
             for &j in sharing.iter().skip(x + 1) {
@@ -1020,11 +1020,11 @@ fn face_depths(
     }
     // Then, for each pair of faces, the extremes of the facets the grid
     // found deepest (by either figure) are searched for.
-    let mut by_pair: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut by_pair: FxHashMap<(u32, u32), Vec<usize>> = FxHashMap::default();
     for (k, entry) in read.iter().enumerate() {
         by_pair.entry(entry.0).or_default().push(k);
     }
-    let mut deepest: HashMap<(u32, u32), FaceDepth> = HashMap::new();
+    let mut deepest: FxHashMap<(u32, u32), FaceDepth> = FxHashMap::default();
     for (key, members) in by_pair {
         let mut searched: Vec<usize> = Vec::new();
         for figure in [

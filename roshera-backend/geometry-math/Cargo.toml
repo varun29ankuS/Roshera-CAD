@@ -9,6 +9,8 @@ license = "AGPL-3.0-only"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "1.0"
 wide = "0.7"
+# A quick hash for tables keyed by numbers.
+rustc-hash = "2"
 
 [dev-dependencies]
 proptest = "1.5"

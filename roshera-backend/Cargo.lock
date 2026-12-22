@@ -2374,6 +2374,7 @@ dependencies = [
  "rayon",
  "resvg",
  "rstar",
+ "rustc-hash",
  "seq-macro",
  "serde",
  "serde_json",
@@ -2399,6 +2400,7 @@ name = "geometry-math"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustc-hash",
  "serde",
  "thiserror 1.0.69",
  "wide",
