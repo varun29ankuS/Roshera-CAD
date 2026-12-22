@@ -22,6 +22,7 @@ mod nurbs_intersection_invariants;
 mod nurbs_loft;
 mod nurbs_projection;
 mod nurbs_surface_invariants;
+mod offset_faces;
 mod primitive_mass_invariants;
 mod primitive_tess_watertight;
 mod revolution_closed_profile;

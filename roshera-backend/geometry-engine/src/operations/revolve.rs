@@ -2961,11 +2961,13 @@ fn create_meridian_edge(
 
     // Create arc
     let center = axis_origin + axis_component;
-    let arc = Arc::new(
+    // It starts at the start vertex, wherever round the axis that is.
+    let arc = Arc::with_x_axis(
         center,
         axis_direction,
+        radial_component,
         radius,
-        start_angle,
+        0.0,
         end_angle - start_angle,
     )?;
     let curve_id = model.curves.add(Box::new(arc));
