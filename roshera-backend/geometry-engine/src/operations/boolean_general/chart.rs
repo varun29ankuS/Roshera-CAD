@@ -84,6 +84,10 @@ pub(crate) enum Chart {
     },
 }
 
+/// `1 − cos θ` at or below which a direction is a sphere chart's own pole: `θ`
+/// about 1.4e-7, a hundred times what rounding turns a direction by.
+const AT_POLE: f64 = 1e-14;
+
 /// The inner radius of a torus's annulus chart: its outer is a period more.
 pub(crate) const TORUS_RHO0: f64 = std::f64::consts::TAU;
 
@@ -207,6 +211,14 @@ impl Chart {
             } => {
                 let w = unit(p - c).unwrap_or(-d);
                 let den = 1.0 - w.dot(&d);
+                // The chart's own pole has no image: past every one there is.
+                // Divided by a rounded nought its image came out at the
+                // chart's middle wherever the pole lies square to `e1` and
+                // `e2` to the last bit (operands placed on the axes), and the
+                // pole read inside a cap about the opposite point.
+                if den <= AT_POLE {
+                    return Vector2::new(1.0 / AT_POLE, 0.0);
+                }
                 let y = w.dot(&e2) / den;
                 Vector2::new(w.dot(&e1) / den, if mirror { -y } else { y })
             }

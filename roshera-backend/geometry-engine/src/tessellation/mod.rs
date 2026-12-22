@@ -3,10 +3,12 @@
 //! Converts analytical B-Rep models to triangle meshes for visualization and export.
 
 pub mod adaptive;
+pub(crate) mod contact_chords;
 pub mod curve;
 pub(crate) mod curved_cdt;
 pub mod edge_cache;
 pub mod mesh;
+pub(crate) mod sphere_trim;
 pub mod surface;
 pub(crate) mod trim_index;
 
@@ -626,6 +628,7 @@ pub(crate) fn tessellate_shell_with(
             weld_start_vertices,
             weld_start_triangles,
         );
+        contact_chords::part_shared_chords(shell, model, cache, mesh, weld_start_triangles);
     }
     if let Some(t0) = weld_t0 {
         eprintln!(

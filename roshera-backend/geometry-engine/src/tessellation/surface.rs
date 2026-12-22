@@ -1683,6 +1683,10 @@ pub(crate) fn triangulate_planar_polygon(
                     return t;
                 }
             }
+            if let Some(t) = triangulate_exactly(&pts2d, outer_range, &inner_ranges) {
+                trace("did not tile its polygon; the exact triangulation did");
+                return t;
+            }
             trace("did not tile its polygon in any frame");
             tris
         }
@@ -1742,6 +1746,10 @@ pub(crate) fn triangulate_planar_polygon(
                         .flatten()
                         .inspect(|_| trace("read its straight runs as crossing; triangulated without them and split them back in"))
                 });
+            let recovered = recovered.or_else(|| {
+                triangulate_exactly(&pts2d, outer_range, &inner_ranges)
+                    .inspect(|_| trace("refused; the exact triangulation took it"))
+            });
             recovered.unwrap_or_else(|| {
                 tracing::warn!(
                     "triangulate_planar_polygon: cdt failed ({:?}); emitting no triangles",
@@ -1765,10 +1773,46 @@ pub(crate) fn triangulate_planar_polygon(
                 trace("panicked on a straight run of vertices; triangulated without them and split them back in");
                 return tris;
             }
+            if let Some(tris) = triangulate_exactly(&pts2d, outer_range, &inner_ranges) {
+                trace("panicked; the exact triangulation took it");
+                return tris;
+            }
             tracing::warn!("triangulate_planar_polygon: cdt panicked; emitting no triangles");
             Vec::new()
         }
     }
+}
+
+/// The polygon by the exact-predicate triangulation the curved faces use,
+/// where `cdt` gave nothing usable: that crate panics on ordinary polygons
+/// whose vertices share a coordinate (a square with a nine-sided hole, four
+/// pairs of whose vertices stand level, came back with no triangle and left
+/// the solid open). Kept only where every side of the polygon is an edge of
+/// it and the triangles cover the polygon once; an outline that crosses
+/// itself is refused by the triangulation.
+fn triangulate_exactly(
+    pts2d: &[(f64, f64)],
+    outer: (usize, usize),
+    holes: &[(usize, usize)],
+) -> Option<Vec<[usize; 3]>> {
+    let mut segments: Vec<[usize; 2]> = Vec::new();
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut of: Vec<usize> = Vec::new();
+    for &(s, e) in std::iter::once(&outer).chain(holes) {
+        let base = points.len();
+        let n = e - s;
+        for i in 0..n {
+            points.push(pts2d[s + i]);
+            of.push(s + i);
+            segments.push([base + i, base + (i + 1) % n]);
+        }
+    }
+    let (tris, split) = super::curved_cdt::triangulate_segments(&points, &segments).ok()?;
+    if !split.is_empty() {
+        return None;
+    }
+    let tris: Vec<[usize; 3]> = tris.into_iter().map(|t| t.map(|i| of[i])).collect();
+    tiles_polygon(pts2d, &tris, outer, holes).then_some(tris)
 }
 
 /// Last-resort triangulation for a hole-free contour `cdt` refused.
@@ -4268,7 +4312,57 @@ fn tessellate_spherical_polygon(
     true
 }
 
+/// A sphere face, meshed by the first of the paths below that takes it, and
+/// where what that path gave does not end on the face's own edges, from the
+/// edges ([`super::sphere_trim`]).
 fn tessellate_spherical_face(
+    face: &Face,
+    model: &BRepModel,
+    params: &TessellationParams,
+    cache: &EdgeSampleCache,
+    mesh: &mut TriangleMesh,
+) {
+    let mut part = TriangleMesh::new();
+    tessellate_spherical_by_shape(face, model, params, cache, &mut part);
+    let sphere = model.surfaces.get(face.surface_id).and_then(|s| {
+        s.as_any()
+            .downcast_ref::<crate::primitives::surface::Sphere>()
+    });
+    if let Some(sphere) = sphere {
+        if let Some(rims) = super::sphere_trim::rims(face, model, cache) {
+            if !super::sphere_trim::meets_its_rims(&part, &rims) {
+                let tau = std::f64::consts::TAU;
+                let step = tau / arc_steps_for_quality(tau, sphere.radius, params).max(12) as f64;
+                let from_rims =
+                    super::sphere_trim::mesh_from_rims(face, sphere, model, &rims, step);
+                if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
+                    eprintln!(
+                        "[tess] sphere face {} did not meet its edges; from its edges: {}",
+                        face.id,
+                        from_rims
+                            .as_ref()
+                            .map_or("refused".into(), |m| format!("{} tris", m.triangles.len()))
+                    );
+                }
+                if let Some(m) = from_rims {
+                    part = m;
+                }
+            }
+        }
+    }
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend(part.vertices);
+    mesh.triangles.extend(
+        part.triangles
+            .into_iter()
+            .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+    );
+    mesh.weld_refusals.non_finite += part.weld_refusals.non_finite;
+    mesh.weld_refusals.unaddressable += part.weld_refusals.unaddressable;
+}
+
+/// [`tessellate_spherical_face`]'s paths, each for one shape of face.
+fn tessellate_spherical_by_shape(
     face: &Face,
     model: &BRepModel,
     params: &TessellationParams,
@@ -13639,6 +13733,22 @@ enum LoopMembership {
 /// `closest_point` projections (~2e-14).
 const LOOP_DEGENERATE_AREA_TOL: f64 = 1e-12;
 
+/// Whether a loop walks each of its edges once each way: seams alone, which
+/// bound nothing.
+fn walks_every_edge_both_ways(loop_data: &crate::primitives::r#loop::Loop) -> bool {
+    let uses = || {
+        loop_data
+            .edges
+            .iter()
+            .zip(loop_data.orientations.iter())
+            .map(|(&e, &forward)| (e, forward))
+    };
+    uses().all(|(e, forward)| {
+        uses().filter(|&u| u == (e, forward)).count()
+            == uses().filter(|&u| u == (e, !forward)).count()
+    })
+}
+
 /// A loop's polygon read by the winding test alone: [`LoopMembership::Fixed`]
 /// (`is_outer`: the whole domain for an outer loop, no hole for an inner one)
 /// when it has fewer than 3 samples or no area, else
@@ -13649,6 +13759,10 @@ fn polygon_membership(polygon: Vec<(f64, f64)>, is_outer: bool) -> LoopMembershi
     }
     LoopMembership::Polygon(polygon)
 }
+
+/// How far beside a loop sample's own `u` [`wrapping_parity`] reads again, in
+/// radians: past any rounding of `u`, and a millionth of a sample's step.
+const BESIDE_A_SAMPLE: f64 = 1e-9;
 
 /// Inside a face bounded by loops that go around a cylinder: an ODD number of
 /// those loops lie above `(u, v)` along the cylinder's axis direction.
@@ -13685,27 +13799,45 @@ fn wrapping_parity(u: f64, v: f64, loops: &[&LoopMembership]) -> bool {
             -*period
         };
         let closing = (polygon[0].0 + shift, polygon[0].1);
-        for k in 0..n {
-            let a = polygon[k];
-            let b = if k + 1 < n { polygon[k + 1] } else { closing };
-            // Each segment is read at the image of `u` within its own span:
-            // the loop's samples cover one period, but not the window
-            // `[lo, lo + period)` -- a trace run towards lower `u` covers
-            // `(lo - step, lo + period - step]` with its closing segment --
-            // and points within one sample step of the window's edge found
-            // no crossing. On a sphere cap whose loop is one edge of 20
-            // samples, that step was 0.31 rad: points beside the ball's
-            // seam read inside a cap far away.
-            let (s0, s1) = (a.0.min(b.0), a.0.max(b.0));
-            let uq = s0 + (u - s0).rem_euclid(*period);
-            if !(uq < s1) {
-                continue;
+        // The segments over `u`, and those of them above `v`.
+        let over = |u: f64| -> (usize, usize) {
+            let (mut spans, mut above) = (0usize, 0usize);
+            for k in 0..n {
+                let a = polygon[k];
+                let b = if k + 1 < n { polygon[k + 1] } else { closing };
+                // Each segment is read at the image of `u` within its own span:
+                // the loop's samples cover one period, but not the window
+                // `[lo, lo + period)` -- a trace run towards lower `u` covers
+                // `(lo - step, lo + period - step]` with its closing segment --
+                // and points within one sample step of the window's edge found
+                // no crossing. On a sphere cap whose loop is one edge of 20
+                // samples, that step was 0.31 rad: points beside the ball's
+                // seam read inside a cap far away.
+                let (s0, s1) = (a.0.min(b.0), a.0.max(b.0));
+                let uq = s0 + (u - s0).rem_euclid(*period);
+                if !(uq < s1) {
+                    continue;
+                }
+                spans += 1;
+                let t = (uq - a.0) / (b.0 - a.0);
+                if a.1 + t * (b.1 - a.1) > v {
+                    above += 1;
+                }
             }
-            let t = (uq - a.0) / (b.0 - a.0);
-            if a.1 + t * (b.1 - a.1) > v {
-                above += 1;
-            }
-        }
+            (spans, above)
+        };
+        // A loop that goes once round lies over every `u` an odd number of
+        // times. Read an even number, `u` is a sample's own to the last bit
+        // and rounding put it past the end of both segments that meet there:
+        // it is read again a hair to one side. (Read as it was, a point
+        // straight below a rod's seam fell in the hollow a ball had left in
+        // the rod's far end, 20 mm away.)
+        let (_, crossed) = [0.0, BESIDE_A_SAMPLE, -BESIDE_A_SAMPLE]
+            .into_iter()
+            .map(|du| over(u + du))
+            .find(|(spans, _)| spans % 2 == 1)
+            .unwrap_or_else(|| over(u));
+        above += crossed;
     }
     above % 2 == 1
 }
@@ -13719,6 +13851,22 @@ impl LoopMembership {
         let (Some(loop_data), Some(surface)) = (model.loops.get(loop_id), surface) else {
             return Self::Fixed(false);
         };
+        // A torus's own seams, each walked there and back, cut it open and
+        // bound nothing: the face is the whole of it. Their trace is no
+        // outline to test against. The seam circles start away from the
+        // vertex they meet at, so it jumps from one to the next, by a period
+        // or not as the last bit falls: turned one way, a ring read hollow
+        // over a quarter of the space round it, and points there were placed
+        // by its seams instead (443 of 1619 on the wrong side of it).
+        if surface.surface_type() == crate::primitives::surface::SurfaceType::Torus
+            && !loop_data.edges.is_empty()
+            && walks_every_edge_both_ways(loop_data)
+        {
+            return Self::Fixed(matches!(
+                loop_data.loop_type,
+                crate::primitives::r#loop::LoopType::Outer
+            ));
+        }
         let polygon = get_loop_polygon_2d(loop_data, model, surface);
         // A loop that goes once around a cylinder or a cone, or once round a
         // pole of a sphere: its unwrapped trace ends a whole period from

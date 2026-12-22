@@ -1028,10 +1028,18 @@ fn a_rod_through_a_balls_poles() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Two curved faces within the band of touching but past rounding (5e-8
-/// mm): balls apart and overlapping by it, cylinders side by side apart by
-/// it, and equal crossing cylinders whose radii differ by it. Each is
-/// refused as a contact, with nothing written.
+/// Two curved faces within the band of touching but past rounding, where the
+/// sliver between them cannot be shown right: a ball in a ball a hair (5e-8
+/// mm) short of its skin, balls overlapping by ten hairs, cylinders side by
+/// side overlapping by a hair, and equal crossing cylinders whose radii differ
+/// by one. Each is refused as a contact, with nothing written.
+///
+/// Until P3d6 this held balls a hair apart and a hair overlapping, and
+/// cylinders a hair apart, refused too. Surfaces each outside the other a hair
+/// apart meet nowhere, and balls that overlap by less than the tolerance are
+/// taken as touching: both are answered now
+/// (`tests/boolean_general_contacts.rs`), and the test stands on pairs that
+/// are still refused.
 #[test]
 fn curved_faces_a_hair_from_touching_are_refused() {
     let hair = 5e-8;
@@ -1039,32 +1047,37 @@ fn curved_faces_a_hair_from_touching_are_refused() {
     type Make = Box<dyn Fn(&mut BRepModel) -> (u32, u32)>;
     let cases: Vec<(&str, Make)> = vec![
         (
-            "balls a hair apart",
+            "a ball in a ball a hair short of its skin",
             Box::new(move |m: &mut BRepModel| {
                 (
                     ball(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0),
-                    ball(m, Matrix4::IDENTITY, Point3::new(3.5 + hair, 0.0, 0.0), 1.5),
+                    ball(m, Matrix4::IDENTITY, Point3::new(0.5 - hair, 0.0, 0.0), 1.5),
                 )
             }),
         ),
         (
-            "balls overlapping by a hair",
+            "balls overlapping by ten hairs",
             Box::new(move |m: &mut BRepModel| {
                 (
                     ball(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0),
-                    ball(m, Matrix4::IDENTITY, Point3::new(3.5 - hair, 0.0, 0.0), 1.5),
+                    ball(
+                        m,
+                        Matrix4::IDENTITY,
+                        Point3::new(3.5 - 10.0 * hair, 0.0, 0.0),
+                        1.5,
+                    ),
                 )
             }),
         ),
         (
-            "cylinders side by side a hair apart",
+            "cylinders side by side overlapping by a hair",
             Box::new(move |m: &mut BRepModel| {
                 (
                     cylinder(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0, 5.0),
                     cylinder(
                         m,
                         Matrix4::IDENTITY,
-                        Point3::new(3.0 + hair, 0.0, 0.0),
+                        Point3::new(3.0 - hair, 0.0, 0.0),
                         1.0,
                         5.0,
                     ),

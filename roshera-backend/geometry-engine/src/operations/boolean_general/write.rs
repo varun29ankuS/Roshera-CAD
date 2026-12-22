@@ -232,13 +232,15 @@ pub(crate) fn write_solid(model: &mut BRepModel, sewn: &Sewn) -> OperationResult
 }
 
 /// `boolean_operation`'s bookkeeping after the result is built, in its
-/// order.
+/// order. `taken` lists the overlaps the pipeline took as contacts (how deep,
+/// where): the recorded operation says so.
 pub(crate) fn finish(
     model: &mut BRepModel,
     a: SolidId,
     b: SolidId,
     op: BooleanOp,
     result: SolidId,
+    taken: &[(f64, Point3)],
 ) -> OperationResult<()> {
     model.set_solid_provenance(
         result,
@@ -287,13 +289,22 @@ pub(crate) fn finish(
             PrunedKind::Shell | PrunedKind::Solid => None,
         })
         .collect();
+    let mut parameters = serde_json::json!({
+        "solid_a": a,
+        "solid_b": b,
+        "operation": format!("{:?}", op),
+    });
+    if !taken.is_empty() {
+        parameters["taken_as_contact"] = taken
+            .iter()
+            .map(|(overlap, at)| {
+                serde_json::json!({ "overlap_mm": overlap, "at": [at.x, at.y, at.z] })
+            })
+            .collect();
+    }
     model.record_operation(
         crate::operations::recorder::RecordedOperation::new(op_kind)
-            .with_parameters(serde_json::json!({
-                "solid_a": a,
-                "solid_b": b,
-                "operation": format!("{:?}", op),
-            }))
+            .with_parameters(parameters)
             .with_input_solids([a as u64, b as u64])
             .with_output_solids([result as u64])
             .with_deleted_solids(deleted)

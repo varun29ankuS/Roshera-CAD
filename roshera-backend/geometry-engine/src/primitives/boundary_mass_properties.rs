@@ -266,6 +266,9 @@ const POLE_LINE_NODES: usize = 64;
 /// is that far across when the balls overlap by about half its square: at
 /// 1e-5, a hair of 5e-11 of a radius.
 const MIN_POLE_CLEARANCE: f64 = 1e-5;
+/// The pole clearance below which a band of a sphere is integrated about its
+/// own axis instead ([`FacePrep::band_axis`]).
+const NARROW_BAND: f64 = 1e-2;
 
 /// The closed-form parametrization the integrator uses for a face's surface.
 /// It describes the SAME point set as the kernel surface (checked at the
@@ -412,6 +415,41 @@ struct Segment<'a> {
     s1: f64,
     loop_index: usize,
     samples: [Point3; PRE_SAMPLES + 1],
+}
+
+/// Halvings [`turn_between`] takes a step through: a billionth of a step,
+/// where a curve that passes [`MIN_POLE_CLEARANCE`] from a pole turns by far
+/// less than a right angle.
+const TURN_HALVINGS: u32 = 30;
+
+/// How far `u` turns along `curve` from `a` to `b`, each a parameter of the
+/// curve and its `u`: in steps of at most a right angle, so that none is read
+/// the wrong way round. A curve passing close by a pole turns half round it
+/// within one step of the pre-pass's even samples (the rims of a band a
+/// thousandth of its ball wide, about a pole on the band). A curve through
+/// the pole itself never settles and is refused.
+fn turn_between(
+    curve: &dyn Curve,
+    param: &Param,
+    a: (f64, f64),
+    b: (f64, f64),
+    halvings: u32,
+) -> Result<f64, BoundaryRefusal> {
+    let step = wrap(b.1 - a.1);
+    if halvings < TURN_HALVINGS && step.abs() <= 0.5 * PI {
+        return Ok(step);
+    }
+    if halvings == 0 {
+        return Err(BoundaryRefusal::SingularBoundary);
+    }
+    let s = 0.5 * (a.0 + b.0);
+    let p = curve
+        .evaluate(s)
+        .map_err(|_| BoundaryRefusal::CurveEvaluation)?
+        .position;
+    let mid = (s, param.invert(&p).0);
+    Ok(turn_between(curve, param, a, mid, halvings - 1)?
+        + turn_between(curve, param, mid, b, halvings - 1)?)
 }
 
 /// A face gathered for integration.
@@ -872,9 +910,47 @@ impl<'a> FacePrep<'a> {
         })
     }
 
+    /// The axis a narrow band round a sphere is integrated about: square to
+    /// the plane its first loop runs round in, where the face has two loops
+    /// and each winds once round that axis, so that the band holds neither
+    /// pole. A pole on the band itself stands as near its rims as the band is
+    /// narrow, and the rules do not converge on a rim passing it (a ball
+    /// 6e-6 wider than the rod through its centre shows as a band 0.002 of
+    /// its radius wide). `None` for any other face.
+    fn band_axis(&self, s: &Sphere) -> Option<Vector3> {
+        if self.loops != 2 {
+            return None;
+        }
+        let steps = |loop_index: usize| {
+            self.segments
+                .iter()
+                .filter(move |seg| seg.loop_index == loop_index)
+                .flat_map(|seg| seg.samples.windows(2))
+                .map(|w| (w[0] - s.center, w[1] - s.center))
+        };
+        let z = steps(0)
+            .fold(Vector3::ZERO, |a, (p, q)| a + p.cross(&q))
+            .normalize()
+            .ok()?;
+        let x = z.perpendicular().normalize().ok()?;
+        let y = z.cross(&x);
+        let winds = |l: usize| {
+            let turn: f64 = steps(l)
+                .map(|(p, q)| {
+                    let u = |d: Vector3| d.dot(&y).atan2(d.dot(&x));
+                    wrap(u(q) - u(p))
+                })
+                .sum();
+            (turn.abs() - TAU).abs() < 1e-6
+        };
+        (winds(0) && winds(1)).then_some(z)
+    }
+
     /// A sphere parametrization whose TOP pole (`v = π`) is the face's
     /// recorded interior point, with both poles clear of every boundary
-    /// sample. A whole (edgeless) sphere needs no interior point.
+    /// sample. A whole (edgeless) sphere needs no interior point. A band too
+    /// narrow to hold a pole is taken about its own axis
+    /// ([`Self::band_axis`]).
     fn sphere_param(&self, s: &Sphere) -> Result<Param, BoundaryRefusal> {
         let z = if self.segments.is_empty() {
             s.north_dir
@@ -894,13 +970,25 @@ impl<'a> FacePrep<'a> {
                 .normalize()
                 .map_err(|_| BoundaryRefusal::SingularBoundary)?
         };
-        for seg in &self.segments {
-            for p in &seg.samples {
-                let d = (*p - s.center) * (1.0 / s.radius);
-                if (d - z).magnitude().min((d + z).magnitude()) < MIN_POLE_CLEARANCE {
-                    return Err(BoundaryRefusal::SingularBoundary);
-                }
-            }
+        let clear = |z: Vector3| {
+            self.segments
+                .iter()
+                .flat_map(|seg| &seg.samples)
+                .map(|p| {
+                    let d = (*p - s.center) * (1.0 / s.radius);
+                    (d - z).magnitude().min((d + z).magnitude())
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let z = if clear(z) < NARROW_BAND {
+            self.band_axis(s)
+                .filter(|&a| clear(a) > NARROW_BAND)
+                .unwrap_or(z)
+        } else {
+            z
+        };
+        if clear(z) < MIN_POLE_CLEARANCE {
+            return Err(BoundaryRefusal::SingularBoundary);
         }
         let x = z
             .perpendicular()
@@ -1010,10 +1098,21 @@ impl<'a> FacePrep<'a> {
                     } else {
                         u - pu
                     };
-                    if param.periodic() && step.abs() > 0.75 * PI {
-                        return Err(BoundaryRefusal::SingularBoundary);
-                    }
-                    du += step;
+                    // A step that long may have gone round the other way:
+                    // read again between its two samples.
+                    du += if param.periodic() && step.abs() > 0.75 * PI {
+                        let at =
+                            |k: usize| seg.s0 + (seg.s1 - seg.s0) * (k as f64 / PRE_SAMPLES as f64);
+                        turn_between(
+                            seg.curve,
+                            &param,
+                            (at(i - 1), pu),
+                            (at(i), u),
+                            TURN_HALVINGS,
+                        )?
+                    } else {
+                        step
+                    };
                 }
                 prev_u = Some(u);
             }
@@ -1121,6 +1220,18 @@ impl<'a> FacePrep<'a> {
                 // (about the ball's volume), and came out 5% to 70% off.
                 eps[l] = winding[l] as f64;
                 PI
+            }
+            (Param::Sphere { .. }, &[l1, l2]) => {
+                // A band that holds neither pole ([`Self::band_axis`]): as a
+                // cylinder's, integrated from its own middle.
+                let (lower, upper) = if mean_v(l1) < mean_v(l2) {
+                    (l1, l2)
+                } else {
+                    (l2, l1)
+                };
+                eps[lower] = winding[lower] as f64;
+                eps[upper] = -(winding[upper] as f64);
+                0.5 * (mean_v(l1) + mean_v(l2))
             }
             // No loop winds round the poles: the face holds both, and is
             // integrated from the bottom one with the closing line (below).

@@ -206,7 +206,7 @@ fn weld_key(p: &crate::math::vector3::Point3, eps: f64) -> (i64, i64, i64) {
 /// This fn contains the entire connectivity analysis that was previously inlined
 /// in [`manifold_report`]; the wrapper now delegates here after tessellating.
 pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<ManifoldReport> {
-    manifold_report_mesh_by_body(mesh, weld_eps, None)
+    manifold_report_mesh_by_body(mesh, weld_eps, None, &[])
 }
 
 /// [`manifold_report_mesh`], each mesh vertex welded only to vertices of its
@@ -217,10 +217,18 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
 /// are judged each on its own: closed, manifold and oriented per body. Bodies
 /// whose interiors overlap are the self-intersection check's to flag. With
 /// `None`, or one body, this is [`manifold_report_mesh`] exactly.
+///
+/// `pinches` are points where one body's B-Rep holds several vertices
+/// ([`pinched_vertices`]): there its surface passes through the point more
+/// than once, each time as a sheet of its own (a ring cut by a plane that
+/// touches it from inside narrows to a point). Welded by position the sheets'
+/// vertices are one; they are counted as many as the fans of triangles that
+/// meet there without sharing an edge, or `V - E + F` is that of no surface.
 pub(crate) fn manifold_report_mesh_by_body(
     mesh: &TriangleMesh,
     weld_eps: f64,
     body: Option<&[u32]>,
+    pinches: &[(u32, crate::math::Point3)],
 ) -> Option<ManifoldReport> {
     use rayon::prelude::*;
     if mesh.triangles.is_empty() {
@@ -348,6 +356,21 @@ pub(crate) fn manifold_report_mesh_by_body(
         let k = vertex_component[a as usize];
         triangle_component[ti] = k;
         component_tallies[k as usize].triangles += 1;
+    }
+
+    for (b, p) in pinches {
+        let (x, y, z) = weld_key(p, weld_eps);
+        let Ok(k) = by_key.binary_search_by_key(&(*b, x, y, z), |&i| keys[i as usize]) else {
+            continue;
+        };
+        let id = welded_index[by_key[k] as usize];
+        let extra = triangle_fans(mesh, &welded_index, id).saturating_sub(1);
+        if let Some(t) = vertex_component
+            .get(id as usize)
+            .and_then(|&c| component_tallies.get_mut(c as usize))
+        {
+            t.vertices += extra;
+        }
     }
 
     // Undirected edges: both directions of a pair, grouped by sorting.
@@ -518,9 +541,75 @@ pub fn manifold_and_shell_orientation_report_of_mesh(
     Vec<crate::primitives::provenance::MisorientedShell>,
 )> {
     let body = vertex_bodies(model, solid, mesh);
-    let report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref())?;
+    let pinches = pinched_vertices(model, solid, weld_eps);
+    let report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref(), &pinches)?;
     let witnesses = misoriented_shells(model, solid, mesh);
     Some((report, witnesses))
+}
+
+/// The fans of triangles round welded vertex `id`: triangles that share an
+/// edge there are one fan.
+fn triangle_fans(mesh: &TriangleMesh, welded_index: &[u32], id: u32) -> usize {
+    // Each triangle at the vertex as its two other corners; fans joined
+    // corner by corner.
+    let mut fans: Vec<Vec<u32>> = Vec::new();
+    for tri in &mesh.triangles {
+        let ids = tri.map(|v| welded_index[v as usize]);
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] || !ids.contains(&id) {
+            continue;
+        }
+        let mut fan: Vec<u32> = ids.into_iter().filter(|&v| v != id).collect();
+        fans.retain(|f| {
+            let joined = f.iter().any(|v| fan.contains(v));
+            if joined {
+                fan.extend(f);
+            }
+            !joined
+        });
+        fans.push(fan);
+    }
+    fans.len()
+}
+
+/// Where two vertices of one shell of `solid` stand at one point, to
+/// `weld_eps`: the shell's index in `Solid::all_shells` order (0 for a solid
+/// of one shell, as [`vertex_bodies`] numbers them) and the point, once each.
+fn pinched_vertices(
+    model: &BRepModel,
+    solid: SolidId,
+    weld_eps: f64,
+) -> Vec<(u32, crate::math::Point3)> {
+    let Some(shells) = model.solids.get(solid).map(|s| s.all_shells()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, shell_id) in shells.iter().enumerate() {
+        let Some(shell) = model.shells.get(*shell_id) else {
+            continue;
+        };
+        let mut vertices: Vec<u32> = shell
+            .faces
+            .iter()
+            .filter_map(|&f| model.faces.get(f))
+            .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()))
+            .filter_map(|l| model.loops.get(l))
+            .flat_map(|l| l.edges.iter().copied())
+            .filter_map(|e| model.edges.get(e))
+            .flat_map(|e| [e.start_vertex, e.end_vertex])
+            .collect();
+        vertices.sort_unstable();
+        vertices.dedup();
+        let mut at: Vec<((i64, i64, i64), crate::math::Point3)> = vertices
+            .iter()
+            .filter_map(|&v| model.vertices.get(v))
+            .map(|v| (weld_key(&v.point(), weld_eps), v.point()))
+            .collect();
+        at.sort_unstable_by_key(|(k, _)| *k);
+        for same in at.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1) {
+            out.push((index as u32, same[0].1));
+        }
+    }
+    out
 }
 
 /// Each mesh vertex's body: the index, in `Solid::all_shells` order, of the

@@ -203,9 +203,21 @@ fn spread(len: usize, n: usize) -> Vec<usize> {
     out
 }
 
+/// Where a face with no edges is sampled, as fractions of its surface's
+/// parameter range: off the middle and off each other's symmetries, so that
+/// where one lies on a contact (a ball touching the wall round it does so at
+/// the middle of its range, or all round its equator) the others do not.
+const SEAMLESS_SAMPLES: [(f64, f64); 5] = [
+    (0.137, 0.311),
+    (0.419, 0.683),
+    (0.583, 0.229),
+    (0.761, 0.569),
+    (0.907, 0.421),
+];
+
 /// Points ON a shell, for testing which other shells enclose it: some of its
-/// vertices, and for a face with no edges at all (a seamless sphere) the
-/// point at the middle of the surface's parameter range.
+/// vertices, and for a face with no edges at all (a seamless sphere) points
+/// over the surface's parameter range ([`SEAMLESS_SAMPLES`]).
 fn brep_shell_samples(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
     let mut vertices: Vec<u32> = Vec::new();
     let mut seamless: Vec<Point3> = Vec::new();
@@ -232,10 +244,12 @@ fn brep_shell_samples(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
         if !any_edge {
             if let Some(surface) = model.surfaces.get(face.surface_id) {
                 let ((u0, u1), (v0, v1)) = surface.parameter_bounds();
-                let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-                if u.is_finite() && v.is_finite() {
-                    if let Ok(p) = surface.point_at(u, v) {
-                        seamless.push(p);
+                for (fu, fv) in SEAMLESS_SAMPLES {
+                    let (u, v) = (u0 + (u1 - u0) * fu, v0 + (v1 - v0) * fv);
+                    if u.is_finite() && v.is_finite() {
+                        if let Ok(p) = surface.point_at(u, v) {
+                            seamless.push(p);
+                        }
                     }
                 }
             }
@@ -724,6 +738,7 @@ mod tests {
             &mesh,
             ON_SURFACE,
             Some(&body),
+            &[],
         )
         .ok_or(MeshBettiError::Absent)?;
         mesh_betti(&report, &mesh)

@@ -681,6 +681,38 @@ pub fn boundary_pseudonormal_in_shells(
     shells: &[ShellId],
     nearest: &NearestBoundary,
 ) -> Option<Vector3> {
+    match pseudonormal_or_cusp(model, shells, nearest)? {
+        Side::Normal(n) => Some(n),
+        Side::Cusp { .. } => None,
+    }
+}
+
+/// What the boundary round a nearest point says of the side of every point
+/// it is nearest to.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    /// The angle-weighted pseudonormal ([`boundary_pseudonormal`]).
+    Normal(Vector3),
+    /// A CUSP: the sheets of the boundary are tangent there and face opposite
+    /// ways (two crossing cylinders of one radius part along two arcs that
+    /// meet at such a tip), so their weighted normals cancel and no normal
+    /// decides. A point nearest to it is outside where the material runs out
+    /// to nothing between the sheets, and inside where the empty space does.
+    Cusp { inside: bool },
+}
+
+/// The fraction of the weights' total at or below which the weighted normals
+/// have cancelled: sheets a millionth of a radian from closing on each other,
+/// far past what rounding turns a normal by.
+const CUSP: f64 = 1e-6;
+
+/// [`boundary_pseudonormal_in_shells`], and where the normals cancel, which
+/// side the cusp leaves its nearest points on ([`cusp_side`]).
+fn pseudonormal_or_cusp(
+    model: &BRepModel,
+    shells: &[ShellId],
+    nearest: &NearestBoundary,
+) -> Option<Side> {
     let q = nearest.point;
     let tol = model.tolerance();
     // Outward unit normal of `face_id` at the boundary point `q`.
@@ -722,19 +754,24 @@ pub fn boundary_pseudonormal_in_shells(
         out
     };
 
-    let sum = match nearest.feature {
-        NearestFeature::Face => outward(nearest.face)?,
-        NearestFeature::ConeApex => cone_apex_normal(model, nearest.face)?,
+    let mut weights = 0.0;
+    let (sum, round) = match nearest.feature {
+        NearestFeature::Face => return outward(nearest.face).map(Side::Normal),
+        NearestFeature::ConeApex => {
+            return cone_apex_normal(model, nearest.face).map(Side::Normal);
+        }
         NearestFeature::Edge(eid) => {
             let mut n = Vector3::ZERO;
-            for (fid, uses) in faces_walking(&|e| e == eid) {
+            let round = faces_walking(&|e| e == eid);
+            for (fid, uses) in &round {
                 // A seam edge is walked twice by the same face: count it once
                 // per use, the same direction either way.
-                if let Some(nf) = outward(fid) {
+                if let Some(nf) = outward(*fid) {
                     n = n + nf * uses.len() as f64;
+                    weights += uses.len() as f64;
                 }
             }
-            n
+            (n, round)
         }
         NearestFeature::Vertex(vid) => {
             let incident = |e: EdgeId| {
@@ -744,10 +781,13 @@ pub fn boundary_pseudonormal_in_shells(
                     .is_some_and(|ed| ed.start_vertex == vid || ed.end_vertex == vid)
             };
             let mut n = Vector3::ZERO;
-            for (fid, uses) in faces_walking(&incident) {
+            let round = faces_walking(&incident);
+            for (fid, uses) in &round {
+                let fid = *fid;
                 // A cone face whose corner is its apex: no one normal there.
-                if let Some(nc) = cone_apex_corner_normal(model, fid, vid, &uses) {
+                if let Some(nc) = cone_apex_corner_normal(model, fid, vid, uses) {
                     n = n + nc;
+                    weights += nc.magnitude();
                     continue;
                 }
                 let Some(nf) = outward(fid) else {
@@ -755,8 +795,10 @@ pub fn boundary_pseudonormal_in_shells(
                 };
                 // Corner angle of this face at the vertex: between its two
                 // incident edges' tangents leaving the vertex, in the face's
-                // tangent plane. Any other configuration (a single closed
-                // edge, a seam vertex) weights the face equally.
+                // tangent plane; where the face walks more edges there (its
+                // seam runs out of the vertex too), the sum of its corners'
+                // ([`corner_angles`]). A corner that cannot be read weights
+                // the face as one.
                 let leaving = |eid: EdgeId| -> Option<Vector3> {
                     let ed = model.edges.get(eid)?;
                     let curve = model.curves.get(ed.curve_id)?;
@@ -776,14 +818,215 @@ pub fn boundary_pseudonormal_in_shells(
                         _ => 1.0,
                     }
                 } else {
-                    1.0
+                    corner_angles(model, fid, vid, &leaving).unwrap_or(1.0)
                 };
                 n = n + nf * weight;
+                weights += weight;
             }
-            n
+            (n, round)
         }
     };
-    sum.normalize().ok()
+    if sum.magnitude() > CUSP * weights {
+        return sum.normalize().ok().map(Side::Normal);
+    }
+    let faces: Vec<FaceId> = round.iter().map(|(f, _)| *f).collect();
+    cusp_side(model, q, nearest.feature, &faces).map(|inside| Side::Cusp { inside })
+}
+
+/// The angle face `fid` fills round vertex `vid`: over each place one of its
+/// loops comes into the vertex along one edge and leaves along the next, the
+/// angle between the two, `leaving` giving the direction an edge leaves the
+/// vertex in. An edge walked in and straight back out (a seam that ends
+/// there) turns all the way round. `None` where a direction cannot be read.
+fn corner_angles(
+    model: &BRepModel,
+    fid: FaceId,
+    vid: VertexId,
+    leaving: &dyn Fn(EdgeId) -> Option<Vector3>,
+) -> Option<f64> {
+    let face = model.faces.get(fid)?;
+    let mut total = 0.0;
+    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+        let Some(lp) = model.loops.get(lid) else {
+            continue;
+        };
+        let uses: Vec<(EdgeId, bool)> = lp
+            .edges
+            .iter()
+            .copied()
+            .zip(lp.orientations.iter().copied())
+            .collect();
+        let end_of = |(e, forward): (EdgeId, bool), last: bool| {
+            let ed = model.edges.get(e)?;
+            Some(if forward == last {
+                ed.end_vertex
+            } else {
+                ed.start_vertex
+            })
+        };
+        for (k, &into) in uses.iter().enumerate() {
+            let out = *uses.get((k + 1) % uses.len())?;
+            if end_of(into, true)? != vid || end_of(out, false)? != vid {
+                continue;
+            }
+            total += if into.0 == out.0 {
+                // In and back out along one edge, or once round a closed one,
+                // which passes straight through its vertex.
+                if into.1 == out.1 {
+                    std::f64::consts::PI
+                } else {
+                    std::f64::consts::TAU
+                }
+            } else {
+                let (a, b) = (leaving(into.0)?, leaving(out.0)?);
+                a.dot(&b).clamp(-1.0, 1.0).acos()
+            };
+        }
+    }
+    (total > 0.0).then_some(total)
+}
+
+/// Which side the points nearest to the cusp at `q` lie on, `Some(true)` for
+/// inside: read a short way out from `q`, where the sheets of `faces` have
+/// parted. From a point `s` of one sheet, the opposite one's nearest point
+/// lies against `s`'s outward normal where the material is between them, and
+/// along it where the empty space is. Every pair of opposite sheets, stepped
+/// into by each, is read, and the widest gap says (a step that lands on a
+/// face's own edge finds the sheets meeting, a gap of nothing whose sign is
+/// rounding's); `None` where a gap nearly as wide says the other, or no step
+/// off the cusp lies in a face.
+fn cusp_side(
+    model: &BRepModel,
+    q: Point3,
+    feature: NearestFeature,
+    faces: &[FaceId],
+) -> Option<bool> {
+    let tol = model.tolerance();
+    // The edges at the cusp: the directions they leave it in, and the length
+    // of the shortest, which sizes the step.
+    let mut along: Vec<Vector3> = Vec::new();
+    let mut shortest = f64::INFINITY;
+    for &fid in faces {
+        let face = model.faces.get(fid)?;
+        for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            let Some(lp) = model.loops.get(lid) else {
+                continue;
+            };
+            for &eid in &lp.edges {
+                let ed = model.edges.get(eid)?;
+                let curve = model.curves.get(ed.curve_id)?;
+                let (t0, t1) = (ed.param_range.start, ed.param_range.end);
+                let at: Vec<(f64, f64)> = match feature {
+                    NearestFeature::Edge(e) if e == eid => {
+                        let (t, _) = curve.closest_point(&q, tol).ok()?;
+                        vec![(t.clamp(t0, t1), 1.0)]
+                    }
+                    NearestFeature::Vertex(v) => {
+                        [(ed.start_vertex, t0, 1.0), (ed.end_vertex, t1, -1.0)]
+                            .into_iter()
+                            .filter(|&(x, ..)| x == v)
+                            .map(|(_, t, s)| (t, s))
+                            .collect()
+                    }
+                    _ => continue,
+                };
+                if at.is_empty() {
+                    continue;
+                }
+                let mid = curve.point_at(0.5 * (t0 + t1)).ok()?;
+                let end = curve.point_at(t0).ok()?;
+                shortest = shortest.min((mid - end).magnitude());
+                for (t, sign) in at {
+                    let d = curve.evaluate(t).ok()?.derivative1 * sign;
+                    along.extend(d.normalize().ok());
+                }
+            }
+        }
+    }
+    if !(shortest > 0.0 && shortest.is_finite()) {
+        return None;
+    }
+    let read: Vec<(FaceId, &dyn Surface, FaceMembership<'_>, Vector3)> = faces
+        .iter()
+        .filter_map(|&fid| {
+            let face = model.faces.get(fid)?;
+            let surface = model.surfaces.get(face.surface_id)?;
+            let (u, v) = surface.closest_point(&q, tol).ok()?;
+            let n = (surface.normal_at(u, v).ok()? * face.orientation.sign())
+                .normalize()
+                .ok()?;
+            Some((fid, surface, FaceMembership::new(face, model), n))
+        })
+        .collect();
+    for step in [0.05, 0.01, 0.002] {
+        let h = step * shortest;
+        // The widest gap filled by material, and the widest left empty.
+        let (mut filled, mut empty) = (0.0_f64, 0.0_f64);
+        for (fid, surface, member, n) in &read {
+            // Into the face: between two of its edges, or off to a side of
+            // one.
+            let mut ways: Vec<Vector3> = Vec::new();
+            for (i, a) in along.iter().enumerate() {
+                // Between two edges that do not run on from each other.
+                ways.extend(
+                    along
+                        .iter()
+                        .skip(i + 1)
+                        .map(|b| *a + *b)
+                        .filter(|w| w.magnitude() > 0.1),
+                );
+                // Off to either side of the edge, straight and slanting
+                // (straight off one edge by a tip may run along the other).
+                for side in [n.cross(a), -n.cross(a)] {
+                    ways.extend([side, side + *a, side - *a]);
+                }
+            }
+            let orientation = model.faces.get(*fid)?.orientation.sign();
+            for way in ways {
+                let Ok(way) = (way - *n * way.dot(n)).normalize() else {
+                    continue;
+                };
+                let Some((s, ns)) = foot(*surface, member, &(q + way * h), tol) else {
+                    continue;
+                };
+                let ns = ns * orientation;
+                for (gid, other, theirs, m) in &read {
+                    if gid == fid || m.dot(n) >= 0.0 {
+                        continue;
+                    }
+                    let Some((g, _)) = foot(*other, theirs, &s, tol) else {
+                        continue;
+                    };
+                    let gap = (g - s).dot(&ns);
+                    if gap < 0.0 {
+                        filled = filled.max(-gap);
+                    } else {
+                        empty = empty.max(gap);
+                    }
+                }
+            }
+        }
+        let (wide, narrow) = (filled.max(empty), filled.min(empty));
+        if wide > 1e-6 * h * h / shortest && wide > 10.0 * narrow {
+            return Some(empty > filled);
+        }
+    }
+    None
+}
+
+/// The point of `surface` nearest `p` and the surface's normal there, where
+/// `member` holds it.
+fn foot(
+    surface: &dyn Surface,
+    member: &FaceMembership<'_>,
+    p: &Point3,
+    tol: crate::math::Tolerance,
+) -> Option<(Point3, Vector3)> {
+    let (u, v) = surface.closest_point(p, tol).ok()?;
+    if !member.contains(u, v) {
+        return None;
+    }
+    Some((surface.point_at(u, v).ok()?, surface.normal_at(u, v).ok()?))
 }
 
 /// `Some(true)` when `p` is inside the solid, decided by the pseudonormal at
@@ -795,8 +1038,22 @@ pub(crate) fn inside_by_pseudonormal(
     p: Point3,
     nearest: &NearestBoundary,
 ) -> Option<bool> {
-    let n = boundary_pseudonormal(model, solid_id, nearest)?;
-    pseudonormal_side(p, nearest, n)
+    let shells = model.solids.get(solid_id)?.all_shells();
+    side_in_shells(model, &shells, p, nearest)
+}
+
+/// Which side of the boundary of `shells` the point `p`, nearest to it at
+/// `nearest`, lies on: by the pseudonormal there, or at a cusp by the cusp.
+fn side_in_shells(
+    model: &BRepModel,
+    shells: &[ShellId],
+    p: Point3,
+    nearest: &NearestBoundary,
+) -> Option<bool> {
+    match pseudonormal_or_cusp(model, shells, nearest)? {
+        Side::Normal(n) => pseudonormal_side(p, nearest, n),
+        Side::Cusp { inside } => Some(inside),
+    }
 }
 
 /// `Some(true)` when `p` is behind the pseudonormal `n` at its nearest point.
@@ -824,8 +1081,7 @@ pub fn side_of_shell(model: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> 
     if nearest.distance <= tol {
         return None;
     }
-    let n = boundary_pseudonormal_in_shells(model, &shells, &nearest)?;
-    pseudonormal_side(p, &nearest, n)
+    side_in_shells(model, &shells, p, &nearest)
 }
 
 /// Classify `p`: `On` if within `tol` of the boundary, else `Inside`/`Outside`

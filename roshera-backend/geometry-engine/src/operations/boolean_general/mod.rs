@@ -162,7 +162,7 @@ pub fn boolean(
         // stays cached for that caller. A refusal still records nothing:
         // the rollback holds every record pending until the body succeeds
         // and drops them on a refusal.
-        write::finish(model, a, b, op, id)?;
+        write::finish(model, a, b, op, id, &contact.taken)?;
         if let Err(e) = check::self_check(model, id, &measure, &contact) {
             refusal = Some(e);
             return Err(OperationError::InvalidInput {
@@ -210,6 +210,7 @@ fn sewn(
         curved: work.curved(),
         thin: work.thin(),
         witnesses: check::witnesses(model, a, b, op, &accounts),
+        taken: work.taken_as_contact().to_vec(),
     };
     let (sewn, measure) = sew::sew(selected)?;
     Ok((sewn, measure, contact))
@@ -367,13 +368,29 @@ pub mod probe_arrange {
 pub mod probe_write {
     pub use super::piece::PieceCurve;
     pub use super::sew::{FaceSurface, Sewn, SewnEdge, SewnFace};
-    use crate::operations::OperationResult;
+    use super::GeneralBooleanError;
+    use crate::operations::{BooleanOp, BooleanOptions, OperationResult};
     use crate::primitives::solid::SolidId;
     use crate::primitives::topology_builder::BRepModel;
 
     /// `sewn` written into `model` as one new solid.
     pub fn write(model: &mut BRepModel, sewn: &Sewn) -> OperationResult<SolidId> {
         super::write::write_solid(model, sewn)
+    }
+
+    /// `op` of `a` and `b` written into `model` as one new solid, with no
+    /// self-check: what the pipeline built, for a test of the readers the
+    /// self-check judges it by (the certificate, the mesh, the point query).
+    /// The operands stay.
+    pub fn unchecked(
+        model: &mut BRepModel,
+        a: SolidId,
+        b: SolidId,
+        op: BooleanOp,
+    ) -> Result<SolidId, GeneralBooleanError> {
+        let (sewn, _, _) = super::sewn(model, a, b, op, &BooleanOptions::default())?;
+        super::write::write_solid(model, &sewn)
+            .map_err(|e| GeneralBooleanError::Operation(e.to_string()))
     }
 }
 

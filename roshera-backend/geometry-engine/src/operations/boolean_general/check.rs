@@ -56,6 +56,9 @@ pub(crate) struct Contact {
     /// Points just off every classified region, each with whether it lies
     /// in the result ([`witnesses`]).
     pub witnesses: Vec<Witness>,
+    /// Overlaps thinner than the tolerance taken as contacts: how deep each
+    /// is, in mm, and where ([`super::planar::Work::taken_as_contact`]).
+    pub taken: Vec<(f64, Point3)>,
 }
 
 /// A point just off a region of an operand face, and whether the result
