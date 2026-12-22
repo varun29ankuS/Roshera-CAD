@@ -4,6 +4,7 @@ import type { ToolHost } from "../registry.js";
 import { z } from "zod";
 import { api, ok, fail, okp, stepOf, withStructured, CONFIRM, confirmationRequired, perceive, compactVerdict, perceptionField, placement, newestPartId, uuidForPart, allEdgeIds, resolvePartRef, resolvePartRefs, PlaneSchema, resolvePlane, cross3, unit3, PART_ID_DOC, UUID_NOTE } from "../core.js";
 import { typedErrorResult } from "../gates.js";
+import { beginBatch, type Batch, type BatchUndo } from "../program_rollback.js";
 
 /**
  * Shared schema field for every op that stacks work onto an existing solid.
@@ -35,6 +36,35 @@ export const ACK_UNSOUND = z
 function stepHaltReason(p: any, noun: "base" | "part"): string {
   if (p?.sound === false) return `left the ${noun} UNSOUND — ${compactVerdict(p)}`;
   return `could not be certified, so the batch stopped here — ${perceptionField(p)}`;
+}
+
+/**
+ * Stop a batch: take back what it did (`program_rollback.ts` `beginBatch`) and
+ * say so. An unsound step the caller accepted in advance (`acknowledge_unsound`)
+ * is kept, with the steps before it. `live` is what still stands when the
+ * steps were not taken back; after a rollback those ids name nothing.
+ */
+async function haltBatch(
+  batch: Batch,
+  applied: number,
+  acceptedUnsound: boolean,
+  halt: Record<string, unknown>,
+  live: Record<string, unknown>,
+) {
+  const undo: BatchUndo | null = acceptedUnsound ? null : await batch.takeBack(applied);
+  return typedErrorResult({ ...halt, ...(undo?.rolled_back ? {} : live), ...(undo ?? {}) });
+}
+
+/** A batch step the server refused: its own typed error, plus what became of
+ *  the steps before it. */
+async function failBatch(e: unknown, batch: Batch | null, applied: number) {
+  const result = fail(e);
+  if (batch === null || applied === 0) return result;
+  const undo = await batch.takeBack(applied);
+  if (undo === null) return result;
+  result.content.push({ type: "text", text: undo.rollback });
+  result.structuredContent = { ...(result.structuredContent ?? {}), ...undo };
+  return result;
 }
 
 /**
@@ -330,7 +360,7 @@ export function registerModifyTools(server: ToolHost) {
       "of one) — each named by object_uuid or part_id. The backend still runs ONE boolean mutation + ONE " +
       "certification PER tool (N tools = N backend ops; the saving is MCP " +
       "turns, not kernel work). The batch HALTS at the first unsound step (an " +
-      "ERROR) and names the tool that did it. The base keeps its uuid; " +
+      "ERROR naming the tool) and is undone whole. The base keeps its uuid; " +
       "consumed tools are gone.",
     {
       op: z.enum(["union", "difference"]).describe("operation applied at each step"),
@@ -349,6 +379,8 @@ export function registerModifyTools(server: ToolHost) {
       acknowledge_unsound: ACK_UNSOUND,
     },
     async ({ op, base: given_base, base_part_id, tools: given_tools, tool_part_ids, acknowledge_unsound }) => {
+      let batch: Batch | null = null;
+      let applied = 0;
       try {
         const b = await resolvePartRef("boolean_many", "base", base_part_id, given_base, "base_part_id");
         if (!b.ok) return typedErrorResult(b.payload);
@@ -366,6 +398,7 @@ export function registerModifyTools(server: ToolHost) {
           });
         }
         const tools = t.object_uuids;
+        batch = await beginBatch();
         let lastId: number | null = null;
         // The LAST boolean's timeline step: the part at that step is the result.
         let step: { sequence?: number } = {};
@@ -387,21 +420,26 @@ export function registerModifyTools(server: ToolHost) {
               ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
             }),
           );
+          applied += 1;
           lastId = await newestPartId();
           const p = await perceive(lastId);
           if (!p || p.sound !== true) {
-            // A HALT: the call did not do what was asked, but steps 1..i+1
-            // are applied — an error result that still names the live prefix.
-            // A step with NO verdict (perception unavailable, or a response
-            // that stated none) halts too: an uncertified step is not a pass.
-            return typedErrorResult({
-              object_uuid: base,
-              part_id: lastId,
-              ...step,
-              completed: i + 1,
-              of: tools.length,
-              halted: `step ${i + 1} (${tools[i]}) ${stepHaltReason(p, "base")}`,
-            });
+            // A HALT: the call did not do what was asked, so its steps are
+            // taken back. A step with NO verdict (perception unavailable, or a
+            // response that stated none) halts too: an uncertified step is not
+            // a pass.
+            return await haltBatch(
+              batch,
+              applied,
+              acknowledge_unsound === true && p?.sound === false,
+              {
+                object_uuid: base,
+                completed: i + 1,
+                of: tools.length,
+                halted: `step ${i + 1} (${tools[i]}) ${stepHaltReason(p, "base")}`,
+              },
+              { part_id: lastId, ...step },
+            );
           }
         }
         const p = await perceive(lastId);
@@ -418,7 +456,7 @@ export function registerModifyTools(server: ToolHost) {
           perception: perceptionField(p),
         });
       } catch (e) {
-        return fail(e);
+        return await failBatch(e, batch, applied);
       }
     },
   );
@@ -432,7 +470,7 @@ export function registerModifyTools(server: ToolHost) {
       "(default plane normal) — size `depth`/`z_offset` to OVERSHOOT both faces. " +
       "REFUSES overlapping adjacent holes up front (chord spacing must exceed " +
       "2·hole_r). Certified per hole; halts on the first unsound hole with an " +
-      "ERROR result {halted, holes_completed}; earlier holes stay. ONE MCP " +
+      "ERROR result {halted, holes_completed} and is undone whole. ONE MCP " +
       "call, but the backend runs TWO mutations + a certification PER hole " +
       "(cylinder then subtract — `count` holes = 2·count backend ops).",
     {
@@ -473,6 +511,8 @@ export function registerModifyTools(server: ToolHost) {
       start_angle_deg,
       acknowledge_unsound,
     }) => {
+      let batch: Batch | null = null;
+      let applied = 0;
       try {
         const ref = await resolvePartRef("drill_pattern", "object", given_part_id, given_object);
         if (!ref.ok) return typedErrorResult(ref.payload);
@@ -517,6 +557,7 @@ export function registerModifyTools(server: ToolHost) {
           v = cross3(n, u);
         }
         if (center) o = center;
+        batch = await beginBatch();
         const bores: string[] = [];
         const boreCenters: number[][] = [];
         for (let k = 0; k < count; k++) {
@@ -536,6 +577,7 @@ export function registerModifyTools(server: ToolHost) {
             name: `bore ${k + 1}/${count}`,
             fast: true,
           });
+          applied += 1;
           const uuid = r.object?.id;
           if (!uuid) throw new Error(`bore ${k + 1}/${count}: no uuid returned`);
           bores.push(uuid);
@@ -566,19 +608,24 @@ export function registerModifyTools(server: ToolHost) {
               `hole ${k + 1}/${count} at [${at}] failed: ${msg}`,
             );
           }
+          applied += 1;
           lastId = await newestPartId();
           const pv = await perceive(lastId);
           if (!pv || pv.sound !== true) {
-            // A HALT: holes 1..k+1 are drilled and live — an error result
-            // that still names the applied prefix. No verdict halts too.
-            return typedErrorResult({
-              object_uuid: object,
-              part_id: lastId,
-              ...step,
-              holes_completed: k + 1,
-              of: count,
-              halted: `hole ${k + 1} ${stepHaltReason(pv, "part")}`,
-            });
+            // A HALT: the holes drilled and the bore cylinders still standing
+            // are taken back. No verdict halts too.
+            return await haltBatch(
+              batch,
+              applied,
+              acknowledge_unsound === true && pv?.sound === false,
+              {
+                object_uuid: object,
+                holes_completed: k + 1,
+                of: count,
+                halted: `hole ${k + 1} ${stepHaltReason(pv, "part")}`,
+              },
+              { part_id: lastId, ...step },
+            );
           }
         }
         const pv = await perceive(lastId);
@@ -596,7 +643,7 @@ export function registerModifyTools(server: ToolHost) {
           perception: perceptionField(pv),
         });
       } catch (e) {
-        return fail(e);
+        return await failBatch(e, batch, applied);
       }
     },
   );

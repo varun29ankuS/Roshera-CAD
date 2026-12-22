@@ -352,8 +352,36 @@ impl FrameCache {
         FrameStats,
         Vec<(u64, StepVerdict)>,
     ) {
+        self.replay_reporting_in(None, events)
+    }
+
+    /// [`FrameCache::replay_reporting`] into a model whose ids are numbered
+    /// in `space`: `None` for the document's own model, `Some(part)` for a
+    /// pinned part's. A part counts its own ids, and a recorded cursor is
+    /// restored only in the model whose numbering it counts, so a part's
+    /// steps re-allocate the ids they recorded only here.
+    pub fn replay_reporting_in(
+        &self,
+        space: Option<uuid::Uuid>,
+        events: &[TimelineEvent],
+    ) -> (
+        BRepModel,
+        ReplayOutcome,
+        FrameStats,
+        Vec<(u64, StepVerdict)>,
+    ) {
         let overrides = OverrideSet::collect(events);
-        let keys = Self::keys(events, &overrides);
+        let mut keys = Self::keys(events, &overrides);
+        // The same steps numbered in another space are another model.
+        if let Some(space) = space {
+            for key in &mut keys {
+                let mut h = Sha256::new();
+                h.update(b"roshera.frame.space");
+                h.update(space.as_bytes());
+                h.update(*key);
+                *key = h.finalize().into();
+            }
+        }
         let mut stats = FrameStats {
             events_total: events.len(),
             ..FrameStats::default()
@@ -386,12 +414,11 @@ impl FrameCache {
                     i + 1,
                 )
             }
-            None => (
-                BRepModel::new(),
-                HashMap::new(),
-                AssemblyStore::default(),
-                0,
-            ),
+            None => {
+                let mut fresh = BRepModel::new();
+                fresh.allocation_space = space;
+                (fresh, HashMap::new(), AssemblyStore::default(), 0)
+            }
         };
 
         let saved_recorder = model.attach_recorder(None);

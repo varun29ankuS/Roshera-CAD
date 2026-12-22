@@ -66,6 +66,8 @@ const stub = http.createServer((req, res) => {
     let m;
     if (req.method === "POST" && url === "/api/timeline/checkpoint") return send({ id: "cp", name: body.name });
     if (req.method === "POST" && url === "/api/blackboard/entries") return send({ id: "bb", text: body.text, author: "agent", createdAt: 0, updatedAt: 0 });
+    // Read by a batch before its first step (what it would be undone on).
+    if (req.method === "GET" && url === "/api/timeline/sessions") return send({ sessions: [] });
     if (req.method === "GET" && url === "/api/scene/snapshot") {
       return send({ objects: [...scene].map(([sid, id]) => ({ id, analytical_geometry: { solid_id: sid } })) });
     }

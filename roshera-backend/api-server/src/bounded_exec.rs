@@ -261,8 +261,22 @@ impl std::fmt::Debug for SwapGatedRecorder {
     }
 }
 
+/// Make `copy` the live model: it carries the live recorder again (a gate left
+/// attached would hold every later op's record in a buffer nobody drains),
+/// takes the live model's place, and only then do its held records reach the
+/// timeline. Runs under the model's write guard.
+pub(crate) fn land(live: &mut BRepModel, mut copy: BRepModel, gated: Option<&SwapGatedRecorder>) {
+    if let Some(gated) = gated {
+        copy.attach_recorder(Some(gated.live()));
+    }
+    std::mem::swap(live, &mut copy);
+    if let Some(gated) = gated {
+        gated.forward_to_live();
+    }
+}
+
 impl SwapGatedRecorder {
-    fn new(live: Arc<dyn OperationRecorder>) -> Self {
+    pub(crate) fn new(live: Arc<dyn OperationRecorder>) -> Self {
         Self {
             live,
             held: Mutex::new(HeldRecords::default()),
@@ -741,7 +755,7 @@ where
         // changed the live model since the snapshot, then swap the mutated
         // clone in, forward its held records, and run `commit` — all
         // atomically under the same guard.
-        Ok(Ok((Ok(value), mut clone, fingerprint, gated))) => {
+        Ok(Ok((Ok(value), clone, fingerprint, gated))) => {
             let mut guard = model_handle.write().await;
             if model_fingerprint(&guard) != fingerprint {
                 tracing::warn!(
@@ -754,21 +768,11 @@ where
                      computed; the change was not applied — retry",
                 ));
             }
-            // The clone becomes the live model, so it must carry the LIVE
-            // recorder again — a gate left attached would hold every later
-            // op's record in a buffer nobody drains.
-            if let Some(gated) = &gated {
-                clone.attach_recorder(Some(gated.live()));
-            }
-            // O(1) swap: the clone (with the op applied) becomes the live
-            // model; the old live model is dropped. `commit` sees the
-            // swapped-in state.
-            std::mem::swap(&mut *guard, &mut clone);
-            // A1: only now, under the swap guard, do the op's records reach
-            // the live timeline.
-            if let Some(gated) = &gated {
-                gated.forward_to_live();
-            }
+            #[cfg(test)]
+            crate::atomic_op::fault::check()?;
+            // The clone (with the op applied) becomes the live model and its
+            // held records reach the timeline (A1), under this guard.
+            land(&mut guard, clone, gated.as_deref());
             commit(&value);
             drop(guard);
             Ok(value)

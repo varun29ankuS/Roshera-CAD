@@ -169,8 +169,9 @@ function gateRefusal(payload: Record<string, unknown>) {
  *    changed — kb_lookup, ask_choice, the timeline tools' typed backend
  *    refusals;
  *  - a HALT (`halted: "<why>"`): a multi-step mutating tool stopped at an
- *    unsound step AFTER applying a prefix — boolean_many, drill_pattern. The
- *    prefix is live geometry; `recordDispatchOutcome` counts it as work.
+ *    unsound step AFTER applying a prefix — boolean_many, drill_pattern. With
+ *    `rolled_back: true` the prefix was undone and nothing is left; without it
+ *    the prefix is live geometry and `recordDispatchOutcome` counts it as work.
  * `isError` is what makes cad_program stop at the op and makes every client
  * see a failure; a success-shaped refusal was ledgered ok:true and the next
  * op built on a model the agent believed had changed.
@@ -1007,7 +1008,7 @@ function rolledBackResidueRefusal(closingIntent: string, undone: string[], nextN
     reason:
       `the open intent '${closingIntent}' has no unverified work left in the document, ` +
       `but the server's verification record still counts ${undone.length} op(s) ` +
-      `(${[...new Set(undone)].join(", ")}) that a cad_program rollback undid — an ` +
+      `(${[...new Set(undone)].join(", ")}) that a rollback undid — an ` +
       `undo does not reduce that record. Opening '${nextName}' would be refused by ` +
       `the server for work that no longer exists.`,
     closing_intent: closingIntent,
@@ -1629,6 +1630,11 @@ export function recordDispatchOutcome(
       intentUnverified.tools.add(tool);
       intentUnverified.count += 1;
     }
+  } else if (isHaltResult(result) && result.structuredContent.rolled_back === true) {
+    // The halted batch took its prefix back: no work is left to look at. The
+    // server's own record still counts the undone steps, as after a rolled-back
+    // program (`restoreUnverifiedAfterRollback`).
+    if (MUTATES_SOLIDS.has(tool) && openIntent !== null) serverCountsUndone.push(tool);
   } else if (isHaltResult(result) && MUTATES_SOLIDS.has(tool) && openIntent !== null) {
     // A HALT is an error result, but the prefix it applied before stopping is
     // live (and unsound) geometry — exactly the work gate 6 exists to make

@@ -25,6 +25,7 @@ mod ai_provider_config;
 mod assembly_instances;
 mod assembly_mates;
 mod assembly_mgr;
+mod atomic_op;
 mod audit_log;
 mod auth_middleware;
 mod auth_revocation_tests;
@@ -66,6 +67,8 @@ mod error_catalog;
 mod evidence_pack_tests;
 #[cfg(test)]
 mod export_unsound_gate_tests;
+#[cfg(test)]
+mod failed_ops_tests;
 mod fillet_payload;
 #[cfg(test)]
 mod fillet_radius_harness;
@@ -536,7 +539,39 @@ impl AppState {
         self.register_id_mapping(uuid, local_id);
         if let Some(part) = self.parts.part_of_model(model) {
             self.parts.claim_uuid(part, uuid);
+            self.parts.remember_solid(part, local_id, uuid);
+        } else {
+            // An operation that gives a body a new number (a shell) re-points
+            // its uuid; undone, the old number is the same body again.
+            self.solid_uuid_memory.insert(local_id, uuid);
         }
+    }
+
+    /// The model that holds the solid `uuid` names: the part that minted it,
+    /// or the document's model. Never the model a request happens to be
+    /// pinned to -- the same small number names a different solid there.
+    pub fn model_of_uuid(
+        &self,
+        uuid: &uuid::Uuid,
+    ) -> Arc<tokio::sync::RwLock<geometry_engine::primitives::topology_builder::BRepModel>> {
+        self.parts
+            .owner_of(uuid)
+            .and_then(|part| self.parts.get(&part))
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    /// The public uuid of solid `local_id` of `model`, if it has one.
+    pub fn uuid_in_model(
+        &self,
+        model: &Arc<tokio::sync::RwLock<geometry_engine::primitives::topology_builder::BRepModel>>,
+        local_id: u32,
+    ) -> Option<uuid::Uuid> {
+        let part = self.parts.part_of_model(model);
+        self.uuid_to_local
+            .iter()
+            .filter(|e| *e.value() == local_id && self.parts.owner_of(e.key()) == part)
+            .map(|e| *e.key())
+            .min()
     }
 
     /// Drop a UUID-to-local ID mapping. Called by every endpoint that
@@ -547,7 +582,10 @@ impl AppState {
     /// non-existent solid_id.
     pub fn unregister_id_mapping(&self, uuid: &uuid::Uuid) {
         if let Some((_, local_id)) = self.uuid_to_local.remove(uuid) {
-            self.local_to_uuid.remove(&local_id);
+            // Two models number their solids alike, so the reverse row may be
+            // another model's: only this uuid's own row goes.
+            self.local_to_uuid
+                .remove_if(&local_id, |_, holder| holder == uuid);
         }
     }
 
@@ -669,8 +707,6 @@ async fn create_geometry(
     use geometry_engine::primitives::topology_builder::{
         GeometryId as KernelGeometryId, TopologyBuilder,
     };
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     // Optional `X-Roshera-Tx-Id` header opts the request into an
     // active transaction. Validating it up front (before doing any
@@ -777,175 +813,145 @@ async fn create_geometry(
     // Drive the kernel. The model is the single source of truth — every
     // call funnels through TopologyBuilder so the timeline records the op.
     //
-    // The write lock is held *only* for the kernel call. Tessellation —
-    // which is read-only and can take tens of milliseconds for complex
-    // solids — runs under a separate read lock below so concurrent
-    // writers aren't blocked on geometry that's already been built.
-    let solid_id = {
-        let mut model = model_handle.write().await;
-        let mut builder = TopologyBuilder::new(&mut model);
+    // All or nothing (`atomic_op`): the solid is built, meshed and tracked
+    // under its transaction on a copy of the model, and only a complete
+    // result lands -- with its name and uuid, under the same lock.
+    let object_uuid = Uuid::new_v4();
+    let display_name_of = |solid_id: u32| format!("{} {}", capitalize(&shape_type), solid_id);
+    let (solid_id, tri_mesh, tessellation_ms) = atomic_op::atomic_model_op(
+        &model_handle,
+        |model| {
+            let mut builder = TopologyBuilder::new(model);
 
-        let result = match shape_type.as_str() {
-            "box" | "cube" => {
-                let w = require("width")?;
-                let h = require("height")?;
-                let d = require("depth")?;
-                match anchor {
-                    Some((datum_id, local)) => {
-                        builder.create_box_3d_anchored(w, h, d, datum_id, local)
+            let result = match shape_type.as_str() {
+                "box" | "cube" => {
+                    let w = require("width")?;
+                    let h = require("height")?;
+                    let d = require("depth")?;
+                    match anchor {
+                        Some((datum_id, local)) => {
+                            builder.create_box_3d_anchored(w, h, d, datum_id, local)
+                        }
+                        None => builder.create_box_3d(w, h, d),
                     }
-                    None => builder.create_box_3d(w, h, d),
                 }
-            }
-            "sphere" => {
-                let r = require("radius")?;
-                match anchor {
-                    Some((datum_id, local)) => {
-                        builder.create_sphere_3d_anchored(r, datum_id, local)
+                "sphere" => {
+                    let r = require("radius")?;
+                    match anchor {
+                        Some((datum_id, local)) => {
+                            builder.create_sphere_3d_anchored(r, datum_id, local)
+                        }
+                        // Build the sphere at `position` in the KERNEL (world-absolute
+                        // mesh), matching the dedicated /api/geometry/{cylinder,box,cone}
+                        // endpoints. Previously this hardcoded the origin and `position`
+                        // moved only the display transform, so booleans / mass-properties /
+                        // placement() all saw the sphere at (0,0,0) — see
+                        // dogfood-findings-primitive-placement-2026-07-09.md.
+                        None => builder.create_sphere_3d(
+                            Point3::new(position[0] as f64, position[1] as f64, position[2] as f64),
+                            r,
+                        ),
                     }
-                    // Build the sphere at `position` in the KERNEL (world-absolute
-                    // mesh), matching the dedicated /api/geometry/{cylinder,box,cone}
-                    // endpoints. Previously this hardcoded the origin and `position`
-                    // moved only the display transform, so booleans / mass-properties /
-                    // placement() all saw the sphere at (0,0,0) — see
-                    // dogfood-findings-primitive-placement-2026-07-09.md.
-                    None => builder.create_sphere_3d(
-                        Point3::new(position[0] as f64, position[1] as f64, position[2] as f64),
-                        r,
-                    ),
                 }
-            }
-            "cylinder" => {
-                let r = require("radius")?;
-                let h = require("height")?;
-                tracing::info!(radius = r, height = h, "create_cylinder_3d entry");
-                let res = match anchor {
-                    Some((datum_id, local)) => {
-                        builder.create_cylinder_3d_anchored(r, h, datum_id, local)
-                    }
-                    None => builder.create_cylinder_3d(
-                        Point3::new(0.0, 0.0, 0.0),
-                        Vector3::new(0.0, 0.0, 1.0),
-                        r,
-                        h,
-                    ),
-                };
-                tracing::info!(result = ?res, "create_cylinder_3d returned");
-                res
-            }
-            "cone" => {
-                let r = require("radius")?;
-                let h = require("height")?;
-                // True cone: base radius `r`, apex (top_radius = 0).
-                // `create_cone_3d` accepts a frustum signature; passing 0.0
-                // for the top radius collapses it to a single-apex cone.
-                match anchor {
-                    Some((datum_id, local)) => {
-                        builder.create_cone_3d_anchored(r, 0.0, h, datum_id, local)
-                    }
-                    None => builder.create_cone_3d(
-                        Point3::new(0.0, 0.0, 0.0),
-                        Vector3::new(0.0, 0.0, 1.0),
-                        r,
-                        0.0,
-                        h,
-                    ),
+                "cylinder" => {
+                    let r = require("radius")?;
+                    let h = require("height")?;
+                    tracing::info!(radius = r, height = h, "create_cylinder_3d entry");
+                    let res = match anchor {
+                        Some((datum_id, local)) => {
+                            builder.create_cylinder_3d_anchored(r, h, datum_id, local)
+                        }
+                        None => builder.create_cylinder_3d(
+                            Point3::new(0.0, 0.0, 0.0),
+                            Vector3::new(0.0, 0.0, 1.0),
+                            r,
+                            h,
+                        ),
+                    };
+                    tracing::info!(result = ?res, "create_cylinder_3d returned");
+                    res
                 }
-            }
-            "torus" => {
-                let major = require("major_radius")?;
-                let minor = require("minor_radius")?;
-                match anchor {
-                    Some((datum_id, local)) => {
-                        builder.create_torus_3d_anchored(major, minor, datum_id, local)
+                "cone" => {
+                    let r = require("radius")?;
+                    let h = require("height")?;
+                    // True cone: base radius `r`, apex (top_radius = 0).
+                    // `create_cone_3d` accepts a frustum signature; passing 0.0
+                    // for the top radius collapses it to a single-apex cone.
+                    match anchor {
+                        Some((datum_id, local)) => {
+                            builder.create_cone_3d_anchored(r, 0.0, h, datum_id, local)
+                        }
+                        None => builder.create_cone_3d(
+                            Point3::new(0.0, 0.0, 0.0),
+                            Vector3::new(0.0, 0.0, 1.0),
+                            r,
+                            0.0,
+                            h,
+                        ),
                     }
-                    None => builder.create_torus_3d(
-                        Point3::new(0.0, 0.0, 0.0),
-                        Vector3::new(0.0, 0.0, 1.0),
-                        major,
-                        minor,
-                    ),
                 }
-            }
-            other => {
-                return Err(error_catalog::ApiError::unknown_shape_type(other).into());
-            }
-        };
+                "torus" => {
+                    let major = require("major_radius")?;
+                    let minor = require("minor_radius")?;
+                    match anchor {
+                        Some((datum_id, local)) => {
+                            builder.create_torus_3d_anchored(major, minor, datum_id, local)
+                        }
+                        None => builder.create_torus_3d(
+                            Point3::new(0.0, 0.0, 0.0),
+                            Vector3::new(0.0, 0.0, 1.0),
+                            major,
+                            minor,
+                        ),
+                    }
+                }
+                other => {
+                    return Err(error_catalog::ApiError::unknown_shape_type(other));
+                }
+            };
 
-        match result {
-            Ok(KernelGeometryId::Solid(id)) => id,
-            Ok(other) => {
-                return Err(error_catalog::ApiError::kernel_returned_wrong_type(format!(
-                    "{other:?}"
-                ))
-                .into());
+            let solid_id = match result {
+                Ok(KernelGeometryId::Solid(id)) => id,
+                Ok(other) => {
+                    return Err(error_catalog::ApiError::kernel_returned_wrong_type(
+                        format!("{other:?}"),
+                    ));
+                }
+                Err(e) => {
+                    return Err(error_catalog::ApiError::kernel_error(e));
+                }
+            };
+            let (mesh, tessellation_ms) = atomic_op::display_mesh(model, solid_id)?;
+            if let Some(solid) = model.solids.get_mut(solid_id) {
+                solid.name = Some(display_name_of(solid_id));
             }
-            Err(e) => {
-                return Err(error_catalog::ApiError::kernel_error(e).into());
+            // The transaction tracks the solid last: a solid it cannot track is
+            // never made.
+            if let Some(id) = tx_id {
+                state.transactions.track_solid_in(
+                    id,
+                    state.parts.part_of_model(&model_handle),
+                    solid_id,
+                )?;
             }
-        }
-        // model write guard drops here
-    };
-
-    // If the request opted into a transaction, register the new solid
-    // before doing any further work. Tracking *before* tessellation
-    // means a downstream failure (e.g. empty mesh) is still cleaned
-    // up by `POST /api/tx/{id}/rollback`.
-    if let Some(id) = tx_id {
-        state.transactions.track_solid(id, solid_id)?;
-    }
-
-    // Tessellate under a *read* lock. Tessellation is read-only and can
-    // be expensive on complex solids; using a read lock lets other
-    // readers (frame renders, exports) proceed concurrently and — more
-    // importantly — never blocks an in-flight writer behind us.
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(solid_id)
-            .ok_or_else(|| error_catalog::ApiError::solid_not_found(solid_id))?;
-        let face_count = std::iter::once(solid.outer_shell)
-            .chain(solid.inner_shells.iter().copied())
-            .chain(solid.peer_shells.iter().copied())
-            .filter_map(|sid| model.shells.get(sid))
-            .map(|sh| sh.faces.len())
-            .sum::<usize>();
-        tracing::info!(
-            solid_id,
-            shape_type = %shape_type,
-            face_count,
-            "tessellate_solid entry"
-        );
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        tracing::info!(
-            solid_id,
-            shape_type = %shape_type,
-            vertex_count = mesh.vertices.len(),
-            triangle_count = mesh.triangles.len(),
-            elapsed_ms = elapsed,
-            "tessellate_solid returned"
-        );
-        (mesh, elapsed)
-        // model read guard drops here
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(
-            error_catalog::ApiError::tessellation_empty(solid_id, tri_mesh.vertices.len()).into(),
-        );
-    }
+            Ok::<_, error_catalog::ApiError>((solid_id, mesh, tessellation_ms))
+        },
+        |(solid_id, _, _), model| {
+            state.register_id_mapping_in(&model_handle, object_uuid, *solid_id);
+            record_set_name(
+                &state,
+                model.allocation_space,
+                *solid_id,
+                &display_name_of(*solid_id),
+            );
+        },
+    )
+    .await?;
 
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
 
-    let object_uuid = Uuid::new_v4();
     let object_id = object_uuid.to_string();
-    let display_name = format!("{} {}", capitalize(&shape_type), solid_id);
-    persist_display_name(&state, &model_handle, solid_id, &display_name).await;
-
-    state.register_id_mapping_in(&model_handle, object_uuid, solid_id);
+    let display_name = display_name_of(solid_id);
 
     // The `sphere` arm bakes `position` into the kernel solid (world-absolute
     // mesh), so its DISPLAY transform must be zero — echoing `position` too
@@ -1100,7 +1106,6 @@ async fn tx_commit(
 /// matches the discipline used elsewhere in the server.
 async fn tx_rollback(
     State(state): State<AppState>,
-    ActiveModel(model_handle): ActiveModel,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let tx_id = Uuid::parse_str(&id).map_err(|_| {
@@ -1110,17 +1115,7 @@ async fn tx_rollback(
         )
     })?;
     let solids = state.transactions.begin_rollback(tx_id)?;
-
-    // The transaction inner mutex was already released by
-    // `begin_rollback` before we reach for the model write lock,
-    // preserving the codebase's "model first, tx second" lock order
-    // for any future code path that holds both.
-    {
-        let mut model = model_handle.write().await;
-        for sid in &solids {
-            model.solids.remove(*sid);
-        }
-    }
+    let (removed, not_removed) = remove_transaction_solids(&state, &solids).await;
 
     let view = state.transactions.view(tx_id).ok_or_else(|| {
         error_catalog::ApiError::new(
@@ -1130,8 +1125,58 @@ async fn tx_rollback(
     })?;
     Ok(Json(serde_json::json!({
         "tx": view,
-        "removed_solids": solids,
+        "removed_solids": removed,
+        // Bodies the transaction made that are no longer there to remove (a
+        // later boolean consumed them), or that the kernel refused to delete.
+        "not_removed": not_removed,
     })))
+}
+
+/// Take the solids a transaction made out of the models that hold them,
+/// through the canonical deletion ([`delete_solid_core`]): the topology goes,
+/// the uuid is unmapped, viewers are told, and the history records it -- so a
+/// restart does not bring a rolled-back body back. Answers what was removed
+/// and what was not there to remove.
+async fn remove_transaction_solids(
+    state: &AppState,
+    solids: &[(Option<Uuid>, u32)],
+) -> (Vec<u32>, Vec<u32>) {
+    let (mut removed, mut not_removed) = (Vec::new(), Vec::new());
+    for (part, solid_id) in solids {
+        let model = match part {
+            None => Some(state.model.clone()),
+            Some(part) => state.parts.get(part),
+        };
+        let gone = match model {
+            Some(model) => {
+                let uuid = state.uuid_in_model(&model, *solid_id);
+                delete_solid_core(state, &model, uuid, *solid_id).await
+            }
+            None => Err(error_catalog::ApiError::solid_not_found(*solid_id)),
+        };
+        match gone {
+            Ok(()) => removed.push(*solid_id),
+            Err(e) => {
+                tracing::warn!(solid_id, error = %e.error, "transaction solid not removed");
+                not_removed.push(*solid_id);
+            }
+        }
+    }
+    (removed, not_removed)
+}
+
+/// Roll back every transaction past its time limit. The background sweeper's
+/// step, on its own so it is tested as it runs.
+async fn sweep_expired_transactions(state: &AppState) {
+    for (tx, solids) in state.transactions.sweep_expired() {
+        let (removed, not_removed) = remove_transaction_solids(state, &solids).await;
+        tracing::warn!(
+            %tx,
+            solids_removed = removed.len(),
+            solids_not_removed = not_removed.len(),
+            "tx sweeper rolled back an expired transaction"
+        );
+    }
 }
 
 /// Execute a boolean operation on two existing solids, return the
@@ -2159,6 +2204,12 @@ async fn assembly_verify(
     })))
 }
 
+type BooleanBuilt = (
+    geometry_engine::primitives::solid::SolidId,
+    geometry_engine::tessellation::TriangleMesh,
+    u64,
+);
+
 async fn boolean_operation(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -2260,7 +2311,7 @@ async fn boolean_operation(
     // the result inherits A's name instead of the generated "Difference N"
     // label (which would rename the part on reload).
     let state_for_commit = state.clone();
-    let result_solid_id = bounded_exec::bounded_model_op(
+    let (result_solid_id, tri_mesh, tessellation_ms) = bounded_exec::bounded_model_op(
         Arc::clone(&model_handle),
         bounded_exec::OpClass::Boolean,
         state.op_budgets,
@@ -2268,11 +2319,9 @@ async fn boolean_operation(
         // A2: the result is certified on the clone; an unsound one is
         // refused (422 result_invalid, failing checks named) and never
         // swapped in, unless the caller sent `acknowledge_unsound: true`.
-        bounded_exec::ResultGate::certify(
-            "boolean",
-            ack_unsound,
-            |id: &geometry_engine::primitives::solid::SolidId| vec![*id],
-        ),
+        bounded_exec::ResultGate::certify("boolean", ack_unsound, |built: &BooleanBuilt| {
+            vec![built.0]
+        }),
         move |model| {
             let base_kernel_name = model.solids.get(solid_a).and_then(|s| s.name.clone());
             // Re-enter the `ACK_UNSOUND_OVERRIDE` scope HERE, on the
@@ -2329,7 +2378,10 @@ async fn boolean_operation(
             if let (Some(name), Some(result)) = (base_kernel_name, model.solids.get_mut(id)) {
                 result.name = Some(name);
             }
-            Ok(id)
+            // Meshed here, on the copy: a result with no display mesh is
+            // refused before it lands, not after.
+            let (mesh, tessellation_ms) = atomic_op::display_mesh(model, id)?;
+            Ok((id, mesh, tessellation_ms))
         },
         // Runs under the swap write guard, atomic with the model swap:
         // operand B is consumed → its mapping is dropped; operand A persists
@@ -2338,32 +2390,13 @@ async fn boolean_operation(
         // the just-deleted `solid_a`, so a concurrent UUID-addressed request
         // (e.g. rename_part_by_uuid) 404'd SolidNotFound against a part that
         // is live before and after.
-        |id: &geometry_engine::primitives::solid::SolidId| {
+        |built: &BooleanBuilt| {
             state_for_commit.unregister_id_mapping(&uuid_b);
-            state_for_commit.register_id_mapping(uuid_a, *id);
+            state_for_commit.unregister_id_mapping(&uuid_a);
+            state_for_commit.register_id_mapping_in(&model_handle, uuid_a, built.0);
         },
     )
     .await?;
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-        // model read guard drops here
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
 
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
 
@@ -2593,8 +2626,6 @@ async fn shell_solid(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let plan = shell_plan(&state, &payload)?;
     let (object_uuid, solid_id, thickness) = (plan.object_uuid, plan.solid_id, plan.thickness);
@@ -2603,46 +2634,17 @@ async fn shell_solid(
     refuse_unsound_base(&model_handle, &payload, "shell", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
-    // Hold the model write lock only for the kernel shell op — same
-    // pattern as boolean_operation. Tessellation runs under read.
     let thickness_abs = thickness.abs();
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-        let new_id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || shell_apply(&mut model, &plan))?;
-        // Re-point the host UUID under the SAME write lock (see
-        // boolean_operation): if the kernel minted a fresh SolidId the
-        // remap must be atomic with the mutation, else a window opened
-        // (spanning tessellation) where `object_uuid` still resolved to
-        // the retired solid and a concurrent UUID-addressed request 404'd
-        // SolidNotFound against a body that is live before and after.
-        if new_id != solid_id {
-            state.unregister_id_mapping(&object_uuid);
-            state.register_id_mapping_in(&model_handle, object_uuid, new_id);
-        }
-        new_id
-        // model write guard drops here
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-        // model read guard drops here
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+    // All or nothing (`atomic_op`): the shell and its mesh are made on a copy;
+    // the host uuid is re-pointed under the same lock when the kernel gave
+    // the result a new id.
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
+        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+            .sync_scope(ack_unsound, || shell_apply(model, &plan))
+            .map(|id| (id, ()))
+    })
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) = (done.id, done.mesh, done.tessellation_ms);
 
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
 
@@ -2851,8 +2853,6 @@ async fn mirror_solid(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let plan = mirror_plan(&state, &payload)?;
     let (object_uuid, solid_id, origin, normal) =
@@ -2862,33 +2862,13 @@ async fn mirror_solid(
     refuse_unsound_base(&model_handle, &payload, "mirror", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
-    // Hold the model write lock only for the kernel mirror op; tessellation
-    // runs under a read lock so concurrent writers aren't blocked. Same
-    // pattern as boolean_operation / shell_solid.
-    {
-        let mut model = model_handle.write().await;
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || mirror_apply(&mut model, &plan))?;
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+            .sync_scope(ack_unsound, || mirror_apply(model, &plan))
+            .map(|()| (solid_id, ()))
+    })
+    .await?;
+    let (tri_mesh, tessellation_ms) = (done.mesh, done.tessellation_ms);
 
     let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
 
@@ -3391,9 +3371,6 @@ async fn fillet_edges_endpoint(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::operations::fillet::FilletReport;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let plan = fillet_plan(&state, &payload)?;
     let (object_uuid, solid_id) = (plan.object_uuid, plan.solid_id);
@@ -3405,9 +3382,8 @@ async fn fillet_edges_endpoint(
     refuse_unsound_base(&model_handle, &payload, "fillet", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
-    // Hold the model write lock only for the kernel fillet op;
-    // tessellation runs under a read lock. Same pattern as boolean /
-    // shell / mirror.
+    // All or nothing (`atomic_op`): every kernel call and the mesh run on a
+    // copy that becomes the live model only when all of them succeeded.
     //
     // Four dispatch paths:
     //   - F5-β.5.9 — `per_edge_overrides` present → expand the
@@ -3439,8 +3415,8 @@ async fn fillet_edges_endpoint(
     //     mixed-kind profile in `radii`) → one `fillet_edges` call
     //     per edge with `PropagationMode::None`. Propagation is
     //     suppressed so edge K's chain cannot swallow edge K+1 and
-    //     break the per-edge profile invariant. A mid-loop kernel
-    //     failure leaves the solid partially filleted.
+    //     break the per-edge profile invariant. A refusal part-way
+    //     takes the edges before it back too (`atomic_op`).
     // The DTO → `FilletType` translation is performed inside this
     // model-lock scope via `radii_parsed.to_fillet_type(i)` rather than
     // up-front. Rationale: `BlendRadiusDto` is purely owned wire data,
@@ -3455,36 +3431,19 @@ async fn fillet_edges_endpoint(
     // Every kernel call's report: the edges it BUILT and the edges it
     // skipped with reasons. The response echoes these — never the request —
     // so an agent sees exactly the work done.
-    let reports: Vec<FilletReport> = {
-        let mut model = model_handle.write().await;
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || fillet_apply(&mut model, &plan))?
-    };
+            .sync_scope(ack_unsound, || fillet_apply(model, &plan))
+            .map(|reports| (solid_id, reports))
+    })
+    .await?;
+    let (tri_mesh, tessellation_ms, reports) = (done.mesh, done.tessellation_ms, done.extra);
     let (filleted_edges, skipped_edges) = fillet_report_echo(&reports);
 
     // Bind for the downstream broadcast block — the canonical per-edge
     // wire echo and uniform flag remain readable below.
     let canonical_per_edge = radii_parsed.canonical_per_edge.clone();
     let uniform_constant = radii_parsed.uniform_constant;
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
 
     let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
 
@@ -3746,8 +3705,6 @@ async fn chamfer_edges_endpoint(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let plan = chamfer_plan(&state, &payload)?;
     let (object_uuid, solid_id, distance) = (plan.object_uuid, plan.solid_id, plan.distance);
@@ -3758,30 +3715,13 @@ async fn chamfer_edges_endpoint(
     refuse_unsound_base(&model_handle, &payload, "chamfer", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
-    {
-        let mut model = model_handle.write().await;
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
         timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || chamfer_apply(&mut model, &plan))?;
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+            .sync_scope(ack_unsound, || chamfer_apply(model, &plan))
+            .map(|()| (solid_id, ()))
+    })
+    .await?;
+    let (tri_mesh, tessellation_ms) = (done.mesh, done.tessellation_ms);
 
     let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
 
@@ -3919,7 +3859,6 @@ async fn transform_geometry_endpoint(
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::math::{Matrix4, Point3, Vector3};
     use geometry_engine::operations::transform::{transform_solid, TransformOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
     let object_uuid_str = payload
         .get("object")
@@ -3994,33 +3933,19 @@ async fn transform_geometry_endpoint(
         ));
     }
 
-    {
-        let mut model = model_handle.write().await;
-        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
-            ack_unsound,
-            || -> Result<(), ApiError> {
-                for m in &mats {
-                    transform_solid(&mut model, solid_id, *m, TransformOptions::default())
-                        .map_err(ApiError::from)?;
-                }
-                Ok(())
-            },
-        )?;
-    }
-    let tri_mesh = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(solid_id))?;
-        tessellate_solid(solid, &model, &TessellationParams::default())
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+    // All or nothing: a rotation is taken back when the translation after it
+    // is refused.
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
+        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(ack_unsound, || {
+            for m in &mats {
+                transform_solid(model, solid_id, *m, TransformOptions::default())
+                    .map_err(ApiError::from)?;
+            }
+            Ok((solid_id, ()))
+        })
+    })
+    .await?;
+    let tri_mesh = done.mesh;
     let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
     // Rebroadcast under the SAME uuid → the viewport replaces the object's
     // mesh rather than creating a duplicate.
@@ -4194,7 +4119,6 @@ async fn pattern_linear_endpoint(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
     let plan = linear_pattern_plan(&state, &payload)?;
     let (object_uuid, solid_id, dir_norm, spacing, count) = (
@@ -4210,42 +4134,45 @@ async fn pattern_linear_endpoint(
     refuse_unsound_base(&model_handle, &payload, "pattern/linear", &[solid_id]).await?;
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
-    let mut emitted: Vec<String> = Vec::with_capacity((count as usize) - 1);
+    // Every copy is made, moved and meshed on one copy of the model
+    // (`atomic_op`): when one cannot be made, none is.
+    let copies: Vec<(
+        u64,
+        u32,
+        geometry_engine::tessellation::TriangleMesh,
+        Uuid,
+        String,
+    )> = atomic_op::atomic_model_op(
+        &model_handle,
+        |model| {
+            let mut copies = Vec::with_capacity((count as usize) - 1);
+            for i in 1..count {
+                // Both the clone and the move inherit from `solid_id`, so
+                // every copy carries the acknowledgement, not only the first.
+                let id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+                    .sync_scope(ack_unsound, || linear_pattern_copy(model, &plan, i))?;
+                let (mesh, _) = atomic_op::display_mesh(model, id)?;
+                let name = format!("Linear Pattern {} #{}", solid_id, i);
+                if let Some(solid) = model.solids.get_mut(id) {
+                    solid.name = Some(name.clone());
+                }
+                copies.push((i, id, mesh, Uuid::new_v4(), name));
+            }
+            Ok::<_, ApiError>(copies)
+        },
+        |copies, model| {
+            for (_, id, _, uuid, name) in copies {
+                state.register_id_mapping_in(&model_handle, *uuid, *id);
+                record_set_name(&state, model.allocation_space, *id, name);
+            }
+        },
+    )
+    .await?;
 
-    for i in 1..count {
-        // Clone + transform under a single write lock per instance. Both
-        // ops inherit from `solid_id` (the clone copies its geometry, the
-        // transform then moves that copy), so both are scoped — every one
-        // of the N copies carries the acknowledgement, not just the first.
-        // Tessellation runs under a read lock immediately after.
-        let new_solid_id = {
-            let mut model = model_handle.write().await;
-            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-                .sync_scope(ack_unsound, || linear_pattern_copy(&mut model, &plan, i))?
-        };
-
-        let tri_mesh = {
-            let model = model_handle.read().await;
-            let solid = model
-                .solids
-                .get(new_solid_id)
-                .ok_or_else(|| ApiError::solid_not_found(new_solid_id))?;
-            tessellate_solid(solid, &model, &TessellationParams::default())
-        };
-        if tri_mesh.triangles.is_empty() {
-            return Err(ApiError::tessellation_empty(
-                new_solid_id,
-                tri_mesh.vertices.len(),
-            ));
-        }
+    let mut emitted: Vec<String> = Vec::with_capacity(copies.len());
+    for (i, new_solid_id, tri_mesh, result_uuid, display_name) in copies {
         let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-        let result_uuid = Uuid::new_v4();
         let result_id_str = result_uuid.to_string();
-        state.register_id_mapping_in(&model_handle, result_uuid, new_solid_id);
-
-        let display_name = format!("Linear Pattern {} #{}", solid_id, i);
-        persist_display_name(&state, &model_handle, new_solid_id, &display_name).await;
         let parameters = serde_json::json!({
             "source": object_uuid.to_string(),
             "instance": i,
@@ -4426,7 +4353,6 @@ async fn pattern_circular_endpoint(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::ApiError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
     let plan = circular_pattern_plan(&state, &payload)?;
     let (object_uuid, solid_id, axis_origin, axis_norm, count, total_angle) = (
@@ -4443,40 +4369,48 @@ async fn pattern_circular_endpoint(
     let ack_unsound = payload.get("acknowledge_unsound").and_then(|v| v.as_bool()) == Some(true);
 
     let step = total_angle / (count as f64);
-    let mut emitted: Vec<String> = Vec::with_capacity((count as usize) - 1);
+    // Every copy is made, moved and meshed on one copy of the model
+    // (`atomic_op`): when one cannot be made, none is.
+    let copies: Vec<(
+        u64,
+        u32,
+        geometry_engine::tessellation::TriangleMesh,
+        Uuid,
+        String,
+    )> = atomic_op::atomic_model_op(
+        &model_handle,
+        |model| {
+            let mut copies = Vec::with_capacity((count as usize) - 1);
+            for i in 1..count {
+                // Both the clone and the move inherit from `solid_id`, so
+                // every copy carries the acknowledgement, not only the first.
+                let id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+                    .sync_scope(ack_unsound, || circular_pattern_copy(model, &plan, i))?;
+                let (mesh, _) = atomic_op::display_mesh(model, id)?;
+                let name = format!("Circular Pattern {} #{}", solid_id, i);
+                if let Some(solid) = model.solids.get_mut(id) {
+                    solid.name = Some(name.clone());
+                }
+                copies.push((i, id, mesh, Uuid::new_v4(), name));
+            }
+            Ok::<_, ApiError>(copies)
+        },
+        |copies, model| {
+            for (_, id, _, uuid, name) in copies {
+                state.register_id_mapping_in(&model_handle, *uuid, *id);
+                record_set_name(&state, model.allocation_space, *id, name);
+            }
+        },
+    )
+    .await?;
 
-    for i in 1..count {
-        // The copy's angle, for the broadcast; circular_pattern_copy turns it
-        // by the same step (total_angle / count) times i.
-        let angle = step * (i as f64);
-        let new_solid_id = {
-            let mut model = model_handle.write().await;
-            timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-                .sync_scope(ack_unsound, || circular_pattern_copy(&mut model, &plan, i))?
-        };
-
-        let tri_mesh = {
-            let model = model_handle.read().await;
-            let solid = model
-                .solids
-                .get(new_solid_id)
-                .ok_or_else(|| ApiError::solid_not_found(new_solid_id))?;
-            tessellate_solid(solid, &model, &TessellationParams::default())
-        };
-        if tri_mesh.triangles.is_empty() {
-            return Err(ApiError::tessellation_empty(
-                new_solid_id,
-                tri_mesh.vertices.len(),
-            ));
-        }
+    let mut emitted: Vec<String> = Vec::with_capacity(copies.len());
+    for (i, new_solid_id, tri_mesh, result_uuid, display_name) in copies {
         let (vertices, indices, normals_buf, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-        let result_uuid = Uuid::new_v4();
         let result_id_str = result_uuid.to_string();
-        state.register_id_mapping_in(&model_handle, result_uuid, new_solid_id);
-
-        let display_name = format!("Circular Pattern {} #{}", solid_id, i);
-        persist_display_name(&state, &model_handle, new_solid_id, &display_name).await;
+        // The copy's angle; circular_pattern_copy turns it by the same step
+        // (total_angle / count) times i.
+        let angle = step * (i as f64);
         let parameters = serde_json::json!({
             "source": object_uuid.to_string(),
             "instance": i,
@@ -4535,8 +4469,6 @@ async fn create_extrude(
     use geometry_engine::math::Tolerance;
     use geometry_engine::operations::extrude::{extrude_polygon, ExtrudeOptions};
     use geometry_engine::operations::OperationError;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let profile_arr = payload
         .get("profile")
@@ -4615,89 +4547,65 @@ async fn create_extrude(
 
     let tolerance = Tolerance::default();
 
-    // Build the profile + extrude under a single write lock so a concurrent
-    // request can't observe a half-built sketch. The kernel's own
-    // `extrude_face` record names the transient profile face this build
-    // creates — a face no replay can rebuild — so it is suppressed, and the
-    // self-contained `extrude_polygon` event below (the polygon itself) is
+    // The kernel's own `extrude_face` record names the transient profile face
+    // this build creates — a face no replay can rebuild — so it is discarded,
+    // and the self-contained `extrude_polygon` event (the polygon itself) is
     // what the timeline keeps. Replay rebuilds it through the same
     // `extrude_polygon` kernel entry.
-    let suppress = crate::csketch::RecorderSuppressGuard::new(&state.timeline_recorder);
-    let build_result = {
-        let mut model = model_handle.write().await;
-        let options = ExtrudeOptions {
-            direction,
-            distance,
-            ..ExtrudeOptions::default()
-        };
-        extrude_polygon(&mut model, &points, options, tolerance).map_err(|e| match e {
-            OperationError::InvalidInput {
-                parameter,
-                received,
-                ..
-            } if parameter == "profile" => ApiError::new(ErrorCode::InvalidParameter, received),
-            other => ApiError::from(other),
-        })
-    };
-    drop(suppress);
-    let result_solid_id = build_result?;
-
-    // Per-event certificate, as `extrude_csketch` does: certify the solid
-    // this op produced before the consolidated event is recorded, so the
-    // proof rides on the event.
-    let solid_certificate = {
-        let mut model = model_handle.write().await;
-        let validity = model.certify_solid(result_solid_id);
-        let volume = model.calculate_solid_volume(result_solid_id);
-        let face_count = model.solid_outer_face_count(result_solid_id);
-        geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
-            &validity, volume, face_count,
-        )
-    };
-    {
-        use geometry_engine::operations::recorder::OperationRecorder as _;
-        let profile_json: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let mut record =
-            geometry_engine::operations::recorder::RecordedOperation::new("extrude_polygon")
-                .with_parameters(serde_json::json!({
-                    "profile": profile_json,
-                    "direction": [direction.x, direction.y, direction.z],
-                    "distance": distance,
-                }))
-                .with_output_solids([result_solid_id as u64])
-                .with_solid_certificate(solid_certificate);
-        crate::stamp_with_model(&model_handle, &mut record).await;
-        if let Err(e) = state.timeline_recorder.record(record) {
-            tracing::warn!("extrude_polygon event not recorded: {e}");
-        }
-    }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |id| Some(display_name.unwrap_or_else(|| format!("Extrude {id}"))),
+        |model| {
+            let options = ExtrudeOptions {
+                direction,
+                distance,
+                ..ExtrudeOptions::default()
+            };
+            let solid_id = atomic_op::without_inner_records(model, |model| {
+                extrude_polygon(model, &points, options, tolerance)
+            })
+            .map_err(|e| match e {
+                OperationError::InvalidInput {
+                    parameter,
+                    received,
+                    ..
+                } if parameter == "profile" => ApiError::new(ErrorCode::InvalidParameter, received),
+                other => ApiError::from(other),
+            })?;
+            // Per-event certificate, as the sketch extrude does: the solid
+            // this op produced is certified before the consolidated event is
+            // recorded, so the proof rides on the event.
+            let validity = model.certify_solid(solid_id);
+            let volume = model.calculate_solid_volume(solid_id);
+            let face_count = model.solid_outer_face_count(solid_id);
+            let certificate =
+                geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
+                    &validity, volume, face_count,
+                );
+            let profile_json: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let record =
+                geometry_engine::operations::recorder::RecordedOperation::new("extrude_polygon")
+                    .with_parameters(serde_json::json!({
+                        "profile": profile_json,
+                        "direction": [direction.x, direction.y, direction.z],
+                        "distance": distance,
+                    }))
+                    .with_output_solids([solid_id as u64])
+                    .with_solid_certificate(certificate);
+            Ok(atomic_op::Build {
+                id: solid_id,
+                record: Some(record),
+                extra: (),
+            })
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built.name.unwrap_or_default();
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
-    let name = display_name.unwrap_or_else(|| format!("Extrude {result_solid_id}"));
-    persist_display_name(&state, &model_handle, result_solid_id, &name).await;
+    let result_id_str = built.uuid.to_string();
     let parameters = serde_json::json!({
         "profile":   profile_arr,
         "direction": [direction.x, direction.y, direction.z],
@@ -4827,8 +4735,6 @@ async fn create_cylinder_primitive(
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let arr3 = |key: &str, default: Option<[f64; 3]>| -> Result<[f64; 3], ApiError> {
         match payload.get(key) {
@@ -4869,66 +4775,48 @@ async fn create_cylinder_primitive(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-        let gid = TopologyBuilder::new(&mut model)
-            .create_cylinder_3d(
-                Point3::new(c[0], c[1], c[2]),
-                Vector3::new(ax[0], ax[1], ax[2]),
-                radius,
-                height,
-            )
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_cylinder_3d failed: {e:?}"),
-                )
-            })?;
-        match gid {
-            GeometryId::Solid(id) => id,
-            other => {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_cylinder_3d returned {other:?}, expected a solid"),
-                ))
-            }
-        }
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let t = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        (mesh, t.elapsed().as_millis() as u64)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
+    // All or nothing (`atomic_op`): made and meshed on a copy of the model.
     // A label nobody chose is not a name. Persisting an invented
     // "Cylinder 93" made it indistinguishable from one the builder meant, and a
     // tree cannot then separate a part from loose stock. The placeholder is
     // still needed for the viewport broadcast below, so it is computed for
     // DISPLAY and never written back to the solid; `PartSummary::named`
     // carries the difference to any reader that asks.
-    let name = display_name
-        .clone()
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |_| display_name,
+        |model| {
+            let gid = TopologyBuilder::new(model)
+                .create_cylinder_3d(
+                    Point3::new(c[0], c[1], c[2]),
+                    Vector3::new(ax[0], ax[1], ax[2]),
+                    radius,
+                    height,
+                )
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("create_cylinder_3d failed: {e:?}"),
+                    )
+                })?;
+            match gid {
+                GeometryId::Solid(id) => Ok(atomic_op::Build::recorded(id)),
+                other => Err(ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("create_cylinder_3d returned {other:?}, expected a solid"),
+                )),
+            }
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built
+        .name
         .unwrap_or_else(|| format!("Cylinder {result_solid_id}"));
-    if let Some(chosen) = display_name.as_deref() {
-        persist_display_name(&state, &model_handle, result_solid_id, chosen).await;
-    }
+    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
     let parameters = serde_json::json!({
         "center": c, "axis": ax, "radius": radius, "height": height,
     });
@@ -5026,8 +4914,6 @@ async fn create_box_primitive(
     use geometry_engine::math::Matrix4;
     use geometry_engine::operations::transform::{transform_solid, TransformOptions};
     use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let arr3 = |key: &str, default: Option<[f64; 3]>| -> Result<[f64; 3], ApiError> {
         match payload.get(key) {
@@ -5075,90 +4961,74 @@ async fn create_box_primitive(
         .and_then(|x| x.as_str())
         .map(|s| s.to_string());
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-        // Centered box at the origin, dims (x=width, y=depth, z=height).
-        let gid = TopologyBuilder::new(&mut model)
-            .create_box_3d(width, depth, height)
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_box_3d failed: {e:?}"),
-                )
-            })?;
-        let solid_id = match gid {
-            GeometryId::Solid(id) => id,
-            other => {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_box_3d returned {other:?}, expected a solid"),
-                ))
-            }
-        };
-        // Place the centered box on the (u, v) frame: local x→u, y→v, z→normal
-        // (u×v). The local origin maps to `center + (height/2)·normal`, so the
-        // box BASE rests on the plane at `center` and extrudes by `height`. For
-        // the default xy plane this is a pure translation → bit-exact (no
-        // frame-math ε), so it never trips the coincident-face tolerance gap.
-        let uv = Vector3::new(u[0], u[1], u[2]);
-        let vv = Vector3::new(v[0], v[1], v[2]);
-        let nv = uv.cross(&vv).normalize().map_err(|e| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("u_axis × v_axis is degenerate: {e:?}"),
-            )
-        })?;
-        let box_origin = Vector3::new(
-            center[0] + nv.x * height / 2.0,
-            center[1] + nv.y * height / 2.0,
-            center[2] + nv.z * height / 2.0,
-        );
-        let placement = Matrix4::from_cols(uv, vv, nv, box_origin);
-        transform_solid(&mut model, solid_id, placement, TransformOptions::default()).map_err(
-            |e| {
-                ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("box placement transform failed: {e:?}"),
-                )
-            },
-        )?;
-        solid_id
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let t = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        (mesh, t.elapsed().as_millis() as u64)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
+    // All or nothing (`atomic_op`): made and meshed on a copy of the model.
     // A label nobody chose is not a name. Persisting an invented
     // "Box 93" made it indistinguishable from one the builder meant, and a
     // tree cannot then separate a part from loose stock. The placeholder is
     // still needed for the viewport broadcast below, so it is computed for
     // DISPLAY and never written back to the solid; `PartSummary::named`
     // carries the difference to any reader that asks.
-    let name = display_name
-        .clone()
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |_| display_name,
+        |model| {
+            // Centered box at the origin, dims (x=width, y=depth, z=height).
+            let gid = TopologyBuilder::new(model)
+                .create_box_3d(width, depth, height)
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("create_box_3d failed: {e:?}"),
+                    )
+                })?;
+            let solid_id = match gid {
+                GeometryId::Solid(id) => id,
+                other => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("create_box_3d returned {other:?}, expected a solid"),
+                    ))
+                }
+            };
+            // Place the centered box on the (u, v) frame: local x→u, y→v, z→normal
+            // (u×v). The local origin maps to `center + (height/2)·normal`, so the
+            // box BASE rests on the plane at `center` and extrudes by `height`. For
+            // the default xy plane this is a pure translation → bit-exact (no
+            // frame-math ε), so it never trips the coincident-face tolerance gap.
+            let uv = Vector3::new(u[0], u[1], u[2]);
+            let vv = Vector3::new(v[0], v[1], v[2]);
+            let nv = uv.cross(&vv).normalize().map_err(|e| {
+                ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("u_axis × v_axis is degenerate: {e:?}"),
+                )
+            })?;
+            let box_origin = Vector3::new(
+                center[0] + nv.x * height / 2.0,
+                center[1] + nv.y * height / 2.0,
+                center[2] + nv.z * height / 2.0,
+            );
+            let placement = Matrix4::from_cols(uv, vv, nv, box_origin);
+            transform_solid(model, solid_id, placement, TransformOptions::default()).map_err(
+                |e| {
+                    ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("box placement transform failed: {e:?}"),
+                    )
+                },
+            )?;
+            Ok(atomic_op::Build::recorded(solid_id))
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built
+        .name
         .unwrap_or_else(|| format!("Box {result_solid_id}"));
-    if let Some(chosen) = display_name.as_deref() {
-        persist_display_name(&state, &model_handle, result_solid_id, chosen).await;
-    }
+    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
     let parameters = serde_json::json!({
         "center": center, "u_axis": u, "v_axis": v,
         "width": width, "depth": depth, "height": height,
@@ -5257,8 +5127,6 @@ async fn create_cone_primitive(
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let arr3 = |key: &str, default: Option<[f64; 3]>| -> Result<[f64; 3], ApiError> {
         match payload.get(key) {
@@ -5317,67 +5185,49 @@ async fn create_cone_primitive(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-        let gid = TopologyBuilder::new(&mut model)
-            .create_cone_3d(
-                Point3::new(c[0], c[1], c[2]),
-                Vector3::new(ax[0], ax[1], ax[2]),
-                base_radius,
-                top_radius,
-                height,
-            )
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_cone_3d failed: {e:?}"),
-                )
-            })?;
-        match gid {
-            GeometryId::Solid(id) => id,
-            other => {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("create_cone_3d returned {other:?}, expected a solid"),
-                ))
-            }
-        }
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let t = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        (mesh, t.elapsed().as_millis() as u64)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
+    // All or nothing (`atomic_op`): made and meshed on a copy of the model.
     // A label nobody chose is not a name. Persisting an invented
     // "Cone 93" made it indistinguishable from one the builder meant, and a
     // tree cannot then separate a part from loose stock. The placeholder is
     // still needed for the viewport broadcast below, so it is computed for
     // DISPLAY and never written back to the solid; `PartSummary::named`
     // carries the difference to any reader that asks.
-    let name = display_name
-        .clone()
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |_| display_name,
+        |model| {
+            let gid = TopologyBuilder::new(model)
+                .create_cone_3d(
+                    Point3::new(c[0], c[1], c[2]),
+                    Vector3::new(ax[0], ax[1], ax[2]),
+                    base_radius,
+                    top_radius,
+                    height,
+                )
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("create_cone_3d failed: {e:?}"),
+                    )
+                })?;
+            match gid {
+                GeometryId::Solid(id) => Ok(atomic_op::Build::recorded(id)),
+                other => Err(ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("create_cone_3d returned {other:?}, expected a solid"),
+                )),
+            }
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built
+        .name
         .unwrap_or_else(|| format!("Cone {result_solid_id}"));
-    if let Some(chosen) = display_name.as_deref() {
-        persist_display_name(&state, &model_handle, result_solid_id, chosen).await;
-    }
+    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
     let parameters = serde_json::json!({
         "center": c, "axis": ax,
         "base_radius": base_radius, "top_radius": top_radius, "height": height,
@@ -5687,8 +5537,6 @@ async fn create_revolve_primitive(
     use geometry_engine::operations::revolve::{
         axis_frame, revolve_profile_regions_strict, revolve_sampled_dispatch, RevolveOptions,
     };
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let arr3 = |key: &str, default: [f64; 3]| -> Result<[f64; 3], ApiError> {
         match payload.get(key) {
@@ -5896,123 +5744,140 @@ async fn create_revolve_primitive(
     // faces — ids that were never emitted as recorded outputs, so a
     // per-`revolve_face` event cannot be faithfully replayed at boot (it would
     // revolve whatever unrelated live face happened to share that id — a silent
-    // wrong-solid / no-op). Suppress those inner records and emit ONE
+    // wrong-solid / no-op). Discard those inner records and emit ONE
     // self-contained, replayable event below (mirrors the csketch revolve
-    // route). The suppression window spans BOTH build arms and closes on every
-    // exit path (including `?`) via the guard's Drop.
-    let suppress = crate::csketch::RecorderSuppressGuard::new(&state.timeline_recorder);
-    let result_solid_id = if let Some(edges) = &profile_segments {
-        // Piecewise-analytic revolve (spec 2026-07-19 Slice B): lift the
-        // [r,z] segments through the SAME axis frame as revolve_meridian
-        // (r along ê1, z along the axis; axis at r = 0) and dispatch to the
-        // STRICT typed kernel entry — a failed analytic build surfaces its
-        // error, never a silent facet fallback.
-        let (axis, e1, _e2) = axis_frame(Vector3::new(axis_dir[0], axis_dir[1], axis_dir[2]))
-            .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::InvalidParameter,
-                    format!("revolve axis_direction invalid: {e:?}"),
-                )
+    // route).
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |id| {
+            Some(
+                display_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Revolve {id}")),
+            )
+        },
+        |model| {
+            let solid_id = atomic_op::without_inner_records(model, |model| {
+                let built = if let Some(edges) = &profile_segments {
+                    // Piecewise-analytic revolve (spec 2026-07-19 Slice B): lift the
+                    // [r,z] segments through the SAME axis frame as revolve_meridian
+                    // (r along ê1, z along the axis; axis at r = 0) and dispatch to the
+                    // STRICT typed kernel entry — a failed analytic build surfaces its
+                    // error, never a silent facet fallback.
+                    let (axis, e1, _e2) =
+                        axis_frame(Vector3::new(axis_dir[0], axis_dir[1], axis_dir[2])).map_err(
+                            |e| {
+                                ApiError::new(
+                                    ErrorCode::InvalidParameter,
+                                    format!("revolve axis_direction invalid: {e:?}"),
+                                )
+                            },
+                        )?;
+                    let region = geometry_engine::operations::extrude::ProfileRegion {
+                        outer: geometry_engine::operations::extrude::ProfileLoop::Edges(
+                            edges.clone(),
+                        ),
+                        holes: Vec::new(),
+                    };
+                    revolve_profile_regions_strict(
+                        model,
+                        Point3::new(axis_origin[0], axis_origin[1], axis_origin[2]),
+                        e1,
+                        axis,
+                        &[region],
+                        [0.0, 0.0],
+                        [0.0, 1.0],
+                        std::f64::consts::TAU,
+                        segments,
+                        geometry_engine::math::Tolerance::default(),
+                    )
+                    .map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::InvalidParameter,
+                            format!("typed analytic revolve failed: {e:?}"),
+                        )
+                    })?
+                } else if let Some(profile) = &profile {
+                    // Parametric revolve: revolve the (r, z) meridian AND retain it as the
+                    // part's construction geometry, so the part remembers how it was made and
+                    // its profile is recoverable + editable (the #25 edit→regenerate loop).
+                    // `revolve_sampled_dispatch` is the SINGLE mode-selection shared with the
+                    // `revolve_meridian` replay arm — the live build and its durable replay
+                    // run the identical kernel entry.
+                    let opts = RevolveOptions {
+                        axis_origin: Point3::new(axis_origin[0], axis_origin[1], axis_origin[2]),
+                        axis_direction: Vector3::new(axis_dir[0], axis_dir[1], axis_dir[2]),
+                        angle: angle_deg.to_radians(),
+                        segments,
+                        ..Default::default()
+                    };
+                    revolve_sampled_dispatch(
+                        model,
+                        profile,
+                        smooth,
+                        bore_radius,
+                        wall_thickness,
+                        opts,
+                    )
+                    .map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::InvalidParameter,
+                            format!("revolve failed: {e:?}"),
+                        )
+                    })?
+                } else {
+                    // Unreachable by construction (`profile` is Some exactly when
+                    // `profile_segments` is None), kept as an honest typed error
+                    // rather than a panic path.
+                    return Err(ApiError::missing_field("profile"));
+                };
+                Ok::<_, ApiError>(built)
             })?;
-        let region = geometry_engine::operations::extrude::ProfileRegion {
-            outer: geometry_engine::operations::extrude::ProfileLoop::Edges(edges.clone()),
-            holes: Vec::new(),
-        };
-        let mut model = model_handle.write().await;
-        revolve_profile_regions_strict(
-            &mut model,
-            Point3::new(axis_origin[0], axis_origin[1], axis_origin[2]),
-            e1,
-            axis,
-            &[region],
-            [0.0, 0.0],
-            [0.0, 1.0],
-            std::f64::consts::TAU,
-            segments,
-            geometry_engine::math::Tolerance::default(),
-        )
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("typed analytic revolve failed: {e:?}"),
-            )
-        })?
-    } else if let Some(profile) = &profile {
-        let mut model = model_handle.write().await;
-        // Parametric revolve: revolve the (r, z) meridian AND retain it as the
-        // part's construction geometry, so the part remembers how it was made and
-        // its profile is recoverable + editable (the #25 edit→regenerate loop).
-        // `revolve_sampled_dispatch` is the SINGLE mode-selection shared with the
-        // `revolve_meridian` replay arm — the live build and its durable replay
-        // run the identical kernel entry.
-        let opts = RevolveOptions {
-            axis_origin: Point3::new(axis_origin[0], axis_origin[1], axis_origin[2]),
-            axis_direction: Vector3::new(axis_dir[0], axis_dir[1], axis_dir[2]),
-            angle: angle_deg.to_radians(),
-            segments,
-            ..Default::default()
-        };
-        revolve_sampled_dispatch(
-            &mut model,
-            profile,
-            smooth,
-            bore_radius,
-            wall_thickness,
-            opts,
-        )
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("revolve failed: {e:?}"),
-            )
-        })?
-    } else {
-        // Unreachable by construction (`profile` is Some exactly when
-        // `profile_segments` is None), kept as an honest typed error
-        // rather than a panic path.
-        return Err(ApiError::missing_field("profile"));
-    };
-    // Close the suppression window before emitting the self-contained event.
-    drop(suppress);
-
-    // The replayable record — everything needed to rebuild this solid from an
-    // empty model, applied through the SAME kernel entry (no session-local ids).
-    // The typed path records `revolve_typed` (piecewise-analytic strict); the
-    // sampled path records `revolve_meridian` (carrying the mode flags so replay
-    // selects the identical `revolve_sampled_dispatch` branch).
-    {
-        use geometry_engine::operations::recorder::OperationRecorder as _;
-        let mut record = if let Some(edges) = &profile_segments {
-            geometry_engine::operations::recorder::RecordedOperation::new("revolve_typed")
-                .with_parameters(serde_json::json!({
-                    "profile_segments": edges,
-                    "axis_origin": axis_origin,
-                    "axis_direction": axis_dir,
-                    "angle_deg": angle_deg,
-                    "segments": segments,
-                    "name": display_name,
-                }))
-                .with_output_solids([result_solid_id as u64])
-        } else {
-            geometry_engine::operations::recorder::RecordedOperation::new("revolve_meridian")
-                .with_parameters(serde_json::json!({
-                    "profile": profile,
-                    "axis_origin": axis_origin,
-                    "axis_direction": axis_dir,
-                    "angle_deg": angle_deg,
-                    "segments": segments,
-                    "smooth": smooth,
-                    "bore_radius": bore_radius,
-                    "wall_thickness": wall_thickness,
-                    "name": display_name,
-                }))
-                .with_output_solids([result_solid_id as u64])
-        };
-        crate::stamp_with_model(&model_handle, &mut record).await;
-        if let Err(e) = state.timeline_recorder.record(record) {
-            tracing::warn!("revolve event not recorded: {e}");
-        }
-    }
+            // The replayable record — everything needed to rebuild this solid from an
+            // empty model, applied through the SAME kernel entry (no session-local ids).
+            // The typed path records `revolve_typed` (piecewise-analytic strict); the
+            // sampled path records `revolve_meridian` (carrying the mode flags so replay
+            // selects the identical `revolve_sampled_dispatch` branch).
+            let record = if let Some(edges) = &profile_segments {
+                geometry_engine::operations::recorder::RecordedOperation::new("revolve_typed")
+                    .with_parameters(serde_json::json!({
+                        "profile_segments": edges,
+                        "axis_origin": axis_origin,
+                        "axis_direction": axis_dir,
+                        "angle_deg": angle_deg,
+                        "segments": segments,
+                        "name": display_name,
+                    }))
+                    .with_output_solids([solid_id as u64])
+            } else {
+                geometry_engine::operations::recorder::RecordedOperation::new("revolve_meridian")
+                    .with_parameters(serde_json::json!({
+                        "profile": profile,
+                        "axis_origin": axis_origin,
+                        "axis_direction": axis_dir,
+                        "angle_deg": angle_deg,
+                        "segments": segments,
+                        "smooth": smooth,
+                        "bore_radius": bore_radius,
+                        "wall_thickness": wall_thickness,
+                        "name": display_name,
+                    }))
+                    .with_output_solids([solid_id as u64])
+            };
+            Ok(atomic_op::Build {
+                id: solid_id,
+                record: Some(record),
+                extra: (),
+            })
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built.name.unwrap_or_default();
+    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
 
     // Persist the generating profile (replay-proof) so it is always recoverable
     // via GET /api/agent/parts/{id}/profile for the edit→regenerate loop. A
@@ -6024,31 +5889,6 @@ async fn create_revolve_primitive(
             profile.iter().map(|&(r, z)| [r, z]).collect(),
         );
     }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let t = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        (mesh, t.elapsed().as_millis() as u64)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
-    let name = display_name.unwrap_or_else(|| format!("Revolve {result_solid_id}"));
-    persist_display_name(&state, &model_handle, result_solid_id, &name).await;
     let parameters = serde_json::json!({
         "profile": profile,
         "profile_segments": profile_segments,
@@ -6383,16 +6223,20 @@ async fn splice_imported_model(
         .try_with(|a| *a)
         .ok();
     let splice = async move {
-        let new_solid_ids: Vec<u32> = {
-            let mut model = model_handle.write().await;
-            let ids = export_engine::formats::step::merge_solids_into(&mut model, &imported);
-            // The import step, under the same lock as the merge so no other
-            // operation's event can land between the parts and their step,
-            // and before the `set_name` steps that name them.
-            import_blobs::record(&state, &stored, &model, &ids);
-            ids
-        };
-        register_imported_solids(
+        // The import step is recorded under the same lock as the merge, so no
+        // other operation's event can land between the parts and their step,
+        // and before the `set_name` steps that name them.
+        let new_solid_ids: Vec<u32> = atomic_op::atomic_model_op(
+            &model_handle,
+            |model| {
+                Ok::<_, error_catalog::ApiError>(export_engine::formats::step::merge_solids_into(
+                    model, &imported,
+                ))
+            },
+            |ids, model| import_blobs::record(&state, &stored, model, ids),
+        )
+        .await?;
+        let registered = register_imported_solids(
             &state,
             &model_handle,
             &new_solid_ids,
@@ -6400,7 +6244,18 @@ async fn splice_imported_model(
             object_type,
             source,
         )
-        .await
+        .await;
+        if registered.is_err() {
+            // The parts landed but could not be certified, so none was given
+            // a uuid: they would stand in the model as bodies nothing can
+            // name. They are deleted, and the deletes recorded.
+            for solid_id in &new_solid_ids {
+                if let Err(e) = delete_solid_core(&state, &model_handle, None, *solid_id).await {
+                    tracing::error!(target: "import", solid_id, error = %e.error, "imported body not removed");
+                }
+            }
+        }
+        registered
     };
     let splice = async move {
         match action {
@@ -6428,7 +6283,7 @@ async fn splice_imported_model(
             error_catalog::ErrorCode::Internal,
             format!("import splice task failed: {e}"),
         )
-    })
+    })?
 }
 
 /// Splice-registration shared by the geometry import routes
@@ -6462,7 +6317,7 @@ async fn register_imported_solids(
     base_name: Option<&str>,
     object_type: &str,
     source: &str,
-) -> (Vec<serde_json::Value>, ImportCertificates) {
+) -> Result<(Vec<serde_json::Value>, ImportCertificates), error_catalog::ApiError> {
     // Read once for the whole splice — the document's durability status
     // cannot change mid-request.
     let durability = durability::disclosure(state).await;
@@ -6472,8 +6327,8 @@ async fn register_imported_solids(
     // imports keep the caller's label. Writing a name is a mutable touch that
     // clears the solid's cached certificate, so naming after certifying would
     // leave every part uncertified in the snapshot. Same writes as
-    // `persist_display_name`, batched.
-    let named = {
+    // `atomic_op::create_solid`, batched.
+    let (space, named) = {
         let mut model = model_handle.write().await;
         let mut named = Vec::with_capacity(new_solid_ids.len());
         for (i, &solid_id) in new_solid_ids.iter().enumerate() {
@@ -6493,10 +6348,10 @@ async fn register_imported_solids(
             }
             named.push((solid_id, i, name, occurrence));
         }
-        named
+        (model.allocation_space, named)
     };
     for (solid_id, _, name, _) in &named {
-        record_set_name(state, *solid_id, name);
+        record_set_name(state, space, *solid_id, name);
     }
 
     // The heavy half — volumes, one batch certificate, display meshes — on
@@ -6522,6 +6377,8 @@ async fn register_imported_solids(
     let heavy_handle = model_handle.clone();
     let heavy_durability = durability.clone();
     let heavy = async {
+        #[cfg(test)]
+        atomic_op::fault::fail_import(base_name).await?;
         let read = model_handle.clone().read_owned().await;
         let measure_ids = ids.clone();
         let measured =
@@ -6581,10 +6438,13 @@ async fn register_imported_solids(
             tracing::error!(
                 target: "import",
                 error = %e,
-                "import registration task failed; {} merged solids are not registered",
+                "import registration task failed; {} merged solids are taken back",
                 new_solid_ids.len()
             );
-            return (Vec::new(), Vec::new());
+            return Err(error_catalog::ApiError::new(
+                error_catalog::ErrorCode::Internal,
+                format!("the imported parts could not be certified, so none was kept: {e}"),
+            ));
         }
     };
 
@@ -6629,7 +6489,7 @@ async fn register_imported_solids(
             "scale":    [1.0_f32, 1.0, 1.0],
         }));
     }
-    (objects, certificates)
+    Ok((objects, certificates))
 }
 
 /// POST /api/geometry/import_ros — read a native `.ros` v3.1 file and
@@ -6944,8 +6804,6 @@ async fn create_nurbs_loft_primitive(
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::operations::nurbs_loft::{nurbs_loft, NurbsLoftOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let sections_raw = payload
         .get("sections")
@@ -7009,49 +6867,35 @@ async fn create_nurbs_loft_primitive(
     // comparison is meaningless without the side of it the caller supplied.
     let requested_sections = sections.clone();
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-        nurbs_loft(
-            &mut model,
-            sections,
-            NurbsLoftOptions {
-                degree_u,
-                degree_v,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::InvalidParameter,
-                format!("nurbs_loft failed: {e:?}"),
+    let built = atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |id| Some(display_name.unwrap_or_else(|| format!("NURBS Loft {id}"))),
+        |model| {
+            nurbs_loft(
+                model,
+                sections,
+                NurbsLoftOptions {
+                    degree_u,
+                    degree_v,
+                    ..Default::default()
+                },
             )
-        })?
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let t = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        (mesh, t.elapsed().as_millis() as u64)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+            .map(atomic_op::Build::recorded)
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("nurbs_loft failed: {e:?}"),
+                )
+            })
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let name = built.name.unwrap_or_default();
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
-    let name = display_name.unwrap_or_else(|| format!("NURBS Loft {result_solid_id}"));
-    persist_display_name(&state, &model_handle, result_solid_id, &name).await;
+    let result_id_str = built.uuid.to_string();
     let parameters = serde_json::json!({
         "sections": n_sections, "ring_points": ring_points,
         "degree_u": degree_u, "degree_v": degree_v,
@@ -7164,8 +7008,6 @@ async fn extrude_face_endpoint(
 ) -> Result<Json<serde_json::Value>, error_catalog::ApiError> {
     use error_catalog::{ApiError, ErrorCode};
     use geometry_engine::operations::extrude::{extrude_face, ExtrudeOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let object_uuid_str = payload
         .get("object_uuid")
@@ -7281,46 +7123,20 @@ async fn extrude_face_endpoint(
         }
     };
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
+    let done = atomic_op::modify_solid(&state, &model_handle, object_uuid, |model| {
         let options = ExtrudeOptions {
             direction,
             distance,
             ..ExtrudeOptions::default()
         };
-        let new_id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-            .sync_scope(ack_unsound, || extrude_face(&mut model, face_id, options))
-            .map_err(ApiError::from)?;
-        // Re-point the host UUID under the SAME write lock (see
-        // boolean_operation): when the kernel mints a fresh SolidId the
-        // remap must be atomic with the mutation, else a window opened
-        // (spanning tessellation) where `object_uuid` still resolved to
-        // the retired host solid and a concurrent UUID-addressed request
-        // 404'd SolidNotFound against a live part.
-        if new_id != host_solid_id {
-            state.unregister_id_mapping(&object_uuid);
-            state.register_id_mapping_in(&model_handle, object_uuid, new_id);
-        }
-        new_id
-    };
+        timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
+            .sync_scope(ack_unsound, || extrude_face(model, face_id, options))
+            .map(|id| (id, ()))
+            .map_err(ApiError::from)
+    })
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) = (done.id, done.mesh, done.tessellation_ms);
 
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
     let (vertices, indices, normals, face_ids) = flatten_tri_mesh(&tri_mesh);
 
     // Preserve the host UUID across the operation. The mapping was
@@ -8089,14 +7905,16 @@ async fn delete_geometry(
     // Two id forms accepted: canonical UUID (the form the WS frame
     // ships under `payload.id`) and the legacy numeric local solid id
     // (CLI / debugging path). Try UUID first; fall through to numeric.
-    let (uuid, solid_id): (Option<Uuid>, u32) = if let Ok(parsed) = Uuid::parse_str(&id) {
+    // A uuid names one body in the model that owns it, whatever part the
+    // request is pinned to; a number is a body of the addressed model.
+    let (model_handle, uuid, solid_id) = if let Ok(parsed) = Uuid::parse_str(&id) {
         let solid_id = state.get_local_id(&parsed).ok_or_else(|| {
             ApiError::new(
                 ErrorCode::SolidNotFound,
                 format!("no kernel solid registered for {parsed}"),
             )
         })?;
-        (Some(parsed), solid_id)
+        (state.model_of_uuid(&parsed), Some(parsed), solid_id)
     } else if let Ok(numeric) = id.parse::<u32>() {
         let model = model_handle.read().await;
         if model.solids.get(numeric).is_none() {
@@ -8108,11 +7926,8 @@ async fn delete_geometry(
         // unregistered intermediates) are still deletable; the deletion
         // core skips tombstone/broadcast for them. Refusing here made
         // orphans permanently undeletable through the API.
-        let uuid = state
-            .local_to_uuid
-            .get(&numeric)
-            .map(|entry| *entry.value());
-        (uuid, numeric)
+        let uuid = state.uuid_in_model(&model_handle, numeric);
+        (model_handle, uuid, numeric)
     } else {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
@@ -8134,7 +7949,7 @@ async fn delete_geometry(
     // tombstone and resurrects `uuid` against the restored kernel
     // solid — without it the resurrected solid would appear under a
     // fresh v4 UUID, losing selection / outliner / AI references.
-    delete_solid_core(&state, &model_handle, uuid, solid_id).await;
+    delete_solid_core(&state, &model_handle, uuid, solid_id).await?;
 
     Ok(Json(serde_json::json!({
         "success":  true,
@@ -8164,29 +7979,22 @@ async fn delete_solid_core(
     >,
     uuid: Option<Uuid>,
     solid_id: u32,
-) {
+) -> Result<(), error_catalog::ApiError> {
     {
         let mut model = model_handle.write().await;
         // `delete_solid` returns the entities it actually removed (always
         // including the solid itself; plus its cascaded shells/faces when
-        // `cascade` is set) — that Ok payload is the honest source for the
-        // deletion channel below. On Err the op rolled back via
-        // `with_rollback`'s snapshot restore, so nothing was actually
-        // removed; the record still fires (matching prior behaviour) but
-        // must declare NO deletions in that case.
-        let removed = match geometry_engine::operations::delete::delete_solid(
+        // `cascade` is set) — the honest source for the deletion channel
+        // below. A delete the kernel refuses rolled itself back: it is an
+        // error, not a step. (It used to be recorded, unmapped and announced
+        // as done.)
+        if model.solids.get(solid_id).is_none() {
+            return Err(error_catalog::ApiError::solid_not_found(solid_id));
+        }
+        let removed = geometry_engine::operations::delete::delete_solid(
             &mut model, solid_id, /* cascade */ true,
-        ) {
-            Ok(removed) => removed,
-            Err(e) => {
-                tracing::warn!(
-                    solid_id = solid_id,
-                    error = %e,
-                    "delete_solid failed; mapping was dropped but kernel state may retain residue"
-                );
-                Vec::new()
-            }
-        };
+        )
+        .map_err(error_catalog::ApiError::from)?;
         // Shells are never part of the wire entity taxonomy (there is no
         // `with_input_shells` / `with_output_shells` either — see
         // `recorder.rs`'s `ENTITY_*` constants), so they are omitted here
@@ -8238,6 +8046,7 @@ async fn delete_solid_core(
         uuid = ?uuid,
         "solid deleted and recorded (broadcast skipped for orphans)"
     );
+    Ok(())
 }
 
 /// `DELETE /api/agent/parts` — clear the model: delete every part
@@ -8263,13 +8072,22 @@ async fn clear_all_geometry(
         model.solids.iter().map(|(id, _)| id).collect()
     };
     let mut deleted = 0usize;
+    let mut kept = Vec::new();
     for solid_id in solid_ids {
-        let uuid = state
-            .local_to_uuid
-            .get(&solid_id)
-            .map(|entry| *entry.value());
-        delete_solid_core(&state, &model_handle, uuid, solid_id).await;
-        deleted += 1;
+        let uuid = state.uuid_in_model(&model_handle, solid_id);
+        match delete_solid_core(&state, &model_handle, uuid, solid_id).await {
+            Ok(()) => deleted += 1,
+            Err(e) => kept.push(serde_json::json!({ "part_id": solid_id, "reason": e.error })),
+        }
+    }
+    if !kept.is_empty() {
+        // The sweep below empties the whole model; a body that is still
+        // there, mapped and unrecorded as deleted, is not swept away.
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "deleted": deleted,
+            "kept": kept,
+        })));
     }
 
     // Sweep orphaned geometry (vertices/edges/curves/surfaces left by an
@@ -8562,7 +8380,12 @@ async fn rename_part_by_uuid(
     // DURABILITY Slice 3 (#39): the rename is now a recorded event, so it
     // survives a replay-only boot. Before this, the endpoint wrote `Solid::name`
     // in RAM and rebroadcast only — a restart lost the rename.
-    record_set_name(&state, solid_id, name);
+    record_set_name(
+        &state,
+        state.parts.part_of_model(&model_handle),
+        solid_id,
+        name,
+    );
 
     Ok(Json(serde_json::json!({
         "success":  true,
@@ -9067,43 +8890,6 @@ fn compute_bbox_and_center(vertices: &[f32]) -> ([f32; 3], [f32; 3], [f32; 3]) {
     (min, max, center)
 }
 
-/// Build an `ObjectCreated` frame matching `roshera-app/src/lib/ws-schemas.ts`
-/// and publish it. Field names are snake_case to match `cadObjectSchema`.
-///
-/// `face_ids` is the per-triangle B-Rep `FaceId` array from
-/// `TriangleMesh::face_map`. Length is `indices.len() / 3`. Frontend uses
-/// it to map a Three.js raycast hit (which gives a triangle index) back
-/// to a kernel face — that's what unlocks interactive face picking.
-///
-/// Bounding box and center are computed from the vertex array; volume
-/// and surface area remain zero until the kernel exposes a per-solid
-/// query for them.
-#[allow(clippy::too_many_arguments)]
-/// Persist the user-visible display name into the kernel solid.
-///
-/// The WS `ObjectCreated` push and the kernel previously disagreed about a
-/// part's name: the push carried the display name while `Solid::name` stayed
-/// `None`, so every kernel-derived surface (`/api/scene/snapshot` reload
-/// hydration, the readable layer, `/api/agent/parts`) fell back to
-/// `solid_{id}` and the given name evaporated on reload. One name, minted
-/// once at the endpoint, stored where every reader derives from. Feature
-/// upserts (booleans) must NOT call this with their generated label — the
-/// result inherits the base operand's name instead (same-UUID identity).
-pub(crate) async fn persist_display_name(
-    state: &AppState,
-    model_handle: &reconcile_task::ModelHandle,
-    solid_id: geometry_engine::primitives::solid::SolidId,
-    name: &str,
-) {
-    {
-        let mut model = model_handle.write().await;
-        if let Some(solid) = model.solids.get_mut(solid_id) {
-            solid.name = Some(name.to_string());
-        }
-    }
-    record_set_name(state, solid_id, name);
-}
-
 /// Stamp a record a handler forwards itself (a consolidated event built after
 /// its sub-operations' records were suppressed) with the allocation cursor of
 /// the model the operation ran on -- the pinned part's or the document's
@@ -9119,16 +8905,19 @@ pub(crate) async fn stamp_with_model(
 }
 
 /// DURABILITY Slice 3 (#39, spec §2.3) — append a durable `set_name` event so a
-/// part's display name survives a replay-only boot. `persist_display_name`
+/// part's display name survives a replay-only boot. `atomic_op::create_solid`
 /// writes the name to `Solid::name` in memory; this records the SAME binding as
 /// a timeline event (target solid in `inputs[0]`, string in `params.name`) so a
 /// rebuilt model re-attaches it via the `set_name` replay arm. The name thus
 /// rides the model and survives every replay path, not just a boot restore.
+/// `part` is the pinned part whose solid it is (`None` for the document's
+/// model): solid numbers repeat across models, so the step says which.
 /// Best-effort: an event that fails to enqueue is logged, never fatal — the live
 /// in-memory name is unaffected. Skipped when durability is disabled, for parity
 /// with the pre-durability server.
 pub(crate) fn record_set_name(
     state: &AppState,
+    part: Option<Uuid>,
     solid_id: geometry_engine::primitives::solid::SolidId,
     name: &str,
 ) {
@@ -9136,9 +8925,10 @@ pub(crate) fn record_set_name(
         return;
     }
     use geometry_engine::operations::recorder::OperationRecorder as _;
-    let record = geometry_engine::operations::recorder::RecordedOperation::new("set_name")
+    let mut record = geometry_engine::operations::recorder::RecordedOperation::new("set_name")
         .with_parameters(serde_json::json!({ "name": name }))
         .with_input_solids([solid_id as u64]);
+    part_mgr::stamp_part(&mut record, part);
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!(target: "durability", "set_name event not recorded: {e}");
     }
@@ -9150,19 +8940,32 @@ pub(crate) fn record_set_name(
 /// model); this records it as a timeline event (target solid in `inputs[0]`,
 /// RGB in `params.rgb`) so `durability::boot_replay` re-keys it onto the rebuilt
 /// solid through the replay id-remap. Best-effort + durability-gated as above.
-pub(crate) fn record_set_color(state: &AppState, solid_id: u32, rgb: [u8; 3]) {
+pub(crate) fn record_set_color(state: &AppState, part: Option<Uuid>, solid_id: u32, rgb: [u8; 3]) {
     if !durability::durability_enabled() {
         return;
     }
     use geometry_engine::operations::recorder::OperationRecorder as _;
-    let record = geometry_engine::operations::recorder::RecordedOperation::new("set_color")
+    let mut record = geometry_engine::operations::recorder::RecordedOperation::new("set_color")
         .with_parameters(serde_json::json!({ "rgb": [rgb[0], rgb[1], rgb[2]] }))
         .with_input_solids([solid_id as u64]);
+    part_mgr::stamp_part(&mut record, part);
     if let Err(e) = state.timeline_recorder.record(record) {
         tracing::warn!(target: "durability", "set_color event not recorded: {e}");
     }
 }
 
+/// Build an `ObjectCreated` frame matching `roshera-app/src/lib/ws-schemas.ts`
+/// and publish it. Field names are snake_case to match `cadObjectSchema`.
+///
+/// `face_ids` is the per-triangle B-Rep `FaceId` array from
+/// `TriangleMesh::face_map`. Length is `indices.len() / 3`. Frontend uses
+/// it to map a Three.js raycast hit (which gives a triangle index) back
+/// to a kernel face — that's what unlocks interactive face picking.
+///
+/// Bounding box and center are computed from the vertex array; volume
+/// and surface area remain zero until the kernel exposes a per-solid
+/// query for them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn broadcast_object_created(
     object_id: &str,
     name: &str,
@@ -10830,8 +10633,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // only when there is actual cleanup to do, so idle servers pay
     // nothing.
     {
-        let transactions = state.transactions.clone();
-        let model = state.model.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
             // Skip the immediate first tick; first sweep happens one
@@ -10839,24 +10641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                let expired = transactions.sweep_expired();
-                if expired.is_empty() {
-                    continue;
-                }
-                let solids_removed: usize = expired.iter().map(|(_, s)| s.len()).sum();
-                {
-                    let mut model = model.write().await;
-                    for (_, solids) in &expired {
-                        for sid in solids {
-                            model.solids.remove(*sid);
-                        }
-                    }
-                }
-                tracing::warn!(
-                    expired_transactions = expired.len(),
-                    solids_removed,
-                    "tx sweeper rolled back expired transactions"
-                );
+                sweep_expired_transactions(&state).await;
             }
         });
     }

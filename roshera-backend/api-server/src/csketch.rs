@@ -3699,8 +3699,6 @@ pub async fn revolve_csketch(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use geometry_engine::math::Tolerance;
     use geometry_engine::operations::revolve::revolve_profile_regions_checked;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     if !req.angle.is_finite() || req.angle.abs() < 1e-9 {
         return Err(ApiError::new(
@@ -3743,81 +3741,63 @@ pub async fn revolve_csketch(
         v_pt.y - frame_origin.y,
         v_pt.z - frame_origin.z,
     );
-    let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
-    let build_result = {
-        let mut model = model_handle.write().await;
-        // The SAME kernel build the timeline replay arm uses, with the
-        // check of the result against its profile.
-        revolve_profile_regions_checked(
-            &mut model,
-            frame_origin,
-            u_axis,
-            v_axis,
-            &regions,
-            req.axis_origin,
-            req.axis_direction,
-            req.angle,
-            req.segments,
-            Tolerance::default(),
-        )
-        .map_err(ApiError::from)
-    };
-    drop(suppress);
-    let (result_solid_id, profile_check) = build_result?;
-
-    // The replayable record — everything needed to rebuild this solid
-    // from an empty model, applied through the same kernel path.
-    use geometry_engine::operations::recorder::OperationRecorder as _;
-    let regions_json = regions_json(&regions);
-    let mut record =
-        geometry_engine::operations::recorder::RecordedOperation::new("sketch_revolve")
-            .with_parameters(serde_json::json!({
-                "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
-                "u_axis": [u_axis.x, u_axis.y, u_axis.z],
-                "v_axis": [v_axis.x, v_axis.y, v_axis.z],
-                "regions": regions_json,
-                "axis_origin": req.axis_origin,
-                "axis_direction": req.axis_direction,
-                "angle": req.angle,
-                "segments": req.segments,
-                // The sketch itself, as for an extrude (reopen / edit).
-                "source": sketch.to_source(),
-                "csketch_id": id,
-            }))
-            .with_output_solids([result_solid_id as u64]);
-    with_from_sketch(&mut record, req.from_sketch);
-    crate::stamp_with_model(&model_handle, &mut record).await;
-    if let Err(e) = state.timeline_recorder.record(record) {
-        tracing::warn!("sketch_revolve event not recorded: {e}");
-    }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
     let display_name = match req.name.clone() {
         Some(n) if !n.trim().is_empty() => n,
         _ => next_feature_name(&live_events(&state).await, "Revolve"),
     };
-    crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
+    let built = crate::atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |_| Some(display_name.clone()),
+        |model| {
+            let (solid_id, profile_check) =
+                crate::atomic_op::without_inner_records(model, |model| {
+                    // The SAME kernel build the timeline replay arm uses, with
+                    // the check of the result against its profile.
+                    revolve_profile_regions_checked(
+                        model,
+                        frame_origin,
+                        u_axis,
+                        v_axis,
+                        &regions,
+                        req.axis_origin,
+                        req.axis_direction,
+                        req.angle,
+                        req.segments,
+                        Tolerance::default(),
+                    )
+                })?;
+            // The replayable record — everything needed to rebuild this solid
+            // from an empty model, applied through the same kernel path.
+            let mut record =
+                geometry_engine::operations::recorder::RecordedOperation::new("sketch_revolve")
+                    .with_parameters(serde_json::json!({
+                        "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
+                        "u_axis": [u_axis.x, u_axis.y, u_axis.z],
+                        "v_axis": [v_axis.x, v_axis.y, v_axis.z],
+                        "regions": regions_json(&regions),
+                        "axis_origin": req.axis_origin,
+                        "axis_direction": req.axis_direction,
+                        "angle": req.angle,
+                        "segments": req.segments,
+                        // The sketch itself, as for an extrude (reopen / edit).
+                        "source": sketch.to_source(),
+                        "csketch_id": id,
+                    }))
+                    .with_output_solids([solid_id as u64]);
+            with_from_sketch(&mut record, req.from_sketch);
+            Ok(crate::atomic_op::Build {
+                id: solid_id,
+                record: Some(record),
+                extra: profile_check,
+            })
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms, profile_check) =
+        (built.id, built.mesh, built.tessellation_ms, built.extra);
+    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
 
     let parameters = serde_json::json!({
         "csketch_id":     id.to_string(),
@@ -3976,6 +3956,9 @@ fn materialise_revolve_profile_regions(
 /// `begin_pending` would leave the process-wide recorder buffering
 /// every future event into its staging vec forever (silent timeline
 /// loss), which is why this is drop-based rather than a manual pair.
+/// The builds use it through `atomic_op::without_inner_records`, on the
+/// recorder of the copy they build on: only that copy's records are staged,
+/// never another request's.
 ///
 /// Also opens a `begin_discard_scope` window alongside `begin_pending`:
 /// unlike a `with_rollback` pending scope (which may still `commit_pending`
@@ -3984,12 +3967,13 @@ fn materialise_revolve_profile_regions(
 /// that via `records_are_discarded()` lets `BRepModel::record_operation`
 /// skip certifying those doomed records — see its doc comment.
 pub(crate) struct RecorderSuppressGuard<'a> {
-    recorder: &'a timeline_engine::TimelineRecorder,
+    recorder: &'a dyn geometry_engine::operations::recorder::OperationRecorder,
 }
 
 impl<'a> RecorderSuppressGuard<'a> {
-    pub(crate) fn new(recorder: &'a timeline_engine::TimelineRecorder) -> Self {
-        use geometry_engine::operations::recorder::OperationRecorder;
+    pub(crate) fn new(
+        recorder: &'a dyn geometry_engine::operations::recorder::OperationRecorder,
+    ) -> Self {
         recorder.begin_pending();
         recorder.begin_discard_scope();
         Self { recorder }
@@ -3998,7 +3982,6 @@ impl<'a> RecorderSuppressGuard<'a> {
 
 impl Drop for RecorderSuppressGuard<'_> {
     fn drop(&mut self) {
-        use geometry_engine::operations::recorder::OperationRecorder;
         self.recorder.abort_pending();
         self.recorder.end_discard_scope();
     }
@@ -5817,99 +5800,85 @@ pub(crate) async fn build_sketch_extrude(
 ) -> Result<BuiltExtrude, ApiError> {
     use geometry_engine::math::Tolerance;
     use geometry_engine::operations::extrude::extrude_profile_regions_checked;
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
-    let suppress = RecorderSuppressGuard::new(&state.timeline_recorder);
-    let build_result = {
-        let mut model = model_handle.write().await;
-        // The SAME kernel build the timeline replay arm uses — live
-        // and replayed builds cannot drift; this entry also hands back
-        // the check of the result against its profile.
-        extrude_profile_regions_checked(
-            &mut model,
-            input.origin,
-            input.u_axis,
-            input.v_axis,
-            input.regions,
-            input.distance,
-            Some(input.direction),
-            Tolerance::default(),
-        )
-        .map_err(ApiError::from)
-    };
-    // Close the suppression window (drop = abort_pending) before the
-    // consolidated event below is recorded for real.
-    drop(suppress);
-    let (result_solid_id, profile_check) = build_result?;
-    let profile_check = serde_json::to_value(&profile_check).unwrap_or(serde_json::Value::Null);
-
-    // Per-event certificate producer (certified timeline, Move 02 / spec
-    // §5.2(i)): certify the solid this op ACTUALLY produced, under the write
-    // lock, BEFORE the consolidated event below is recorded — the proof then
-    // rides on the `RecordedOperation` itself and the recorder bridge stores
-    // it on the event (`EventMetadata.properties["certificate"]`), so the
-    // evidence pack reads it back verbatim instead of `certificate: null`.
-    // `certify_solid` is the FULL kernel certificate (memoized per solid;
-    // this same pass warms the cache later verify calls hit), and
-    // volume/face_count are the cheap structural facts stored alongside.
-    let solid_certificate = {
-        let mut model = model_handle.write().await;
-        let validity = model.certify_solid(result_solid_id);
-        let volume = model.calculate_solid_volume(result_solid_id);
-        let face_count = model.solid_outer_face_count(result_solid_id);
-        geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
-            &validity, volume, face_count,
-        )
-    };
-
-    // The replayable record: everything needed to rebuild this solid
-    // from an empty model (frame + per-loop payloads), applied by
-    // `replay::dispatch_generic("sketch_extrude")` through the same
-    // kernel path. This is what makes time-scrub, undo
-    // reconciliation, and branch exploration work for sketch-built
-    // parts. Loop payloads: a plain vertex array for sampled polygons
-    // (the legacy shape, still replayable), `{"edges": [...]}` for
-    // analytic typed edges.
-    use geometry_engine::operations::recorder::OperationRecorder as _;
-    let mut record =
-        geometry_engine::operations::recorder::RecordedOperation::new("sketch_extrude")
-            .with_parameters(input.params)
-            .with_output_solids([result_solid_id as u64])
-            .with_solid_certificate(solid_certificate);
-    crate::stamp_with_model(model_handle, &mut record).await;
-    if let Err(e) = state.timeline_recorder.record(record) {
-        tracing::warn!("sketch_extrude event not recorded: {e}");
-    }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
-    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(model_handle, result_uuid, result_solid_id);
-    let display_name = match input.name {
+    let SketchExtrudeInput {
+        origin,
+        u_axis,
+        v_axis,
+        regions,
+        distance,
+        direction,
+        params,
+        broadcast,
+        name,
+    } = input;
+    let display_name = match name {
         Some(n) if !n.trim().is_empty() => n,
         _ => next_feature_name(&live_events(state).await, "Extrude"),
     };
-    crate::persist_display_name(state, model_handle, result_solid_id, &display_name).await;
+    let built = crate::atomic_op::create_solid(
+        state,
+        model_handle,
+        |_| Some(display_name.clone()),
+        |model| {
+            // The SAME kernel build the timeline replay arm uses — live
+            // and replayed builds cannot drift; this entry also hands back
+            // the check of the result against its profile.
+            let (solid_id, profile_check) =
+                crate::atomic_op::without_inner_records(model, |model| {
+                    extrude_profile_regions_checked(
+                        model,
+                        origin,
+                        u_axis,
+                        v_axis,
+                        regions,
+                        distance,
+                        Some(direction),
+                        Tolerance::default(),
+                    )
+                })?;
+            // Per-event certificate producer (certified timeline, Move 02 /
+            // spec §5.2(i)): certify the solid this op ACTUALLY produced,
+            // before the consolidated event is recorded — the proof then rides
+            // on the `RecordedOperation` itself and the recorder bridge stores
+            // it on the event (`EventMetadata.properties["certificate"]`), so
+            // the evidence pack reads it back verbatim. `certify_solid` is the
+            // FULL kernel certificate (memoized per solid; this same pass
+            // warms the cache later verify calls hit), and volume/face_count
+            // are the cheap structural facts stored alongside.
+            let validity = model.certify_solid(solid_id);
+            let volume = model.calculate_solid_volume(solid_id);
+            let face_count = model.solid_outer_face_count(solid_id);
+            let certificate =
+                geometry_engine::operations::recorder::RecordedSolidCertificate::from_validity(
+                    &validity, volume, face_count,
+                );
+            // The replayable record: everything needed to rebuild this solid
+            // from an empty model (frame + per-loop payloads), applied by
+            // `replay::dispatch_generic("sketch_extrude")` through the same
+            // kernel path. This is what makes time-scrub, undo
+            // reconciliation, and branch exploration work for sketch-built
+            // parts. Loop payloads: a plain vertex array for sampled polygons
+            // (the legacy shape, still replayable), `{"edges": [...]}` for
+            // analytic typed edges.
+            let record =
+                geometry_engine::operations::recorder::RecordedOperation::new("sketch_extrude")
+                    .with_parameters(params)
+                    .with_output_solids([solid_id as u64])
+                    .with_solid_certificate(certificate);
+            Ok(crate::atomic_op::Build {
+                id: solid_id,
+                record: Some(record),
+                extra: serde_json::to_value(&profile_check).unwrap_or(serde_json::Value::Null),
+            })
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms, profile_check) =
+        (built.id, built.mesh, built.tessellation_ms, built.extra);
+    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
+    let result_id_str = built.uuid.to_string();
 
-    let parameters = input.broadcast;
+    let parameters = broadcast;
     crate::broadcast_object_created(
         &result_id_str,
         &display_name,

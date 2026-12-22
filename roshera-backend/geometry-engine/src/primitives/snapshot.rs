@@ -49,7 +49,7 @@
 //! is well under a millisecond and well under 10 MB resident, which
 //! is the budget the live-preview path requires.
 
-use crate::math::Tolerance;
+use crate::math::{Point3, Tolerance};
 use crate::primitives::topology_builder::{BRepModel, SketchPlane};
 use dashmap::DashMap;
 
@@ -124,6 +124,17 @@ pub struct ModelSnapshot {
     /// snapshotted), so a rolled-back op that named a feature is undone with the
     /// geometry — same contract as the GD&T sidecar.
     labels: crate::labels::LabelSidecar,
+    /// Which operation made each solid. Keyed by solid id like the geometry:
+    /// left out, a copy of the model forgot how every solid was made, and a
+    /// rolled-back op left its entry for the next solid given that id.
+    solid_provenance: HashMap<SolidId, crate::primitives::provenance::SolidProvenance>,
+    /// The recorded inside point of each sphere-cap face, which picks the cap
+    /// the tessellator draws. Keyed by face id: left out, a copy lost the hint
+    /// of every cap, and a rolled-back op's hint stayed for a reused face id.
+    cap_apex_hint: DashMap<FaceId, Point3>,
+    /// The document's length unit. Left out, a model swapped for its edited
+    /// copy turned an inch document back into millimetres.
+    document_unit: crate::units::LengthUnit,
 }
 
 impl ModelSnapshot {
@@ -170,6 +181,9 @@ impl ModelSnapshot {
             solid_placement: model.solid_placement.clone(),
             missing_occurrences: model.missing_occurrences.clone(),
             labels: model.labels.clone(),
+            solid_provenance: model.solid_provenance.clone(),
+            cap_apex_hint: model.cap_apex_hint.clone(),
+            document_unit: model.document_unit,
         }
     }
 
@@ -214,6 +228,9 @@ impl ModelSnapshot {
         model.solid_placement = self.solid_placement;
         model.missing_occurrences = self.missing_occurrences;
         model.labels = self.labels;
+        model.solid_provenance = self.solid_provenance;
+        model.cap_apex_hint = self.cap_apex_hint;
+        model.document_unit = self.document_unit;
     }
 }
 
@@ -243,6 +260,37 @@ mod tests {
             model.shells.len(),
             model.solids.len(),
         )
+    }
+
+    /// A copy of a model is the whole model: how each solid was made, each
+    /// sphere cap's inside point and the document's unit go with it, and a
+    /// restore takes back what an op wrote to them.
+    #[test]
+    fn snapshot_carries_provenance_cap_hints_and_the_unit() {
+        let mut model = build_box_model();
+        let solid = model.solids.iter().next().map(|(id, _)| id).expect("box");
+        let face = model.faces.iter().next().map(|(id, _)| id).expect("face");
+        let hint = Point3::new(1.0, 2.0, 3.0);
+        model.cap_apex_hint.insert(face, hint);
+        model.document_unit = crate::units::LengthUnit::Inch;
+        assert!(model.solid_provenance(solid).is_some(), "setup");
+
+        let mut copy = BRepModel::new();
+        ModelSnapshot::take(&model).restore(&mut copy);
+        assert_eq!(
+            copy.solid_provenance(solid).map(|p| p.created_by.label()),
+            model.solid_provenance(solid).map(|p| p.created_by.label())
+        );
+        assert!(copy.solid_provenance(solid).is_some());
+        assert_eq!(copy.cap_apex_hint.get(&face).map(|h| *h), Some(hint));
+        assert_eq!(copy.document_unit, crate::units::LengthUnit::Inch);
+
+        let before = ModelSnapshot::take(&model);
+        model.cap_apex_hint.insert(face + 1000, hint);
+        model.solid_provenance.remove(&solid);
+        before.restore(&mut model);
+        assert!(model.cap_apex_hint.get(&(face + 1000)).is_none());
+        assert!(model.solid_provenance(solid).is_some());
     }
 
     fn marker_history_node(id: u32, solid: crate::primitives::solid::SolidId) -> HistoryNode {

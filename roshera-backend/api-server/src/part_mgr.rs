@@ -106,6 +106,15 @@ pub struct PartManager {
     /// A document switch keeps exactly the mappings recorded here for a live
     /// part and drops the rest (`documents::activate`).
     uuid_owner: DashMap<Uuid, Uuid>,
+    /// The public uuid each solid of a part last had: (part, kernel solid id)
+    /// -> object uuid. A part's solid ids are never reused, so a body that
+    /// comes back (an undone boolean's operand, a redo) is the same body and
+    /// gets the uuid its agent still holds. The parts' counterpart of
+    /// `AppState::solid_uuid_memory`.
+    solid_uuid: DashMap<(Uuid, u32), Uuid>,
+    /// Parts deleted since the server started: their steps are still in the
+    /// history, and are no more the document's than a live part's are.
+    deleted: DashMap<Uuid, ()>,
     /// Recorder attached to every newly-created `BRepModel`. When
     /// `None`, parts are recorder-less — fine for unit tests; in
     /// production `main.rs` wires the shared `TimelineRecorder`.
@@ -124,6 +133,8 @@ impl PartManager {
             parts: DashMap::new(),
             metadata: DashMap::new(),
             uuid_owner: DashMap::new(),
+            solid_uuid: DashMap::new(),
+            deleted: DashMap::new(),
             recorder: Some(recorder),
         }
     }
@@ -151,6 +162,22 @@ impl PartManager {
     /// Record that `part` minted the public object uuid `object`.
     pub fn claim_uuid(&self, part: Uuid, object: Uuid) {
         self.uuid_owner.insert(object, part);
+    }
+
+    /// Whether `part` is, or since the server started was, a part of its own:
+    /// its steps then never belong in the document's model.
+    pub fn has_its_own_model(&self, part: &Uuid) -> bool {
+        self.parts.contains_key(part) || self.deleted.contains_key(part)
+    }
+
+    /// Remember that solid `solid` of `part` is known as `object`.
+    pub fn remember_solid(&self, part: Uuid, solid: u32, object: Uuid) {
+        self.solid_uuid.insert((part, solid), object);
+    }
+
+    /// The uuid solid `solid` of `part` was last known as.
+    pub fn remembered_uuid(&self, part: Uuid, solid: u32) -> Option<Uuid> {
+        self.solid_uuid.get(&(part, solid)).map(|e| *e.value())
     }
 
     /// The registered part that minted `object`, if any (`None` for a
@@ -244,7 +271,12 @@ impl PartManager {
     /// unknown ids.
     pub fn delete(&self, id: &Uuid) -> Option<Arc<RwLock<BRepModel>>> {
         self.metadata.remove(id);
-        self.parts.remove(id).map(|(_, v)| v)
+        self.solid_uuid.retain(|(part, _), _| part != id);
+        let removed = self.parts.remove(id).map(|(_, v)| v);
+        if removed.is_some() {
+            self.deleted.insert(*id, ());
+        }
+        removed
     }
 
     /// Every live part id, in arbitrary order.
@@ -260,6 +292,37 @@ impl PartManager {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
+}
+
+// ── Which part a step was made in ───────────────────────────────────
+
+/// The facet that says which pinned part a step belongs to, for a step that
+/// carries no allocation cursor (a name, a colour): solid numbers repeat
+/// across models, so `solid:2` alone does not say whose.
+const PART_FACET: &str = "roshera.part";
+
+/// Mark `op` as made in `part` (`None`, the document's model, marks nothing).
+pub fn stamp_part(op: &mut RecordedOperation, part: Option<Uuid>) {
+    if let Some(part) = part {
+        op.facets.set_raw(PART_FACET, serde_json::json!(part));
+    }
+}
+
+/// The pinned part a recorded step was made in, `None` for the document's
+/// own model: the numbering its allocation cursor counts in, or the
+/// [`PART_FACET`] mark.
+pub fn part_of_event(event: &timeline_engine::TimelineEvent) -> Option<Uuid> {
+    if let Some(part) = timeline_engine::replay::recorded_allocation(event).and_then(|a| a.space) {
+        return Some(part);
+    }
+    let timeline_engine::Operation::Generic { parameters, .. } = &event.operation else {
+        return None;
+    };
+    parameters
+        .get("facets")?
+        .get(PART_FACET)?
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
 }
 
 // ── Wire DTOs ───────────────────────────────────────────────────────
@@ -674,11 +737,31 @@ pub async fn rename_part(
 }
 
 /// `DELETE /api/parts/{id}` — drop the part document.
+///
+/// It takes every body of the part, so it needs the same permission as
+/// deleting one of them. (Until 2026-12-22 it asked for none.) The bodies'
+/// uuids go with it: left mapped, each would name whatever body of the
+/// document carries the same number.
 pub async fn delete_part(
+    axum::Extension(auth): axum::Extension<crate::auth_middleware::AuthInfo>,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::auth_middleware::enforce_permission(
+        &auth,
+        session_manager::Permission::DeleteGeometry,
+        "delete_part",
+    )?;
+    let bodies: Vec<Uuid> = state
+        .snapshot_registered_uuids()
+        .into_iter()
+        .filter(|uuid| state.parts.owner_of(uuid) == Some(id))
+        .collect();
     state.parts.delete(&id).ok_or_else(|| not_found(id))?;
+    for uuid in bodies {
+        state.unregister_id_mapping(&uuid);
+        crate::broadcast_object_deleted(&uuid.to_string());
+    }
     state.parts.record_event(
         RecordedOperation::new("part.delete")
             .with_parameters(serde_json::json!({}))

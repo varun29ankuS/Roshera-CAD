@@ -35,6 +35,7 @@
  * `main` is protected, so it cannot serve the ordinary case.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { api, ApiError } from "./core.js";
 import { timelineUndoSessionId } from "./tools/timeline.js";
 
@@ -234,4 +235,69 @@ export async function rollbackSince(baseline: TimelineBaseline): Promise<Rollbac
       reason,
     };
   }
+}
+
+// ─── A batch tool is all or nothing too ─────────────────────────────────────
+//
+// `boolean_many` and `drill_pattern` run many server operations in one call and
+// stop at the first that fails. They used to leave what ran before the stop:
+// `boolean_many` a base with half its cuts, `drill_pattern` every bore cylinder
+// it had made and not yet subtracted (CADGenBench run 101: 28 stray bodies).
+
+/** Set while an atomic program runs its ops: the program takes everything back
+ *  itself, and an op that also undid its own steps would hide them from it. */
+const programOwnsRollback = new AsyncLocalStorage<true>();
+
+export function insideAtomicProgram<T>(run: () => Promise<T>): Promise<T> {
+  return programOwnsRollback.run(true, run);
+}
+
+/** What a stopped batch says about the steps it had already made. */
+export interface BatchUndo {
+  /** True when the document is as it was before the call. */
+  rolled_back: boolean;
+  /** Why it is not, or what was taken back. */
+  rollback: string;
+}
+
+export interface Batch {
+  /** Take back the `applied` server operations this batch made. `null` inside
+   *  an atomic program, which rolls back as a whole. */
+  takeBack(applied: number): Promise<BatchUndo | null>;
+}
+
+/** Start a batch: read where the timeline stands. Throws when it cannot — a
+ *  batch that could not be taken back does not start. */
+export async function beginBatch(): Promise<Batch> {
+  if (programOwnsRollback.getStore()) {
+    return { takeBack: async () => null };
+  }
+  let baseline: TimelineBaseline;
+  try {
+    baseline = await readTimelineBaseline();
+  } catch (e) {
+    throw new TimelineReadError(
+      "nothing was run: this call undoes itself when a step fails, and the timeline it " +
+        `would be undone on could not be read: ${why(e)}`,
+    );
+  }
+  return {
+    async takeBack(applied) {
+      const r = await rollbackSince(baseline);
+      if (r.complete && (applied === 0 || r.events_found > 0)) {
+        return {
+          rolled_back: true,
+          rollback: `everything this call did was undone (${r.events_undone} step(s)); the document is as before`,
+        };
+      }
+      const left = r.remaining.map((e) => `${e.sequence} ${e.operation_type}`).join(", ");
+      return {
+        rolled_back: false,
+        rollback:
+          `NOT fully undone: ${r.reason ?? "the timeline holds no step of this call"}` +
+          (left ? `. Still applied: ${left}` : "") +
+          ". Check list_parts",
+      };
+    },
+  };
 }

@@ -277,6 +277,38 @@ async fn delete_rights_are_grantable_and_a_key_without_them_is_refused() {
     );
 }
 
+/// Deleting a part deletes every body in it, so it needs the permission a
+/// body's delete needs. It asked for none (2026-12-22).
+#[tokio::test]
+async fn a_key_without_delete_rights_cannot_delete_a_part() {
+    let state = keyed_state().await;
+    let bearer = bearer_for(&state, "user_alpha");
+    let mint = |permissions: Value| {
+        request(
+            Method::POST,
+            "/api/auth/keys",
+            Some(&bearer),
+            Some(json!({ "name": "agent", "permissions": permissions })),
+        )
+    };
+    let part = state.parts.create("kept").await;
+    let delete = |raw: &str| {
+        request(
+            Method::DELETE,
+            &format!("/api/parts/{part}"),
+            Some(&format!("ApiKey {raw}")),
+            None,
+        )
+    };
+    let (_, view) = dispatch(&state, mint(json!(["ViewGeometry"]))).await;
+    let (status, body) = dispatch(&state, delete(view["key"].as_str().expect("key"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert!(state.parts.get(&part).is_some(), "the part is still there");
+    let (_, may) = dispatch(&state, mint(json!(["ViewGeometry", "DeleteGeometry"]))).await;
+    let (status, body) = dispatch(&state, delete(may["key"].as_str().expect("key"))).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}
+
 /// Reconfiguring which AI provider backs the account is a human decision,
 /// not an agent's: a key minted with the default permissions does not carry
 /// `ModifySettings` (the same line the in-app agent's key draws,

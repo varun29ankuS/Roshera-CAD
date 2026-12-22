@@ -112,6 +112,8 @@ const stub = http.createServer((req, res) => {
       counts.mould++;
       return send(MOULD_REFUSAL, 409);
     }
+    // Read by a batch before its first step (what it would be undone on).
+    if (req.method === "GET" && url === "/api/timeline/sessions") return send({ sessions: [] });
     if (req.method === "GET" && url === "/api/scene/snapshot") {
       return send({
         objects: [
@@ -329,6 +331,8 @@ await openIntent("gate-6 proof — cross bore D8 through the web");
     name: "next feature — chamfer 1 x 45 on the top edges",
     branch: "main",
   });
+  // This stub records no timeline steps, so the batch cannot take itself back:
+  // what it did is live (batch_atomic.test.mjs covers the undone batch).
   check("closing the intent is refused by verification_scope: the halted prefix is live", () => {
     assert.equal(close.isError, true);
     assert.equal(firstJson(close).gate, "verification_scope");

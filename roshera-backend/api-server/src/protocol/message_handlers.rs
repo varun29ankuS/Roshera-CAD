@@ -762,11 +762,15 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                         // Otherwise every concurrent request blocks on this
                                         // future and a slow send (e.g. a saturated TCP buffer)
                                         // pins the whole model.
+                                        // A create that fails leaves nothing behind
+                                        // (`atomic_op`): it is made on a copy.
                                         let result = {
-                                        let mut model = state.model.write().await;
-                                        let mut builder = TopologyBuilder::new(&mut *model);
+                                        let created = crate::atomic_op::atomic_model_op(
+                                            &state.model,
+                                            |model| {
+                                        let mut builder = TopologyBuilder::new(model);
 
-                                        match primitive_type {
+                                        let answer = match primitive_type {
                                             PrimitiveType::Sphere => {
                                                 // A dimension the caller did not supply is a
                                                 // refusal, never a default silently reported
@@ -839,6 +843,18 @@ async fn handle_websocket_connection(socket: WebSocket, state: AppState) {
                                                 "error": "Unsupported primitive type",
                                                 "type": format!("{:?}", primitive_type)
                                             }),
+                                        };
+                                        if answer.get("error").is_some() {
+                                            Err(WsCreateRefused(answer))
+                                        } else {
+                                            Ok(answer)
+                                        }
+                                            },
+                                            |_, _| {},
+                                        )
+                                        .await;
+                                        match created {
+                                            Ok(answer) | Err(WsCreateRefused(answer)) => answer,
                                         }
                                         }; // end AUDIT-C5 scope: write lock released
                                         result
@@ -3055,6 +3071,19 @@ pub(crate) enum WsCreateError {
     },
     /// The kernel builder rejected the parameters it was handed.
     Kernel(geometry_engine::primitives::primitive_traits::PrimitiveError),
+}
+
+/// The answer of a refused WebSocket create: it is what the client is told,
+/// and it makes [`crate::atomic_op::atomic_model_op`] keep nothing.
+struct WsCreateRefused(serde_json::Value);
+
+impl From<crate::error_catalog::ApiError> for WsCreateRefused {
+    fn from(e: crate::error_catalog::ApiError) -> Self {
+        WsCreateRefused(serde_json::json!({
+            "error": e.error,
+            "error_code": e.code.as_str(),
+        }))
+    }
 }
 
 impl std::fmt::Display for WsCreateError {

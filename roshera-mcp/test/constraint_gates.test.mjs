@@ -75,6 +75,8 @@ const stub = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => {
+    // Read by a batch before its first step (what it would be undone on).
+    if (req.method === "GET" && url === "/api/timeline/sessions") return send({ sessions: [] });
     if (req.method === "GET" && url === "/api/scene/snapshot") {
       counts.snapshot++;
       if (snapshotMode === "hang") return; // never respond — client times out

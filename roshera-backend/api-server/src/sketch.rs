@@ -1860,8 +1860,6 @@ pub async fn extrude_sketch(
         create_face_from_profile_with_plane, extrude_face, ExtrudeOptions,
     };
     use geometry_engine::primitives::r#loop::{Loop, LoopType};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let id = parse_uuid(&id)?;
     if !body.distance.is_finite() || body.distance.abs() < 1e-9 {
@@ -1953,240 +1951,219 @@ pub async fn extrude_sketch(
         ));
     }
 
-    let suppress = crate::csketch::RecorderSuppressGuard::new(&state.timeline_recorder);
-    let build_result = {
-        let mut model = model_handle.write().await;
-
-        // Per-region multi-loop face construction: build one Face per
-        // region with the outer shape's edges as the outer loop and
-        // each hole shape's edges as an inner loop, then extrude that
-        // face once via the kernel's `extrude_face`. The kernel handles
-        // inner_loops natively post-Slice A — no per-region Difference
-        // boolean fold needed. Multi-region sketches (disjoint outers)
-        // still Union at the end; Slice C makes that succeed for
-        // coplanar disjoint inputs.
-        //
-        // `build_loop_edges` (module-level) is the single source of
-        // truth for the per-segment edge / shared-Polyline-curve
-        // construction shared by extrude, extrude_cut, and revolve.
-        let mut region_solids: Vec<u32> = Vec::with_capacity(regions.len());
-        for region in &regions {
-            // Outer loop → planar face via the standard profile factory.
-            let outer_tool = shape_polygons[region.outer_shape_idx].1;
-            let outer_lifted = &shape_polygons[region.outer_shape_idx].3;
-            let outer_edges = build_loop_edges(
-                &mut model,
-                region.outer_shape_idx,
-                outer_tool,
-                outer_lifted,
-                tolerance,
-                Some(direction),
-            )?;
-            // Use the sketch session's known host plane rather than
-            // re-deriving it from edge samples. Newell best-fit can
-            // collapse for degenerate / collinear / near-zero-area
-            // polygons even when the host plane is perfectly defined
-            // by construction; the sketch already knows where it
-            // lives, so it must say so.
-            let plane_origin = session.plane.lift(0.0, 0.0);
-            let plane_normal = session.plane.normal();
-            let face_id = create_face_from_profile_with_plane(
-                &mut model,
-                outer_edges,
-                plane_origin,
-                plane_normal,
+    let built = crate::atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |id| {
+            Some(
+                body.name
+                    .clone()
+                    .unwrap_or_else(|| format!("Sketch {id}")),
             )
-            .map_err(ApiError::from)?;
-
-            // Inner loops → one `LoopType::Inner` per hole, registered
-            // on the face via `add_inner_loop`. The kernel's
-            // `create_fresh_extrusion` (Slice A) walks every inner loop
-            // and builds matching side walls + top-cap hole topology.
-            for &hole_idx in &region.hole_shape_idxs {
-                let hole_tool = shape_polygons[hole_idx].1;
-                let hole_lifted = &shape_polygons[hole_idx].3;
-                let hole_edges = build_loop_edges(
-                    &mut model,
-                    hole_idx,
-                    hole_tool,
-                    hole_lifted,
-                    tolerance,
-                    Some(direction),
-                )?;
-                let mut inner_loop = Loop::new(0, LoopType::Inner);
-                for edge_id in &hole_edges {
-                    inner_loop.add_edge(*edge_id, true);
-                }
-                let inner_loop_id = model.loops.add(inner_loop);
-                let face = model.faces.get_mut(face_id).ok_or_else(|| {
-                    ApiError::new(
-                        ErrorCode::InvalidParameter,
-                        format!("face {face_id} disappeared between create_face_from_profile and add_inner_loop"),
+        },
+        |model| {
+            let solid_id = crate::atomic_op::without_inner_records(model, |model| {
+                // Per-region multi-loop face construction: build one Face per
+                // region with the outer shape's edges as the outer loop and
+                // each hole shape's edges as an inner loop, then extrude that
+                // face once via the kernel's `extrude_face`. The kernel handles
+                // inner_loops natively post-Slice A — no per-region Difference
+                // boolean fold needed. Multi-region sketches (disjoint outers)
+                // still Union at the end; Slice C makes that succeed for
+                // coplanar disjoint inputs.
+                //
+                // `build_loop_edges` (module-level) is the single source of
+                // truth for the per-segment edge / shared-Polyline-curve
+                // construction shared by extrude, extrude_cut, and revolve.
+                let mut region_solids: Vec<u32> = Vec::with_capacity(regions.len());
+                for region in &regions {
+                    // Outer loop → planar face via the standard profile factory.
+                    let outer_tool = shape_polygons[region.outer_shape_idx].1;
+                    let outer_lifted = &shape_polygons[region.outer_shape_idx].3;
+                    let outer_edges = build_loop_edges(
+                        model,
+                        region.outer_shape_idx,
+                        outer_tool,
+                        outer_lifted,
+                        tolerance,
+                        Some(direction),
+                    )?;
+                    // Use the sketch session's known host plane rather than
+                    // re-deriving it from edge samples. Newell best-fit can
+                    // collapse for degenerate / collinear / near-zero-area
+                    // polygons even when the host plane is perfectly defined
+                    // by construction; the sketch already knows where it
+                    // lives, so it must say so.
+                    let plane_origin = session.plane.lift(0.0, 0.0);
+                    let plane_normal = session.plane.normal();
+                    let face_id = create_face_from_profile_with_plane(
+                        model,
+                        outer_edges,
+                        plane_origin,
+                        plane_normal,
                     )
-                })?;
-                face.add_inner_loop(inner_loop_id);
-            }
+                    .map_err(ApiError::from)?;
 
-            let options = ExtrudeOptions {
-                direction,
-                distance: body.distance,
-                ..ExtrudeOptions::default()
+                    // Inner loops → one `LoopType::Inner` per hole, registered
+                    // on the face via `add_inner_loop`. The kernel's
+                    // `create_fresh_extrusion` (Slice A) walks every inner loop
+                    // and builds matching side walls + top-cap hole topology.
+                    for &hole_idx in &region.hole_shape_idxs {
+                        let hole_tool = shape_polygons[hole_idx].1;
+                        let hole_lifted = &shape_polygons[hole_idx].3;
+                        let hole_edges = build_loop_edges(
+                            model,
+                            hole_idx,
+                            hole_tool,
+                            hole_lifted,
+                            tolerance,
+                            Some(direction),
+                        )?;
+                        let mut inner_loop = Loop::new(0, LoopType::Inner);
+                        for edge_id in &hole_edges {
+                            inner_loop.add_edge(*edge_id, true);
+                        }
+                        let inner_loop_id = model.loops.add(inner_loop);
+                        let face = model.faces.get_mut(face_id).ok_or_else(|| {
+                            ApiError::new(
+                                ErrorCode::InvalidParameter,
+                                format!("face {face_id} disappeared between create_face_from_profile and add_inner_loop"),
+                            )
+                        })?;
+                        face.add_inner_loop(inner_loop_id);
+                    }
+
+                    let options = ExtrudeOptions {
+                        direction,
+                        distance: body.distance,
+                        ..ExtrudeOptions::default()
+                    };
+                    let region_solid_id =
+                        extrude_face(model, face_id, options).map_err(ApiError::from)?;
+                    region_solids.push(region_solid_id);
+                }
+
+                // Multi-region sketches (disjoint coplanar outers) Union into
+                // one body. With Slice C, this succeeds for disjoint coplanar
+                // inputs — and with Slice E, for overlapping coplanar inputs too.
+                let mut accumulator = region_solids[0];
+                for &sid in &region_solids[1..] {
+                    accumulator = boolean_operation(
+                        model,
+                        accumulator,
+                        sid,
+                        BooleanOp::Union,
+                        BooleanOptions::default(),
+                    )
+                    .map_err(ApiError::from)?;
+                }
+                Ok::<u32, ApiError>(accumulator)
+            })?;
+
+            // Link the source sketch to the resulting solid in the kernel
+            // (FIX 1 / FIX 2). Record the sketch frame anchor + every lifted
+            // profile point as the solid's construction geometry. From here the
+            // kernel owns the solid↔sketch link: a later `transform_solid` carries
+            // the sketch with the solid, and the validity certificate certifies
+            // the two stay co-located. The lifted profile points (`.3`) are the
+            // world-space sketch loop vertices for every shape in the session.
+            let mut profile_points: Vec<geometry_engine::math::Point3> = Vec::new();
+            for (_id, _tool, _polygon_2d, lifted) in &shape_polygons {
+                profile_points.extend_from_slice(lifted);
+            }
+            // Anchor the construction frame on the profile CENTROID, not the
+            // plane's parametric `lift(0,0)`. The (0,0) point of a sketch plane
+            // is an arbitrary frame origin: for a profile drawn at an offset
+            // (cx,cy ≠ 0) or on any non-world plane (e.g. 'yz' → lift(0,0) is the
+            // world origin) it can sit far from the drawn shape, leaving the
+            // construction geometry geometrically stranded from the solid even
+            // though the profile itself is perfectly co-located. The centroid is
+            // a convex combination of in-plane profile vertices, so it provably
+            // lies ON the sketch plane AND within the profile's hull — i.e. on
+            // the solid's base face — making the anchor a genuine spatial point
+            // of the part (mirroring revolve, whose anchor is the on-axis origin).
+            // The profile points still carry the full co-location claim the
+            // orphaned-sketch invariant checks; the centroid only stops a
+            // perfect, offset/custom-plane profile from being falsely flagged
+            // Inconsistent. `profile_points` is non-empty here (every region
+            // contributes its lifted loop vertices), so the divisor is ≥ 1.
+            let frame_anchor = {
+                let n = profile_points.len().max(1) as f64;
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                let mut sz = 0.0;
+                for p in &profile_points {
+                    sx += p.x;
+                    sy += p.y;
+                    sz += p.z;
+                }
+                geometry_engine::math::Point3::new(sx / n, sy / n, sz / n)
             };
-            let region_solid_id =
-                extrude_face(&mut model, face_id, options).map_err(ApiError::from)?;
-            region_solids.push(region_solid_id);
-        }
+            let construction = geometry_engine::primitives::provenance::ConstructionGeometry::new(
+                frame_anchor,
+                profile_points,
+            );
+            model.set_solid_construction(solid_id, construction);
 
-        // Multi-region sketches (disjoint coplanar outers) Union into
-        // one body. With Slice C, this succeeds for disjoint coplanar
-        // inputs — and with Slice E, for overlapping coplanar inputs too.
-        let mut accumulator = region_solids[0];
-        for &sid in &region_solids[1..] {
-            accumulator = boolean_operation(
-                &mut model,
-                accumulator,
-                sid,
-                BooleanOp::Union,
-                BooleanOptions::default(),
+            // Replayable consolidated event — see extrude_csketch for the
+            // rationale; the click-draft path records the same payload schema
+            // so both sketch systems replay through one arm.
+            //
+            // SKETCH-DCM #45 follow-ups B (item 6): CIRCLE shapes record the
+            // TYPED `{"edges": [{"kind": "circle", ...}]}` loop payload — the
+            // live build's `build_loop_edges` (#24) emits analytic circle
+            // geometry (one closed Circle edge along the normal; two exact
+            // half-circle arcs under an OBLIQUE direction, follow-ups B item
+            // 4), and a polygon event replayed as a 64-gon prism would
+            // silently DRIFT from that live solid. Center/radius are derived
+            // from the materialised polygon exactly as the live edge builder
+            // derives them, so live and replay agree. Straight shapes
+            // (polyline/rect) keep the polygon payload — it IS their exact
+            // geometry.
+            let frame_origin = session.plane.lift(0.0, 0.0);
+            let u_pt = session.plane.lift(1.0, 0.0);
+            let v_pt = session.plane.lift(0.0, 1.0);
+            let loop_json = |idx: usize| -> serde_json::Value {
+                let (_, tool, polygon_2d, _) = &shape_polygons[idx];
+                click_draft_loop_event_payload(*tool, polygon_2d)
+            };
+            let regions_json: Vec<serde_json::Value> = regions
+                .iter()
+                .map(|r| {
+                    let outer = loop_json(r.outer_shape_idx);
+                    let holes: Vec<serde_json::Value> =
+                        r.hole_shape_idxs.iter().map(|&i| loop_json(i)).collect();
+                    serde_json::json!({ "outer": outer, "holes": holes })
+                })
+                .collect();
+            let record = geometry_engine::operations::recorder::RecordedOperation::new(
+                "sketch_extrude",
             )
-            .map_err(ApiError::from)?;
-        }
-        Ok::<u32, ApiError>(accumulator)
-    };
-    drop(suppress);
-    let result_solid_id = build_result?;
-
-    // Link the source sketch to the resulting solid in the kernel
-    // (FIX 1 / FIX 2). Record the sketch frame anchor + every lifted
-    // profile point as the solid's construction geometry. From here the
-    // kernel owns the solid↔sketch link: a later `transform_solid` carries
-    // the sketch with the solid, and the validity certificate certifies
-    // the two stay co-located. The lifted profile points (`.3`) are the
-    // world-space sketch loop vertices for every shape in the session.
-    {
-        let mut profile_points: Vec<geometry_engine::math::Point3> = Vec::new();
-        for (_id, _tool, _polygon_2d, lifted) in &shape_polygons {
-            profile_points.extend_from_slice(lifted);
-        }
-        // Anchor the construction frame on the profile CENTROID, not the
-        // plane's parametric `lift(0,0)`. The (0,0) point of a sketch plane
-        // is an arbitrary frame origin: for a profile drawn at an offset
-        // (cx,cy ≠ 0) or on any non-world plane (e.g. 'yz' → lift(0,0) is the
-        // world origin) it can sit far from the drawn shape, leaving the
-        // construction geometry geometrically stranded from the solid even
-        // though the profile itself is perfectly co-located. The centroid is
-        // a convex combination of in-plane profile vertices, so it provably
-        // lies ON the sketch plane AND within the profile's hull — i.e. on
-        // the solid's base face — making the anchor a genuine spatial point
-        // of the part (mirroring revolve, whose anchor is the on-axis origin).
-        // The profile points still carry the full co-location claim the
-        // orphaned-sketch invariant checks; the centroid only stops a
-        // perfect, offset/custom-plane profile from being falsely flagged
-        // Inconsistent. `profile_points` is non-empty here (every region
-        // contributes its lifted loop vertices), so the divisor is ≥ 1.
-        let frame_anchor = {
-            let n = profile_points.len().max(1) as f64;
-            let mut sx = 0.0;
-            let mut sy = 0.0;
-            let mut sz = 0.0;
-            for p in &profile_points {
-                sx += p.x;
-                sy += p.y;
-                sz += p.z;
-            }
-            geometry_engine::math::Point3::new(sx / n, sy / n, sz / n)
-        };
-        let construction = geometry_engine::primitives::provenance::ConstructionGeometry::new(
-            frame_anchor,
-            profile_points,
-        );
-        let mut model = model_handle.write().await;
-        model.set_solid_construction(result_solid_id, construction);
-    }
-
-    // Replayable consolidated event — see extrude_csketch for the
-    // rationale; the click-draft path records the same payload schema
-    // so both sketch systems replay through one arm.
-    //
-    // SKETCH-DCM #45 follow-ups B (item 6): CIRCLE shapes record the
-    // TYPED `{"edges": [{"kind": "circle", ...}]}` loop payload — the
-    // live build's `build_loop_edges` (#24) emits analytic circle
-    // geometry (one closed Circle edge along the normal; two exact
-    // half-circle arcs under an OBLIQUE direction, follow-ups B item
-    // 4), and a polygon event replayed as a 64-gon prism would
-    // silently DRIFT from that live solid. Center/radius are derived
-    // from the materialised polygon exactly as the live edge builder
-    // derives them, so live and replay agree. Straight shapes
-    // (polyline/rect) keep the polygon payload — it IS their exact
-    // geometry.
-    {
-        use geometry_engine::operations::recorder::OperationRecorder as _;
-        let frame_origin = session.plane.lift(0.0, 0.0);
-        let u_pt = session.plane.lift(1.0, 0.0);
-        let v_pt = session.plane.lift(0.0, 1.0);
-        let loop_json = |idx: usize| -> serde_json::Value {
-            let (_, tool, polygon_2d, _) = &shape_polygons[idx];
-            click_draft_loop_event_payload(*tool, polygon_2d)
-        };
-        let regions_json: Vec<serde_json::Value> = regions
-            .iter()
-            .map(|r| {
-                let outer = loop_json(r.outer_shape_idx);
-                let holes: Vec<serde_json::Value> =
-                    r.hole_shape_idxs.iter().map(|&i| loop_json(i)).collect();
-                serde_json::json!({ "outer": outer, "holes": holes })
+            .with_parameters(serde_json::json!({
+                // Which sketch this feature consumed: the feature tree nests the
+                // sketch under it (Extrude1 > Sketch1, as every CAD tree does).
+                "sketch_id": session.id.to_string(),
+                "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
+                "u_axis": [u_pt.x - frame_origin.x, u_pt.y - frame_origin.y, u_pt.z - frame_origin.z],
+                "v_axis": [v_pt.x - frame_origin.x, v_pt.y - frame_origin.y, v_pt.z - frame_origin.z],
+                "regions": regions_json,
+                "distance": body.distance,
+                "direction": [direction.x, direction.y, direction.z],
+            }))
+            .with_output_solids([solid_id as u64]);
+            Ok(crate::atomic_op::Build {
+                id: solid_id,
+                record: Some(record),
+                extra: (),
             })
-            .collect();
-        let mut record = geometry_engine::operations::recorder::RecordedOperation::new(
-            "sketch_extrude",
-        )
-        .with_parameters(serde_json::json!({
-            // Which sketch this feature consumed: the feature tree nests the
-            // sketch under it (Extrude1 > Sketch1, as every CAD tree does).
-            "sketch_id": session.id.to_string(),
-            "origin": [frame_origin.x, frame_origin.y, frame_origin.z],
-            "u_axis": [u_pt.x - frame_origin.x, u_pt.y - frame_origin.y, u_pt.z - frame_origin.z],
-            "v_axis": [v_pt.x - frame_origin.x, v_pt.y - frame_origin.y, v_pt.z - frame_origin.z],
-            "regions": regions_json,
-            "distance": body.distance,
-            "direction": [direction.x, direction.y, direction.z],
-        }))
-        .with_output_solids([result_solid_id as u64]);
-        crate::stamp_with_model(&model_handle, &mut record).await;
-        if let Err(e) = state.timeline_recorder.record(record) {
-            tracing::warn!("sketch_extrude event not recorded: {e}");
-        }
-    }
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let display_name = built.name.unwrap_or_default();
     let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
-    let display_name = body
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("Sketch {result_solid_id}"));
-    crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
+    let result_id_str = built.uuid.to_string();
 
     // Build the multi-shape descriptor that powers the frontend's
     // "what is being extruded" hover tooltip. Each entry carries the
@@ -2324,8 +2301,6 @@ pub async fn extrude_cut_sketch(
     use geometry_engine::math::Tolerance;
     use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
     use geometry_engine::operations::extrude::{extrude_profile, ExtrudeOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let id = parse_uuid(&id)?;
     if !body.distance.is_finite() || body.distance.abs() < 1e-9 {
@@ -2417,33 +2392,25 @@ pub async fn extrude_cut_sketch(
         ));
     }
 
-    // Hold the model write lock across the whole "build cutter +
-    // subtract from target" sequence so the cutter solid is never
-    // observable in a partially-built state by a concurrent reader.
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
-
+    // All or nothing (`atomic_op`): the cutter is built and subtracted on a
+    // copy of the model. A cut the kernel refuses takes its cutter with it,
+    // and the target's uuid is re-pointed under the same lock.
+    let done = crate::atomic_op::modify_solid(&state, &model_handle, body.target_id, |model| {
         // Materialise the cutter the same way `extrude_sketch` does:
         // one solid per shape, then fold outer-minus-holes per region,
         // then union regions.
         let mut shape_solids: Vec<u32> = Vec::with_capacity(shape_polygons.len());
         for (shape_idx, (_shape_id, tool, _polygon_2d, lifted)) in shape_polygons.iter().enumerate()
         {
-            let profile_edges = build_loop_edges(
-                &mut model,
-                shape_idx,
-                *tool,
-                lifted,
-                tolerance,
-                Some(direction),
-            )?;
+            let profile_edges =
+                build_loop_edges(model, shape_idx, *tool, lifted, tolerance, Some(direction))?;
             let options = ExtrudeOptions {
                 direction,
                 distance: body.distance,
                 ..ExtrudeOptions::default()
             };
             let solid_id =
-                extrude_profile(&mut model, profile_edges, options).map_err(ApiError::from)?;
+                extrude_profile(model, profile_edges, options).map_err(ApiError::from)?;
             shape_solids.push(solid_id);
         }
 
@@ -2452,7 +2419,7 @@ pub async fn extrude_cut_sketch(
             let mut acc = shape_solids[region.outer_shape_idx];
             for &hole_idx in &region.hole_shape_idxs {
                 acc = boolean_operation(
-                    &mut model,
+                    model,
                     acc,
                     shape_solids[hole_idx],
                     BooleanOp::Difference,
@@ -2465,7 +2432,7 @@ pub async fn extrude_cut_sketch(
         let mut cutter = region_solids[0];
         for &sid in &region_solids[1..] {
             cutter = boolean_operation(
-                &mut model,
+                model,
                 cutter,
                 sid,
                 BooleanOp::Union,
@@ -2492,7 +2459,7 @@ pub async fn extrude_cut_sketch(
         let cut_id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
             .sync_scope(ack_unsound, || {
                 boolean_operation(
-                    &mut model,
+                    model,
                     target_solid_id,
                     cutter,
                     BooleanOp::Difference,
@@ -2503,37 +2470,10 @@ pub async fn extrude_cut_sketch(
         if let (Some(name), Some(result)) = (host_name, model.solids.get_mut(cut_id)) {
             result.name = Some(name);
         }
-        // Re-point the target UUID under the SAME write lock (see
-        // main.rs::boolean_operation): the remap must be atomic with the
-        // kernel mutation, else a window opened (spanning tessellation)
-        // where `body.target_id` still resolved to the consumed target
-        // solid and a concurrent UUID-addressed request 404'd
-        // SolidNotFound against a body that is live before and after.
-        if cut_id != target_solid_id {
-            state.unregister_id_mapping(&body.target_id);
-            state.register_id_mapping_in(&model_handle, body.target_id, cut_id);
-        }
-        cut_id
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+        Ok((cut_id, ()))
+    })
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) = (done.id, done.mesh, done.tessellation_ms);
     let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
 
     // Identity-preserving modify: the user's intent is "cut this body".
@@ -2617,8 +2557,6 @@ pub async fn revolve_sketch(
     use geometry_engine::math::Tolerance;
     use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
     use geometry_engine::operations::revolve::{revolve_profile, RevolveOptions};
-    use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
-    use std::time::Instant;
 
     let id = parse_uuid(&id)?;
 
@@ -2714,88 +2652,68 @@ pub async fn revolve_sketch(
         ));
     }
 
-    let result_solid_id = {
-        let mut model = model_handle.write().await;
+    let built = crate::atomic_op::create_solid(
+        &state,
+        &model_handle,
+        |id| Some(body.name.clone().unwrap_or_else(|| format!("Revolve {id}"))),
+        |model| {
+            // Build edges + revolve each shape into its own solid. Hole
+            // shapes are revolved into hole solids and subtracted from
+            // their outer in the region fold below.
+            let mut shape_solids: Vec<u32> = Vec::with_capacity(shape_polygons.len());
+            for (shape_idx, (_shape_id, tool, _polygon_2d, lifted)) in
+                shape_polygons.iter().enumerate()
+            {
+                let profile_edges =
+                    build_loop_edges(model, shape_idx, *tool, lifted, tolerance, None)?;
+                let options = RevolveOptions {
+                    axis_origin,
+                    axis_direction,
+                    angle: body.angle,
+                    symmetric: body.symmetric,
+                    segments: body.segments,
+                    ..RevolveOptions::default()
+                };
+                let solid_id =
+                    revolve_profile(model, profile_edges, options).map_err(ApiError::from)?;
+                shape_solids.push(solid_id);
+            }
 
-        // Build edges + revolve each shape into its own solid. Hole
-        // shapes are revolved into hole solids and subtracted from
-        // their outer in the region fold below.
-        let mut shape_solids: Vec<u32> = Vec::with_capacity(shape_polygons.len());
-        for (shape_idx, (_shape_id, tool, _polygon_2d, lifted)) in shape_polygons.iter().enumerate()
-        {
-            let profile_edges =
-                build_loop_edges(&mut model, shape_idx, *tool, lifted, tolerance, None)?;
-            let options = RevolveOptions {
-                axis_origin,
-                axis_direction,
-                angle: body.angle,
-                symmetric: body.symmetric,
-                segments: body.segments,
-                ..RevolveOptions::default()
-            };
-            let solid_id =
-                revolve_profile(&mut model, profile_edges, options).map_err(ApiError::from)?;
-            shape_solids.push(solid_id);
-        }
-
-        let mut region_solids: Vec<u32> = Vec::with_capacity(regions.len());
-        for region in &regions {
-            let mut acc = shape_solids[region.outer_shape_idx];
-            for &hole_idx in &region.hole_shape_idxs {
-                acc = boolean_operation(
-                    &mut model,
-                    acc,
-                    shape_solids[hole_idx],
-                    BooleanOp::Difference,
+            let mut region_solids: Vec<u32> = Vec::with_capacity(regions.len());
+            for region in &regions {
+                let mut acc = shape_solids[region.outer_shape_idx];
+                for &hole_idx in &region.hole_shape_idxs {
+                    acc = boolean_operation(
+                        model,
+                        acc,
+                        shape_solids[hole_idx],
+                        BooleanOp::Difference,
+                        BooleanOptions::default(),
+                    )
+                    .map_err(ApiError::from)?;
+                }
+                region_solids.push(acc);
+            }
+            let mut accumulator = region_solids[0];
+            for &sid in &region_solids[1..] {
+                accumulator = boolean_operation(
+                    model,
+                    accumulator,
+                    sid,
+                    BooleanOp::Union,
                     BooleanOptions::default(),
                 )
                 .map_err(ApiError::from)?;
             }
-            region_solids.push(acc);
-        }
-        let mut accumulator = region_solids[0];
-        for &sid in &region_solids[1..] {
-            accumulator = boolean_operation(
-                &mut model,
-                accumulator,
-                sid,
-                BooleanOp::Union,
-                BooleanOptions::default(),
-            )
-            .map_err(ApiError::from)?;
-        }
-        accumulator
-    };
-
-    let (tri_mesh, tessellation_ms) = {
-        let model = model_handle.read().await;
-        let solid = model
-            .solids
-            .get(result_solid_id)
-            .ok_or_else(|| ApiError::solid_not_found(result_solid_id))?;
-        let tess_start = Instant::now();
-        let mesh = tessellate_solid(solid, &model, &TessellationParams::default());
-        let elapsed = tess_start.elapsed().as_millis() as u64;
-        (mesh, elapsed)
-    };
-
-    if tri_mesh.triangles.is_empty() {
-        return Err(ApiError::tessellation_empty(
-            result_solid_id,
-            tri_mesh.vertices.len(),
-        ));
-    }
+            Ok(crate::atomic_op::Build::recorded(accumulator))
+        },
+    )
+    .await?;
+    let (result_solid_id, tri_mesh, tessellation_ms) =
+        (built.id, built.mesh, built.tessellation_ms);
+    let display_name = built.name.unwrap_or_default();
     let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&tri_mesh);
-
-    let result_uuid = Uuid::new_v4();
-    let result_id_str = result_uuid.to_string();
-    state.register_id_mapping_in(&model_handle, result_uuid, result_solid_id);
-
-    let display_name = body
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("Revolve {result_solid_id}"));
-    crate::persist_display_name(&state, &model_handle, result_solid_id, &display_name).await;
+    let result_id_str = built.uuid.to_string();
 
     let shapes_descriptor: Vec<serde_json::Value> = shape_polygons
         .iter()

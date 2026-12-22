@@ -141,6 +141,8 @@ const stub = http.createServer((req, res) => {
       cylinders++;
       return send({ object: { id: toolUuid(900 + cylinders) }, solid_id: 900 + cylinders });
     }
+    // Read by a batch before its first step (what it would be undone on).
+    if (req.method === "GET" && url === "/api/timeline/sessions") return send({ sessions: [] });
     if (req.method === "GET" && url === "/api/scene/snapshot") {
       return send({ objects: [{ id: BASE_UUID, analytical_geometry: { solid_id: 7 } }] });
     }

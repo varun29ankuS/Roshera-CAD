@@ -103,7 +103,16 @@ struct TransactionState {
     id: Uuid,
     status: TxStatus,
     created_at: Instant,
-    created_solids: Vec<u32>,
+    /// Each solid with the part whose model holds it (`None`: the document's
+    /// model). Solid numbers repeat across models, so the number alone would
+    /// let a rollback remove another model's body.
+    created_solids: Vec<(Option<Uuid>, u32)>,
+}
+
+impl TransactionState {
+    fn solid_ids(&self) -> Vec<u32> {
+        self.created_solids.iter().map(|(_, id)| *id).collect()
+    }
 }
 
 /// Concurrent registry of in-flight transactions.
@@ -149,7 +158,7 @@ impl TransactionManager {
         Some(TransactionView {
             tx_id: guard.id,
             status: guard.status,
-            created_solids: guard.created_solids.clone(),
+            created_solids: guard.solid_ids(),
             age_seconds: guard.created_at.elapsed().as_secs(),
         })
     }
@@ -158,8 +167,13 @@ impl TransactionManager {
     /// by mutating handlers when the request carried `X-Roshera-Tx-Id`.
     /// Errors if the transaction is unknown or no longer active — the
     /// handler should treat this as an `ApiError` and not commit the
-    /// solid.
-    pub fn track_solid(&self, tx_id: Uuid, solid_id: u32) -> Result<(), ApiError> {
+    /// solid. `part` is the pinned part whose model holds it.
+    pub fn track_solid_in(
+        &self,
+        tx_id: Uuid,
+        part: Option<Uuid>,
+        solid_id: u32,
+    ) -> Result<(), ApiError> {
         let entry = self
             .transactions
             .get(&tx_id)
@@ -168,7 +182,7 @@ impl TransactionManager {
         if guard.status != TxStatus::Active {
             return Err(transaction_not_active(tx_id, guard.status));
         }
-        guard.created_solids.push(solid_id);
+        guard.created_solids.push((part, solid_id));
         Ok(())
     }
 
@@ -189,7 +203,7 @@ impl TransactionManager {
         Ok(TransactionView {
             tx_id: guard.id,
             status: guard.status,
-            created_solids: guard.created_solids.clone(),
+            created_solids: guard.solid_ids(),
             age_seconds: guard.created_at.elapsed().as_secs(),
         })
     }
@@ -203,7 +217,7 @@ impl TransactionManager {
     ///
     /// Returns the solids that need removal. Errors if the transaction
     /// is missing or already terminal.
-    pub fn begin_rollback(&self, tx_id: Uuid) -> Result<Vec<u32>, ApiError> {
+    pub fn begin_rollback(&self, tx_id: Uuid) -> Result<Vec<(Option<Uuid>, u32)>, ApiError> {
         let entry = self
             .transactions
             .get(&tx_id)
@@ -220,7 +234,7 @@ impl TransactionManager {
     /// Returns the IDs to remove from the kernel for each expired
     /// transaction so the caller can clean up under the model lock.
     /// Idempotent: a transaction already terminal is left alone.
-    pub fn sweep_expired(&self) -> Vec<(Uuid, Vec<u32>)> {
+    pub fn sweep_expired(&self) -> Vec<(Uuid, Vec<(Option<Uuid>, u32)>)> {
         let mut to_clean = Vec::new();
         for entry in self.transactions.iter() {
             let mut guard = entry.value().lock();
@@ -230,6 +244,17 @@ impl TransactionManager {
             }
         }
         to_clean
+    }
+
+    /// Test-only: make an open transaction as old as the time limit.
+    #[cfg(test)]
+    pub(crate) fn age_past_ttl(&self, tx_id: Uuid) {
+        if let (Some(entry), Some(past)) = (
+            self.transactions.get(&tx_id),
+            Instant::now().checked_sub(TX_TTL + Duration::from_secs(1)),
+        ) {
+            entry.value().lock().created_at = past;
+        }
     }
 
     /// Total live transactions (any status). Exposed for `/health`
@@ -290,9 +315,9 @@ mod tests {
     fn track_solid_records_in_order() {
         let m = TransactionManager::new();
         let id = m.begin();
-        m.track_solid(id, 7).unwrap();
-        m.track_solid(id, 11).unwrap();
-        m.track_solid(id, 13).unwrap();
+        m.track_solid_in(id, None, 7).unwrap();
+        m.track_solid_in(id, None, 11).unwrap();
+        m.track_solid_in(id, None, 13).unwrap();
         assert_eq!(m.view(id).unwrap().created_solids, vec![7, 11, 13]);
     }
 
@@ -300,7 +325,7 @@ mod tests {
     fn commit_makes_transaction_terminal() {
         let m = TransactionManager::new();
         let id = m.begin();
-        m.track_solid(id, 1).unwrap();
+        m.track_solid_in(id, None, 1).unwrap();
         let view = m.commit(id).unwrap();
         assert_eq!(view.status, TxStatus::Committed);
         assert_eq!(view.created_solids, vec![1]);
@@ -311,7 +336,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::TransactionNotActive);
 
         // Tracking after commit is also rejected.
-        let err = m.track_solid(id, 99).unwrap_err();
+        let err = m.track_solid_in(id, None, 99).unwrap_err();
         assert_eq!(err.code, ErrorCode::TransactionNotActive);
     }
 
@@ -319,10 +344,10 @@ mod tests {
     fn begin_rollback_returns_tracked_solids() {
         let m = TransactionManager::new();
         let id = m.begin();
-        m.track_solid(id, 5).unwrap();
-        m.track_solid(id, 6).unwrap();
+        m.track_solid_in(id, None, 5).unwrap();
+        m.track_solid_in(id, None, 6).unwrap();
         let solids = m.begin_rollback(id).unwrap();
-        assert_eq!(solids, vec![5, 6]);
+        assert_eq!(solids, vec![(None, 5), (None, 6)]);
         assert_eq!(m.view(id).unwrap().status, TxStatus::RolledBack);
 
         // Cannot roll back twice.

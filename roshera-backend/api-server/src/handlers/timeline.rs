@@ -12,7 +12,7 @@ use geometry_engine::primitives::topology_builder::BRepModel;
 use serde::{Deserialize, Serialize};
 use session_manager::{BroadcastMessage, PrincipalKind};
 use shared_types::{CADObject, ObjectId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 // NOTE: `timeline_engine` also re-exports `lineage::EventSummary`, which
 // would collide with THIS module's own `EventSummary` (the history wire
@@ -405,7 +405,7 @@ async fn replay_undo_redo(
         })?;
         (position.branch_id, position.event_index)
     };
-    let prepared = prepare_branch_replay(state, branch_id, limit as usize)
+    let prepared = prepare_branch_replay(state, branch_id, limit as usize, &HashSet::new())
         .await
         .map_err(UndoReplayError::Refused)?;
     // An undo/redo never commits a rebuild that skipped work: refused
@@ -422,6 +422,7 @@ async fn replay_undo_redo(
     #[cfg(test)]
     replay_race_hook::pause(session_uuid).await;
     let mut model_guard = state.model.write().await;
+    let part_guards = lock_parts(&prepared).await;
     let _ = state.timeline_recorder.settle().await;
     let Some((durable, set_at)) = check_and_set_applied_head(state, branch_id, limit, mark)
         .await
@@ -473,7 +474,7 @@ async fn replay_undo_redo(
         }));
     }
     let persisted_at = started.elapsed();
-    let outcome = commit_prepared_replay(state, &mut model_guard, prepared).await;
+    let outcome = commit_prepared_replay(state, &mut model_guard, part_guards, prepared).await;
     drop(model_guard);
     let committed_at = started.elapsed();
     // The live model was replaced: show it in every open viewport, and
@@ -626,6 +627,13 @@ pub enum ReplayRefusal {
     },
     /// The history could not be read (no session position, unknown branch).
     Unavailable(String),
+    /// A pinned part's bodies cannot be rebuilt from this history
+    /// ([`part_history_gap`]).
+    PartHistory {
+        branch: BranchId,
+        part: Uuid,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ReplayRefusal {
@@ -634,6 +642,7 @@ impl std::fmt::Display for ReplayRefusal {
             ReplayRefusal::Boundary { boundary, .. } => write!(f, "{}", boundary.reason),
             ReplayRefusal::HistoryMoved { .. }
             | ReplayRefusal::EventsSkipped { .. }
+            | ReplayRefusal::PartHistory { .. }
             | ReplayRefusal::Unavailable(_) => match self.typed_parts() {
                 Some((_, _, _, reason)) => write!(f, "{reason}"),
                 None => match self {
@@ -693,6 +702,12 @@ impl ReplayRefusal {
                         .map(|(seq, why)| format!(" (first: step {seq}: {why})"))
                         .unwrap_or_default()
                 ),
+            )),
+            ReplayRefusal::PartHistory { branch, reason, .. } => Some((
+                *branch,
+                None,
+                "part_history_incomplete".to_string(),
+                reason.clone(),
             )),
             ReplayRefusal::Unavailable(_) => None,
         }
@@ -764,6 +779,111 @@ struct PreparedReplay {
     /// The timeline's next sequence number when the history was read. The
     /// swap is refused if it has moved by then.
     read_at: u64,
+    /// The pinned parts whose steps the move takes back or brings back, each
+    /// rebuilt from its own steps.
+    parts: Vec<PreparedPart>,
+}
+
+/// A pinned part's model rebuilt from the steps made in it, not yet live.
+struct PreparedPart {
+    part: Uuid,
+    handle: crate::bounded_exec::ModelHandle,
+    model: BRepModel,
+}
+
+/// The pinned parts, still registered, that made a step in `events`.
+fn parts_in(state: &AppState, events: &[TimelineEvent]) -> HashSet<Uuid> {
+    events
+        .iter()
+        .filter_map(crate::part_mgr::part_of_event)
+        .filter(|part| state.parts.get(part).is_some())
+        .collect()
+}
+
+/// Why `part`'s model cannot be rebuilt from its steps in `events`, if it
+/// cannot: a part outlives a document switch, so its first steps may be in
+/// another document's history, and a rebuild from the rest would drop the
+/// bodies they made.
+fn part_history_gap(part: Uuid, events: &[TimelineEvent]) -> Option<String> {
+    let first = events
+        .iter()
+        .filter(|e| crate::part_mgr::part_of_event(e) == Some(part))
+        .find_map(timeline_engine::replay::recorded_allocation)?;
+    (first.start != geometry_engine::primitives::allocation::AllocationCursor::default()).then(
+        || {
+            format!(
+                "part {part} was begun before this history, so its bodies cannot all be \
+                 rebuilt from it"
+            )
+        },
+    )
+}
+
+/// Rebuild one pinned part from its own steps among `events`.
+fn prepare_part(
+    state: &AppState,
+    branch: BranchId,
+    part: Uuid,
+    events: &[TimelineEvent],
+) -> Result<Option<PreparedPart>, ReplayRefusal> {
+    let Some(handle) = state.parts.get(&part) else {
+        return Ok(None);
+    };
+    // The part's steps, and the edits (`param.*`) that name a step by its
+    // sequence: one that names another model's step finds nothing here.
+    let mine: Vec<TimelineEvent> = events
+        .iter()
+        .filter(|e| {
+            crate::part_mgr::part_of_event(e) == Some(part)
+                || matches!(&e.operation, Operation::Generic { command_type, .. }
+                    if timeline_engine::mould::is_param_meta(command_type))
+        })
+        .cloned()
+        .collect();
+    if let Some(boundary) =
+        timeline_engine::replay::subset_replay_boundary(&mine, None, |_, _| None)
+    {
+        return Err(ReplayRefusal::Boundary { branch, boundary });
+    }
+    let (mut model, _outcome, _frames, verdicts) =
+        state.frames.replay_reporting_in(Some(part), &mine);
+    let skips = geometry_skips(verdicts);
+    if let Some(first) = skips.first() {
+        return Err(ReplayRefusal::EventsSkipped {
+            branch,
+            skipped: skips.len(),
+            first: Some(first.clone()),
+        });
+    }
+    let rebuilt: Vec<_> = model.solids.iter().map(|(id, _)| id).collect();
+    let _ = model.certify_solids(&rebuilt);
+    let recorder: Arc<dyn OperationRecorder> = state.timeline_recorder.clone();
+    model.attach_recorder(Some(recorder));
+    Ok(Some(PreparedPart {
+        part,
+        handle,
+        model,
+    }))
+}
+
+/// `(sequence, reason)` of every geometry step a replay did not do: one that
+/// failed or lost a reference. A `Stale` verdict is a non-geometry document
+/// event with no B-Rep replay arm (a drawing record): the geometry is
+/// unaffected, so it is not dropped work.
+fn geometry_skips(
+    verdicts: Vec<(u64, timeline_engine::frames::StepVerdict)>,
+) -> Vec<(u64, String)> {
+    use timeline_engine::frames::StepVerdict;
+    verdicts
+        .into_iter()
+        .filter_map(|(seq, v)| match v {
+            StepVerdict::Failed(why) => Some((seq, why)),
+            StepVerdict::Dangling(entity) => {
+                Some((seq, format!("a reference no longer resolves: {entity}")))
+            }
+            StepVerdict::Ok | StepVerdict::Stale(_) => None,
+        })
+        .collect()
 }
 
 /// Rebuild the first `limit` events of `branch`'s history into a FRESH
@@ -772,12 +892,22 @@ struct PreparedReplay {
 /// (`Timeline::replay_boundary`: Task 68's boot guards, at runtime). Mutates
 /// nothing: the live model, registry and recorder are untouched whatever it
 /// returns.
+///
+/// One history holds the steps of the document's model AND of every pinned
+/// part (`X-Roshera-Part-Id`). Each model is rebuilt from its own: a part's
+/// steps are never replayed into the document's model while the part is
+/// registered, and a part is rebuilt when the move crosses one of its steps
+/// -- between the applied head and `limit` -- or the caller names it in
+/// `touched` (it removed or edited one). Before this (CADGenBench run 101)
+/// an undo rebuilt the document's model only, answered `model_reconciled:
+/// true`, and left every body in the part.
 async fn prepare_branch_replay(
     state: &AppState,
     branch: BranchId,
     limit: usize,
+    touched: &HashSet<Uuid>,
 ) -> Result<PreparedReplay, ReplayRefusal> {
-    let (events, skipped, read_at) = {
+    let (all, limit, head, read_at) = {
         let timeline = state.timeline.read().await;
         let mut all = timeline
             .get_branch_events(&branch, None, None)
@@ -787,15 +917,51 @@ async fn prepare_branch_replay(
         // `event_index` is a count of applied events; replay order is the
         // sequence order (`get_branch_events` sorts, kept explicit here).
         all.sort_by_key(|e| e.sequence_number);
-        let skipped = all.split_off(limit.min(all.len()));
-        let boundary = timeline.replay_boundary(&branch, &all).map_err(|e| {
+        let limit = limit.min(all.len());
+        let head = timeline
+            .applied_count(&branch)
+            .map(|n| (n as usize).min(all.len()))
+            .map_err(|e| {
+                ReplayRefusal::Unavailable(format!("failed to read the applied head: {e}"))
+            })?;
+        (all, limit, head, timeline.next_sequence_number())
+    };
+    let mut touched: HashSet<Uuid> = touched.clone();
+    touched.extend(parts_in(state, &all[head.min(limit)..head.max(limit)]));
+    let mut parts = Vec::with_capacity(touched.len());
+    for part in touched {
+        // Asked of the whole history: the prefix may hold none of its steps.
+        if let Some(reason) = part_history_gap(part, &all) {
+            return Err(ReplayRefusal::PartHistory {
+                branch,
+                part,
+                reason,
+            });
+        }
+        parts.extend(prepare_part(state, branch, part, &all[..limit])?);
+    }
+    // Locked in one order, whoever asks.
+    parts.sort_by_key(|p| p.part);
+
+    let of_the_document = |e: &TimelineEvent| {
+        crate::part_mgr::part_of_event(e).is_none_or(|part| !state.parts.has_its_own_model(&part))
+    };
+    let mut events = all;
+    let skipped: Vec<TimelineEvent> = events
+        .split_off(limit)
+        .into_iter()
+        .filter(of_the_document)
+        .collect();
+    events.retain(of_the_document);
+    {
+        let timeline = state.timeline.read().await;
+        let boundary = timeline.replay_boundary(&branch, &events).map_err(|e| {
             ReplayRefusal::Unavailable(format!("failed to read branch history: {e}"))
         })?;
         if let Some(boundary) = boundary {
             return Err(ReplayRefusal::Boundary { branch, boundary });
         }
-        (all, skipped, timeline.next_sequence_number())
-    };
+    }
 
     // The SHARED recorder (the Arc `set_branch_id` retargets) — a fresh
     // `TimelineRecorder` would route every later op to whatever branch it
@@ -804,21 +970,8 @@ async fn prepare_branch_replay(
     // Through the frame cache: the frames before the first changed event are
     // reused, so an undo/redo/mould reconcile re-shoots only the suffix.
     let (mut model, outcome, _frames, verdicts) = state.frames.replay_reporting(&events);
-    // The geometry work the rebuild did NOT do: every event that failed or
-    // lost a reference. A `Stale` verdict is a non-geometry document event
-    // with no B-Rep replay arm (a drawing record): the geometry is unaffected,
-    // so it is not dropped work.
-    let geometry_skips: Vec<(u64, String)> = verdicts
-        .into_iter()
-        .filter_map(|(seq, v)| match v {
-            timeline_engine::frames::StepVerdict::Failed(why) => Some((seq, why)),
-            timeline_engine::frames::StepVerdict::Dangling(entity) => {
-                Some((seq, format!("a reference no longer resolves: {entity}")))
-            }
-            timeline_engine::frames::StepVerdict::Ok
-            | timeline_engine::frames::StepVerdict::Stale(_) => None,
-        })
-        .collect();
+    // The geometry work the rebuild did NOT do.
+    let geometry_skips = geometry_skips(verdicts);
     // The rebuilt solids are certified as they are rebuilt (rules audit C6):
     // every export refuses a solid with no current soundness answer, and a
     // replay (an undo, a redo, a mould's reconcile) is the kernel rebuilding
@@ -838,7 +991,110 @@ async fn prepare_branch_replay(
         geometry_skips,
         skipped,
         read_at,
+        parts,
     })
+}
+
+/// The write guards of the parts a prepared replay rebuilds. Taken after the
+/// document model's, before the ledger is checked: no operation can then run
+/// on any model the swap replaces.
+async fn lock_parts(
+    prepared: &PreparedReplay,
+) -> Vec<tokio::sync::OwnedRwLockWriteGuard<BRepModel>> {
+    let mut guards = Vec::with_capacity(prepared.parts.len());
+    for part in &prepared.parts {
+        guards.push(Arc::clone(&part.handle).write_owned().await);
+    }
+    guards
+}
+
+/// Make a rebuilt part its live model: its counters never go back, each body
+/// keeps the uuid it is known by (one that comes back gets the one it had,
+/// `PartManager::remembered_uuid`), and viewers are told.
+fn commit_prepared_part(state: &AppState, live: &mut BRepModel, prepared: PreparedPart) {
+    let PreparedPart {
+        part,
+        handle,
+        mut model,
+    } = prepared;
+    model.raise_allocation_cursor(live.allocation_cursor());
+    let mut known: HashMap<u32, Uuid> = HashMap::new();
+    for uuid in state.snapshot_registered_uuids() {
+        if state.parts.owner_of(&uuid) == Some(part) {
+            if let Some(solid) = state.get_local_id(&uuid) {
+                known.insert(solid, uuid);
+            }
+        }
+    }
+    *live = model;
+    let mut kept: HashMap<u32, Uuid> = HashMap::new();
+    let mut taken: HashSet<Uuid> = HashSet::new();
+    let solids: Vec<u32> = live.solids.iter().map(|(id, _)| id).collect();
+    for solid in &solids {
+        if let Some(uuid) = known.get(solid) {
+            kept.insert(*solid, *uuid);
+            taken.insert(*uuid);
+        }
+    }
+    for solid in &solids {
+        kept.entry(*solid).or_insert_with(|| {
+            state
+                .parts
+                .remembered_uuid(part, *solid)
+                .filter(|uuid| taken.insert(*uuid))
+                .unwrap_or_else(Uuid::new_v4)
+        });
+    }
+    let after: HashSet<Uuid> = kept.values().copied().collect();
+    for uuid in known.values().filter(|uuid| !after.contains(uuid)) {
+        state.unregister_id_mapping(uuid);
+        crate::broadcast_object_deleted(&uuid.to_string());
+    }
+    for (solid, uuid) in &kept {
+        state.unregister_id_mapping(uuid);
+        state.register_id_mapping_in(&handle, *uuid, *solid);
+        broadcast_rebuilt(live, *solid, *uuid, known.values().any(|u| u == uuid));
+    }
+    tracing::info!(
+        target: "timeline.replay",
+        %part,
+        bodies = kept.len(),
+        "pinned part reconciled with the session's timeline position"
+    );
+}
+
+/// Show a rebuilt solid: `ObjectUpdated` when viewers already hold its uuid,
+/// `ObjectCreated` when it came back. The analytic-geometry envelope is empty
+/// -- the kernel does not track which primitive produced a replayed solid --
+/// so the mesh ships as a generic `"mesh"`.
+fn broadcast_rebuilt(model: &BRepModel, solid_id: u32, uuid: Uuid, known: bool) {
+    let Some(solid) = model.solids.get(solid_id) else {
+        return;
+    };
+    let mesh = geometry_engine::tessellation::tessellate_solid(
+        solid,
+        model,
+        &geometry_engine::tessellation::TessellationParams::default(),
+    );
+    let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&mesh);
+    let name = solid.name.as_deref().unwrap_or("Solid");
+    let announce = if known {
+        crate::broadcast_object_updated
+    } else {
+        crate::broadcast_object_created
+    };
+    announce(
+        &uuid.to_string(),
+        name,
+        solid_id,
+        "mesh",
+        &serde_json::json!({}),
+        &vertices,
+        &indices,
+        &normals,
+        &face_ids,
+        [0.0, 0.0, 0.0],
+    );
 }
 
 /// Make a prepared rebuild the live model: swap it in under the caller's
@@ -858,6 +1114,7 @@ async fn prepare_branch_replay(
 async fn commit_prepared_replay(
     state: &AppState,
     model_guard: &mut BRepModel,
+    mut part_guards: Vec<tokio::sync::OwnedRwLockWriteGuard<BRepModel>>,
     prepared: PreparedReplay,
 ) -> ReplayOutcome {
     let PreparedReplay {
@@ -867,7 +1124,12 @@ async fn commit_prepared_replay(
         geometry_skips: _,
         skipped,
         read_at: _,
+        parts,
     } = prepared;
+    for (live, part) in part_guards.iter_mut().zip(parts) {
+        commit_prepared_part(state, live, part);
+    }
+    drop(part_guards);
 
     // Snapshot the pre-replay uuid ↔ kernel-id registry of the LEGACY model
     // only. The registry is one namespace shared with every part model, and
@@ -967,52 +1229,16 @@ async fn commit_prepared_replay(
     }
 
     // Stage 2 — register every surviving uuid against its (possibly
-    // renumbered) kernel id, then broadcast. The analytic-geometry envelope
-    // is empty — the kernel does not track which primitive produced a
-    // replayed solid — so the mesh ships as a generic `"mesh"`.
-    let tess_params = geometry_engine::tessellation::TessellationParams::default();
-    for (solid_id, solid) in model_guard.solids.iter() {
-        let uuid = match post_replay_kernel_to_uuid.get(&solid_id) {
-            Some(u) => *u,
-            None => continue,
+    // renumbered) kernel id, then broadcast.
+    for (solid_id, _) in model_guard.solids.iter() {
+        let Some(uuid) = post_replay_kernel_to_uuid.get(&solid_id).copied() else {
+            continue;
         };
-        let mesh =
-            geometry_engine::tessellation::tessellate_solid(solid, model_guard, &tess_params);
-        let (vertices, indices, normals, face_ids) = crate::flatten_tri_mesh(&mesh);
-        let name = solid.name.as_deref().unwrap_or("Solid").to_string();
-
         // Clear any stale row before re-registering so id_mapping is
         // single-valued. For fresh UUIDs the unregister is a no-op.
         state.unregister_id_mapping(&uuid);
         state.register_id_mapping(uuid, solid_id);
-
-        if pre_uuids.contains(&uuid) {
-            crate::broadcast_object_updated(
-                &uuid.to_string(),
-                &name,
-                solid_id,
-                "mesh",
-                &serde_json::json!({}),
-                &vertices,
-                &indices,
-                &normals,
-                &face_ids,
-                [0.0, 0.0, 0.0],
-            );
-        } else {
-            crate::broadcast_object_created(
-                &uuid.to_string(),
-                &name,
-                solid_id,
-                "mesh",
-                &serde_json::json!({}),
-                &vertices,
-                &indices,
-                &normals,
-                &face_ids,
-                [0.0, 0.0, 0.0],
-            );
-        }
+        broadcast_rebuilt(model_guard, solid_id, uuid, pre_uuids.contains(&uuid));
     }
 
     tracing::info!(
@@ -1036,9 +1262,13 @@ async fn commit_prepared_replay(
 ///
 /// Callers MUST drop any `state.timeline` write guard first: this reads the
 /// timeline, then takes the model write lock for the swap.
+///
+/// `touched` names the pinned parts one of whose steps the caller removed or
+/// edited: they are rebuilt with the document's model.
 async fn replay_session_to_model(
     state: &AppState,
     session_uuid: Uuid,
+    touched: &HashSet<Uuid>,
 ) -> Result<ReplayOutcome, ReplayRefusal> {
     // Drain in-flight recorder ops: the replay must see every kernel op
     // recorded so far, not an undrained prefix.
@@ -1050,10 +1280,11 @@ async fn replay_session_to_model(
         })?;
         (position.branch_id, position.event_index as usize)
     };
-    let prepared = prepare_branch_replay(state, branch_id, limit).await?;
+    let prepared = prepare_branch_replay(state, branch_id, limit, touched).await?;
     #[cfg(test)]
     replay_race_hook::pause(session_uuid).await;
     let mut model_guard = state.model.write().await;
+    let part_guards = lock_parts(&prepared).await;
     // The rebuild ran without the model lock. Under it now, no kernel op can
     // run; land whatever ops ran meanwhile and see whether the ledger moved.
     // If it did, those ops are in the live model and the ledger but not in
@@ -1067,7 +1298,7 @@ async fn replay_session_to_model(
             now,
         });
     }
-    let outcome = commit_prepared_replay(state, &mut model_guard, prepared).await;
+    let outcome = commit_prepared_replay(state, &mut model_guard, part_guards, prepared).await;
     drop(model_guard);
     // The live model was replaced: show it in every open viewport, and
     // rebuild the sheets from the same history position.
@@ -1114,7 +1345,9 @@ where
                 .to_api_error(recording)
         })? as usize
     };
-    let prepared = prepare_branch_replay(state, branch, limit)
+    // A pinned part belongs to whoever works in it, not to the branch the
+    // document shows, so a switch rebuilds the document's model alone.
+    let prepared = prepare_branch_replay(state, branch, limit, &HashSet::new())
         .await
         .map_err(|r| r.to_api_error(recording))?;
     // A switch never makes a model that lacks work its history records.
@@ -1127,6 +1360,7 @@ where
         .to_api_error(recording));
     }
     let mut model_guard = state.model.write().await;
+    let part_guards = lock_parts(&prepared).await;
     let _ = state.timeline_recorder.settle().await;
     {
         let timeline = state.timeline.read().await;
@@ -1142,7 +1376,7 @@ where
         before_swap(&timeline)?;
         state.timeline_recorder.set_branch_id(branch);
     }
-    let outcome = commit_prepared_replay(state, &mut model_guard, prepared).await;
+    let outcome = commit_prepared_replay(state, &mut model_guard, part_guards, prepared).await;
     drop(model_guard);
     crate::broadcast_scene_sync(state).await;
     let events = {
@@ -1258,13 +1492,14 @@ pub(crate) mod replay_race_hook {
 /// a mutation after which `session_uuid`'s replay would be refused: run the
 /// shared guard over exactly the history `replay_session_to_model` will
 /// replay once `truncated` has lost every key at or after `cut_index` (the
-/// session's own branch and pointer, which need not be `truncated`).
+/// session's own branch and pointer, which need not be `truncated`). Answers
+/// the pinned parts that lose a step, for the rebuild that follows.
 async fn truncate_preflight(
     state: &AppState,
     session_uuid: Uuid,
     truncated: BranchId,
     cut_index: u64,
-) -> Result<(), ApiError> {
+) -> Result<HashSet<Uuid>, ApiError> {
     let recording = state.timeline_recorder.branch_id();
     let timeline = state.timeline.read().await;
     let position = timeline.get_session_position(session_uuid).ok_or_else(|| {
@@ -1273,6 +1508,31 @@ async fn truncate_preflight(
             format!("session {session_uuid} has no timeline position"),
         )
     })?;
+    // A part's step goes with the rest, so the part must be rebuildable.
+    let mut all = timeline
+        .get_branch_events(&truncated, None, None)
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("the history to cut could not be read: {e}"),
+            )
+        })?;
+    all.sort_by_key(|e| e.sequence_number);
+    let going: Vec<TimelineEvent> = timeline
+        .get_branch_events(&truncated, Some(cut_index), None)
+        .unwrap_or_default();
+    let touched = parts_in(state, &going);
+    for part in &touched {
+        if let Some(reason) = part_history_gap(*part, &all) {
+            return Err(branch_replay_refused(
+                truncated,
+                None,
+                "part_history_incomplete",
+                &reason,
+                recording,
+            ));
+        }
+    }
     let boundary = timeline
         .replay_boundary_after_truncate(
             truncated,
@@ -1294,7 +1554,7 @@ async fn truncate_preflight(
             &b.reason,
             recording,
         )),
-        None => Ok(()),
+        None => Ok(touched),
     }
 }
 
@@ -3588,7 +3848,18 @@ pub async fn mould_parameter(
     // answer says so and is never "MouldApplied" over a model that does not
     // hold the reported objects.
     let reconcile_from = started.elapsed();
-    let (events_applied, events_skipped) = match replay_session_to_model(&state, session_uuid).await
+    let edited: Vec<TimelineEvent> = events
+        .iter()
+        .filter(|e| e.sequence_number == target_sequence)
+        .cloned()
+        .collect();
+    let touched = parts_in(&state, &edited);
+    let (events_applied, events_skipped) = match replay_session_to_model(
+        &state,
+        session_uuid,
+        &touched,
+    )
+    .await
     {
         Ok(o) => (o.events_applied, o.events_skipped),
         Err(err) => {
@@ -3997,7 +4268,18 @@ pub(crate) async fn append_trialled(
         error!(target: "timeline.override", session = %session_uuid, error = %err, "session seed failed");
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    let (events_applied, events_skipped) = match replay_session_to_model(state, session_uuid).await
+    let edited: Vec<TimelineEvent> = events
+        .iter()
+        .filter(|e| e.sequence_number >= first_target)
+        .cloned()
+        .collect();
+    let touched = parts_in(state, &edited);
+    let (events_applied, events_skipped) = match replay_session_to_model(
+        state,
+        session_uuid,
+        &touched,
+    )
+    .await
     {
         Ok(o) => (o.events_applied, o.events_skipped),
         Err(err) => {
@@ -6220,7 +6502,7 @@ pub async fn replay_events(
     // but don't fail the entire request — the session-level replay
     // already succeeded and clients can re-issue if needed.
     let (model_reconciled, events_applied, events_skipped) =
-        match replay_session_to_model(&state, session_uuid).await {
+        match replay_session_to_model(&state, session_uuid, &HashSet::new()).await {
             Ok(outcome) => (true, outcome.events_applied, outcome.events_skipped),
             Err(err) => {
                 tracing::error!(
@@ -6568,7 +6850,8 @@ async fn finish_undo_redo(
             Err(UndoReplayError::Refused(
                 refusal @ (ReplayRefusal::Boundary { .. }
                 | ReplayRefusal::HistoryMoved { .. }
-                | ReplayRefusal::EventsSkipped { .. }),
+                | ReplayRefusal::EventsSkipped { .. }
+                | ReplayRefusal::PartHistory { .. }),
             )) => {
                 let (branch, sequence, kind, reason) = refusal.typed_parts().unwrap_or((
                     before_branch,
@@ -6862,13 +7145,16 @@ pub async fn truncate_history(
 
     // A truncate cannot be undone. Refuse it — nothing changed — when the
     // live-model rebuild that must follow it would be refused.
-    if let Err(refusal) = truncate_preflight(&state, session_uuid, branch_id, cut_index).await {
-        let status = refusal.code.status();
-        return Ok((
-            status,
-            Json(serde_json::to_value(&refusal).unwrap_or_default()),
-        ));
-    }
+    let touched = match truncate_preflight(&state, session_uuid, branch_id, cut_index).await {
+        Ok(touched) => touched,
+        Err(refusal) => {
+            let status = refusal.code.status();
+            return Ok((
+                status,
+                Json(serde_json::to_value(&refusal).unwrap_or_default()),
+            ));
+        }
+    };
 
     // Drop events from the branch. `Timeline::truncate_branch` clamps
     // any session pointer past `cut_index` down to the new head, so the
@@ -6895,7 +7181,7 @@ pub async fn truncate_history(
 
     // Rebuild the live model from the surviving event prefix and push
     // ObjectDeleted/Created frames so every connected client refreshes.
-    let replay_outcome = match replay_session_to_model(&state, session_uuid).await {
+    let replay_outcome = match replay_session_to_model(&state, session_uuid, &touched).await {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::error!(
@@ -7013,13 +7299,16 @@ pub async fn clear_history(
     // A clear cannot be undone. Refuse it — nothing changed — when the
     // live-model rebuild that must follow it would be refused (the session
     // may sit on another branch, whose history the rebuild replays).
-    if let Err(refusal) = truncate_preflight(&state, session_uuid, branch_id, 0).await {
-        let status = refusal.code.status();
-        return Ok((
-            status,
-            Json(serde_json::to_value(&refusal).unwrap_or_default()),
-        ));
-    }
+    let touched = match truncate_preflight(&state, session_uuid, branch_id, 0).await {
+        Ok(touched) => touched,
+        Err(refusal) => {
+            let status = refusal.code.status();
+            return Ok((
+                status,
+                Json(serde_json::to_value(&refusal).unwrap_or_default()),
+            ));
+        }
+    };
 
     // Drop every event on the branch. `force = true` — this endpoint is
     // the deliberate admin/reset path that is allowed to rewrite the
@@ -7039,7 +7328,7 @@ pub async fn clear_history(
 
     // Rebuild the live model from the now-empty prefix and push
     // ObjectDeleted frames so every connected client refreshes to empty.
-    if let Err(err) = replay_session_to_model(&state, session_uuid).await {
+    if let Err(err) = replay_session_to_model(&state, session_uuid, &touched).await {
         tracing::error!(
             target: "timeline.clear",
             session = %session_uuid,

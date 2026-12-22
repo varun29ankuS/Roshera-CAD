@@ -40,6 +40,7 @@ import {
 } from "./gates.js";
 import { READ_TOOLS } from "./effects.js";
 import {
+  insideAtomicProgram,
   readTimelineBaseline,
   rollbackSince,
   type RollbackReport,
@@ -508,7 +509,10 @@ export function registerCadProgram(host: ToolHost, table: ToolTable): void {
         let result: any;
         try {
           // DISPATCH PARITY: the same handler a direct/invoke call runs.
-          result = await entry.handler(parsed, extra);
+          // A batch op inside an atomic program leaves its undo to the program.
+          result = await (baseline !== null
+            ? insideAtomicProgram(async () => entry.handler(parsed, extra))
+            : entry.handler(parsed, extra));
         } catch (e) {
           // A handler that throws (rather than returning a typed fail) — record
           // and stop; the state is whatever the throwing op left behind.
