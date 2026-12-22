@@ -241,6 +241,7 @@ fn plane_general_intersection(
         marching_step: span_u.min(span_v) / 200.0,
         max_curves: 64,
         param_bounds_override: Some(((u0, u1), (v0, v1))),
+        nodes_on_grid_lines: false,
     };
 
     let branches = intersect_surface_plane(general, plane_origin, plane_normal, &config)?;

@@ -71,6 +71,11 @@ pub struct SurfacePlaneIntersectionConfig {
     /// `((u_min, u_max), (v_min, v_max))`. When `None`, uses
     /// `surface.parameter_bounds()` clamped to `±1e6`.
     pub param_bounds_override: Option<((f64, f64), (f64, f64))>,
+    /// Find each contour point ON its grid line (a one-dimensional root)
+    /// instead of sliding it onto the plane in both parameters. Slower by a
+    /// few evaluations a point; the two copies of a closed surface's seam then
+    /// give the same point, so a curve can be followed across it.
+    pub nodes_on_grid_lines: bool,
 }
 
 impl Default for SurfacePlaneIntersectionConfig {
@@ -81,6 +86,7 @@ impl Default for SurfacePlaneIntersectionConfig {
             marching_step: 0.01,
             max_curves: 64,
             param_bounds_override: None,
+            nodes_on_grid_lines: false,
         }
     }
 }
@@ -268,10 +274,18 @@ fn contour_zero_set(
             let da = grid[i][j];
             let db = grid[i + 1][j];
             let (ua, va) = uv(i, j);
-            let (ub, _vb) = uv(i + 1, j);
+            let (ub, vb) = uv(i + 1, j);
             let t = lerp_t(da, db);
             let (us, vs) = (ua + t * (ub - ua), va);
-            if let Some(node) = make_node(surface, normal, plane_origin, us, vs, config) {
+            if let Some(node) = make_node(
+                surface,
+                normal,
+                plane_origin,
+                us,
+                vs,
+                config,
+                ((ua, va), (ub, vb)),
+            ) {
                 let id = nodes.len();
                 nodes.push(node);
                 node_of_edge.insert((H, i, j), id);
@@ -287,10 +301,18 @@ fn contour_zero_set(
             let da = grid[i][j];
             let db = grid[i][j + 1];
             let (ua, va) = uv(i, j);
-            let (_ub, vb) = uv(i, j + 1);
+            let (ub, vb) = uv(i, j + 1);
             let t = lerp_t(da, db);
             let (us, vs) = (ua, va + t * (vb - va));
-            if let Some(node) = make_node(surface, normal, plane_origin, us, vs, config) {
+            if let Some(node) = make_node(
+                surface,
+                normal,
+                plane_origin,
+                us,
+                vs,
+                config,
+                ((ua, va), (ub, vb)),
+            ) {
                 let id = nodes.len();
                 nodes.push(node);
                 node_of_edge.insert((V, i, j), id);
@@ -415,7 +437,11 @@ fn make_node(
     u: f64,
     v: f64,
     config: &SurfacePlaneIntersectionConfig,
+    grid_line: ((f64, f64), (f64, f64)),
 ) -> Option<ParametricIntersectionPoint> {
+    if config.nodes_on_grid_lines {
+        return root_on_grid_line(surface, normal, plane_origin, grid_line);
+    }
     if let Some(refined) = newton_correct(surface, normal, plane_origin, u, v, config) {
         return Some(refined);
     }
@@ -423,6 +449,33 @@ fn make_node(
         .point_at(u, v)
         .ok()
         .map(|position| ParametricIntersectionPoint { position, u, v })
+}
+
+/// The point where the surface curve from `a` to `b` (parameter pairs, on
+/// opposite sides of the plane) crosses the plane, by bisection.
+fn root_on_grid_line(
+    surface: &dyn Surface,
+    normal: &Vector3,
+    plane_origin: Point3,
+    (a, b): ((f64, f64), (f64, f64)),
+) -> Option<ParametricIntersectionPoint> {
+    let at = |t: f64| {
+        let (u, v) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let position = surface.point_at(u, v).ok()?;
+        let d = (position - plane_origin).dot(normal);
+        Some((ParametricIntersectionPoint { position, u, v }, d))
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    let below = at(lo)?.1 < 0.0;
+    for _ in 0..44 {
+        let mid = 0.5 * (lo + hi);
+        if (at(mid)?.1 < 0.0) == below {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    at(0.5 * (lo + hi)).map(|(p, _)| p)
 }
 
 /// Walk a chain from `start`, consuming connections, until a dead end or a
@@ -690,6 +743,7 @@ mod tests {
             marching_step: 0.02,
             max_curves: 16,
             param_bounds_override: None,
+            nodes_on_grid_lines: false,
         };
         let curves = intersect_surface_plane(
             &surface,
@@ -753,6 +807,7 @@ mod tests {
             marching_step: 0.02,
             max_curves: 16,
             param_bounds_override: None,
+            nodes_on_grid_lines: false,
         };
         let curves =
             intersect_surface_plane(&surface, Point3::ZERO, Vector3::new(0.0, eta, 1.0), &config)
@@ -795,6 +850,7 @@ mod tests {
             marching_step: 0.01,
             max_curves: 16,
             param_bounds_override: None,
+            nodes_on_grid_lines: false,
         };
         let curves = intersect_surface_plane(&surface, Point3::ZERO, Vector3::Z, &config)
             .expect("section should succeed");

@@ -16906,8 +16906,9 @@ async fn the_finished_sketches_are_listed_with_what_was_built_from_them() {
 }
 
 /// A 40 x 40 x 20 plate bored through (r 5) along Z, its bore wall put on a
-/// surface the section cannot cut cleanly (the same cylinder, a two-point
-/// polyline revolved about the bore's axis), registered under a fresh UUID.
+/// surface that stops 8 short of the wall's own edges (the same cylinder, a
+/// two-point polyline revolved about the bore's axis), so no section through
+/// it can be decided, registered under a fresh UUID.
 /// Returns the UUID, the solid and the wall's face.
 async fn seed_plate_with_an_uncuttable_bore(state: &AppState) -> (Uuid, SolidId, u32) {
     use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
@@ -16951,13 +16952,14 @@ async fn seed_plate_with_an_uncuttable_bore(state: &AppState) -> (Uuid, SolidId,
     assert_eq!(walls.len(), 1, "fixture: one bore wall");
     let (wall, cyl) = walls[0].clone();
     let foot = cyl.origin + cyl.ref_dir * cyl.radius;
+    let middle = foot + cyl.axis * (Point3::ORIGIN - cyl.origin).dot(&cyl.axis);
     let rev = SurfaceOfRevolution::new(
         cyl.origin,
         cyl.axis,
         Box::new(
             geometry_engine::primitives::curve::Polyline::new(vec![
-                foot - cyl.axis * 200.0,
-                foot + cyl.axis * 200.0,
+                middle - cyl.axis * 2.0,
+                middle + cyl.axis * 2.0,
             ])
             .expect("profile"),
         ),
@@ -16965,8 +16967,8 @@ async fn seed_plate_with_an_uncuttable_bore(state: &AppState) -> (Uuid, SolidId,
     )
     .expect("revolution");
     let (u, v) = rev
-        .closest_point(&foot, geometry_engine::math::Tolerance::default())
-        .expect("foot");
+        .closest_point(&middle, geometry_engine::math::Tolerance::default())
+        .expect("middle");
     let flip = rev.normal_at(u, v).expect("normal").dot(&cyl.ref_dir) < 0.0;
     let surface = model.surfaces.add(Box::new(rev));
     if let Some(f) = model.faces.get_mut(wall) {

@@ -40,6 +40,8 @@ pub mod imprint;
 pub mod intersect;
 pub mod project;
 pub mod section;
+mod section_fill;
+mod section_graph;
 pub mod sew;
 
 // F7-α trim/sew carrier types. `TrimCurve` is the wire shape that

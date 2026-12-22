@@ -1440,7 +1440,16 @@ impl NurbsCurve {
         let p1 = self.control_points[self.control_points.len() - 1];
         let dir = match (p1 - p0).normalize() {
             Ok(d) => d,
-            Err(_) => return true, // coincident endpoints → degenerate, treat as linear
+            // Coincident ends: a closed curve. It is a (degenerate) line only
+            // where it goes nowhere at all; a saddle rim that ends where it
+            // starts was read as a line of no length, and a plane cutting it
+            // four times found no crossing.
+            Err(_) => {
+                return self
+                    .control_points
+                    .iter()
+                    .all(|p| (*p - p0).magnitude() <= tolerance_distance)
+            }
         };
         for i in 1..self.control_points.len() - 1 {
             let to_p = self.control_points[i] - p0;
@@ -4514,6 +4523,29 @@ mod tests {
 
         let curved = sample_quadratic();
         assert!(!curved.is_linear(1e-10));
+    }
+
+    /// A closed curve's ends coincide, so there is no chord to measure from;
+    /// that made every closed B-spline "linear". One that stays in a point
+    /// still is.
+    #[test]
+    fn a_closed_curve_is_not_linear() {
+        let closed = |r: f64| {
+            NurbsCurve::new(
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(r, 0.0, 0.0),
+                    Point3::new(r, r, 0.0),
+                    Point3::new(0.0, 0.0, 0.0),
+                ],
+                vec![1.0; 4],
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                3,
+            )
+            .unwrap()
+        };
+        assert!(!closed(5.0).is_linear(1e-6));
+        assert!(closed(1e-9).is_linear(1e-6));
     }
 
     #[test]

@@ -3378,10 +3378,11 @@ mod tests {
     }
 
     /// R2.3: the cut itself undecidable. The bore wall the section passes
-    /// through put on a surface the section cannot cut cleanly (the same
-    /// cylinder, a two-point polyline revolved about the bore's axis): the
-    /// cut's pieces do not close, and the section used to come back with no
-    /// caps, so the sheet dropped SECTION A-A without a word. The sheet now
+    /// through put on a surface that stops 8 short of the wall's own edges
+    /// (the same cylinder, a short two-point polyline revolved about the
+    /// bore's axis): the wall's piece of the cut has no curve to run along,
+    /// and the section used to come back with no caps, so the sheet dropped
+    /// SECTION A-A without a word. The sheet now
     /// records the refusal naming the wall, and the certificate reports the
     /// section OMITTED, `section_undecided`; unrotated and turned.
     #[test]
@@ -3443,13 +3444,28 @@ mod tests {
             let mut swapped = Vec::new();
             for (wall, cyl) in walls {
                 let foot = cyl.origin + cyl.ref_dir * cyl.radius;
+                // Half way along the wall, wherever the cylinder's origin is.
+                let along: Vec<f64> = m
+                    .faces
+                    .get(wall)
+                    .and_then(|f| m.loops.get(f.outer_loop))
+                    .map(|l| l.edges.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|e| m.edges.get(*e)?.evaluate(0.5, &m.curves).ok())
+                    .map(|p| (p - foot).dot(&cyl.axis))
+                    .collect();
+                let (lo, hi) = along
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+                let mid = foot + cyl.axis * (0.5 * (lo + hi));
                 let rev = SurfaceOfRevolution::new(
                     cyl.origin,
                     cyl.axis,
                     Box::new(
                         crate::primitives::curve::Polyline::new(vec![
-                            foot - cyl.axis * 200.0,
-                            foot + cyl.axis * 200.0,
+                            mid - cyl.axis * 2.0,
+                            mid + cyl.axis * 2.0,
                         ])
                         .expect("profile"),
                     ),
