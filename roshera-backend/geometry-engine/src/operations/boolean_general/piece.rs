@@ -17,8 +17,10 @@ use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
 use super::surface::unit;
 use super::swept::SweptBranch;
+use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::{Curve, NurbsCurve};
+use std::sync::Arc;
 
 /// The curve a piece lies on, in the closed form it is written back as.
 #[derive(Clone, Debug)]
@@ -60,6 +62,26 @@ pub enum PieceCurve {
         t0: f64,
         t1: f64,
     },
+    /// The curve of an operand's edge no cut comes near, over the edge's own
+    /// range `t0..t1`: written back as it is. Its ends may stand off the
+    /// piece's vertices, as a STEP file's do.
+    Kept {
+        curve: Arc<dyn Curve>,
+        t0: f64,
+        t1: f64,
+    },
+}
+
+/// The parameters in `t0..t1` a curve is measured between: its ends, and a
+/// spline's knots, across which it is not smooth.
+pub(crate) fn smooth_spans(curve: &dyn Curve, t0: f64, t1: f64) -> Vec<f64> {
+    let mut cuts = vec![t0];
+    if let Some(n) = curve.as_any().downcast_ref::<NurbsCurve>() {
+        cuts.extend(n.knots.iter().copied().filter(|&k| k > t0 && k < t1));
+    }
+    cuts.push(t1);
+    cuts.dedup();
+    cuts
 }
 
 impl PartialEq for PieceCurve {
@@ -138,6 +160,14 @@ impl PartialEq for PieceCurve {
                     && curve.weights == c2.weights
                     && curve.knots == c2.knots
             }
+            (
+                P::Kept { curve, t0, t1 },
+                P::Kept {
+                    curve: c2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => t0 == s0 && t1 == s1 && Arc::ptr_eq(curve, c2),
             _ => false,
         }
     }
@@ -151,6 +181,10 @@ pub(crate) struct PieceShape {
     /// Points along it from its first vertex to its last, on its curve; two
     /// for a straight piece.
     pub samples: Vec<Point3>,
+    /// The tolerance the operand's edge declares, which the written edge
+    /// declares again: a STEP file's edges stray from their faces and their
+    /// corners by up to it. Zero for a new edge.
+    pub tol: f64,
     /// The points a short and a longer way in from its start (`[0]`) and
     /// from its end (`[1]`), at the same arc lengths for every piece, so
     /// two pieces leaving along one tangent are told apart by their bends.
@@ -167,10 +201,84 @@ impl PieceShape {
     pub(crate) fn line(a: Point3, b: Point3) -> PieceShape {
         PieceShape {
             straight: true,
+            tol: 0.0,
             samples: vec![a, b],
             near: [[b, b], [a, a]],
             curve: PieceCurve::Line,
         }
+    }
+
+    /// The whole of `curve` over `range`, from the vertex at `a` to the one at
+    /// `b`, kept as it is ([`PieceCurve::Kept`]).
+    pub(crate) fn kept(
+        curve: &dyn Curve,
+        (t0, t1): (f64, f64),
+        (a, b): (Point3, Point3),
+        scale: f64,
+    ) -> Result<PieceShape, GeneralBooleanError> {
+        let refused = || GeneralBooleanError::Arrangement("a kept edge does not evaluate");
+        let at = |t: f64| curve.point_at(t).map_err(|_| refused());
+        let mut samples = Vec::with_capacity(SAMPLES + 1);
+        samples.push(a);
+        for k in 1..SAMPLES {
+            samples.push(at(t0 + (t1 - t0) * k as f64 / SAMPLES as f64)?);
+        }
+        samples.push(b);
+        if samples.iter().any(|p| !p.is_finite()) {
+            return Err(refused());
+        }
+        let chord = b - a;
+        let len = chord.magnitude();
+        let straight = len > 0.0
+            && samples
+                .iter()
+                .all(|p| (*p - a).cross(&chord).magnitude() <= tol::LINEAR * len);
+        let curve = PieceCurve::Kept {
+            curve: Arc::from(curve.clone_box()),
+            t0,
+            t1,
+        };
+        if straight {
+            return Ok(PieceShape {
+                curve,
+                ..PieceShape::line(a, b)
+            });
+        }
+        let length: f64 = samples.windows(2).map(|w| w[0].distance(&w[1])).sum();
+        // Points the same lengths in from each end, on the drawn chords.
+        let within = |back: bool, reach: f64| {
+            let n = samples.len();
+            let pick = |k: usize| samples[if back { n - 1 - k } else { k }];
+            let mut left = reach;
+            for k in 1..n {
+                let (p, q) = (pick(k - 1), pick(k));
+                let d = p.distance(&q);
+                if d >= left && d > 0.0 {
+                    return p + (q - p) * (left / d);
+                }
+                left -= d;
+            }
+            pick(n - 1)
+        };
+        let (s1, s2) = (
+            (1e-6 * scale).min(0.25 * length),
+            (1e-3 * scale).min(0.5 * length),
+        );
+        Ok(PieceShape {
+            straight: false,
+            tol: 0.0,
+            near: [
+                [within(false, s1), within(false, s2)],
+                [within(true, s1), within(true, s2)],
+            ],
+            samples,
+            curve,
+        })
+    }
+
+    /// Whether it is an operand's edge kept as it is.
+    pub(crate) fn is_kept(&self) -> bool {
+        matches!(self.curve, PieceCurve::Kept { .. })
     }
 
     /// The piece of `curve` over `range` of its parameter (increasing; past
@@ -259,6 +367,7 @@ impl PieceShape {
         };
         Ok(PieceShape {
             straight: false,
+            tol: 0.0,
             near: [near(t0, 1.0), near(t1, -1.0)],
             samples,
             curve: shape_curve,

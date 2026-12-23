@@ -187,7 +187,7 @@ pub enum GeneralBooleanError {
     /// tangent to another at a point or along a curve, or a cut along a
     /// cylinder's seam.
     #[error("general boolean: {0}")]
-    UnsupportedContact(&'static str),
+    UnsupportedContact(String),
     /// An edge's curve is not one this phase writes back: a line, a circle
     /// or arc, or an ellipse or its arc.
     #[error("general boolean: edge {edge}'s curve is not a line, circle or ellipse")]

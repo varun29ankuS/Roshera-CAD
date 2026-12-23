@@ -40,6 +40,7 @@ use crate::operations::BooleanOp;
 use crate::primitives::boundary_mass_properties::integrate_solid_exact_boundary;
 use crate::primitives::solid::{Exactness, MassPropertiesMethod, SolidId};
 use crate::primitives::topology_builder::BRepModel;
+use crate::primitives::validation::{validate_solid_scoped, ValidationLevel};
 use crate::queries::point::{inside_by_pseudonormal, BoundaryIndex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -279,18 +280,32 @@ fn certified(
     if failed.is_empty() {
         return Ok(());
     }
+    // What failed, and the first thing the validator says of it.
+    let first = validate_solid_scoped(model, id, model.tolerance(), ValidationLevel::Standard)
+        .errors
+        .first()
+        .map_or_else(String::new, |e| format!(": {e}"));
+    let notes: String = model
+        .topology_notes(id)
+        .iter()
+        .map(|n| format!("; {n}"))
+        .collect();
+    let failed = format!("failed: {}{first}{notes}", failed.join(", "));
     Err(if contact.tangent {
-        GeneralBooleanError::UnsupportedContact("a tangent contact leaves the result not a solid")
+        GeneralBooleanError::UnsupportedContact(format!(
+            "a tangent contact leaves the result not a solid ({failed})"
+        ))
     } else if contact.curved {
-        GeneralBooleanError::UnsupportedContact(
-            "two curved faces' cut leaves a result that does not certify as a solid",
-        )
+        GeneralBooleanError::UnsupportedContact(format!(
+            "two curved faces' cut leaves a result that does not certify as a solid ({failed})"
+        ))
     } else if contact.thin {
-        GeneralBooleanError::UnsupportedContact(
-            "coaxial cylinders a hair apart leave a result that does not certify as a solid",
-        )
+        GeneralBooleanError::UnsupportedContact(format!(
+            "coaxial cylinders a hair apart leave a result that does not certify as a solid \
+             ({failed})"
+        ))
     } else {
-        GeneralBooleanError::Uncertified(format!("failed: {}", failed.join(", ")))
+        GeneralBooleanError::Uncertified(failed)
     })
 }
 

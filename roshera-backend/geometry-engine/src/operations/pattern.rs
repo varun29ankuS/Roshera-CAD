@@ -741,7 +741,8 @@ fn transform_edge_shared(
         new_curve_id,
         edge.orientation,
         edge.param_range,
-    );
+    )
+    .as_loose_as(&edge);
     let ne = model.edges.add(new_edge);
     remap.edges.insert(eid, ne);
     Ok(ne)

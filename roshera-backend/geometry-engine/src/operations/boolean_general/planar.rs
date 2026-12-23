@@ -60,6 +60,7 @@
 // bounded by their own lengths, built together here.
 #![allow(clippy::indexing_slicing)]
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrange::{self, Half, Region};
@@ -72,15 +73,17 @@ use super::error::GeneralBooleanError;
 use super::face_domain::face_domain;
 use super::piece::{ChartGeo, PieceShape};
 use super::pool::VertexPool;
-use super::split::{split_curves, BaseCurve, Origin, Split};
+use super::split::{split_curves, BaseCurve, Origin, Piece, Split};
 use super::ssi::{self, BranchCurve, SurfaceIntersection};
-use super::surface::AnalyticSurface;
+use super::surface::{AnalyticSurface, Frame};
 use super::tol;
-use crate::math::{BBox, Point3, Vector2, Vector3};
+use super::whole::{self, Box3, Whole, WholeFace};
+use crate::math::{BBox, Point3, Tolerance, Vector2, Vector3};
 use crate::operations::BooleanOp;
 use crate::primitives::curve::{Curve, Line};
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
+use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 
 type Result<T> = std::result::Result<T, GeneralBooleanError>;
@@ -131,6 +134,8 @@ pub(crate) struct OpFace<'m> {
     pub dom: Domain<'m>,
     /// Its surface.
     pub surface: AnalyticSurface,
+    /// Its surface as the model holds it, which ends where the model's does.
+    limited: &'m dyn Surface,
     /// A point of its plane (a curved face: its surface's frame origin).
     pub origin: Point3,
     /// Its outward unit normal (planes only).
@@ -184,6 +189,26 @@ struct OpEdge<'m> {
     /// away from its vertex (a torus primitive's seams), where both are the
     /// curve's own start, so the split cuts the curve at the vertex.
     curve_ends: (usize, usize),
+    /// Where the curve starts and ends, at an end off its vertex and clear of
+    /// the other operand: the edge is cut on its curve, and what is left of
+    /// it there keeps the curve and the gap.
+    loose: [Option<Point3>; 2],
+    /// The tolerance the model declares for it.
+    tol: f64,
+}
+
+/// An edge of an operand no cut comes near, kept as it is.
+struct KeptEdge<'m> {
+    curve: &'m dyn Curve,
+    range: (f64, f64),
+    /// The pool vertices at the curve's start and end of the range.
+    ends: (usize, usize),
+    /// Whether the curve runs from the edge's start vertex.
+    forward: bool,
+    /// Its one piece.
+    piece: usize,
+    /// The tolerance the model declares for it.
+    tol: f64,
 }
 
 /// What one operand face gave a face of the result: all of the result face,
@@ -231,6 +256,10 @@ pub(crate) struct KeptFace {
     /// The operand faces it came from, which its persistent id is derived
     /// from.
     pub parts: Vec<Part>,
+    /// Set on an operand face taken whole ([`super::whole`]): its share of
+    /// the volume. Its surface is the operand's own; `surface`, `chart` and
+    /// the plane's frame above say nothing of it.
+    pub whole: Option<Whole>,
 }
 
 /// The mean of the ends of the first (outer) loop's edges, `at` giving a pool
@@ -253,6 +282,7 @@ impl KeptFace {
         self.chart = self.chart.mirrored();
         self.flipped = !self.flipped;
         self.reversed = !self.reversed;
+        self.whole = self.whole.take().map(Whole::turned);
         for l in &mut self.loops {
             l.reverse();
             for h in l.iter_mut() {
@@ -268,7 +298,7 @@ impl KeptFace {
 
     /// Whether it is planar.
     pub(crate) fn is_plane(&self) -> bool {
-        matches!(self.surface, AnalyticSurface::Plane { .. })
+        self.whole.is_none() && matches!(self.surface, AnalyticSurface::Plane { .. })
     }
 
     /// The outward unit normal at its point `p`.
@@ -989,7 +1019,13 @@ pub(crate) struct Work<'m> {
     solids: [SolidId; 2],
     pub faces: Vec<OpFace<'m>>,
     edges: [BTreeMap<u32, OpEdge<'m>>; 2],
+    /// The operand faces no cut comes near that the pipeline cannot read.
+    whole: Vec<WholeFace>,
+    /// The edges of those, and others it cannot read that no cut comes near.
+    kept: [BTreeMap<u32, KeptEdge<'m>>; 2],
     pub pool: VertexPool,
+    /// The vertices some edge ends off, clear of the other operand.
+    loose: BTreeSet<usize>,
     coplanar: Vec<Vec<usize>>,
     pub split: Split,
     /// The intersection curves, by `Origin::Branch` index.
@@ -1025,33 +1061,109 @@ impl<'m> Work<'m> {
     pub(crate) fn new(model: &'m BRepModel, a: SolidId, b: SolidId) -> Result<Work<'m>> {
         let mut t = std::time::Instant::now();
         let mut faces: Vec<OpFace<'m>> = Vec::new();
+        let mut refused = Vec::new();
         for (side, solid) in [a, b].into_iter().enumerate() {
             for fid in solid_faces(model, solid)? {
-                faces.push(read_face(model, side, solid, fid)?);
+                match read_face(model, side, solid, fid) {
+                    Ok(f) => faces.push(f),
+                    Err(why) => refused.push((side, fid, why)),
+                }
+            }
+        }
+        let whole = if refused.is_empty() {
+            Vec::new()
+        } else {
+            let read: Vec<_> = faces.iter().map(|f| (f.side, f.bbox)).collect();
+            whole::take(model, &read, refused)?
+        };
+        let boxes: Vec<(usize, Box3)> = faces
+            .iter()
+            .map(|f| (f.side, f.bbox))
+            .chain(whole.iter().map(|f| (f.side, f.bbox)))
+            .collect();
+        // Whether what `bb` holds of operand `side` is clear of every face of
+        // the other, so that nothing cuts it.
+        let apart = |side: usize, bb: Box3| {
+            boxes
+                .iter()
+                .all(|(other, b)| *other == side || whole::clear(&bb, b))
+        };
+        for f in &faces {
+            for j in &f.dom.joints {
+                let bb = (j.ends[0].min(&j.ends[1]), j.ends[0].max(&j.ends[1]));
+                if !apart(f.side, padded(bb, j.gap)) {
+                    return Err(j.refusal().into());
+                }
             }
         }
         let mut pool = VertexPool::new(tol::LINEAR)?;
         let mut edges: [BTreeMap<u32, OpEdge<'m>>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        let mut kept: [BTreeMap<u32, KeptEdge<'m>>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        let mut loose: BTreeSet<usize> = BTreeSet::new();
+        for f in &whole {
+            for &(eid, _) in f.loops.iter().flatten() {
+                if let Entry::Vacant(slot) = kept[f.side].entry(eid) {
+                    slot.insert(keep_edge(model, eid, &mut pool)?);
+                }
+            }
+        }
         for f in &faces {
             for &(eid, _) in f.loops.iter().flatten() {
-                if edges[f.side].contains_key(&eid) {
+                if edges[f.side].contains_key(&eid) || kept[f.side].contains_key(&eid) {
                     continue;
                 }
-                let e = read_edge(model, eid, &mut pool)?;
-                edges[f.side].insert(eid, e);
+                // Where the edge ends off its vertices, clear of the other
+                // operand: it is not drawn again to them.
+                let ends = whole::loose_ends(model, eid).map(|end| {
+                    end.filter(|(p, v)| {
+                        let bb = padded((p.min(v), p.max(v)), tol::LINEAR);
+                        apart(f.side, bb)
+                    })
+                });
+                for (_, v) in ends.iter().flatten() {
+                    loose.insert(pool.vertex(*v)?);
+                }
+                // A closed edge that passes its vertex by is cut where it passes
+                // nearest, and the vertex holds that point.
+                if let Some((on, v)) = whole::loose_closure(model, eid) {
+                    if apart(f.side, padded((on.min(&v), on.max(&v)), tol::LINEAR)) {
+                        let held = pool.vertex_with(v, on.distance(&v) + tol::LINEAR)?;
+                        loose.insert(held);
+                    }
+                }
+                match read_edge(model, eid, &mut pool) {
+                    Ok(mut e) => {
+                        e.loose = ends.map(|end| end.map(|(p, _)| p));
+                        edges[f.side].insert(eid, e);
+                    }
+                    Err(why @ GeneralBooleanError::UnsupportedCurve { .. }) => {
+                        if !whole::edge_box(model, eid).is_some_and(|bb| apart(f.side, bb)) {
+                            return Err(why);
+                        }
+                        kept[f.side].insert(eid, keep_edge(model, eid, &mut pool)?);
+                    }
+                    Err(why) => return Err(why),
+                }
             }
         }
         let mut reach = EMPTY_BOX;
-        for f in &faces {
-            grow(&mut reach, f.bbox.0);
-            grow(&mut reach, f.bbox.1);
+        for bb in faces
+            .iter()
+            .map(|f| f.bbox)
+            .chain(whole.iter().map(|f| f.bbox))
+        {
+            grow(&mut reach, bb.0);
+            grow(&mut reach, bb.1);
         }
         let scale = reach.0.distance(&reach.1);
         let mut w = Work {
             solids: [a, b],
             faces,
             edges,
+            whole,
+            kept,
             pool,
+            loose,
             coplanar: Vec::new(),
             split: Split {
                 pieces: Vec::new(),
@@ -1098,13 +1210,16 @@ impl<'m> Work<'m> {
         let n = self.faces.len();
         let mut coplanar = vec![Vec::new(); n];
         let mut thin = false;
-        let pts = |f: &OpFace| -> Vec<Point3> {
+        let pts = |f: &OpFace| -> Vec<(Point3, bool)> {
             f.loops
                 .iter()
                 .flatten()
                 .filter_map(|&(e, _)| {
-                    let oe = self.edges[f.side].get(&e)?;
-                    self.pool.point(oe.ends.0)
+                    let at = match self.edges[f.side].get(&e) {
+                        Some(oe) => oe.ends.0,
+                        None => self.kept[f.side].get(&e)?.ends.0,
+                    };
+                    Some((self.pool.point(at)?, self.loose.contains(&at)))
                 })
                 .collect()
         };
@@ -1129,7 +1244,7 @@ impl<'m> Work<'m> {
                         coplanar[fb].push(fa);
                     } else if tol::within(off, tol::BAND, at) {
                         return Err(GeneralBooleanError::UnsupportedContact(
-                            "two curved faces lie a hair off one surface",
+                            "two curved faces lie a hair off one surface".into(),
                         ));
                     }
                     continue;
@@ -1143,11 +1258,17 @@ impl<'m> Work<'m> {
                 if x.normal.cross(&y.normal).magnitude() > 1e-6 {
                     continue;
                 }
-                let on = |f: &OpFace, ps: &[Point3]| {
+                // A vertex off its edges far from the other operand may lie
+                // off its face's plane too, and says nothing of where the
+                // planes meet, so long as enough others do.
+                let (px, py) = (pts(x), pts(y));
+                let firm = px.iter().chain(&py).filter(|p| !p.1).count() >= 3;
+                let on = |f: &OpFace, ps: &[(Point3, bool)]| {
                     ps.iter()
-                        .all(|p| f.normal.dot(&(*p - f.origin)).abs() <= tol::LINEAR)
+                        .filter(|p| !(firm && p.1))
+                        .all(|p| f.normal.dot(&(p.0 - f.origin)).abs() <= tol::LINEAR)
                 };
-                if on(x, &pts(y)) && on(y, &pts(x)) {
+                if on(x, &py) && on(y, &px) {
                     coplanar[fa].push(fb);
                     coplanar[fb].push(fa);
                 }
@@ -1161,13 +1282,51 @@ impl<'m> Work<'m> {
     /// Stage 2: every edge of one operand meets every face of the other near
     /// it, each meeting into the pool.
     fn meet(&mut self) -> Result<()> {
-        let mut found: Vec<Point3> = Vec::new();
+        // Each meeting with how far it stands off the faces of its edge.
+        let mut found: Vec<(Point3, f64)> = Vec::new();
+        let mut beside: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (i, f) in self.faces.iter().enumerate() {
+            for (e, _) in f.loops.iter().flatten() {
+                if self.edges[f.side].get(e).is_some_and(|e| e.tol > tol::BAND) {
+                    beside.entry(*e).or_default().push(i);
+                }
+            }
+        }
+        // An edge may stray from its faces by the tolerance it declares: what
+        // the cut leaves on those faces ends that far off it.
+        let stray = |eid: u32, declared: f64, p: Point3| -> f64 {
+            let off = beside
+                .get(&eid)
+                .into_iter()
+                .flatten()
+                .map(|&i| {
+                    let f = &self.faces[i];
+                    let off = f.surface.eval(f.surface.project(p)).distance(&p);
+                    // The solid check reads how far an edge strays from the
+                    // surface the model holds: past a cone's end, from its
+                    // end circle, which is farther than from the cone carried
+                    // on.
+                    let to_end = f
+                        .limited
+                        .closest_point(&p, Tolerance::from_distance(tol::LINEAR))
+                        .and_then(|(u, v)| f.limited.point_at(u, v))
+                        .map_or(off, |q| q.distance(&p));
+                    off.max(to_end)
+                })
+                .fold(0.0, f64::max);
+            if off > tol::LINEAR && off <= declared {
+                off + tol::LINEAR
+            } else {
+                tol::LINEAR
+            }
+        };
         for s in 0..2 {
-            for oe in self.edges[s].values() {
+            for (&eid, oe) in &self.edges[s] {
                 let (Some(p0), Some(p1)) = (self.pool.point(oe.ends.0), self.pool.point(oe.ends.1))
                 else {
                     continue;
                 };
+                let (p0, p1) = (oe.loose[0].unwrap_or(p0), oe.loose[1].unwrap_or(p1));
                 let ebox = padded(oe.bbox, tol::LINEAR);
                 for g in self.sides(1 - s) {
                     let gf = &self.faces[g];
@@ -1177,16 +1336,16 @@ impl<'m> Work<'m> {
                     if !(oe.straight && gf.is_plane()) {
                         match curve_surface(oe.curve, oe.range, &gf.surface)? {
                             CurveSurfaceMeet::InSurface => {
-                                self.meet_edges(oe, 1 - s, g, &mut found)?;
+                                self.meet_edges((eid, oe), 1 - s, g, &stray, &mut found)?;
                             }
                             CurveSurfaceMeet::Meets { hits, along } => {
                                 for h in hits {
                                     if gf.dom.locate(h.point) != Where::Outside {
-                                        found.push(h.point);
+                                        found.push((h.point, stray(eid, oe.tol, h.point)));
                                     }
                                 }
                                 if !along.is_empty() {
-                                    self.meet_edges(oe, 1 - s, g, &mut found)?;
+                                    self.meet_edges((eid, oe), 1 - s, g, &stray, &mut found)?;
                                 }
                             }
                         }
@@ -1194,7 +1353,7 @@ impl<'m> Work<'m> {
                     }
                     let in_plane = |p: Point3| gf.normal.dot(&(p - gf.origin)).abs() <= tol::LINEAR;
                     if in_plane(p0) && in_plane(p1) {
-                        self.meet_edges(oe, 1 - s, g, &mut found)?;
+                        self.meet_edges((eid, oe), 1 - s, g, &stray, &mut found)?;
                         continue;
                     }
                     // A straight edge crosses the plane where the signed
@@ -1213,13 +1372,13 @@ impl<'m> Work<'m> {
                     }
                     let q = p0 + (p1 - p0) * (d0 / (d0 - d1));
                     if gf.dom.locate(q) != Where::Outside {
-                        found.push(q);
+                        found.push((q, stray(eid, oe.tol, q)));
                     }
                 }
             }
         }
-        for p in found {
-            self.pool.vertex(p)?;
+        for (p, t) in found {
+            self.pool.vertex_with(p, t)?;
         }
         Ok(())
     }
@@ -1227,10 +1386,11 @@ impl<'m> Work<'m> {
     /// An edge lying in face `g`'s surface meets its boundary edges.
     fn meet_edges(
         &self,
-        oe: &OpEdge,
+        (eid, oe): (u32, &OpEdge),
         side: usize,
         g: usize,
-        found: &mut Vec<Point3>,
+        stray: &dyn Fn(u32, f64, Point3) -> f64,
+        found: &mut Vec<(Point3, f64)>,
     ) -> Result<()> {
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         for &(hid, _) in self.faces[g].loops.iter().flatten() {
@@ -1241,7 +1401,10 @@ impl<'m> Work<'m> {
                 continue;
             };
             let meet = super::cci::curve_curve(oe.curve, oe.range, he.curve, he.range)?;
-            found.extend(meet.hits.iter().map(|h| h.point));
+            found.extend(meet.hits.iter().map(|h| {
+                let t = stray(eid, oe.tol, h.point).max(stray(hid, he.tol, h.point));
+                (h.point, t)
+            }));
         }
         Ok(())
     }
@@ -1252,9 +1415,10 @@ impl<'m> Work<'m> {
     fn along_its_edge(&self, g: usize, near: &NearTouch) -> bool {
         let f = &self.faces[g];
         f.loops.iter().flatten().any(|&(eid, _)| {
+            // A kept edge is clear of the other operand's faces.
             self.edges[f.side]
                 .get(&eid)
-                .is_none_or(|e| near_edge(e, near.foot, near.axis))
+                .is_some_and(|e| near_edge(e, near.foot, near.axis))
         })
     }
 
@@ -1283,13 +1447,13 @@ impl<'m> Work<'m> {
                         if !tol::within(near.gap.abs(), TANGENT_EXACT, near.foot) {
                             if near.gap < 0.0 {
                                 return Err(GeneralBooleanError::UnsupportedContact(
-                                    "a plane cuts a cylinder or a sphere by a hair",
+                                    "a plane cuts a cylinder or a sphere by a hair".into(),
                                 ));
                             }
                             let plane = if x.is_plane() { fa } else { fb };
                             if self.along_its_edge(plane, &near) {
                                 return Err(GeneralBooleanError::UnsupportedContact(
-                                    "a plane stands a hair from tangent to a cylinder or a sphere along its face's edge",
+                                    "a plane stands a hair from tangent to a cylinder or a sphere along its face's edge".into(),
                                 ));
                             }
                         }
@@ -1428,7 +1592,8 @@ impl<'m> Work<'m> {
                 let reached = overlap(&(c.foot, c.foot), &pb) && overlap(&(c.foot, c.foot), &cb);
                 if near && reached {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "two crossing cylinders come within 1e-4 of their radius of touching",
+                        "two crossing cylinders come within 1e-4 of their radius of touching"
+                            .into(),
                     ));
                 }
                 continue;
@@ -1450,7 +1615,7 @@ impl<'m> Work<'m> {
                     out.taken = Some((-c.gap, c.foot));
                 } else {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "two curved faces come within a hair of touching",
+                        "two curved faces come within a hair of touching".into(),
                     ));
                 }
             }
@@ -1461,14 +1626,15 @@ impl<'m> Work<'m> {
             if let (Some(r), Some(d)) = (crossing, near_steinmetz(x, y)) {
                 if d > tol::BAND && d <= NEAR_STEINMETZ * r {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "equal crossing cylinders pass within 1e-2 of their radius of their nodes",
+                        "equal crossing cylinders pass within 1e-2 of their radius of their nodes"
+                            .into(),
                     ));
                 }
             }
             if let Some(off) = steinmetz_offset(x, y) {
                 if !tol::within(off, TANGENT_EXACT, at) {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "equal crossing cylinders stand a hair off meeting at their nodes",
+                        "equal crossing cylinders stand a hair off meeting at their nodes".into(),
                     ));
                 }
                 out.touch = true;
@@ -1476,7 +1642,7 @@ impl<'m> Work<'m> {
             if let Some((delta, c)) = axis_offset(x, y) {
                 if !tol::within(delta, TANGENT_EXACT, c) {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "a sphere's centre, or an axis, lies a hair off a cylinder's or a cone's axis",
+                        "a sphere's centre, or an axis, lies a hair off a cylinder's or a cone's axis".into(),
                     ));
                 }
             }
@@ -1507,7 +1673,7 @@ impl<'m> Work<'m> {
                 // intersected; a hair off it was refused before.
                 SurfaceIntersection::Coincident => {
                     return Err(GeneralBooleanError::UnsupportedContact(
-                        "two curved faces lie a hair off one surface",
+                        "two curved faces lie a hair off one surface".into(),
                     ))
                 }
                 SurfaceIntersection::Meets {
@@ -1650,7 +1816,7 @@ impl<'m> Work<'m> {
         {
             if !tol::within(h.abs(), TANGENT_EXACT, apex) {
                 return Err(GeneralBooleanError::UnsupportedContact(
-                    "a plane passes a hair from a cone's apex",
+                    "a plane passes a hair from a cone's apex".into(),
                 ));
             }
             touch = true;
@@ -1691,7 +1857,7 @@ impl<'m> Work<'m> {
             return Ok(true);
         }
         Err(GeneralBooleanError::UnsupportedContact(
-            "a plane lies a hair from tangent to a cone along a ruling",
+            "a plane lies a hair from tangent to a cone along a ruling".into(),
         ))
     }
 
@@ -1762,7 +1928,7 @@ impl<'m> Work<'m> {
             }
             if !tol::within(d.abs(), TANGENT_EXACT, p) {
                 return Err(GeneralBooleanError::UnsupportedContact(
-                    "a plane stands a hair from tangent to a torus",
+                    "a plane stands a hair from tangent to a torus".into(),
                 ));
             }
             touch = true;
@@ -1776,10 +1942,12 @@ impl<'m> Work<'m> {
     fn split_all(&mut self) -> Result<()> {
         let mut bases: Vec<BaseCurve> = Vec::new();
         let mut straight: Vec<bool> = Vec::new();
+        let mut loose: Vec<[bool; 2]> = Vec::new();
         for s in 0..2 {
             for (&eid, oe) in self.edges[s].iter_mut() {
                 oe.base = bases.len();
                 straight.push(oe.straight);
+                loose.push(oe.loose.map(|end| end.is_some()));
                 bases.push(BaseCurve {
                     curve: oe.curve,
                     range: oe.range,
@@ -1818,11 +1986,61 @@ impl<'m> Work<'m> {
         let mut shapes = Vec::with_capacity(self.split.pieces.len());
         for piece in &self.split.pieces {
             let b = &bases[piece.base];
+            let off = loose.get(piece.base).copied().unwrap_or([false; 2]);
+            if let (true, Some((from, to))) = (
+                off[0] && piece.range.0 == b.range.0 || off[1] && piece.range.1 == b.range.1,
+                piece.ends,
+            ) {
+                // Up to an end off its vertex: the curve as it is.
+                let ends = [from, to].map(|v| self.pool.point(v).unwrap_or(Point3::ZERO));
+                shapes.push(PieceShape::kept(
+                    b.curve,
+                    piece.range,
+                    (ends[0], ends[1]),
+                    self.scale,
+                )?);
+                continue;
+            }
             shapes.push(if straight[piece.base] {
                 let at = |t: f64| b.curve.point_at(t).unwrap_or(Point3::ZERO);
                 PieceShape::line(at(piece.range.0), at(piece.range.1))
             } else {
                 PieceShape::from_curve(b.curve, piece.range, self.scale)?
+            });
+        }
+        for (shape, piece) in shapes.iter_mut().zip(&self.split.pieces) {
+            shape.tol = piece
+                .origins
+                .iter()
+                .filter_map(|o| match o {
+                    Origin::Edge(e) => self.edges.iter().find_map(|m| m.get(e)).map(|e| e.tol),
+                    Origin::Branch(_) => None,
+                })
+                // A piece ends within the tolerance of its vertices.
+                .chain(
+                    piece
+                        .ends
+                        .iter()
+                        .flat_map(|&(a, b)| [a, b])
+                        .filter_map(|v| self.pool.tolerance(v))
+                        .filter(|&t| t > tol::LINEAR),
+                )
+                .filter(|t| t.is_finite())
+                .fold(0.0, f64::max);
+        }
+        // A kept edge is one piece, cut by nothing.
+        for (eid, e) in self.kept.iter_mut().flatten() {
+            let ends = [e.ends.0, e.ends.1].map(|v| self.pool.point(v).unwrap_or(Point3::ZERO));
+            e.piece = self.split.pieces.len();
+            shapes.push(PieceShape {
+                tol: if e.tol.is_finite() { e.tol } else { 0.0 },
+                ..PieceShape::kept(e.curve, e.range, (ends[0], ends[1]), self.scale)?
+            });
+            self.split.pieces.push(Piece {
+                base: usize::MAX,
+                range: e.range,
+                ends: Some(e.ends),
+                origins: vec![Origin::Edge(*eid)],
             });
         }
         self.shapes = shapes;
@@ -1838,11 +2056,14 @@ impl<'m> Work<'m> {
     }
 
     /// Piece `piece`'s middle: its chord's on a straight piece, its curve's
-    /// on a curved one.
+    /// on a curved one. A straight piece that ends at a vertex off it (one
+    /// with its own tolerance) is read on its own line: half way to such a
+    /// vertex is off the faces the piece lies in.
     pub(crate) fn piece_mid(&self, piece: usize) -> Option<Point3> {
         let (a, b) = self.ends(piece)?;
         let s = self.shapes.get(piece)?;
-        Some(if s.straight {
+        let exact = |v: usize| self.pool.tolerance(v).is_none_or(|t| t <= tol::LINEAR);
+        Some(if s.straight && exact(a) && exact(b) {
             (self.point(a) + self.point(b)) * 0.5
         } else {
             s.mid()
@@ -1878,6 +2099,10 @@ impl<'m> Work<'m> {
             for lp in &f.loops {
                 let mut halves: Vec<Half> = Vec::new();
                 for &(eid, fwd) in lp {
+                    if let Some(h) = self.kept_half(f.side, eid, fwd) {
+                        halves.push(h);
+                        continue;
+                    }
                     let oe = self.edges[f.side]
                         .get(&eid)
                         .ok_or(GeneralBooleanError::Missing("edge"))?;
@@ -2032,6 +2257,20 @@ impl<'m> Work<'m> {
             self.sphere_chart(f);
         }
         Ok(())
+    }
+
+    /// Kept edge `eid` of operand `side` as a half-edge, run from its start
+    /// vertex where `fwd`.
+    fn kept_half(&self, side: usize, eid: u32, fwd: bool) -> Option<Half> {
+        let e = self.kept[side].get(&eid)?;
+        let along = fwd == e.forward;
+        let (from, to) = if along { e.ends } else { (e.ends.1, e.ends.0) };
+        Some(Half {
+            piece: e.piece,
+            from,
+            to,
+            fwd: along,
+        })
     }
 
     /// A face bounded in its chart (a plane's, a cylinder's and a cone's: the
@@ -2316,6 +2555,15 @@ impl<'m> Work<'m> {
 
     /// The faces of operand `side` as a ray reads them.
     fn ray_faces(&self, side: usize) -> Vec<RayFace<'_>> {
+        let whole = self
+            .whole
+            .iter()
+            .filter(move |f| f.side == side)
+            .map(|f| RayFace {
+                surface: RaySurface::Whole,
+                bbox: padded(f.bbox, tol::LINEAR),
+                locate: Box::new(|_| Where::Boundary),
+            });
         self.sides(side)
             .map(|i| {
                 let f = &self.faces[i];
@@ -2347,6 +2595,7 @@ impl<'m> Work<'m> {
                     locate: Box::new(move |p| f.dom.locate(p)),
                 }
             })
+            .chain(whole)
             .collect()
     }
 
@@ -2492,30 +2741,26 @@ impl<'m> Work<'m> {
                 grow(&mut bb, self.faces[i].bbox.0);
                 grow(&mut bb, self.faces[i].bbox.1);
             }
+            for w in self.whole.iter().filter(|w| w.side == s) {
+                grow(&mut bb, w.bbox.0);
+                grow(&mut bb, w.bbox.1);
+            }
             padded(bb, tol::LINEAR)
         });
+        let mut split = Vec::with_capacity(self.faces.len());
+        for f in 0..self.faces.len() {
+            split.push(self.regions(f)?);
+        }
+        let (known, taken_whole) = self.sides_of(&split, &reach, &rays)?;
         let mut kept = Vec::new();
         let mut accounts = Vec::new();
-        for f in 0..self.faces.len() {
+        for ((f, (regions, open)), known) in split.into_iter().enumerate().zip(known) {
             let face = &self.faces[f];
-            let (regions, open) = self.regions(f)?;
             let apart = !overlap(&padded(face.bbox, tol::LINEAR), &reach[1 - face.side]);
             let mut classes = Vec::with_capacity(regions.len());
             let mut insides = Vec::with_capacity(regions.len());
-            for (ri, region) in regions.iter().enumerate() {
+            for ((ri, region), (class, inside)) in regions.iter().enumerate().zip(known) {
                 let unbounded = open == Some(ri);
-                let (class, inside) = if apart {
-                    // Only a curved face keeps its interior point.
-                    let p = if face.is_plane() {
-                        face.origin
-                    } else {
-                        self.probe(f, region, unbounded)
-                            .ok_or(GeneralBooleanError::Undecided { face: face.id })?
-                    };
-                    (Class::Out, p)
-                } else {
-                    self.classify(f, region, unbounded, &rays[1 - face.side])?
-                };
                 classes.push(class);
                 insides
                     .push((!(apart && face.is_plane())).then(|| (inside, face.outward_at(inside))));
@@ -2541,6 +2786,7 @@ impl<'m> Work<'m> {
                         centre: loop_centre(region, |v| self.point(v)),
                         area: 0.0,
                     }],
+                    whole: None,
                 };
                 if flip {
                     out.flip();
@@ -2548,6 +2794,16 @@ impl<'m> Work<'m> {
                 kept.push(out);
             }
             accounts.push(self.account(f, &regions, classes, insides));
+        }
+        for (w, class) in self.whole.iter().zip(taken_whole) {
+            let Some(flip) = choose(op, w.side, class) else {
+                continue;
+            };
+            let mut out = self.kept_whole(w);
+            if flip {
+                out.flip();
+            }
+            kept.push(out);
         }
         let points = (0..self.pool.len()).map(|v| self.point(v)).collect();
         let pieces = self
@@ -2565,6 +2821,199 @@ impl<'m> Work<'m> {
             },
             accounts,
         ))
+    }
+
+    /// Face `w` as the result takes it.
+    fn kept_whole(&self, w: &WholeFace) -> KeptFace {
+        let loops = self.whole_loops(w);
+        let inside = loops
+            .iter()
+            .flatten()
+            .find_map(|h| self.piece_mid(h.piece))
+            .unwrap_or(w.bbox.0);
+        let (e1, e2, normal) = (Vector3::X, Vector3::Y, Vector3::Z);
+        KeptFace {
+            surface: AnalyticSurface::Plane {
+                frame: Frame {
+                    origin: inside,
+                    x: e1,
+                    y: e2,
+                    z: normal,
+                },
+            },
+            chart: Chart::Plane {
+                origin: inside,
+                e1,
+                e2,
+            },
+            origin: inside,
+            normal,
+            e1,
+            e2,
+            from: (w.side, w.id),
+            flipped: false,
+            reversed: false,
+            inside,
+            unbounded: false,
+            parts: vec![Part {
+                from: (w.side, w.id),
+                cut: false,
+                centre: loop_centre(&loops, |v| self.point(v)),
+                area: 0.0,
+            }],
+            loops,
+            whole: Some(Whole {
+                share: w.share.clone(),
+                bbox: w.bbox,
+            }),
+        }
+    }
+
+    fn whole_loops(&self, w: &WholeFace) -> Vec<Vec<Half>> {
+        w.loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .filter_map(|&(e, fwd)| self.kept_half(w.side, e, fwd))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Stage 6 over every region of every face, and every face taken whole:
+    /// each region's class and the point it was read at. What neither a cut
+    /// nor a ray decides takes the class of a region or face of its own
+    /// operand across an edge that lies off the other operand: the two are on
+    /// one side of it.
+    #[allow(clippy::type_complexity)] // Reason: one use, named by the doc above.
+    fn sides_of(
+        &self,
+        split: &[(Vec<Region>, Option<usize>)],
+        reach: &[(Point3, Point3); 2],
+        rays: &[Vec<RayFace>; 2],
+    ) -> Result<(Vec<Vec<(Class, Point3)>>, Vec<Class>)> {
+        // Regions first, then the faces taken whole.
+        let mut sides: Vec<usize> = Vec::new();
+        let mut ids: Vec<FaceId> = Vec::new();
+        let mut classes: Vec<Option<Class>> = Vec::new();
+        let mut at: Vec<Point3> = Vec::new();
+        let mut round: Vec<Vec<usize>> = Vec::new();
+        for (f, (regions, open)) in split.iter().enumerate() {
+            let face = &self.faces[f];
+            let apart = !overlap(&padded(face.bbox, tol::LINEAR), &reach[1 - face.side]);
+            for (ri, region) in regions.iter().enumerate() {
+                let unbounded = *open == Some(ri);
+                let undecided = GeneralBooleanError::Undecided { face: face.id };
+                let (class, inside) = if apart {
+                    // Only a curved face keeps its interior point.
+                    let p = if face.is_plane() {
+                        face.origin
+                    } else {
+                        self.probe(f, region, unbounded).ok_or(undecided)?
+                    };
+                    (Some(Class::Out), p)
+                } else {
+                    match self.classify(f, region, unbounded, &rays[1 - face.side]) {
+                        Ok((class, p)) => (Some(class), p),
+                        Err(e @ GeneralBooleanError::Undecided { .. }) => {
+                            (None, self.probe(f, region, unbounded).ok_or(e)?)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                sides.push(face.side);
+                ids.push(face.id);
+                classes.push(class);
+                at.push(inside);
+                round.push(region.iter().flatten().map(|h| h.piece).collect());
+            }
+        }
+        for w in &self.whole {
+            let apart = !overlap(&padded(w.bbox, tol::LINEAR), &reach[1 - w.side]);
+            sides.push(w.side);
+            ids.push(w.id);
+            classes.push(apart.then_some(Class::Out));
+            at.push(w.bbox.0);
+            round.push(
+                self.whole_loops(w)
+                    .iter()
+                    .flatten()
+                    .map(|h| h.piece)
+                    .collect(),
+            );
+        }
+        if classes.iter().any(Option::is_none) {
+            self.spread(&sides, &round, &mut classes);
+        }
+        // A face taken whole that no neighbour tells of: a point of one of
+        // its edges, clear of the other operand as it is.
+        let regions = classes.len() - self.whole.len();
+        for (i, w) in self.whole.iter().enumerate() {
+            if classes[regions + i].is_some() {
+                continue;
+            }
+            let inside = round[regions + i]
+                .iter()
+                .filter_map(|&p| self.piece_mid(p))
+                .find_map(|p| classify::contains(&rays[1 - w.side], p));
+            if let Some(inside) = inside {
+                classes[regions + i] = Some(if inside { Class::In } else { Class::Out });
+                self.spread(&sides, &round, &mut classes);
+            }
+        }
+        let mut decided = Vec::with_capacity(classes.len());
+        for (class, &face) in classes.iter().zip(&ids) {
+            decided.push(class.ok_or(GeneralBooleanError::Undecided { face })?);
+        }
+        let whole = decided.split_off(regions);
+        let mut each = decided.into_iter().zip(at);
+        let of_faces = split
+            .iter()
+            .map(|(regions, _)| each.by_ref().take(regions.len()).collect())
+            .collect();
+        Ok((of_faces, whole))
+    }
+
+    /// Gives every undecided member the class of one of its own operand's
+    /// that shares a piece with it, where the piece lies off the other
+    /// operand's faces, until none is left that can be told so.
+    fn spread(&self, sides: &[usize], round: &[Vec<usize>], classes: &mut [Option<Class>]) {
+        let mut users: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (i, (side, pieces)) in sides.iter().zip(round).enumerate() {
+            for &p in pieces {
+                users.entry((*side, p)).or_default().push(i);
+            }
+        }
+        let off = |side: usize, p: usize| {
+            // An edge taken whole, cut by nothing.
+            self.split.pieces[p].base == usize::MAX
+                || (self.split.pieces[p]
+                    .origins
+                    .iter()
+                    .all(|o| matches!(o, Origin::Edge(e) if self.edges[side].contains_key(e)))
+                    && self
+                        .sides(1 - side)
+                        .all(|g| self.locate_piece(g, p) == Where::Outside))
+        };
+        let mut open: Vec<usize> = (0..classes.len())
+            .filter(|&i| matches!(classes[i], Some(Class::In | Class::Out)))
+            .collect();
+        while let Some(i) = open.pop() {
+            for &p in &round[i] {
+                let Some(us) = users.get(&(sides[i], p)) else {
+                    continue;
+                };
+                if us.iter().all(|&j| classes[j].is_some()) || !off(sides[i], p) {
+                    continue;
+                }
+                for &j in us {
+                    if classes[j].is_none() {
+                        classes[j] = classes[i];
+                        open.push(j);
+                    }
+                }
+            }
+        }
     }
 
     fn account(
@@ -2830,6 +3279,7 @@ fn read_face<'m>(
         id: fid,
         dom,
         surface,
+        limited: ks,
         origin: frame.origin,
         normal,
         e1,
@@ -2887,6 +3337,34 @@ fn torus_cut(
     let (lo, hi) = (dom.lo.x, dom.hi.x);
     let gap = std::f64::consts::TAU - (hi - lo);
     (gap > 1e-6).then_some(hi + 0.5 * gap)
+}
+
+/// Edge `eid` kept as it is: its curve and range as the model holds them,
+/// between its own vertices.
+fn keep_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Result<KeptEdge<'m>> {
+    let (curve, range) = whole::edge_curve(model, eid)?;
+    let edge = model
+        .edges
+        .get(eid)
+        .ok_or(GeneralBooleanError::Missing("edge"))?;
+    let mut at = |v: u32| -> Result<usize> {
+        let p = model
+            .vertices
+            .get(v)
+            .ok_or(GeneralBooleanError::Missing("vertex"))?
+            .point();
+        Ok(pool.vertex(p)?)
+    };
+    let (s, e) = (at(edge.start_vertex)?, at(edge.end_vertex)?);
+    let forward = edge.orientation.is_forward();
+    Ok(KeptEdge {
+        curve,
+        range,
+        ends: if forward { (s, e) } else { (e, s) },
+        forward,
+        piece: usize::MAX,
+        tol: edge.tolerance,
+    })
 }
 
 /// Edge `eid`, read: refused unless it is straight, a circle or arc, or an
@@ -2963,6 +3441,7 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
     // primitive's seam circles): the split runs the curve from its own start,
     // a vertex of the pool, and cuts it at the edge's vertex.
     let curve_ends = if edge.start_vertex == edge.end_vertex
+        && c0.distance(&c1) <= tol::LINEAR
         && c0.distance(&vp(edge.start_vertex)?) > tol::LINEAR
     {
         let p = pool.vertex(c0)?;
@@ -2979,5 +3458,7 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         bbox,
         base: usize::MAX,
         curve_ends,
+        loose: [None; 2],
+        tol: edge.tolerance,
     })
 }

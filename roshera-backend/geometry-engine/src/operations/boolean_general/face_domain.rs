@@ -50,7 +50,7 @@ use std::f64::consts::TAU;
 use std::rc::Rc;
 
 use super::cci::Near;
-use super::domain::{polygon_area, Domain, Trim, TrimKind, UvMap};
+use super::domain::{polygon_area, Domain, Joint, Trim, TrimKind, UvMap};
 use super::edge_curve::EdgeCurve;
 use super::error::DomainError;
 use super::pcurve::{follow, project_on, TrimCurve};
@@ -67,8 +67,30 @@ type Result<T> = std::result::Result<T, DomainError>;
 const NONE: usize = usize::MAX;
 
 /// The widest gap the model may leave between consecutive edges of a loop
-/// before the loop is refused, mm: the kernel's default edge tolerance.
+/// where the face is cut, mm: the kernel's default edge tolerance. A wider one
+/// is bridged and told of ([`Joint`]): it is nothing to a cut elsewhere.
 const MAX_GAP: f64 = 1e-6;
+
+/// [`face_domain`] of a face to be cut anywhere: one whose loops leave no
+/// joint open.
+pub(crate) fn closed_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'_>> {
+    let domain = face_domain(model, face_id)?;
+    match domain.joints.first() {
+        Some(j) => Err(j.refusal()),
+        None => Ok(domain),
+    }
+}
+
+impl Joint {
+    /// The refusal of a face cut at this joint.
+    pub(crate) fn refusal(&self) -> DomainError {
+        DomainError::Gap {
+            lp: self.lp,
+            trim: self.trim,
+            gap: self.gap,
+        }
+    }
+}
 
 /// The domain of face `face_id` of `model`.
 pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'_>> {
@@ -83,6 +105,7 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
     let s = recognise(ks).map_err(DomainError::Surface)?;
     let reversed = against_kernel(&s, ks)? == face.orientation.is_forward();
     let mut lifted = Vec::new();
+    let mut joints = Vec::new();
     for (index, &lid) in std::iter::once(&face.outer_loop)
         .chain(face.inner_loops.iter())
         .enumerate()
@@ -92,7 +115,7 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
             continue;
         }
         let raw = read_loop(model, lp)?;
-        lifted.push(lift_loop(&s, raw, index)?);
+        lifted.push(lift_loop(&s, raw, index, &mut joints)?);
     }
     let closed = matches!(
         s,
@@ -111,6 +134,7 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
     let (loops, side) = close(&s, default, lifted)?;
     let mut domain = Domain::new(s, reversed, loops);
     domain.against = (side < 0.0) != reversed;
+    domain.joints = joints;
     Ok(domain)
 }
 
@@ -390,30 +414,43 @@ fn same_image(s: &AnalyticSurface, a: Vector2, b: Vector2, gap: f64) -> bool {
 
 /// The loop's trims with their images, each continuing from the last; a
 /// pole trim where two meet at a pole at different `u`.
-fn lift_loop<'m>(s: &AnalyticSurface, raw: Vec<Raw<'m>>, index: usize) -> Result<Lifted<'m>> {
+/// A joint open wider than [`MAX_GAP`] is bridged, and added to `joints`.
+fn lift_loop<'m>(
+    s: &AnalyticSurface,
+    raw: Vec<Raw<'m>>,
+    index: usize,
+    joints: &mut Vec<Joint>,
+) -> Result<Lifted<'m>> {
     let has_seam = raw.iter().any(|r| r.seam);
     let n = raw.len();
     // The gap the model leaves at each joint, the trim after it.
     let mut gaps = vec![0.0; n];
     for k in 0..n {
         let prev = &raw[(k + n - 1) % n];
-        let gap = prev
-            .curve
-            .eval(prev.t1)
-            .distance(&raw[k].curve.eval(raw[k].t0));
+        let ends = [prev.curve.eval(prev.t1), raw[k].curve.eval(raw[k].t0)];
+        let gap = ends[0].distance(&ends[1]);
         if !(gap <= MAX_GAP) {
-            return Err(DomainError::Gap {
+            let joint = Joint {
+                ends,
+                gap,
                 lp: index,
                 trim: (k + n - 1) % n,
-                gap,
-            });
+            };
+            if !gap.is_finite() {
+                return Err(joint.refusal());
+            }
+            joints.push(joint);
         }
         gaps[k] = gap;
     }
+    let wide = |k: usize| gaps[k] > MAX_GAP;
+    // A bridged joint widens nothing: a point near the edge's other end is as
+    // far off it as it was.
+    let held = |k: usize| if wide(k) { 0.0 } else { gaps[k] };
     let mut trims: Vec<Trim<'m>> = Vec::with_capacity(n + 2);
     let mut prev: Option<Vector2> = None;
     for (k, r) in raw.into_iter().enumerate() {
-        let tol = gaps[k].max(gaps[(k + 1) % n]).max(r.tol);
+        let tol = held(k).max(held((k + 1) % n)).max(r.tol);
         let mut tr = Trim {
             piece: r.piece,
             forward: r.t1 >= r.t0,
@@ -440,7 +477,9 @@ fn lift_loop<'m>(s: &AnalyticSurface, raw: Vec<Raw<'m>>, index: usize) -> Result
         let hint = prev.unwrap_or_else(|| s.project(p0));
         let mut uv0 = project_on(s, c, tr.t0, tr.t1, hint);
         if let Some(h) = prev {
-            if same_image(s, h, uv0, gaps[k]) {
+            if wide(k) && same_image(s, h, uv0, gaps[k]) {
+                trims.push(synthetic(s, h, uv0, TrimKind::Join));
+            } else if same_image(s, h, uv0, gaps[k]) {
                 uv0 = h;
             } else if s.line_is_point(h, false) && (h.y - uv0.y).abs() <= 1e-9 {
                 trims.push(pole_trim(s, h, uv0));
@@ -466,14 +505,26 @@ fn lift_loop<'m>(s: &AnalyticSurface, raw: Vec<Raw<'m>>, index: usize) -> Result
     let (Some(first), Some(last)) = (trims.first(), trims.last()) else {
         return Err(DomainError::Missing("edge"));
     };
-    let (start, end) = (first.uv0, last.uv1);
+    let start = first.uv0;
+    let mut end = last.uv1;
+    if wide(0) {
+        // The loop closes over the gap, a whole number of periods on where
+        // it winds round.
+        let turns = |x: f64, period: Option<f64>| period.map_or(0.0, |p| (x / p).round() * p);
+        let d = start - end;
+        let to = start - Vector2::new(turns(d.x, s.u_period()), turns(d.y, s.v_period()));
+        if same_image(s, end, to, gaps[0]) {
+            trims.push(synthetic(s, end, to, TrimKind::Join));
+            end = to;
+        }
+    }
     let d = start - end;
     let whole = |x: f64, period: Option<f64>| -> Option<i64> {
         let p = period?;
         let k = (x / p).round();
         (k != 0.0 && (x - k * p).abs() <= 1e-9 * p).then_some(k as i64)
     };
-    let closure = if same_image(s, end, start, gaps[0]) {
+    let closure = if same_image(s, end, start, held(0)) {
         if let Some(t) = trims.first_mut() {
             t.uv0 = end;
         }

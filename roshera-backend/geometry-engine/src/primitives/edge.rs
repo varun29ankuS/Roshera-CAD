@@ -604,6 +604,17 @@ impl Edge {
         self.tolerance = tolerance;
     }
 
+    /// This edge, drawn from `source`, with the tolerance `source` declares
+    /// where that is wider. An imported edge strays from its faces by up to
+    /// what its file allows; a copy that forgets it strays as far and is
+    /// refused for it.
+    pub(crate) fn as_loose_as(mut self, source: &Edge) -> Self {
+        if source.tolerance > self.tolerance {
+            self.tolerance = source.tolerance;
+        }
+        self
+    }
+
     /// Get tolerance for this edge
     #[inline(always)]
     pub fn get_tolerance(&self) -> f64 {

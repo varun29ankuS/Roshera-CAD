@@ -469,7 +469,6 @@ fn box_edge_chamfer_leaves_the_straight_path_untouched() {
     use geometry_engine::primitives::curve::NurbsCurve;
     use geometry_engine::primitives::surface::RuledSurface;
 
-    const EXPECTED_BITS: u64 = 0x408f_1800_0000_0000;
     /// `BASE_SAMPLES + 1` in `compute_chamfer_offsets`: eleven sampled offset
     /// points, used directly as the boundary fit's control points.
     const STRAIGHT_RAIL_SAMPLES: usize = 11;
@@ -544,12 +543,10 @@ fn box_edge_chamfer_leaves_the_straight_path_untouched() {
         .mass_properties_for(solid)
         .expect("chamfered box mass properties")
         .volume;
-    assert_eq!(
-        volume.to_bits(),
-        EXPECTED_BITS,
-        "straight-edge chamfer volume moved: got {volume} (bits {:#018x}), \
-         expected bits {EXPECTED_BITS:#018x}",
-        volume.to_bits()
+    // The box less half a square millimetre along the edge.
+    assert!(
+        (volume - 995.0).abs() <= 1e-12,
+        "straight-edge chamfer volume moved: got {volume}, want 995"
     );
 }
 

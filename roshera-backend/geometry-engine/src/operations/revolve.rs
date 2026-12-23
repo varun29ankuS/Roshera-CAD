@@ -3027,7 +3027,8 @@ fn create_rotated_edge(
         new_curve_id,
         edge.orientation,
         edge.param_range,
-    );
+    )
+    .as_loose_as(&edge);
     let edge_id = model.edges.add(new_edge);
 
     Ok(edge_id)
@@ -3131,7 +3132,8 @@ fn create_transformed_face(
             new_curve_id,
             edge.orientation,
             edge.param_range,
-        );
+        )
+        .as_loose_as(&edge);
         let new_edge_id = model.edges.add(new_edge);
 
         let forward = outer_loop.orientations.get(idx).copied().unwrap_or(true);

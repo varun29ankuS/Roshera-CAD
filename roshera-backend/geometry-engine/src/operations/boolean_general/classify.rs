@@ -63,6 +63,9 @@ pub(crate) enum RaySurface {
     },
     /// A torus, met at the roots of its quartic along the ray.
     Torus(AnalyticSurface),
+    /// A face taken whole, of which only its box is known here: a ray that
+    /// reaches the box is ambiguous.
+    Whole,
 }
 
 /// A face as a ray reads it: its surface, its box, and where a point of its
@@ -120,9 +123,10 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
             (w - z * w.dot(&z), d - z * d.dot(&z), r, Some((o, z)))
         }
         RaySurface::Sphere { c, r } => (p - c, d, r, None),
-        RaySurface::Plane { .. } | RaySurface::Cone { .. } | RaySurface::Torus(_) => {
-            return Some(Vec::new())
-        }
+        RaySurface::Plane { .. }
+        | RaySurface::Cone { .. }
+        | RaySurface::Torus(_)
+        | RaySurface::Whole => return Some(Vec::new()),
     };
     let a = e.dot(&e);
     if a <= tol::TANGENT * tol::TANGENT {
@@ -270,6 +274,9 @@ fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
     for f in faces {
         if ray_box(p, d, &f.bbox).is_none() {
             continue;
+        }
+        if matches!(f.surface, RaySurface::Whole) {
+            return None;
         }
         let (origin, normal) = match f.surface {
             RaySurface::Plane { origin, normal } => (origin, normal),

@@ -200,7 +200,12 @@ impl Plan {
     }
 
     fn edge(&mut self, a: usize, b: usize, curve: PieceCurve) -> usize {
-        self.edges.push(SewnEdge { a, b, curve });
+        self.edges.push(SewnEdge {
+            a,
+            b,
+            curve,
+            tol: 0.0,
+        });
         self.edges.len() - 1
     }
 

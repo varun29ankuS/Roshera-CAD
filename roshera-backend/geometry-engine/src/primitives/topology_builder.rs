@@ -3552,6 +3552,12 @@ impl BRepModel {
             .collect()
     }
 
+    /// Why the topology check of `solid_id` does not pass, in its own words;
+    /// empty where it does.
+    pub(crate) fn topology_notes(&self, solid_id: SolidId) -> Vec<String> {
+        self.gate_checks(solid_id).topology.notes.clone()
+    }
+
     /// The certificate body, given the solid's scoped B-Rep validation
     /// errors and the model's orphan-face count. Both are model-wide sweeps,
     /// so a batch ([`Self::certify_solids`]) computes them once and hands

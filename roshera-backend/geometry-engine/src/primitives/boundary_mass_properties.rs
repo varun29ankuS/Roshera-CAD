@@ -113,6 +113,7 @@
 
 mod free;
 
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
@@ -753,6 +754,13 @@ pub fn integrate_solid_exact_boundary(
     // face measured as the rest of its surface barely shows in the closure
     // check, and does here.
     let mut beside: HashMap<u32, (f64, usize)> = HashMap::new();
+    // A face asks nothing of the others unless it is a ball's whose side is
+    // not known yet: the rest are measured at once, and added up in order, so
+    // the sum does not depend on which came first.
+    let mut measured: Vec<Option<Result<FaceOut, BoundaryRefusal>>> = preps
+        .par_iter()
+        .map(|prep| (!prep.side_unknown()).then(|| prep.integrate(p0, size, rel, check_size)))
+        .collect();
     let mut waiting: Vec<usize> = (0..preps.len()).collect();
     while !waiting.is_empty() {
         let mut later = Vec::new();
@@ -762,7 +770,10 @@ pub fn integrate_solid_exact_boundary(
                 later.push(i);
                 continue;
             }
-            let out = prep.integrate(p0, size, rel, check_size)?;
+            let out = match measured[i].take() {
+                Some(out) => out?,
+                None => prep.integrate(p0, size, rel, check_size)?,
+            };
             if !matches!(prep.surface.surface_type(), SurfaceType::Plane) {
                 curved_area += out.vals[C_AREA].abs();
             }
@@ -882,6 +893,83 @@ pub fn integrate_solid_exact_boundary(
         max_curve_deviation: deviation,
         faces: preps.len(),
         curved_area,
+    })
+}
+
+/// One face's part in its solid's area and volume.
+#[derive(Debug, Clone)]
+pub(crate) struct FaceShare {
+    /// The point the volume is taken about.
+    about: Point3,
+    area: f64,
+    /// `⅓ ∬ (x − about)·n dA`, `n` the outward normal.
+    volume: f64,
+    /// `∬ n dA`.
+    flux: Vector3,
+    /// Bounds on the errors of `area` and `volume`.
+    pub bounds: (f64, f64),
+    /// Whether the face lies on the left of each of its loops, outer first,
+    /// seen from outside the solid, as the model keeps them.
+    pub left: Vec<bool>,
+}
+
+impl FaceShare {
+    /// The face's area and its share of the volume about `c`.
+    pub(crate) fn about(&self, c: Point3) -> (f64, f64) {
+        (
+            self.area,
+            self.volume - (c - self.about).dot(&self.flux) / 3.0,
+        )
+    }
+
+    /// The same face seen from its other side.
+    pub(crate) fn turned(mut self) -> Self {
+        self.volume = -self.volume;
+        self.flux = -self.flux;
+        self
+    }
+}
+
+/// Face `face_id` measured alone, about `about`, as
+/// [`integrate_solid_exact_boundary`] measures it in a solid `size` across.
+pub(crate) fn measure_face(
+    face_id: u32,
+    model: &BRepModel,
+    about: Point3,
+    size: f64,
+) -> Result<FaceShare, BoundaryRefusal> {
+    if !(size.is_finite() && size > 0.0 && about.is_finite()) {
+        return Err(BoundaryRefusal::EmptySolid);
+    }
+    let face = model
+        .faces
+        .get(face_id)
+        .ok_or(BoundaryRefusal::MissingEntity("face"))?;
+    let mut prep = FacePrep::gather(face_id, face, model)?;
+    let dropped = prep.drop_short_joins(SAME_SURFACE_REL_TOL * size) * size;
+    if prep.side_unknown() {
+        return Err(BoundaryRefusal::InconsistentDomain(
+            "a trimmed sphere face has no recorded interior point",
+        ));
+    }
+    let rel = GK_REL_TOL.max(NOISE_FLOOR_ULPS * f64::EPSILON * about.magnitude() / size);
+    let out = prep.integrate(about, size, rel, size)?;
+    let mut sides = vec![0.0; prep.loops];
+    for (seg, sense) in prep.segments.iter().zip(&out.senses) {
+        if let (Along::Edge(_), Some(s)) = (&seg.curve, sides.get_mut(seg.loop_index)) {
+            *s += sense * seg.samples[0].distance(&seg.samples[PRE_SAMPLES / 2]);
+        }
+    }
+    Ok(FaceShare {
+        about,
+        area: out.vals[C_AREA],
+        volume: out.vals[C_VOL],
+        flux: Vector3::new(out.vals[C_FLUX], out.vals[C_FLUX + 1], out.vals[C_FLUX + 2]),
+        bounds: (
+            out.err[C_AREA] + out.gaps.area + dropped,
+            out.err[C_VOL] + out.gaps.volume,
+        ),
+        left: sides.into_iter().map(|s| s >= 0.0).collect(),
     })
 }
 

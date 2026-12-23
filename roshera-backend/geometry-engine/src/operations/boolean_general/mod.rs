@@ -72,6 +72,7 @@ pub mod ssi;
 pub mod surface;
 pub mod swept;
 pub mod tol;
+pub(crate) mod whole;
 pub(crate) mod write;
 
 pub use cci::{curve_curve, CurveCurveHit, CurveCurveMeet, CurveOverlap};
@@ -449,7 +450,7 @@ pub mod probe {
 
     /// The domain of face `face` of `model`.
     pub fn face_domain(model: &BRepModel, face: FaceId) -> Result<FaceDomain<'_>, DomainError> {
-        super::face_domain::face_domain(model, face).map(FaceDomain)
+        super::face_domain::closed_domain(model, face).map(FaceDomain)
     }
 
     impl FaceDomain<'_> {
@@ -503,11 +504,13 @@ pub mod probe {
             self.0.loops.get(l).map_or(0, Vec::len)
         }
 
-        /// What trim `k` of loop `l` is: "edge", "seam", "pole" or "apex".
+        /// What trim `k` of loop `l` is: "edge", "seam", "join", "pole" or
+        /// "apex".
         pub fn trim_kind(&self, l: usize, k: usize) -> &'static str {
             match self.0.loops.get(l).and_then(|lp| lp.get(k)).map(|t| t.kind) {
                 Some(TrimKind::Edge) => "edge",
                 Some(TrimKind::Seam) => "seam",
+                Some(TrimKind::Join) => "join",
                 Some(TrimKind::Pole { boundary: false }) => "pole",
                 Some(TrimKind::Pole { boundary: true }) => "apex",
                 None => "none",

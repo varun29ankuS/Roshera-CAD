@@ -346,7 +346,10 @@ impl<'m> BoundaryIndex<'m> {
         }
 
         if exact {
-            return best;
+            return match (best, other) {
+                (Some(b), Some(o)) if self.is_boundary_foot(p, &b, &o) => Some(o),
+                _ => best,
+            };
         }
         // A foot within reach of a trim chord is on the face or off it by
         // the trim itself ([`FaceMembership::contains_exact`]), not by the
@@ -388,14 +391,44 @@ impl<'m> BoundaryIndex<'m> {
             if !on_face || clamped(face, p, sp, model) {
                 continue;
             }
-            return Some(NearestBoundary {
+            let foot = NearestBoundary {
                 face: face.id,
                 point: sp,
                 distance: d,
                 feature: NearestFeature::Face,
-            });
+            };
+            return match other {
+                Some(o) if self.is_boundary_foot(p, &foot, &o) => Some(o),
+                _ => Some(foot),
+            };
         }
         other
+    }
+
+    /// Whether the face foot `foot` for `p` is really the edge or corner
+    /// point `other`. A surface's nearest point inside its limits has `p`
+    /// straight off it, along the normal; where `p` stands off to one side
+    /// the search stopped at a limit, and the point it stopped at belongs to
+    /// the edge or corner found at the same place. The two tie to the last
+    /// bit, and the face's normal alone does not tell the side there: a point
+    /// beyond a corner of a spline-sided prism read as inside it. This asks
+    /// nothing of the surface but its normal, where [`clamped`] needs a
+    /// projection without limits, which only some surfaces have.
+    fn is_boundary_foot(&self, p: Point3, foot: &NearestBoundary, other: &NearestBoundary) -> bool {
+        let tol = self.model.tolerance();
+        if foot.feature != NearestFeature::Face
+            || (other.point - foot.point).magnitude() > tol.distance()
+        {
+            return false;
+        }
+        let normal = self.faces.iter().find(|f| f.id == foot.face).and_then(|f| {
+            let (u, v) = f.surface.closest_point(&foot.point, tol).ok()?;
+            f.surface.normal_at(u, v).ok()?.normalize().ok()
+        });
+        normal.is_some_and(|n| {
+            let off = p - foot.point;
+            (off - n * off.dot(&n)).magnitude() > tol.distance()
+        })
     }
 }
 

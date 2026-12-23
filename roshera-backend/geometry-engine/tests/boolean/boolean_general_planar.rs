@@ -637,21 +637,25 @@ fn seamless_torus_band(m: &mut BRepModel) -> SolidId {
     let points = vec![at(-v1), at(v1), at(pi - v1), at(pi + v1)];
     let edges = vec![
         SewnEdge {
+            tol: 0.0,
             a: 0,
             b: 0,
             curve: parallel(-v1),
         },
         SewnEdge {
+            tol: 0.0,
             a: 1,
             b: 1,
             curve: parallel(v1),
         },
         SewnEdge {
+            tol: 0.0,
             a: 2,
             b: 2,
             curve: parallel(pi - v1),
         },
         SewnEdge {
+            tol: 0.0,
             a: 3,
             b: 3,
             curve: parallel(pi + v1),

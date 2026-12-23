@@ -101,6 +101,7 @@ fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve
             part.range = ParameterRange::new(t0, t1);
             Ok((Box::new(part), t0, t1))
         }
+        PieceCurve::Kept { ref curve, t0, t1 } => Ok((curve.clone_box(), t0, t1)),
         PieceCurve::Swept { ref branch, t0, t1 } => {
             // The branch over the edge's own range, so the curve's range is
             // the edge's (read through its period past a loop's end).
@@ -129,14 +130,18 @@ pub(crate) fn write_solid(
         };
         let (curve, t0, t1) = edge_curve(e, &sewn.points)?;
         let curve = model.curves.add(curve);
-        edges.push(model.edges.add(Edge::new(
+        let mut edge = Edge::new(
             0,
             va,
             vb,
             curve,
             EdgeOrientation::Forward,
             ParameterRange::new(t0, t1),
-        )));
+        );
+        if e.tol > edge.tolerance {
+            edge.set_tolerance(e.tol);
+        }
+        edges.push(model.edges.add(edge));
     }
     let mut faces = Vec::with_capacity(sewn.faces.len());
     for f in &sewn.faces {
@@ -171,6 +176,23 @@ pub(crate) fn write_solid(
                     FaceOrientation::Backward
                 };
                 (model.surfaces.add(copy), orientation, whole)
+            }
+            FaceSurface::Whole { from, flipped } => {
+                let face = model
+                    .faces
+                    .get(from)
+                    .ok_or_else(|| bad("an operand face is gone"))?;
+                let copy = model
+                    .surfaces
+                    .get(face.surface_id)
+                    .ok_or_else(|| bad("an operand face's surface is gone"))?
+                    .clone_box();
+                let orientation = if face.orientation.is_forward() != flipped {
+                    FaceOrientation::Forward
+                } else {
+                    FaceOrientation::Backward
+                };
+                (model.surfaces.add(copy), orientation, None)
             }
         };
         let mut loop_ids = Vec::with_capacity(f.loops.len().max(1));
@@ -224,7 +246,26 @@ pub(crate) fn write_solid(
         if let Some(p) = f.inside {
             model.cap_apex_hint.insert(id, p);
         }
-        crate::tessellation::surface::measure_and_set_face_uv_bounds(model, id);
+        // A face taken whole keeps its own recorded point, and the domain it
+        // was measured to have.
+        if let FaceSurface::Whole { from, .. } = f.surface {
+            let hint = model.cap_apex_hint.get(&from).map(|h| *h.value());
+            if let Some(p) = hint {
+                model.cap_apex_hint.insert(id, p);
+            }
+        }
+        let kept = match f.surface {
+            FaceSurface::Whole { from, .. } => {
+                model.faces.get(from).and_then(|g| g.measured_uv_bounds())
+            }
+            _ => None,
+        };
+        match (kept, model.faces.get_mut(id)) {
+            (Some([u0, u1, v0, v1]), Some(face)) => face.set_uv_bounds(u0, u1, v0, v1),
+            _ => {
+                crate::tessellation::surface::measure_and_set_face_uv_bounds(model, id);
+            }
+        }
         faces.push(id);
     }
     let shell_of = |model: &mut BRepModel, members: &[usize]| {

@@ -64,6 +64,8 @@ pub(crate) enum TrimKind {
     /// A seam: the face lies on both sides (an edge the loop uses both ways,
     /// or a segment the domain adds to close a loop round a period).
     Seam,
+    /// The bridge over a gap the model leaves between two edges.
+    Join,
     /// A pole, where the `u`-line is one point; `boundary` for a singular
     /// one (a cone's apex).
     Pole { boundary: bool },
@@ -112,7 +114,7 @@ impl Trim<'_> {
     /// Whether a point within its tolerance is on the face's boundary.
     pub(crate) fn bounds(&self) -> bool {
         match self.kind {
-            TrimKind::Edge => true,
+            TrimKind::Edge | TrimKind::Join => true,
             TrimKind::Seam => false,
             TrimKind::Pole { boundary } => boundary,
         }
@@ -639,6 +641,9 @@ pub(crate) struct Domain<'a> {
     pub against: bool,
     /// Each loop's trims, the face on their left in the parameter plane.
     pub loops: Vec<Vec<Trim<'a>>>,
+    /// The joints of its loops the model leaves open wider than it may
+    /// anywhere the face is cut.
+    pub joints: Vec<Joint>,
     pub lo: Vector2,
     pub hi: Vector2,
     boxes: Vec<Vec<(Point3, Point3)>>,
@@ -646,6 +651,17 @@ pub(crate) struct Domain<'a> {
     samples: Vec<Vec<Vec<Vector2>>>,
     /// Each trim's [`chord_mids`], worked out at the first winding asked for.
     mids: OnceCell<Vec<Vec<Vec<Vector2>>>>,
+}
+
+/// A joint of a face's loop whose two edges end apart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Joint {
+    /// The ends of the edge before it and the edge after.
+    pub ends: [Point3; 2],
+    pub gap: f64,
+    /// The loop, and the edge before the joint by its place in it.
+    pub lp: usize,
+    pub trim: usize,
 }
 
 /// How far a seam's or a pole's segment moves a point's image off it, as a
@@ -684,6 +700,7 @@ impl<'a> Domain<'a> {
             surface,
             reversed,
             against: false,
+            joints: Vec::new(),
             loops,
             lo,
             hi,

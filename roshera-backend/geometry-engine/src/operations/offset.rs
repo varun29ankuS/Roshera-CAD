@@ -911,7 +911,8 @@ fn create_offset_edge(
         curve_id,
         edge.orientation,
         edge.param_range,
-    );
+    )
+    .as_loose_as(&edge);
     let offset_edge_id = model.edges.add(offset_edge);
 
     Ok(offset_edge_id)

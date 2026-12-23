@@ -40,7 +40,7 @@ use super::chart::Chart;
 use super::classify::{self, RayFace, RaySurface};
 use super::domain::Where;
 use super::error::GeneralBooleanError;
-use super::piece::{ChartGeo, PieceCurve, PieceShape};
+use super::piece::{smooth_spans, ChartGeo, PieceCurve, PieceShape};
 use super::planar::{loop_centre, KeptFace, Part, Selected};
 use super::surface::AnalyticSurface;
 use super::tol;
@@ -66,6 +66,9 @@ pub enum FaceSurface {
     /// The surface of operand face `from`, the face's outward normal the
     /// operand face's, or against it where `flipped`.
     Copy { from: FaceId, flipped: bool },
+    /// The surface of operand face `from`, which no cut came near, exactly
+    /// as it is.
+    Whole { from: FaceId, flipped: bool },
 }
 
 /// An edge copy of the result: its two vertex copies and its curve, run
@@ -75,6 +78,9 @@ pub struct SewnEdge {
     pub a: usize,
     pub b: usize,
     pub curve: PieceCurve,
+    /// The widest tolerance an operand's edge declares along it; zero for a
+    /// new edge.
+    pub tol: f64,
 }
 
 /// A face of the result, its loops along edge copies.
@@ -164,6 +170,14 @@ fn pair_uses(faces: &[KeptFace], sel: &Selected) -> Result<BTreeMap<Use, Use>> {
         if us.len() <= 2 {
             continue;
         }
+        // Clear of the other operand, more faces than two round one of its
+        // edges are the operand's own contact, and a face taken whole has no
+        // normal here to order them by.
+        if us.iter().any(|u| faces[u.0].whole.is_some()) {
+            return Err(GeneralBooleanError::UnsupportedContact(
+                "an operand touches itself along the edge of a face it cannot cut".into(),
+            ));
+        }
         let (a, b) = sel.pieces[piece];
         let shape = &sel.shapes[piece];
         let at = if shape.straight {
@@ -245,6 +259,9 @@ fn same_plane(faces: &[KeptFace], points: &[Point3], f: usize, g: usize) -> bool
 /// kept the same way round.
 fn same_surface(faces: &[KeptFace], points: &[Point3], f: usize, g: usize) -> bool {
     let (x, y) = (&faces[f], &faces[g]);
+    if x.whole.is_some() || y.whole.is_some() {
+        return false;
+    }
     match (x.is_plane(), y.is_plane()) {
         (true, true) => same_plane(faces, points, f, g) && same_plane(faces, points, g, f),
         (false, false) => x.from == y.from && x.flipped == y.flipped,
@@ -277,7 +294,11 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
         // vertex on the cut is two nodes: its loops, read back with the
         // vertices' own ids, are not traced again, and regions either side
         // of the cut stay two faces sharing the cut's pieces.
-        if torus(&faces[f]) || torus(&faces[g]) {
+        // Nor is a face taken whole, which has no chart.
+        if [f, g]
+            .iter()
+            .any(|&k| torus(&faces[k]) || faces[k].whole.is_some())
+        {
             continue;
         }
         if f == g {
@@ -521,6 +542,169 @@ fn integrate_region(f: &KeptFace, polys: &[Vec<Vector2>], c: Point3) -> (f64, f6
 /// curved face, times that distance, outweighs the volume itself (a
 /// Steinmetz pair 3e5 mm out lost its sign and came back empty).
 fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
+    if let Some(whole) = &f.whole {
+        return whole.share.about(c);
+    }
+    let (area, share) = surface_measure(f, sel, c);
+    // A strip that cannot be read leaves the measure unknown, and the result
+    // refused for it.
+    let strips = strip_share(f, sel, c, CURVE_PARTS).unwrap_or(f64::NAN);
+    (area, share + strips)
+}
+
+/// Whether piece `piece` may stand off the faces it bounds, past the band.
+fn stands_off(sel: &Selected, piece: usize) -> bool {
+    sel.shapes[piece].tol > tol::BAND
+}
+
+/// The point of `surface` nearest `p`, and how fast it moves where `p` moves
+/// with `d`. `None` where `p` has no one nearest point (a cylinder's axis, a
+/// ball's centre).
+fn foot_rate(surface: &AnalyticSurface, p: Point3, d: Vector3) -> Option<(Point3, Vector3)> {
+    // The unit vector along `w`, which moves with `dw`, and its rate.
+    let direction = |w: Vector3, dw: Vector3| -> Option<(Vector3, Vector3)> {
+        let len = w.magnitude();
+        let u = unit(w)?;
+        Some((u, (dw - u * dw.dot(&u)) * (1.0 / len)))
+    };
+    // The same of `w`'s part square to the axis `z`.
+    let radial = |w: Vector3, z: Vector3| direction(w - z * w.dot(&z), d - z * d.dot(&z));
+    Some(match *surface {
+        AnalyticSurface::Plane { frame } => {
+            let n = frame.z;
+            (p - n * (p - frame.origin).dot(&n), d - n * d.dot(&n))
+        }
+        AnalyticSurface::Cylinder { frame, radius } => {
+            let (w, z) = (p - frame.origin, frame.z);
+            let (e, de) = radial(w, z)?;
+            (
+                frame.origin + z * w.dot(&z) + e * radius,
+                z * d.dot(&z) + de * radius,
+            )
+        }
+        AnalyticSurface::Cone { frame, half_angle } => {
+            let (w, z) = (p - frame.origin, frame.z);
+            let (e, de) = radial(w, z)?;
+            let (sa, ca) = half_angle.sin_cos();
+            let (g, dg) = (z * ca + e * sa, de * sa);
+            let (t, dt) = (w.dot(&g), d.dot(&g) + w.dot(&dg));
+            (frame.origin + g * t, g * dt + dg * t)
+        }
+        AnalyticSurface::Sphere { frame, radius } => {
+            let (e, de) = direction(p - frame.origin, d)?;
+            (frame.origin + e * radius, de * radius)
+        }
+        AnalyticSurface::Torus {
+            frame,
+            major,
+            minor,
+        } => {
+            let (e, de) = radial(p - frame.origin, frame.z)?;
+            let (ring, dring) = (frame.origin + e * major, de * major);
+            let (q, dq) = direction(p - ring, d - dring)?;
+            (ring + q * minor, dring + dq * minor)
+        }
+    })
+}
+
+/// A node of a line integral along a piece that stands off a face.
+struct OffNode {
+    /// The point of the edge, and its rate.
+    edge: (Point3, Vector3),
+    /// The point of the face below it, and its rate.
+    foot: (Point3, Vector3),
+    weight: f64,
+}
+
+/// Gauss–Legendre nodes along piece `piece`, from its first vertex to its
+/// last, the joins that close its curve up to them included, `parts` parts to
+/// each smooth span: on the edge, and on `f`'s surface below it. `None` where
+/// the curve does not evaluate or has no point below it.
+fn off_nodes(f: &KeptFace, sel: &Selected, piece: usize, parts: usize) -> Option<Vec<OffNode>> {
+    let mut nodes = GAUSS;
+    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut walk = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
+        let step = (t1 - t0) / parts as f64;
+        for k in 0..parts {
+            let mid = t0 + step * (k as f64 + 0.5);
+            for &(node, w) in &nodes {
+                let (p, d) = at(mid + 0.5 * step * node)?;
+                out.push(OffNode {
+                    edge: (p, d),
+                    foot: foot_rate(&f.surface, p, d)?,
+                    weight: w * 0.5 * step,
+                });
+            }
+        }
+        Some(())
+    };
+    let segment = |a: Point3, b: Point3| move |t: f64| Some((a + (b - a) * t, b - a));
+    let (first, last) = sel.pieces[piece];
+    let Some((at, t0, t1)) = piece_curve(sel, piece) else {
+        walk(&segment(sel.points[first], sel.points[last]), 0.0, 1.0)?;
+        return Some(out);
+    };
+    let (before, after): (Vec<_>, Vec<_>) = joins(sel, piece)
+        .into_iter()
+        .partition(|(a, _)| first != last && *a == sel.points[first]);
+    for (a, b) in before {
+        walk(&segment(a, b), 0.0, 1.0)?;
+    }
+    let cuts = match &sel.shapes[piece].curve {
+        PieceCurve::Kept { curve, .. } => smooth_spans(curve.as_ref(), t0, t1),
+        PieceCurve::Conic { curve, .. } => {
+            let mut cuts = vec![t0];
+            cuts.extend(curve.knots.iter().copied().filter(|&k| k > t0 && k < t1));
+            cuts.push(t1);
+            cuts.dedup();
+            cuts
+        }
+        _ => vec![t0, t1],
+    };
+    for w in cuts.windows(2) {
+        walk(&*at, w[0], w[1])?;
+    }
+    for (a, b) in after {
+        walk(&segment(a, b), 0.0, 1.0)?;
+    }
+    Some(out)
+}
+
+/// What the strips between a face's surface and the edges that stand off it
+/// add to its share of the volume about `c`: each ruled straight across from
+/// the point of the surface below the edge to the edge. The two faces at an
+/// edge meet at the edge itself, each strip part of the boundary, so without
+/// them the boundary stands open there and the volume depends on `c`. The
+/// face runs along its side of the strip with the face on its left, so the
+/// strip's normal is across × along. Taken as `h (n × dx)` at the edge it
+/// was right only to the first power of the height `h`: 0.1 mm³ off on a part
+/// whose edges stand 0.03 off its rounds. `None` where it cannot be read.
+fn strip_share(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<f64> {
+    // The two-point rule on [0, 1]: the integrand is of the second degree
+    // across the strip.
+    const ACROSS: [f64; 2] = [0.211_324_865_405_187_1, 0.788_675_134_594_812_9];
+    let mut share = 0.0;
+    for h in f.loops.iter().flatten() {
+        if !stands_off(sel, h.piece) {
+            continue;
+        }
+        let mut sum = 0.0;
+        for n in off_nodes(f, sel, h.piece, parts)? {
+            let ((p, d), (r, dr)) = (n.edge, n.foot);
+            let across = p - r;
+            for t in ACROSS {
+                let along = dr + (d - dr) * t;
+                sum += 0.5 * n.weight * (r + across * t - c).dot(&across.cross(&along));
+            }
+        }
+        share += if h.fwd { sum } else { -sum };
+    }
+    Some(share / 3.0)
+}
+
+/// A face's area and share of the volume about `c`, on its surface.
+fn surface_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
     if f.is_plane() {
         if let Some(m) = plane_measure(f, sel, c, CURVE_PARTS) {
             return m;
@@ -560,11 +744,17 @@ pub struct SewnMeasure {
 /// half the Gauss–Legendre parts (the error of the coarser rule, which
 /// bounds the finer one's on these smooth integrands); on a face measured
 /// by the chart's quadrature, the whole of each ([`QUADRATURE_RESOLVES`]):
-/// nothing finer is known of it.
+/// nothing finer is known of it. A face taken whole was measured on its
+/// operand by the integral that measures the written result: agreeing, the two
+/// say it was written as it was, not that the integral is right about it.
 fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) -> (f64, f64) {
+    if let Some(whole) = &f.whole {
+        return whole.share.bounds;
+    }
+    let strips = strip_share(f, sel, c, CURVE_PARTS / 2).unwrap_or(f64::NAN);
     if f.is_plane() {
         return match plane_measure(f, sel, c, CURVE_PARTS / 2) {
-            Some((a, v)) => ((a - measured.0).abs(), (v - measured.1).abs()),
+            Some((a, v)) => ((a - measured.0).abs(), (v + strips - measured.1).abs()),
             // Measured by its polygons: their error is not bounded here.
             None => (measured.0.abs(), measured.1.abs()),
         };
@@ -577,7 +767,7 @@ fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) 
         _ => None,
     };
     match (exact_measure(f, sel, c), coarse) {
-        (Some(_), Some((a, v))) => ((a - measured.0).abs(), (v - measured.1).abs()),
+        (Some(_), Some((a, v))) => ((a - measured.0).abs(), (v + strips - measured.1).abs()),
         _ => (measured.0.abs(), QUADRATURE_RESOLVES * measured.1.abs()),
     }
 }
@@ -717,6 +907,22 @@ fn cylinder_measure_at(
     for h in f.loops.iter().flatten() {
         let (first, last) = sel.pieces[h.piece];
         let along = if h.fwd { 1.0 } else { -1.0 };
+        if stands_off(sel, h.piece) {
+            for n in off_nodes(f, sel, h.piece, parts)? {
+                let (x, y, z) = local(n.foot.0);
+                let (dx, dy) = (n.foot.1.dot(&frame.x), n.foot.1.dot(&frame.y));
+                let weight = along * n.weight * (x * dy - y * dx) / (r * r);
+                i_area -= weight * z;
+                i_volume -= weight * z * g(y.atan2(x));
+            }
+            continue;
+        }
+        for (a, b) in joins(sel, h.piece) {
+            let at = |t: f64| Some((a + (b - a) * t, b - a));
+            let (da, dv) = along_cylinder(&at, 0.0, 1.0, 1)?;
+            i_area += along * da;
+            i_volume += along * dv;
+        }
         match &sel.shapes[h.piece].curve {
             PieceCurve::Line => {
                 // A ruling: both ends at one angle about the axis, to the
@@ -801,6 +1007,17 @@ fn cylinder_measure_at(
                     i_volume += along * v;
                 }
             }
+            PieceCurve::Kept { curve, t0, t1 } => {
+                let at = |t: f64| {
+                    let q = curve.evaluate(t).ok()?;
+                    Some((q.position, q.derivative1))
+                };
+                for w in smooth_spans(curve.as_ref(), *t0, *t1).windows(2) {
+                    let (a, v) = along_cylinder(&at, w[0], w[1], parts)?;
+                    i_area += along * a;
+                    i_volume += along * v;
+                }
+            }
         }
     }
     let (area, volume) = (s * r * i_area, r * i_volume / 3.0);
@@ -880,6 +1097,14 @@ fn piece_curve(
             *t0,
             *t1,
         )),
+        PieceCurve::Kept { curve, t0, t1 } => Some((
+            Box::new(move |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            }),
+            *t0,
+            *t1,
+        )),
     }
 }
 
@@ -944,29 +1169,45 @@ fn torus_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Op
         let mut first: Option<(f64, f64)> = None;
         let mut prev: Option<(f64, f64)> = None;
         for h in lp {
-            let (at, t0, t1) = piece_curve(sel, h.piece)?;
-            let (a, b) = if h.fwd { (t0, t1) } else { (t1, t0) };
-            let step = (b - a) / parts as f64;
-            for k in 0..parts {
-                let mid = a + step * (k as f64 + 0.5);
-                for &(node, w) in &nodes {
-                    let (p, d) = at(mid + 0.5 * step * node)?;
-                    let (u0, v0) = angles(p);
-                    let (u, v) = match prev {
-                        Some((pu, pv)) => (near(u0, pu), near(v0, pv)),
-                        None => (u0, v0),
-                    };
-                    first.get_or_insert((u, v));
-                    prev = Some((u, v));
-                    let rho = big + r * v.cos();
-                    if !(rho.abs() > 0.0) {
-                        return None;
-                    }
-                    let du = d.dot(&(frame.y * u.cos() - frame.x * u.sin())) / rho;
-                    let weight = w * 0.5 * step * du;
-                    i_area -= g_area(v) * weight;
-                    i_volume -= g_vol(u, v) * weight;
+            let mut walk: Vec<(Point3, Vector3, f64)> = Vec::new();
+            if stands_off(sel, h.piece) {
+                let along = if h.fwd { 1.0 } else { -1.0 };
+                walk.extend(
+                    off_nodes(f, sel, h.piece, parts)?
+                        .into_iter()
+                        .map(|n| (n.foot.0, n.foot.1, along * n.weight)),
+                );
+                if !h.fwd {
+                    walk.reverse();
                 }
+            } else {
+                let (at, t0, t1) = piece_curve(sel, h.piece)?;
+                let (a, b) = if h.fwd { (t0, t1) } else { (t1, t0) };
+                let step = (b - a) / parts as f64;
+                for k in 0..parts {
+                    let mid = a + step * (k as f64 + 0.5);
+                    for &(node, w) in &nodes {
+                        let (p, d) = at(mid + 0.5 * step * node)?;
+                        walk.push((p, d, w * 0.5 * step));
+                    }
+                }
+            }
+            for (p, d, w) in walk {
+                let (u0, v0) = angles(p);
+                let (u, v) = match prev {
+                    Some((pu, pv)) => (near(u0, pu), near(v0, pv)),
+                    None => (u0, v0),
+                };
+                first.get_or_insert((u, v));
+                prev = Some((u, v));
+                let rho = big + r * v.cos();
+                if !(rho.abs() > 0.0) {
+                    return None;
+                }
+                let du = d.dot(&(frame.y * u.cos() - frame.x * u.sin())) / rho;
+                let weight = w * du;
+                i_area -= g_area(v) * weight;
+                i_volume -= g_vol(u, v) * weight;
             }
         }
         // The lift must close: back at its first point on the same branch.
@@ -1066,8 +1307,44 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3, parts: usize) -> Option<Vect
             }
             sum
         }
+        PieceCurve::Kept { curve, t0, t1 } => {
+            let at = |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            let mut sum = Vector3::ZERO;
+            for w in smooth_spans(curve.as_ref(), *t0, *t1).windows(2) {
+                sum = sum + gauss(&at, w[0], w[1], parts)?;
+            }
+            sum
+        }
     };
-    let m = m * along;
+    let m = joins(sel, h.piece)
+        .into_iter()
+        .fold(m, |m, (a, b)| m + (a - o).cross(&(b - o)))
+        * along;
+    m.is_finite().then_some(m)
+}
+
+/// [`loop_moment`] on `f`'s own surface: where the piece stands off it, along
+/// the points of the surface below the piece. What lies between is the
+/// strip's ([`strip_share`]).
+fn surface_moment(
+    f: &KeptFace,
+    sel: &Selected,
+    h: &Half,
+    o: Point3,
+    parts: usize,
+) -> Option<Vector3> {
+    if !stands_off(sel, h.piece) {
+        return loop_moment(sel, h, o, parts);
+    }
+    let sum = off_nodes(f, sel, h.piece, parts)?
+        .iter()
+        .fold(Vector3::ZERO, |sum, n| {
+            sum + (n.foot.0 - o).cross(&n.foot.1) * n.weight
+        });
+    let m = if h.fwd { sum } else { -sum };
     m.is_finite().then_some(m)
 }
 
@@ -1097,7 +1374,7 @@ fn cone_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Opt
     let apex = frame.origin;
     let mut twice = Vector3::ZERO;
     for h in f.loops.iter().flatten() {
-        twice = twice + loop_moment(sel, h, apex, parts)?;
+        twice = twice + surface_moment(f, sel, h, apex, parts)?;
     }
     let v = twice * 0.5;
     let side = if f.reversed { 1.0 } else { -1.0 };
@@ -1141,8 +1418,8 @@ fn sphere_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> O
     let mut twice = Vector3::ZERO;
     let mut turns = 0.0;
     for h in f.loops.iter().flatten() {
-        twice = twice + loop_moment(sel, h, o, parts)?;
-        turns += loop_cap_angle(sel, h, o, r, n, e1, e2, parts)?;
+        twice = twice + surface_moment(f, sel, h, o, parts)?;
+        turns += loop_cap_angle(f, sel, h, o, r, n, e1, e2, parts)?;
     }
     let whole = 4.0 * std::f64::consts::PI * r * r;
     let area = sigma * r * r * turns + if f.unbounded { whole } else { 0.0 };
@@ -1156,6 +1433,7 @@ fn sphere_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> O
 /// through the antipode of `n`.
 #[allow(clippy::too_many_arguments)]
 fn loop_cap_angle(
+    f: &KeptFace,
     sel: &Selected,
     h: &Half,
     o: Point3,
@@ -1173,6 +1451,13 @@ fn loop_cap_angle(
         let den = 1.0 + w.dot(&n);
         (den > 1e-12).then(|| (w.dot(&e1) * dw.dot(&e2) - w.dot(&e2) * dw.dot(&e1)) / den)
     };
+    if stands_off(sel, h.piece) {
+        let mut sum = 0.0;
+        for node in off_nodes(f, sel, h.piece, parts)? {
+            sum += form(node.foot.0, node.foot.1)? * node.weight;
+        }
+        return sum.is_finite().then_some(sum * along);
+    }
     let gauss = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
         let step = (t1 - t0) / parts as f64;
         let mut sum = 0.0;
@@ -1241,7 +1526,23 @@ fn loop_cap_angle(
             };
             gauss(&at, *t0, *t1)?
         }
+        PieceCurve::Kept { curve, t0, t1 } => {
+            let at = |t: f64| {
+                let q = curve.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            let mut sum = 0.0;
+            for w in smooth_spans(curve.as_ref(), *t0, *t1).windows(2) {
+                sum += gauss(&at, w[0], w[1])?;
+            }
+            sum
+        }
     };
+    let mut v = v;
+    for (a, b) in joins(sel, h.piece) {
+        let at = |t: f64| Some((a + (b - a) * t, b - a));
+        v += gauss(&at, 0.0, 1.0)?;
+    }
     let v = v * along;
     v.is_finite().then_some(v)
 }
@@ -1373,6 +1674,9 @@ fn sphere_hint(f: &KeptFace, sel: &Selected) -> Point3 {
 
 /// Where `p` lies relative to a kept face.
 fn locate(f: &KeptFace, sel: &Selected, p: Point3) -> Where {
+    if f.whole.is_some() {
+        return Where::Boundary;
+    }
     if f.is_plane() {
         if f.normal.dot(&(p - f.origin)).abs() > tol::LINEAR {
             return Where::Outside;
@@ -1436,6 +1740,9 @@ fn locate(f: &KeptFace, sel: &Selected, p: Point3) -> Where {
 }
 
 fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
+    if let Some(whole) = &f.whole {
+        return whole.bbox;
+    }
     let mut lo = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = -lo;
     for h in f.loops.iter().flatten() {
@@ -1491,6 +1798,9 @@ fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
 
 /// A kept face as a ray meets it.
 fn ray_surface(f: &KeptFace) -> RaySurface {
+    if f.whole.is_some() {
+        return RaySurface::Whole;
+    }
     match f.surface {
         AnalyticSurface::Cylinder { frame, radius } => RaySurface::Cylinder {
             o: frame.origin,
@@ -1553,6 +1863,8 @@ fn drop_straight_vertices(faces: &mut [KeptFace], sel: &mut Selected) {
                     let v = h1.to;
                     if corners.get(&v) == Some(&2)
                         && h1.piece != h2.piece
+                        && !sel.shapes[h1.piece].is_kept()
+                        && !sel.shapes[h2.piece].is_kept()
                         && sel.shapes[h1.piece].straight
                         && sel.shapes[h2.piece].straight
                         && all.get(&h1.piece).map_or(0, Vec::len) == 2
@@ -1572,8 +1884,11 @@ fn drop_straight_vertices(faces: &mut [KeptFace], sel: &mut Selected) {
         let (h1, h2) = (l[ti], l[(ti + 1) % l.len()]);
         let piece = sel.pieces.len();
         sel.pieces.push((h1.from, h2.to));
-        sel.shapes
-            .push(PieceShape::line(sel.points[h1.from], sel.points[h2.to]));
+        let tol = sel.shapes[h1.piece].tol.max(sel.shapes[h2.piece].tol);
+        sel.shapes.push(PieceShape {
+            tol,
+            ..PieceShape::line(sel.points[h1.from], sel.points[h2.to])
+        });
         // Every corner at the vertex: this one, and the other face's, which
         // runs the two pieces the other way (on a seam, the same face's
         // other side of it).
@@ -1603,6 +1918,33 @@ fn drop_straight_vertices(faces: &mut [KeptFace], sel: &mut Selected) {
             }
         }
     }
+}
+
+/// Where piece `piece`'s curve ends off its vertices, the straight joins that
+/// close it up: from its first vertex to its start, and from its end to its
+/// last vertex. A segment is drawn between its vertices and has none.
+fn joins(sel: &Selected, piece: usize) -> Vec<(Point3, Point3)> {
+    let (first, last) = sel.pieces[piece];
+    let Some((at, t0, t1)) = piece_curve(sel, piece) else {
+        return Vec::new();
+    };
+    let (Some((start, _)), Some((end, _))) = (at(t0), at(t1)) else {
+        return Vec::new();
+    };
+    // Round a closed piece the way out to its vertex is the way back.
+    let (from, to) = if first == last {
+        (end, start)
+    } else {
+        (sel.points[first], sel.points[last])
+    };
+    let ends = if first == last {
+        vec![(from, to)]
+    } else {
+        vec![(from, start), (end, to)]
+    };
+    ends.into_iter()
+        .filter(|(a, b)| a.distance(b) > tol::LINEAR)
+        .collect()
 }
 
 /// The kept faces joined into bodies and voids, each with its own copies of
@@ -1705,6 +2047,7 @@ pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure, Vec<Vec<Part>
                         .iter()
                         .filter(|&&f| {
                             !faces[f].is_plane()
+                                && faces[f].whole.is_none()
                                 && exact_measure(&faces[f], &sel, centres[sheet_of[f]]).is_none()
                         })
                         .map(|&f| QUADRATURE_RESOLVES * measures[f].1.abs())
@@ -1713,7 +2056,7 @@ pub(crate) fn sew(mut sel: Selected) -> Result<(Sewn, SewnMeasure, Vec<Vec<Part>
                 });
             return Err(if unresolved {
                 GeneralBooleanError::UnsupportedContact(
-                    "a result whose volume is below what its curved faces' measure resolves",
+                    "a result whose volume is below what its curved faces' measure resolves".into(),
                 )
             } else {
                 GeneralBooleanError::EmptyResult
@@ -1865,6 +2208,7 @@ fn copies(
                 a: vertex_at.get(&(a, c)).copied().unwrap_or(usize::MAX),
                 b: vertex_at.get(&(b, c)).copied().unwrap_or(usize::MAX),
                 curve: sel.shapes[piece].curve.clone(),
+                tol: sel.shapes[piece].tol,
             }
         })
         .collect();
@@ -1872,7 +2216,12 @@ fn copies(
         .iter()
         .enumerate()
         .map(|(fi, f)| SewnFace {
-            surface: if f.is_plane() {
+            surface: if f.whole.is_some() {
+                FaceSurface::Whole {
+                    from: f.from.1,
+                    flipped: f.flipped,
+                }
+            } else if f.is_plane() {
                 FaceSurface::Plane {
                     origin: f.origin,
                     normal: f.normal,
@@ -1897,7 +2246,7 @@ fn copies(
                         .collect()
                 })
                 .collect(),
-            inside: (!f.is_plane()).then(|| sphere_hint(f, sel)),
+            inside: (!f.is_plane() && f.whole.is_none()).then(|| sphere_hint(f, sel)),
         })
         .collect();
     Sewn {

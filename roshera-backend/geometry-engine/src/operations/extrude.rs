@@ -128,7 +128,8 @@ fn build_extrusion_loop_topology(
             new_curve_id,
             edge.orientation,
             edge.param_range,
-        );
+        )
+        .as_loose_as(&edge);
         top_edges.push(model.edges.add(new_edge));
     }
 

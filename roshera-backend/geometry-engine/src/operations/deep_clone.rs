@@ -153,7 +153,8 @@ pub fn clone_edges(
             new_curve,
             edge.orientation,
             edge.param_range,
-        );
+        )
+        .as_loose_as(&edge);
 
         let new_id = model.edges.add(new_edge);
         context.edge_map.insert(edge_id, new_id);
