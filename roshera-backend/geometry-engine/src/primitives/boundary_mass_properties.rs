@@ -193,6 +193,12 @@ pub struct BoundaryMassProperties {
     /// The area of the faces that are not planes: the faces a mesh only
     /// approximates (a plane meshes exactly).
     pub curved_area: f64,
+    /// Bounds on what measuring this very boundary got wrong of its area and
+    /// volume. The provenance adds how far the boundary itself may be off,
+    /// where its edges stand off its faces; another measure of the same
+    /// boundary has that in common with this one, and may differ by no more
+    /// than this and its own errors.
+    pub own_errors: (f64, f64),
 }
 
 // ── Gauss–Kronrod (7, 15), QUADPACK `qk15` ──────────────────────────────────
@@ -379,7 +385,9 @@ impl Param {
         }
     }
 
-    /// The parameters of a point ON the surface (closed form, no clamping).
+    /// The parameters of a point ON the surface (closed form, no clamping),
+    /// and of one off it by an edge's tolerance, those of the point of the
+    /// surface nearest it: every reader of the boundary ends the face there.
     #[inline]
     fn invert(&self, p: &Point3) -> (f64, f64) {
         match *self {
@@ -394,9 +402,13 @@ impl Param {
                 let d = *p - o;
                 (d.dot(&y).atan2(d.dot(&x)), d.dot(&a))
             }
-            Param::Cone { apex, x, y, a, .. } => {
+            Param::Cone { apex, x, y, a, tan } => {
                 let d = *p - apex;
-                (d.dot(&y).atan2(d.dot(&x)), d.dot(&a))
+                let (lx, ly) = (d.dot(&x), d.dot(&y));
+                // Along the ruling beside it. Read level with the point, a
+                // face's end moved by the gap times `tan` more.
+                let v = (d.dot(&a) + lx.hypot(ly) * tan) / (1.0 + tan * tan);
+                (ly.atan2(lx), v)
             }
             Param::Sphere { c, x, y, z, .. } => {
                 let d = *p - c;
@@ -440,6 +452,7 @@ impl Param {
                 let h = rho - big;
                 (h * dz - lz * drho) / (h * h + lz * lz)
             }
+            Param::Cone { tan, .. } => (dz + drho * tan) / (1.0 + tan * tan),
             _ => dz,
         };
         (at, (du, dv))
@@ -653,11 +666,21 @@ struct FaceOut {
 struct Gaps {
     area: f64,
     volume: f64,
+    /// The part of `area` left by edges within [`NEAR`] of their face.
+    near: f64,
 }
+
+/// How near its face an edge may stand and still be measured along itself by
+/// the sewing of a boolean's result, which follows the face below it only
+/// past this.
+const NEAR: f64 = 1e-7;
 
 impl Gaps {
     fn add(&mut self, off: f64, length: f64) {
         self.area += off * length;
+        if off <= NEAR {
+            self.near += off * length;
+        }
         self.volume += PI * off * off * length;
     }
 }
@@ -743,7 +766,9 @@ pub fn integrate_solid_exact_boundary(
     let mut gaps = Gaps::default();
     let mut curved_area = 0.0_f64;
     for prep in &mut preps {
-        gaps.area += prep.drop_short_joins(SAME_SURFACE_REL_TOL * check_size) * size;
+        let dropped = prep.drop_short_joins(SAME_SURFACE_REL_TOL * check_size) * size;
+        gaps.area += dropped;
+        gaps.near += dropped;
     }
     // Which side of its loops a trimmed sphere's face lies on, where the
     // kernel has not recorded it, is read from the faces beside it: those
@@ -780,6 +805,7 @@ pub fn integrate_solid_exact_boundary(
             deviation = deviation.max(out.deviation);
             gaps.area += out.gaps.area;
             gaps.volume += out.gaps.volume;
+            gaps.near += out.gaps.near;
             total[C_AREA] += out.vals[C_AREA];
             for i in C_VOL..C_DU {
                 total[i] += out.vals[i];
@@ -853,6 +879,10 @@ pub fn integrate_solid_exact_boundary(
     let rounding =
         ROUNDING_ULPS * f64::EPSILON * (p0.magnitude() + check_size) * total[C_AREA].abs();
     let loose = gaps.volume + open * size + rounding;
+    let own_errors = (
+        total_err[C_AREA] + gaps.near,
+        total_err[C_VOL] + open * size + rounding,
+    );
     let e_area = total_err[C_AREA] + gaps.area;
     let e_vol = total_err[C_VOL] + loose;
     let e_m1 = total_err[2..5].iter().fold(0.0_f64, |a, &b| a.max(b)) + loose * size;
@@ -893,6 +923,7 @@ pub fn integrate_solid_exact_boundary(
         max_curve_deviation: deviation,
         faces: preps.len(),
         curved_area,
+        own_errors,
     })
 }
 
@@ -906,7 +937,8 @@ pub(crate) struct FaceShare {
     volume: f64,
     /// `∬ n dA`.
     flux: Vector3,
-    /// Bounds on the errors of `area` and `volume`.
+    /// Bounds on the errors of `area` and `volume` as measures of this very
+    /// boundary (see [`BoundaryMassProperties::own_errors`]).
     pub bounds: (f64, f64),
     /// Whether the face lies on the left of each of its loops, outer first,
     /// seen from outside the solid, as the model keeps them.
@@ -965,10 +997,7 @@ pub(crate) fn measure_face(
         area: out.vals[C_AREA],
         volume: out.vals[C_VOL],
         flux: Vector3::new(out.vals[C_FLUX], out.vals[C_FLUX + 1], out.vals[C_FLUX + 2]),
-        bounds: (
-            out.err[C_AREA] + out.gaps.area + dropped,
-            out.err[C_VOL] + out.gaps.volume,
-        ),
+        bounds: (out.err[C_AREA] + out.gaps.near + dropped, out.err[C_VOL]),
         left: sides.into_iter().map(|s| s >= 0.0).collect(),
     })
 }

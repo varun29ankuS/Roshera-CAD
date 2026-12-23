@@ -1287,7 +1287,10 @@ impl<'m> Work<'m> {
         let mut beside: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (i, f) in self.faces.iter().enumerate() {
             for (e, _) in f.loops.iter().flatten() {
-                if self.edges[f.side].get(e).is_some_and(|e| e.tol > tol::BAND) {
+                if self.edges[f.side]
+                    .get(e)
+                    .is_some_and(|e| e.tol > tol::LINEAR)
+                {
                     beside.entry(*e).or_default().push(i);
                 }
             }

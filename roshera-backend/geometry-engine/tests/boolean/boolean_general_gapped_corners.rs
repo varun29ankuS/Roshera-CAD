@@ -364,11 +364,11 @@ fn turned(m: &mut BRepModel, wall: ProfileEdge, rim: f64, top: f64) -> SolidId {
 }
 
 /// The rim of a turned body drawn wider than its wall, as far as a real file
-/// lets it be: sawn through, both halves measure as half the body, and the
+/// lets it be, and by a hair: sawn through, both halves measure as half the body, and the
 /// two measures of each agree, whatever the wall is.
 fn halve(name: &str, wall: &ProfileEdge, rim: f64, top: f64) {
     let mut failed = Vec::new();
-    for wider in [0.02, -0.02] {
+    for wider in [0.02, -0.02, 8e-7] {
         for op in [BooleanOp::Difference, BooleanOp::Intersection] {
             let mut m = BRepModel::new();
             let s = turned(&mut m, wall.clone(), rim, top);
@@ -402,7 +402,7 @@ fn halve(name: &str, wall: &ProfileEdge, rim: f64, top: f64) {
                 e.curve_id = curve;
                 e.param_range.start = 0.0;
                 e.param_range.end = 1.0;
-                e.set_tolerance(0.0201);
+                e.set_tolerance(1.005 * f64::abs(wider));
             }
             let want = 0.5 * volume(&m, s);
             let half = block(&mut m, [0.0, -30.0, -30.0], [30.0, 30.0, 30.0]);

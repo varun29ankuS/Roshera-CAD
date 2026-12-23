@@ -4694,6 +4694,40 @@ impl GeneralNurbsSurface {
     }
 }
 
+/// [`Surface::partials_at`] of a surface held as the spline `nurbs`.
+pub(crate) fn spline_partials(
+    nurbs: &crate::math::nurbs::NurbsSurface,
+    u: f64,
+    v: f64,
+) -> MathResult<(Point3, Vector3, Vector3)> {
+    let e = nurbs.evaluate_derivatives(u, v, 1, 1);
+    match (e.du, e.dv) {
+        (Some(du), Some(dv)) => Ok((e.point, du, dv)),
+        _ => Err(MathError::InvalidParameter(
+            "a spline surface gave no derivative".to_string(),
+        )),
+    }
+}
+
+/// [`Surface::breakpoints`] of a surface held as the spline `nurbs`: its
+/// distinct knots inside the bounds.
+pub(crate) fn spline_breakpoints(nurbs: &crate::math::nurbs::NurbsSurface) -> (Vec<f64>, Vec<f64>) {
+    let ((u0, u1), (v0, v1)) = nurbs.parameter_bounds();
+    let inside = |knots: &[f64], lo: f64, hi: f64| {
+        let mut out: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|&k| k > lo && k < hi)
+            .collect();
+        out.dedup();
+        out
+    };
+    (
+        inside(nurbs.knots_u.values(), u0, u1),
+        inside(nurbs.knots_v.values(), v0, v1),
+    )
+}
+
 impl Surface for GeneralNurbsSurface {
     fn surface_type(&self) -> SurfaceType {
         SurfaceType::NURBS
@@ -4791,30 +4825,11 @@ impl Surface for GeneralNurbsSurface {
     }
 
     fn partials_at(&self, u: f64, v: f64) -> MathResult<(Point3, Vector3, Vector3)> {
-        let e = self.nurbs.evaluate_derivatives(u, v, 1, 1);
-        match (e.du, e.dv) {
-            (Some(du), Some(dv)) => Ok((e.point, du, dv)),
-            _ => Err(MathError::InvalidParameter(
-                "a spline surface gave no derivative".to_string(),
-            )),
-        }
+        spline_partials(&self.nurbs, u, v)
     }
 
     fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
-        let ((u0, u1), (v0, v1)) = self.parameter_bounds();
-        let inside = |knots: &[f64], lo: f64, hi: f64| {
-            let mut out: Vec<f64> = knots
-                .iter()
-                .copied()
-                .filter(|&k| k > lo && k < hi)
-                .collect();
-            out.dedup();
-            out
-        };
-        (
-            inside(self.nurbs.knots_u.values(), u0, u1),
-            inside(self.nurbs.knots_v.values(), v0, v1),
-        )
+        spline_breakpoints(&self.nurbs)
     }
 
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {

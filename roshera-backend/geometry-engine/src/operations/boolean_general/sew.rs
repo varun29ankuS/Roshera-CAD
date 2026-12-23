@@ -552,9 +552,11 @@ fn face_measure(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64) {
     (area, share + strips)
 }
 
-/// Whether piece `piece` may stand off the faces it bounds, past the band.
+/// Whether piece `piece` may stand off the faces it bounds, by more than two
+/// points that are one: half a millionth of a millimetre along a part's long
+/// edges is already more than the two exact measures may differ by.
 fn stands_off(sel: &Selected, piece: usize) -> bool {
-    sel.shapes[piece].tol > tol::BAND
+    sel.shapes[piece].tol > tol::LINEAR
 }
 
 /// The point of `surface` nearest `p`, and how fast it moves where `p` moves
@@ -614,6 +616,25 @@ struct OffNode {
     /// The point of the face below it, and its rate.
     foot: (Point3, Vector3),
     weight: f64,
+}
+
+impl OffNode {
+    /// What the strip ruled from the face to the edge here adds to three
+    /// times the volume about `c`.
+    fn strip(&self, c: Point3) -> f64 {
+        // The two-point rule on [0, 1]: the integrand is of the second degree
+        // across the strip.
+        const ACROSS: [f64; 2] = [0.211_324_865_405_187_1, 0.788_675_134_594_812_9];
+        let ((p, d), (r, dr)) = (self.edge, self.foot);
+        let across = p - r;
+        ACROSS
+            .iter()
+            .map(|&t| {
+                let along = dr + (d - dr) * t;
+                0.5 * self.weight * (r + across * t - c).dot(&across.cross(&along))
+            })
+            .sum()
+    }
 }
 
 /// Gauss–Legendre nodes along piece `piece`, from its first vertex to its
@@ -681,9 +702,6 @@ fn off_nodes(f: &KeptFace, sel: &Selected, piece: usize, parts: usize) -> Option
 /// was right only to the first power of the height `h`: 0.1 mm³ off on a part
 /// whose edges stand 0.03 off its rounds. `None` where it cannot be read.
 fn strip_share(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<f64> {
-    // The two-point rule on [0, 1]: the integrand is of the second degree
-    // across the strip.
-    const ACROSS: [f64; 2] = [0.211_324_865_405_187_1, 0.788_675_134_594_812_9];
     let mut share = 0.0;
     for h in f.loops.iter().flatten() {
         if !stands_off(sel, h.piece) {
@@ -691,12 +709,7 @@ fn strip_share(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Option<
         }
         let mut sum = 0.0;
         for n in off_nodes(f, sel, h.piece, parts)? {
-            let ((p, d), (r, dr)) = (n.edge, n.foot);
-            let across = p - r;
-            for t in ACROSS {
-                let along = dr + (d - dr) * t;
-                sum += 0.5 * n.weight * (r + across * t - c).dot(&across.cross(&along));
-            }
+            sum += n.strip(c);
         }
         share += if h.fwd { sum } else { -sum };
     }
@@ -2268,6 +2281,42 @@ mod tests {
     use crate::primitives::solid::SolidId;
     use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
     use std::f64::consts::PI;
+
+    /// The strip between a rim and a wider or narrower edge about it is a
+    /// flat ring: its area times its height above `c`, whatever the width.
+    /// Its rulings run longer the farther out, which no cut through a part
+    /// shows: there it is of the second power of the width.
+    #[test]
+    fn a_strip_beside_a_rim_is_a_ring() {
+        const NODES: usize = 8;
+        let (r, z) = (10.0, 7.0);
+        for wide in [3.0, -3.0, 0.02] {
+            let at = |radius: f64, turn: f64| {
+                (
+                    Point3::new(radius * turn.cos(), radius * turn.sin(), z),
+                    Vector3::new(-radius * turn.sin(), radius * turn.cos(), 0.0),
+                )
+            };
+            let c = Point3::new(1.0, -2.0, 3.0);
+            let got: f64 = (0..NODES)
+                .map(|i| {
+                    let turn = 2.0 * PI * i as f64 / NODES as f64;
+                    let node = OffNode {
+                        edge: at(r + wide, turn),
+                        foot: at(r, turn),
+                        weight: 2.0 * PI / NODES as f64,
+                    };
+                    node.strip(c)
+                })
+                .sum();
+            let ring = PI * ((r + wide) * (r + wide) - r * r);
+            let want = ring * (z - c.z);
+            assert!(
+                (got - want).abs() <= 1e-12 * want.abs(),
+                "{wide}: {got}, want {want}"
+            );
+        }
+    }
 
     fn rod(
         m: &mut BRepModel,

@@ -38,7 +38,7 @@ use super::tol;
 use crate::math::Point3;
 use crate::operations::BooleanOp;
 use crate::primitives::boundary_mass_properties::integrate_solid_exact_boundary;
-use crate::primitives::solid::{Exactness, MassPropertiesMethod, SolidId};
+use crate::primitives::solid::{MassPropertiesMethod, SolidId};
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::validation::{validate_solid_scoped, ValidationLevel};
 use crate::queries::point::{inside_by_pseudonormal, BoundaryIndex};
@@ -334,19 +334,13 @@ fn measured(
             "the exact boundary integral did not label its result exact".into(),
         ));
     }
-    let own = |e: &Exactness, value: f64| match *e {
-        Exactness::Exact => 0.0,
-        Exactness::Approximate {
-            rel_error_bound, ..
-        } => rel_error_bound * value.abs(),
-        Exactness::Unavailable => f64::INFINITY,
-    };
-    let volume_allowed = AGREE * measure.share_scale.max(props.volume.abs())
-        + measure.volume_bound
-        + own(&props.provenance.volume, props.volume);
-    let area_allowed = AGREE * measure.area.abs().max(props.surface_area.abs())
-        + measure.area_bound
-        + own(&props.provenance.surface_area, props.surface_area);
+    // Both measures are of one boundary: how far its edges may be off is in
+    // both alike, and excuses no difference between them.
+    let (area_own, volume_own) = exact.own_errors;
+    let volume_allowed =
+        AGREE * measure.share_scale.max(props.volume.abs()) + measure.volume_bound + volume_own;
+    let area_allowed =
+        AGREE * measure.area.abs().max(props.surface_area.abs()) + measure.area_bound + area_own;
     let volume_gap = (props.volume - measure.volume).abs();
     let area_gap = (props.surface_area - measure.area).abs();
     if !(volume_gap <= volume_allowed && area_gap <= area_allowed) {

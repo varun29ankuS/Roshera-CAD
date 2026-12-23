@@ -12,7 +12,10 @@ use crate::math::bspline::KnotVector;
 use crate::math::nurbs::NurbsSurface;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
 use crate::primitives::curve::Curve;
-use crate::primitives::surface::{Surface, SurfaceIntersectionResult, SurfacePoint, SurfaceType};
+use crate::primitives::surface::{
+    spline_breakpoints, spline_partials, Surface, SurfaceIntersectionResult, SurfacePoint,
+    SurfaceType,
+};
 use std::any::Any;
 
 /// Newton-Raphson closest point search on any surface with evaluate_full
@@ -1591,6 +1594,14 @@ impl Surface for VariableRadiusFillet {
         })
     }
 
+    fn partials_at(&self, u: f64, v: f64) -> MathResult<(Point3, Vector3, Vector3)> {
+        spline_partials(&self.nurbs, u, v)
+    }
+
+    fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
+        spline_breakpoints(&self.nurbs)
+    }
+
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
         self.nurbs.parameter_bounds()
     }
@@ -2033,6 +2044,49 @@ mod kpart_tests {
                     fillet_r,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod variable_radius_joins {
+    use super::*;
+    use crate::primitives::curve::Line;
+
+    /// The integrator of a solid's exact mass splits its rules where a
+    /// surface says one smooth piece ends. This one said nothing of its
+    /// joins, and one fillet on a cube took over a minute to measure.
+    #[test]
+    fn a_variable_fillet_says_where_its_pieces_join() {
+        let line = |y: f64, z: f64, y1: f64, z1: f64| -> Box<dyn Curve> {
+            Box::new(Line::new(Point3::new(0.0, y, z), Point3::new(10.0, y1, z1)))
+        };
+        let fillet = VariableRadiusFillet::new(
+            line(1.0, 1.0, 2.0, 2.0),
+            1.0,
+            2.0,
+            line(0.0, 1.0, 0.0, 2.0),
+            line(1.0, 0.0, 2.0, 0.0),
+        )
+        .expect("a fillet from 1 mm to 2 mm");
+
+        // 20 rows of degree 3 and 5 of degree 2: 17 pieces by 3, one apart.
+        let (u, v) = fillet.breakpoints();
+        assert_eq!(fillet.parameter_bounds(), ((0.0, 17.0), (0.0, 3.0)));
+        let whole = |n: usize| (1..n).map(|i| i as f64).collect::<Vec<f64>>();
+        for (got, want) in [(u, whole(17)), (v, whole(3))] {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-12, "{got:?}");
+            }
+        }
+
+        for (u, v) in [(0.0, 0.0), (5.3, 1.2), (13.1, 2.7), (17.0, 3.0)] {
+            let whole = fillet.evaluate_full(u, v).expect("on the surface");
+            let (p, du, dv) = fillet.partials_at(u, v).expect("on the surface");
+            assert!(p.distance(&whole.position) < 1e-12);
+            assert!((du - whole.du).magnitude() < 1e-12 * whole.du.magnitude());
+            assert!((dv - whole.dv).magnitude() < 1e-12 * whole.dv.magnitude());
         }
     }
 }
