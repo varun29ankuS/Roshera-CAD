@@ -446,20 +446,32 @@ impl TorusPrimitive {
         let height = params.minor_radius * sin_v;
 
         let center = params.center + params.axis * height;
-        // Circle::new / Arc::new derive their own in-plane reference direction
-        // from the supplied axis, so we don't need to materialise a separate
-        // ref_dir here — the major circle is fully determined by
-        // (center, axis, radius).
+        // `u` is measured from the torus's own reference direction. A circle
+        // left to choose its own zero from the axis starts elsewhere, and its
+        // edge then runs from a point that is not its vertex.
+        let ref_dir = params.axis.perpendicular();
 
         if (u_end - u_start - consts::TWO_PI).abs() < consts::EPSILON {
             Box::new(
-                Circle::new(center, params.axis, radius)
-                    .expect("Circle inputs derived from validated TorusParameters"),
+                Circle::new_starting_at(
+                    center,
+                    params.axis,
+                    radius,
+                    Self::evaluate_point(params, u_start, v),
+                )
+                .expect("Circle inputs derived from validated TorusParameters"),
             )
         } else {
             Box::new(
-                Arc::new(center, params.axis, radius, u_start, u_end - u_start)
-                    .expect("Arc inputs derived from validated TorusParameters"),
+                Arc::with_x_axis(
+                    center,
+                    params.axis,
+                    ref_dir,
+                    radius,
+                    u_start,
+                    u_end - u_start,
+                )
+                .expect("Arc inputs derived from validated TorusParameters"),
             )
         }
     }
@@ -504,14 +516,20 @@ impl TorusPrimitive {
 
         if (v_end - v_start - consts::TWO_PI).abs() < consts::EPSILON {
             Box::new(
-                Circle::new(center, minor_axis, params.minor_radius)
-                    .expect("Circle inputs derived from validated TorusParameters"),
+                Circle::new_starting_at(
+                    center,
+                    minor_axis,
+                    params.minor_radius,
+                    Self::evaluate_point(params, u, v_start),
+                )
+                .expect("Circle inputs derived from validated TorusParameters"),
             )
         } else {
             Box::new(
-                Arc::new(
+                Arc::with_x_axis(
                     center,
                     minor_axis,
+                    radial_dir,
                     params.minor_radius,
                     v_start,
                     v_end - v_start,

@@ -80,31 +80,38 @@
 //! the tessellator also builds the face from), or finds one on the side of a
 //! shared edge where the face beside it is not, and puts the top pole THERE.
 //! The face then holds the top pole by construction; no boundary point may
-//! come near either pole. A face with loops but no such point is refused. Where one of its loops winds round the poles, the face holds the
-//! top pole only, and its inner integral starts THERE instead (`v_ref = π`,
-//! no closing line): the same integral, without the whole sphere's terms a
-//! small cap would otherwise be the difference of.
+//! come near either pole. A face with loops but no such point is refused.
+//! Where one of its loops winds round the poles, the face holds the top pole
+//! only, and its inner integral starts THERE instead (`v_ref = π`, no closing
+//! line): the same integral, without the whole sphere's terms a small cap
+//! would otherwise be the difference of.
 //!
 //! Every decision is checked: per-loop windings must be whole numbers, a
 //! curve's derivative must reproduce the change of its own sampled `(u, v)`,
 //! the boundary must lie on both this closed form and the kernel's surface,
 //! every face area must come out positive (and a sphere face no larger than
-//! the sphere), and the caller refuses the result unless it agrees with the
+//! the sphere), the two faces an edge parts must lie one on each side of it,
+//! the outward normals must add up to nothing over the whole boundary, and
+//! the caller refuses the result unless it agrees with the
 //! independent mesh estimate.
 //!
 //! # Scope
 //!
 //! Planes, cylinders, cones and spheres, trimmed or not; and a torus,
 //! whole or trimmed by loops that each bound a disc on it (see
-//! `FacePrep::integrate_torus`). Every other surface type, and a torus face
-//! with a loop that winds round the torus, REFUSE the whole solid with a typed
-//! [`BoundaryRefusal`]: the caller keeps the honest mesh estimate.
+//! `FacePrep::integrate_torus`). Turned, ruled and spline surfaces have no
+//! closed form to read `(u, v)` from and are measured in [`free`]. Every other
+//! surface type, and a torus face with a loop that winds round the torus,
+//! REFUSE the whole solid with a typed [`BoundaryRefusal`]: the caller keeps
+//! the honest mesh estimate.
 //!
 //! Every shell's faces are integrated as they are oriented. A void (inner
 //! shell) has faces that point INTO its cavity, so its volume terms come out
 //! negative by themselves; a peer shell is material like the outer one. This
 //! is the convention the tessellator and the mesh pass use; negating an inner
 //! shell on top of it added every void instead of removing it.
+
+mod free;
 
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
@@ -244,6 +251,10 @@ const ROUNDING_ULPS: f64 = 8.0;
 /// Adaptive bisection caps. Hitting either refuses the solid.
 const MAX_DEPTH: u32 = 40;
 const MAX_INTERVALS: usize = 20_000;
+/// Halvings after which a panel is taken to stand at a kink, and the part of
+/// an edge's allowance one may then cost ([`adaptive`]).
+const KINK_DEPTH: u32 = 16;
+const KINK_SHARE: f64 = 0.01;
 /// Every edge starts as this many equal pieces before adapting.
 const INITIAL_PIECES: usize = 4;
 /// Samples per edge for the winding / parameter-change pre-pass.
@@ -716,6 +727,11 @@ pub fn integrate_solid_exact_boundary(
     // kernel has not recorded it, is read from the faces beside it: those
     // are integrated first.
     let mut along: HashMap<u32, f64> = HashMap::new();
+    // How many faces lie on the left of an edge less those on its right, and
+    // how many there are: the two an edge parts lie one on each side. A small
+    // face measured as the rest of its surface barely shows in the closure
+    // check, and does here.
+    let mut beside: HashMap<u32, (f64, usize)> = HashMap::new();
     let mut waiting: Vec<usize> = (0..preps.len()).collect();
     while !waiting.is_empty() {
         let mut later = Vec::new();
@@ -741,7 +757,11 @@ pub fn integrate_solid_exact_boundary(
             }
             for (seg, sense) in prep.segments.iter().zip(&out.senses) {
                 if matches!(seg.curve, Along::Edge(_)) && *sense != 0.0 {
-                    along.insert(seg.edge_id, sense * (seg.s1 - seg.s0).signum());
+                    let side = sense * (seg.s1 - seg.s0).signum();
+                    along.insert(seg.edge_id, side);
+                    let sides = beside.entry(seg.edge_id).or_default();
+                    sides.0 += side;
+                    sides.1 += 1;
                 }
             }
         }
@@ -751,6 +771,14 @@ pub fn integrate_solid_exact_boundary(
             ));
         }
         waiting = later;
+    }
+    if beside
+        .values()
+        .any(|(sides, uses)| uses % 2 == 0 && sides.abs() > 0.5)
+    {
+        return Err(BoundaryRefusal::InconsistentDomain(
+            "two faces lie on the same side of the edge between them",
+        ));
     }
     let open = total[C_FLUX..C_FLUX + 3]
         .iter()
@@ -949,6 +977,24 @@ impl<'a> FacePrep<'a> {
             return false;
         };
         let out = self.face.orientation.sign();
+        // The samples stand off the curve between them, and the edge off the
+        // sphere: so much nearer is as near. No more than that, or a step
+        // right across a small face passes for one that stays on its side.
+        let slack = self
+            .segments
+            .iter()
+            .flat_map(|seg| {
+                let sag = seg
+                    .samples
+                    .windows(3)
+                    .map(|w| 0.5 * (w[0] + (w[2] - w[0]) * 0.5).distance(&w[1]));
+                let off = seg
+                    .samples
+                    .iter()
+                    .map(|p| 2.0 * (p.distance(&s.center) - s.radius).abs());
+                sag.chain(off)
+            })
+            .fold(4.0 * f64::EPSILON * s.radius, f64::max);
         let mut best: Option<(f64, Point3)> = None;
         for seg in &self.segments {
             let (Along::Edge(curve), Some(other)) = (&seg.curve, along.get(&seg.edge_id)) else {
@@ -972,10 +1018,8 @@ impl<'a> FacePrep<'a> {
                 let mut turn = 0.5 * PI;
                 while turn > MIN_POLE_CLEARANCE && best.is_none_or(|(b, _)| turn > b) {
                     let q = s.center + (up * turn.cos() + aside * turn.sin()) * s.radius;
-                    // The samples stand off the curve between them, and the
-                    // edge off the sphere: a little nearer is as near.
                     let step = 2.0 * s.radius * (0.5 * turn).sin();
-                    if self.boundary_distance(&q) >= 0.95 * step {
+                    if self.boundary_distance(&q) >= step - slack {
                         best = Some((turn, q));
                     }
                     turn *= 0.8;
@@ -1266,6 +1310,12 @@ impl<'a> FacePrep<'a> {
         rel: f64,
         check_size: f64,
     ) -> Result<FaceOut, BoundaryRefusal> {
+        if matches!(
+            self.surface.surface_type(),
+            SurfaceType::NURBS | SurfaceType::SurfaceOfRevolution | SurfaceType::Ruled
+        ) {
+            return free::integrate(self, p0, size, rel, check_size);
+        }
         let param = self.param()?;
         if matches!(param, Param::Torus { .. }) {
             return self.integrate_torus(&param, p0, size, rel, check_size);
@@ -2345,7 +2395,7 @@ where
         .collect();
     let accuracy = |t: f64| curve.evaluation_accuracy(t);
     if cuts.is_empty() {
-        return adaptive(f, s0, s1, tol, &accuracy);
+        return adaptive(f, s0, s1, tol, &accuracy, INITIAL_PIECES);
     }
     cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     if s1 < s0 {
@@ -2357,7 +2407,7 @@ where
     let mut a = s0;
     for b in cuts.into_iter().chain(std::iter::once(s1)) {
         let share = ((b - a) / total).abs();
-        let (k, e) = adaptive(f, a, b, &tol.map(|t| t * share), &accuracy)?;
+        let (k, e) = adaptive(f, a, b, &tol.map(|t| t * share), &accuracy, INITIAL_PIECES)?;
         for i in 0..N {
             sum[i] += k[i];
             err[i] += e[i];
@@ -2387,6 +2437,7 @@ fn adaptive<F>(
     s1: f64,
     tol: &Vals,
     accuracy: &dyn Fn(f64) -> f64,
+    pieces: usize,
 ) -> Result<(Vals, Vals), BoundaryRefusal>
 where
     F: FnMut(f64, &mut Vals) -> Result<(), BoundaryRefusal>,
@@ -2397,11 +2448,10 @@ where
     if total == 0.0 {
         return Ok((sum, err));
     }
-    let mut stack: Vec<(f64, f64, u32)> =
-        Vec::with_capacity(2 * MAX_DEPTH as usize + INITIAL_PIECES);
-    for i in (0..INITIAL_PIECES).rev() {
-        let a = s0 + total * (i as f64 / INITIAL_PIECES as f64);
-        let b = s0 + total * ((i + 1) as f64 / INITIAL_PIECES as f64);
+    let mut stack: Vec<(f64, f64, u32)> = Vec::with_capacity(2 * MAX_DEPTH as usize + pieces);
+    for i in (0..pieces).rev() {
+        let a = s0 + total * (i as f64 / pieces as f64);
+        let b = s0 + total * ((i + 1) as f64 / pieces as f64);
         stack.push((a, b, 0));
     }
     let mut panels = 0usize;
@@ -2432,7 +2482,16 @@ where
             // however small the value itself: the height of a flat rim does
             // not change, and what is read of it is noise alone.
             let of_length = NOISE_PANELS * noise * abs[C_LEN] * (tol[i] / tol[C_LEN]);
-            e[i] <= (tol[i] * share).max(floor).max(of_length)
+            // The rule halves towards a kink nobody told it of without end,
+            // its error falling only as the panel does. Deep enough, a
+            // hundredth of the whole allowance is let go there; it is added
+            // to the error like any other.
+            let last_bit = if depth >= KINK_DEPTH {
+                KINK_SHARE * tol[i]
+            } else {
+                0.0
+            };
+            e[i] <= (tol[i] * share).max(floor).max(of_length).max(last_bit)
         });
         if converged {
             for i in 0..N {

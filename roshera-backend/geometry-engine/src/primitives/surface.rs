@@ -664,6 +664,21 @@ pub trait Surface: fmt::Debug + Send + Sync + Any {
         Ok((eval.du, eval.dv))
     }
 
+    /// The point and its first derivatives, `(S, ∂S/∂u, ∂S/∂v)`: no second
+    /// derivative or curvature is worked out where the surface can do without.
+    fn partials_at(&self, u: f64, v: f64) -> MathResult<(Point3, Vector3, Vector3)> {
+        let e = self.evaluate_full(u, v)?;
+        Ok((e.position, e.du, e.dv))
+    }
+
+    /// The parameters in `u` and in `v`, inside the bounds, where the surface
+    /// passes from one smooth piece to the next (a spline's knots). None for a
+    /// surface that is smooth all over. An integration rule across one loses
+    /// its order.
+    fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
+        (Vec::new(), Vec::new())
+    }
+
     /// Get parameter bounds (u_min, u_max), (v_min, v_max)
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64));
 
@@ -4775,6 +4790,33 @@ impl Surface for GeneralNurbsSurface {
         })
     }
 
+    fn partials_at(&self, u: f64, v: f64) -> MathResult<(Point3, Vector3, Vector3)> {
+        let e = self.nurbs.evaluate_derivatives(u, v, 1, 1);
+        match (e.du, e.dv) {
+            (Some(du), Some(dv)) => Ok((e.point, du, dv)),
+            _ => Err(MathError::InvalidParameter(
+                "a spline surface gave no derivative".to_string(),
+            )),
+        }
+    }
+
+    fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
+        let ((u0, u1), (v0, v1)) = self.parameter_bounds();
+        let inside = |knots: &[f64], lo: f64, hi: f64| {
+            let mut out: Vec<f64> = knots
+                .iter()
+                .copied()
+                .filter(|&k| k > lo && k < hi)
+                .collect();
+            out.dedup();
+            out
+        };
+        (
+            inside(self.nurbs.knots_u.values(), u0, u1),
+            inside(self.nurbs.knots_v.values(), v0, v1),
+        )
+    }
+
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
         self.nurbs.parameter_bounds()
     }
@@ -5125,6 +5167,10 @@ impl Surface for SurfaceOfRevolution {
         let binormal = self.axis_direction.cross(&radial_dir);
         let radial_v = radial_dir * v.cos() + binormal * v.sin();
         Ok(self.axis_origin + self.axis_direction * height + radial_v * radius)
+    }
+
+    fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
+        (self.profile_curve.breakpoints(), Vec::new())
     }
 
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
@@ -5496,6 +5542,14 @@ impl Surface for RuledSurface {
     fn point_at(&self, u: f64, v: f64) -> MathResult<Point3> {
         let (a, b) = (self.curve1.point_at(u)?, self.curve2.point_at(u)?);
         Ok(a + (b - a) * v)
+    }
+
+    fn breakpoints(&self) -> (Vec<f64>, Vec<f64>) {
+        let mut along = self.curve1.breakpoints();
+        along.extend(self.curve2.breakpoints());
+        along.sort_by(f64::total_cmp);
+        along.dedup();
+        (along, Vec::new())
     }
 
     fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {

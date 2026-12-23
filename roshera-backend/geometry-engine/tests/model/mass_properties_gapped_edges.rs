@@ -402,3 +402,104 @@ fn a_short_join_on_a_cone_is_not_taken_for_a_ruling() {
         got.properties.volume
     );
 }
+
+/// A ball of radius 6 with all but a corner of itself cut away: three walls
+/// meet `BITE` inside it, so its own face is a triangle well under a
+/// millimetre wide.
+const BALL: f64 = 6.0;
+const BITE: f64 = 0.1;
+
+fn corner_of_a_ball(m: &mut BRepModel) -> SolidId {
+    let ball = solid(
+        TopologyBuilder::new(m)
+            .create_sphere_3d(Point3::ZERO, BALL)
+            .unwrap(),
+    );
+    let block = solid(
+        TopologyBuilder::new(m)
+            .create_box_3d(10.0, 10.0, 10.0)
+            .unwrap(),
+    );
+    let at = BALL / 3.0_f64.sqrt() - BITE + 5.0;
+    transform_solid(
+        m,
+        block,
+        Matrix4::from_translation(&Vector3::new(at, at, at)),
+        TransformOptions::default(),
+    )
+    .unwrap();
+    geometry_engine::operations::boolean_general::boolean(
+        m,
+        ball,
+        block,
+        BooleanOp::Intersection,
+        BooleanOptions::default(),
+    )
+    .unwrap()
+}
+
+/// Its volume, `∫∫ (√(R² − x² − y²) − a) dy dx`: the inner integral in closed
+/// form, the outer by Simpson's rule in `t`, `x = end − t²`, smooth to the end.
+fn corner_volume() -> f64 {
+    let a = BALL / 3.0_f64.sqrt() - BITE;
+    let end = (BALL * BALL - 2.0 * a * a).sqrt();
+    let across = |x: f64| {
+        let r2 = BALL * BALL - x * x;
+        let y = (r2 - a * a).max(0.0).sqrt();
+        let area = |y: f64| 0.5 * (y * (r2 - y * y).sqrt() + r2 * (y / r2.sqrt()).asin());
+        area(y) - area(a) - a * (y - a)
+    };
+    let n = 2000;
+    let h = (end - a).sqrt() / n as f64;
+    (0..=n)
+        .map(|i| {
+            let t = i as f64 * h;
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            w * across(end - t * t) * 2.0 * t
+        })
+        .sum::<f64>()
+        * h
+        / 3.0
+}
+
+/// With no point recorded inside it, a ball's face is told from the rest of
+/// the ball by the faces beside it, however small it is.
+#[test]
+fn a_very_small_piece_of_a_ball_is_not_the_rest_of_it() {
+    let mut m = BRepModel::new();
+    let id = corner_of_a_ball(&mut m);
+    m.cap_apex_hint.clear();
+    let got = integrate_solid_exact_boundary(id, &m, 1.0).unwrap();
+    let want = corner_volume();
+    assert!(
+        (got.properties.volume - want).abs() < 1e-9 * want,
+        "{} for {want}",
+        got.properties.volume
+    );
+}
+
+/// Taking the rest of a ball for a piece of it leaves the boundary open by
+/// twice the piece's own area only, next to nothing on a large part. The edges
+/// tell whatever the size: the faces they part lie on the same side of them.
+#[test]
+fn a_face_on_the_wrong_side_of_its_edges_is_refused() {
+    let mut m = BRepModel::new();
+    let id = corner_of_a_ball(&mut m);
+    let faces: Vec<u32> = m.cap_apex_hint.iter().map(|h| *h.key()).collect();
+    assert!(!faces.is_empty(), "the ball's face has no recorded point");
+    for face in faces {
+        m.cap_apex_hint.insert(face, Point3::new(-BALL, 0.0, 0.0));
+    }
+    let got = integrate_solid_exact_boundary(id, &m, 1.0);
+    assert!(
+        matches!(got, Err(BoundaryRefusal::InconsistentDomain(why)) if why.contains("same side")),
+        "{:?}",
+        got.map(|r| r.properties.volume)
+    );
+}
