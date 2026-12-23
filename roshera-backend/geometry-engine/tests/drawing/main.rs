@@ -3,6 +3,7 @@
 
 mod dfm_bed_face;
 mod dfm_processes;
+mod dfm_wrong_answers;
 mod dimensioning_oracle;
 mod drawing_add_view_placement;
 mod drawing_added_dimensions;

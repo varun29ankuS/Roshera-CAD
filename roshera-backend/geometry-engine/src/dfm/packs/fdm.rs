@@ -8,16 +8,16 @@
 //! Unverifiable-by-design per spec §3.2 (needs the shadow-volume boolean
 //! sweep, roadmap §7) and is not implemented as a callable rule here.
 
-use std::collections::BTreeSet;
-
+use crate::dfm::analyzers::features::concave_features;
 use crate::dfm::analyzers::{
-    bore_metrics, face_orientation_field, internal_voids, pair_thickness, OrientationOutcome,
+    bore_metrics, face_orientation_field, internal_voids, pair_thickness_up_to, OrientationOutcome,
 };
+use crate::dfm::packs::common::{fold_wall_pairs, none_allowed, RuleFold, Sense, NO_HOLE, NO_WALL};
 use crate::dfm::packs::{Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
 use crate::dfm::report::{
-    Derivation, DfmError, DfmReport, DfmValue, FaceRef, PackParams, RuleVerdict, SurfaceKind,
-    UnverifiableReason, Verdict,
+    Derivation, DfmError, DfmReport, FaceRef, PackParams, Refusal, RuleVerdict, SurfaceKind,
+    UnverifiableReason,
 };
 use crate::math::enclosure::Interval;
 use crate::math::Vector3;
@@ -174,7 +174,7 @@ fn as_overhang_derivation(inner: Derivation) -> Derivation {
             method,
         } => Derivation::Analytic {
             surface_type,
-            method: format!("{method}; fdm.overhang reads degrees-from-vertical = θ − 90°"),
+            method: overhang_method(&method),
         },
         // Freeform F1: a bounded derivation re-tags the same way — the
         // linear conversion preserves the enclosure's provenance fields.
@@ -183,27 +183,15 @@ fn as_overhang_derivation(inner: Derivation) -> Derivation {
             refinement_depth,
             converged,
         } => Derivation::BoundedAnalytic {
-            method: format!("{method}; fdm.overhang reads degrees-from-vertical = θ − 90°"),
+            method: overhang_method(&method),
             refinement_depth,
             converged,
         },
     }
 }
 
-/// Derivation for a fixed pack-configured constant (the 45° threshold
-/// itself, or a "no candidate faces" fallback) rather than a value
-/// measured off a specific face. `Derivation::Analytic` is the variant
-/// for closed-form/constant values (`BoundedAnalytic`, added by freeform
-/// F1, is reserved for enclosure-derived numbers), so this follows the
-/// existing in-tree precedent for tagging a non-geometric constant:
-/// `report.rs`'s own test fixtures tag a fixed rule threshold (e.g. "2x
-/// nozzle diameter") as `Analytic { surface_type: Plane, method: .. } —
-/// the `method` string is what actually carries the honest meaning here.
-fn constant_derivation(method: &str) -> Derivation {
-    Derivation::Analytic {
-        surface_type: SurfaceKind::Plane,
-        method: method.to_string(),
-    }
+fn overhang_method(method: &str) -> String {
+    format!("{method}; fdm.overhang reads degrees-from-vertical = θ − 90°")
 }
 
 /// One face's contribution to `fdm.overhang`'s aggregate verdict — not
@@ -308,29 +296,14 @@ pub fn evaluate_overhang(
     curve_store: &CurveStore,
     surface_store: &SurfaceStore,
 ) -> Result<RuleVerdict, DfmError> {
-    let mut violations: Vec<(FaceId, DfmValue)> = Vec::new();
-    let mut unverifiable: Vec<(FaceId, UnverifiableReason)> = Vec::new();
-    // The SMALLEST proven margin among passing faces — the binding
-    // constraint (identical to the previous worst-safe-degree tracking:
-    // margin = threshold − deg is monotone in deg).
-    let mut best_margin: Option<DfmValue> = None;
-
-    let limit_value = || {
-        DfmValue::new(
-            OVERHANG_THRESHOLD_DEG,
-            constant_derivation("fdm.overhang threshold: 45° from vertical (shop practice)"),
-        )
-    };
-    let offer_margin = |candidate: DfmValue, best: &mut Option<DfmValue>| {
-        let replace = match best {
-            Some(current) => candidate.value < current.value,
-            None => true,
-        };
-        if replace {
-            *best = Some(candidate);
-        }
-    };
-
+    let mut fold = RuleFold::new(
+        OVERHANG_RULE_ID,
+        overhang_provenance(),
+        Sense::AtMost,
+        OVERHANG_THRESHOLD_DEG,
+        "fdm.overhang threshold: 45° from vertical (shop practice)",
+        "no face to check",
+    );
     for &face_id in faces {
         match face_outcome(
             face_id,
@@ -342,141 +315,32 @@ pub fn evaluate_overhang(
             surface_store,
         )? {
             FaceOutcome::Measured(deg, derivation) => {
-                // Mutation-proof target (see task report): this is the
-                // ONE comparison that decides overhang violation. Flipping
-                // it (`<=` instead of `>`) makes every safe face read as a
-                // violation and vice versa — the thesis test is built to
-                // catch exactly that flip.
-                if deg > OVERHANG_THRESHOLD_DEG {
-                    violations.push((
-                        face_id,
-                        DfmValue::new(deg, as_overhang_derivation(derivation)),
-                    ));
-                } else {
-                    let margin = DfmValue::new(
-                        OVERHANG_THRESHOLD_DEG - deg,
-                        as_overhang_derivation(derivation),
-                    );
-                    offer_margin(margin, &mut best_margin);
-                }
+                fold.observe(vec![face_id], deg, as_overhang_derivation(derivation))
             }
+            // Freeform F3: the face is decided by the bounded honesty fold
+            // (report.rs F1) — a straddling enclosure can NEVER fold to a
+            // passing face here.
             FaceOutcome::Bounded {
                 degrees_from_vertical,
                 method,
                 refinement_depth,
                 converged,
-            } => {
-                // Freeform F3: the face is decided by the mutation-proofed
-                // bounded honesty fold (report.rs F1) — a straddling
-                // enclosure can NEVER fold to a passing face here.
-                match Verdict::from_bounded_max(
-                    degrees_from_vertical,
-                    limit_value(),
-                    vec![face_id],
-                    &method,
-                    refinement_depth,
-                    converged,
-                ) {
-                    Verdict::Pass { mut margin } => {
-                        margin.derivation = as_overhang_derivation(margin.derivation);
-                        offer_margin(margin, &mut best_margin);
-                    }
-                    Verdict::Violation { mut measured, .. } => {
-                        measured.derivation = as_overhang_derivation(measured.derivation);
-                        violations.push((face_id, measured));
-                    }
-                    Verdict::Unverifiable { reason, .. } => {
-                        unverifiable.push((face_id, reason));
-                    }
-                }
-            }
-            FaceOutcome::Unverifiable(reason) => unverifiable.push((face_id, reason)),
+            } => fold.observe_enclosure(
+                vec![face_id],
+                degrees_from_vertical,
+                &overhang_method(&method),
+                refinement_depth,
+                converged,
+            ),
+            FaceOutcome::Unverifiable(reason) => fold.refuse(vec![face_id], reason),
         }
     }
-
-    if !violations.is_empty() {
-        violations.sort_by_key(|(id, _)| *id);
-        // Non-empty by construction (the `if` above); `unwrap_or_else`
-        // supplies a total, panic-free fallback rather than an `.expect()`
-        // on a branch that cannot actually miss. For a bounded face the
-        // value is the enclosure's PROVEN FLOOR, so the max-fold stays a
-        // proven lower bound on the worst face's true overhang.
-        let worst = violations
-            .iter()
-            .max_by(|a, b| a.1.value.total_cmp(&b.1.value))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
-                DfmValue::new(
-                    OVERHANG_THRESHOLD_DEG,
-                    constant_derivation("unreachable: violations checked non-empty above"),
-                )
-            });
-        let witnesses: Vec<FaceRef> = violations.into_iter().map(|(id, _)| id).collect();
-        return Ok(RuleVerdict {
-            rule: OVERHANG_RULE_ID.to_string(),
-            verdict: Verdict::Violation {
-                witnesses,
-                measured: worst,
-                limit: limit_value(),
-            },
-            provenance: overhang_provenance(),
-        });
-    }
-
-    if !unverifiable.is_empty() {
-        unverifiable.sort_by_key(|(id, _)| *id);
-        // Deterministic choice of ONE reason for the rule-level refusal
-        // (Verdict::Unverifiable carries a single `reason`, not one per
-        // region): the lowest-FaceId region's reason, independent of
-        // traversal order.
-        let reason = unverifiable[0].1.clone();
-        let regions: Vec<FaceRef> = unverifiable.into_iter().map(|(id, _)| id).collect();
-        return Ok(RuleVerdict {
-            rule: OVERHANG_RULE_ID.to_string(),
-            verdict: Verdict::Unverifiable { regions, reason },
-            provenance: overhang_provenance(),
-        });
-    }
-
-    let margin = best_margin.unwrap_or_else(|| {
-        DfmValue::new(
-            OVERHANG_THRESHOLD_DEG - (-90.0),
-            constant_derivation("fdm.overhang: no candidate faces supplied"),
-        )
-    });
-    Ok(RuleVerdict {
-        rule: OVERHANG_RULE_ID.to_string(),
-        verdict: Verdict::Pass { margin },
-        provenance: overhang_provenance(),
-    })
+    Ok(fold.finish())
 }
 
-/// A sentinel "wall thickness" used ONLY for the vacuous case — the
-/// candidate face list contains no proven wall pair AND no unverifiable
-/// region at all (e.g. an empty face list, or a solid with no analytic
-/// wall-forming faces). Mirrors [`evaluate_overhang`]'s own `-90.0`
-/// "no candidate faces" fallback: a Pass with a deliberately huge (but
-/// finite — `serde_json` cannot round-trip `f64::INFINITY`) margin, never
-/// a fabricated real measurement. Named, not a magic number: 1e300 is far
-/// beyond any real-world dimension, so the resulting margin can never be
-/// mistaken for an actual measured wall.
-const NO_PAIR_SENTINEL_THICKNESS: f64 = 1.0e300;
-
 /// Evaluate `fdm.min_wall` (spec §3.2: wall thickness ≥ 2× nozzle
-/// diameter) over `faces`, riding [`pair_thickness`] (spec S3).
-///
-/// ## Aggregation policy (mirrors [`evaluate_overhang`]'s own multi-face
-/// policy, applied here across PAIRS rather than single faces)
-///
-/// A proven [`Verdict::Violation`] on any pair dominates: `measured` is
-/// the single THINNEST violating pair's thickness (the worst case);
-/// `witnesses` is the UNION of every face implicated across every
-/// violating pair (ascending `FaceId` order, deduplicated — `report.rs`'s
-/// own doc on [`Verdict::Violation::witnesses`] states "names every face
-/// implicated", not just the worst pair's two). Only when there are ZERO
-/// violating pairs does an [`crate::dfm::report::UnverifiableReason`]
-/// region force the rule to read `Unverifiable` (never `Pass` — the same
-/// honesty theorem [`evaluate_overhang`] and `report.rs` both apply).
+/// diameter) over `faces`, riding [`pair_thickness_up_to`] (spec S3). One
+/// row per wall; see `packs::common` for how the rule's verdict is folded.
 pub fn evaluate_min_wall(
     faces: &[FaceId],
     nozzle_diameter: f64,
@@ -486,324 +350,120 @@ pub fn evaluate_min_wall(
     curve_store: &CurveStore,
     surface_store: &SurfaceStore,
 ) -> Result<RuleVerdict, DfmError> {
-    let outcome = pair_thickness(
+    let threshold = 2.0 * nozzle_diameter;
+    let outcome = pair_thickness_up_to(
         faces,
         face_store,
         loop_store,
         edge_store,
         curve_store,
         surface_store,
+        2.0 * threshold,
     )?;
-    let threshold = 2.0 * nozzle_diameter;
-
-    let mut violations: Vec<(FaceId, FaceId, f64, Derivation)> = Vec::new();
-    let mut best_safe: Option<(f64, Derivation)> = None;
-
-    for pair in &outcome.pairs {
-        if pair.thickness.value < threshold {
-            violations.push((
-                pair.face_a,
-                pair.face_b,
-                pair.thickness.value,
-                pair.thickness.derivation.clone(),
-            ));
-        } else {
-            // Mutation-proof target (see task report): this is the ONE
-            // comparison deciding min_wall violation. Worst-case SAFE pair
-            // is the THINNEST one (closest to the threshold from above),
-            // mirroring `evaluate_overhang`'s "closest to violating"
-            // worst-safe policy.
-            let replace = match &best_safe {
-                Some((current, _)) => pair.thickness.value < *current,
-                None => true,
-            };
-            if replace {
-                best_safe = Some((pair.thickness.value, pair.thickness.derivation.clone()));
-            }
-        }
-    }
-
-    if !violations.is_empty() {
-        let (_, _, worst_thickness, worst_derivation) = violations
-            .iter()
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(a, b, t, d)| (*a, *b, *t, d.clone()))
-            .unwrap_or((
-                0,
-                0,
-                threshold,
-                constant_derivation("unreachable: violations checked non-empty above"),
-            ));
-        let mut witness_set: BTreeSet<FaceId> = BTreeSet::new();
-        for (a, b, _, _) in &violations {
-            witness_set.insert(*a);
-            witness_set.insert(*b);
-        }
-        let witnesses: Vec<FaceRef> = witness_set.into_iter().collect();
-        return Ok(RuleVerdict {
-            rule: MIN_WALL_RULE_ID.to_string(),
-            verdict: Verdict::Violation {
-                witnesses,
-                measured: DfmValue::new(worst_thickness, worst_derivation),
-                limit: DfmValue::new(
-                    threshold,
-                    constant_derivation(
-                        "fdm.min_wall threshold: 2x nozzle diameter (shop practice)",
-                    ),
-                ),
-            },
-            provenance: min_wall_provenance(),
-        });
-    }
-
-    if !outcome.unverifiable.is_empty() {
-        let mut regions: Vec<FaceRef> = outcome.unverifiable.iter().map(|u| u.face).collect();
-        regions.sort_unstable();
-        // Deterministic choice of ONE reason (see `evaluate_overhang`'s
-        // identical convention): the lowest-FaceId region's reason. The
-        // pair_thickness analyzer already returns `unverifiable` sorted
-        // ascending by face (it folds a `BTreeMap`), so `[0]` is already
-        // the lowest — re-deriving via `regions[0]` after the explicit
-        // sort above keeps this independent of that internal ordering
-        // detail.
-        let reason = outcome
-            .unverifiable
-            .iter()
-            .find(|u| u.face == regions[0])
-            .map(|u| u.reason.clone())
-            .unwrap_or_else(|| UnverifiableReason::UnsupportedTopology {
-                detail: "unreachable: regions derived from outcome.unverifiable above".to_string(),
-            });
-        return Ok(RuleVerdict {
-            rule: MIN_WALL_RULE_ID.to_string(),
-            verdict: Verdict::Unverifiable { regions, reason },
-            provenance: min_wall_provenance(),
-        });
-    }
-
-    let (safe_thickness, safe_derivation) = best_safe.unwrap_or((
-        NO_PAIR_SENTINEL_THICKNESS,
-        constant_derivation("fdm.min_wall: no wall pairs found among candidate faces"),
-    ));
-    Ok(RuleVerdict {
-        rule: MIN_WALL_RULE_ID.to_string(),
-        verdict: Verdict::Pass {
-            margin: DfmValue::new(safe_thickness - threshold, safe_derivation),
-        },
-        provenance: min_wall_provenance(),
-    })
+    let mut fold = RuleFold::new(
+        MIN_WALL_RULE_ID,
+        min_wall_provenance(),
+        Sense::AtLeast,
+        threshold,
+        "fdm.min_wall threshold: 2x nozzle diameter (shop practice)",
+        NO_WALL,
+    );
+    fold_wall_pairs(&mut fold, &outcome);
+    Ok(fold.finish())
 }
 
-/// A sentinel diameter used ONLY for the vacuous case — `solid_id` has no
-/// proven bore at all (spec's `bore_face_ids` candidate set is empty, or
-/// every candidate refused). Mirrors [`NO_PAIR_SENTINEL_THICKNESS`]'s
-/// documented precedent: a Pass with a deliberately huge (but finite —
-/// `serde_json` cannot round-trip `f64::INFINITY`) margin, never a
-/// fabricated real measurement. A part with no holes trivially satisfies
-/// "every bore >= 2x nozzle diameter" — there being no bore is not an
-/// unverified check.
-const NO_BORE_SENTINEL_DIAMETER: f64 = 1.0e300;
-
 /// Evaluate `fdm.min_bore` (spec §3.2: bore diameter >= 2x nozzle
-/// diameter) over `solid_id`, riding [`bore_metrics`] (spec S4).
-///
-/// ## Aggregation policy (mirrors [`evaluate_min_wall`]'s own policy,
-/// applied here across BORES rather than wall pairs)
-///
-/// A proven [`Verdict::Violation`] on any bore dominates: `measured` is
-/// the single NARROWEST violating bore's diameter (the worst case);
-/// `witnesses` names every violating bore's face (ascending `FaceId`
-/// order). Only when there are ZERO violating bores does an
-/// [`UnverifiableReason`] region force the rule to read `Unverifiable`
-/// (never `Pass` — the same honesty theorem `evaluate_overhang`/
-/// `evaluate_min_wall` and `report.rs` all apply). See
-/// [`NO_BORE_SENTINEL_DIAMETER`] for the vacuous (no bores at all) case.
+/// diameter) over `solid_id`, riding [`bore_metrics`] (spec S4). One row
+/// per bore face. A corner round is not a bore and is left out; a round
+/// face that may be either is refused.
 pub fn evaluate_min_bore(
     model: &BRepModel,
     solid_id: SolidId,
     nozzle_diameter: f64,
 ) -> Result<RuleVerdict, DfmError> {
     let outcome = bore_metrics(model, solid_id)?;
+    // `bore_metrics` reads every hollow round face, corner rounds included.
+    let features = concave_features(model, solid_id)?;
+    let wall_of = |face: FaceId| {
+        features
+            .cavity_cylinders
+            .iter()
+            .find(|c| c.faces.contains(&face))
+    };
     let threshold = 2.0 * nozzle_diameter;
-
-    let mut violations: Vec<(FaceId, f64, Derivation)> = Vec::new();
-    let mut best_safe: Option<(f64, Derivation)> = None;
-
+    let mut fold = RuleFold::new(
+        MIN_BORE_RULE_ID,
+        min_bore_provenance(),
+        Sense::AtLeast,
+        threshold,
+        "fdm.min_bore threshold: 2x nozzle diameter (shop practice)",
+        NO_HOLE,
+    );
     for bore in &outcome.bores {
-        if bore.diameter.value < threshold {
-            violations.push((
-                bore.face,
-                bore.diameter.value,
-                bore.diameter.derivation.clone(),
-            ));
-        } else {
-            // Mutation-proof target: this is the ONE comparison deciding
-            // min_bore violation. Worst-case SAFE bore is the NARROWEST
-            // one (closest to the threshold from above), mirroring
-            // `evaluate_min_wall`'s "closest to violating" worst-safe
-            // policy.
-            let replace = match &best_safe {
-                Some((current, _)) => bore.diameter.value < *current,
-                None => true,
-            };
-            if replace {
-                best_safe = Some((bore.diameter.value, bore.diameter.derivation.clone()));
-            }
+        match wall_of(bore.face) {
+            Some(c) if c.is_partial() => {}
+            Some(c) if !c.is_full_turn() => fold.refuse(
+                vec![bore.face],
+                UnverifiableReason::UnsupportedTopology {
+                    detail: c.unknown_extent().unwrap_or_default(),
+                },
+            ),
+            _ => fold.observe_value(vec![bore.face], &bore.diameter),
         }
     }
-
-    if !violations.is_empty() {
-        violations.sort_by_key(|(id, _, _)| *id);
-        // Non-empty by construction (the `if` above); `unwrap_or` supplies
-        // a total, panic-free fallback rather than an `.expect()` on a
-        // branch that cannot actually miss.
-        let (worst_dia, worst_derivation) = violations
-            .iter()
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(_, dia, derivation)| (*dia, derivation.clone()))
-            .unwrap_or((
-                threshold,
-                constant_derivation("unreachable: violations checked non-empty above"),
-            ));
-        let witnesses: Vec<FaceRef> = violations.into_iter().map(|(id, _, _)| id).collect();
-        return Ok(RuleVerdict {
-            rule: MIN_BORE_RULE_ID.to_string(),
-            verdict: Verdict::Violation {
-                witnesses,
-                measured: DfmValue::new(worst_dia, worst_derivation),
-                limit: DfmValue::new(
-                    threshold,
-                    constant_derivation(
-                        "fdm.min_bore threshold: 2x nozzle diameter (shop practice)",
-                    ),
-                ),
-            },
-            provenance: min_bore_provenance(),
-        });
+    for u in &outcome.unverifiable {
+        if !wall_of(u.face).is_some_and(|c| c.is_partial()) {
+            fold.refuse(vec![u.face], u.reason.clone());
+        }
     }
-
-    if !outcome.unverifiable.is_empty() {
-        let mut regions: Vec<FaceRef> = outcome.unverifiable.iter().map(|u| u.face).collect();
-        regions.sort_unstable();
-        let reason = outcome
-            .unverifiable
-            .iter()
-            .find(|u| u.face == regions[0])
-            .map(|u| u.reason.clone())
-            .unwrap_or_else(|| UnverifiableReason::UnsupportedTopology {
-                detail: "unreachable: regions derived from outcome.unverifiable above".to_string(),
-            });
-        return Ok(RuleVerdict {
-            rule: MIN_BORE_RULE_ID.to_string(),
-            verdict: Verdict::Unverifiable { regions, reason },
-            provenance: min_bore_provenance(),
-        });
-    }
-
-    let (safe_dia, safe_derivation) = best_safe.unwrap_or((
-        NO_BORE_SENTINEL_DIAMETER,
-        constant_derivation("fdm.min_bore: no bores found on this solid"),
-    ));
-    Ok(RuleVerdict {
-        rule: MIN_BORE_RULE_ID.to_string(),
-        verdict: Verdict::Pass {
-            margin: DfmValue::new(safe_dia - threshold, safe_derivation),
-        },
-        provenance: min_bore_provenance(),
-    })
+    Ok(fold.finish())
 }
 
 /// Evaluate `fdm.trapped_volume` (spec §3.2: any proven fully-enclosed
 /// internal void is a violation for FDM — unremovable support/material)
 /// over `solid_id`, riding [`internal_voids`] (spec S5).
 ///
-/// ## Aggregation policy (mirrors [`evaluate_min_bore`]'s own policy,
-/// applied here to a COUNT rather than a magnitude)
-///
-/// Unlike `min_wall`/`min_bore`/`overhang` (threshold comparators on a
-/// measured magnitude), this rule counts proven voids directly: ANY proven
-/// void is a violation (spec's rule, verbatim), so `measured` is the void
-/// COUNT and `limit` is the fixed constant `0.0` — never the void's
-/// `volume` (which is `Option` and whose absence must not silently become
-/// `0.0`, a fabricated "no volume" reading). `witnesses` is the union of
-/// every proven void's shell's OWN faces (a [`crate::dfm::report::Verdict`]
-/// witness is a `FaceRef`, not a `ShellId` — there is no other way to name
-/// a shell-level witness on the wire). Only when there are ZERO proven
-/// voids does an [`UnverifiableReason`] region force the rule to read
-/// `Unverifiable` (never `Pass` — the same honesty theorem every other rule
-/// in this pack applies); a solid with no inner shells at all passes
-/// vacuously (mirrors [`evaluate_min_bore`]'s "no bores found" vacuous
-/// Pass) with an exact, non-fabricated `0.0` margin — no sentinel is
-/// needed here (unlike [`NO_BORE_SENTINEL_DIAMETER`]/[`NO_PAIR_SENTINEL_THICKNESS`]),
-/// since a void COUNT of `0` is already the true, exact vacuous answer, not
-/// a stand-in for a missing real measurement.
+/// This rule COUNTS: `measured` is the number of proven voids and the
+/// limit is zero, never a void's `volume` (which may be absent, and must
+/// not silently become `0.0`). Each void is one row, named by its shell's
+/// own faces. A solid with no inner shells really was checked everywhere,
+/// so it passes with an exact margin of zero.
 pub fn evaluate_trapped_volume(
     model: &BRepModel,
     solid_id: SolidId,
 ) -> Result<RuleVerdict, DfmError> {
     let outcome = internal_voids(model, solid_id)?;
-
-    if !outcome.voids.is_empty() {
-        let mut witness_set: BTreeSet<FaceId> = BTreeSet::new();
-        for void in &outcome.voids {
-            if let Some(shell) = model.shells.get(void.shell) {
-                witness_set.extend(shell.faces.iter().copied());
-            }
-        }
-        let witnesses: Vec<FaceRef> = witness_set.into_iter().collect();
-        return Ok(RuleVerdict {
-            rule: TRAPPED_VOLUME_RULE_ID.to_string(),
-            verdict: Verdict::Violation {
-                witnesses,
-                measured: DfmValue::new(
-                    outcome.voids.len() as f64,
-                    constant_derivation(
-                        "fdm.trapped_volume: count of proven fully-enclosed internal voids",
-                    ),
-                ),
-                limit: DfmValue::new(
-                    0.0,
-                    constant_derivation(
-                        "fdm.trapped_volume threshold: zero enclosed voids permitted (shop \
-                         practice)",
-                    ),
-                ),
-            },
-            provenance: trapped_volume_provenance(),
-        });
-    }
-
-    if !outcome.unverifiable.is_empty() {
-        let mut regions: Vec<FaceRef> = Vec::new();
-        for u in &outcome.unverifiable {
-            if let Some(shell) = model.shells.get(u.shell) {
-                regions.extend(shell.faces.iter().copied());
-            }
-        }
-        regions.sort_unstable();
-        regions.dedup();
-        // Deterministic choice of ONE reason (mirrors every other rule in
-        // this pack): `outcome.unverifiable` is already sorted ascending
-        // by shell id (`internal_voids`'s own contract), so `[0]` is the
-        // lowest-shell-id region's reason.
-        let reason = outcome.unverifiable[0].reason.clone();
-        return Ok(RuleVerdict {
-            rule: TRAPPED_VOLUME_RULE_ID.to_string(),
-            verdict: Verdict::Unverifiable { regions, reason },
-            provenance: trapped_volume_provenance(),
-        });
-    }
-
-    Ok(RuleVerdict {
-        rule: TRAPPED_VOLUME_RULE_ID.to_string(),
-        verdict: Verdict::Pass {
-            margin: DfmValue::new(
-                0.0,
-                constant_derivation("fdm.trapped_volume: no enclosed voids found"),
-            ),
-        },
-        provenance: trapped_volume_provenance(),
-    })
+    let shell_faces = |shell| -> Vec<FaceRef> {
+        model
+            .shells
+            .get(shell)
+            .map(|s| s.faces.clone())
+            .unwrap_or_default()
+    };
+    Ok(none_allowed(
+        TRAPPED_VOLUME_RULE_ID,
+        trapped_volume_provenance(),
+        outcome
+            .voids
+            .iter()
+            .map(|v| {
+                (
+                    shell_faces(v.shell),
+                    "fully enclosed space inside the part".to_string(),
+                )
+            })
+            .collect(),
+        outcome
+            .unverifiable
+            .iter()
+            .map(|u| Refusal {
+                faces: shell_faces(u.shell),
+                reason: u.reason.clone(),
+            })
+            .collect(),
+        "fdm.trapped_volume: count of proven fully-enclosed internal voids",
+        "fdm.trapped_volume threshold: zero enclosed voids permitted (shop practice)",
+    ))
 }
 
 /// The FDM pack's `evaluate()` arm (spec §3.2 params: `nozzle_diameter`,
@@ -927,6 +587,7 @@ fn faces_off_the_bed(
 mod tests {
     use super::*;
     use crate::dfm::packs::fixtures::plane_face_at_theta_deg;
+    use crate::dfm::report::Verdict;
 
     /// Hand-computed VIOLATION: a wedge's downward face tilted 20° off
     /// straight-down (`θ = 160°` from `+Z`) — 70° off vertical, well past
@@ -1315,10 +976,9 @@ mod tests {
 
     /// Vacuous case: a solid with zero bore candidates (its only face is
     /// NURBS, invisible to `bore_face_ids`) must read `fdm.min_bore` as
-    /// `Pass` — "no bores found" is a legitimate Pass, not an
-    /// `Unverifiable` (there is nothing to refuse).
+    /// `NotApplicable`: there is no hole to pass, and nothing to refuse.
     #[test]
-    fn no_bores_on_solid_passes_vacuously_never_unverifiable() {
+    fn no_bores_on_solid_is_not_applicable() {
         use crate::dfm::packs::fixtures::{model_with_solid, nurbs_face};
         let (surfaces, faces, loops, edges, curves, face_id) = nurbs_face();
         let face_ids = [face_id];
@@ -1328,8 +988,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("malformed-input free fixture: {e}"));
 
         assert!(
-            matches!(verdict.verdict, Verdict::Pass { .. }),
-            "expected vacuous Pass, got {:?}",
+            matches!(verdict.verdict, Verdict::NotApplicable { .. }),
+            "expected NotApplicable, got {:?}",
             verdict.verdict
         );
     }
@@ -1340,8 +1000,7 @@ mod tests {
     /// sub-threshold bore (violates min_bore) — and the report folds
     /// across all four rules. This fixture's solid has NO inner shells
     /// (built directly from bare stores, one shell), so `fdm.trapped_volume`
-    /// reads a vacuous `Pass` (mirrors `fdm.min_bore`'s own "no bores
-    /// found" vacuous Pass) — the total violation count stays 3, not 4.
+    /// reads a `Pass` with a count of zero — the total violation count stays 3, not 4.
     #[test]
     fn full_pack_evaluate_runs_all_four_rules_and_folds() {
         use crate::dfm::packs::fixtures::model_with_solid;

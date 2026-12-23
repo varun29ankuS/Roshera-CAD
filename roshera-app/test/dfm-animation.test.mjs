@@ -103,7 +103,7 @@ test('the process packs are offered and their findings read in an engineer’s w
       },
       {
         rule: 'cnc.hole_depth_ratio',
-        verdict: { kind: 'pass', margin: { value: 1e300 } },
+        verdict: { kind: 'not_applicable', reason: 'no hole on this part' },
         provenance: { kind: 'shop_practice', note: 'twist drill' },
       },
     ],
@@ -112,5 +112,5 @@ test('the process packs are offered and their findings read in an engineer’s w
   }
   const rows = dfmRows(report)
   assert.deepEqual([rows[0].title, rows[0].measured, rows[0].limit], ['Inside corner radius', '0 mm', '≥ 1.5 mm'])
-  assert.equal(rows[1].measured, 'none on this part', 'the vacuous sentinel is never shown as a margin')
+  assert.deepEqual([rows[1].state, rows[1].measured, rows[1].why], ['none', '', 'no hole on this part'], 'nothing to judge is not a pass')
 })

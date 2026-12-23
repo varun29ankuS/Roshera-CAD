@@ -155,20 +155,28 @@
 //! Freeform-vs-plane candidates can only be proven ABSENT (never-opposing
 //! cone, or disjoint projections) — a surviving candidate refuses both
 //! faces; freeform-vs-cylinder always refuses both. Known honest
-//! limitations, stated not hidden: (1) the separation interval is
-//! sign-agnostic, inheriting the S3 plane arm's semantics — neither arm
-//! proves which side of the pair holds material; (2) proven pairs
+//! limitations, stated not hidden: (1) freeform faces are never measured
+//! against flat or round ones; (2) proven pairs
 //! require T7's band-separation construction, so patches whose projected
 //! boundary bands overlap (heavily curled walls) refuse rather than
 //! pair; (3) the thickness enclosure is the hull-separation interval,
 //! which brackets every point-to-point wall separation but is wider than
-//! the true minimum's tight enclosure.
+//! the true minimum's tight enclosure. That interval is NOT a thickness: a
+//! rule must decide with both ends (`packs::common::fold_wall_pairs`).
+//!
+//! ## Everything else between flat and round faces
+//!
+//! A flat face beside a hole, two holes side by side or crossing, a hole
+//! near a round rim, two flat faces at an angle: [`super::webs`]. No pair of
+//! flat or round faces is skipped without a proof there or here.
 
 use std::collections::BTreeMap;
 
+use crate::dfm::analyzers::face_region::FaceRegion;
 use crate::dfm::analyzers::orientation::{
     freeform_trim_covers_full_patch, to_surface_kind, RIM_PERPENDICULAR_TOL,
 };
+use crate::dfm::analyzers::webs::{coaxial_walls_overlap, webs, WebFace};
 use crate::dfm::report::{
     Derivation, DfmError, DfmValue, FaceRef, SurfaceKind, UnverifiableReason,
 };
@@ -194,6 +202,37 @@ pub struct FacePair {
     pub face_a: FaceId,
     pub face_b: FaceId,
     pub thickness: DfmValue,
+    pub kind: PairKind,
+    /// [`PairKind::Taper`] only: nothing between the two faces is thicker.
+    pub widest: Option<f64>,
+}
+
+/// What sort of wall a pair of faces holds. Rules about a part's general
+/// thickness (a sheet's gauge, a casting's heaviest section) read sections
+/// and tapers; a web beside a hole says nothing about either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairKind {
+    /// Parallel planes or coaxial walls (or two freeform skins): one
+    /// thickness all over.
+    Section,
+    /// Two flat faces at an angle: `thickness` is the thinnest place.
+    Taper,
+    /// Material between a hole and a face, or two holes
+    /// ([`super::webs`]): `thickness` is the thinnest place.
+    Web,
+}
+
+/// Two faces that may hold a wall between them. It is proven to be no
+/// thinner than `at_least`; whether it exists, or how thick it is, is not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PossibleWall {
+    pub face_a: FaceId,
+    pub face_b: FaceId,
+    pub at_least: f64,
+    pub kind: PairKind,
+    /// As [`FacePair::widest`].
+    pub widest: Option<f64>,
+    pub why: String,
 }
 
 /// A candidate wall face whose participation in ANY wall pair could not
@@ -213,6 +252,7 @@ pub struct UnpairedRegion {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairThicknessOutcome {
     pub pairs: Vec<FacePair>,
+    pub possible: Vec<PossibleWall>,
     pub unverifiable: Vec<UnpairedRegion>,
 }
 
@@ -804,6 +844,8 @@ fn try_plane_pair(
                                 .to_string(),
                         },
                     ),
+                    kind: PairKind::Section,
+                    widest: None,
                 });
             }
             // else: exact rectangles, exact overlap test says no overlap
@@ -839,6 +881,8 @@ fn try_plane_pair(
                         .to_string(),
                 },
             ),
+            kind: PairKind::Section,
+            widest: None,
         });
         return Ok(());
     }
@@ -871,6 +915,8 @@ fn try_plane_pair(
                             .to_string(),
                     },
                 ),
+                kind: PairKind::Section,
+                widest: None,
             });
             return Ok(());
         }
@@ -1019,6 +1065,7 @@ fn try_cylinder_pair(
     loop_store: &LoopStore,
     edge_store: &EdgeStore,
     curve_store: &CurveStore,
+    surface_store: &SurfaceStore,
     pairs: &mut Vec<FacePair>,
     unverifiable: &mut BTreeMap<FaceId, UnverifiableReason>,
 ) -> Result<(), DfmError> {
@@ -1059,27 +1106,15 @@ fn try_cylinder_pair(
         .get(face_j)
         .ok_or(DfmError::DanglingFaceRef { face: face_j })?;
 
-    let extent_i = axial_extent(
-        face_i_ref,
-        axis_point_i,
-        axis_dir_i,
-        loop_store,
-        edge_store,
-        curve_store,
-    );
-    let extent_j = axial_extent(
-        face_j_ref,
-        axis_point_i,
-        axis_dir_i,
-        loop_store,
-        edge_store,
-        curve_store,
-    );
+    let region = |face| FaceRegion::of(face, loop_store, edge_store, curve_store, surface_store);
+    let overlap = match (region(face_i_ref), region(face_j_ref)) {
+        (Ok(a), Ok(b)) => coaxial_walls_overlap(&a, &b),
+        _ => None,
+    };
 
-    match (extent_i, extent_j) {
-        (Some((vmin_i, vmax_i)), Some((vmin_j, vmax_j))) => {
-            let overlap_v = vmax_i.min(vmax_j) - vmin_i.max(vmin_j);
-            if overlap_v > OVERLAP_EPS {
+    match overlap {
+        Some(opposite) => {
+            if opposite {
                 pairs.push(FacePair {
                     face_a: face_i.min(face_j),
                     face_b: face_i.max(face_j),
@@ -1087,16 +1122,18 @@ fn try_cylinder_pair(
                         thickness_value,
                         Derivation::Analytic {
                             surface_type: SurfaceKind::Cylinder,
-                            method: "coaxial cylinder pair: radius difference, exact \
-                                     axial-extent overlap"
+                            method: "coaxial cylinder pair: radius difference, trimmed walls \
+                                     opposite each other in angle and height"
                                 .to_string(),
                         },
                     ),
+                    kind: PairKind::Section,
+                    widest: None,
                 });
             }
-            // else: exact axial extents, proven no overlap -- not a wall.
+            // else: never opposite each other -- not a wall.
         }
-        _ => mark_ambiguous_pair(face_i, face_j, unverifiable),
+        None => mark_ambiguous_pair(face_i, face_j, unverifiable),
     }
     Ok(())
 }
@@ -1140,8 +1177,9 @@ enum FreeformPairCheck {
     Proven {
         gap_abs: crate::math::enclosure::Interval,
     },
-    /// Outer hull footprints provably disjoint — provably not a pair.
-    Disjoint,
+    /// Provably not a pair: the outer hull footprints are disjoint, or
+    /// there is air between the faces.
+    NotAWall,
     /// Neither provable nor refutable in this base frame.
     Ambiguous(String),
 }
@@ -1179,8 +1217,9 @@ fn check_freeform_base(
     let e1 = n.perpendicular();
     let e2 = n.cross(&e1);
 
-    // Proven-nonzero separation along n (sign-agnostic, matching the S3
-    // plane arm's separation semantics — module docs, freeform section).
+    // Separation along the base's OUTWARD normal. Material lies behind a
+    // face, so a wall has the other face behind the base: a negative gap. A
+    // positive one is two faces looking at each other across air.
     let (Ok(proj_base), Ok(proj_other)) = (
         patch_projection_interval(nurbs_base, &origin, &n),
         patch_projection_interval(nurbs_other, &origin, &n),
@@ -1189,7 +1228,7 @@ fn check_freeform_base(
     };
     let gap = proj_other.sub(&proj_base);
     let gap_abs = if gap.lo() > OVERLAP_EPS {
-        gap
+        return FreeformPairCheck::NotAWall;
     } else if gap.hi() < -OVERLAP_EPS {
         gap.neg()
     } else {
@@ -1210,7 +1249,7 @@ fn check_freeform_base(
     let s_overlap = os_b.hi().min(os_o.hi()) - os_b.lo().max(os_o.lo());
     let t_overlap = ot_b.hi().min(ot_o.hi()) - ot_b.lo().max(ot_o.lo());
     if s_overlap <= OVERLAP_EPS || t_overlap <= OVERLAP_EPS {
-        return FreeformPairCheck::Disjoint;
+        return FreeformPairCheck::NotAWall;
     }
 
     // Proven presence: T7 winding-proven inner rectangles overlap with
@@ -1248,9 +1287,10 @@ fn check_freeform_base(
 ///    has positive dot with `n` (its cone half-angle `t_base < π/2`), and
 ///    every outward normal of the other face has positive dot with `−n`
 ///    (`∠(axis_other, −n) + t_other < π/2`);
-/// 2. *proven nonzero separation*: the projection-hull interval
-///    `proj_other ⊖ proj_base` along `n` is sign-definite — its absolute
-///    value is a proven enclosure of every wall separation;
+/// 2. *proven separation through material*: the projection-hull interval
+///    `proj_other ⊖ proj_base` along `n` is wholly negative (the other face
+///    is behind the base) — its absolute value is a proven enclosure of
+///    every wall separation;
 /// 3. *winding-proven footprint overlap* (T7): both faces' inner
 ///    footprint rectangles exist in the shared `(e1, e2)` frame and
 ///    overlap with positive area. Every interior point of the overlap is
@@ -1259,8 +1299,9 @@ fn check_freeform_base(
 ///    separation exists and lies inside the interval from (2).
 ///
 /// **Proven absence** — the outer hull rectangles (necessary bounds) are
-/// disjoint: no two points project together — silent, like the plane
-/// arm's proven non-overlap.
+/// disjoint: no two points project together — or the other face lies wholly
+/// in FRONT of the base, so what is between them is air. Silent, like the
+/// plane arm's proven non-overlap.
 ///
 /// **Ambiguous** — everything else refuses BOTH faces with a named
 /// reason (the freeform arm's documented conservative-refusal line):
@@ -1321,10 +1362,12 @@ fn try_freeform_pair(
                         depth_i.max(depth_j),
                         conv_i && conv_j,
                     ),
+                    kind: PairKind::Section,
+                    widest: None,
                 });
                 return Ok(());
             }
-            FreeformPairCheck::Disjoint => return Ok(()),
+            FreeformPairCheck::NotAWall => return Ok(()),
             FreeformPairCheck::Ambiguous(detail) => last_detail = detail,
         }
     }
@@ -1405,6 +1448,9 @@ fn try_freeform_plane_screen(
 /// spec §3.2 `fdm.min_wall`'s analyzer). See the module docs for the exact
 /// pairing definitions and the conservative-refusal line.
 ///
+/// Webs of [`DEFAULT_REACH`] mm or more are not listed one by one; use
+/// [`pair_thickness_up_to`] when a rule's limit is larger.
+///
 /// Returns `Err` only for malformed input (a dangling face reference).
 /// Every OTHER outcome — a proven pair, a proven absence, or an honest
 /// "cannot decide" — is a VALUE inside the returned
@@ -1416,6 +1462,32 @@ pub fn pair_thickness(
     edge_store: &EdgeStore,
     curve_store: &CurveStore,
     surface_store: &SurfaceStore,
+) -> Result<PairThicknessOutcome, DfmError> {
+    pair_thickness_up_to(
+        faces,
+        face_store,
+        loop_store,
+        edge_store,
+        curve_store,
+        surface_store,
+        DEFAULT_REACH,
+    )
+}
+
+/// Webs this thick or thicker are left out by [`pair_thickness`], mm.
+pub const DEFAULT_REACH: f64 = 5.0;
+
+/// [`pair_thickness`], listing every web thinner than `reach` (and always
+/// the thinnest one). A web left out is proven to be `reach` or more, and
+/// no thinner than the thinnest wall listed.
+pub fn pair_thickness_up_to(
+    faces: &[FaceId],
+    face_store: &FaceStore,
+    loop_store: &LoopStore,
+    edge_store: &EdgeStore,
+    curve_store: &CurveStore,
+    surface_store: &SurfaceStore,
+    reach: f64,
 ) -> Result<PairThicknessOutcome, DfmError> {
     let mut classified: Vec<(FaceId, Classified)> = Vec::with_capacity(faces.len());
     let mut unverifiable: BTreeMap<FaceId, UnverifiableReason> = BTreeMap::new();
@@ -1623,6 +1695,7 @@ pub fn pair_thickness(
                         loop_store,
                         edge_store,
                         curve_store,
+                        surface_store,
                         &mut pairs,
                         &mut unverifiable,
                     )?;
@@ -1727,13 +1800,56 @@ pub fn pair_thickness(
                         &mut unverifiable,
                     );
                 }
-                _ => {} // Plane/Cylinder cross-kind or anything involving
-                        // `Unsupported`: never a valid pair combination in
-                        // v1 (module docs' named non-goals); `Unsupported`
-                        // faces are already recorded above.
+                // Flat against round is `webs`'s, below. An `Unsupported`
+                // face is already refused by name above, so no pair with
+                // one is dropped in silence.
+                (Classified::Plane { .. }, Classified::Cylinder { .. })
+                | (Classified::Cylinder { .. }, Classified::Plane { .. })
+                | (Classified::Unsupported, _)
+                | (_, Classified::Unsupported) => {}
             }
         }
     }
+
+    let mut web_faces = Vec::new();
+    for (face_id, class) in &classified {
+        if !matches!(
+            class,
+            Classified::Plane { .. } | Classified::Cylinder { .. }
+        ) {
+            continue;
+        }
+        let Some(face) = face_store.get(*face_id) else {
+            continue; // resolved above
+        };
+        match FaceRegion::of(face, loop_store, edge_store, curve_store, surface_store) {
+            Ok(region) => {
+                let edges = face
+                    .all_loops()
+                    .into_iter()
+                    .filter_map(|l| loop_store.get(l))
+                    .flat_map(|l| l.edges.iter().copied())
+                    .collect();
+                web_faces.push(WebFace::new(*face_id, region, edges));
+            }
+            Err(why) => {
+                unverifiable.entry(*face_id).or_insert_with(|| {
+                    UnverifiableReason::UnsupportedTopology {
+                        detail: format!(
+                            "face {face_id}: its boundary could not be read ({why}), so walls \
+                             beside it are not measured"
+                        ),
+                    }
+                });
+            }
+        }
+    }
+    let thinnest = pairs
+        .iter()
+        .map(|p| p.thickness.value)
+        .fold(f64::INFINITY, f64::min);
+    let (found, possible) = webs(&web_faces, thinnest, reach);
+    pairs.extend(found);
 
     let unverifiable_regions: Vec<UnpairedRegion> = unverifiable
         .into_iter()
@@ -1742,6 +1858,7 @@ pub fn pair_thickness(
 
     Ok(PairThicknessOutcome {
         pairs,
+        possible,
         unverifiable: unverifiable_regions,
     })
 }
@@ -2424,9 +2541,9 @@ mod tests {
     #[test]
     fn non_overlapping_freeform_walls_produce_no_pair() {
         let mut s = Stores::new();
-        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Backward);
+        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Forward);
         // Shifted +X by 5: footprints [0,3] vs [5,8] — provably disjoint.
-        let b = wavy_wall(&mut s, 0.0, 0.0, 5.0, FaceOrientation::Forward);
+        let b = wavy_wall(&mut s, 0.0, 0.0, 5.0, FaceOrientation::Backward);
 
         let outcome = pair_thickness(
             &[a, b],
@@ -2457,10 +2574,10 @@ mod tests {
     /// conditions — would pair the disjoint walls above.
     #[test]
     fn mutation_proof_freeform_pair_without_footprint_check_would_fabricate() {
-        // BEFORE (mutant): opposing cones (−Z vs +Z) and separation 1.0
+        // BEFORE (mutant): opposing cones (+Z vs −Z) and separation 1.0
         // along Z hold regardless of the +5 X-shift — the mutant pairs.
-        let axis_a = Vector3::new(0.0, 0.0, -1.0);
-        let axis_b = Vector3::new(0.0, 0.0, 1.0);
+        let axis_a = Vector3::new(0.0, 0.0, 1.0);
+        let axis_b = Vector3::new(0.0, 0.0, -1.0);
         let t = 0.1f64; // representative narrow cones
         let mutant_would_pair = axis_b.dot(&(axis_a * -1.0)).clamp(-1.0, 1.0).acos() + t
             < std::f64::consts::FRAC_PI_2
@@ -2473,8 +2590,8 @@ mod tests {
 
         // AFTER (production): the real analyzer refuses to pair them.
         let mut s = Stores::new();
-        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Backward);
-        let b = wavy_wall(&mut s, 0.0, 0.0, 5.0, FaceOrientation::Forward);
+        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Forward);
+        let b = wavy_wall(&mut s, 0.0, 0.0, 5.0, FaceOrientation::Backward);
         let outcome = pair_thickness(
             &[a, b],
             &s.faces,
@@ -2643,10 +2760,12 @@ mod tests {
     #[test]
     fn opposing_freeform_walls_report_a_proven_bounded_pair() {
         let mut s = Stores::new();
-        // A: wavy ceiling near z = 1, Backward → outward normal ≈ −Z
-        // (down, toward B). B: flat floor at z = 0, Forward → outward ≈ +Z.
-        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Backward);
-        let b = wavy_wall(&mut s, 0.0, 0.0, 0.0, FaceOrientation::Forward);
+        // A: the wavy top near z = 1, outward normal ≈ +Z. B: the flat
+        // underside at z = 0, outward ≈ −Z. The material is between them.
+        // (Until 2026-12-23 this fixture had both the other way round, so
+        // the "wall" it proved was the air between two separate bodies.)
+        let a = wavy_wall(&mut s, 1.0, 0.1, 0.0, FaceOrientation::Forward);
+        let b = wavy_wall(&mut s, 0.0, 0.0, 0.0, FaceOrientation::Backward);
 
         let outcome = pair_thickness(
             &[a, b],
@@ -2700,5 +2819,30 @@ mod tests {
             "a fully proven pair leaves nothing to refuse: {:?}",
             outcome.unverifiable
         );
+    }
+
+    /// The same two patches with their outward sides turned towards each
+    /// other look at one another across AIR: a gap, not a wall.
+    #[test]
+    fn f2_freeform_faces_across_air_are_not_a_wall() {
+        let run = |low: FaceOrientation, high: FaceOrientation| {
+            let mut s = Stores::new();
+            let a = wavy_wall(&mut s, 0.0, 0.0, 0.0, low);
+            let b = wavy_wall(&mut s, 1.0, 0.1, 0.0, high);
+            pair_thickness(
+                &[a, b],
+                &s.faces,
+                &s.loops,
+                &s.edges,
+                &s.curves,
+                &s.surfaces,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let wall = run(FaceOrientation::Backward, FaceOrientation::Forward);
+        assert_eq!(wall.pairs.len(), 1, "material between: {wall:?}");
+        let air = run(FaceOrientation::Forward, FaceOrientation::Backward);
+        assert!(air.pairs.is_empty(), "air between: {:?}", air.pairs);
+        assert!(air.unverifiable.is_empty(), "{:?}", air.unverifiable);
     }
 }

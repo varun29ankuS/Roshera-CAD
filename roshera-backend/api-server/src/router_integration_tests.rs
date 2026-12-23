@@ -5628,6 +5628,30 @@ async fn dfm_check_runs_every_process_pack_on_a_verified_solid() {
             "{pack}: body = {body}"
         );
         assert!(body["animations"].is_array(), "{pack}: body = {body}");
+        if pack == "cnc_3_axis" {
+            // A plain block has no hole and no inside corner: the rules about
+            // those say so instead of passing, and the walls are listed.
+            let of = |rule: &str| {
+                body["verdicts"]
+                    .as_array()
+                    .and_then(|v| v.iter().find(|v| v["rule"] == rule))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                of("cnc.min_hole_diameter")["verdict"]["kind"],
+                "not_applicable",
+                "body = {body}"
+            );
+            let walls = of("cnc.min_wall");
+            assert_eq!(walls["verdict"]["kind"], "pass", "body = {body}");
+            assert_eq!(
+                walls["features"].as_array().map(Vec::len),
+                Some(3),
+                "one row per pair of opposite sides: {walls}"
+            );
+            assert_eq!(walls["features"][0]["value"], 10.0, "{walls}");
+        }
     }
 
     // A cube's walls are vertical: casting draft is violated, and that

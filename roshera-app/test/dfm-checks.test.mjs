@@ -19,7 +19,9 @@ const v = (rule, kind) => ({
       ? { kind: 'pass', margin: { value: 1 } }
       : kind === 'fix'
         ? { kind: 'violation', witnesses: [3], measured: { value: 1 }, limit: { value: 2 } }
-        : { kind: 'unverifiable', regions: [5], reason: { kind: 'unsupported_topology' } },
+        : kind === 'none'
+          ? { kind: 'not_applicable', reason: 'no hole on this part' }
+          : { kind: 'unverifiable', regions: [5], reason: { kind: 'unsupported_topology' } },
   provenance: { kind: 'shop_practice' },
 })
 
@@ -39,6 +41,8 @@ test("a check shows its finding when the report has it -- the one to fix first",
   assert.equal(checkFinding(fdm, 'wall'), 'fdm.min_wall', 'could not be checked: still the finding to show')
   assert.equal(checkFinding(fdm, 'draft'), null)
   assert.equal(checkFinding(null, 'draft'), null)
+  const plain = { pack: 'casting', verdicts: [v('cast.max_wall', 'none'), v('cast.min_wall', 'pass')], summary: { kind: 'pass' } }
+  assert.equal(checkFinding(plain, 'wall'), 'cast.min_wall', 'a rule with something to say goes before one with nothing')
 })
 
 test("a check the report does not hold says which process checks it", () => {

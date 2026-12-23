@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, CircleHelp, Clapperboard, Play, X } from 'lucide-react'
+import { Check, CircleHelp, Clapperboard, Minus, Play, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSceneStore, type CADObject } from '@/stores/scene-store'
 import { useDfmStore } from '@/stores/dfm-store'
@@ -8,6 +8,7 @@ import {
   DFM_PROCESSES,
   dfmRows,
   dfmSummary,
+  facesLabel,
   runDfm,
   verifyPart,
   type DfmPackParams,
@@ -35,10 +36,11 @@ const STATE_STYLE: Record<DfmState, { mark: string; text: string; wash: string }
   fix: { mark: 'text-red-600 dark:text-red-400', text: 'text-red-700 dark:text-red-300', wash: 'bg-red-500/10' },
   unknown: { mark: 'text-amber-600 dark:text-amber-400', text: 'text-amber-700 dark:text-amber-300', wash: 'bg-amber-500/12' },
   pass: { mark: 'text-emerald-600 dark:text-emerald-400', text: 'text-emerald-700 dark:text-emerald-300', wash: 'bg-emerald-500/10' },
+  none: { mark: 'text-muted-foreground', text: 'text-muted-foreground', wash: 'bg-accent/60' },
 }
 
 function StateMark({ state }: { state: DfmState }) {
-  const Icon = state === 'fix' ? X : state === 'unknown' ? CircleHelp : Check
+  const Icon = state === 'fix' ? X : state === 'unknown' ? CircleHelp : state === 'none' ? Minus : Check
   return <Icon size={13} className={cn('shrink-0', STATE_STYLE[state].mark)} aria-hidden />
 }
 
@@ -65,6 +67,8 @@ export function DfmPanel() {
   const focusRule = useDfmStore((s) => s.focusRule)
   const setResult = useDfmStore((s) => s.setResult)
   const focus = useDfmStore((s) => s.focus)
+  const focusFaces = useDfmStore((s) => s.focusFaces)
+  const focusOn = useDfmStore((s) => s.focusOn)
   const playingRule = useDfmStore((s) => s.playingRule)
   const play = useDfmStore((s) => s.play)
 
@@ -163,7 +167,7 @@ export function DfmPanel() {
 
   const shown = report && reportFor === partId ? report : null
   const rows = shown ? dfmRows(shown) : []
-  const summary = shown ? dfmSummary(shown.summary) : null
+  const summary = shown ? dfmSummary(shown.summary, shown.verdicts) : null
   const canRun = !!part && params() !== null && phase.kind !== 'running'
 
   return (
@@ -346,13 +350,15 @@ export function DfmPanel() {
                   {r.state === 'pass' && r.measured && (
                     <span className="font-mono text-[11px] text-muted-foreground">{r.measured}</span>
                   )}
+                  {r.state === 'none' && <span className="text-[11px] text-muted-foreground">{r.why}</span>}
                 </span>
                 {r.state === 'unknown' && (
                   <span className={cn('pl-5 text-[11px] text-muted-foreground', !on && 'line-clamp-2')}>
                     Could not be checked: {r.why}
                   </span>
                 )}
-                {r.faces.length > 0 && (
+                {r.counts && <span className="pl-5 text-[11px] text-muted-foreground">{r.counts}</span>}
+                {!r.counts && r.faces.length > 0 && (
                   <span className="pl-5 text-[11px] text-muted-foreground">
                     {r.faces.length} face{r.faces.length === 1 ? '' : 's'}
                     {on ? ' · shown on the part' : ''}
@@ -360,6 +366,32 @@ export function DfmPanel() {
                 )}
                 {on && <span className="pl-5 text-[11px] text-muted-foreground">Rule: {r.source}</span>}
               </button>
+              {on && r.details.length > 0 && (
+                <ul className="mb-1 ml-5 max-h-56 overflow-y-auto" aria-label={`${r.title}, each one`}>
+                  {r.details.map((d, i) => {
+                    const picked = focusFaces !== null && focusFaces.join() === d.faces.join()
+                    return (
+                      <li key={i}>
+                        <button
+                          type="button"
+                          onClick={() => focusOn(picked ? null : d.faces)}
+                          aria-pressed={picked}
+                          title={d.why || undefined}
+                          className={cn(
+                            'cad-focus flex w-full items-center gap-2 rounded px-2 py-0.5 text-left text-[11px]',
+                            picked ? STATE_STYLE[d.state].wash : 'hover:bg-accent/60',
+                          )}
+                        >
+                          <StateMark state={d.state} />
+                          {d.measured && <span className="shrink-0 font-mono">{d.measured}</span>}
+                          {d.why && <span className={cn('min-w-0 flex-1', !picked && 'truncate')}>{d.why}</span>}
+                          <span className="ml-auto shrink-0 text-muted-foreground">{facesLabel(d.faces)}</span>
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
               {r.state === 'fix' && animationFor(shown?.animations, r.rule) && (
                 <button
                   type="button"

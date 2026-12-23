@@ -107,6 +107,19 @@ test('unverifiable rules in the report keep their kind, regions and reason', () 
   assert.equal(overhang.provenance.note, '45° overhang; practice-derived, no governing standard')
 })
 
+test('the rows under a rule reach the card, and an unknown shape of them is refused', () => {
+  const rule = {
+    ...dfmReport.verdicts[1],
+    features: [{ faces: [4], value: 0.6, limit: 0.8, verdict: 'violation', method: 'gap', bound: { lo: 0.5, hi: 0.6 } }],
+    refused: [{ faces: [56, 57], reason: { kind: 'unsupported_topology', detail: 'd' } }],
+  }
+  assert.deepEqual(parsed('dfm', rule).features, rule.features)
+  assert.deepEqual(parsed('dfm', { ...dfmReport, verdicts: [rule] }).verdicts[0].refused, rule.refused)
+  const none = { rule: 'fdm.min_bore', verdict: { kind: 'not_applicable', reason: 'no hole on this part' }, provenance: rule.provenance }
+  assert.equal(parsed('dfm', none).verdict.kind, 'not_applicable')
+  assert.equal(parseCard('dfm', JSON.stringify({ ...rule, features: [{ faces: [4] }] })).ok, false)
+})
+
 test('a single RuleVerdict still validates as a dfm card', () => {
   const card = parsed('dfm', dfmReport.verdicts[2])
   assert.equal(isDfmReport(card), false)

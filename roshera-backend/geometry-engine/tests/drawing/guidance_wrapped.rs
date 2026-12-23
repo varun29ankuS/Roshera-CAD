@@ -416,9 +416,15 @@ fn no_dfm_verdict_is_reported_by_two_rules() {
     let Some(DfmReading::Verdicts(verdicts)) = pf.dfm.clone() else {
         panic!("the pack ran");
     };
-    let not_pass = verdicts
+    let findings = verdicts
         .iter()
-        .filter(|v| !matches!(v.verdict, geometry_engine::dfm::Verdict::Pass { .. }))
+        .filter(|v| {
+            use geometry_engine::dfm::Verdict;
+            matches!(
+                v.verdict,
+                Verdict::Violation { .. } | Verdict::Unverifiable { .. }
+            )
+        })
         .count();
     let f = Facts {
         part: Some(pf),
@@ -441,5 +447,5 @@ fn no_dfm_verdict_is_reported_by_two_rules() {
         .into_iter()
         .filter(|v| v.rule.starts_with("dfm."))
         .count();
-    assert_eq!(dfm_verdicts, not_pass, "one verdict per pack finding");
+    assert_eq!(dfm_verdicts, findings, "one verdict per pack finding");
 }

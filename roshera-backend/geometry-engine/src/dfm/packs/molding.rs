@@ -10,11 +10,11 @@
 //! `internal_voids` — spec S5) and are out of scope here.
 
 use crate::dfm::analyzers::{face_orientation_field, OrientationOutcome};
+use crate::dfm::packs::common::{RuleFold, Sense};
 use crate::dfm::packs::{Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
 use crate::dfm::report::{
-    Derivation, DfmError, DfmReport, DfmValue, FaceRef, PackParams, RuleVerdict, SurfaceKind,
-    UnverifiableReason, Verdict,
+    Derivation, DfmError, DfmReport, PackParams, RuleVerdict, SurfaceKind, UnverifiableReason,
 };
 use crate::math::enclosure::Interval;
 use crate::math::Vector3;
@@ -103,7 +103,7 @@ fn as_draft_derivation(inner: Derivation) -> Derivation {
             method,
         } => Derivation::Analytic {
             surface_type,
-            method: format!("{method}; mold.draft reads draft angle = |θ − 90°|"),
+            method: draft_method(&method),
         },
         // Freeform F1: a bounded derivation re-tags the same way — the
         // linear conversion preserves the enclosure's provenance fields.
@@ -112,24 +112,15 @@ fn as_draft_derivation(inner: Derivation) -> Derivation {
             refinement_depth,
             converged,
         } => Derivation::BoundedAnalytic {
-            method: format!("{method}; mold.draft reads draft angle = |θ − 90°|"),
+            method: draft_method(&method),
             refinement_depth,
             converged,
         },
     }
 }
 
-/// See [`crate::dfm::packs::fdm::evaluate_overhang`]'s twin for why a
-/// fixed pack-configured constant (here, `min_draft_deg` itself) is still
-/// wrapped in `Derivation::Analytic` — the existing in-tree precedent
-/// (`report.rs` test fixtures) for tagging a non-geometric constant
-/// (`Derivation::BoundedAnalytic`, added by freeform F1, is reserved for
-/// enclosure-derived numbers, which a fixed constant is not).
-fn constant_derivation(method: &str) -> Derivation {
-    Derivation::Analytic {
-        surface_type: SurfaceKind::Plane,
-        method: method.to_string(),
-    }
+fn draft_method(method: &str) -> String {
+    format!("{method}; mold.draft reads draft angle = |θ − 90°|")
 }
 
 enum FaceOutcome {
@@ -259,17 +250,8 @@ fn face_outcome(
 /// to-pull; see [`draft_angle_deg`] for the conversion and its
 /// hand-check).
 ///
-/// ## Multi-face aggregation
-///
-/// Same per-rule precedence as [`crate::dfm::packs::fdm::evaluate_overhang`]
-/// (a proven `Violation` on any face dominates; `Unverifiable` only wins
-/// the rule when no face violates; `measured`/`margin` report the SINGLE
-/// worst-case face, `witnesses`/`regions` name every deciding face in
-/// ascending `FaceId` order) — mirrored here rather than shared code,
-/// since the WORST-CASE DIRECTION is opposite (draft violates on the
-/// MINIMUM angle, overhang violates on the MAXIMUM), which would make a
-/// shared helper's comparator parameter the only thing distinguishing two
-/// three-line call sites.
+/// One row per face; see `packs::common` for how the rule's verdict is
+/// folded.
 pub fn evaluate_draft(
     faces: &[FaceId],
     pull_direction: Vector3,
@@ -280,29 +262,14 @@ pub fn evaluate_draft(
     curve_store: &CurveStore,
     surface_store: &SurfaceStore,
 ) -> Result<RuleVerdict, DfmError> {
-    let mut violations: Vec<(FaceId, DfmValue)> = Vec::new();
-    let mut unverifiable: Vec<(FaceId, UnverifiableReason)> = Vec::new();
-    // The SMALLEST proven margin among passing faces — the binding
-    // constraint (identical to the previous worst-safe-degree tracking:
-    // margin = deg − min_draft_deg is monotone in deg).
-    let mut best_margin: Option<DfmValue> = None;
-
-    let limit_value = || {
-        DfmValue::new(
-            min_draft_deg,
-            constant_derivation("mold.draft threshold: min_draft_deg (pack params)"),
-        )
-    };
-    let offer_margin = |candidate: DfmValue, best: &mut Option<DfmValue>| {
-        let replace = match best {
-            Some(current) => candidate.value < current.value,
-            None => true,
-        };
-        if replace {
-            *best = Some(candidate);
-        }
-    };
-
+    let mut fold = RuleFold::new(
+        DRAFT_RULE_ID,
+        draft_provenance(),
+        Sense::AtLeast,
+        min_draft_deg,
+        "mold.draft threshold: min_draft_deg (pack params)",
+        "no face to check",
+    );
     for &face_id in faces {
         match face_outcome(
             face_id,
@@ -314,97 +281,26 @@ pub fn evaluate_draft(
             surface_store,
         )? {
             FaceOutcome::Measured(deg, derivation) => {
-                if deg < min_draft_deg {
-                    violations.push((face_id, DfmValue::new(deg, as_draft_derivation(derivation))));
-                } else {
-                    let margin =
-                        DfmValue::new(deg - min_draft_deg, as_draft_derivation(derivation));
-                    offer_margin(margin, &mut best_margin);
-                }
+                fold.observe(vec![face_id], deg, as_draft_derivation(derivation))
             }
+            // Freeform F3: decided by the bounded MIN fold (report.rs F1) —
+            // a straddling enclosure can NEVER fold to a passing face.
             FaceOutcome::Bounded {
                 draft_deg,
                 method,
                 refinement_depth,
                 converged,
-            } => {
-                // Freeform F3: decided by the mutation-proofed bounded
-                // MIN fold (report.rs F1) — a straddling enclosure can
-                // NEVER fold to a passing face.
-                match Verdict::from_bounded_min(
-                    draft_deg,
-                    limit_value(),
-                    vec![face_id],
-                    &method,
-                    refinement_depth,
-                    converged,
-                ) {
-                    Verdict::Pass { mut margin } => {
-                        margin.derivation = as_draft_derivation(margin.derivation);
-                        offer_margin(margin, &mut best_margin);
-                    }
-                    Verdict::Violation { mut measured, .. } => {
-                        measured.derivation = as_draft_derivation(measured.derivation);
-                        violations.push((face_id, measured));
-                    }
-                    Verdict::Unverifiable { reason, .. } => {
-                        unverifiable.push((face_id, reason));
-                    }
-                }
-            }
-            FaceOutcome::Unverifiable(reason) => unverifiable.push((face_id, reason)),
+            } => fold.observe_enclosure(
+                vec![face_id],
+                draft_deg,
+                &draft_method(&method),
+                refinement_depth,
+                converged,
+            ),
+            FaceOutcome::Unverifiable(reason) => fold.refuse(vec![face_id], reason),
         }
     }
-
-    if !violations.is_empty() {
-        violations.sort_by_key(|(id, _)| *id);
-        // For a bounded face the value is the enclosure's PROVEN CEILING
-        // (`from_bounded_min`'s violation arm), so the min-fold stays a
-        // proven upper bound on the worst face's true draft.
-        let worst = violations
-            .iter()
-            .min_by(|a, b| a.1.value.total_cmp(&b.1.value))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| {
-                DfmValue::new(
-                    min_draft_deg,
-                    constant_derivation("unreachable: violations checked non-empty above"),
-                )
-            });
-        let witnesses: Vec<FaceRef> = violations.into_iter().map(|(id, _)| id).collect();
-        return Ok(RuleVerdict {
-            rule: DRAFT_RULE_ID.to_string(),
-            verdict: Verdict::Violation {
-                witnesses,
-                measured: worst,
-                limit: limit_value(),
-            },
-            provenance: draft_provenance(),
-        });
-    }
-
-    if !unverifiable.is_empty() {
-        unverifiable.sort_by_key(|(id, _)| *id);
-        let reason = unverifiable[0].1.clone();
-        let regions: Vec<FaceRef> = unverifiable.into_iter().map(|(id, _)| id).collect();
-        return Ok(RuleVerdict {
-            rule: DRAFT_RULE_ID.to_string(),
-            verdict: Verdict::Unverifiable { regions, reason },
-            provenance: draft_provenance(),
-        });
-    }
-
-    let margin = best_margin.unwrap_or_else(|| {
-        DfmValue::new(
-            90.0 - min_draft_deg,
-            constant_derivation("mold.draft: no candidate faces supplied"),
-        )
-    });
-    Ok(RuleVerdict {
-        rule: DRAFT_RULE_ID.to_string(),
-        verdict: Verdict::Pass { margin },
-        provenance: draft_provenance(),
-    })
+    Ok(fold.finish())
 }
 
 /// `mold.side_action` — every hole's axis lies along `±pull`; any other
@@ -452,7 +348,8 @@ pub fn evaluate(
 ) -> Result<DfmReport, DfmError> {
     use crate::dfm::analyzers::features::concave_features;
     use crate::dfm::analyzers::holes::hole_census;
-    use crate::dfm::packs::common::{analytic, relabel, unit_direction, RuleFold, Sense};
+    use crate::dfm::packs::common::{none_allowed, relabel, unit_direction};
+    use crate::dfm::report::Refusal;
 
     let dir = Vector3::new(pull_direction[0], pull_direction[1], pull_direction[2]);
     let draft = evaluate_draft(
@@ -482,38 +379,38 @@ pub fn evaluate(
         TRAPPED_CORE_RULE_ID,
         trapped_core_provenance(),
     );
-    let mut sharp = RuleFold::new(
+    let sharp = none_allowed(
         SHARP_INTERNAL_CORNER_RULE_ID,
         sharp_internal_corner_provenance(),
-        Sense::AtMost,
-        0.0,
+        features
+            .sharp_edges
+            .iter()
+            .map(|e| {
+                (
+                    e.faces.to_vec(),
+                    format!("sharp inside corner (edge {})", e.edge),
+                )
+            })
+            .collect(),
+        features
+            .undetermined
+            .iter()
+            .map(|u| Refusal {
+                faces: u.faces.to_vec(),
+                reason: UnverifiableReason::UnsupportedTopology {
+                    detail: format!("edge {}: convexity could not be derived", u.edge),
+                },
+            })
+            .collect(),
+        "count of sharp concave edges (adjacency graph convexity)",
         "mold.sharp_internal_corner limit: no radius-0 inside corner",
     );
-    let mut witnesses = Vec::new();
-    for e in &features.sharp_edges {
-        witnesses.extend(e.faces);
-    }
-    witnesses.sort_unstable();
-    witnesses.dedup();
-    sharp.observe(
-        witnesses,
-        features.sharp_edges.len() as f64,
-        analytic("count of sharp concave edges (adjacency graph convexity)"),
-    );
-    for u in &features.undetermined {
-        sharp.refuse(
-            u.faces.to_vec(),
-            UnverifiableReason::UnsupportedTopology {
-                detail: format!("edge {}: convexity could not be derived", u.edge),
-            },
-        );
-    }
     Ok(DfmReport::new(
         PackParams::InjectionMolding {
             pull_direction,
             min_draft_deg,
         },
-        vec![draft, side_action, trapped, sharp.finish()],
+        vec![draft, side_action, trapped, sharp],
     ))
 }
 
@@ -521,6 +418,7 @@ pub fn evaluate(
 mod tests {
     use super::*;
     use crate::dfm::packs::fixtures::plane_face_at_theta_deg;
+    use crate::dfm::report::Verdict;
     use crate::math::Point3;
     use crate::primitives::curve::{Arc, Curve, Line, ParameterRange};
     use crate::primitives::edge::{Edge, EdgeOrientation};

@@ -190,13 +190,13 @@ export function registerInspectTools(server: ToolHost) {
       "hole_to_bend, flange_length, developable); 'casting' (draft, min_wall, " +
       "max_wall, internal_fillet, cored_hole, side_core, trapped_core). Every " +
       "threshold is a parameter with a cited default (shop practice, never " +
-      "dressed up as a standard). Returns the kernel's DfmReport verbatim: " +
-      "per-rule verdicts (pass | violation | unverifiable, each with " +
-      "measured/limit values, the faces involved and the threshold's " +
-      "provenance), a summary that is Pass ONLY if every rule passed, and " +
-      "'animations' — one explanation per violation (tool approach, drill " +
-      "plunge, setup cycle, mould separation, layer build, caliper, spindle " +
-      "spin) built from the same measured values.",
+      "dressed up as a standard). Returns the kernel's DfmReport: " +
+      "per-rule verdicts (pass | violation | unverifiable | not_applicable) " +
+      "with the threshold's provenance; under each, 'features' (one row per " +
+      "hole, corner or wall: faces, value, limit) and 'refused' (what could " +
+      "not be judged, and why); a summary that is Pass ONLY if nothing " +
+      "failed or was refused; and 'animations' — one explanation per " +
+      "violation (tool approach, drill plunge).",
     {
       part_id: z.number().int().describe(PART_ID_DOC),
       pack: z
@@ -248,7 +248,7 @@ export function registerInspectTools(server: ToolHost) {
     },
     async (args) => {
       try {
-        return ok(await api("POST", `/api/agent/parts/${args.part_id}/dfm`, dfmBody(args)));
+        return ok(dfmForAgent(await api("POST", `/api/agent/parts/${args.part_id}/dfm`, dfmBody(args))));
       } catch (e) {
         return fail(e);
       }
@@ -698,6 +698,41 @@ export function dfmBody(args: {
     set("min_draft_deg", args.min_draft_deg);
   }
   return body;
+}
+
+/** The most rows of one kind a rule carries to the agent. */
+const DFM_ROWS = 30;
+/** Passing rows only show how close the tightest came. */
+const DFM_PASS_ROWS = 5;
+
+/** A DFM report as the agent reads it: every verdict and summary as the
+ *  kernel gave them, but a rule with hundreds of rows (one per face, on a
+ *  real part) keeps the worst of them and says how many it left out. The
+ *  kernel lists the worst first. */
+export function dfmForAgent(body: unknown): unknown {
+  if (!body || typeof body !== "object") return body;
+  const report = body as Record<string, unknown>;
+  if (!Array.isArray(report.verdicts)) return body;
+  const verdicts = report.verdicts.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const rule = { ...(entry as Record<string, unknown>) };
+    const left: Record<string, number> = {};
+    const keep = (rows: unknown[], most: number, name: string) => {
+      if (rows.length > most) left[name] = rows.length - most;
+      return rows.slice(0, most);
+    };
+    if (Array.isArray(rule.features)) {
+      const failed = (r: unknown) => (r as { verdict?: string }).verdict === "violation";
+      rule.features = [
+        ...keep(rule.features.filter(failed), DFM_ROWS, "violations"),
+        ...keep(rule.features.filter((r) => !failed(r)), DFM_PASS_ROWS, "passes"),
+      ];
+    }
+    if (Array.isArray(rule.refused)) rule.refused = keep(rule.refused, DFM_ROWS, "refused");
+    if (Object.keys(left).length > 0) rule.rows_left_out = left;
+    return rule;
+  });
+  return { ...report, verdicts };
 }
 
 /** A study answer as the agent reads it: everything but the per-vertex

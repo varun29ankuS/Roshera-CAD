@@ -147,7 +147,29 @@ const dfmVerdictSchema = z.discriminatedUnion('kind', [
       reason: unverifiableReasonSchema,
     })
     .passthrough(),
+  z.object({ kind: z.literal('not_applicable'), reason: z.string() }).passthrough(),
 ])
+
+/** `FeatureRow`: one hole, corner, wall or face a rule measured. */
+const dfmFeatureRowSchema = z
+  .object({
+    faces: z.array(z.number().int()),
+    value: z.number(),
+    limit: z.number(),
+    verdict: z.enum(['pass', 'violation']),
+    method: z.string().optional(),
+    bound: dfmBoundSchema.optional(),
+    at_least: z.boolean().optional(),
+  })
+  .passthrough()
+
+/** What a `RuleVerdict` lists under its verdict (absent on older reports). */
+const dfmRowFields = {
+  features: z.array(dfmFeatureRowSchema).optional(),
+  refused: z
+    .array(z.object({ faces: z.array(z.number().int()), reason: unverifiableReasonSchema }).passthrough())
+    .optional(),
+}
 
 const ruleProvenanceSchema = z.discriminatedUnion('kind', [
   z
@@ -169,6 +191,7 @@ const dfmRuleCardSchema = z.object({
   rule: z.string(),
   verdict: dfmVerdictSchema,
   provenance: ruleProvenanceSchema,
+  ...dfmRowFields,
   /** Authoring annotation: display unit for the rule's values ("mm", "°").
    *  NOT a kernel field — the pack defines each rule's domain. */
   unit: z.string().optional(),
@@ -188,7 +211,9 @@ const dfmReportCardSchema = z.object({
   /** `PackParams`, tagged by `pack`; echoed, not interpreted here. */
   params: z.object({ pack: z.string() }).passthrough(),
   verdicts: z.array(
-    z.object({ rule: z.string(), verdict: dfmVerdictSchema, provenance: ruleProvenanceSchema }).passthrough(),
+    z
+      .object({ rule: z.string(), verdict: dfmVerdictSchema, provenance: ruleProvenanceSchema, ...dfmRowFields })
+      .passthrough(),
   ),
   summary: dfmSummarySchema,
   note: z.string().optional(),

@@ -60,10 +60,10 @@ export function processesFor(check: DfmCheck): string[] {
   return DFM_PROCESSES.filter((p) => packs.has(p.pack)).map((p) => p.label)
 }
 
-const RANK: Record<DfmVerdict['kind'], number> = { violation: 0, unverifiable: 1, pass: 2 }
+const RANK: Record<DfmVerdict['kind'], number> = { violation: 0, unverifiable: 1, pass: 2, not_applicable: 3 }
 
 /** The rule to show for a check: the one to fix first, else one that could
- *  not be checked, else a pass; null when the report has none of them. */
+ *  not be checked, else a pass, else one with nothing to check; null when the report has none of them. */
 export function checkFinding(report: Pick<DfmReport, 'verdicts'> | null, check: DfmCheck): string | null {
   if (!report) return null
   const rules = rulesOf(check)

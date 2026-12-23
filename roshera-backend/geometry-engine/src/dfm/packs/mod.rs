@@ -372,12 +372,11 @@ mod tests {
     /// (`fdm.overhang`, `fdm.min_wall`, `fdm.min_bore`, `fdm.trapped_volume`)
     /// against the same lone NURBS face. `fdm.overhang`/`fdm.min_wall`
     /// still read `Unverifiable` (a NURBS face is unsupported for both), so
-    /// `unverifiable` stays 2 — `fdm.min_bore` reads `Pass` (vacuously: a
+    /// `unverifiable` stays 2 — `fdm.min_bore` reads `NotApplicable` (a
     /// NURBS face is not even a candidate for `bore_face_ids`'s
     /// concave-cylinder filter, so `bore_metrics` reports zero bores AND
-    /// zero refusals for it) and `fdm.trapped_volume` ALSO reads `Pass`
-    /// (vacuously: this fixture's solid has no inner shells at all, the
-    /// same shape as `fdm.min_bore`'s own vacuous Pass).
+    /// zero refusals for it) and `fdm.trapped_volume` reads `Pass`: it
+    /// counts enclosed voids, and this solid has none.
     #[test]
     fn nurbs_only_solid_is_inconclusive_never_pass_through_full_report_path() {
         let (surfaces, faces, loops, edges, curves, face_id) = nurbs_face();
@@ -414,8 +413,8 @@ mod tests {
             other => panic!("expected Unverifiable (fdm.min_wall), got {other:?}"),
         }
         match &report.verdicts()[2].verdict {
-            Verdict::Pass { .. } => {}
-            other => panic!("expected Pass (fdm.min_bore, vacuous), got {other:?}"),
+            Verdict::NotApplicable { .. } => {}
+            other => panic!("expected NotApplicable (fdm.min_bore), got {other:?}"),
         }
         match &report.verdicts()[3].verdict {
             Verdict::Pass { .. } => {}

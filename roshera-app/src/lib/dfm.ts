@@ -3,10 +3,12 @@
  * read the report in an engineer's words.
  *
  * The report is the kernel's own (`POST /api/agent/parts/{id}/dfm`,
- * `geometry_engine::dfm::DfmReport`). Every rule answers one of three
- * ways: a proven pass, a proven violation naming its faces, or "could not
- * be checked" with the reason. The last is never shown as a pass -- a
- * check that did not run is not a check that passed.
+ * `geometry_engine::dfm::DfmReport`). Every rule answers one of four
+ * ways: a proven pass, a proven violation naming its faces, "could not be
+ * checked" with the reason, or "nothing here to check". The last two are
+ * never shown as a pass -- a check that did not run is not a check that
+ * passed. Under each rule: one line per hole, corner or wall it measured,
+ * and one per place it could not.
  */
 
 import type { DfmAnimation } from './dfm-animation'
@@ -17,17 +19,48 @@ const API_HOST: string =
 export interface DfmValue {
   value: number
   derivation?: { kind: string; method?: string; surface_type?: string }
+  bound?: { lo: number; hi: number }
+}
+
+/** Why the kernel would not judge something (`UnverifiableReason`). */
+export interface DfmReason {
+  kind: string
+  detail?: string
+  surface_type?: string
+  lo?: number
+  hi?: number
+  limit?: number
 }
 
 export type DfmVerdict =
   | { kind: 'pass'; margin: DfmValue }
   | { kind: 'violation'; witnesses: number[]; measured: DfmValue; limit: DfmValue }
-  | { kind: 'unverifiable'; regions: number[]; reason: { kind: string; detail?: string } }
+  | { kind: 'unverifiable'; regions: number[]; reason: DfmReason }
+  /** The part has nothing this rule is about (no hole, no inside corner). */
+  | { kind: 'not_applicable'; reason: string }
+
+/** One hole, corner, wall or face a rule measured. */
+export interface DfmFeatureRow {
+  faces: number[]
+  value: number
+  limit: number
+  verdict: 'pass' | 'violation'
+  method?: string
+  /** The value is only known to lie in here. */
+  bound?: { lo: number; hi: number }
+  /** Only a floor is known: the true value is `value` or more. */
+  at_least?: boolean
+}
 
 export interface DfmRuleVerdict {
   rule: string
   verdict: DfmVerdict
   provenance: { kind: string; note?: string; [k: string]: unknown }
+  /** Everything measured, worst first. */
+  features?: DfmFeatureRow[]
+  /** Everything that could not be judged -- also when the rule's own
+   *  verdict is a violation found elsewhere on the part. */
+  refused?: { faces: number[]; reason: DfmReason }[]
 }
 
 type V3 = [number, number, number]
@@ -53,7 +86,7 @@ export interface DfmReport {
   animations?: DfmAnimation[]
 }
 
-export type DfmState = 'fix' | 'unknown' | 'pass'
+export type DfmState = 'fix' | 'unknown' | 'pass' | 'none'
 
 /** The processes whose rules exist in the kernel. */
 export const DFM_PROCESSES = [
@@ -114,6 +147,15 @@ function ruleInfo(rule: string) {
 
 const num = (v: number) => (Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100))
 
+/** One measured feature, or one place that could not be judged. */
+export interface DfmDetail {
+  state: 'fix' | 'unknown' | 'pass'
+  /** The measured value, e.g. "2.4 mm"; empty for one not judged. */
+  measured: string
+  why: string
+  faces: number[]
+}
+
 export interface DfmRow {
   rule: string
   title: string
@@ -128,39 +170,94 @@ export interface DfmRow {
   faces: number[]
   /** Where the rule's threshold comes from. */
   source: string
+  /** One line per feature: to fix, then not judged, then fine. */
+  details: DfmDetail[]
+  /** The details counted, e.g. "2 to fix, 1 not checked, 5 fine". */
+  counts: string
 }
 
-const ORDER: Record<DfmState, number> = { fix: 0, unknown: 1, pass: 2 }
+const ORDER: Record<DfmState, number> = { fix: 0, unknown: 1, pass: 2, none: 3 }
+
+/** Why something was not judged, in a line. */
+export function dfmReason(reason: DfmReason, unit = ''): string {
+  if (reason.kind === 'bound_not_separating' && reason.lo !== undefined && reason.hi !== undefined) {
+    const limit = reason.limit === undefined ? '' : `, and the limit ${num(reason.limit)}${unit} is in between`
+    return `somewhere from ${num(reason.lo)} to ${num(reason.hi)}${unit}${limit}`
+  }
+  if (reason.kind === 'unsupported_surface' && reason.surface_type) {
+    return `no exact method for this ${reason.surface_type.replace(/_/g, ' ')} face`
+  }
+  return reason.detail ?? reason.kind.replace(/_/g, ' ')
+}
+
+/** A rule that counts offending places lists each as a 1; its measure says
+ *  nothing the row does not. */
+const countsPlaces = (r: DfmFeatureRow, unit: string) => r.limit === 0 && r.value === 1 && !/mm|°/.test(unit)
+
+/** One line per feature or refusal of a rule: to fix, not judged, fine. */
+export function dfmDetails(rv: DfmRuleVerdict, unit: string): DfmDetail[] {
+  const measured = (r: DfmFeatureRow) =>
+    countsPlaces(r, unit)
+      ? ''
+      : r.bound
+        ? `${num(r.bound.lo)} to ${num(r.bound.hi)}${unit}`
+        : `${r.at_least ? 'at least ' : ''}${num(r.value)}${unit}`
+  const rows = (rv.features ?? []).map((r): DfmDetail => ({
+    state: r.verdict === 'violation' ? 'fix' : 'pass',
+    measured: measured(r), why: '', faces: [...r.faces],
+  }))
+  const refused = (rv.refused ?? []).map((r): DfmDetail => ({
+    state: 'unknown', measured: '', why: dfmReason(r.reason, unit), faces: [...r.faces],
+  }))
+  return [...rows.filter((r) => r.state === 'fix'), ...refused, ...rows.filter((r) => r.state === 'pass')]
+}
+
+/** "2 to fix, 1 not checked, 5 fine". */
+export function dfmCounts(details: DfmDetail[]): string {
+  const n = (s: DfmDetail['state']) => details.filter((d) => d.state === s).length
+  return [[n('fix'), 'to fix'], [n('unknown'), 'not checked'], [n('pass'), 'fine']]
+    .filter(([k]) => k)
+    .map(([k, word]) => `${k} ${word}`)
+    .join(', ')
+}
+
+/** "face 12", "faces 12, 14", "9 faces". */
+export function facesLabel(faces: number[]): string {
+  if (faces.length === 1) return `face ${faces[0]}`
+  return faces.length <= 3 ? `faces ${faces.join(', ')}` : `${faces.length} faces`
+}
 
 /** One row per rule, the ones to fix first, then the ones that could not
- *  be checked, then the passes. */
+ *  be checked, then the passes, then those with nothing to check. */
 export function dfmRows(report: DfmReport): DfmRow[] {
   const rows = report.verdicts.map((rv): DfmRow => {
     const info = ruleInfo(rv.rule)
     const source = rv.provenance.note ?? rv.provenance.kind.replace(/_/g, ' ')
     const v = rv.verdict
+    const details = dfmDetails(rv, info.unit)
+    const shared = { rule: rv.rule, title: info.title, source, details, counts: dfmCounts(details) }
     if (v.kind === 'violation') {
       return {
-        rule: rv.rule, title: info.title, state: 'fix',
+        ...shared, state: 'fix',
         measured: `${num(v.measured.value)}${info.unit}`,
         limit: `${info.cmp} ${num(v.limit.value)}${info.unit}`,
-        why: '', faces: [...v.witnesses], source,
+        why: '', faces: [...v.witnesses],
       }
     }
     if (v.kind === 'unverifiable') {
       return {
-        rule: rv.rule, title: info.title, state: 'unknown', measured: '', limit: '',
-        why: v.reason.detail ?? v.reason.kind.replace(/_/g, ' '),
-        faces: [...v.regions], source,
+        ...shared, state: 'unknown', measured: '', limit: '',
+        why: dfmReason(v.reason, info.unit),
+        faces: [...v.regions],
       }
     }
+    if (v.kind === 'not_applicable') {
+      return { ...shared, state: 'none', measured: '', limit: '', why: v.reason, faces: [] }
+    }
     return {
-      rule: rv.rule, title: info.title, state: 'pass',
-      // The kernel's vacuous-pass sentinel (1e300): no feature of the kind
-      // on this part — nothing to judge, not a huge margin.
-      measured:
-        v.margin.value >= 1e299 ? 'none on this part' : info.unit ? `${num(v.margin.value)}${info.unit} to spare` : '',
-      limit: '', why: '', faces: [], source,
+      ...shared, state: 'pass',
+      measured: info.unit ? `${num(v.margin.value)}${info.unit} to spare` : '',
+      limit: '', why: '', faces: [],
     }
   })
   return rows.sort((a, b) => ORDER[a.state] - ORDER[b.state])
@@ -174,20 +271,49 @@ export function dfmFaceTints(report: DfmReport): { fix: number[]; unknown: numbe
   for (const rv of report.verdicts) {
     if (rv.verdict.kind === 'violation') rv.verdict.witnesses.forEach((f) => fix.add(f))
     if (rv.verdict.kind === 'unverifiable') rv.verdict.regions.forEach((f) => unknown.add(f))
+    rv.refused?.forEach((r) => r.faces.forEach((f) => unknown.add(f)))
   }
   for (const f of fix) unknown.delete(f)
   const sorted = (s: Set<number>) => [...s].sort((a, b) => a - b)
   return { fix: sorted(fix), unknown: sorted(unknown) }
 }
 
-/** The one-line verdict for the whole part. */
-export function dfmSummary(summary: DfmReport['summary']): { state: DfmState; text: string } {
-  if (summary.kind === 'violations') return { state: 'fix', text: `${summary.count} to fix` }
+/** The faces drawn strongest: those of the rule in focus, or of the one line
+ *  of it the user picked. A place not judged stays amber beside a red one. */
+export function dfmFocusTints(
+  report: DfmReport,
+  rule: string | null,
+  only: number[] | null,
+): { fix: number[]; unknown: number[] } {
+  const verdicts = report.verdicts.filter((rv) => rv.rule === rule)
+  const all = dfmFaceTints({ ...report, verdicts })
+  if (!only) return all
+  const red = new Set(all.fix)
+  const amber = new Set(all.unknown)
+  // A line that is fine colours nothing.
+  return { fix: only.filter((f) => red.has(f)), unknown: only.filter((f) => amber.has(f)) }
+}
+
+/** The one-line verdict for the whole part. With the rules at hand it also
+ *  says what was not checked behind the ones to fix. */
+export function dfmSummary(
+  summary: DfmReport['summary'],
+  verdicts: DfmRuleVerdict[] = [],
+): { state: DfmState; text: string } {
+  const plural = (n: number) => `${n} check${n === 1 ? '' : 's'}`
+  if (summary.kind === 'violations') {
+    const open = verdicts.filter((rv) => rv.verdict.kind === 'unverifiable' || (rv.refused?.length ?? 0) > 0).length
+    return { state: 'fix', text: `${summary.count} to fix${open ? `, ${plural(open)} not complete` : ''}` }
+  }
   if (summary.kind === 'inconclusive') {
     const n = summary.unverifiable
-    return { state: 'unknown', text: `${n} check${n === 1 ? '' : 's'} could not run` }
+    if (n === 0) return { state: 'none', text: 'Nothing on this part to check' }
+    return { state: 'unknown', text: `${plural(n)} could not run` }
   }
-  return { state: 'pass', text: 'Every check passed' }
+  return {
+    state: 'pass',
+    text: verdicts.some((rv) => rv.verdict.kind === 'not_applicable') ? 'Every check that applies passed' : 'Every check passed',
+  }
 }
 
 export type DfmRun =

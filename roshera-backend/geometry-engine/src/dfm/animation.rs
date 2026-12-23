@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dfm::analyzers::features::{concave_features, dot3, ConcaveFeatures, EdgeShape};
 use crate::dfm::analyzers::holes::{hole_census, HoleCensus};
-use crate::dfm::report::{DfmReport, FaceRef, PackParams, RuleVerdict, Verdict};
+use crate::dfm::report::{DfmReport, FaceRef, FeatureVerdict, PackParams, RuleVerdict, Verdict};
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
@@ -346,17 +346,25 @@ fn animate_verdict(ctx: &Ctx<'_>, v: &RuleVerdict) -> Option<DfmAnimation> {
         face_tracks: vec![fail_track(witnesses)],
         spin_axis: None,
     };
+    // A tool is shown at the feature whose number is quoted, not at the
+    // first of all the failing ones.
+    let worst = v
+        .features
+        .first()
+        .filter(|r| r.verdict == FeatureVerdict::Violation)
+        .map_or_else(|| witnesses.clone(), |r| r.faces.clone());
+    let worst = worst.as_slice();
     let rule = v.rule.as_str();
     let built = match rule {
-        "cnc.internal_corner_radius" => corner_tool(ctx, base.clone(), m, l),
-        "cnc.corner_reach" => corner_reach(ctx, base.clone(), m, l),
+        "cnc.internal_corner_radius" => corner_tool(ctx, base.clone(), worst, m, l),
+        "cnc.corner_reach" => corner_reach(ctx, base.clone(), worst, m, l),
         "cnc.hole_depth_ratio"
         | "cnc.blind_hole_floor"
         | "cnc.min_hole_diameter"
         | "cnc.standard_drill_size"
-        | "cast.cored_hole" => drill_plunge(ctx, base.clone(), m, l),
+        | "cast.cored_hole" => drill_plunge(ctx, base.clone(), worst, m, l),
         "cnc.hole_access" | "cast.side_core" | "mold.side_action" => {
-            setup_cycle(ctx, base.clone(), m, l)
+            setup_cycle(ctx, base.clone(), worst, m, l)
         }
         "cast.draft" | "mold.draft" => mold_separation(ctx, base.clone(), m, l),
         "fdm.overhang" => layer_build(ctx, base.clone(), m, l),
@@ -365,7 +373,7 @@ fn animate_verdict(ctx: &Ctx<'_>, v: &RuleVerdict) -> Option<DfmAnimation> {
             || r.ends_with("max_wall")
             || r == "sheet.uniform_thickness" =>
         {
-            caliper(ctx, base.clone(), m, l)
+            caliper(ctx, base.clone(), worst, m, l)
         }
         _ => None,
     };
@@ -375,14 +383,20 @@ fn animate_verdict(ctx: &Ctx<'_>, v: &RuleVerdict) -> Option<DfmAnimation> {
 /// `cnc.internal_corner_radius`: an end mill of the LIMIT's diameter
 /// descends along the corner's setup direction and stops where its side
 /// meets the two walls — leaving its own radius where the part has `m`.
-fn corner_tool(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<DfmAnimation> {
+fn corner_tool(
+    ctx: &Ctx<'_>,
+    mut a: DfmAnimation,
+    worst: &[FaceRef],
+    m: f64,
+    l: f64,
+) -> Option<DfmAnimation> {
     let setups = setups_of(ctx.params);
     let tool_r = l;
     // The corner: a sharp concave Line edge between two witness faces, or
     // a witness corner cylinder whose radius is the measured value.
     let (top, bottom, dir) = if m == 0.0 {
         ctx.features.sharp_edges.iter().find_map(|e| {
-            if !(a.faces.contains(&e.faces[0]) && a.faces.contains(&e.faces[1])) {
+            if !(worst.contains(&e.faces[0]) && worst.contains(&e.faces[1])) {
                 return None;
             }
             let EdgeShape::Line { direction } = e.shape else {
@@ -414,7 +428,7 @@ fn corner_tool(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<Dfm
         })?
     } else {
         ctx.features.cavity_cylinders.iter().find_map(|c| {
-            if !c.faces.iter().any(|f| a.faces.contains(f)) || (c.radius - m).abs() > 1e-9 {
+            if !c.faces.iter().any(|f| worst.contains(f)) || (c.radius - m).abs() > 1e-9 {
                 return None;
             }
             let d = *setups
@@ -469,10 +483,16 @@ fn corner_tool(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<Dfm
 /// `cnc.corner_reach`: the largest tool that fits the fillet (Ø 2r) has a
 /// cutting length `limit × 2r`; it descends and its flutes run out before
 /// the corner's measured depth.
-fn corner_reach(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<DfmAnimation> {
+fn corner_reach(
+    ctx: &Ctx<'_>,
+    mut a: DfmAnimation,
+    worst: &[FaceRef],
+    m: f64,
+    l: f64,
+) -> Option<DfmAnimation> {
     let setups = setups_of(ctx.params);
     let c = ctx.features.cavity_cylinders.iter().find(|c| {
-        c.faces.iter().any(|f| a.faces.contains(f))
+        c.faces.iter().any(|f| worst.contains(f))
             && c.radius > 0.0
             && (c.length() / (2.0 * c.radius) - m).abs() <= 1e-9
     })?;
@@ -511,12 +531,18 @@ fn corner_reach(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<Df
 
 /// Hole rules: a drill of the hole's diameter plunges from the entry along
 /// the hole axis to its measured drilled length.
-fn drill_plunge(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<DfmAnimation> {
+fn drill_plunge(
+    ctx: &Ctx<'_>,
+    mut a: DfmAnimation,
+    worst: &[FaceRef],
+    m: f64,
+    l: f64,
+) -> Option<DfmAnimation> {
     let h = ctx
         .census
         .holes
         .iter()
-        .find(|h| h.faces.iter().any(|f| a.faces.contains(f)))?;
+        .find(|h| h.faces.iter().any(|f| worst.contains(f)))?;
     let axis = h.stack.axis;
     let entry = h.stack.entry_point;
     let depth = if h.drilled_length.is_finite() {
@@ -562,13 +588,19 @@ fn drill_plunge(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<Df
 
 /// Hole access / side cores: each setup (or pull) direction is shown in
 /// turn; then the direction the hole actually needs.
-fn setup_cycle(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, _l: f64) -> Option<DfmAnimation> {
+fn setup_cycle(
+    ctx: &Ctx<'_>,
+    mut a: DfmAnimation,
+    worst: &[FaceRef],
+    m: f64,
+    _l: f64,
+) -> Option<DfmAnimation> {
     let setups = setups_of(ctx.params);
     let (anchor, need) = if let Some(h) = ctx
         .census
         .holes
         .iter()
-        .find(|h| h.faces.iter().any(|f| a.faces.contains(f)))
+        .find(|h| h.faces.iter().any(|f| worst.contains(f)))
     {
         (h.stack.entry_point, neg(h.stack.axis))
     } else {
@@ -576,7 +608,7 @@ fn setup_cycle(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, _l: f64) -> Option<Df
             .census
             .unrecognised
             .iter()
-            .find(|b| b.faces.iter().any(|f| a.faces.contains(f)))?;
+            .find(|b| b.faces.iter().any(|f| worst.contains(f)))?;
         (faces_centroid(ctx.model, &b.faces)?, b.axis)
     };
     let n = setups.len().max(1) as f64;
@@ -820,9 +852,14 @@ fn spindle_spin(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64) -> Option<DfmAnimati
 
 /// Wall rules: caliper jaws close on a witness wall pair whose separation
 /// is the measured value.
-fn caliper(ctx: &Ctx<'_>, mut a: DfmAnimation, m: f64, l: f64) -> Option<DfmAnimation> {
-    let planes: Vec<(FaceId, [f64; 3], [f64; 3])> = a
-        .faces
+fn caliper(
+    ctx: &Ctx<'_>,
+    mut a: DfmAnimation,
+    worst: &[FaceRef],
+    m: f64,
+    l: f64,
+) -> Option<DfmAnimation> {
+    let planes: Vec<(FaceId, [f64; 3], [f64; 3])> = worst
         .iter()
         .filter_map(|&f| match ctx.features.geometry(f) {
             Some(FaceGeometry::Plane { origin, normal }) => Some((f, *origin, *normal)),

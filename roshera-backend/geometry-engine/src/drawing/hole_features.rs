@@ -315,21 +315,21 @@ fn norm(a: [f64; 3]) -> f64 {
 
 /// Kind of a cavity wall of revolution.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum WallKind {
+pub(crate) enum WallKind {
     Cylinder { radius: f64 },
     Cone { half_angle: f64 },
 }
 
 /// A cavity wall: every face of the solid on one cylinder / cone surface.
 #[derive(Debug, Clone)]
-struct Wall {
-    faces: Vec<u32>,
-    kind: WallKind,
+pub(crate) struct Wall {
+    pub(crate) faces: Vec<u32>,
+    pub(crate) kind: WallKind,
     /// Axis point (cylinder origin / cone apex) and unit axis.
-    o: [f64; 3],
-    k: [f64; 3],
-    /// Union of the faces' station ranges.
-    range: [f64; 2],
+    pub(crate) o: [f64; 3],
+    pub(crate) k: [f64; 3],
+    /// Union of the faces' station ranges, measured from `o` along `k`.
+    pub(crate) range: [f64; 2],
 }
 
 /// What a wall end opens onto.
@@ -363,8 +363,14 @@ fn tol_for(size: f64) -> f64 {
     LEN_TOL * size.max(1.0)
 }
 
-/// Every cavity wall of revolution in the graph, faces on one surface merged.
-fn cavity_walls(g: &AttributedAdjacencyGraph) -> Vec<Wall> {
+/// Every cavity wall of revolution in the graph: the faces of one surface
+/// whose stretches along the axis overlap or meet (a wall split at its seam).
+/// Two stretches of one cylinder with a gap between them -- two blind holes
+/// drilled towards each other, the two ears of a fork -- are two walls.
+///
+/// The drawing's hole callouts and the manufacturability rules both read
+/// walls from here, so they cannot disagree about how long a bore is.
+pub(crate) fn cavity_walls(g: &AttributedAdjacencyGraph) -> Vec<Wall> {
     let mut walls: Vec<(Wall, FaceGeometry)> = Vec::new();
     for n in &g.nodes {
         if n.cavity != Some(true) {
@@ -392,46 +398,56 @@ fn cavity_walls(g: &AttributedAdjacencyGraph) -> Vec<Wall> {
             ),
             _ => continue,
         };
-        // One wall = the faces of one surface whose stretches along the axis
-        // overlap or meet (a wall split at its seam). Two stretches of one
-        // cylinder with material between them -- two blind holes drilled
-        // towards each other on one axis -- are two walls.
-        let tol = match &kind {
-            WallKind::Cylinder { radius } => tol_for(*radius),
-            WallKind::Cone { .. } => tol_for(range[0].abs().max(range[1].abs())),
-        };
-        // A face's stations are measured from ITS surface's origin along ITS
-        // axis; two faces of one cylinder can have different origins (two
-        // tools on one axis), so the range is restated in the wall's frame
-        // before it is compared or merged.
-        let in_wall_frame = |w: &Wall| -> [f64; 2] {
-            let offset = dot(sub(o, w.o), w.k);
-            let sign = if dot(k, w.k) < 0.0 { -1.0 } else { 1.0 };
-            let a = offset + sign * range[0];
-            let b = offset + sign * range[1];
-            [a.min(b), a.max(b)]
-        };
-        if let Some((w, _)) = walls.iter_mut().find(|(w, geom)| {
-            let r = in_wall_frame(w);
-            same_surface(geom, &n.geometry) && r[0] <= w.range[1] + tol && r[1] >= w.range[0] - tol
-        }) {
-            let r = in_wall_frame(w);
-            w.faces.push(n.face);
-            w.range = [w.range[0].min(r[0]), w.range[1].max(r[1])];
-        } else {
-            walls.push((
-                Wall {
-                    faces: vec![n.face],
-                    kind,
-                    o,
-                    k,
-                    range,
-                },
-                n.geometry.clone(),
-            ));
+        walls.push((
+            Wall {
+                faces: vec![n.face],
+                kind,
+                o,
+                k,
+                range,
+            },
+            n.geometry.clone(),
+        ));
+    }
+    // Join until nothing more joins: a face between two others can come
+    // last, and only then do all three meet.
+    let mut i = 0;
+    while i < walls.len() {
+        let met = (i + 1..walls.len()).find_map(|j| {
+            let r = meeting_range(&walls[i], &walls[j])?;
+            Some((j, r))
+        });
+        match met {
+            Some((j, r)) => {
+                let (joined, _) = walls.remove(j);
+                let w = &mut walls[i].0;
+                w.faces.extend(joined.faces);
+                w.range = [w.range[0].min(r[0]), w.range[1].max(r[1])];
+            }
+            None => i += 1,
         }
     }
     walls.into_iter().map(|(w, _)| w).collect()
+}
+
+/// `b`'s stretch restated in `a`'s frame, when both lie on one surface and
+/// the stretches overlap or meet. A face's stations are measured from ITS
+/// surface's origin along ITS axis; two faces of one cylinder can have
+/// different origins and opposite axes (two tools on one axis).
+fn meeting_range(a: &(Wall, FaceGeometry), b: &(Wall, FaceGeometry)) -> Option<[f64; 2]> {
+    if !same_surface(&a.1, &b.1) {
+        return None;
+    }
+    let (w, x) = (&a.0, &b.0);
+    let offset = dot(sub(x.o, w.o), w.k);
+    let sign = if dot(x.k, w.k) < 0.0 { -1.0 } else { 1.0 };
+    let (p, q) = (offset + sign * x.range[0], offset + sign * x.range[1]);
+    let r = [p.min(q), p.max(q)];
+    let tol = match w.kind {
+        WallKind::Cylinder { radius } => tol_for(radius),
+        WallKind::Cone { .. } => tol_for(x.range[0].abs().max(x.range[1].abs())),
+    };
+    (r[0] <= w.range[1] + tol && r[1] >= w.range[0] - tol).then_some(r)
 }
 
 /// Radius of a wall at a station.
@@ -1420,5 +1436,43 @@ pub(crate) fn restate_hole_sites(
         let letter = super::hole_table::tag_letter(gi);
         s.tag = format!("{letter}{}", counters[gi]);
         s.group = letter;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bore cut into three faces, the middle one listed last: only once it
+    /// joins do the other two meet. Beside it, the same bore again after a
+    /// gap: a wall of its own.
+    #[test]
+    fn f4_three_faces_of_one_bore_are_one_wall_in_any_order() {
+        let node = |face: u32, lo: f64, hi: f64| crate::readable::adjacency::AagNode {
+            face,
+            geometry: FaceGeometry::Cylinder {
+                origin: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                radius: 3.0,
+            },
+            cavity: Some(true),
+            station_range: Some([lo, hi]),
+            loop_count: 1,
+            arcs: vec![],
+        };
+        let g = AttributedAdjacencyGraph {
+            solid: 1,
+            nodes: vec![
+                node(1, 0.0, 5.0),
+                node(2, 10.0, 15.0),
+                node(3, 5.0, 10.0),
+                node(4, 20.0, 25.0),
+            ],
+            arcs: vec![],
+            boundary_edges: vec![],
+            non_manifold_edges: vec![],
+        };
+        let ranges: Vec<_> = cavity_walls(&g).iter().map(|w| w.range).collect();
+        assert_eq!(ranges, vec![[0.0, 15.0], [20.0, 25.0]]);
     }
 }

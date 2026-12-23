@@ -13,35 +13,36 @@
 //! [`EdgeConvexity::Undetermined`] arc is reported as
 //! [`ConcaveFeatures::undetermined`] and the consuming rule refuses on it.
 //!
-//! ## Cavity cylinders: hole or corner is decided by SWEEP, exactly
+//! ## Cavity cylinders: hole or corner is decided by how far round they go
 //!
 //! A cavity cylinder (material surrounding the axis — a bore wall, a
-//! pocket's vertical corner radius, a slot end, a bend's inside) is merged
-//! across every face of the solid on the same surface (the boolean splits
-//! one wall into several faces; [`crate::readable::adjacency`]'s own
-//! `same_surface`). Its angular SWEEP is read exactly off its circular rim
-//! edges: an `Arc` edge covers `|sweep_angle| · |Δt|` (the arc is
-//! `angle = start + sweep·t`, `primitives/curve.rs`), a `Circle` edge
-//! `2π · |Δt|`; spans are summed per rim station across the merged faces.
-//! A wall whose rims close a full turn (`2π`) is a HOLE; a partial wall is a
-//! corner radius / slot end / bend — a tool or a bend forms it. A wall with
-//! no circular rim at all has an unknown sweep (`None`), and consumers treat
-//! it as an unresolved hole, never as a corner. This is the gate that keeps
-//! a 1 mm pocket-corner fillet from reading as a Ø2 hole.
+//! pocket's vertical corner radius, a slot end, a bend's inside) is one wall:
+//! the faces of one cylinder that meet along its axis, joined by the same
+//! routine the drawing's hole callouts use
+//! ([`crate::drawing::hole_features`]'s `cavity_walls`). Two bores on one
+//! axis with a gap between them stay two.
+//!
+//! How far round the axis the wall goes is read from its own trimmed
+//! boundary, whatever curve the rims are ([`super::face_region`]). A wall
+//! that closes on itself is a HOLE; one that does not is a corner radius,
+//! slot end or bend. When the boundary cannot be read the wall is neither:
+//! [`CavityCylinder::unread`] says why, and every rule that asks about holes
+//! OR corners refuses it by name. This is the gate that keeps a 1 mm
+//! pocket-corner fillet from reading as a Ø2 hole.
 
-use std::collections::BTreeMap;
-
+use crate::dfm::analyzers::face_region::{angular_extent, AngularExtent, FaceRegion};
 use crate::dfm::report::DfmError;
+use crate::drawing::hole_features::{cavity_walls, WallKind};
 use crate::primitives::curve::{Arc, Circle, Line};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::readable::adjacency::{
-    attributed_adjacency_graph, same_surface, AttributedAdjacencyGraph, EdgeConvexity, FaceGeometry,
+    attributed_adjacency_graph, AttributedAdjacencyGraph, EdgeConvexity, FaceGeometry,
 };
 
-/// A full turn, with a round-off allowance on summed rim spans.
+/// A full turn, with a round-off allowance.
 const FULL_TURN: f64 = std::f64::consts::TAU - 1e-9;
 /// Parallel-direction threshold on `|a·b|` (the hole recogniser's).
 pub(crate) const PARALLEL_COS: f64 = 1.0 - 1e-9;
@@ -80,7 +81,7 @@ pub struct UndeterminedEdge {
     pub faces: [FaceId; 2],
 }
 
-/// Every face of the solid on one cavity cylinder surface, merged.
+/// One cavity cylinder wall: faces of one cylinder that meet along its axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CavityCylinder {
     /// Faces on the surface, ascending.
@@ -91,24 +92,39 @@ pub struct CavityCylinder {
     pub radius: f64,
     /// `[min, max]` station along `axis` from `origin`, union over faces.
     pub station: [f64; 2],
-    /// Largest angular coverage of any rim station, radians; `None` when
-    /// the wall has no circular rim edge to read it from.
+    /// How far round the axis the wall goes, radians: `2π` when it closes
+    /// on itself. `None` when its boundary could not be read.
     pub sweep: Option<f64>,
+    /// Why [`Self::sweep`] is `None`.
+    pub unread: Option<String>,
     /// True when some face of the wall meets a face of ANOTHER surface
     /// tangentially (a blend transition).
     pub tangent: bool,
 }
 
 impl CavityCylinder {
-    /// Rims close a full turn: a hole wall, not a corner.
+    /// The wall closes on itself: a hole, not a corner.
     pub fn is_full_turn(&self) -> bool {
         self.sweep.is_some_and(|s| s >= FULL_TURN)
     }
-    /// Rims PROVABLY cover less than a full turn: a corner, slot end or bend.
+    /// The wall does not close: a corner, slot end or bend.
     pub fn is_partial(&self) -> bool {
         self.sweep.is_some_and(|s| s < FULL_TURN)
     }
-    /// Axial length of the merged wall.
+    /// Why nobody can say whether this is a hole or a corner, in one line;
+    /// `None` when it is known.
+    pub fn unknown_extent(&self) -> Option<String> {
+        self.sweep.is_none().then(|| {
+            format!(
+                "round face {:?} of radius {:.4}: whether it is a hole or a corner is not known \
+                 ({})",
+                self.faces,
+                self.radius,
+                self.unread.as_deref().unwrap_or("its extent was not read")
+            )
+        })
+    }
+    /// Axial length of the wall.
     pub fn length(&self) -> f64 {
         self.station[1] - self.station[0]
     }
@@ -175,34 +191,19 @@ fn edge_shape(model: &BRepModel, edge_id: EdgeId) -> EdgeShape {
     EdgeShape::Other
 }
 
-/// `(station along axis, span radians)` of a circular rim edge about the
-/// axis `(o, k)`, or `None` when the edge is not such a rim.
-pub(crate) fn rim_span(
-    model: &BRepModel,
-    edge_id: EdgeId,
-    o: [f64; 3],
-    k: [f64; 3],
-) -> Option<(f64, f64)> {
-    let edge = model.edges.get(edge_id)?;
-    let curve = model.curves.get(edge.curve_id)?;
-    let any = curve.as_any();
-    let dt = (edge.param_range.end - edge.param_range.start).abs();
-    let (center, normal, span) = if let Some(arc) = any.downcast_ref::<Arc>() {
-        (arc.center, arc.normal, arc.sweep_angle.abs() * dt)
-    } else if let Some(c) = any.downcast_ref::<Circle>() {
-        (c.center(), c.normal(), std::f64::consts::TAU * dt)
-    } else {
-        return None;
+/// Is the edge a circle or arc about the axis `(o, k)`?
+pub(crate) fn is_rim_about(model: &BRepModel, edge_id: EdgeId, o: [f64; 3], k: [f64; 3]) -> bool {
+    let EdgeShape::Rim { center, normal, .. } = edge_shape(model, edge_id) else {
+        return false;
     };
-    let n = [normal.x, normal.y, normal.z];
-    if dot3(n, k).abs() < PARALLEL_COS {
-        return None;
+    if dot3(normal, k).abs() < PARALLEL_COS {
+        return false;
     }
-    let d = [center.x - o[0], center.y - o[1], center.z - o[2]];
+    let d = [center[0] - o[0], center[1] - o[1], center[2] - o[2]];
     let s = dot3(d, k);
     let off = [d[0] - k[0] * s, d[1] - k[1] * s, d[2] - k[2] * s];
     let tol = 1e-6 * o.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-    (dot3(off, off).sqrt() <= tol).then_some((s, span))
+    dot3(off, off).sqrt() <= tol
 }
 
 /// Build the census for `solid_id`.
@@ -232,85 +233,46 @@ pub fn concave_features(model: &BRepModel, solid_id: SolidId) -> Result<ConcaveF
         }
     }
 
-    // Cavity cylinders merged by surface.
-    let mut groups: Vec<(CavityCylinder, FaceGeometry)> = Vec::new();
-    for n in &graph.nodes {
-        if n.cavity != Some(true) {
+    let mut cavity_cylinders = Vec::new();
+    for wall in cavity_walls(&graph) {
+        let WallKind::Cylinder { radius } = wall.kind else {
             continue;
-        }
-        let FaceGeometry::Cylinder {
-            origin,
-            axis,
+        };
+        let mut faces = wall.faces;
+        faces.sort_unstable();
+        let regions: Vec<_> = faces
+            .iter()
+            .filter_map(|&f| model.faces.get(f))
+            .map(|f| {
+                FaceRegion::of(
+                    f,
+                    &model.loops,
+                    &model.edges,
+                    &model.curves,
+                    &model.surfaces,
+                )
+            })
+            .collect();
+        let (sweep, unread) = match angular_extent(&regions) {
+            AngularExtent::Full => (Some(std::f64::consts::TAU), None),
+            AngularExtent::Partial(s) => (Some(s), None),
+            AngularExtent::Unknown(why) => (None, Some(why)),
+        };
+        let tangent = faces.iter().any(|&f| {
+            graph.neighbours(f).into_iter().any(|(a, other)| {
+                a.convexity == EdgeConvexity::Tangent && !a.same_surface && !faces.contains(&other)
+            })
+        });
+        cavity_cylinders.push(CavityCylinder {
+            faces,
+            origin: wall.o,
+            axis: wall.k,
             radius,
-        } = &n.geometry
-        else {
-            continue;
-        };
-        let Some(range) = n.station_range else {
-            continue;
-        };
-        if let Some((g, _)) = groups
-            .iter_mut()
-            .find(|(_, geom)| same_surface(geom, &n.geometry))
-        {
-            g.faces.push(n.face);
-            g.station = [g.station[0].min(range[0]), g.station[1].max(range[1])];
-        } else {
-            groups.push((
-                CavityCylinder {
-                    faces: vec![n.face],
-                    origin: *origin,
-                    axis: *axis,
-                    radius: *radius,
-                    station: range,
-                    sweep: None,
-                    tangent: false,
-                },
-                n.geometry.clone(),
-            ));
-        }
-    }
-
-    let mut cavity_cylinders = Vec::with_capacity(groups.len());
-    for (mut g, _) in groups {
-        g.faces.sort_unstable();
-        let mut spans: BTreeMap<i64, f64> = BTreeMap::new();
-        // An edge two faces of the same wall share (a split along a rim)
-        // is one piece of rim, counted once.
-        let mut seen_edges: std::collections::BTreeSet<EdgeId> = Default::default();
-        let tol = 1e-6 * g.radius.max(1.0);
-        for &f in &g.faces {
-            let Some(face) = model.faces.get(f) else {
-                continue;
-            };
-            let mut loops = vec![face.outer_loop];
-            loops.extend_from_slice(&face.inner_loops);
-            for lid in loops {
-                let Some(lp) = model.loops.get(lid) else {
-                    continue;
-                };
-                for &e in &lp.edges {
-                    if !seen_edges.insert(e) {
-                        continue;
-                    }
-                    if let Some((s, span)) = rim_span(model, e, g.origin, g.axis) {
-                        // Bucket stations to the tolerance grid.
-                        let key = (s / tol).round() as i64;
-                        *spans.entry(key).or_insert(0.0) += span;
-                    }
-                }
-            }
-            for (a, other) in graph.neighbours(f) {
-                if a.convexity == EdgeConvexity::Tangent
-                    && !a.same_surface
-                    && !g.faces.contains(&other)
-                {
-                    g.tangent = true;
-                }
-            }
-        }
-        g.sweep = spans.values().copied().reduce(f64::max);
-        cavity_cylinders.push(g);
+            station: wall.range,
+            sweep,
+            unread,
+            tangent,
+        });
     }
 
     // Constant-radius fillets on a STRAIGHT spine are exact cylinders the
@@ -333,6 +295,7 @@ pub fn concave_features(model: &BRepModel, solid_id: SolidId) -> Result<ConcaveF
                 radius: fc.radius,
                 station: fc.station,
                 sweep: Some(fc.sweep),
+                unread: None,
                 tangent: true,
             });
         }

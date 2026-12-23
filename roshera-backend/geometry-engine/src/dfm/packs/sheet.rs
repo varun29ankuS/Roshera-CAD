@@ -39,13 +39,17 @@
 use std::collections::BTreeMap;
 
 use crate::dfm::analyzers::features::{concave_features, dot3, ConcaveFeatures, EdgeShape};
+use crate::dfm::analyzers::thickness::DEFAULT_REACH;
+use crate::dfm::analyzers::PairKind;
 use crate::dfm::packs::common::{
-    analytic, analytic_on, solid_face_ids, solid_wall_pairs, RuleFold, Sense,
+    analytic, analytic_on, fold_wall_pairs, none_allowed, solid_face_ids, solid_wall_pairs,
+    RuleFold, Sense, NO_WALL,
 };
 use crate::dfm::packs::{Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
 use crate::dfm::report::{
-    DfmError, DfmReport, PackParams, RuleVerdict, SheetMetalParams, SurfaceKind, UnverifiableReason,
+    DfmError, DfmReport, PackParams, Refusal, RuleVerdict, SheetMetalParams, SurfaceKind,
+    UnverifiableReason,
 };
 use crate::primitives::curve::{Arc, Circle, Line};
 use crate::primitives::edge::EdgeId;
@@ -372,7 +376,14 @@ fn flanges(model: &BRepModel, features: &ConcaveFeatures, t: f64, tol: f64) -> V
 }
 
 fn refuse_no_t(rule: &'static str, prov: RuleProvenance, faces: &[FaceId]) -> RuleVerdict {
-    let mut f = RuleFold::new(rule, prov, Sense::AtLeast, 0.0, "n/a: thickness unknown");
+    let mut f = RuleFold::new(
+        rule,
+        prov,
+        Sense::AtLeast,
+        0.0,
+        "n/a: thickness unknown",
+        "no sheet thickness",
+    );
     f.refuse(
         faces.to_vec(),
         UnverifiableReason::UnsupportedTopology {
@@ -390,11 +401,19 @@ pub fn evaluate(
 ) -> Result<DfmReport, DfmError> {
     let faces = solid_face_ids(model, solid_id)?;
     let features = concave_features(model, solid_id)?;
-    let walls = solid_wall_pairs(model, &faces)?;
-    // The thinnest proven pair is the gauge ONLY when every face was
-    // paired: an unpaired face may bound a thinner wall, and then the
-    // thinnest PROVEN pair is merely the part's width — never a gauge.
-    let inferred = if walls.unverifiable.is_empty() {
+    // A web between a hole and a cut edge is not the sheet's thickness; the
+    // hole rules below own it.
+    let mut walls = solid_wall_pairs(model, &faces, params.thickness.unwrap_or(DEFAULT_REACH))?;
+    walls.pairs.retain(|p| p.kind != PairKind::Web);
+    walls.possible.retain(|p| p.kind != PairKind::Web);
+    // The thinnest proven section is the gauge ONLY when every face was
+    // settled: an unsettled face may bound a thinner wall, and then the
+    // thinnest PROVEN pair is merely the part's width — never a gauge. A
+    // thickness known only within bounds is no gauge either.
+    let settled = walls.unverifiable.is_empty()
+        && walls.possible.is_empty()
+        && walls.pairs.iter().all(|p| p.thickness.bound.is_none());
+    let inferred = if settled {
         walls
             .pairs
             .iter()
@@ -406,36 +425,38 @@ pub fn evaluate(
     let t = params.thickness.or(inferred);
 
     let developable = {
-        let mut f = RuleFold::new(
-            DEVELOPABLE_RULE_ID,
-            developable_provenance(),
-            Sense::AtMost,
-            0.0,
-            "sheet.developable limit: no doubly curved face",
-        );
         let mut bad = Vec::new();
+        let mut undecided = Vec::new();
         for n in &features.graph.nodes {
             match &n.geometry {
-                FaceGeometry::Sphere { .. } | FaceGeometry::Torus { .. } => bad.push(n.face),
-                FaceGeometry::Other { .. } if features.resolved_fillets.contains(&n.face) => {}
-                FaceGeometry::Other { type_name } => f.refuse(
+                FaceGeometry::Sphere { .. } | FaceGeometry::Torus { .. } => bad.push((
                     vec![n.face],
-                    UnverifiableReason::UnsupportedTopology {
-                        detail: format!(
-                            "face {} is a {type_name} surface: developability not decided",
-                            n.face
-                        ),
-                    },
-                ),
+                    "face curves two ways: it cannot be bent from flat stock".to_string(),
+                )),
+                FaceGeometry::Other { type_name }
+                    if !features.resolved_fillets.contains(&n.face) =>
+                {
+                    undecided.push(Refusal {
+                        faces: vec![n.face],
+                        reason: UnverifiableReason::UnsupportedTopology {
+                            detail: format!(
+                                "face {} is a {type_name} surface: developability not decided",
+                                n.face
+                            ),
+                        },
+                    })
+                }
                 _ => {}
             }
         }
-        f.observe(
-            bad.clone(),
-            bad.len() as f64,
-            analytic("count of sphere/torus (non-zero Gaussian curvature) faces"),
-        );
-        f.finish()
+        none_allowed(
+            DEVELOPABLE_RULE_ID,
+            developable_provenance(),
+            bad,
+            undecided,
+            "count of sphere/torus (non-zero Gaussian curvature) faces",
+            "sheet.developable limit: no doubly curved face",
+        )
     };
 
     let Some(t) = t else {
@@ -471,17 +492,9 @@ pub fn evaluate(
         Sense::AtLeast,
         t - params.thickness_tolerance,
         format!("sheet.uniform_thickness limit: t ({t_src}) - thickness_tolerance"),
+        NO_WALL,
     );
-    for p in &walls.pairs {
-        uniform.observe(
-            vec![p.face_a, p.face_b],
-            p.thickness.value,
-            p.thickness.derivation.clone(),
-        );
-    }
-    for u in &walls.unverifiable {
-        uniform.refuse(vec![u.face], u.reason.clone());
-    }
+    fold_wall_pairs(&mut uniform, &walls);
 
     let tol = params.thickness_tolerance.max(1e-9);
 
@@ -492,6 +505,7 @@ pub fn evaluate(
         Sense::AtLeast,
         params.min_bend_radius_factor * t,
         format!("sheet.bend_radius limit: min_bend_radius_factor x t ({t_src})"),
+        "no bend on this part",
     );
     for e in &features.sharp_edges {
         if let EdgeShape::Line { direction } = e.shape {
@@ -546,6 +560,14 @@ pub fn evaluate(
             ),
         );
     }
+    for c in &features.cavity_cylinders {
+        if let Some(why) = c.unknown_extent() {
+            bend.refuse(
+                c.faces.clone(),
+                UnverifiableReason::UnsupportedTopology { detail: why },
+            );
+        }
+    }
     for u in &features.undetermined {
         bend.refuse(
             u.faces.to_vec(),
@@ -563,6 +585,7 @@ pub fn evaluate(
         Sense::AtLeast,
         params.hole_edge_factor * t,
         format!("sheet.hole_to_edge limit: hole_edge_factor x t ({t_src})"),
+        "no hole beside a cut edge on this part",
     );
     let mut to_bend = RuleFold::new(
         HOLE_TO_BEND_RULE_ID,
@@ -570,6 +593,7 @@ pub fn evaluate(
         Sense::AtLeast,
         0.0,
         "sheet.hole_to_bend: per bend, distance - (hole_bend_factor x t + R_inside) >= 0",
+        "no hole beside a bend on this part",
     );
     let mut flange_len = RuleFold::new(
         FLANGE_LENGTH_RULE_ID,
@@ -577,6 +601,7 @@ pub fn evaluate(
         Sense::AtLeast,
         params.min_flange_factor * t,
         format!("sheet.flange_length limit: min_flange_factor x t ({t_src})"),
+        "no bent flange on this part",
     );
     for f in &fl {
         if !f.holes.is_empty() || f.odd_inner_loops > 0 {

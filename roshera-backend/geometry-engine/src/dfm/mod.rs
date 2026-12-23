@@ -99,8 +99,9 @@ pub use report::{
     CastingParams, CncMillingParams, CncTurningParams, DrillSeries, SheetMetalParams,
 };
 pub use report::{
-    Derivation, DfmError, DfmFact, DfmReport, DfmSummary, DfmValue, FaceRef, PackParams,
-    RulePackId, RuleVerdict, SurfaceKind, UnverifiableReason, Verdict,
+    Derivation, DfmError, DfmFact, DfmReport, DfmSummary, DfmValue, FaceRef, FeatureRow,
+    FeatureVerdict, PackParams, Refusal, RulePackId, RuleVerdict, SurfaceKind, UnverifiableReason,
+    Verdict,
 };
 
 /// `analyze(model, solid, params) -> DfmReport` — the process-agnostic

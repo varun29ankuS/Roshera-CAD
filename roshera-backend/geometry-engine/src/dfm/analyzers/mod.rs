@@ -23,7 +23,9 @@
 //! freeform F4: proven bounded pairs of non-rational NURBS walls via
 //! opposing normal cones, projection-hull separation intervals, and
 //! winding-proven footprint overlap), exact-or-refuse over each pair's
-//! TRIMMED domain, never a nearest-face guess (spec §3.1).
+//! TRIMMED domain, never a nearest-face guess (spec §3.1). Webs beside and
+//! between holes, and tapering ribs, are `webs`; both read a face's trimmed
+//! boundary through `face_region`, which also tells a hole from a corner.
 //!
 //! ## Slice S4
 //!
@@ -60,11 +62,13 @@
 
 pub mod blend_radius;
 pub mod bore;
+pub(crate) mod face_region;
 pub mod features;
 pub mod holes;
 pub mod internal_voids;
 pub mod orientation;
 pub mod thickness;
+pub(crate) mod webs;
 
 pub use blend_radius::{
     blend_radius, BlendRadiusOutcome, BlendRecord, SharpCorner, UnverifiableBlend,
@@ -72,4 +76,7 @@ pub use blend_radius::{
 pub use bore::{bore_metrics, BoreMetricsOutcome, BoreRecord, UnverifiableBore};
 pub use internal_voids::{internal_voids, InternalVoidsOutcome, UnverifiableVoid, VoidRecord};
 pub use orientation::{face_orientation_field, OrientationOutcome};
-pub use thickness::{pair_thickness, FacePair, PairThicknessOutcome, UnpairedRegion};
+pub use thickness::{
+    pair_thickness, pair_thickness_up_to, FacePair, PairKind, PairThicknessOutcome, PossibleWall,
+    UnpairedRegion,
+};

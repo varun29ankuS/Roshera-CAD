@@ -20,16 +20,17 @@
 //! length-to-diameter (tailstock support), chucking stock.
 
 use crate::dfm::analyzers::features::{
-    concave_features, dot3, rim_span, ConcaveFeatures, PARALLEL_COS,
+    concave_features, dot3, is_rim_about, ConcaveFeatures, PARALLEL_COS,
 };
 use crate::dfm::packs::cnc::evaluate_min_wall;
 use crate::dfm::packs::common::{
-    analytic, analytic_on, solid_face_ids, unit_direction, RuleFold, Sense,
+    analytic_on, none_allowed, solid_face_ids, unit_direction, RuleFold, Sense,
 };
 use crate::dfm::packs::{Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
 use crate::dfm::report::{
-    CncTurningParams, DfmError, DfmReport, PackParams, RuleVerdict, SurfaceKind, UnverifiableReason,
+    CncTurningParams, DfmError, DfmReport, PackParams, Refusal, RuleVerdict, SurfaceKind,
+    UnverifiableReason,
 };
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
@@ -203,7 +204,7 @@ fn plane_bounded_by_coaxial_circles(model: &BRepModel, face: FaceId, axis: &Spin
         model.loops.get(lid).is_some_and(|lp| {
             lp.edges
                 .iter()
-                .all(|&e| rim_span(model, e, axis.origin, axis.direction).is_some())
+                .all(|&e| is_rim_about(model, e, axis.origin, axis.direction))
         })
     })
 }
@@ -214,7 +215,14 @@ fn refuse_all(
     faces: &[FaceId],
     why: &str,
 ) -> RuleVerdict {
-    let mut fold = RuleFold::new(rule, prov, Sense::AtMost, 0.0, "n/a: no spindle axis");
+    let mut fold = RuleFold::new(
+        rule,
+        prov,
+        Sense::AtMost,
+        0.0,
+        "n/a: no spindle axis",
+        "no spindle axis",
+    );
     fold.refuse(
         faces.to_vec(),
         UnverifiableReason::UnsupportedTopology {
@@ -251,42 +259,55 @@ pub fn evaluate(
         ),
         Ok(axis) => {
             let (off, unknown) = off_axis_faces(model, &features, axis);
-            let mut sym = RuleFold::new(
+            let sym = none_allowed(
                 AXISYMMETRY_RULE_ID,
                 axisymmetry_provenance(),
-                Sense::AtMost,
-                0.0,
-                "turn.axisymmetry limit: no face off the spindle's revolution",
-            );
-            sym.observe(
-                off.clone(),
-                off.len() as f64,
-                analytic(format!(
+                off.into_iter()
+                    .map(|f| {
+                        (
+                            vec![f],
+                            "face is not turned: it does not go round the spindle axis".to_string(),
+                        )
+                    })
+                    .collect(),
+                unknown
+                    .into_iter()
+                    .map(|f| Refusal {
+                        faces: vec![f],
+                        reason: UnverifiableReason::UnsupportedTopology {
+                            detail: format!(
+                                "face {f} is freeform: whether it is a surface of revolution \
+                                 about the spindle is not decided"
+                            ),
+                        },
+                    })
+                    .collect(),
+                format!(
                     "count of faces that are not surfaces of revolution about the spindle axis \
                      {:?} through {:?}",
                     axis.direction, axis.origin
-                )),
+                ),
+                "turn.axisymmetry limit: no face off the spindle's revolution",
             );
-            for f in unknown {
-                sym.refuse(
-                    vec![f],
-                    UnverifiableReason::UnsupportedTopology {
-                        detail: format!(
-                            "face {f} is freeform: whether it is a surface of revolution about \
-                             the spindle is not decided"
-                        ),
-                    },
-                );
-            }
             let mut bore = RuleFold::new(
                 BORE_DEPTH_RATIO_RULE_ID,
                 bore_depth_ratio_provenance(),
                 Sense::AtMost,
                 params.max_bore_depth_ratio,
                 "turn.bore_depth_ratio limit: max_bore_depth_ratio (pack params)",
+                "no bore along the spindle axis",
             );
             for c in &features.cavity_cylinders {
-                if axis.is_line(c.origin, c.axis, c.radius) && c.radius > 0.0 {
+                if !axis.is_line(c.origin, c.axis, c.radius) || c.radius <= 0.0 {
+                    continue;
+                }
+                // A round groove along the axis is no bore to reach into.
+                if let Some(why) = c.unknown_extent() {
+                    bore.refuse(
+                        c.faces.clone(),
+                        UnverifiableReason::UnsupportedTopology { detail: why },
+                    );
+                } else if c.is_full_turn() {
                     bore.observe(
                         c.faces.clone(),
                         c.length() / (2.0 * c.radius),
@@ -301,7 +322,7 @@ pub fn evaluate(
                     );
                 }
             }
-            (sym.finish(), bore.finish())
+            (sym, bore.finish())
         }
     };
     let min_wall = evaluate_min_wall(

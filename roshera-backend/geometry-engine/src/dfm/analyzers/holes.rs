@@ -11,8 +11,9 @@
 //! disagree about what the hole is.
 //!
 //! The one number the stack does not carry for a THRU hole is its drilled
-//! LENGTH; it is the union of the drilled wall faces' trim-edge station
-//! ranges in the same adjacency graph (`AagNode::station_range`), exact.
+//! LENGTH; it is the length of the bore wall those faces belong to
+//! ([`super::features::CavityCylinder`], joined by the recogniser's own
+//! routine), exact.
 //!
 //! ## What is NOT a recognised hole is still a hole
 //!
@@ -22,10 +23,11 @@
 //! exact, but its wall may be SHORTER than the hole (a cross hole splits it)
 //! and its entry side and floor are unknown. Rules use it only where that
 //! is enough to decide (a diameter rule; a depth ratio whose LOWER bound
-//! already exceeds the maximum) and refuse otherwise. A cavity cylinder
-//! with an unknown sweep is reported here too — it may be a hole. A
-//! PARTIAL-turn cavity cylinder (a pocket corner radius, a slot end) is never
-//! a hole: that is the gate that keeps a corner fillet out of the hole rules.
+//! already exceeds the maximum) and refuse otherwise. A PARTIAL-turn
+//! cavity cylinder (a pocket corner radius, a slot end) is never a hole:
+//! that is the gate that keeps a corner fillet out of the hole rules. One
+//! whose extent could not be read is neither, and goes on its own list
+//! ([`HoleCensus::unread`]) for every hole rule to refuse.
 
 use std::collections::BTreeSet;
 
@@ -64,7 +66,7 @@ impl HoleRecord {
     }
 }
 
-/// A full-turn (or unknown-sweep) bore no recognised stack claims.
+/// A full-turn bore no recognised stack claims.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnrecognisedBore {
     pub faces: Vec<FaceId>,
@@ -73,14 +75,20 @@ pub struct UnrecognisedBore {
     pub axis: [f64; 3],
     /// Length of the bore's own wall — a LOWER bound on the hole's length.
     pub wall_length: f64,
-    /// The sweep was proven full (false: no rim to read it from).
-    pub full_turn: bool,
+}
+
+/// A round hollow face that may or may not be a hole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnreadRound {
+    pub faces: Vec<FaceId>,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HoleCensus {
     pub holes: Vec<HoleRecord>,
     pub unrecognised: Vec<UnrecognisedBore>,
+    pub unread: Vec<UnreadRound>,
 }
 
 /// Census of `solid_id`'s holes, reading the same adjacency graph
@@ -94,23 +102,13 @@ pub fn hole_census(model: &BRepModel, solid_id: SolidId, features: &ConcaveFeatu
         claimed.extend(faces.iter().copied());
         let drilled_length = match stack.depth {
             Some(d) => d,
-            None => {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for &f in &stack.drill_faces {
-                    if let Some(r) = features.graph.node(f).and_then(|n| n.station_range) {
-                        lo = lo.min(r[0]);
-                        hi = hi.max(r[1]);
-                    }
-                }
-                if hi >= lo {
-                    hi - lo
-                } else {
-                    // The recogniser only claims walls with station ranges;
-                    // an absent one leaves the length unknown, never zero.
-                    f64::NAN
-                }
-            }
+            // The recogniser reads its walls from the same routine, so the
+            // wall is there; were it not, the length is unknown, never zero.
+            None => features
+                .cavity_cylinders
+                .iter()
+                .find(|c| stack.drill_faces.iter().any(|f| c.faces.contains(f)))
+                .map_or(f64::NAN, |c| c.length()),
         };
         holes.push(HoleRecord {
             stack,
@@ -120,8 +118,16 @@ pub fn hole_census(model: &BRepModel, solid_id: SolidId, features: &ConcaveFeatu
     }
 
     let mut unrecognised = Vec::new();
+    let mut unread = Vec::new();
     for c in &features.cavity_cylinders {
         if c.is_partial() || c.faces.iter().any(|f| claimed.contains(f)) {
+            continue;
+        }
+        if let Some(why) = c.unknown_extent() {
+            unread.push(UnreadRound {
+                faces: c.faces.clone(),
+                why,
+            });
             continue;
         }
         unrecognised.push(UnrecognisedBore {
@@ -130,11 +136,11 @@ pub fn hole_census(model: &BRepModel, solid_id: SolidId, features: &ConcaveFeatu
             origin: c.origin,
             axis: c.axis,
             wall_length: c.length(),
-            full_turn: c.is_full_turn(),
         });
     }
     HoleCensus {
         holes,
         unrecognised,
+        unread,
     }
 }

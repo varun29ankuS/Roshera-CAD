@@ -46,7 +46,7 @@ fn faces_text(faces: &[u32]) -> String {
 /// decide (`reason`). Its source is the rule's own provenance.
 pub(crate) fn verdict_finding(v: &RuleVerdict, process: &str, part_id: u32) -> Option<Finding> {
     let (kind, faces, mut values) = match &v.verdict {
-        Verdict::Pass { .. } => return None,
+        Verdict::Pass { .. } | Verdict::NotApplicable { .. } => return None,
         Verdict::Violation {
             witnesses,
             measured,
@@ -60,9 +60,13 @@ pub(crate) fn verdict_finding(v: &RuleVerdict, process: &str, part_id: u32) -> O
                 (
                     "message".to_string(),
                     format!(
-                        "measured {} against a limit of {}",
+                        "measured {} against a limit of {}{}",
                         round_value(measured.value),
-                        round_value(limit.value)
+                        round_value(limit.value),
+                        match v.refused.len() {
+                            0 => String::new(),
+                            n => format!(", and {n} more could not be judged"),
+                        }
                     ),
                 ),
             ]),

@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { useSceneStore } from '@/stores/scene-store'
 import { useDocModeStore } from '@/stores/doc-mode-store'
 import { useDfmStore } from '@/stores/dfm-store'
-import { dfmFaceTints } from '@/lib/dfm'
+import { dfmFaceTints, dfmFocusTints } from '@/lib/dfm'
 import { TintMesh } from './face-tint'
 import { facePositions } from '@/lib/face-positions'
 
@@ -21,6 +21,7 @@ export function DfmFaceTints() {
   const objectId = useDfmStore((s) => s.objectId)
   const report = useDfmStore((s) => s.report)
   const focusRule = useDfmStore((s) => s.focusRule)
+  const focusFaces = useDfmStore((s) => s.focusFaces)
   const meshRefs = useSceneStore((s) => s.meshRefs)
   const objects = useSceneStore((s) => s.objects)
 
@@ -31,30 +32,18 @@ export function DfmFaceTints() {
     const faceIds = obj?.mesh.faceIds
     if (!faceIds || !mesh?.geometry) return []
     const tints = dfmFaceTints(report)
-    const focused = new Set(
-      report.verdicts
-        .filter((rv) => rv.rule === focusRule)
-        .flatMap((rv) =>
-          rv.verdict.kind === 'violation'
-            ? rv.verdict.witnesses
-            : rv.verdict.kind === 'unverifiable'
-              ? rv.verdict.regions
-              : [],
-        ),
-    )
+    const { fix, unknown } = dfmFocusTints(report, focusRule, focusFaces)
+    const strong = new Set([...fix, ...unknown])
     const groups: { color: string; opacity: number; faces: Set<number> }[] = [
-      { color: FIX, opacity: 0.55, faces: new Set(tints.fix.filter((f) => !focused.has(f))) },
-      { color: UNKNOWN, opacity: 0.4, faces: new Set(tints.unknown.filter((f) => !focused.has(f))) },
-      {
-        color: tints.fix.some((f) => focused.has(f)) ? FIX : UNKNOWN,
-        opacity: 0.9,
-        faces: focused,
-      },
+      { color: FIX, opacity: 0.55, faces: new Set(tints.fix.filter((f) => !strong.has(f))) },
+      { color: UNKNOWN, opacity: 0.4, faces: new Set(tints.unknown.filter((f) => !strong.has(f))) },
+      { color: FIX, opacity: 0.9, faces: new Set(fix) },
+      { color: UNKNOWN, opacity: 0.9, faces: new Set(unknown) },
     ]
     return groups
       .map((g) => ({ ...g, positions: facePositions(mesh, faceIds, g.faces) }))
       .filter((g) => g.positions !== null) as { color: string; opacity: number; positions: Float32Array }[]
-  }, [mode, report, objectId, focusRule, meshRefs, objects])
+  }, [mode, report, objectId, focusRule, focusFaces, meshRefs, objects])
 
   return (
     <group>

@@ -17,12 +17,12 @@
 //! |---|---|
 //! | `cnc.internal_corner_radius` | every inside corner a rotating cutter's SIDE must form (a sharp concave Line edge parallel to a setup direction that is not a floor corner; a partial-turn cavity cylinder whose axis is parallel to a setup direction) has radius ≥ `min_tool_diameter / 2`. A FLOOR corner — one face a plane facing a setup direction, the other parallel to it — is cut sharp by an end mill's end and is out of scope; every other concave edge (inclined, intersection curve, undetermined convexity) refuses. |
 //! | `cnc.corner_reach` | every such radiused vertical corner: axial length ÷ (2·radius) ≤ `max_corner_reach_ratio` — the reach of the largest tool that can finish it. One-sided (full corner length). |
-//! | `cnc.hole_depth_ratio` | every hole: drilled length ÷ diameter ≤ `max_drill_depth_ratio` (an unrecognised bore's wall length is only a lower bound: it proves a violation or refuses). |
+//! | `cnc.hole_depth_ratio` | every hole: drilled length ÷ diameter ≤ `max_drill_depth_ratio` (an unrecognised bore's wall length is only a lower bound: it proves a violation or refuses). Two bores on one axis with a gap between them are two holes. |
 //! | `cnc.min_hole_diameter` | every hole / bore diameter ≥ `min_drill_diameter`. |
 //! | `cnc.standard_drill_size` | every hole ≤ `standard_drill_max_diameter`: distance to the nearest size of `drill_series` ≤ `drill_size_tolerance`. |
 //! | `cnc.blind_hole_floor` | every recognised blind hole's floor: drill-point included angle (flat floor = 180°) within `drill_point_tolerance_deg` of an allowed angle (`drill_point_angles_deg`, plus 180° iff `allow_flat_bottom_holes`); unrecognised bores (floor unknown) refuse. |
 //! | `cnc.hole_access` | every hole's approach direction (its entry; THRU without an entry feature: either end) lies within `hole_axis_tolerance_deg` of a setup direction — a drill enters along its own axis. This is the AXIS condition; line-of-sight occlusion of the entry by other material is NOT claimed. |
-//! | `cnc.min_wall` | every proven wall pair ([`pair_thickness`]) ≥ `min_wall`; unpaired faces refuse. |
+//! | `cnc.min_wall` | every wall ≥ `min_wall`: between parallel faces, between flat faces at an angle, beside a hole and between holes ([`crate::dfm::analyzers::pair_thickness`]); what cannot be settled refuses. |
 //!
 //! Every default is shop practice (no governing standard exists for any of
 //! these numbers) and says so in its [`RuleProvenance::ShopPractice`].
@@ -40,8 +40,8 @@ use crate::dfm::analyzers::features::{
 };
 use crate::dfm::analyzers::holes::{hole_census, HoleCensus};
 use crate::dfm::packs::common::{
-    analytic, analytic_on, angle_deg, fold_wall_pairs, solid_face_ids, solid_wall_pairs,
-    unit_directions, RuleFold, Sense,
+    analytic, analytic_on, angle_deg, fold_wall_pairs, refuse_unread, solid_face_ids,
+    solid_wall_pairs, unit_directions, RuleFold, Sense, NO_HOLE, NO_WALL,
 };
 use crate::dfm::packs::{Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
@@ -209,6 +209,7 @@ pub fn evaluate_internal_corner_radius(
         Sense::AtLeast,
         min_tool_diameter / 2.0,
         "cnc.internal_corner_radius limit: min_tool_diameter / 2 (pack params)",
+        "no inside corner along a set-up direction",
     );
     for e in &features.sharp_edges {
         if is_floor_corner(features, e, setups) {
@@ -252,6 +253,7 @@ pub fn evaluate_internal_corner_radius(
             );
         }
     }
+    refuse_unread_corners(&mut fold, features, setups);
     for u in &features.undetermined {
         fold.refuse(
             u.faces.to_vec(),
@@ -294,6 +296,7 @@ pub fn evaluate_corner_reach(
         Sense::AtMost,
         max_ratio,
         "cnc.corner_reach limit: max_corner_reach_ratio (pack params)",
+        "no rounded inside corner along a set-up direction",
     );
     for c in &features.cavity_cylinders {
         if c.is_partial() && setups.iter().any(|&d| parallel(c.axis, d)) && c.radius > 0.0 {
@@ -311,7 +314,23 @@ pub fn evaluate_corner_reach(
             );
         }
     }
+    refuse_unread_corners(&mut fold, features, setups);
     fold.finish()
+}
+
+/// A round hollow face along a setup direction that may be a corner or a
+/// hole: a corner rule cannot say which, so it refuses.
+fn refuse_unread_corners(fold: &mut RuleFold, features: &ConcaveFeatures, setups: &[[f64; 3]]) {
+    for c in &features.cavity_cylinders {
+        if let Some(why) = c.unknown_extent() {
+            if setups.iter().any(|&d| parallel(c.axis, d)) {
+                fold.refuse(
+                    c.faces.clone(),
+                    UnverifiableReason::UnsupportedTopology { detail: why },
+                );
+            }
+        }
+    }
 }
 
 pub fn evaluate_hole_depth_ratio(census: &HoleCensus, max_ratio: f64) -> RuleVerdict {
@@ -321,6 +340,7 @@ pub fn evaluate_hole_depth_ratio(census: &HoleCensus, max_ratio: f64) -> RuleVer
         Sense::AtMost,
         max_ratio,
         "cnc.hole_depth_ratio limit: max_drill_depth_ratio (pack params)",
+        NO_HOLE,
     );
     for h in &census.holes {
         fold.observe(
@@ -348,6 +368,7 @@ pub fn evaluate_hole_depth_ratio(census: &HoleCensus, max_ratio: f64) -> RuleVer
             "the bore is not a recognised hole stack; its wall can be shorter than the hole",
         );
     }
+    refuse_unread(&mut fold, census);
     fold.finish()
 }
 
@@ -358,6 +379,7 @@ pub fn evaluate_min_hole_diameter(census: &HoleCensus, min_diameter: f64) -> Rul
         Sense::AtLeast,
         min_diameter,
         "cnc.min_hole_diameter limit: min_drill_diameter (pack params)",
+        NO_HOLE,
     );
     for h in &census.holes {
         fold.observe(
@@ -373,6 +395,7 @@ pub fn evaluate_min_hole_diameter(census: &HoleCensus, min_diameter: f64) -> Rul
             analytic_on(SurfaceKind::Cylinder, "bore diameter: 2 x wall radius"),
         );
     }
+    refuse_unread(&mut fold, census);
     fold.finish()
 }
 
@@ -405,6 +428,7 @@ pub fn evaluate_standard_drill_size(census: &HoleCensus, p: &CncMillingParams) -
         Sense::AtMost,
         p.drill_size_tolerance,
         "cnc.standard_drill_size limit: drill_size_tolerance (pack params)",
+        "no hole small enough to be drilled",
     );
     let mut check = |faces: Vec<u32>, d: f64| {
         if d > p.standard_drill_max_diameter {
@@ -429,6 +453,7 @@ pub fn evaluate_standard_drill_size(census: &HoleCensus, p: &CncMillingParams) -
     for b in &census.unrecognised {
         check(b.faces.clone(), b.diameter);
     }
+    refuse_unread(&mut fold, census);
     fold.finish()
 }
 
@@ -439,6 +464,7 @@ pub fn evaluate_blind_hole_floor(census: &HoleCensus, p: &CncMillingParams) -> R
         Sense::AtMost,
         p.drill_point_tolerance_deg,
         "cnc.blind_hole_floor limit: drill_point_tolerance_deg (pack params)",
+        "no blind drilled hole on this part",
     );
     let mut allowed = p.drill_point_angles_deg.clone();
     if p.allow_flat_bottom_holes {
@@ -488,6 +514,7 @@ pub fn evaluate_blind_hole_floor(census: &HoleCensus, p: &CncMillingParams) -> R
             },
         );
     }
+    refuse_unread(&mut fold, census);
     fold.finish()
 }
 
@@ -498,6 +525,7 @@ pub fn evaluate_hole_access(census: &HoleCensus, setups: &[[f64; 3]], tol_deg: f
         Sense::AtMost,
         tol_deg,
         "cnc.hole_access limit: hole_axis_tolerance_deg (pack params)",
+        NO_HOLE,
     );
     let best = |dirs: &[[f64; 3]]| {
         dirs.iter()
@@ -541,6 +569,7 @@ pub fn evaluate_hole_access(census: &HoleCensus, setups: &[[f64; 3]], tol_deg: f
             );
         }
     }
+    refuse_unread(&mut fold, census);
     fold.finish()
 }
 
@@ -551,13 +580,14 @@ pub fn evaluate_min_wall(
     rule: &'static str,
     provenance: RuleProvenance,
 ) -> Result<RuleVerdict, DfmError> {
-    let outcome = solid_wall_pairs(model, faces)?;
+    let outcome = solid_wall_pairs(model, faces, min_wall)?;
     let mut fold = RuleFold::new(
         rule,
         provenance,
         Sense::AtLeast,
         min_wall,
         format!("{rule} limit: min_wall (pack params)"),
+        NO_WALL,
     );
     fold_wall_pairs(&mut fold, &outcome);
     Ok(fold.finish())
@@ -603,6 +633,32 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dfm::report::Verdict;
+
+    /// A round face that may be a hole or a corner: no hole rule may pass or
+    /// call itself not applicable over it.
+    #[test]
+    fn f1_a_round_face_of_unknown_extent_is_refused_by_every_hole_rule() {
+        let census = HoleCensus {
+            unread: vec![crate::dfm::analyzers::holes::UnreadRound {
+                faces: vec![4],
+                why: "its boundary does not close".to_string(),
+            }],
+            ..HoleCensus::default()
+        };
+        let p = CncMillingParams::default();
+        for v in [
+            evaluate_hole_depth_ratio(&census, 10.0),
+            evaluate_min_hole_diameter(&census, 1.0),
+            evaluate_standard_drill_size(&census, &p),
+            evaluate_blind_hole_floor(&census, &p),
+            evaluate_hole_access(&census, &[[0.0, 0.0, 1.0]], 1e-6),
+        ] {
+            assert!(matches!(v.verdict, Verdict::Unverifiable { .. }), "{v:?}");
+            assert_eq!(v.refused.len(), 1);
+            assert_eq!(v.refused[0].faces, vec![4]);
+        }
+    }
 
     #[test]
     fn metric_series_snaps_to_tenths_and_inch_to_64ths() {

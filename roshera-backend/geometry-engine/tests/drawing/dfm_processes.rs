@@ -220,8 +220,13 @@ fn expect_pass(r: &DfmReport, rule: &str) -> f64 {
     }
 }
 
-/// Vacuous-pass sentinel (no candidate feature).
-const VACUOUS: f64 = 1.0e300;
+/// The part has nothing the rule judges: said as that, never as a pass.
+fn expect_not_applicable(r: &DfmReport, rule: &str) {
+    match verdict(r, rule) {
+        Verdict::NotApplicable { reason } => assert!(!reason.is_empty()),
+        o => panic!("{rule}: expected NotApplicable, got {o:?}"),
+    }
+}
 
 // ── CNC milling: inside corners ──────────────────────────────────────────────
 
@@ -259,7 +264,7 @@ fn cnc_sharp_pocket_corners_violate_tool_radius_but_floor_edges_do_not() {
 
 /// A milled STEP has one sharp inside edge — a FLOOR corner (the step's
 /// floor faces the +Z setup, its wall stands along it): an end mill's end
-/// cuts it sharp, so the corner rule has nothing to judge and passes.
+/// cuts it sharp, so the corner rule has nothing to judge.
 /// Without the floor-corner exemption this edge would be an undecided
 /// corner and the rule would refuse.
 #[test]
@@ -270,10 +275,7 @@ fn cnc_a_milled_step_floor_corner_is_cut_sharp_by_the_end_mill() {
     let s = cut(&mut m, p, k);
     assert_sound(&mut m, s);
     let r = report(&m, s, PackParams::Cnc3Axis(cnc_params()));
-    assert_eq!(
-        expect_pass(&r, cnc::INTERNAL_CORNER_RADIUS_RULE_ID),
-        VACUOUS
-    );
+    expect_not_applicable(&r, cnc::INTERNAL_CORNER_RADIUS_RULE_ID);
 }
 
 /// The corrected twin: a Ø6 vertical inside radius (r 3 ≥ 1.5) passes,
@@ -316,8 +318,8 @@ fn a_corner_fillet_is_never_a_hole() {
     assert!(c.holes.is_empty(), "{:?}", c.holes);
     assert!(c.unrecognised.is_empty(), "{:?}", c.unrecognised);
     let r = report(&m, s, PackParams::Cnc3Axis(cnc_params()));
-    assert_eq!(expect_pass(&r, cnc::HOLE_DEPTH_RATIO_RULE_ID), VACUOUS);
-    assert_eq!(expect_pass(&r, cnc::MIN_HOLE_DIAMETER_RULE_ID), VACUOUS);
+    expect_not_applicable(&r, cnc::HOLE_DEPTH_RATIO_RULE_ID);
+    expect_not_applicable(&r, cnc::MIN_HOLE_DIAMETER_RULE_ID);
 }
 
 // ── CNC milling: holes ───────────────────────────────────────────────────────
@@ -375,7 +377,7 @@ fn cnc_a_milled_bearing_seat_is_not_a_drill_floor_defect() {
     let s = blind_flat(&mut m, p, 0.0, 0.0, 15.0, 10.0, 8.0);
     assert_sound(&mut m, s);
     let r = report(&m, s, PackParams::Cnc3Axis(cnc_params()));
-    assert_eq!(expect_pass(&r, cnc::BLIND_HOLE_FLOOR_RULE_ID), VACUOUS);
+    expect_not_applicable(&r, cnc::BLIND_HOLE_FLOOR_RULE_ID);
 }
 
 /// Ø6.35 (1/4 in) is off the metric 0.1 mm drill series; Ø6.6 is on it.
@@ -820,7 +822,8 @@ fn audit_a_thin_pocket_floor_violates_min_wall_exactly() {
 
 /// Congruent skins: a plate with a through hole now pairs its top and
 /// bottom (identical projected loops) — `cnc.min_wall` decides instead of
-/// refusing.
+/// refusing. The skins are 20 apart; the plate is thinnest beside the hole,
+/// from its Ø6.6 wall to the side at y = ±20: 20 − 3.3.
 #[test]
 fn audit_congruent_holed_plate_skins_pair_exactly() {
     let mut m = BRepModel::new();
@@ -828,7 +831,7 @@ fn audit_congruent_holed_plate_skins_pair_exactly() {
     let s = thru(&mut m, p, 0.0, 0.0, 3.3);
     let r = report(&m, s, PackParams::Cnc3Axis(cnc_params()));
     let margin = expect_pass(&r, cnc::MIN_WALL_RULE_ID);
-    assert!((margin - (20.0 - 0.8)).abs() < 1e-9, "{margin}");
+    assert!((margin - (20.0 - 3.3 - 0.8)).abs() < 1e-9, "{margin}");
 }
 
 /// `bore_metrics` called a counterbored THRU hole blind (its drilled wall
@@ -876,7 +879,7 @@ fn molding_side_hole_needs_a_side_action_and_sharp_corners_are_counted() {
     let (_, count, limit) = expect_violation(&r2, SHARP_INTERNAL_CORNER_RULE_ID);
     assert_eq!(count, 8.0, "4 vertical + 4 floor inside edges");
     assert_eq!(limit, 0.0);
-    assert!(expect_pass(&r2, SIDE_ACTION_RULE_ID) >= 0.0);
+    expect_not_applicable(&r2, SIDE_ACTION_RULE_ID);
 }
 
 #[test]
@@ -887,13 +890,10 @@ fn molding_plain_block_passes_the_new_rules() {
     let mut m = BRepModel::new();
     let s = plate(&mut m);
     let r = report(&m, s, molding());
-    for id in [
-        SIDE_ACTION_RULE_ID,
-        TRAPPED_CORE_RULE_ID,
-        SHARP_INTERNAL_CORNER_RULE_ID,
-    ] {
+    for id in [TRAPPED_CORE_RULE_ID, SHARP_INTERNAL_CORNER_RULE_ID] {
         expect_pass(&r, id);
     }
+    expect_not_applicable(&r, SIDE_ACTION_RULE_ID);
 }
 
 // ── Animations ───────────────────────────────────────────────────────────────

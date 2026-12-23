@@ -27,7 +27,7 @@ use crate::dfm::analyzers::{blend_radius, BlendRadiusOutcome};
 use crate::dfm::packs::cnc::{evaluate_hole_access, evaluate_min_hole_diameter};
 use crate::dfm::packs::common::{
     analytic, fold_wall_pairs, relabel, solid_face_ids, solid_wall_pairs, unit_direction, RuleFold,
-    Sense,
+    Sense, NO_WALL,
 };
 use crate::dfm::packs::{fdm, molding, Rule, RulePack};
 use crate::dfm::provenance::RuleProvenance;
@@ -116,6 +116,7 @@ pub(crate) fn evaluate_inside_fillet(
         Sense::AtLeast,
         min_radius,
         format!("{rule} limit: minimum internal fillet radius (pack params)"),
+        "no inside corner on this part",
     );
     for e in &features.sharp_edges {
         fold.observe(
@@ -128,27 +129,7 @@ pub(crate) fn evaluate_inside_fillet(
         );
     }
     for b in &blends.blends {
-        match b.radius.bound {
-            None => fold.observe(vec![b.face], b.radius.value, b.radius.derivation.clone()),
-            Some(bound) if bound.lo >= min_radius || bound.hi < min_radius => {
-                let v = if bound.lo >= min_radius {
-                    bound.lo
-                } else {
-                    bound.hi
-                };
-                fold.observe(vec![b.face], v, b.radius.derivation.clone());
-            }
-            Some(bound) => fold.refuse(
-                vec![b.face],
-                UnverifiableReason::BoundNotSeparating {
-                    lo: bound.lo,
-                    hi: bound.hi,
-                    limit: min_radius,
-                    refinement_depth: 0,
-                    converged: false,
-                },
-            ),
-        }
+        fold.observe_value(vec![b.face], &b.radius);
     }
     for u in &blends.unverifiable {
         fold.refuse(vec![u.face], u.reason.clone());
@@ -174,7 +155,7 @@ pub fn evaluate(
     let features = concave_features(model, solid_id)?;
     let census = hole_census(model, solid_id, &features);
     let blends = blend_radius(model, solid_id)?;
-    let walls = solid_wall_pairs(model, &faces)?;
+    let walls = solid_wall_pairs(model, &faces, params.min_wall)?;
 
     let draft = relabel(
         molding::evaluate_draft(
@@ -197,6 +178,7 @@ pub fn evaluate(
         Sense::AtLeast,
         params.min_wall,
         "cast.min_wall limit: min_wall (pack params)",
+        NO_WALL,
     );
     fold_wall_pairs(&mut min_wall, &walls);
     let mut max_wall = RuleFold::new(
@@ -205,6 +187,7 @@ pub fn evaluate(
         Sense::AtMost,
         params.max_wall,
         "cast.max_wall limit: max_wall (pack params)",
+        NO_WALL,
     );
     fold_wall_pairs(&mut max_wall, &walls);
 

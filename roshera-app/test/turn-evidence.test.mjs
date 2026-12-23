@@ -104,6 +104,12 @@ test('a DFM pass alone does not certify built geometry', () => {
   assert.deepEqual(words(turn), ['pass:DFM pass', 'inconclusive:not checked'])
 })
 
+test('a DFM rule with nothing to judge marks nothing, least of all a pass', () => {
+  const none = { ...dfmRule('pass'), verdict: { kind: 'not_applicable', reason: 'no hole on this part' } }
+  const [turn] = turnEvidence([ask('x'), echo('box 1'), agent(fence('dfm', none))])
+  assert.deepEqual(words(turn), ['inconclusive:not checked'])
+})
+
 test('a WS-level "Server refused:" line is a refusal mark', () => {
   const [turn] = turnEvidence([ask('x'), line('system', 'Server refused: no such face 99')])
   assert.deepEqual(words(turn), ['inconclusive:refused'])

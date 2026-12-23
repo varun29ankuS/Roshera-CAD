@@ -2801,7 +2801,8 @@ pub async fn part_features(
 ///       [`geometry_engine::dfm::DfmError`]'s reason is surfaced verbatim.
 ///       This is distinct from a rule reading `Unverifiable` inside a 200
 ///       response: that is an honest per-rule refusal, a VALUE in the
-///       report, never an HTTP error (spec §4).
+///       report, never an HTTP error (spec §4). So are a rule's `refused`
+///       places and `not_applicable`.
 pub async fn part_dfm_check(
     State(_state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,

@@ -296,8 +296,9 @@ pub enum UnverifiableReason {
 }
 
 /// The kernel's per-rule answer: proven safe margin, a proven defect, or an
-/// honest "cannot tell" — never a fabricated pass. See the module docs for
-/// the honesty theorem this feeds.
+/// honest "cannot tell" — never a fabricated pass — or that the part has
+/// nothing the rule is about. See the module docs for the honesty theorem
+/// this feeds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Verdict {
@@ -320,6 +321,44 @@ pub enum Verdict {
         regions: Vec<FaceRef>,
         reason: UnverifiableReason,
     },
+    /// The part has nothing this rule judges (no hole, no inside corner).
+    /// `reason` says what was looked for. Not a pass: nothing was measured,
+    /// so there is no margin to report.
+    NotApplicable { reason: String },
+}
+
+/// What one feature's own number says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureVerdict {
+    Pass,
+    Violation,
+}
+
+/// One feature a rule measured: a hole, a corner, a wall, a face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureRow {
+    /// The faces that carry it, ascending.
+    pub faces: Vec<FaceRef>,
+    /// The measured value. With `bound`, the end of it that decided: the
+    /// true value is somewhere inside `bound`.
+    pub value: f64,
+    pub limit: f64,
+    pub verdict: FeatureVerdict,
+    /// How it was measured.
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<DfmBound>,
+    /// Only a floor is known: the true value is `value` or more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+}
+
+/// Something a rule could not judge, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub faces: Vec<FaceRef>,
+    pub reason: UnverifiableReason,
 }
 
 impl Verdict {
@@ -471,6 +510,15 @@ pub struct RuleVerdict {
     /// a proven-violation-of-a-heuristic without cross-referencing the
     /// pack source.
     pub provenance: RuleProvenance,
+    /// Every feature the rule measured, one row each: violations first,
+    /// worst first, then passes, tightest first. `verdict` is the whole
+    /// rule's answer and quotes only the worst of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<FeatureRow>,
+    /// Everything the rule could not judge — kept beside a violation too,
+    /// which used to hide it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refusal>,
 }
 
 /// The pack-level honesty verdict — a PRECEDENCE FOLD over every rule's
@@ -488,7 +536,8 @@ pub struct RuleVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DfmSummary {
-    /// Every rule in the pack reported `Pass`.
+    /// Every rule that applies to the part reported `Pass`, and none of
+    /// them refused anything.
     Pass,
     /// At least one rule reported `Violation`. Dominates `Inconclusive`
     /// when both are present.
@@ -1056,6 +1105,15 @@ pub struct DfmReport {
     summary: DfmSummary,
 }
 
+/// How many rules ended each way.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tally {
+    pass: usize,
+    violations: usize,
+    unverifiable: usize,
+    not_applicable: usize,
+}
+
 impl DfmReport {
     /// The only way to build a report. `pack` is derived from `params`
     /// (never a second, independently-suppliable argument — see
@@ -1097,23 +1155,27 @@ impl DfmReport {
     /// Count each verdict kind once. The single source of truth both
     /// [`DfmReport::summarize`] and [`DfmFact::from_report`] read from, so
     /// the report's summary and the certificate fact's counts can never
-    /// drift apart from each other.
-    fn tally(verdicts: &[RuleVerdict]) -> (usize, usize, usize) {
-        let mut pass = 0usize;
-        let mut violations = 0usize;
-        let mut unverifiable = 0usize;
+    /// drift apart from each other. A pass that carries a refusal counts as
+    /// unverifiable, whoever built it.
+    fn tally(verdicts: &[RuleVerdict]) -> Tally {
+        let mut t = Tally::default();
         for rv in verdicts {
             match &rv.verdict {
-                Verdict::Pass { .. } => pass += 1,
-                Verdict::Violation { .. } => violations += 1,
-                Verdict::Unverifiable { .. } => unverifiable += 1,
+                Verdict::Pass { .. } | Verdict::NotApplicable { .. } if !rv.refused.is_empty() => {
+                    t.unverifiable += 1
+                }
+                Verdict::Pass { .. } => t.pass += 1,
+                Verdict::Violation { .. } => t.violations += 1,
+                Verdict::Unverifiable { .. } => t.unverifiable += 1,
+                Verdict::NotApplicable { .. } => t.not_applicable += 1,
             }
         }
-        (pass, violations, unverifiable)
+        t
     }
 
     /// THE HONESTY FOLD (spec §3.3 / §4, the load-bearing logic of this
-    /// slice). `Pass` requires every rule to pass. A `Violation` DOMINATES:
+    /// slice). `Pass` requires every rule that applies to pass, and at least
+    /// one to apply. A `Violation` DOMINATES:
     /// any proven defect makes the summary `Violations`, regardless of how
     /// many rules were also `Unverifiable`. Only when there are zero
     /// violations does an `Unverifiable` rule force `Inconclusive` — it
@@ -1121,10 +1183,15 @@ impl DfmReport {
     /// certificate's H8 fix: a check that did not run is not a check that
     /// passed.
     fn summarize(verdicts: &[RuleVerdict]) -> DfmSummary {
-        let (_pass, violations, unverifiable) = Self::tally(verdicts);
+        let Tally {
+            pass,
+            violations,
+            unverifiable,
+            not_applicable,
+        } = Self::tally(verdicts);
         if violations > 0 {
             DfmSummary::Violations { count: violations }
-        } else if unverifiable > 0 {
+        } else if unverifiable > 0 || (pass == 0 && not_applicable > 0) {
             DfmSummary::Inconclusive { unverifiable }
         } else {
             DfmSummary::Pass
@@ -1143,18 +1210,22 @@ pub struct DfmFact {
     pub pass_count: usize,
     pub violation_count: usize,
     pub unverifiable_count: usize,
+    /// Rules the part has nothing for.
+    #[serde(default)]
+    pub not_applicable_count: usize,
     pub params_hash: u64,
 }
 
 impl DfmFact {
     /// Derive the compact fact from a full report.
     pub fn from_report(report: &DfmReport) -> Self {
-        let (pass_count, violation_count, unverifiable_count) = DfmReport::tally(report.verdicts());
+        let t = DfmReport::tally(report.verdicts());
         Self {
             pack: report.pack(),
-            pass_count,
-            violation_count,
-            unverifiable_count,
+            pass_count: t.pass,
+            violation_count: t.violations,
+            unverifiable_count: t.unverifiable,
+            not_applicable_count: t.not_applicable,
             params_hash: report.params().stable_hash(),
         }
     }
@@ -1181,6 +1252,8 @@ mod tests {
     fn pass(rule: &'static str) -> RuleVerdict {
         RuleVerdict {
             rule: rule.to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Pass {
                 margin: DfmValue::new(1.5, analytic("plane-pair distance")),
             },
@@ -1191,6 +1264,8 @@ mod tests {
     fn violation(rule: &'static str) -> RuleVerdict {
         RuleVerdict {
             rule: rule.to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Violation {
                 witnesses: vec![7, 12],
                 measured: DfmValue::new(0.2, analytic("plane-pair distance")),
@@ -1203,6 +1278,8 @@ mod tests {
     fn unverifiable(rule: &'static str) -> RuleVerdict {
         RuleVerdict {
             rule: rule.to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Unverifiable {
                 regions: vec![3],
                 reason: UnverifiableReason::UnsupportedSurface {
@@ -1280,6 +1357,48 @@ mod tests {
             report.summary(),
             DfmSummary::Violations { count: 1 },
             "a proven violation dominates an open (unverifiable) question"
+        );
+    }
+
+    fn not_applicable(rule: &'static str) -> RuleVerdict {
+        RuleVerdict {
+            verdict: Verdict::NotApplicable {
+                reason: "no hole on this part".to_string(),
+            },
+            ..pass(rule)
+        }
+    }
+
+    /// Nothing to judge is not a pass: it neither spoils a report whose
+    /// other rules passed nor makes one that measured nothing a pass.
+    #[test]
+    fn f5_not_applicable_is_never_a_pass() {
+        let some = DfmReport::new(
+            fdm_params(),
+            vec![pass("fdm.min_wall"), not_applicable("fdm.min_bore")],
+        );
+        assert_eq!(some.summary(), DfmSummary::Pass);
+        let fact = DfmFact::from_report(&some);
+        assert_eq!((fact.pass_count, fact.not_applicable_count), (1, 1));
+        let none = DfmReport::new(fdm_params(), vec![not_applicable("fdm.min_bore")]);
+        assert_eq!(none.summary(), DfmSummary::Inconclusive { unverifiable: 0 });
+    }
+
+    /// Whoever builds the verdict, a pass that carries a refusal does not
+    /// fold into a passing report.
+    #[test]
+    fn f5_a_pass_with_a_refusal_in_it_is_inconclusive() {
+        let mut v = pass("fdm.min_wall");
+        v.refused.push(Refusal {
+            faces: vec![7],
+            reason: UnverifiableReason::UnsupportedTopology {
+                detail: "outline".to_string(),
+            },
+        });
+        let report = DfmReport::new(fdm_params(), vec![pass("fdm.overhang"), v]);
+        assert_eq!(
+            report.summary(),
+            DfmSummary::Inconclusive { unverifiable: 1 }
         );
     }
 
@@ -1485,6 +1604,8 @@ mod tests {
     fn rule_verdict_standard_provenance_serde_round_trip() {
         let verdict = RuleVerdict {
             rule: "fdm.min_bore".to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Pass {
                 margin: DfmValue::new(0.1, analytic("bore diameter vs. floor")),
             },
@@ -1508,6 +1629,8 @@ mod tests {
     fn rule_verdict_shop_practice_provenance_serde_round_trip() {
         let verdict = RuleVerdict {
             rule: "fdm.overhang".to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Pass {
                 margin: DfmValue::new(5.0, analytic("planar normal vs. build direction")),
             },
@@ -1519,6 +1642,8 @@ mod tests {
 
         let standard_verdict = RuleVerdict {
             rule: "fdm.min_bore".to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::Pass {
                 margin: DfmValue::new(0.1, analytic("bore diameter vs. floor")),
             },
@@ -1801,6 +1926,8 @@ mod tests {
     fn bounded_straddle_forces_inconclusive_through_the_s1_fold() {
         let straddle_verdict = RuleVerdict {
             rule: "fdm.overhang".to_string(),
+            features: Vec::new(),
+            refused: Vec::new(),
             verdict: Verdict::from_bounded_max(
                 interval(44.6, 45.9),
                 limit_at(45.0),

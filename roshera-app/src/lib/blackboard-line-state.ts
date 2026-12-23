@@ -71,6 +71,8 @@ export function cardVerdict(card: BlackboardCard): LineVerdict | null {
       const kind = card.card.verdict.kind
       if (kind === 'pass') return 'pass'
       if (kind === 'violation') return 'fail'
+      // Nothing on the part for the rule to judge: no state to colour.
+      if (kind === 'not_applicable') return null
       return 'inconclusive' // kind === 'unverifiable'
     }
     case 'fcf': {
