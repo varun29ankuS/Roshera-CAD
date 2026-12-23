@@ -526,9 +526,30 @@ fn turn_between(
 }
 
 /// A face gathered for integration.
+/// The surface a face is measured on.
+enum Held<'a> {
+    /// The model's own.
+    Model(&'a dyn Surface),
+    /// The cylinder, torus or sphere that a rolled face's surface exactly is.
+    Known(Box<dyn Surface>),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = dyn Surface;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Held::Model(s) => *s,
+            Held::Known(s) => s.as_ref(),
+        }
+    }
+}
+
 struct FacePrep<'a> {
     face: &'a Face,
-    surface: &'a dyn Surface,
+    surface: Held<'a>,
+    /// Whether `surface` looks the other way than the model's.
+    turned: bool,
     segments: Vec<Segment<'a>>,
     loops: usize,
     /// The kernel's recorded interior point of the face, if any.
@@ -946,13 +967,34 @@ impl<'a> FacePrep<'a> {
                 segments.push(join(last, if closed { samples[0] } else { to }));
             }
         }
+        let known = matches!(
+            surface.surface_type(),
+            SurfaceType::Cylinder | SurfaceType::Torus | SurfaceType::Sphere
+        )
+        .then(|| crate::operations::boolean_general::recognise::written(surface))
+        .flatten();
+        let (surface, turned) = match known {
+            Some((s, turned)) => (Held::Known(s), turned),
+            None => (Held::Model(surface), false),
+        };
         Ok(Self {
             face,
             surface,
+            turned,
             segments,
             loops: loops.len(),
             interior_hint: model.cap_apex_hint.get(&face_id).map(|h| *h.value()),
         })
+    }
+
+    /// +1 where the face looks along the normal of `surface`, −1 against it.
+    fn facing(&self) -> f64 {
+        let along = self.face.orientation.sign();
+        if self.turned {
+            -along
+        } else {
+            along
+        }
     }
 
     /// Whether this is part of a sphere whose side of its loops is not known.
@@ -976,7 +1018,7 @@ impl<'a> FacePrep<'a> {
         let Some(s) = self.surface.as_any().downcast_ref::<Sphere>() else {
             return false;
         };
-        let out = self.face.orientation.sign();
+        let out = self.facing();
         // The samples stand off the curve between them, and the edge off the
         // sphere: so much nearer is as near. No more than that, or a step
         // right across a small face passes for one that stays on its side.
@@ -1462,7 +1504,7 @@ impl<'a> FacePrep<'a> {
                 "surface normal not aligned with r_u × r_v",
             ));
         }
-        let sigma = self.face.orientation.sign() * alignment.signum();
+        let sigma = self.facing() * alignment.signum();
 
         // ── Windings per loop, as stored.
         let mut winding = vec![0_i64; self.loops];
@@ -2015,7 +2057,7 @@ impl<'a> FacePrep<'a> {
                 "surface normal not aligned with r_u × r_v",
             ));
         }
-        let sigma = self.face.orientation.sign() * alignment.signum();
+        let sigma = self.facing() * alignment.signum();
 
         if whole && mixed[0] {
             return Err(BoundaryRefusal::InconsistentDomain(

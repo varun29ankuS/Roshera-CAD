@@ -980,7 +980,7 @@ pub(super) fn integrate(
         .iter()
         .flat_map(|s| &s.samples)
         .fold(check_size, |m, p| m.max(p.magnitude()));
-    let mut sheet = Sheet::new(prep.surface, reach, check_size)?;
+    let mut sheet = Sheet::new(&*prep.surface, reach, check_size)?;
 
     // ── The loops over the surface, and which way they wind.
     let mut followed = follow_loops(prep, &sheet, allowed)?;
@@ -999,7 +999,7 @@ pub(super) fn integrate(
     }
     let (tracks, leaps, round) = followed;
     let mut deviation = tracks.iter().fold(0.0_f64, |m, t| m.max(t.off));
-    let sigma = prep.face.orientation.sign() * if sheet.swapped { -1.0 } else { 1.0 };
+    let sigma = prep.facing() * if sheet.swapped { -1.0 } else { 1.0 };
     let turn = sheet.span(0);
     let winding: Vec<i64> = round.iter().map(|r| (r[0] / turn).round() as i64).collect();
     let winding_loops: Vec<usize> = (0..prep.loops).filter(|&l| winding[l] != 0).collect();

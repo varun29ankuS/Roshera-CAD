@@ -54,6 +54,7 @@ use super::domain::{polygon_area, Domain, Trim, TrimKind, UvMap};
 use super::edge_curve::EdgeCurve;
 use super::error::DomainError;
 use super::pcurve::{follow, project_on, TrimCurve};
+use super::recognise::{opposed, recognise};
 use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Tolerance, Vector2};
@@ -79,7 +80,7 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
         .surfaces
         .get(face.surface_id)
         .ok_or(DomainError::Missing("surface"))?;
-    let s = AnalyticSurface::from_surface(ks).map_err(DomainError::Surface)?;
+    let s = recognise(ks).map_err(DomainError::Surface)?;
     let reversed = against_kernel(&s, ks)? == face.orientation.is_forward();
     let mut lifted = Vec::new();
     for (index, &lid) in std::iter::once(&face.outer_loop)
@@ -191,7 +192,7 @@ fn settled_side(
 /// says) drawn the same way by either rule.
 fn certain_run(model: &BRepModel, gid: FaceId, g: &Face, eid: u32, stored: bool) -> Option<bool> {
     let ks = model.surfaces.get(g.surface_id)?;
-    let open = AnalyticSurface::from_surface(ks).is_ok_and(|s| {
+    let open = recognise(ks).is_ok_and(|s| {
         !matches!(
             s,
             AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
@@ -216,6 +217,10 @@ fn against_kernel(
     s: &AnalyticSurface,
     ks: &dyn crate::primitives::surface::Surface,
 ) -> Result<bool> {
+    // A recognised surface is a window of its whole: read inside it.
+    if AnalyticSurface::from_surface(ks).is_err() {
+        return opposed(s, ks).ok_or(DomainError::Kernel("normal along the surface's own"));
+    }
     let uv = match s {
         AnalyticSurface::Plane { .. } => Vector2::new(0.0, 0.0),
         AnalyticSurface::Cone { .. } => Vector2::new(0.3, 1.0),

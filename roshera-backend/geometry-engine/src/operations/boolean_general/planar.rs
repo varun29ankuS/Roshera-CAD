@@ -2711,7 +2711,7 @@ fn read_face<'m>(
         face: fid,
         kind,
     };
-    let surface = AnalyticSurface::from_surface(ks).map_err(|_| unsupported(ks.type_name()))?;
+    let surface = super::recognise::recognise(ks).map_err(|_| unsupported(ks.type_name()))?;
     let dom = face_domain(model, fid)?;
     let frame = *surface.frame();
     let (normal, e1, e2) = match surface {

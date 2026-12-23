@@ -9,13 +9,16 @@
 //!   its period the edge runs (the whole of it where both ends are one
 //!   vertex), or an `Ellipse` over the angles the edge runs.
 //! - A planar face is a new plane whose normal is the face's outward
-//!   normal. A curved face takes a copy of its operand face's surface, its
+//!   normal. A curved face takes a copy of its operand face's surface (a
+//!   rolled, ruled or turned one the cylinder, cone, sphere or torus it is), its
 //!   orientation the operand face's, reversed where the face was turned
 //!   inside out; its recorded interior point says which side of its loops
 //!   it is (`cap_apex_hint`), which a sphere's loops alone cannot. A face
 //!   with no loop is a whole closed surface, written as the kernel writes a
 //!   whole sphere: one empty outer loop over the surface's own domain.
-//! - Every loop keeps the material on its left seen from outside.
+//! - Every loop keeps the material on its left about its SURFACE's normal, as
+//!   every operation of the kernel stores it: seen from outside, a face that
+//!   looks against its surface has it on the right.
 //!
 //! After the solid is built, the operation's bookkeeping follows
 //! `boolean_operation` step for step, so that phase P4's switch of the
@@ -152,10 +155,6 @@ pub(crate) fn write_solid(
                     .faces
                     .get(from)
                     .ok_or_else(|| bad("an operand face is gone"))?;
-                let orientation = match (face.orientation.is_forward(), flipped) {
-                    (true, false) | (false, true) => FaceOrientation::Forward,
-                    _ => FaceOrientation::Backward,
-                };
                 let kernel = model
                     .surfaces
                     .get(face.surface_id)
@@ -164,7 +163,13 @@ pub(crate) fn write_solid(
                     .as_any()
                     .downcast_ref::<Sphere>()
                     .map(|s| s.parameter_bounds());
-                let copy = kernel.clone_box();
+                let (copy, turned) = super::recognise::written(kernel)
+                    .unwrap_or_else(|| (kernel.clone_box(), false));
+                let orientation = if face.orientation.is_forward() == (flipped == turned) {
+                    FaceOrientation::Forward
+                } else {
+                    FaceOrientation::Backward
+                };
                 (model.surfaces.add(copy), orientation, whole)
             }
         };
@@ -176,10 +181,20 @@ pub(crate) fn write_solid(
                 LoopType::Inner
             };
             let mut lp = Loop::new(0, kind);
+            let mut walk = Vec::with_capacity(l.len());
             for &(c, forward) in l {
                 let e = *edges
                     .get(c)
                     .ok_or_else(|| bad("a loop names no edge copy"))?;
+                walk.push((e, forward));
+            }
+            if !orientation.is_forward() {
+                walk.reverse();
+                for (_, forward) in &mut walk {
+                    *forward = !*forward;
+                }
+            }
+            for (e, forward) in walk {
                 lp.add_edge(e, forward);
             }
             loop_ids.push(model.loops.add(lp));

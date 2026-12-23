@@ -531,3 +531,55 @@ fn a_whole_torus_that_crosses_itself_is_not_measured() {
         "a whole spindle torus: {got:?}"
     );
 }
+
+/// A spool: two discs joined by the part of the ring nearest its axis, which
+/// the solid lies outside of, so the face looks against the ring's normal.
+/// With no seam its two rims leave both parts of the tube open, and only the
+/// recorded point says which one to draw.
+#[test]
+fn a_spool_is_drawn_with_the_near_side_of_its_ring() {
+    for (pose_name, pose) in poses() {
+        // Less and more of the tube than the far part.
+        for v in [2.2_f64, 1.2] {
+            let mut m = BRepModel::new();
+            let r = ring(&mut m, pose);
+            let mut plan = Plan::default();
+            let (a, b) = (plan.vertex(r.at(0.0, -v)), plan.vertex(r.at(0.0, v)));
+            let lo = plan.edge(a, a, r.parallel(-v));
+            let hi = plan.edge(b, b, r.parallel(v));
+            plan.faces.push(SewnFace {
+                surface: FaceSurface::Copy {
+                    from: r.face,
+                    flipped: true,
+                },
+                loops: vec![vec![(lo, true)], vec![(hi, false)]],
+                inside: Some(r.at(1.0, PI)),
+            });
+            let up = r.z * (SMALL * v.sin());
+            plan.plane_face(r.o + up, r.z, vec![vec![(hi, true)]]);
+            plan.plane_face(r.o - up, -r.z, vec![vec![(lo, false)]]);
+            let id = write(&mut m, &plan.sewn()).unwrap();
+            let name = format!("{pose_name}, to {v}");
+            let c = m.certify_solid(id);
+            assert!(
+                c.watertight && c.manifold && c.oriented,
+                "{name}: {:?}",
+                c.errors
+            );
+            // π ∫ (R + r cos t)² d(r sin t), from −(π − v) to π − v about π.
+            let steps = 4000;
+            let h = 2.0 * (PI - v) / steps as f64;
+            let want: f64 = (0..steps)
+                .map(|k| {
+                    let t = v + h * (k as f64 + 0.5);
+                    -PI * (BIG + SMALL * t.cos()).powi(2) * SMALL * t.cos() * h
+                })
+                .sum();
+            let got = m.calculate_solid_volume(id).unwrap();
+            assert!(
+                (got - want).abs() < 5e-3 * want,
+                "{name}: volume {got}, want {want}"
+            );
+        }
+    }
+}

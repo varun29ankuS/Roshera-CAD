@@ -63,6 +63,7 @@ pub(crate) mod pcurve;
 pub(crate) mod piece;
 pub(crate) mod planar;
 pub mod pool;
+pub(crate) mod recognise;
 pub(crate) mod sew;
 pub(crate) mod snap;
 pub(crate) mod spline;

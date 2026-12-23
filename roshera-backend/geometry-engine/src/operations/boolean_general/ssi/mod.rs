@@ -24,6 +24,7 @@
 
 use super::curve::IntersectionCurve;
 use super::error::GeneralSsiError;
+use super::recognise::recognise;
 use super::surface::{AnalyticSurface, Frame};
 use super::swept::SweptBranch;
 use crate::math::{BBox, Point3, Vector3};
@@ -123,8 +124,8 @@ pub fn intersect_surfaces(
     b: &dyn Surface,
     region: &BBox,
 ) -> Result<SurfaceIntersection> {
-    let a = AnalyticSurface::from_surface(a)?;
-    let b = AnalyticSurface::from_surface(b)?;
+    let a = recognise(a)?;
+    let b = recognise(b)?;
     intersect(&a, &b, region)
 }
 

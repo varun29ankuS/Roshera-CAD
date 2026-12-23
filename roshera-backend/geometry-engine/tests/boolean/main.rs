@@ -8,6 +8,7 @@ mod boolean_cut_across_union_seam;
 mod boolean_determinism_sweep;
 mod boolean_difference_no_orphan_faces;
 mod boolean_face_uv_bounds;
+mod boolean_general_blended_parts;
 mod boolean_general_cones;
 mod boolean_general_contacts;
 mod boolean_general_csi;

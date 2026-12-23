@@ -6688,7 +6688,8 @@ fn tessellate_blend_cone_conforming(
 /// — still meeting both rims, so watertight, but bulging into the part and
 /// wound against both neighbours (`oriented == false`).
 ///
-/// The face's own boundary decides: the face lies to the LEFT of each loop,
+/// A recorded point of the face (`cap_apex_hint`) decides where there is one.
+/// Otherwise the face's own boundary does, as STEP writes it: the face lies to the LEFT of each loop,
 /// walked in its oriented direction, seen from the face's outward side. At a
 /// rim sample, `n × t` points into the face; its component along the tube
 /// direction says which way the band leaves that rim. Both rims must agree
@@ -6798,11 +6799,19 @@ fn tessellate_torus_two_circle_band(
         }
         (acc.abs() > 1e-12).then(|| acc.signum())
     };
-    let (Some(dir_a), Some(dir_b)) = (leaves(&rims[0]), leaves(&rims[1])) else {
+    let (Some(mut dir_a), Some(mut dir_b)) = (leaves(&rims[0]), leaves(&rims[1])) else {
         return false;
     };
     let va = tube_angle(rims[0][0]);
     let vb = tube_angle(rims[1][0]);
+    // A recorded point of the face says which of the two arcs it is, whichever
+    // side its writer walked the loops on.
+    if let Some(inside) = model.cap_apex_hint.get(&face.id) {
+        let round = std::f64::consts::TAU;
+        let up = (tube_angle(*inside.value()) - va).rem_euclid(round) < (vb - va).rem_euclid(round);
+        dir_a = if up { 1.0 } else { -1.0 };
+        dir_b = -dir_a;
+    }
     // Signed arc from rim A to rim B going the way the face leaves A.
     let tau = std::f64::consts::TAU;
     let mut delta = (vb - va).rem_euclid(tau);

@@ -471,6 +471,41 @@ fn boolean_sphere_box_great_circle_intersection_coedges_opposed() {
     assert_coedge_opposition(&model, r, "sphere(10,0,0) ∩ box");
 }
 
+/// The general boolean stores its loops by the same rule: a dent, a bore and a
+/// groove each leave a face that looks against its own surface.
+#[test]
+fn general_boolean_results_coedges_opposed() {
+    use geometry_engine::operations::boolean_general;
+    let id = |g: GeometryId| match g {
+        GeometryId::Solid(s) => s,
+        other => panic!("not a solid: {other:?}"),
+    };
+    for tool in ["ball", "bore", "ring"] {
+        let mut model = BRepModel::new();
+        let mut b = TopologyBuilder::new(&mut model);
+        let rod = id(b
+            .create_cylinder_3d(Point3::new(0.0, 0.0, -10.0), Vector3::Z, 10.0, 20.0)
+            .unwrap());
+        let tool_id = id(match tool {
+            "ball" => b.create_sphere_3d(Point3::new(0.0, 0.0, 12.0), 5.0),
+            "bore" => b.create_cylinder_3d(Point3::new(0.0, 0.0, -20.0), Vector3::Z, 4.0, 40.0),
+            _ => b.create_torus_3d(Point3::ZERO, Vector3::Z, 10.0, 2.0),
+        }
+        .unwrap());
+        let r = boolean_general::boolean(
+            &mut model,
+            rod,
+            tool_id,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .unwrap();
+        assert_coedge_opposition(&model, r, tool);
+        let c = model.certify_solid(r);
+        assert!(c.is_sound(), "{tool}: {:?}", c.errors);
+    }
+}
+
 /// Planar box/box booleans across all three ops — already conforming before
 /// the fix; pinned so the calibration cannot regress them.
 #[test]
