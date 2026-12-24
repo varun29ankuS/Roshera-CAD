@@ -281,15 +281,22 @@ pub(crate) fn box_clear(bb: &Box3, face: &Against) -> bool {
 }
 
 /// `(w·x, w·y, w·z, w)`.
-type Homogeneous = [Interval; 4];
+pub(super) type Homogeneous = [Interval; 4];
 
 /// A rational Bezier patch of degrees `p`, `q`: its control points, `q + 1`
 /// to a row. A curve has `q = 0`, a point both.
 #[derive(Clone, Debug)]
-struct Net {
-    p: usize,
-    q: usize,
-    at: Vec<Homogeneous>,
+pub(super) struct Net {
+    pub p: usize,
+    pub q: usize,
+    pub at: Vec<Homogeneous>,
+}
+
+impl Net {
+    /// A curve's two halves, in order.
+    pub(super) fn along(&self) -> Option<[Net; 2]> {
+        halves(self, &[], false).map(|[(a, _), (b, _)]| [a, b])
+    }
 }
 
 /// A polynomial of degrees `p`, `q` by its Bernstein coefficients.
@@ -423,7 +430,7 @@ fn bezier(points: &[Homogeneous], k: &[f64], p: usize, s: usize) -> Option<Vec<H
 }
 
 /// `c` over `range` as Bezier pieces that hold it.
-fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
+pub(super) fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
     let any = c.as_any();
     let reach = furthest;
     if let Some(line) = any.downcast_ref::<Line>() {
@@ -446,14 +453,14 @@ fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
         return Some(vec![Net { p: 1, q: 0, at }]);
     }
     // How far from the origin what a conic is worked out from reaches.
-    let round = |o: Point3, r: f64| reach(&[o]).max(r.abs());
+    let within = |o: Point3, r: f64| reach(&[o]).max(r.abs());
     let from = if let Some(a) = any.downcast_ref::<Arc>() {
-        Some(round(a.center, a.radius))
+        Some(within(a.center, a.radius))
     } else if let Some(c) = any.downcast_ref::<Circle>() {
-        Some(round(c.center(), c.radius()))
+        Some(within(c.center(), c.radius()))
     } else {
         any.downcast_ref::<Ellipse>()
-            .map(|e| round(e.center, e.major_length).max(e.minor_length.abs()))
+            .map(|e| within(e.center, e.major_length).max(e.minor_length.abs()))
     };
     if from.is_none() && !any.is::<NurbsCurve>() {
         return None;
@@ -463,7 +470,21 @@ fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
     if !(held.start <= range.0.min(range.1) && range.0.max(range.1) <= held.end) {
         return None;
     }
-    let spline = c.to_nurbs();
+    // Of a circle, only the arc the edge runs over.
+    let round = any
+        .downcast_ref::<Circle>()
+        .map_or_else(|| any.downcast_ref::<Arc>(), |c| Some(c.arc()));
+    let spline = round.map_or_else(
+        || c.to_nurbs(),
+        |a| {
+            Arc {
+                start_angle: a.start_angle + a.sweep_angle * range.0.min(range.1),
+                sweep_angle: a.sweep_angle * (range.1 - range.0).abs(),
+                ..a.clone()
+            }
+            .to_nurbs()
+        },
+    );
     let far = reach(&spline.control_points).max(from.unwrap_or(0.0));
     let net: Vec<Homogeneous> = spline
         .control_points
@@ -504,7 +525,7 @@ fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
 }
 
 /// Whether the patch is proved clear of `face`.
-fn net_clear(net: &Net, face: &Against) -> bool {
+pub(super) fn net_clear(net: &Net, face: &Against) -> bool {
     if off_box(&net.at, face).unwrap_or(false) {
         return true;
     }

@@ -12,7 +12,8 @@
 //!
 //! The boxes hold the face by construction, not by samples: a spline lies in
 //! the hull of its control points, a ruled surface in the hull of its two
-//! curves, a turned one within its profile's farthest reach of its axis.
+//! curves, a turned one within its profile's farthest reach of its axis, and
+//! where that is too much, within what its edges bound ([`super::turned`]).
 
 // Reason: `lo`/`hi` corners and loops are indexed within lengths fixed here.
 #![allow(clippy::indexing_slicing)]
@@ -21,11 +22,12 @@ use super::error::GeneralBooleanError;
 use super::standoff::{self, Against};
 use super::surface::AnalyticSurface;
 use super::tol;
+use super::turned::turned_clear;
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::boundary_mass_properties::{measure_face, FaceShare};
 use crate::primitives::curve::Curve;
 use crate::primitives::face::FaceId;
-use crate::primitives::surface::{GeneralNurbsSurface, RuledSurface, SurfaceOfRevolution};
+use crate::primitives::surface::{GeneralNurbsSurface, RuledSurface, Surface, SurfaceOfRevolution};
 use crate::primitives::topology_builder::BRepModel;
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -186,12 +188,41 @@ impl Beside {
             .and_then(|f| model.surfaces.get(f.surface_id));
         surface.is_some_and(|s| {
             standoff::surface_clear(s, &face)
+                || revolved_clear(model, fid, s, &edges, &face)
                 || super::recognise::recognise(s).is_ok_and(|on| {
                     edges_box(model, &edges)
                         .is_some_and(|rim| standoff::trimmed_clear(&on, &rim, &face))
                 })
         }) && edges.iter().all(|&e| told_clear(model, e, &face, told))
     }
+}
+
+/// Whether face `fid` on `s`, a surface of revolution, is proved clear of
+/// `face` over what its `edges` bound; `false` on any other surface.
+fn revolved_clear(
+    model: &BRepModel,
+    fid: FaceId,
+    s: &dyn Surface,
+    edges: &[u32],
+    face: &Against,
+) -> bool {
+    let Some(s) = s.as_any().downcast_ref::<SurfaceOfRevolution>() else {
+        return false;
+    };
+    let runs = edges.iter().map(|&e| {
+        let Ends { curve, range, .. } = Ends::of(model, e)?;
+        Some((curve, range))
+    });
+    let Some(runs) = runs.collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let area = || {
+        let (lo, hi) = edges_box(model, edges)?;
+        let about = (lo + hi) * 0.5;
+        let share = measure_face(fid, model, about, lo.distance(&hi)).ok()?;
+        Some(share.about(about).0)
+    };
+    turned_clear(s, &runs, declared(model, edges), area, face)
 }
 
 /// A box holding every one of `edges`; `None` where there is none, or one has

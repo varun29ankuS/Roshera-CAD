@@ -882,9 +882,12 @@ pub fn integrate_solid_exact_boundary(
     let rounding =
         ROUNDING_ULPS * f64::EPSILON * (p0.magnitude() + check_size) * total[C_AREA].abs();
     let loose = gaps.volume + open * size + rounding;
+    // An edge a hair off its face leaves a strip open there, and a volume
+    // summed over an open boundary depends on the point it is taken about:
+    // by a third of the strip's area times how far apart two such points are.
     let own_errors = (
         total_err[C_AREA] + gaps.near,
-        total_err[C_VOL] + open * size + rounding,
+        total_err[C_VOL] + open * size + rounding + gaps.near * size / 3.0,
     );
     let e_area = total_err[C_AREA] + gaps.area;
     let e_vol = total_err[C_VOL] + loose;

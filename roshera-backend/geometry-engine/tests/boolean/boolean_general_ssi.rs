@@ -548,11 +548,19 @@ fn equal_crossing_cylinders_are_two_ellipses_meeting_at_two_nodes() {
                 assert!(g.nodes.iter().any(|n| near(*n, pose.p(0.0, 0.0, z), 1e-9)));
             }
         }
-        // Axes missing by half the tolerance are still the closed form.
-        let a = S::cyl(&pose, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.5);
-        let b = S::cyl(&pose, [0.0, 0.0, 0.5e-7], [0.0, 1.0, 0.0], 2.5);
-        let g = meet(&a, &b, &pose);
-        assert_eq!((g.branches.len(), g.closed(), g.nodes.len()), (2, 2, 2));
+        // Axes missing by what a placement leaves are still the closed form;
+        // by half the tolerance, one loop that passes the nodes and is on both.
+        for (miss, topo) in [(5e-11, (2, 2, 2)), (0.5e-7, (1, 1, 0))] {
+            let a = S::cyl(&pose, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.5);
+            let b = S::cyl(&pose, [0.0, 0.0, miss], [0.0, 1.0, 0.0], 2.5);
+            let g = meet(&a, &b, &pose);
+            assert_eq!(
+                (g.branches.len(), g.closed(), g.nodes.len()),
+                topo,
+                "{miss}"
+            );
+            assert!(g.branches.iter().all(|b| b.curve.is_exact()), "{miss}");
+        }
     }
 }
 
@@ -831,16 +839,17 @@ fn a_cylinder_touching_another_inside_crosses_it_through_the_node() {
 }
 
 #[test]
-fn a_node_off_by_more_than_half_the_tolerance_is_no_node() {
-    // 0.8e-7 short of touching: the members there cross by that margin, and
-    // bending both branches onto one point would move them off the surfaces
-    // by up to the margin plus the fit's half tolerance.
+fn a_node_off_by_more_than_rounding_is_no_node() {
+    // Short of touching by 0.8e-7, or by 1e-9: the members there cross by that
+    // margin, and bending both branches onto one point would move them off
+    // the surfaces by up to it. They pass 1e-4 apart and more.
     for pose in poses() {
         let big = S::cyl(&pose, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0);
-        for dz in [-0.8e-7, 0.8e-7] {
+        for dz in [-0.8e-7, 0.8e-7, -1e-9, 1e-9] {
             let small = S::cyl(&pose, [0.0, 0.0, 3.0 + dz], [0.0, 1.0, 0.0], 2.0);
             let g = meet(&big, &small, &pose);
             assert!(g.nodes.is_empty(), "{dz}");
+            assert!(g.branches.iter().all(|b| b.curve.is_exact()), "{dz}");
         }
     }
 }

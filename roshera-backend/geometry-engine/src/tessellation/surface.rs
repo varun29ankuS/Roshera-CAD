@@ -4252,15 +4252,31 @@ fn tessellate_spherical_face(
     });
     if let Some(sphere) = sphere {
         if let Some(rims) = super::sphere_trim::rims(face, model, cache) {
-            if !super::sphere_trim::meets_its_rims(&part, &rims) {
-                let tau = std::f64::consts::TAU;
-                let step = tau / arc_steps_for_quality(tau, sphere.radius, params).max(12) as f64;
+            let tau = std::f64::consts::TAU;
+            let step = tau / arc_steps_for_quality(tau, sphere.radius, params).max(12) as f64;
+            // A mesh with a facet or two folded by its rim is still nearer
+            // the ball than one from its edges that cannot be as fine as
+            // asked: that one stands in only where it can.
+            let folded = super::sphere_trim::as_fine_as(step)
+                && !super::sphere_trim::faces_its_way(&part, face, sphere);
+            let elsewhere = model
+                .cap_apex_hint
+                .get(&face.id)
+                .is_some_and(|p| !super::sphere_trim::holds(&part, sphere, *p));
+            if folded || elsewhere || !super::sphere_trim::meets_its_rims(&part, &rims) {
                 let from_rims =
                     super::sphere_trim::mesh_from_rims(face, sphere, model, &rims, step);
                 if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
                     eprintln!(
-                        "[tess] sphere face {} did not meet its edges; from its edges: {}",
+                        "[tess] sphere face {} {}; from its edges: {}",
                         face.id,
+                        if folded {
+                            "is folded"
+                        } else if elsewhere {
+                            "covers the rest of its ball"
+                        } else {
+                            "did not meet its edges"
+                        },
                         from_rims
                             .as_ref()
                             .map_or("refused".into(), |m| format!("{} tris", m.triangles.len()))
@@ -11034,9 +11050,13 @@ fn v_of_row(j: usize, jlo: usize, jhi: usize, v_lo: f64, v_hi: f64) -> f64 {
 ///   * imported cylinder only (`angle_limits == None`) — a kernel cylinder keeps
 ///     its existing path;
 ///   * no inner loops;
-///   * boundary is exactly two OPEN arc edges (`> 2` cached samples, distinct
-///     endpoints — NOT a closed full-circle seam) plus exactly two straight
-///     rails (each one edge), and each arc turns one way round the axis.
+///   * boundary is exactly two rims of OPEN arc edges (`> 2` cached samples,
+///     distinct endpoints — NOT a closed full-circle seam), each one edge or a
+///     chain of them, and exactly two straight rails (each one edge). A chain
+///     (a rim with a vertex left by a seam, which a boolean's result has) must
+///     turn one way round the axis. Sent to the general triangulator instead,
+///     such a wall got points inside it, and the facets of the two walls of a
+///     crescent a hundredth of a micrometre wide crossed.
 /// Anything else declines and falls through to `curved_cdt`.
 fn tessellate_cylinder_edge_band_conforming(
     face: &Face,
@@ -11064,7 +11084,7 @@ fn tessellate_cylinder_edge_band_conforming(
     // Each edge's samples as the loop walks it, and the loop positions of the
     // arcs (more than two samples) and of the straight rails.
     let mut arcs: Vec<(usize, Vec<Point3>)> = Vec::new();
-    let mut straight = 0usize;
+    let mut rails: Vec<usize> = Vec::new();
     for (k, &eid) in outer.edges.iter().enumerate() {
         let e = match model.edges.get(eid) {
             Some(e) => e,
@@ -11083,19 +11103,37 @@ fn tessellate_cylinder_edge_band_conforming(
             }
             arcs.push((k, walked));
         } else {
-            straight += 1;
+            rails.push(k);
         }
     }
     // Exactly two rails, each ONE straight edge: the stitch's first and last
     // rulings ARE the rails, so a rail split into several edges (other faces
     // meeting it part-way) would lose its split vertices and leave a
     // T-junction against those faces. Such a band goes to curved-CDT, which
-    // keeps every boundary sample. The arcs must be opposite (arc, rail, arc,
-    // rail round the loop) so each rail joins one end of each arc.
-    if arcs.len() != 2 || straight != 2 || arcs[1].0 != arcs[0].0 + 2 {
+    // keeps every boundary sample. The rims must be opposite (rim, rail, rim,
+    // rail round the loop) so each rail joins one end of each rim.
+    let &[first, second] = rails.as_slice() else {
+        return false;
+    };
+    // A rim: the arcs after one rail and before the next, as one walk.
+    let edges = outer.edges.len();
+    let rim = |after: usize, before: usize| -> (usize, Vec<Point3>) {
+        let mut walk: Vec<Point3> = Vec::new();
+        let mut count = 0;
+        let mut k = (after + 1) % edges;
+        while k != before {
+            if let Some((_, arc)) = arcs.iter().find(|(at, _)| *at == k) {
+                walk.extend(arc.iter().skip(usize::from(count > 0)));
+                count += 1;
+            }
+            k = (k + 1) % edges;
+        }
+        (count, walk)
+    };
+    let ((n0, a0), (n1, far)) = (rim(second, first), rim(first, second));
+    if n0 == 0 || n1 == 0 {
         return false;
     }
-    let a0: Vec<Point3> = arcs[0].1.clone();
     // The loop walks arc 0, a rail, arc 1, the other rail: arc 0's end joins
     // arc 1's start and arc 1's end joins arc 0's start. So arc 1 read
     // backwards pairs sample for sample with arc 0. The pairing comes from the
@@ -11104,7 +11142,7 @@ fn tessellate_cylinder_edge_band_conforming(
     // rail runs to (CADGenBench part 108: rails 6.6 and 17.0 mm long, corner
     // 11.9 mm from the wrong end), and a nearest-end pairing stitched the band
     // diagonally, leaving both rails unmeshed.
-    let a1: Vec<Point3> = arcs[1].1.iter().rev().copied().collect();
+    let a1: Vec<Point3> = far.iter().rev().copied().collect();
     if a0.len() < 2 || a1.len() < 2 {
         return false;
     }
@@ -11143,6 +11181,55 @@ fn tessellate_cylinder_edge_band_conforming(
         return false;
     };
 
+    // Open-band stitch (no wraparound — the ruled band is not closed in θ):
+    // walk both arcs round the axis together, advancing
+    // whichever's next sample comes first, so every triangle spans the band
+    // along the wall's straight rulings. Joining samples of one arc to each
+    // other instead (what the general triangulator did on CADGenBench part
+    // 130, whose top arc rises 0.9 mm over the quarter turn) cuts a facet
+    // flat across the curve, 77 degrees off the wall. So does joining them by
+    // their count, where two arcs of as many samples run at different paces.
+    //
+    // Each facet as its corners' places on the unrolled wall: the angle (a
+    // fraction of the sweep) and the height.
+    let high = |p: Point3| (p - cyl.origin).dot(&axis);
+    let (h0, h1): (Vec<f64>, Vec<f64>) = (
+        a0.iter().map(|p| high(*p)).collect(),
+        a1.iter().map(|p| high(*p)).collect(),
+    );
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut facets: Vec<[(bool, usize); 3]> = Vec::with_capacity(a0.len() + a1.len());
+    let mut turned = [false; 2];
+    while i + 1 < a0.len() || j + 1 < a1.len() {
+        let advance0 = if i + 1 >= a0.len() {
+            false
+        } else if j + 1 >= a1.len() {
+            true
+        } else {
+            f0[i + 1] <= f1[j + 1]
+        };
+        let (at, to) = ((f0[i], h0[i]), (f1[j], h1[j]));
+        let next = if advance0 {
+            facets.push([(true, i), (true, i + 1), (false, j)]);
+            i += 1;
+            (f0[i], h0[i])
+        } else {
+            facets.push([(true, i), (false, j + 1), (false, j)]);
+            j += 1;
+            (f1[j], h1[j])
+        };
+        let area = (next.0 - at.0) * (to.1 - at.1) - (next.1 - at.1) * (to.0 - at.0);
+        turned[usize::from(area > 0.0)] |= area != 0.0;
+    }
+    // A strip whose facets do not all look one way on the unrolled wall is
+    // folded over itself: where a rim climbs steeply beside a rail (the wall
+    // of a slot's corner whose ends run into a round, CADGenBench part 135),
+    // the other rim's sample at that angle lies past the climb. The general
+    // triangulator takes such a wall.
+    if turned == [true; 2] {
+        return false;
+    }
+
     let orient_sign = face.orientation.sign();
     let row = |mesh: &mut TriangleMesh, ring: &[Point3]| -> Vec<u32> {
         ring.iter()
@@ -11164,36 +11251,15 @@ fn tessellate_cylinder_edge_band_conforming(
     };
     let r0 = row(mesh, &a0);
     let r1 = row(mesh, &a1);
-    // Open-band stitch (no wraparound — the ruled band is not closed in θ):
-    // walk both arcs round the axis together, advancing
-    // whichever's next sample comes first, so every triangle spans the band
-    // along the wall's straight rulings. Joining samples of one arc to each
-    // other instead (what the general triangulator did on CADGenBench part
-    // 130, whose top arc rises 0.9 mm over the quarter turn) cuts a facet
-    // flat across the curve, 77 degrees off the wall. So does joining them by
-    // their count, where two arcs of as many samples run at different paces.
-    let (mut i, mut j) = (0usize, 0usize);
-    while i + 1 < r0.len() || j + 1 < r1.len() {
-        let advance0 = if i + 1 >= r0.len() {
-            false
-        } else if j + 1 >= r1.len() {
-            true
-        } else {
-            f0[i + 1] <= f1[j + 1]
-        };
-        if advance0 {
-            emit_outward_triangle(mesh, r0[i], r0[i + 1], r1[j]);
-            i += 1;
-        } else {
-            emit_outward_triangle(mesh, r0[i], r1[j + 1], r1[j]);
-            j += 1;
-        }
+    for facet in facets {
+        let [a, b, c] = facet.map(|(first, k)| if first { r0[k] } else { r1[k] });
+        emit_outward_triangle(mesh, a, b, c);
     }
     true
 }
 
 /// A FULL cylinder wall whose boundary is exactly two closed circles coaxial
-/// with the cylinder — no seam edge. STEP writers (SolidWorks, most others)
+/// with the cylinder, each one edge or a chain of arcs — no seam edge. STEP writers (SolidWorks, most others)
 /// emit every plain bore, pin and shim wall this way; Roshera's own
 /// cylinders carry a seam and never reach here.
 ///
@@ -11235,9 +11301,23 @@ fn tessellate_cylinder_full_band(
         let Some(l) = model.loops.get(lid) else {
             return false;
         };
-        // One closed edge per loop: a full rim, not an arc chain.
+        // A rim another part touches at points is a chain of arcs, split
+        // there: its samples must stand at one height on the wall, and go
+        // round the axis once (read below).
         if l.edges.len() != 1 {
-            return false;
+            let mut ring = Vec::new();
+            sample_loop_3d_polygon(l, model, cache, &mut ring);
+            let Some(&first) = ring.first().filter(|_| ring.len() >= 3) else {
+                return false;
+            };
+            if ring.iter().any(|&p| {
+                (p - first).dot(&axis).abs() > tol
+                    || (radial(p).magnitude() - cyl.radius).abs() > tol.max(1e-6 * cyl.radius)
+            }) {
+                return false;
+            }
+            rims.push(ring);
+            continue;
         }
         let Some(e) = model.edges.get(l.edges[0]) else {
             return false;
@@ -11285,6 +11365,12 @@ fn tessellate_cylinder_full_band(
             .map(|i| wrap(ang(r[(i + 1) % r.len()]) - ang(r[i])))
             .sum::<f64>()
     };
+    if rims
+        .iter()
+        .any(|r| (sense(r).abs() - std::f64::consts::TAU).abs() > 1e-6)
+    {
+        return false;
+    }
     if sense(&rims[0]) * sense(&rims[1]) < 0.0 {
         rims[1].reverse();
     }
@@ -11707,26 +11793,7 @@ fn tessellate_cylinder_saddle_annulus(
         d.dot(&u2).atan2(d.dot(&u1)).rem_euclid(two_pi)
     };
 
-    // Marker (b): both rings must ENCIRCLE the axis (full period → no angular gap
-    // ≥ π). A local hole leaves a > π gap and is declined so it keeps routing
-    // through curved-CDT.
-    let encircles = |ring: &[Point3]| -> bool {
-        let mut ths: Vec<f64> = ring.iter().map(theta_of).collect();
-        ths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mut max_gap = ths[0] + two_pi - ths[ths.len() - 1];
-        for w in ths.windows(2) {
-            max_gap = max_gap.max(w[1] - w[0]);
-        }
-        max_gap < std::f64::consts::PI
-    };
-    if !encircles(&outer_ring) || !encircles(&inner_ring) {
-        return false;
-    }
-
-    // Wind both rings the SAME angular direction, then rotate the inner ring's
-    // start to the outer ring's start angle. Reversal + cyclic rotation preserve
-    // the UNDIRECTED boundary polyline (weld unaffected); they only re-seed the
-    // fractional stitch so the band is not triangulated with a half-turn twist.
+    // The angle a ring turns through about the axis, walked once round.
     let signed_sweep = |ring: &[Point3]| -> f64 {
         let mut acc = 0.0;
         for i in 0..ring.len() {
@@ -11743,6 +11810,22 @@ fn tessellate_cylinder_saddle_annulus(
         }
         acc
     };
+
+    // Marker (b): both rings must ENCIRCLE the axis: walked once round, the
+    // angle about it comes back a whole turn on. Angles spread all round are
+    // not that: a hole that reaches more than half way round and comes back,
+    // or a loop of both rims and the seam between them, leaves no wide gap and
+    // turns by nothing, and stitching those two spanned the hole. Such a face
+    // is declined and keeps routing through curved-CDT.
+    let encircles = |ring: &[Point3]| -> bool { signed_sweep(ring).abs() > std::f64::consts::PI };
+    if !encircles(&outer_ring) || !encircles(&inner_ring) {
+        return false;
+    }
+
+    // Wind both rings the SAME angular direction, then rotate the inner ring's
+    // start to the outer ring's start angle. Reversal + cyclic rotation preserve
+    // the UNDIRECTED boundary polyline (weld unaffected); they only re-seed the
+    // fractional stitch so the band is not triangulated with a half-turn twist.
     if signed_sweep(&outer_ring) * signed_sweep(&inner_ring) < 0.0 {
         inner_ring.reverse();
     }
@@ -15388,7 +15471,7 @@ pub(crate) fn weld_mesh_watertight_range(
     // (~76k verts) took minutes, wedging the api-server write lock via the
     // mass-props `fine()` tessellation. Sizing cells at the tolerance keeps
     // buckets to a handful (only bit-exact seam duplicates collide), so the
-    // weld is genuinely O(n). The `tol_sq` membership test below is
+    // weld is genuinely O(n). The distance test below is
     // unchanged, so the set of welded pairs — and the output mesh — is
     // byte-identical; only the neighbourhood search is faster.
     // Floor at 1e-9 to avoid pathological 0/negative tolerances collapsing
@@ -15396,7 +15479,6 @@ pub(crate) fn weld_mesh_watertight_range(
     let safe_tol = weld_tolerance.max(1e-9);
     let grid_size = safe_tol * 2.0;
     let inv_grid = 1.0 / grid_size;
-    let tol_sq = safe_tol * safe_tol;
 
     // A vertex the grid cannot address (NaN/inf, or a coordinate so large
     // its cell index leaves the exactly-representable band) is NOT inserted
@@ -15472,6 +15554,59 @@ pub(crate) fn weld_mesh_watertight_range(
     // bit-for-bit unchanged.
     const WELD_NORMAL_DOT_MIN: f64 = 0.5;
 
+    // How far each vertex may be welded: never past half the shortest side of
+    // its own triangles, so that a weld closes seams and takes away no
+    // triangle that has an area. A face 2e-6 mm wide (the ring between two
+    // coaxial rods whose radii differ by that) had its two rims welded to
+    // each other and vanished, while its neighbours, whose normals differ,
+    // kept both rims, and the shell stood open along them. A side shorter
+    // than `ONE_POINT` is the rounding between two samples of one point.
+    const ONE_POINT: f64 = 1e-7;
+    // The blocks a cell and those next to it lie in.
+    let span = |k: i64| (k - 1) >> BLOCK..=(k + 1) >> BLOCK;
+    let mut reach: Vec<f64> = vec![safe_tol; n - v_start];
+    for tri in mesh.triangles[t_start..].iter() {
+        for k in 0..3 {
+            let (a, b) = (tri[k] as usize, tri[(k + 1) % 3] as usize);
+            let side = (mesh.vertices[a].position - mesh.vertices[b].position).magnitude();
+            if side <= ONE_POINT || side >= 2.0 * safe_tol {
+                continue;
+            }
+            for v in [a, b] {
+                if let Some(r) = v.checked_sub(v_start).and_then(|v| reach.get_mut(v)) {
+                    *r = r.min(0.5 * side);
+                }
+            }
+        }
+    }
+    // The same point of a neighbour face is held as closely: the walls either
+    // side of that ring have no short side of their own, and look the same
+    // way, so they were welded to each other across it.
+    let close: Vec<(usize, f64)> = (v_start..n)
+        .map(|i| (i, reach[i - v_start]))
+        .filter(|(_, r)| *r < safe_tol)
+        .collect();
+    for (i, r) in close {
+        let p = mesh.vertices[i].position;
+        let Some((cx, cy, cz)) = cells[i - v_start] else {
+            continue;
+        };
+        for bx in span(cx) {
+            for by in span(cy) {
+                for bz in span(cz) {
+                    let mut cand = blocks.get(&(bx, by, bz)).copied().unwrap_or(END);
+                    while cand != END {
+                        let c = cand as usize;
+                        if (mesh.vertices[c].position - p).magnitude() <= ONE_POINT {
+                            reach[c - v_start] = reach[c - v_start].min(r);
+                        }
+                        cand = next[c - v_start];
+                    }
+                }
+            }
+        }
+    }
+
     // remap[i] = canonical index for vertex i, only meaningful for
     // i >= v_start. Earlier vertices are identity-mapped (we don't
     // touch them).
@@ -15492,7 +15627,6 @@ pub(crate) fn weld_mesh_watertight_range(
         // itself as canonical.
         let mut found = END;
         if let Some((cx, cy, cz)) = cells[i - v_start] {
-            let span = |k: i64| (k - 1) >> BLOCK..=(k + 1) >> BLOCK;
             for bx in span(cx) {
                 for by in span(cy) {
                     for bz in span(cz) {
@@ -15500,7 +15634,8 @@ pub(crate) fn weld_mesh_watertight_range(
                         while cand < i as u32 && cand < found {
                             let other = &mesh.vertices[cand as usize];
                             let dp = other.position - pos;
-                            if dp.dot(&dp) <= tol_sq && ni.dot(&other.normal) >= WELD_NORMAL_DOT_MIN
+                            let r = reach[i - v_start].min(reach[cand as usize - v_start]);
+                            if dp.dot(&dp) <= r * r && ni.dot(&other.normal) >= WELD_NORMAL_DOT_MIN
                             {
                                 found = cand;
                             }

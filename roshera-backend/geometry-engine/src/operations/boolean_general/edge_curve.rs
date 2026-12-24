@@ -21,8 +21,8 @@
 // `p..n`, coefficients `0..len`).
 #![allow(clippy::indexing_slicing)]
 
-use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::error::CsiError;
 use super::numeric::bisect;
@@ -225,7 +225,7 @@ pub(crate) enum Form<'a> {
 pub(crate) struct EdgeCurve<'a> {
     pub form: Form<'a>,
     pub src: &'a dyn Curve,
-    failed: Cell<bool>,
+    failed: AtomicBool,
 }
 
 /// The conic `c + u cos θ + v sin θ`, `θ = w (t − t_ref)`, read from the kernel
@@ -314,19 +314,19 @@ impl<'a> EdgeCurve<'a> {
         Ok(EdgeCurve {
             form,
             src: curve,
-            failed: Cell::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
     /// Whether an evaluation through the kernel's trait failed or gave a
     /// non-finite point since the curve was read.
     pub(crate) fn failed(&self) -> bool {
-        self.failed.get()
+        self.failed.load(Ordering::Relaxed)
     }
 
     fn flag(&self, p: Point3) -> Point3 {
         if !p.is_finite() {
-            self.failed.set(true);
+            self.failed.store(true, Ordering::Relaxed);
         }
         p
     }
@@ -345,7 +345,7 @@ impl<'a> EdgeCurve<'a> {
             Form::Sampled => match self.src.point_at(t) {
                 Ok(p) => self.flag(p),
                 Err(_) => {
-                    self.failed.set(true);
+                    self.failed.store(true, Ordering::Relaxed);
                     Point3::new(f64::NAN, f64::NAN, f64::NAN)
                 }
             },
@@ -368,7 +368,7 @@ impl<'a> EdgeCurve<'a> {
             Form::Spline(_) | Form::Swept(_) | Form::Sampled => match self.src.evaluate(t) {
                 Ok(e) => self.flag(e.derivative1),
                 Err(_) => {
-                    self.failed.set(true);
+                    self.failed.store(true, Ordering::Relaxed);
                     Vector3::new(f64::NAN, f64::NAN, f64::NAN)
                 }
             },

@@ -326,9 +326,23 @@ pub(crate) fn name(
     model.assign_canonical_edge_pids(faces);
 }
 
+/// Says in an operation's `parameters` which overlaps were taken as contacts:
+/// how deep, where.
+pub(crate) fn say_taken(parameters: &mut serde_json::Value, taken: &[(f64, Point3)]) {
+    if !taken.is_empty() {
+        parameters["taken_as_contact"] = taken
+            .iter()
+            .map(|(overlap, at)| {
+                serde_json::json!({ "overlap_mm": overlap, "at": [at.x, at.y, at.z] })
+            })
+            .collect();
+    }
+}
+
 /// `boolean_operation`'s bookkeeping after the result is built, in its
 /// order. `taken` lists the overlaps the pipeline took as contacts (how deep,
-/// where): the recorded operation says so.
+/// where): the recorded operation says so. A step of a call that records itself
+/// whole is not `recorded`.
 pub(crate) fn finish(
     model: &mut BRepModel,
     a: SolidId,
@@ -336,6 +350,7 @@ pub(crate) fn finish(
     op: BooleanOp,
     result: SolidId,
     taken: &[(f64, Point3)],
+    recorded: bool,
 ) -> OperationResult<()> {
     model.set_solid_provenance(
         result,
@@ -373,6 +388,9 @@ pub(crate) fn finish(
     }
     model.hand_on_gdt(&[a, b], result);
     let pruned = crate::operations::delete::prune_boolean_orphan_topology(model)?;
+    if !recorded {
+        return Ok(());
+    }
     use crate::operations::delete::EntityType as PrunedKind;
     use crate::operations::recorder::{
         entity_ref, ENTITY_EDGE, ENTITY_FACE, ENTITY_LOOP, ENTITY_VERTEX,
@@ -392,14 +410,7 @@ pub(crate) fn finish(
         "solid_b": b,
         "operation": format!("{:?}", op),
     });
-    if !taken.is_empty() {
-        parameters["taken_as_contact"] = taken
-            .iter()
-            .map(|(overlap, at)| {
-                serde_json::json!({ "overlap_mm": overlap, "at": [at.x, at.y, at.z] })
-            })
-            .collect();
-    }
+    say_taken(&mut parameters, taken);
     model.record_operation(
         crate::operations::recorder::RecordedOperation::new(op_kind)
             .with_parameters(parameters)

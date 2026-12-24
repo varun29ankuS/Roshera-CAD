@@ -85,6 +85,18 @@ impl Step<'_> {
     fn solid_b(&self) -> Option<u64> {
         self.params.get("params")?.get("solid_b")?.as_u64()
     }
+    /// Whether this is one boolean of many solids.
+    fn is_many(&self) -> bool {
+        self.is_boolean() && self.command.ends_with("_all")
+    }
+    /// Whether this boolean takes `solid` as a tool: not as its base, the
+    /// first of its inputs where it takes many.
+    fn takes_as_tool(&self, solid: u64) -> bool {
+        if self.is_many() {
+            return self.inputs.iter().skip(1).any(|&s| s == solid);
+        }
+        self.is_boolean() && self.solid_b() == Some(solid)
+    }
     fn solid_a(&self) -> Option<u64> {
         self.params.get("params")?.get("solid_a")?.as_u64()
     }
@@ -409,14 +421,12 @@ fn all_chapters(events: &[TimelineEvent]) -> Vec<Chapter> {
                 .any(|t| t.inputs.contains(&solid) && !t.is_name())
         };
         match consumer {
-            Some(j)
-                if steps[j].is_boolean() && steps[j].solid_b() == Some(solid) && !used_after(j) =>
-            {
+            Some(j) if steps[j].takes_as_tool(solid) && !used_after(j) => {
                 absorbed_into.insert(i, j);
                 for p in placements {
                     absorbed_into.insert(p, j);
                 }
-                tool_of.insert(j, i);
+                tool_of.entry(j).or_insert(i);
             }
             _ => {
                 for p in placements {
@@ -435,7 +445,8 @@ fn all_chapters(events: &[TimelineEvent]) -> Vec<Chapter> {
         }
         let tool = tool_of.get(&i).map(|&c| &steps[c]);
         let kind = kind_of(s, tool);
-        let tool_feature = tool.map(|t| ToolFeature {
+        // One boolean of many solids is one feature, not one of a row of them.
+        let tool_feature = tool.filter(|_| !s.is_many()).map(|t| ToolFeature {
             signature: tool_signature(t),
             base: tool_base(t),
             part_in: s.solid_a(),
@@ -576,7 +587,10 @@ fn kind_of(s: &Step, tool: Option<&Step>) -> String {
     if !s.is_boolean() {
         return base(s.command);
     }
-    let op = s.command.trim_start_matches("boolean_");
+    let op = s
+        .command
+        .trim_start_matches("boolean_")
+        .trim_end_matches("_all");
     match (op, tool.map(|t| t.command)) {
         ("difference", Some("create_cylinder_3d")) => "hole".into(),
         ("difference", Some(_)) => "cut".into(),

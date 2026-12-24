@@ -207,7 +207,7 @@ fn weld_key(p: &crate::math::vector3::Point3, eps: f64) -> (i64, i64, i64) {
 /// This fn contains the entire connectivity analysis that was previously inlined
 /// in [`manifold_report`]; the wrapper now delegates here after tessellating.
 pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<ManifoldReport> {
-    manifold_report_mesh_by_body(mesh, weld_eps, None, &[])
+    manifold_report_mesh_by_body(mesh, weld_eps, None, &Sheets::default())
 }
 
 /// [`manifold_report_mesh`], each mesh vertex welded only to vertices of its
@@ -219,17 +219,18 @@ pub fn manifold_report_mesh(mesh: &TriangleMesh, weld_eps: f64) -> Option<Manifo
 /// whose interiors overlap are the self-intersection check's to flag. With
 /// `None`, or one body, this is [`manifold_report_mesh`] exactly.
 ///
-/// `pinches` are points where one body's B-Rep holds several vertices
-/// ([`pinched_vertices`]): there its surface passes through the point more
-/// than once, each time as a sheet of its own (a ring cut by a plane that
-/// touches it from inside narrows to a point). Welded by position the sheets'
-/// vertices are one; they are counted as many as the fans of triangles that
-/// meet there without sharing an edge, or `V - E + F` is that of no surface.
+/// `sheets` says where one body's surface passes through a point or along a
+/// line more than once, each time as a sheet of its own ([`sheets_of`]): a
+/// ring cut by a plane that touches it from inside narrows to a point, and
+/// two blocks of one body that touch along an edge narrow to a line. Welded
+/// by position the sheets are one there; they are taken apart again
+/// ([`Sheets::apart`]), or `V - E + F` is that of no surface and the line of
+/// contact reads as an edge of four faces.
 pub(crate) fn manifold_report_mesh_by_body(
     mesh: &TriangleMesh,
     weld_eps: f64,
     body: Option<&[u32]>,
-    pinches: &[(u32, crate::math::Point3)],
+    sheets: &Sheets,
 ) -> Option<ManifoldReport> {
     use rayon::prelude::*;
     if mesh.triangles.is_empty() {
@@ -261,23 +262,44 @@ pub(crate) fn manifold_report_mesh_by_body(
         }
         welded_index[i as usize] = (welded_vertices - 1) as u32;
     }
+    let mut corners: Vec<[u32; 3]> = mesh
+        .triangles
+        .iter()
+        .map(|tri| tri.map(|v| welded_index[v as usize]))
+        .collect();
+    let mut face_of = std::borrow::Cow::Borrowed(&mesh.face_map);
+    let mut pinched: FxHashSet<u32> = sheets
+        .points
+        .iter()
+        .filter_map(|(b, p)| {
+            let (x, y, z) = weld_key(p, weld_eps);
+            let at = (*b, x, y, z);
+            let k = by_key
+                .binary_search_by_key(&at, |&i| keys[i as usize])
+                .ok()?;
+            Some(welded_index[by_key[k] as usize])
+        })
+        .collect();
+    if sheets.inside {
+        let to = face_of.to_mut();
+        pinched.extend(part_insides(to, &mut corners, &mut welded_vertices));
+    }
+    sheets.apart(&face_of, &mut corners, pinched, &mut welded_vertices);
 
     // Directed half-edges (packed `from << 32 | to`) with their face, in
     // triangle order.
-    let has_faces = mesh.face_map.len() == mesh.triangles.len();
+    let has_faces = face_of.len() == corners.len();
     let mut half_edges: Vec<(u64, u32)> = Vec::with_capacity(3 * mesh.triangles.len());
     let mut degenerate_triangles = 0usize;
     let mut live_triangles = 0usize;
-    for (ti, tri) in mesh.triangles.iter().enumerate() {
-        let a = welded_index[tri[0] as usize];
-        let b = welded_index[tri[1] as usize];
-        let c = welded_index[tri[2] as usize];
+    for (ti, tri) in corners.iter().enumerate() {
+        let [a, b, c] = *tri;
         if a == b || b == c || c == a {
             degenerate_triangles += 1;
             continue;
         }
         live_triangles += 1;
-        let f = if has_faces { mesh.face_map[ti] } else { 0 };
+        let f = if has_faces { face_of[ti] } else { 0 };
         for (u, v) in [(a, b), (b, c), (c, a)] {
             half_edges.push(((u64::from(u) << 32) | u64::from(v), f));
         }
@@ -346,32 +368,15 @@ pub(crate) fn manifold_report_mesh_by_body(
         component_tallies[c as usize].vertices += 1;
     }
     drop(component_of_root);
-    let mut triangle_component = vec![u32::MAX; mesh.triangles.len()];
-    for (ti, tri) in mesh.triangles.iter().enumerate() {
-        let a = welded_index[tri[0] as usize];
-        let b = welded_index[tri[1] as usize];
-        let c = welded_index[tri[2] as usize];
+    let mut triangle_component = vec![u32::MAX; corners.len()];
+    for (ti, tri) in corners.iter().enumerate() {
+        let [a, b, c] = *tri;
         if a == b || b == c || c == a {
             continue;
         }
         let k = vertex_component[a as usize];
         triangle_component[ti] = k;
         component_tallies[k as usize].triangles += 1;
-    }
-
-    for (b, p) in pinches {
-        let (x, y, z) = weld_key(p, weld_eps);
-        let Ok(k) = by_key.binary_search_by_key(&(*b, x, y, z), |&i| keys[i as usize]) else {
-            continue;
-        };
-        let id = welded_index[by_key[k] as usize];
-        let extra = triangle_fans(mesh, &welded_index, id).saturating_sub(1);
-        if let Some(t) = vertex_component
-            .get(id as usize)
-            .and_then(|&c| component_tallies.get_mut(c as usize))
-        {
-            t.vertices += extra;
-        }
     }
 
     // Undirected edges: both directions of a pair, grouped by sorting.
@@ -472,7 +477,10 @@ pub(crate) fn manifold_report_mesh_by_body(
         manifold: nonmanifold_edges == 0,
         oriented: inconsistent_directed_edges == 0,
         component_tallies,
-        triangle_component,
+        triangle_component: {
+            triangle_component.truncate(mesh.triangles.len());
+            triangle_component
+        },
     })
 }
 
@@ -529,6 +537,12 @@ pub fn manifold_and_shell_orientation_report(
     manifold_and_shell_orientation_report_of_mesh(model, solid, &mesh, off, weld_eps)
 }
 
+/// The finer weld a mesh is read at where the certificate's own finds it no
+/// solid, as a share of that one: 1e-8 mm for its 1e-6, well over the
+/// rounding between two samples of one edge point and under the 1e-7 mm the
+/// kernel tells two points apart by.
+const FINER_WELD: f64 = 1e-2;
+
 /// [`manifold_and_shell_orientation_report`] of a mesh the caller already
 /// has: `mesh` must be `solid`'s own tessellation (the certificate passes its
 /// display mesh when both checks would mesh the solid at the same effective
@@ -544,75 +558,344 @@ pub fn manifold_and_shell_orientation_report_of_mesh(
     Vec<crate::primitives::provenance::MisorientedShell>,
 )> {
     let body = vertex_bodies(model, solid, mesh);
-    let pinches = pinched_vertices(model, solid, weld_eps);
-    let report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref(), &pinches)?;
+    let mut sheets = sheets_of(model, solid, weld_eps);
+    let mut report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref(), &sheets)?;
+    if report.nonmanifold_edges > 0 {
+        sheets.inside = true;
+        report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref(), &sheets)
+            .filter(ManifoldReport::is_valid_solid)
+            .unwrap_or(report);
+    }
+    if !report.is_valid_solid() {
+        // Two sheets nearer than `weld_eps` (a neck a millionth of a
+        // millimetre wide, a wall that much past a rod) are one sheet at
+        // that distance and two at a finer one. A finer weld joins less, so
+        // it can only open a mesh: one that is still closed, manifold and
+        // oriented there bounds a solid. Sheets that truly meet meet at any
+        // distance.
+        report = finer_report(model, solid, mesh, weld_eps).unwrap_or(report);
+    }
     let witnesses = misoriented_shells(model, solid, mesh, chord);
     Some((report, witnesses))
 }
 
-/// The fans of triangles round welded vertex `id`: triangles that share an
-/// edge there are one fan.
-fn triangle_fans(mesh: &TriangleMesh, welded_index: &[u32], id: u32) -> usize {
-    // Each triangle at the vertex as its two other corners; fans joined
-    // corner by corner.
-    let mut fans: Vec<Vec<u32>> = Vec::new();
-    for tri in &mesh.triangles {
-        let ids = tri.map(|v| welded_index[v as usize]);
-        if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] || !ids.contains(&id) {
-            continue;
-        }
-        let mut fan: Vec<u32> = ids.into_iter().filter(|&v| v != id).collect();
-        fans.retain(|f| {
-            let joined = f.iter().any(|v| fan.contains(v));
-            if joined {
-                fan.extend(f);
-            }
-            !joined
-        });
-        fans.push(fan);
-    }
-    fans.len()
-}
-
-/// Where two vertices of one shell of `solid` stand at one point, to
-/// `weld_eps`: the shell's index in `Solid::all_shells` order (0 for a solid
-/// of one shell, as [`vertex_bodies`] numbers them) and the point, once each.
-fn pinched_vertices(
+/// The report of `mesh`, `solid`'s own, welded [`FINER_WELD`] times nearer
+/// than `weld_eps`; `None` where it bounds no solid at that weld.
+pub(crate) fn finer_report(
     model: &BRepModel,
     solid: SolidId,
+    mesh: &TriangleMesh,
     weld_eps: f64,
-) -> Vec<(u32, crate::math::Point3)> {
+) -> Option<ManifoldReport> {
+    let fine = FINER_WELD * weld_eps;
+    let body = vertex_bodies(model, solid, mesh);
+    let sheets = sheets_of(model, solid, fine);
+    manifold_report_mesh_by_body(mesh, fine, body.as_deref(), &sheets)
+        .filter(ManifoldReport::is_valid_solid)
+}
+
+/// Where the surface of one body passes through a point or along an edge more
+/// than once ([`sheets_of`]).
+#[derive(Debug, Default)]
+pub(crate) struct Sheets {
+    /// Points where one shell holds several vertices: the shell's index, as
+    /// [`vertex_bodies`] numbers them, and the point.
+    points: Vec<(u32, crate::math::Point3)>,
+    /// Pairs of edges of one shell that lie on each other, by the faces that
+    /// meet along either (sorted): which of the two edges each face is on.
+    contacts: FxHashMap<Vec<u32>, FxHashMap<u32, bool>>,
+    /// Whether two faces may also touch in the inside of both
+    /// ([`part_insides`]).
+    inside: bool,
+}
+
+/// Parts two faces that touch along a line inside both, where no edge of the
+/// model runs: the walls of two holes that touch, meshed with vertices at the
+/// same places on that line. A mesh edge there has four triangles, two of each
+/// face, and each face runs through it as one sheet; each face's two are given
+/// a middle vertex of their own on it. Returns the ends of those edges, where
+/// the two sheets may still share a vertex.
+fn part_insides(
+    face_of: &mut Vec<u32>,
+    corners: &mut Vec<[u32; 3]>,
+    vertices: &mut usize,
+) -> FxHashSet<u32> {
+    // A triangle may lie on two such edges; each round parts edges that share
+    // none.
+    const ROUNDS: usize = 8;
+    let mut pinched: FxHashSet<u32> = FxHashSet::default();
+    if face_of.len() != corners.len() {
+        return pinched;
+    }
+    for _ in 0..ROUNDS {
+        let mut round: FxHashMap<(u32, u32), Vec<(usize, bool)>> = FxHashMap::default();
+        for (t, tri) in corners.iter().enumerate() {
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+                continue;
+            }
+            for k in 0..3 {
+                let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                let walk = round.entry((u.min(v), u.max(v))).or_default();
+                walk.push((t, u < v));
+            }
+        }
+        let mut crowded: Vec<_> = round.into_iter().filter(|(_, w)| w.len() == 4).collect();
+        crowded.sort_unstable_by_key(|(e, _)| *e);
+        let mut taken: FxHashSet<usize> = FxHashSet::default();
+        let mut again = false;
+        for ((u, v), walk) in crowded {
+            let first = face_of[walk[0].0];
+            let (one, two): (Vec<_>, Vec<_>) =
+                walk.iter().copied().partition(|w| face_of[w.0] == first);
+            let through = |ws: &[(usize, bool)]| matches!(ws, [a, b] if a.1 != b.1 && face_of[a.0] == face_of[b.0]);
+            if !through(&one) || !through(&two) {
+                continue;
+            }
+            if walk.iter().any(|w| taken.contains(&w.0)) {
+                again = true;
+                continue;
+            }
+            pinched.extend([u, v]);
+            for sheet in [one, two] {
+                let middle = *vertices as u32;
+                *vertices += 1;
+                for (t, _) in sheet {
+                    let tri = corners[t];
+                    corners[t] = tri.map(|x| if x == u { middle } else { x });
+                    corners.push(tri.map(|x| if x == v { middle } else { x }));
+                    face_of.push(face_of[t]);
+                    taken.insert(t);
+                }
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    pinched
+}
+
+impl Sheets {
+    /// Whether the faces of the triangles along one mesh edge are those of a
+    /// pair of edges that lie on each other: each face's own edge of the two.
+    fn contact(&self, faces: impl Iterator<Item = u32>) -> Option<&FxHashMap<u32, bool>> {
+        if self.contacts.is_empty() {
+            return None;
+        }
+        let mut faces: Vec<u32> = faces.collect();
+        faces.sort_unstable();
+        faces.dedup();
+        self.contacts.get(&faces)
+    }
+
+    /// Gives every sheet its own copy of the welded vertices it shares with
+    /// another: at the `pinched` ones and along the contacts, the triangles
+    /// round a vertex that follow each other edge by edge keep one vertex,
+    /// and each further fan of them takes a new one. Triangles follow each
+    /// other over an edge only two share, and over an edge of a contact where
+    /// their faces are on the same one of its two edges.
+    fn apart(
+        &self,
+        face_of: &[u32],
+        corners: &mut [[u32; 3]],
+        mut pinched: FxHashSet<u32>,
+        vertices: &mut usize,
+    ) {
+        if pinched.is_empty() && self.contacts.is_empty() {
+            return;
+        }
+        let face = |t: usize| face_of.get(t).copied().unwrap_or(0);
+        let live = |t: &[u32; 3]| t[0] != t[1] && t[1] != t[2] && t[2] != t[0];
+        if !self.contacts.is_empty() {
+            let on: FxHashSet<u32> = self.contacts.keys().flatten().copied().collect();
+            let mut round: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
+            for (t, tri) in corners.iter().enumerate() {
+                if !live(tri) || !on.contains(&face(t)) {
+                    continue;
+                }
+                for k in 0..3 {
+                    let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                    round.entry((u.min(v), u.max(v))).or_default().push(face(t));
+                }
+            }
+            for ((u, v), faces) in &round {
+                if faces.len() == 4 && self.contact(faces.iter().copied()).is_some() {
+                    pinched.extend([*u, *v]);
+                }
+            }
+        }
+        let mut at: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+        for (t, tri) in corners.iter().enumerate() {
+            if live(tri) {
+                for v in tri.iter().filter(|v| pinched.contains(*v)) {
+                    at.entry(*v).or_default().push(t);
+                }
+            }
+        }
+        // Read before any vertex is renamed: the fans at one end of an edge
+        // do not depend on the copies made at the other.
+        let welded = corners.to_vec();
+        for (id, round) in at {
+            let mut across: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+            for (i, &t) in round.iter().enumerate() {
+                for &v in welded[t].iter().filter(|&&v| v != id) {
+                    across.entry(v).or_default().push(i);
+                }
+            }
+            let mut fan: Vec<usize> = (0..round.len()).collect();
+            fn root(fan: &mut [usize], mut i: usize) -> usize {
+                while fan[i] != i {
+                    fan[i] = fan[fan[i]];
+                    i = fan[i];
+                }
+                i
+            }
+            for along in across.values() {
+                let contact = (along.len() == 4)
+                    .then(|| self.contact(along.iter().map(|&i| face(round[i]))))
+                    .flatten();
+                for (k, &i) in along.iter().enumerate() {
+                    for &j in &along[k + 1..] {
+                        let (f, g) = (face(round[i]), face(round[j]));
+                        if contact.is_none_or(|side| side.get(&f) == side.get(&g)) {
+                            let (x, y) = (root(&mut fan, i), root(&mut fan, j));
+                            fan[x.max(y)] = x.min(y);
+                        }
+                    }
+                }
+            }
+            let mut copy: std::collections::BTreeMap<usize, u32> = Default::default();
+            for i in 0..round.len() {
+                let of = root(&mut fan, i);
+                let name = if copy.is_empty() {
+                    *copy.entry(of).or_insert(id)
+                } else {
+                    *copy.entry(of).or_insert_with(|| {
+                        *vertices += 1;
+                        (*vertices - 1) as u32
+                    })
+                };
+                for v in corners[round[i]].iter_mut().filter(|v| **v == id) {
+                    *v = name;
+                }
+            }
+        }
+    }
+}
+
+/// Where the surface of one shell of `solid` passes through a point or along
+/// an edge more than once, to `weld_eps`: the points where two of its
+/// vertices stand, and the pairs of its edges that lie on each other with
+/// other faces on each.
+fn sheets_of(model: &BRepModel, solid: SolidId, weld_eps: f64) -> Sheets {
+    let mut out = Sheets::default();
     let Some(shells) = model.solids.get(solid).map(|s| s.all_shells()) else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
     for (index, shell_id) in shells.iter().enumerate() {
         let Some(shell) = model.shells.get(*shell_id) else {
             continue;
         };
-        let mut vertices: Vec<u32> = shell
-            .faces
-            .iter()
-            .filter_map(|&f| model.faces.get(f))
-            .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()))
-            .filter_map(|l| model.loops.get(l))
-            .flat_map(|l| l.edges.iter().copied())
-            .filter_map(|e| model.edges.get(e))
+        let mut faces_on: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for &f in &shell.faces {
+            let Some(face) = model.faces.get(f) else {
+                continue;
+            };
+            for l in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+                for &e in model.loops.get(l).iter().flat_map(|l| l.edges.iter()) {
+                    let on = faces_on.entry(e).or_default();
+                    if !on.contains(&f) {
+                        on.push(f);
+                    }
+                }
+            }
+        }
+        let mut vertices: Vec<u32> = faces_on
+            .keys()
+            .filter_map(|&e| model.edges.get(e))
             .flat_map(|e| [e.start_vertex, e.end_vertex])
             .collect();
         vertices.sort_unstable();
         vertices.dedup();
-        let mut at: Vec<((i64, i64, i64), crate::math::Point3)> = vertices
+        let mut at: Vec<((i64, i64, i64), u32)> = vertices
             .iter()
-            .filter_map(|&v| model.vertices.get(v))
-            .map(|v| (weld_key(&v.point(), weld_eps), v.point()))
+            .filter_map(|&v| Some((weld_key(&model.vertices.get(v)?.point(), weld_eps), v)))
             .collect();
-        at.sort_unstable_by_key(|(k, _)| *k);
+        at.sort_unstable();
+        let mut doubled: FxHashSet<u32> = FxHashSet::default();
         for same in at.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1) {
-            out.push((index as u32, same[0].1));
+            doubled.extend(same.iter().map(|(_, v)| *v));
+            let point = model.vertices.get(same[0].1).map(|v| v.point());
+            out.points.extend(point.map(|p| (index as u32, p)));
+        }
+        if doubled.is_empty() {
+            continue;
+        }
+        // Edges between the same two points, at least one of them doubled.
+        let mut between: std::collections::BTreeMap<[(i64, i64, i64); 2], Vec<u32>> =
+            Default::default();
+        for &e in faces_on.keys() {
+            let Some(edge) = model.edges.get(e) else {
+                continue;
+            };
+            let ends = [edge.start_vertex, edge.end_vertex];
+            if !ends.iter().any(|v| doubled.contains(v)) {
+                continue;
+            }
+            let key = |v: u32| {
+                model
+                    .vertices
+                    .get(v)
+                    .map(|v| weld_key(&v.point(), weld_eps))
+            };
+            if let (Some(a), Some(b)) = (key(ends[0]), key(ends[1])) {
+                between.entry([a.min(b), a.max(b)]).or_default().push(e);
+            }
+        }
+        for edges in between.values().filter(|e| e.len() > 1) {
+            for (k, &e) in edges.iter().enumerate() {
+                for &g in &edges[k + 1..] {
+                    let (on_e, on_g) = (&faces_on[&e], &faces_on[&g]);
+                    if on_e.iter().any(|f| on_g.contains(f)) || !lies_on(model, e, g, weld_eps) {
+                        continue;
+                    }
+                    let side: FxHashMap<u32, bool> = on_e
+                        .iter()
+                        .map(|&f| (f, true))
+                        .chain(on_g.iter().map(|&f| (f, false)))
+                        .collect();
+                    let mut faces: Vec<u32> = side.keys().copied().collect();
+                    faces.sort_unstable();
+                    out.contacts.insert(faces, side);
+                }
+            }
         }
     }
     out
+}
+
+/// Whether edge `e`, whose ends are edge `g`'s, runs along it: its middle and
+/// quarter points within `eps` of it.
+fn lies_on(model: &BRepModel, e: u32, g: u32, eps: f64) -> bool {
+    let curve = |e: u32| {
+        let edge = model.edges.get(e)?;
+        Some((edge, model.curves.get(edge.curve_id)?))
+    };
+    let (Some((e, along)), Some((g, onto))) = (curve(e), curve(g)) else {
+        return false;
+    };
+    let (lo, hi) = (g.param_range.start, g.param_range.end);
+    [0.25, 0.5, 0.75].iter().all(|f| {
+        let t = e.param_range.start + (e.param_range.end - e.param_range.start) * f;
+        let Ok(p) = along.point_at(t) else {
+            return false;
+        };
+        let (at, n) = crate::queries::point::edge_candidates(onto, p, lo, hi, model.tolerance());
+        at[..n]
+            .iter()
+            .filter_map(|&s| onto.point_at(s).ok())
+            .any(|q| (q - p).magnitude() <= eps)
+    })
 }
 
 /// Each mesh vertex's body: the index, in `Solid::all_shells` order, of the

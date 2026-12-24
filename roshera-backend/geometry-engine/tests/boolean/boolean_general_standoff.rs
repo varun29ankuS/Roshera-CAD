@@ -9,7 +9,7 @@
 use std::f64::consts::PI;
 
 use geometry_engine::math::bspline::KnotVector;
-use geometry_engine::math::nurbs::NurbsSurface;
+use geometry_engine::math::nurbs::{self as math, NurbsSurface};
 use geometry_engine::math::{Matrix4, Point3, Tolerance, Vector3};
 use geometry_engine::operations::boolean_general::{self, GeneralBooleanError};
 use geometry_engine::operations::deep_clone::deep_clone_solid;
@@ -616,8 +616,9 @@ fn what_an_edge_does_not_declare_is_found() {
 }
 
 /// A block 40 × 30 × 10 with a Ø16 hole at its (15, 15), the hole's rims
-/// written as splines, as a STEP file may.
-fn spline_rimmed(m: &mut BRepModel) -> SolidId {
+/// written as splines, as a STEP file may: as the conic arcs a circle is, or
+/// of a degree raised by `raise`, which does not say what it is.
+fn spline_rimmed(m: &mut BRepModel, raise: usize) -> SolidId {
     let b = block(m, [0.0; 3], [40.0, 30.0, 10.0]);
     let hole = rod(m, 15.0, 15.0, 8.0);
     let s = boolean(m, b, hole, BooleanOp::Difference).unwrap();
@@ -630,7 +631,14 @@ fn spline_rimmed(m: &mut BRepModel) -> SolidId {
                 if ["Arc", "Circle"].contains(&c.type_name()) {
                     let range = c.parameter_range();
                     assert_eq!((range.start, range.end), (0.0, 1.0));
-                    let spline = c.to_nurbs();
+                    let s = c.to_nurbs();
+                    let mut s =
+                        math::NurbsCurve::new(s.control_points, s.weights, s.knots, s.degree)
+                            .unwrap();
+                    s.elevate_degree(raise).unwrap();
+                    let knots = s.knots.values().to_vec();
+                    let spline =
+                        NurbsCurve::new(s.degree, s.control_points, s.weights, knots).unwrap();
                     let spline = m.curves.add(Box::new(spline));
                     m.edges.get_mut(e).unwrap().curve_id = spline;
                     rims += 1;
@@ -643,19 +651,35 @@ fn spline_rimmed(m: &mut BRepModel) -> SolidId {
 }
 
 /// A spline edge between two faces that are read, its box in the tool's:
-/// proved clear by itself, and refused where the tool meets it.
+/// proved clear by itself; cut where the tool meets it, if it is made of
+/// conic arcs, and refused if it is not.
 #[test]
 fn a_spline_edge_of_faces_that_are_read() {
+    for raise in [0, 1] {
+        halves(
+            "beside the rim",
+            |m| spline_rimmed(m, raise),
+            |m| rod(m, 23.3, 23.3, 3.0),
+            Some(90.0 * PI),
+            [0, 0],
+        );
+    }
+    // A rod of radius 3 about a point of the rim, less what the hole of
+    // radius 8 takes of it.
+    let across = |m: &mut BRepModel| rod(m, 23.0, 15.0, 3.0);
+    let lens = 9.0 * (3.0_f64 / 16.0).acos() + 64.0 * (119.0_f64 / 128.0).acos()
+        - 0.5 * (3.0 * 13.0 * 3.0 * 19.0_f64).sqrt();
+    let shared = 10.0 * (9.0 * PI - lens);
     halves(
-        "beside the rim",
-        spline_rimmed,
-        |m| rod(m, 23.3, 23.3, 3.0),
-        Some(90.0 * PI),
+        "over the rim",
+        |m| spline_rimmed(m, 0),
+        across,
+        Some(shared),
         [0, 0],
     );
     let mut m = BRepModel::new();
-    let a = spline_rimmed(&mut m);
-    let b = rod(&mut m, 23.0, 15.0, 3.0);
+    let a = spline_rimmed(&mut m, 1);
+    let b = across(&mut m);
     let got = boolean(&mut m, a, b, BooleanOp::Difference);
     assert!(
         matches!(got, Err(GeneralBooleanError::UnsupportedCurve { .. })),

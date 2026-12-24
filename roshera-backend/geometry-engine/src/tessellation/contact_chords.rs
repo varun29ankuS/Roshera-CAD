@@ -27,9 +27,11 @@ use crate::primitives::topology_builder::{BRepModel, CERTIFICATE_MESH_WELD_EPS};
 /// facet.
 const ROUNDS: usize = 8;
 
-/// How far beside the chord the new vertex stands, of the way from the
-/// chord's middle to the far corner of one of the two facets.
-const BESIDE: f64 = 0.1;
+/// How far beside the chord the new vertex may stand, of the way from the
+/// chord's middle to the far corner of one of the two facets, in the order
+/// tried: where the surface stands off the chord by more than a tenth of a
+/// thin facet's height, a vertex that near the chord turns a facet over.
+const BESIDE: [f64; 4] = [0.1, 0.3, 0.6, 0.03];
 
 type Key = (i64, i64, i64);
 
@@ -143,14 +145,22 @@ fn part_once(
                 .then(b.1.planar.cmp(&a.1.planar))
                 .then(a.0.cmp(&b.0))
         });
-        for (f, s) in own.into_iter().take(walk.len() / 2 - 1) {
+        // All the faces but one, whichever can be: a facet too thin to take
+        // a vertex on one face leaves it to the next.
+        let mut left = walk.len() / 2 - 1;
+        for (f, s) in own {
+            if left == 0 {
+                break;
+            }
             if s.triangles.iter().any(|t| taken.contains(t)) {
                 parted = true; // again next round, on what this one leaves
+                left -= 1;
                 continue;
             }
             if part(model, mesh, f, &s) {
                 taken.extend(s.triangles);
                 parted = true;
+                left -= 1;
             }
         }
     }
@@ -209,8 +219,10 @@ fn part(model: &BRepModel, mesh: &mut TriangleMesh, face: u32, s: &Shared) -> bo
     let area = |p: Point3, q: Point3, r: Point3| (q - p).cross(&(r - p));
     let out: Vector3 = area(pa, pb, pc) + area(pb, pa, pd);
     let mid = (pa + pb) * 0.5;
-    for far in [pc, pd] {
-        let beside = mid + (far - mid) * BESIDE;
+    let ways = BESIDE
+        .iter()
+        .flat_map(|&share| [pc, pd].map(|far| mid + (far - mid) * share));
+    for beside in ways {
         let Some(m) = surface
             .closest_point(&beside, Tolerance::default())
             .ok()

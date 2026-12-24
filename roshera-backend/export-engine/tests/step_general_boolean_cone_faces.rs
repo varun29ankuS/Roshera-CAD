@@ -32,7 +32,7 @@ use geometry_engine::operations::boolean_general;
 use geometry_engine::operations::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
-use geometry_engine::queries::point::{classify_point, PointClass};
+use geometry_engine::queries::point::{classify_points, PointClass};
 use tempfile::TempDir;
 
 fn solid(g: GeometryId) -> u32 {
@@ -177,7 +177,8 @@ fn wrong_points(m: &BRepModel, pose: &Matrix4, slab: &Slab, op: BooleanOp) -> (u
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
-    let (mut bad, mut tried) = (0, 0);
+    let mut asked: Vec<(Point3, bool)> = Vec::new();
+    let mut bad = 0;
     for _ in 0..2000 {
         let q = Point3::new((rnd() - 0.5) * 5.0, (rnd() - 0.5) * 5.0, -0.5 + rnd() * 5.0);
         let (dc, ds) = (cone_d(q), slab.d(q));
@@ -189,12 +190,16 @@ fn wrong_points(m: &BRepModel, pose: &Matrix4, slab: &Slab, op: BooleanOp) -> (u
             BooleanOp::Difference => dc < 0.0 && ds > 0.0,
             BooleanOp::Union => dc < 0.0 || ds < 0.0,
         };
-        tried += 1;
-        let p = pose.transform_point(&q);
-        let reads: Vec<PointClass> = solids
-            .iter()
-            .map(|&s| classify_point(m, s, p, 1e-9))
-            .collect();
+        asked.push((q, want));
+    }
+    // Asked together, each solid's faces read once for all the points.
+    let at: Vec<Point3> = asked.iter().map(|(q, _)| pose.transform_point(q)).collect();
+    let classes: Vec<Vec<PointClass>> = solids
+        .iter()
+        .map(|&s| classify_points(m, s, &at, 1e-9))
+        .collect();
+    for (k, &(_, want)) in asked.iter().enumerate() {
+        let reads: Vec<PointClass> = classes.iter().map(|c| c[k]).collect();
         let got = if reads.contains(&PointClass::Inside) {
             Some(true)
         } else if reads.iter().all(|c| *c == PointClass::Outside) {
@@ -206,7 +211,7 @@ fn wrong_points(m: &BRepModel, pose: &Matrix4, slab: &Slab, op: BooleanOp) -> (u
             bad += 1;
         }
     }
-    (bad, tried)
+    (bad, asked.len())
 }
 
 /// Every fixture in every pose: the boolean's result and its STEP read-back

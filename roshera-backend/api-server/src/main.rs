@@ -160,6 +160,7 @@ use uuid::Uuid;
 
 // Import enhanced components
 use geometry_engine::math::{Point3, Vector3};
+use geometry_engine::operations::boolean_general::GeneralBooleanError;
 
 // AI provider registry (Claude / OpenAI-compatible, API-only).
 use ai_integration::providers::ProviderManager;
@@ -1191,6 +1192,12 @@ async fn sweep_expired_transactions(state: &AppState) {
 /// }
 /// ```
 ///
+/// or, for a union or a difference, many tools at once: `"tools": ["<uuid>",
+/// ...]` in place of `object_b`. That is ONE operation (one timeline step,
+/// one certificate), whole or nothing. Solids the kernel cannot combine at
+/// once are refused as `unsupported` with every solid as it was; the same
+/// tools may still go in one call each.
+///
 /// Response on success matches `create_geometry`, plus a `consumed`
 /// list of the operand UUIDs the frontend should drop from its scene.
 /// FEEDBACK-AS-DEFAULT (memory feedback-is-default): count OPEN (boundary) and
@@ -2211,6 +2218,78 @@ type BooleanBuilt = (
     u64,
 );
 
+/// Most tools one boolean request takes, as the agent tool `boolean_many`.
+const BOOLEAN_TOOLS_MAX: usize = 64;
+
+/// The `tools` of a boolean request that names many.
+fn boolean_tools(
+    payload: &serde_json::Value,
+    operation: geometry_engine::operations::boolean::BooleanOp,
+) -> Result<Vec<Uuid>, error_catalog::ApiError> {
+    use error_catalog::{ApiError, ErrorCode};
+    let refused = |why: String| ApiError::new(ErrorCode::InvalidParameter, why);
+    if payload.get("object_b").is_some() {
+        return Err(refused(
+            "give 'object_b' (one tool) or 'tools' (many), not both".to_string(),
+        ));
+    }
+    if operation == geometry_engine::operations::boolean::BooleanOp::Intersection {
+        return Err(refused(
+            "'tools' takes a union or a difference; an intersection takes 'object_b'".to_string(),
+        ));
+    }
+    let named = payload
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .filter(|t| !t.is_empty() && t.len() <= BOOLEAN_TOOLS_MAX)
+        .ok_or_else(|| {
+            refused(format!(
+                "'tools' must be an array of 1 to {BOOLEAN_TOOLS_MAX} UUIDs"
+            ))
+        })?;
+    named
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| refused(format!("'tools' holds {v}, which is not a valid UUID")))
+        })
+        .collect()
+}
+
+/// `target` with every solid of `tools` joined to it or cut from it, as one
+/// kernel operation.
+fn kernel_boolean_many(
+    model: &mut geometry_engine::primitives::topology_builder::BRepModel,
+    target: geometry_engine::primitives::solid::SolidId,
+    tools: &[geometry_engine::primitives::solid::SolidId],
+    operation: geometry_engine::operations::boolean::BooleanOp,
+    options: geometry_engine::operations::boolean::BooleanOptions,
+) -> Result<geometry_engine::primitives::solid::SolidId, GeneralBooleanError> {
+    use geometry_engine::operations::boolean_general::{difference_all, union_all};
+    match operation {
+        geometry_engine::operations::boolean::BooleanOp::Difference => {
+            difference_all(model, target, tools, options)
+        }
+        _ => {
+            let solids: Vec<_> = std::iter::once(target)
+                .chain(tools.iter().copied())
+                .collect();
+            union_all(model, &solids, options)
+        }
+    }
+}
+
+/// A boolean of many tools the kernel refused: nothing changed, and the same
+/// tools may still go one at a time.
+fn many_refused(e: &GeneralBooleanError) -> error_catalog::ApiError {
+    error_catalog::ApiError::new(
+        error_catalog::ErrorCode::Unsupported,
+        format!("the tools were not applied at once: {e}"),
+    )
+    .with_hint("Nothing changed. Apply the tools one call each, with 'object_b'.".to_string())
+}
+
 async fn boolean_operation(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -2256,7 +2335,13 @@ async fn boolean_operation(
         })
     };
     let uuid_a = parse_uuid_field("object_a")?;
-    let uuid_b = parse_uuid_field("object_b")?;
+    // One tool (`object_b`), or many in one operation (`tools`).
+    let many = payload.get("tools").is_some();
+    let tool_uuids: Vec<Uuid> = if many {
+        boolean_tools(&payload, operation)?
+    } else {
+        vec![parse_uuid_field("object_b")?]
+    };
 
     // The id-mapping is the bridge between the public UUID surface and
     // the kernel's u32 solid IDs. A missing entry means the client
@@ -2269,23 +2354,32 @@ async fn boolean_operation(
             format!("no kernel solid registered for object_a={uuid_a}"),
         )
     })?;
-    let solid_b = state.get_local_id(&uuid_b).ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::SolidNotFound,
-            format!("no kernel solid registered for object_b={uuid_b}"),
-        )
-    })?;
-
-    if solid_a == solid_b {
-        return Err(ApiError::new(
-            ErrorCode::InvalidParameter,
-            "object_a and object_b refer to the same kernel solid".to_string(),
-        ));
+    let tool_field = if many { "tools" } else { "object_b" };
+    let mut operands = vec![solid_a];
+    for uuid in &tool_uuids {
+        let solid = state.get_local_id(uuid).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::SolidNotFound,
+                format!("no kernel solid registered for {tool_field}={uuid}"),
+            )
+        })?;
+        if operands.contains(&solid) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                if many {
+                    format!("'tools' names {uuid} twice, or names object_a")
+                } else {
+                    "object_a and object_b refer to the same kernel solid".to_string()
+                },
+            ));
+        }
+        operands.push(solid);
     }
+    let tool_solids: Vec<_> = operands.iter().copied().skip(1).collect();
 
-    // ★ UNSOUND-BASE GATE. Both operands: the result inherits from each, so
+    // ★ UNSOUND-BASE GATE. Every operand: the result inherits from each, so
     // an unsound TOOL poisons it exactly as an unsound base does.
-    refuse_unsound_base(&model_handle, &payload, "boolean", &[solid_a, solid_b]).await?;
+    refuse_unsound_base(&model_handle, &payload, "boolean", &operands).await?;
 
     // The escape argument, read exactly as `refuse_unsound_base` reads it.
     // Captured here (not inside the `spawn_blocking` closure below) so it
@@ -2306,17 +2400,19 @@ async fn boolean_operation(
     // clone is swapped into the live model under a brief write lock, and the
     // id-mapping flip runs in the `commit` hook UNDER THAT SAME GUARD so the
     // {kernel mutation, UUID remap} pair is still observed atomically (a cut
-    // is a feature ON operand A: A's UUID re-points at the result, B's
-    // mapping is dropped). The base operand's kernel name is captured and
+    // is a feature ON operand A: A's UUID re-points at the result, the tools'
+    // mappings are dropped). The base operand's kernel name is captured and
     // re-applied inside the op closure — on the clone — BEFORE the swap, so
     // the result inherits A's name instead of the generated "Difference N"
     // label (which would rename the part on reload).
     let state_for_commit = state.clone();
+    let cut_uuids = tool_uuids.clone();
+    let cut_solids = tool_solids.clone();
     let (result_solid_id, tri_mesh, tessellation_ms) = bounded_exec::bounded_model_op(
         Arc::clone(&model_handle),
         bounded_exec::OpClass::Boolean,
         state.op_budgets,
-        vec![solid_a, solid_b],
+        operands,
         // A2: the result is certified on the clone; an unsound one is
         // refused (422 result_invalid, failing checks named) and never
         // swapped in, unless the caller sent `acknowledge_unsound: true`.
@@ -2328,54 +2424,66 @@ async fn boolean_operation(
             // Re-enter the `ACK_UNSOUND_OVERRIDE` scope HERE, on the
             // `spawn_blocking` thread that actually runs the kernel call —
             // see the doc comment where `ack_unsound` was captured above.
-            let id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE
-                .sync_scope(ack_unsound, || {
-                    kernel_boolean(
-                        model,
-                        solid_a,
-                        solid_b,
-                        operation,
-                        // Product policy (task #34): at the API surface a difference
-                        // that removes nothing is a caller positioning error, not a
-                        // silent no-op. Opt into the typed DisjointDifference refusal
-                        // so a bore-miss surfaces `boolean_disjoint` (mapped below).
-                        // The kernel primitive itself stays honest math (A∖B = A for
-                        // disjoint B) for direct callers via the default options.
-                        BooleanOptions {
-                            refuse_disjoint_difference: true,
-                            ..BooleanOptions::default()
-                        },
-                    )
-                })
-                .map_err(|e| match e {
-                    // Honesty gate: a difference whose tool never touches the
-                    // target is a caller positioning error, not a kernel fault —
-                    // surface the typed refusal (400, non-retryable) instead of
-                    // the generic 500 kernel_error. Both operands are rolled
-                    // back intact (on the clone) and keep their UUID mappings —
-                    // the live model was never touched.
-                    geometry_engine::operations::OperationError::DisjointDifference => {
-                        ApiError::new(
-                            ErrorCode::BooleanDisjoint,
-                            format!(
-                                "difference removed nothing: tool {uuid_b} does not \
+            // Product policy (task #34): at the API surface a difference
+            // that removes nothing is a caller positioning error, not a
+            // silent no-op. Opt into the typed DisjointDifference refusal
+            // so a bore-miss surfaces `boolean_disjoint` (mapped below).
+            // The kernel primitive itself stays honest math (A∖B = A for
+            // disjoint B) for direct callers via the default options.
+            let options = BooleanOptions {
+                refuse_disjoint_difference: true,
+                ..BooleanOptions::default()
+            };
+            // Honesty gate: a difference whose tool never touches the
+            // target is a caller positioning error, not a kernel fault —
+            // surface the typed refusal (400, non-retryable) instead of
+            // the generic 500 kernel_error. Every operand is rolled
+            // back intact (on the clone) and keeps its UUID mapping —
+            // the live model was never touched.
+            let missed = |tool: Uuid| {
+                ApiError::new(
+                    ErrorCode::BooleanDisjoint,
+                    format!(
+                        "difference removed nothing: tool {tool} does not \
                          intersect target {uuid_a} — the cut misses the part \
                          entirely, so no hole was drilled"
-                            ),
-                        )
-                        .with_hint(
-                            "Re-position the tool so it overlaps the target (check the \
+                    ),
+                )
+                .with_hint(
+                    "Re-position the tool so it overlaps the target (check the \
                      pattern center / axis against the part's actual location), \
                      then retry."
-                                .to_string(),
-                        )
-                        .with_details(serde_json::json!({
-                            "object_a": uuid_a.to_string(),
-                            "object_b": uuid_b.to_string(),
-                        }))
+                        .to_string(),
+                )
+                .with_details(serde_json::json!({
+                    "object_a": uuid_a.to_string(),
+                    "object_b": tool.to_string(),
+                }))
+            };
+            let id = timeline_engine::recorder_bridge::ACK_UNSOUND_OVERRIDE.sync_scope(
+                ack_unsound,
+                || match (many, cut_solids.as_slice(), cut_uuids.as_slice()) {
+                    (false, &[solid_b], &[uuid_b]) => {
+                        kernel_boolean(model, solid_a, solid_b, operation, options).map_err(|e| {
+                            match e {
+                                geometry_engine::operations::OperationError::DisjointDifference => {
+                                    missed(uuid_b)
+                                }
+                                other => ApiError::from(other),
+                            }
+                        })
                     }
-                    other => ApiError::from(other),
-                })?;
+                    _ => kernel_boolean_many(model, solid_a, &cut_solids, operation, options)
+                        .map_err(|e| match e {
+                            GeneralBooleanError::DisjointTool { tool } => cut_solids
+                                .iter()
+                                .position(|&s| s == tool)
+                                .and_then(|i| cut_uuids.get(i))
+                                .map_or_else(|| many_refused(&e), |&uuid| missed(uuid)),
+                            e => many_refused(&e),
+                        }),
+                },
+            )?;
             if let (Some(name), Some(result)) = (base_kernel_name, model.solids.get_mut(id)) {
                 result.name = Some(name);
             }
@@ -2385,14 +2493,16 @@ async fn boolean_operation(
             Ok((id, mesh, tessellation_ms))
         },
         // Runs under the swap write guard, atomic with the model swap:
-        // operand B is consumed → its mapping is dropped; operand A persists
+        // the tools are consumed → their mappings are dropped; operand A persists
         // as the result → its UUID is re-pointed at the new solid. Done
         // outside the lock, a window opened where `uuid_a` still resolved to
         // the just-deleted `solid_a`, so a concurrent UUID-addressed request
         // (e.g. rename_part_by_uuid) 404'd SolidNotFound against a part that
         // is live before and after.
         |built: &BooleanBuilt| {
-            state_for_commit.unregister_id_mapping(&uuid_b);
+            for uuid in &tool_uuids {
+                state_for_commit.unregister_id_mapping(uuid);
+            }
             state_for_commit.unregister_id_mapping(&uuid_a);
             state_for_commit.register_id_mapping_in(&model_handle, uuid_a, built.0);
         },
@@ -2405,20 +2515,24 @@ async fn boolean_operation(
     // boolean event the kernel just recorded. If the user later rolls
     // the session back past this point with Ctrl-Z,
     // `replay_session_to_model` consults this table and restores
-    // `uuid_a` / `uuid_b` against the resurrected kernel solids
+    // `uuid_a` / the tools' UUIDs against the resurrected kernel solids
     // instead of minting fresh v4 UUIDs. Without this slice the
     // operands reappear under new identities and lose selection /
     // outliner placement / AI references.
     if let Some(event_id) = handlers::timeline::latest_event_id_on_active_branch(&state).await {
-        state.tombstone_consumed_uuids(event_id, [(solid_a, uuid_a), (solid_b, uuid_b)]);
+        state.tombstone_consumed_uuids(
+            event_id,
+            std::iter::once((solid_a, uuid_a))
+                .chain(tool_solids.iter().copied().zip(tool_uuids.iter().copied())),
+        );
     }
 
-    // Operand B (the tool) is consumed and gone; operand A (the base)
+    // The tools are consumed and gone; operand A (the base)
     // PERSISTS as the result and keeps its UUID so the part retains its
     // identity, name, selection and outliner place across the feature —
     // a cut/boss/blend is a feature ON the part, not a brand-new part.
     // The id-mapping was already flipped under the model write lock above
-    // (unregister uuid_b, remap uuid_a → result) to keep it atomic with
+    // (unregister the tools, remap uuid_a → result) to keep it atomic with
     // the kernel mutation; only the display bindings are derived here.
     let result_uuid = uuid_a;
     let result_id_str = result_uuid.to_string();
@@ -2431,9 +2545,11 @@ async fn boolean_operation(
     let display_name = format!("{} {}", capitalize(op_label), result_solid_id);
     let parameters = serde_json::json!({ "operation": op_label });
 
-    // Operand B is removed; operand A is upserted in place (same UUID) so the
+    // The tools are removed; operand A is upserted in place (same UUID) so the
     // base part keeps its identity and name across the feature.
-    broadcast_object_deleted(&uuid_b.to_string());
+    for uuid in &tool_uuids {
+        broadcast_object_deleted(&uuid.to_string());
+    }
     broadcast_object_created(
         &result_id_str,
         &display_name,
@@ -2469,7 +2585,7 @@ async fn boolean_operation(
         "success":  true,
         "solid_id": result_solid_id,
         "perception": perception,
-        "consumed": [uuid_b.to_string()],
+        "consumed": tool_uuids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
         "object": {
             "id":         result_id_str,
             "name":       display_name,

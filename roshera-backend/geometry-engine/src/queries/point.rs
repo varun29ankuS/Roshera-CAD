@@ -9,6 +9,10 @@
 //! solid, because the hole is genuinely not material.
 
 use crate::math::{Point3, Vector3};
+use crate::operations::boolean_general::domain::{Domain, Where};
+use crate::operations::boolean_general::face_domain::face_domain;
+use crate::operations::boolean_general::swept::EXACT;
+use crate::operations::boolean_general::tol;
 use crate::primitives::curve::Curve;
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
@@ -18,6 +22,7 @@ use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
 use crate::tessellation::surface::FaceMembership;
+use std::sync::OnceLock;
 
 /// Where a point sits relative to a solid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +120,10 @@ pub fn nearest_boundary_in_shells(
 /// The answer is the one the per-query search gave: the same faces in the
 /// same shell / face order, the same membership test (`point_inside_face_uv`
 /// is `FaceMembership::new(face, model).contains(u, v)`), the same edge pass,
-/// except where a face's foot lies within reach of a curved trim's chord:
-/// there the trim itself decides ([`FaceMembership::contains_exact`]).
+/// except that a face on a plane, cylinder, cone, sphere or torus is asked by
+/// its loops' own curves, and where any other face's foot lies within reach
+/// of a curved trim's chord the trim itself decides
+/// ([`IndexedFace::holds`]).
 /// The index is `Sync`, so a batch may ask it from several threads.
 ///
 /// Valid for the model state it was built from; build a new one after any
@@ -127,7 +134,35 @@ pub struct BoundaryIndex<'m> {
     /// Every boundary edge once, attributed to the first face that walks it
     /// (deterministic: shell / face / loop order is), so an edge-nearest
     /// answer stays recoverable to a real face.
-    edges: Vec<(EdgeId, FaceId)>,
+    edges: Vec<IndexedEdge>,
+}
+
+/// A boundary edge of a [`BoundaryIndex`], the first face that walks it, and
+/// a ball its curve does not leave ([`curve_ball`]).
+struct IndexedEdge {
+    id: EdgeId,
+    face: FaceId,
+    ball: Option<(Point3, f64)>,
+}
+
+/// A point and a radius the edge's curve stays within, where its kind gives
+/// them outright: a line's middle, a circle's centre.
+fn curve_ball(model: &BRepModel, eid: EdgeId) -> Option<(Point3, f64)> {
+    use crate::primitives::curve::{Arc, Circle, Line};
+    let edge = model.edges.get(eid)?;
+    let curve = model.curves.get(edge.curve_id)?;
+    let any = curve.as_any();
+    if let Some(c) = any.downcast_ref::<Circle>() {
+        Some((c.center(), c.radius()))
+    } else if let Some(a) = any.downcast_ref::<Arc>() {
+        Some((a.center, a.radius))
+    } else if any.is::<Line>() {
+        let a = curve.point_at(edge.param_range.start).ok()?;
+        let b = curve.point_at(edge.param_range.end).ok()?;
+        Some((a + (b - a) * 0.5, 0.5 * a.distance(&b)))
+    } else {
+        None
+    }
 }
 
 /// One face of a [`BoundaryIndex`]: its surface and its prepared trim
@@ -136,6 +171,36 @@ struct IndexedFace<'m> {
     id: FaceId,
     surface: &'m dyn Surface,
     membership: FaceMembership<'m>,
+    /// The face's loops as the curves they are ([`face_domain`]), read the
+    /// first time a point's foot is judged on it; `None` for a freeform
+    /// surface, or loops that reader refuses.
+    domain: OnceLock<Option<Domain<'m>>>,
+}
+
+impl<'m> IndexedFace<'m> {
+    /// Whether `foot`, the face's surface at `(u, v)`, is on the face.
+    ///
+    /// The loops themselves say, where the surface is a plane, cylinder,
+    /// cone, sphere or torus: the prepared membership reads them as chords,
+    /// and lost whole faces by it -- a face with a hole a micrometre across,
+    /// a sphere's patch that runs round its pole, a wall between two holes
+    /// that touch -- so that the next nearest face, millimetres away,
+    /// answered for the point. Within an edge's own tolerance of the edge,
+    /// and on every other surface, the membership answers.
+    fn holds(&self, model: &'m BRepModel, u: f64, v: f64, foot: Point3) -> bool {
+        let domain = self.domain.get_or_init(|| face_domain(model, self.id).ok());
+        match domain.as_ref().map(|d| d.locate(foot)) {
+            Some(Where::Inside(_)) => true,
+            Some(Where::Outside) => false,
+            Some(Where::Boundary) | None => {
+                if self.membership.near_a_trim_chord(u, v) {
+                    self.membership.contains_exact(u, v)
+                } else {
+                    self.membership.contains(u, v)
+                }
+            }
+        }
+    }
 }
 
 impl<'m> BoundaryIndex<'m> {
@@ -167,7 +232,11 @@ impl<'m> BoundaryIndex<'m> {
                     if let Some(lp) = model.loops.get(loop_id) {
                         for &eid in &lp.edges {
                             if seen_edges.insert(eid) {
-                                edges.push((eid, face_id));
+                                edges.push(IndexedEdge {
+                                    id: eid,
+                                    face: face_id,
+                                    ball: curve_ball(model, eid),
+                                });
                             }
                         }
                     }
@@ -179,6 +248,7 @@ impl<'m> BoundaryIndex<'m> {
                     id: face_id,
                     surface,
                     membership: FaceMembership::new(face, model),
+                    domain: OnceLock::new(),
                 });
             }
         }
@@ -225,11 +295,11 @@ impl<'m> BoundaryIndex<'m> {
 
     fn nearest_with(&self, p: Point3, exact: bool) -> Option<NearestBoundary> {
         let model = self.model;
+        let tol = model.tolerance();
         let mut best: Option<NearestBoundary> = None;
-        // Every face foot the chord polygons read, `(face, u, v, on the face
-        // by the polygons)`: judged again by the trims themselves at the end
-        // of this function, nearest first, where that can change the answer.
-        let mut feet: Vec<(usize, f64, f64, bool)> = Vec::new();
+        // Every face foot, `(face, u, v)`: judged on its face or off it at the
+        // end of this function, nearest first.
+        let mut feet: Vec<(usize, f64, f64)> = Vec::new();
         // The nearest point that is not a face foot (a held cone apex, an
         // edge, a vertex), kept apart for that judgement.
         let mut other: Option<NearestBoundary> = None;
@@ -260,15 +330,14 @@ impl<'m> BoundaryIndex<'m> {
                 }
                 continue;
             }
-            let on_face = if exact {
-                face.membership.contains_exact(u, v)
-            } else {
-                face.membership.contains(u, v)
-            };
+            // Judged on or off the face at the end, and only if it could be
+            // the nearest point: a plate's face with hundreds of holes takes
+            // longer to ask than every other foot to find.
             if !exact {
-                feet.push((index, u, v, on_face));
+                feet.push((index, u, v));
+                continue;
             }
-            if !on_face {
+            if !face.membership.contains_exact(u, v) {
                 continue;
             }
             let sp = match face.surface.point_at(u, v) {
@@ -301,7 +370,21 @@ impl<'m> BoundaryIndex<'m> {
         // edge's parameter range; the range endpoints are always candidates,
         // which covers vertices. For periodic curves the clamp is
         // conservative — the endpoint candidates keep it correct at seams.
-        for &(eid, face_id) in &self.edges {
+        for &IndexedEdge {
+            id: eid,
+            face: face_id,
+            ball,
+        } in &self.edges
+        {
+            // An edge whose curve stays farther off than the points found so
+            // far gives no nearer one (a little is left for the rounding of
+            // the ball).
+            if let (Some((c, r)), Some(o), Some(b)) = (ball, other, best) {
+                let off = p.distance(&c);
+                if off - r > o.distance.max(b.distance) + 1e-12 * (1.0 + off + r) {
+                    continue;
+                }
+            }
             let edge = match model.edges.get(eid) {
                 Some(e) => e,
                 None => continue,
@@ -323,14 +406,33 @@ impl<'m> BoundaryIndex<'m> {
                 let d = (p - cp).magnitude();
                 let nearer = best.map(|b| d < b.distance).unwrap_or(true);
                 if nearer || other.map_or(true, |o| d < o.distance) {
-                    // A parameter at the edge's range end is its vertex.
-                    let feature = if t == edge.param_range.start {
-                        NearestFeature::Vertex(edge.start_vertex)
-                    } else if t == edge.param_range.end {
-                        NearestFeature::Vertex(edge.end_vertex)
-                    } else {
-                        NearestFeature::Edge(eid)
+                    // Where the edge's end is as near to rounding, it is the
+                    // nearest point. From a point on a hole's axis past the
+                    // plate the whole rim is as near, and where the next hole
+                    // touches it the foot on that one's rim falls a hair
+                    // short of the corner the two share: that rim's own two
+                    // faces put the point inside the plate, the corner's put
+                    // it outside.
+                    let as_near = |end: f64| {
+                        t == end
+                            || curve
+                                .point_at(end)
+                                .is_ok_and(|e| tol::within(p.distance(&e) - d, 0.0, p))
                     };
+                    let (feature, t) = if as_near(edge.param_range.start) {
+                        (
+                            NearestFeature::Vertex(edge.start_vertex),
+                            edge.param_range.start,
+                        )
+                    } else if as_near(edge.param_range.end) {
+                        (
+                            NearestFeature::Vertex(edge.end_vertex),
+                            edge.param_range.end,
+                        )
+                    } else {
+                        (NearestFeature::Edge(eid), t)
+                    };
+                    let cp = curve.point_at(t).unwrap_or(cp);
                     let at_edge = NearestBoundary {
                         face: face_id,
                         point: cp,
@@ -363,32 +465,40 @@ impl<'m> BoundaryIndex<'m> {
         // past the trim, taken as a face point, reads its surface's side
         // where the other face decides.
         //
+        // On the five surfaces with a closed form the loops are read as the
+        // curves they are, wherever the foot is ([`IndexedFace::holds`]).
+        //
         // The nearest boundary point is the nearest foot on its face by the
         // trims, or the nearest edge point (or held apex) if that is nearer.
-        // So the feet no farther than that point are judged nearest first, the
+        // So the feet no farther than that point, to rounding (a seam that
+        // runs along the line where two holes touch is as near a point on the
+        // second one's axis as its own wall), are judged nearest first, the
         // trims asked only of a foot near a chord (elsewhere the polygons
         // are right), until one is on its face.
         let bound = other.map_or(f64::INFINITY, |o| o.distance);
-        let mut ranked: Vec<(f64, usize, f64, f64, bool, Point3)> = feet
+        let mut ranked: Vec<(f64, usize, f64, f64, Point3)> = feet
             .into_iter()
-            .filter_map(|(index, u, v, base)| {
+            .filter_map(|(index, u, v)| {
                 let face = self.faces.get(index)?;
                 let sp = face.surface.point_at(u, v).ok()?;
                 let d = (p - sp).magnitude();
-                (d <= bound).then_some((d, index, u, v, base, sp))
+                let near = d <= bound || tol::within(d - bound, self.tie(), p);
+                near.then_some((d, index, u, v, sp))
             })
             .collect();
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (d, index, u, v, base, sp) in ranked {
+        let mut met: Option<NearestBoundary> = None;
+        for (d, index, u, v, sp) in ranked {
             let Some(face) = self.faces.get(index) else {
                 continue;
             };
-            let on_face = if face.membership.near_a_trim_chord(u, v) {
-                face.membership.contains_exact(u, v)
-            } else {
-                base
-            };
-            if !on_face || clamped(face, p, sp, model) {
+            // Past the nearest foot, only another face as near is of
+            // interest: as near to rounding. A sliver 1.5e-7 mm thick has two
+            // faces, and only the nearer of them has the point beside it.
+            if met.is_some_and(|m| !tol::within(d - m.distance, self.tie(), p)) {
+                continue;
+            }
+            if !face.holds(model, u, v, sp) || clamped(face, p, sp, model) {
                 continue;
             }
             let foot = NearestBoundary {
@@ -397,12 +507,95 @@ impl<'m> BoundaryIndex<'m> {
                 distance: d,
                 feature: NearestFeature::Face,
             };
-            return match other {
-                Some(o) if self.is_boundary_foot(p, &foot, &o) => Some(o),
-                _ => Some(foot),
-            };
+            match met {
+                Some(m) => {
+                    if self.bounds_before(p, &foot, &m) {
+                        met = Some(foot);
+                    }
+                }
+                None => {
+                    if let Some(o) = other.filter(|o| self.is_boundary_foot(p, &foot, o)) {
+                        return Some(o);
+                    }
+                    met = Some(foot);
+                }
+            }
         }
-        other
+        met.or(other)
+    }
+
+    /// How far past the nearest foot another is as near.
+    fn tie(&self) -> f64 {
+        EXACT
+    }
+
+    /// Of two faces as near to `p`, whether that of `a` bounds the space `p`
+    /// is in and that of `b` lies behind it: read where the two touch, at the
+    /// one's foot if the other has it too. The feet themselves need not be
+    /// one point: from a point on a hole's own axis its whole wall is as near,
+    /// and its foot is anywhere on it, while the wall of the hole beside it
+    /// has its foot where the two touch. Two faces that touch at neither foot
+    /// are each nearest in their own right, and either says the side.
+    fn bounds_before(&self, p: Point3, a: &NearestBoundary, b: &NearestBoundary) -> bool {
+        let at = if (a.point - b.point).magnitude() <= self.model.tolerance().distance() {
+            Some((*a, *b))
+        } else if self.reaches(a.face, b.point) {
+            Some((
+                NearestBoundary {
+                    point: b.point,
+                    ..*a
+                },
+                *b,
+            ))
+        } else if self.reaches(b.face, a.point) {
+            Some((
+                *a,
+                NearestBoundary {
+                    point: a.point,
+                    ..*b
+                },
+            ))
+        } else {
+            None
+        };
+        at.is_some_and(|(a, b)| self.bend_towards(p, &a) > self.bend_towards(p, &b))
+    }
+
+    /// Whether face `id` holds the point `q`.
+    fn reaches(&self, id: FaceId, q: Point3) -> bool {
+        self.faces.iter().find(|f| f.id == id).is_some_and(|f| {
+            f.surface
+                .closest_point(&q, self.model.tolerance())
+                .ok()
+                .and_then(|(u, v)| Some((u, v, f.surface.point_at(u, v).ok()?)))
+                .is_some_and(|(u, v, sp)| {
+                    tol::within(sp.distance(&q), self.tie(), q) && f.holds(self.model, u, v, sp)
+                })
+        })
+    }
+
+    /// How much the face of `foot` bends towards `p` where it is nearest to
+    /// it: the sum of its principal curvatures about the way to `p`. Where
+    /// two faces touch (the walls of two holes along one line), the point of
+    /// contact is on both, as near on the one as on the other, and they face
+    /// opposite ways; the one that bends towards `p` more lies on `p`'s side
+    /// of the other all round the contact, and bounds the space `p` is in. A
+    /// point near the axis of the second of two touching holes read as inside
+    /// the plate from the first one's wall.
+    fn bend_towards(&self, p: Point3, foot: &NearestBoundary) -> f64 {
+        self.faces
+            .iter()
+            .find(|f| f.id == foot.face)
+            .and_then(|f| {
+                let (u, v) = f
+                    .surface
+                    .closest_point(&foot.point, self.model.tolerance())
+                    .ok()?;
+                let at = f.surface.evaluate_full(u, v).ok()?;
+                Some((at.k1 + at.k2) * at.normal.dot(&(p - foot.point)).signum())
+            })
+            .filter(|bend| bend.is_finite())
+            .unwrap_or(f64::NEG_INFINITY)
     }
 
     /// Whether the face foot `foot` for `p` is really the edge or corner
@@ -592,7 +785,7 @@ fn cone_apex_corner_normal(
 /// `classify_point` builds an index per query, so a flag kept in the index
 /// was a second lookup of every edge per query, on solids with no ellipse
 /// too.
-fn edge_candidates(
+pub(crate) fn edge_candidates(
     curve: &dyn Curve,
     p: Point3,
     t0: f64,
@@ -1108,13 +1301,21 @@ fn pseudonormal_side(p: Point3, nearest: &NearestBoundary, n: Vector3) -> Option
 /// Orientation-free containment follows from two readings: `p` lies in the
 /// bounded region the shell encloses exactly when its side differs from the
 /// side of a point far outside the shell.
-pub fn side_of_shell(model: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> Option<bool> {
-    let shells = [shell];
-    let nearest = nearest_boundary_in_shells(model, &shells, p)?;
+///
+/// `index` is that shell's own ([`BoundaryIndex::over_shells`]), built once
+/// for all the points asked of it: a plate with a hundred holes that touch
+/// falls into as many shells, each asked about every other.
+pub fn side_of_shell(
+    shell: ShellId,
+    index: &BoundaryIndex<'_>,
+    p: Point3,
+    tol: f64,
+) -> Option<bool> {
+    let nearest = index.nearest(p)?;
     if nearest.distance <= tol {
         return None;
     }
-    side_in_shells(model, &shells, p, &nearest)
+    side_in_shells(index.model, &[shell], p, &nearest)
 }
 
 /// Classify `p`: `On` if within `tol` of the boundary, else `Inside`/`Outside`
@@ -1131,17 +1332,27 @@ pub fn side_of_shell(model: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> 
 /// faces, now only rarer. It is gone: undecided is reported as undecided,
 /// as [`side_of_shell`] does.
 pub fn classify_point(model: &BRepModel, solid_id: SolidId, p: Point3, tol: f64) -> PointClass {
-    let Some(nearest) = nearest_boundary(model, solid_id, p) else {
-        return PointClass::Undetermined;
+    classify_points(model, solid_id, &[p], tol)
+        .first()
+        .copied()
+        .unwrap_or(PointClass::Undetermined)
+}
+
+/// [`classify_point`] for each of `points`, in order, the solid's faces and
+/// edges prepared once for all of them: preparing them is most of the work of
+/// a single point.
+pub fn classify_points(
+    model: &BRepModel,
+    solid_id: SolidId,
+    points: &[Point3],
+    tol: f64,
+) -> Vec<PointClass> {
+    let field = super::field::SignedDistanceField::new(model, solid_id);
+    let class = |&p: &Point3| {
+        let probe = field.as_ref().and_then(|f| f.probe(p));
+        probe.map_or(PointClass::Undetermined, |at| at.class(tol))
     };
-    if nearest.distance <= tol {
-        return PointClass::On;
-    }
-    match inside_by_pseudonormal(model, solid_id, p, &nearest) {
-        Some(true) => PointClass::Inside,
-        Some(false) => PointClass::Outside,
-        None => PointClass::Undetermined,
-    }
+    points.iter().map(class).collect()
 }
 
 #[cfg(test)]
@@ -1308,6 +1519,18 @@ mod tests {
         );
         // nearest: a point above the top is nearest the +Z face at distance 5.
         let (_, sp, d) = nearest_on_solid(&m, b, Point3::new(0.0, 0.0, 15.0)).expect("nearest");
+        let field = crate::queries::field::SignedDistanceField::new(&m, b).expect("field");
+        for (z, class, signed) in [
+            (15.0, PointClass::Outside, 5.0),
+            (10.0, PointClass::On, 0.0),
+            (7.0, PointClass::Inside, -3.0),
+        ] {
+            let probe = field.probe(Point3::new(0.0, 0.0, z)).expect("probe");
+            assert_eq!(probe.class(1e-6), class, "z = {z}");
+            let read = probe.signed_distance().expect("a side");
+            assert!((read - signed).abs() < 1e-9, "z = {z}: {read}");
+            assert!((probe.nearest.distance - signed.abs()).abs() < 1e-9);
+        }
         assert!((d - 5.0).abs() < 1e-6, "distance {d} != 5");
         assert!((sp.z - 10.0).abs() < 1e-6, "nearest on top face z=10");
     }

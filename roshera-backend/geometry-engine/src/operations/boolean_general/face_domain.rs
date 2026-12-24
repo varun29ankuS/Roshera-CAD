@@ -47,7 +47,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::cci::Near;
 use super::domain::{polygon_area, Domain, Joint, Trim, TrimKind, UvMap};
@@ -300,7 +300,7 @@ fn read_loop<'m>(
             .get(edge.curve_id)
             .ok_or(DomainError::Missing("curve"))?;
         let e =
-            Rc::new(EdgeCurve::read(kc).map_err(|error| DomainError::Curve { edge: eid, error })?);
+            Arc::new(EdgeCurve::read(kc).map_err(|error| DomainError::Curve { edge: eid, error })?);
         let seam = uses.get(&eid).is_some_and(|&(a, b)| a && b);
         let along = fwd == edge.orientation.is_forward();
         let (r0, r1) = (edge.param_range.start, edge.param_range.end);
@@ -412,6 +412,17 @@ fn same_image(s: &AnalyticSurface, a: Vector2, b: Vector2, gap: f64) -> bool {
     du.hypot(dv) <= 2.0 * gap.max(tol::LINEAR) + 1e-12 * (1.0 + a.magnitude())
 }
 
+/// Whether `a` and `b` are images of one pole at different `u`: one point in
+/// space, but not one image, for the loop runs along the pole's line from the
+/// one to the other. Taken as one image, the loop would leave the pole at the
+/// `u` it came by and cut across the face to its next point.
+fn along_pole(s: &AnalyticSurface, a: Vector2, b: Vector2) -> bool {
+    s.line_is_point(a, false)
+        && s.line_is_point(b, false)
+        && (a.y - b.y).abs() <= 1.0
+        && (a.x - b.x).abs() > 1e-9
+}
+
 /// The loop's trims with their images, each continuing from the last; a
 /// pole trim where two meet at a pole at different `u`.
 /// A joint open wider than [`MAX_GAP`] is bridged, and added to `joints`.
@@ -477,12 +488,12 @@ fn lift_loop<'m>(
         let hint = prev.unwrap_or_else(|| s.project(p0));
         let mut uv0 = project_on(s, c, tr.t0, tr.t1, hint);
         if let Some(h) = prev {
-            if wide(k) && same_image(s, h, uv0, gaps[k]) {
+            if !wide(k) && along_pole(s, h, uv0) {
+                trims.push(pole_trim(s, h, uv0));
+            } else if wide(k) && same_image(s, h, uv0, gaps[k]) {
                 trims.push(synthetic(s, h, uv0, TrimKind::Join));
             } else if same_image(s, h, uv0, gaps[k]) {
                 uv0 = h;
-            } else if s.line_is_point(h, false) && (h.y - uv0.y).abs() <= 1e-9 {
-                trims.push(pole_trim(s, h, uv0));
             } else {
                 return Err(DomainError::LoopNotClosed {
                     lp: index,
@@ -524,7 +535,7 @@ fn lift_loop<'m>(
         let k = (x / p).round();
         (k != 0.0 && (x - k * p).abs() <= 1e-9 * p).then_some(k as i64)
     };
-    let closure = if same_image(s, end, start, held(0)) {
+    let closure = if !along_pole(s, end, start) && same_image(s, end, start, held(0)) {
         if let Some(t) = trims.first_mut() {
             t.uv0 = end;
         }
@@ -536,7 +547,7 @@ fn lift_loop<'m>(
             })
             .collect();
         Closure::Ordinary(polygon_area(&poly))
-    } else if s.line_is_point(end, false) && d.y.abs() <= 1e-9 {
+    } else if along_pole(s, end, start) {
         trims.push(pole_trim(s, end, start));
         let poly: Vec<Vector2> = trims
             .iter()
@@ -566,6 +577,70 @@ fn lift_loop<'m>(
     })
 }
 
+/// `l` run the other way round.
+fn run_back<'m>(l: Lifted<'m>) -> Lifted<'m> {
+    let trims = l.trims.iter().rev().map(Trim::reversed).collect();
+    let closure = match l.closure {
+        Closure::Ordinary(a) => Closure::Ordinary(-a),
+        Closure::Winds { axis, turns } => Closure::Winds {
+            axis,
+            turns: -turns,
+        },
+    };
+    Lifted {
+        trims,
+        closure,
+        has_seam: l.has_seam,
+    }
+}
+
+/// The closed polygon a loop's trims draw in the parameter plane.
+fn outline(s: &AnalyticSurface, trims: &[Trim<'_>]) -> Vec<Vector2> {
+    trims
+        .iter()
+        .flat_map(|t| {
+            let pl = t.polyline(s, 16);
+            pl[..pl.len() - 1].to_vec()
+        })
+        .collect()
+}
+
+/// The loops of a face of an open surface with every loop that lies within
+/// the largest run against it. Such a loop can only bound a hole, whichever
+/// way round the model drew it: an extrusion draws a round hole the way it
+/// draws a round outline. A loop outside the largest is left as it is, for
+/// the face it does not bound to be refused.
+fn holes_against_outline<'m>(s: &AnalyticSurface, lifted: Vec<Lifted<'m>>) -> Vec<Lifted<'m>> {
+    let area = |l: &Lifted| match l.closure {
+        Closure::Ordinary(a) => a,
+        Closure::Winds { .. } => 0.0,
+    };
+    let largest = (0..lifted.len())
+        .max_by(|&i, &j| area(&lifted[i]).abs().total_cmp(&area(&lifted[j]).abs()));
+    let Some(largest) = largest else {
+        return lifted;
+    };
+    let side = area(&lifted[largest]);
+    let hull = outline(s, &lifted[largest].trims);
+    lifted
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let same_way = i != largest && area(&l) * side > 0.0;
+            let within = |l: &Lifted| {
+                l.trims
+                    .first()
+                    .is_some_and(|t| super::arrange::inside_polygon(&hull, t.uv0))
+            };
+            if same_way && within(&l) {
+                run_back(l)
+            } else {
+                l
+            }
+        })
+        .collect()
+}
+
 /// The loops with the face on their left, closed into a domain: winding
 /// loops joined into bands by seams or closed at a pole, and a face with no
 /// outer loop on a closed surface given the whole surface as its outside.
@@ -583,19 +658,25 @@ fn close<'m>(
         Closure::Ordinary(a) => a,
         Closure::Winds { .. } => 0.0,
     };
+    // A loop through a seam pair runs round the face's whole window, which
+    // lies inside it whichever way the model drew it.
     let seamed = lifted
         .iter()
-        .find(|l| l.has_seam && matches!(l.closure, Closure::Ordinary(_)));
+        .find(|l| l.has_seam && matches!(l.closure, Closure::Ordinary(_)))
+        .map(|l| area_of(l).signum());
     let open = !matches!(
         s,
         AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
     );
+    let lifted = if open && !winding && seamed.is_none() {
+        holes_against_outline(s, lifted)
+    } else {
+        lifted
+    };
     // Which way round the loops keep the face on their left in the
     // parameter plane: +1 as they run, −1 against.
-    let side = if let Some(l) = seamed {
-        // A loop through a seam pair runs round the face's whole window, which
-        // lies inside it whichever way the model drew it.
-        area_of(l).signum()
+    let side = if let Some(way) = seamed {
+        way
     } else if winding {
         if bands(s, &lifted, default).is_ok() {
             default
@@ -619,24 +700,7 @@ fn close<'m>(
     let flip = side < 0.0;
     let mut loops: Vec<Lifted<'m>> = lifted
         .into_iter()
-        .map(|l| {
-            if !flip {
-                return l;
-            }
-            let trims = l.trims.iter().rev().map(Trim::reversed).collect();
-            let closure = match l.closure {
-                Closure::Ordinary(a) => Closure::Ordinary(-a),
-                Closure::Winds { axis, turns } => Closure::Winds {
-                    axis,
-                    turns: -turns,
-                },
-            };
-            Lifted {
-                trims,
-                closure,
-                has_seam: l.has_seam,
-            }
-        })
+        .map(|l| if flip { run_back(l) } else { l })
         .collect();
     let mut out: Vec<Vec<Trim<'m>>> = Vec::new();
     let mut winders: Vec<Lifted<'m>> = Vec::new();
@@ -648,16 +712,7 @@ fn close<'m>(
     }
     let outer_count = out
         .iter()
-        .filter(|t| {
-            let poly: Vec<Vector2> = t
-                .iter()
-                .flat_map(|tr| {
-                    let pl = tr.polyline(s, 16);
-                    pl[..pl.len() - 1].to_vec()
-                })
-                .collect();
-            polygon_area(&poly) > 0.0
-        })
+        .filter(|t| polygon_area(&outline(s, t)) > 0.0)
         .count();
     if winders.is_empty() {
         if outer_count > 1 {

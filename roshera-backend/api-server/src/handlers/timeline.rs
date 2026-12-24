@@ -7851,6 +7851,29 @@ fn recipe_reissue(
                 symbolic_operands: vec!["object_a".to_string(), "object_b".to_string()],
             })
         }
+        "boolean_union_all" | "boolean_difference_all" => {
+            // The base first, then the tools, as the kernel names its inputs.
+            let Some((base, tools)) = inputs.split_first().filter(|(_, t)| !t.is_empty()) else {
+                return Err(
+                    "recorded boolean of many solids does not name them in its lineage refs"
+                        .to_string(),
+                );
+            };
+            let operation = match op_kind {
+                "boolean_union_all" => "union",
+                _ => "difference",
+            };
+            Ok(RecipeReissue {
+                method: "POST",
+                path: "/api/geometry/boolean",
+                body: serde_json::json!({
+                    "operation": operation,
+                    "object_a": base,
+                    "tools": tools,
+                }),
+                symbolic_operands: vec!["object_a".to_string(), "tools".to_string()],
+            })
+        }
         other => Err(format!(
             "no re-issue mapping is defined for `{other}`; the recorded \
              parameters above are still the verbatim truth — re-issue it \

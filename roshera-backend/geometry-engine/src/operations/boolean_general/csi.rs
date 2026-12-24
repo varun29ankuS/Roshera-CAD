@@ -2,11 +2,12 @@
 //! analytic face surface of the other, every meeting found and labelled a
 //! crossing or a touch, or the curve found lying in the surface.
 //!
-//! **The touch rule.** A curve whose excursion past a surface is within
-//! [`TOUCH`] (= `LINEAR`) touches it once, at the excursion's extreme: two
-//! crossings with no excursion deeper than the tolerance between them are one
-//! touching point, and a curve that passes the surface within the tolerance
-//! without crossing it touches it there.
+//! **The touch rule.** A curve whose excursion past a surface is within its
+//! touch limit ([`touch_limit`]: [`TOUCH`] for a line or a conic, `LINEAR`
+//! for a curve fitted to its points) touches it once, at the excursion's
+//! extreme: two crossings with no deeper excursion between them are one
+//! touching point. A curve that passes the surface within `LINEAR` without
+//! crossing it touches it there.
 //!
 //! **Routes.** A line against any of the five surfaces, a circle against a
 //! plane, a sphere or a cylinder square to it, and a conic against a plane
@@ -26,7 +27,7 @@
 //!
 //! Ported from springrep `src/boolean/csi.rs` (`signed_distance`, `foot`,
 //! `Hits`, `in_range`, `angle_in`, `trig_roots`, `line_cylinder`,
-//! `line_quadric`, `minimise`, `stationary`, `TOUCH`, `settle`,
+//! `line_quadric`, `minimise`, `stationary`, `settle`,
 //! `sampled_roots`, `CurveBoxes`, `numeric_hits`, `proved_curve_surface`,
 //! `curve_surface`, `curve_surface_in`, `circle_parallel_cylinder`,
 //! `coplanar_circles`, `roots_between`, `piece_roots`, `in_order`,
@@ -50,11 +51,24 @@ use crate::primitives::curve::Curve;
 
 type Result<T> = std::result::Result<T, CsiError>;
 
-/// The excursion past a surface, in mm, at or below which a curve touches it
-/// rather than crossing it twice: a curve that dips into the surface by no
-/// more than the tolerance lies on it there, and its sign changes sit about
-/// √(dip / curvature) away, far more than the tolerance along the curve.
-pub const TOUCH: f64 = tol::LINEAR;
+/// The excursion past a surface, in mm, at or below which a line or a conic
+/// touches it rather than crossing it twice: the limit the surfaces
+/// themselves are asked with (`ssi::touch`), and two curves of one plane
+/// (`cci::grazes`). A block's edge 5e-8 mm inside a rod of 5 mm crosses its
+/// side at two points 1.4e-3 mm apart, thousands of times the tolerance;
+/// read as one touch between them, the edge was not cut where the faces on
+/// either side of it were, and the result did not close.
+pub const TOUCH: f64 = super::swept::EXACT;
+
+/// The excursion at or below which the curve `e` touches a surface: a curve
+/// fitted to its points, or a chain of chords, is itself no truer than
+/// `LINEAR`, and dips by that much without meaning to.
+fn touch_limit(e: &EdgeCurve) -> f64 {
+    match e.form {
+        Form::Line { .. } | Form::Trig(_) => TOUCH,
+        _ => tol::LINEAR,
+    }
+}
 
 /// The furthest, in mm along the curve, a meeting a route found is moved to
 /// bring it within the tolerance of the surface.
@@ -76,7 +90,7 @@ pub enum HitKind {
     /// The curve passes from one side of the surface to the other.
     Crossing,
     /// The curve reaches the surface and stays on its side, to within the
-    /// tolerance: a tangent contact, or a pass within `TOUCH`.
+    /// tolerance: a tangent contact, or a pass within `LINEAR`.
     Touch,
 }
 
@@ -231,7 +245,7 @@ fn trig_roots(a: f64, b: f64, c: f64) -> Hits {
     let phi = c.atan2(b);
     let mut ts = Vec::new();
     let mut touch = false;
-    // A dip into the plane by no more than TOUCH, or a pass within the
+    // A dip into the plane by no more than the touch limit, or a pass within the
     // tolerance: at most one touching point, where the curve comes nearest.
     if a.abs() >= r - TOUCH {
         if a.abs() - r <= tol::LINEAR {
@@ -387,7 +401,7 @@ fn line_cone(o: Point3, d: Vector3, s: &AnalyticSurface, frame: &Frame, half_ang
 /// for a ring: the quartic is the product of the two sheets' own.
 fn line_torus(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> Vec<f64> {
     match torus_knots(o, d, s, range) {
-        Some(knots) => roots_between(&mut |t: f64| signed_distance(s, o + d * t), &knots),
+        Some(knots) => roots_between(&mut |t: f64| signed_distance(s, o + d * t), &knots, TOUCH),
         None => Vec::new(),
     }
 }
@@ -404,7 +418,7 @@ pub(crate) fn ray_torus(o: Point3, d: Vector3, s: &AnalyticSurface) -> Option<Ve
     if knots.iter().any(|&t| f(t).abs() <= tol::LINEAR) {
         return None;
     }
-    Some(roots_between(&mut f, &knots))
+    Some(roots_between(&mut f, &knots, TOUCH))
 }
 
 /// The line `o + t·d` over `range` against the torus `s`: the stretch within
@@ -509,7 +523,7 @@ fn coplanar_circles(r: f64, centre: (f64, f64), big: f64) -> Hits {
     let toward = centre.1.atan2(centre.0);
     let x = (d * d + r * r - big * big) / (2.0 * d);
     // Touching from outside or inside: a pass within the tolerance, or an
-    // overlap no deeper than TOUCH.
+    // overlap no deeper than the touch limit.
     let (outer, inner) = (d - (r + big), d - (r - big).abs());
     let touching =
         (-TOUCH..=tol::LINEAR).contains(&outer) || (-tol::LINEAR..=TOUCH).contains(&inner);
@@ -577,7 +591,7 @@ fn settle(f: &mut impl FnMut(f64) -> f64, t: f64, w: f64, (lo, hi): (f64, f64)) 
         return t;
     }
     match stationary(f, t - w, t + w) {
-        Some(s) if f(s).abs() <= TOUCH => s.clamp(lo, hi),
+        Some(s) if f(s).abs() <= tol::LINEAR => s.clamp(lo, hi),
         _ => t,
     }
 }
@@ -621,7 +635,7 @@ fn sampled_roots(f: &mut impl FnMut(f64) -> f64, samples: &[(f64, f64)]) -> (Vec
                     // The least value is flat about the touching point:
                     // comparing values places it to √(rounding / curvature)
                     // and no better, the sign of the slope to rounding.
-                    let pinned = stationary(f, tp, tn).filter(|&x| f(x).abs() <= TOUCH);
+                    let pinned = stationary(f, tp, tn).filter(|&x| f(x).abs() <= tol::LINEAR);
                     out.push(pinned.unwrap_or(tm));
                 } else if (fm < 0.0) != (v < 0.0) {
                     out.push(bisect(f, tp, tm));
@@ -692,30 +706,57 @@ fn box_clear_of(s: &AnalyticSurface, (lo, hi): (Point3, Point3)) -> bool {
 }
 
 /// Where `f`, a distance in mm, is zero over a stretch, given `knots` that
-/// split it into stretches on which it has at most one root. A knot within the
-/// tolerance of the surface is a meeting there, a crossing or a touch alike; a
+/// split it into stretches on which it has at most one root. A knot within
+/// `touch` of the surface is a meeting there, a crossing or a touch alike; a
 /// stretch whose ends lie beyond it on opposite sides has its crossing
-/// bisected; a stretch with one end on the surface adds nothing.
-fn roots_between(f: &mut impl FnMut(f64) -> f64, knots: &[f64]) -> Vec<f64> {
+/// bisected; a stretch with one end on the surface adds nothing. Knots in a
+/// row on one side of the surface and within the tolerance of it, with no
+/// meeting beside them, are one pass, and a meeting too, where they come
+/// nearest.
+fn roots_between(f: &mut impl FnMut(f64) -> f64, knots: &[f64], touch: f64) -> Vec<f64> {
     let side = |v: f64| {
-        if v > tol::LINEAR {
+        if v > touch {
             1
-        } else if v < -tol::LINEAR {
+        } else if v < -touch {
             -1
         } else {
             0
         }
     };
-    let signs: Vec<i8> = knots.iter().map(|&t| side(f(t))).collect();
+    let values: Vec<f64> = knots.iter().map(|&t| f(t)).collect();
+    let signs: Vec<i8> = values.iter().map(|&v| side(v)).collect();
+    let crosses = |i: usize| {
+        signs
+            .get(i)
+            .zip(signs.get(i + 1))
+            .is_some_and(|(a, b)| a * b < 0)
+    };
     let mut ts = Vec::new();
     for (i, &t) in knots.iter().enumerate() {
         if signs[i] == 0 {
             ts.push(t);
         }
-        if i + 1 < knots.len() && signs[i] * signs[i + 1] < 0 {
+        if crosses(i) {
             ts.push(bisect(f, t, knots[i + 1]));
         }
     }
+    let passes = |i: usize| signs[i] != 0 && values[i].abs() <= tol::LINEAR;
+    let mut i = 0;
+    while i < knots.len() {
+        let first = i;
+        while i < knots.len() && passes(i) && signs[i] == signs[first] {
+            i += 1;
+        }
+        if i == first {
+            i += 1;
+            continue;
+        }
+        let alone = (first == 0 || signs[first - 1] == signs[first])
+            && signs.get(i).is_none_or(|&s| s == signs[first]);
+        let nearest = (first..i).min_by(|&a, &b| values[a].abs().total_cmp(&values[b].abs()));
+        ts.extend(nearest.filter(|_| alone).map(|k| knots[k]));
+    }
+    ts.sort_by(f64::total_cmp);
     ts
 }
 
@@ -730,6 +771,7 @@ fn piece_roots(
     pieces: &[Piece],
     s: &AnalyticSurface,
     mm: &mut impl FnMut(f64) -> f64,
+    touch: f64,
 ) -> Option<(Vec<f64>, Vec<bool>)> {
     let mut roots = Vec::new();
     let mut flat = Vec::with_capacity(pieces.len());
@@ -751,7 +793,7 @@ fn piece_roots(
         let map = piece.map;
         let mut g = |x: f64| mm(map.natural(x));
         roots.extend(
-            roots_between(&mut g, &knots)
+            roots_between(&mut g, &knots, touch)
                 .into_iter()
                 .map(|x| map.natural(x)),
         );
@@ -1037,7 +1079,7 @@ fn piece_surface(
             let th = (g.angle(range.0), g.angle(range.1));
             let eps = tol::LINEAR / g.u.magnitude().max(g.v.magnitude()).max(1e-300);
             let mut mm = |a: f64| signed_distance(s, g.at_angle(a));
-            let Some((roots, flat)) = piece_roots(&pieces, s, &mut mm) else {
+            let Some((roots, flat)) = piece_roots(&pieces, s, &mut mm, touch_limit(e)) else {
                 return Ok(None);
             };
             if flat.iter().all(|&f| f) {
@@ -1059,7 +1101,7 @@ fn piece_surface(
         }
         Form::Spline(r) => {
             let mut mm = |t: f64| signed_distance(s, r.eval(t));
-            let Some((roots, flat)) = piece_roots(&pieces, s, &mut mm) else {
+            let Some((roots, flat)) = piece_roots(&pieces, s, &mut mm, touch_limit(e)) else {
                 return Ok(None);
             };
             let mut along: Vec<(f64, f64)> = Vec::new();
@@ -1266,18 +1308,19 @@ fn finish(
             ));
         }
     }
-    // The touch rule: neighbours with no excursion past the tolerance
-    // between them are one touching point, at the excursion's extreme.
+    // The touch rule: neighbours with no excursion past the curve's touch
+    // limit between them are one touching point, at the excursion's extreme.
+    let limit = touch_limit(e);
     let mut merged: Vec<(f64, bool)> = Vec::with_capacity(uniq.len());
     for (t, touch) in uniq {
         if let Some(last) = merged.last_mut() {
             let mid = 0.5 * (last.0 + t);
             let vm = f(mid);
-            if vm.abs() <= TOUCH {
+            if vm.abs() <= limit {
                 let sg = if vm < 0.0 { -1.0 } else { 1.0 };
                 let te = minimise(&mut |x: f64| -sg * f(x), last.0, t);
                 let depth = f(te).abs().max(vm.abs());
-                if depth <= TOUCH {
+                if depth <= limit {
                     *last = (te, true);
                     continue;
                 }
@@ -1308,7 +1351,7 @@ fn finish(
 
 /// A meeting is a crossing where the curve leaves the surface's tangent
 /// plane at more than the tangent tolerance, or, tangent to it, is beyond the
-/// tolerance on opposite sides a resolved step either way (an inflection
+/// curve's touch limit on opposite sides a resolved step either way (an inflection
 /// through the surface); otherwise a touch.
 fn classify(
     e: &EdgeCurve,
@@ -1333,7 +1376,8 @@ fn classify(
     let b = (t + h).min(0.5 * (t + hi));
     if a < t && b > t {
         let (fa, fb) = (f(a), f(b));
-        if fa.abs() > tol::LINEAR && fb.abs() > tol::LINEAR && (fa < 0.0) != (fb < 0.0) {
+        let limit = touch_limit(e);
+        if fa.abs() > limit && fb.abs() > limit && (fa < 0.0) != (fb < 0.0) {
             return HitKind::Crossing;
         }
     }

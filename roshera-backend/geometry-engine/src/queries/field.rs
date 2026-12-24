@@ -15,7 +15,7 @@
 //! an isosurface, probe for clearance, or difference between timeline states to
 //! see where material moved.
 
-use super::point::{inside_by_pseudonormal, BoundaryIndex};
+use super::point::{inside_by_pseudonormal, BoundaryIndex, NearestBoundary, PointClass};
 use crate::math::{Point3, Vector3};
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
@@ -73,13 +73,57 @@ impl<'m> SignedDistanceField<'m> {
     /// gone (kernel round 2, A7): its ray solver skips torus, NURBS and
     /// ruled faces, so its sign was wrong exactly where it was needed.
     pub fn at(&self, p: Point3) -> Option<(f64, FaceId)> {
+        let probe = self.probe(p)?;
+        Some((probe.signed_distance()?, probe.nearest.face))
+    }
+
+    /// Everything a point's place in the solid is told by, from one search of
+    /// the boundary. `None` when the solid has no reachable boundary face.
+    pub fn probe(&self, p: Point3) -> Option<PointProbe> {
         let nearest = self.boundary.nearest(p)?;
-        let d = nearest.distance;
-        if d <= 1e-12 * d.max(1.0) {
-            return Some((0.0, nearest.face));
+        let inside = if touching(&nearest) {
+            None
+        } else {
+            inside_by_pseudonormal(self.model, self.solid_id, p, &nearest)
+        };
+        Some(PointProbe { nearest, inside })
+    }
+}
+
+/// Whether the nearest boundary point is the point itself, to rounding.
+fn touching(nearest: &NearestBoundary) -> bool {
+    nearest.distance <= 1e-12 * nearest.distance.max(1.0)
+}
+
+/// Where a point lies relative to a solid ([`SignedDistanceField::probe`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointProbe {
+    /// The boundary point nearest it.
+    pub nearest: NearestBoundary,
+    /// The side of the boundary it is on; `None` for a point on the boundary,
+    /// or one whose side is undetermined.
+    inside: Option<bool>,
+}
+
+impl PointProbe {
+    /// The distance to the boundary, negative inside the material; `None`
+    /// where the side is undetermined, never a guessed sign.
+    pub fn signed_distance(&self) -> Option<f64> {
+        let d = self.nearest.distance;
+        if touching(&self.nearest) {
+            return Some(0.0);
         }
-        let inside = inside_by_pseudonormal(self.model, self.solid_id, p, &nearest)?;
-        Some((if inside { -d } else { d }, nearest.face))
+        self.inside.map(|inside| if inside { -d } else { d })
+    }
+
+    /// `On` within `tol` of the boundary, else the side.
+    pub fn class(&self, tol: f64) -> PointClass {
+        match self.inside {
+            _ if self.nearest.distance <= tol => PointClass::On,
+            Some(true) => PointClass::Inside,
+            Some(false) => PointClass::Outside,
+            None => PointClass::Undetermined,
+        }
     }
 }
 

@@ -26,7 +26,7 @@
 
 use std::f64::consts::TAU;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::cci::Near;
 use super::csi::{curve_surface, minimise, CurveSurfaceMeet};
@@ -41,7 +41,7 @@ use crate::math::{Point3, Vector2, Vector3};
 #[derive(Clone)]
 pub(crate) enum TrimCurve<'a> {
     /// A kernel edge's curve.
-    Edge(Rc<EdgeCurve<'a>>),
+    Edge(Arc<EdgeCurve<'a>>),
     /// `S(origin + t·dir)` on `surface`.
     Iso {
         surface: AnalyticSurface,

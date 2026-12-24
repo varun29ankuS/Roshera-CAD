@@ -462,11 +462,9 @@ fn ring_beyond(big: f64, small: f64, c: f64) -> f64 {
 /// A torus (R 6, r 2) against the half-space x > c, the plane parallel to
 /// its axis, at the two places where the plane is tangent to the torus and a
 /// hair either side: c = 8 touches the tube's outside at a point, c = 4 its
-/// inside (where the section is a figure eight). Within the band
-/// (`tol::BAND`, 1e-6) of a tangency and past rounding the pair is refused
-/// with its type; every result returned must be right: certified, measured by
-/// the exact integral, and within 1e-9 of the closed form. The outcomes are
-/// printed: they are the band's measured margin.
+/// inside (where the section is a figure eight). Every result returned must
+/// be right: certified, measured by the exact integral, and within 1e-9 of
+/// the closed form. The outcomes are printed.
 #[test]
 fn a_torus_and_a_plane_near_tangent() {
     let (big, small) = (6.0, 2.0);
@@ -532,11 +530,6 @@ fn a_torus_and_a_plane_near_tangent() {
                             }
                         }
                     };
-                    if g.abs() == 1e-9 && !outcome.contains("a hair from tangent to a torus") {
-                        failures.push(format!(
-                            "{name}: within the band, want the typed refusal, got {outcome}"
-                        ));
-                    }
                     table.push(format!("{name}: {outcome}"));
                 }
             }

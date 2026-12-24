@@ -33,7 +33,9 @@ pub use fidelity::{
     box_fidelity, cylinder_fidelity, loft_fidelity, revolve_fidelity, FidelityQuantity,
     FidelityReport, DEFAULT_FIDELITY_TOLERANCE,
 };
-pub use field::{sample_field_adaptive, signed_distance, AdaptiveField, FieldCell};
+pub use field::{
+    sample_field_adaptive, signed_distance, AdaptiveField, FieldCell, SignedDistanceField,
+};
 pub use measure::{measure, MeasureError, MeasureResult, MeasureSubject};
 pub use occupancy::{occupancy_grid, to_slice_stack, OccupancyGrid};
 pub use point::{classify_point, nearest_on_solid, PointClass};

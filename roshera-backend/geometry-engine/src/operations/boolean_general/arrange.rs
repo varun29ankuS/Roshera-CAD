@@ -318,6 +318,99 @@ pub(crate) fn loop_polygon(geo: &dyn Geometry, lp: &[Half]) -> Vec<Vector2> {
     out
 }
 
+/// A loop's signed area with its curved pieces followed: [`polygon_area`] of
+/// its polygon and, over each chord of a curved piece, the segment of the
+/// circle that bends as the piece's samples do there. By its chords alone a
+/// region between two arcs closer than their chords stand off them, each
+/// sampled at its own steps, can come out turned over.
+pub(crate) fn loop_area(geo: &dyn Geometry, lp: &[Half]) -> f64 {
+    let over: f64 = lp.iter().map(|h| segments_area(&geo.image(h))).sum();
+    polygon_area(&loop_polygon(geo, lp)) + over
+}
+
+/// [`loop_polygon`] with each chord of a curved piece drawn in this many, along
+/// the arc its samples bend in: it stands off the piece by thousands of times
+/// less, for a region thinner than its chords stand off it.
+pub(crate) fn followed_polygon(geo: &dyn Geometry, lp: &[Half]) -> Vec<Vector2> {
+    const PARTS: usize = 8;
+    let mut out = Vec::new();
+    for h in lp {
+        let im = geo.image(h);
+        let Some(bends) = bends(&im) else {
+            out.extend_from_slice(&im[..im.len().saturating_sub(1)]);
+            continue;
+        };
+        for (w, bend) in im.windows(2).zip(bends) {
+            let along = w[1] - w[0];
+            // The arc stands off its chord to the right of its way.
+            let off = Vector2::new(along.y, -along.x) * (0.5 * bend * along.magnitude());
+            out.extend((0..PARTS).map(|k| {
+                let t = k as f64 / PARTS as f64;
+                w[0] + along * t + off * (t * (1.0 - t))
+            }));
+        }
+    }
+    out
+}
+
+/// How a sampled curve bends over each of its chords, to the left positive;
+/// `None` for a chord alone. The bend at a sample is that of the circle
+/// through it and its neighbours, a chord's the mean of its ends': exact on a
+/// circle, whatever its steps. None is read over a chord that would span more
+/// than a radian: the samples do not follow a circle there.
+fn bends(p: &[Vector2]) -> Option<Vec<f64>> {
+    let n = p.len();
+    if n < 3 {
+        return None;
+    }
+    let at: Vec<f64> = p
+        .windows(3)
+        .map(|w| {
+            let (a, b) = (w[1] - w[0], w[2] - w[1]);
+            let sides = a.magnitude() * b.magnitude() * (w[2] - w[0]).magnitude();
+            if sides > 0.0 {
+                2.0 * (a.x * b.y - a.y * b.x) / sides
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let chords = p.windows(2).enumerate().map(|(i, w)| {
+        // The samples inside the curve have a bend: 1 to n − 2.
+        let k = 0.5 * (at[i.max(1) - 1] + at[i.min(n - 3)]);
+        let within = (k * (w[1] - w[0]).magnitude()).abs() <= 1.0;
+        if within {
+            k
+        } else {
+            0.0
+        }
+    });
+    Some(chords.collect())
+}
+
+/// The area between a sampled curve and its chords ([`bends`]), positive to
+/// the right of its way.
+fn segments_area(p: &[Vector2]) -> f64 {
+    let Some(bends) = bends(p) else {
+        return 0.0;
+    };
+    let segment = |(w, bend): (&[Vector2], f64)| {
+        let chord = (w[1] - w[0]).magnitude();
+        // The segment r²(φ − sin φ cos φ) with sin φ = `half`, over sin³ φ:
+        // by its series where the difference would round away.
+        let half = 0.5 * bend * chord;
+        let q = half * half;
+        let part = if q < 1e-3 {
+            2.0 / 3.0 + q * (1.0 / 5.0 + q * (3.0 / 28.0 + q * (5.0 / 72.0)))
+        } else {
+            let phi = half.abs().asin();
+            (phi - half.abs() * phi.cos()) / (q * half.abs())
+        };
+        0.25 * chord * chord * half * part
+    };
+    p.windows(2).zip(bends).map(segment).sum()
+}
+
 /// `lp` without spikes: half-edges that run out along a piece and straight
 /// back (springrep's `without_spikes`, a boundary tangent to itself).
 fn without_spikes(lp: Vec<Half>) -> Vec<Half> {
@@ -499,7 +592,7 @@ pub(crate) fn trace_on(
         .iter()
         .map(|c| loop_polygon(geo, &halves(c)))
         .collect();
-    let areas: Vec<f64> = polygons.iter().map(|p| polygon_area(p)).collect();
+    let areas: Vec<f64> = cycles.iter().map(|c| loop_area(geo, &halves(c))).collect();
     let outers: Vec<usize> = (0..cycles.len()).filter(|&i| areas[i] > 0.0).collect();
     let mut regions: Vec<Region> = outers.iter().map(|&i| vec![halves(&cycles[i])]).collect();
     let mut open: Option<usize> = None;
@@ -557,6 +650,57 @@ mod tests {
             to,
             fwd: true,
         }
+    }
+
+    /// Halves drawn by the images they are given.
+    struct Drawn(Vec<Vec<Vector2>>);
+
+    impl Geometry for Drawn {
+        fn image(&self, h: &Half) -> Vec<Vector2> {
+            let mut im = self.0[h.piece].clone();
+            if !h.fwd {
+                im.reverse();
+            }
+            im
+        }
+
+        fn leave(&self, h: &Half) -> (f64, f64) {
+            let im = self.image(h);
+            let a = direction_angle(im[1] - im[0]).unwrap_or(0.0);
+            (a, a)
+        }
+    }
+
+    /// The arc of a circle about the origin from angle `a` to `b`.
+    fn arc(r: f64, a: f64, b: f64, steps: usize) -> Vec<Vector2> {
+        (0..=steps)
+            .map(|k| a + (b - a) * k as f64 / steps as f64)
+            .map(|t| Vector2::new(r * t.cos(), r * t.sin()))
+            .collect()
+    }
+
+    #[test]
+    fn a_strip_between_two_arcs_sampled_at_their_own_steps_is_a_region() {
+        use std::f64::consts::FRAC_PI_2;
+        // A strip 1e-4 wide along a quarter turn. The outer arc's 32 chords
+        // stand 3e-3 off it, the inner arc's 256 hardly at all: by the
+        // chords, the strip is turned over.
+        let (r, w) = (9.425, 1e-4);
+        let outer = arc(r + w, 0.0, FRAC_PI_2, 32);
+        let inner = arc(r, FRAC_PI_2, 0.0, 256);
+        let ends = [vec![outer[32], inner[0]], vec![inner[256], outer[0]]];
+        let [up, down] = ends;
+        let geo = Drawn(vec![outer, up, inner, down]);
+        let lp = vec![h(0, 0, 1), h(1, 1, 2), h(2, 2, 3), h(3, 3, 0)];
+        let want = 0.5 * FRAC_PI_2 * w * (2.0 * r + w);
+        assert!(polygon_area(&loop_polygon(&geo, &lp)) < 0.0);
+        let area = loop_area(&geo, &lp);
+        assert!((area - want).abs() < 1e-11, "{area} for {want}");
+        let (regions, _) = split_on(&geo, vec![lp.clone()], vec![], false).unwrap_or_default();
+        assert_eq!(regions.len(), 1);
+        // Drawn along its arcs, the strip has points inside it.
+        let (at, _) = interior_point(&[followed_polygon(&geo, &lp)]).unwrap_or_default();
+        assert!(at.magnitude() > r && at.magnitude() < r + w, "{at:?}");
     }
 
     #[test]

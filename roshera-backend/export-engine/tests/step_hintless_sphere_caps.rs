@@ -47,7 +47,7 @@ use geometry_engine::operations::delete::delete_solid;
 use geometry_engine::operations::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::operations::{transform_solid, TransformOptions};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
-use geometry_engine::queries::point::{classify_point, PointClass};
+use geometry_engine::queries::point::{classify_points, PointClass};
 use std::collections::HashMap;
 use tempfile::TempDir;
 
@@ -203,7 +203,8 @@ fn wrong_points(
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
-    let (mut bad, mut tried, mut shown) = (0, 0, Vec::new());
+    let mut asked: Vec<(Point3, bool)> = Vec::new();
+    let (mut bad, mut shown) = (0, Vec::new());
     for _ in 0..2000 {
         let q = if rnd() < 0.5 {
             Point3::new(
@@ -221,12 +222,16 @@ fn wrong_points(
         let Some(want) = inside(q) else {
             continue;
         };
-        tried += 1;
-        let p = pose.transform_point(&q);
-        let reads: Vec<PointClass> = solids
-            .iter()
-            .map(|&s| classify_point(m, s, p, 1e-9))
-            .collect();
+        asked.push((q, want));
+    }
+    // Asked together, each solid's faces read once for all the points.
+    let at: Vec<Point3> = asked.iter().map(|(q, _)| pose.transform_point(q)).collect();
+    let classes: Vec<Vec<PointClass>> = solids
+        .iter()
+        .map(|&s| classify_points(m, s, &at, 1e-9))
+        .collect();
+    for (k, &(q, want)) in asked.iter().enumerate() {
+        let reads: Vec<PointClass> = classes.iter().map(|c| c[k]).collect();
         let got = if reads.contains(&PointClass::Inside) {
             Some(true)
         } else if reads.iter().all(|c| *c == PointClass::Outside) {
@@ -241,7 +246,7 @@ fn wrong_points(
             }
         }
     }
-    (bad, tried, shown)
+    (bad, asked.len(), shown)
 }
 
 const RS: f64 = 10.0;

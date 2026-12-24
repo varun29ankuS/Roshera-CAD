@@ -575,6 +575,125 @@ fn a_boundary_passing_a_hair_beside_a_pole() {
     }
 }
 
+/// The area of the ball of radius `r` over `x0..x1` by `y0..y1`.
+fn area_over(r: f64, [x0, x1, y0, y1]: [f64; 4]) -> f64 {
+    let (n, w) = gauss16();
+    let (hx, hy) = (0.5 * (x1 - x0), 0.5 * (y1 - y0));
+    let mut sum = 0.0;
+    for (a, wa) in n.iter().zip(&w) {
+        for (b, wb) in n.iter().zip(&w) {
+            let (x, y) = (x0 + hx * (1.0 + a), y0 + hy * (1.0 + b));
+            sum += wa * wb * hx * hy * r / (r * r - x * x - y * y).sqrt();
+        }
+    }
+    sum
+}
+
+/// A patch of a ball with a corner at the ball's pole, of a quarter turn, a
+/// half turn and three quarters: its boundary comes to the pole at one angle
+/// and leaves at another, wherever round it the loop is begun.
+#[test]
+fn a_patch_with_a_corner_at_a_pole_holds_what_lies_beside_the_pole() {
+    use geometry_engine::math::Matrix4;
+    use geometry_engine::operations::boolean_general::boolean;
+    use geometry_engine::operations::transform::{transform_solid, TransformOptions};
+    use geometry_engine::operations::{BooleanOp, BooleanOptions};
+    use geometry_engine::primitives::curve::ParameterRange;
+    use geometry_engine::primitives::topology_builder::{GeometryId, TopologyBuilder};
+    let (r, a, b) = (3.0, 1.2, 0.9);
+    let pole = Point3::new(0.0, 0.0, r);
+    let sid = |g: GeometryId| match g {
+        GeometryId::Solid(id) => id,
+        o => panic!("{o:?}"),
+    };
+    let post = |m: &mut BRepModel, [x0, x1, y0, y1]: [f64; 4]| {
+        let made = TopologyBuilder::new(m).create_box_3d(x1 - x0, y1 - y0, 6.0);
+        let id = sid(made.unwrap());
+        let to = Vector3::new(0.5 * (x0 + x1), 0.5 * (y0 + y1), 4.0);
+        let to = Matrix4::from_translation(&to);
+        transform_solid(m, id, to, TransformOptions::default()).unwrap();
+        id
+    };
+    let quarter = [-a, 0.0, -b, 0.0];
+    for (keep, less) in [
+        ([0.0, a, 0.0, b], None),
+        ([-a, a, 0.0, b], None),
+        ([-a, a, -b, b], Some(quarter)),
+    ] {
+        let mut m = BRepModel::new();
+        let ball = sid(TopologyBuilder::new(&mut m)
+            .create_sphere_3d(Point3::ORIGIN, r)
+            .unwrap());
+        let tool = post(&mut m, keep);
+        let options = BooleanOptions::default;
+        let mut got = boolean(&mut m, ball, tool, BooleanOp::Intersection, options()).unwrap();
+        if let Some(less) = less {
+            let tool = post(&mut m, less);
+            got = boolean(&mut m, got, tool, BooleanOp::Difference, options()).unwrap();
+        }
+        let face = domain_cases::solid_faces(&m, got)
+            .into_iter()
+            .find(|&f| {
+                let s = m.faces.get(f).unwrap().surface_id;
+                m.surfaces.get(s).unwrap().type_name() == "Sphere"
+            })
+            .unwrap();
+        let lid = m.faces.get(face).unwrap().outer_loop;
+        // An edge that runs through the pole, in two there.
+        let edges = m.loops.get(lid).unwrap().edges.clone();
+        for (k, &eid) in edges.iter().enumerate() {
+            let e = m.edges.get(eid).unwrap().clone();
+            let (t0, t1) = (e.param_range.start, e.param_range.end);
+            let mid = 0.5 * (t0 + t1);
+            let at = m.curves.get(e.curve_id).unwrap().point_at(mid).unwrap();
+            if at.distance(&pole) > 1e-9 {
+                continue;
+            }
+            let v = m.vertices.add(pole.x, pole.y, pole.z);
+            let (mut one, mut two) = (e.clone(), e.clone());
+            one.param_range = ParameterRange::new(t0, mid);
+            two.param_range = ParameterRange::new(mid, t1);
+            if e.orientation.is_forward() {
+                (one.end_vertex, two.start_vertex) = (v, v);
+            } else {
+                (one.start_vertex, two.end_vertex) = (v, v);
+            }
+            let (one, two) = (m.edges.add(one), m.edges.add(two));
+            let lp = m.loops.get_mut(lid).unwrap();
+            let along = lp.orientations[k] == e.orientation.is_forward();
+            let pair = if along { [one, two] } else { [two, one] };
+            lp.edges.splice(k..=k, pair);
+            lp.orientations.insert(k, lp.orientations[k]);
+            break;
+        }
+        let want = area_over(r, keep) - less.map_or(0.0, |l| area_over(r, l));
+        let n = m.loops.get(lid).unwrap().edges.len();
+        for turn in 0..n {
+            let what = format!("{keep:?} begun at {turn}");
+            let d = face_domain(&m, face).expect("domain");
+            let area = green_area(&d);
+            assert!(
+                ((area - want) / want).abs() < 1e-9,
+                "{what}: {area} for {want}"
+            );
+            for near in [1e-3, 0.1, 0.7] {
+                for k in 0..16 {
+                    let (s, c) = ((k as f64 + 0.5) * std::f64::consts::PI / 8.0).sin_cos();
+                    let (x, y) = (near * c, near * s);
+                    let holds = |[x0, x1, y0, y1]: [f64; 4]| x0 < x && x < x1 && y0 < y && y < y1;
+                    let inside = holds(keep) && !less.is_some_and(holds);
+                    let p = Point3::new(x, y, (r * r - x * x - y * y).sqrt());
+                    let want = if inside { Is::In } else { Is::Out };
+                    assert_eq!(is(d.locate(p)), want, "{what}: {p:?}");
+                }
+            }
+            let lp = m.loops.get_mut(lid).unwrap();
+            lp.edges.rotate_left(1);
+            lp.orientations.rotate_left(1);
+        }
+    }
+}
+
 // ------------------------------------------------------------- split curves
 
 mod split_curves {

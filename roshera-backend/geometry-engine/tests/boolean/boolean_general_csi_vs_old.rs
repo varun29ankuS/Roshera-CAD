@@ -266,6 +266,16 @@ fn touch_cases() -> Vec<Case> {
             (-0.5 * L, "-0.5L"),
         ] {
             for (name, kind, curve, s, contact) in contact_cases(pose, off) {
+                let want = if off > 1.5 * L {
+                    Vec::new()
+                } else if off < 0.0 && kind != "nurbs" {
+                    // What dips past the surface crosses it twice, however
+                    // little it dips. (A freeform curve is no truer than the
+                    // tolerance: its dip within it is one touch.)
+                    either_side(curve.as_ref(), &s, contact).to_vec()
+                } else {
+                    vec![contact]
+                };
                 out.push(Case {
                     curve_kind: kind.to_string(),
                     surface_kind: s.kind().to_string(),
@@ -273,11 +283,7 @@ fn touch_cases() -> Vec<Case> {
                     pose: pi,
                     curve,
                     s,
-                    want: if off > 1.5 * L {
-                        Vec::new()
-                    } else {
-                        vec![contact]
-                    },
+                    want,
                     want_in: false,
                 });
             }
@@ -326,6 +332,46 @@ fn touch_cases() -> Vec<Case> {
         }
     }
     out
+}
+
+/// Where `c` crosses `s` on either side of `contact`, which it passes a hair
+/// beyond the surface.
+fn either_side(c: &dyn Curve, s: &S, contact: Point3) -> [Point3; 2] {
+    let r = c.parameter_range();
+    let (t0, t1) = (r.start, r.end);
+    let far = |t: f64| at(c, t).distance(&contact);
+    let step = (t1 - t0) / 4000.0;
+    let near = (0..=4000)
+        .map(|k| t0 + step * k as f64)
+        .min_by(|a, b| far(*a).total_cmp(&far(*b)))
+        .expect("a sample");
+    let (mut lo, mut hi) = (near - step, near + step);
+    for _ in 0..100 {
+        let third = (hi - lo) / 3.0;
+        if far(lo + third) <= far(hi - third) {
+            hi -= third;
+        } else {
+            lo += third;
+        }
+    }
+    let middle = 0.5 * (lo + hi);
+    let beyond = s.sd(at(c, middle)) < 0.0;
+    [-1.0, 1.0].map(|way| {
+        let (mut inner, mut outer) = (0.0, 1e-6 * (t1 - t0));
+        while (s.sd(at(c, middle + way * outer)) < 0.0) == beyond {
+            inner = outer;
+            outer *= 2.0;
+        }
+        for _ in 0..80 {
+            let m = 0.5 * (inner + outer);
+            if (s.sd(at(c, middle + way * m)) < 0.0) == beyond {
+                inner = m;
+            } else {
+                outer = m;
+            }
+        }
+        at(c, middle + way * 0.5 * (inner + outer))
+    })
 }
 
 fn contact_cases(

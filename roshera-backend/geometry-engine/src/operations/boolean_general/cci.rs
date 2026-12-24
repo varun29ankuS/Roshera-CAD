@@ -340,13 +340,25 @@ fn line_line(
     }
 }
 
+/// Whether two curves of one plane that stand `gap` apart at their nearest,
+/// or reach `gap` past each other, touch there: exactly, as their surfaces are
+/// asked (a plane and a cylinder that reach a hair past each other meet in two
+/// lines). A line 5e-8 mm inside a circle of 5 mm crosses it at two points
+/// 1.4e-3 mm apart; read as one touch between them, the faces on the line and
+/// on the circle were cut at different points, and the result did not close.
+fn grazes(gap: f64, at: Point3) -> bool {
+    let exact = super::swept::EXACT;
+    tol::within(gap.abs(), exact, at)
+}
+
 /// A line against a circle or ellipse in the conic's affine coordinates,
-/// where the conic is the unit circle and the line is still a line.
+/// where the conic is the unit circle and the line is still a line;
+/// `from_conic` is a point's distance from the conic.
 fn line_conic(
     line: &EdgeCurve,
     rl: (f64, f64),
     g: &Trig,
-    on_conic: &dyn Fn(Point3) -> bool,
+    from_conic: &dyn Fn(Point3) -> f64,
 ) -> Vec<Point3> {
     let Some((o, u, len)) = line_parts(line) else {
         return Vec::new();
@@ -354,6 +366,7 @@ fn line_conic(
     let Some(n) = g.normal() else {
         return Vec::new();
     };
+    let on_conic = |p: Point3| from_conic(p) <= tol::LINEAR;
     let in_plane = u.dot(&n).abs() <= tol::ANGULAR && (o - g.c).dot(&n).abs() <= tol::LINEAR;
     if !in_plane {
         let Ok(plane) = AnalyticSurface::plane(g.c, n) else {
@@ -387,7 +400,7 @@ fn line_conic(
     let t_near = -(ox * dx + oy * dy) / a;
     let disc = 1.0 - ((ox + dx * t_near).powi(2) + (oy + dy * t_near).powi(2));
     let near = o + u * t_near;
-    let ts = if on_conic(near) {
+    let ts = if grazes(from_conic(near), near) {
         vec![t_near]
     } else if disc > 0.0 {
         let h = (disc / a).sqrt();
@@ -417,16 +430,17 @@ fn circle_circle(a: &Trig, ra: f64, b: &Trig, rb: f64, n: Vector3) -> Option<Vec
             Some(Vec::new())
         };
     }
-    if d > ra + rb + tol::LINEAR || d < (ra - rb).abs() - tol::LINEAR {
-        return Some(Vec::new());
-    }
     let ex = (eu * lx + ev * ly) * (1.0 / d);
     let ey = n.cross(&ex);
     let x = (d * d + ra * ra - rb * rb) / (2.0 * d);
-    let touching =
-        (d - (ra + rb)).abs() <= tol::LINEAR || (d - (ra - rb).abs()).abs() <= tol::LINEAR;
-    Some(if touching {
-        vec![a.c + ex * x.clamp(-ra, ra)]
+    let near = a.c + ex * x.clamp(-ra, ra);
+    // How far the circles stand clear of each other, side by side or one in
+    // the other; negative where they reach past each other.
+    let (beside, inside) = (d - (ra + rb), (ra - rb).abs() - d);
+    Some(if grazes(beside, near) || grazes(inside, near) {
+        vec![near]
+    } else if beside > 0.0 || inside > 0.0 {
+        Vec::new()
     } else {
         let y = (ra * ra - x * x).max(0.0).sqrt();
         vec![a.c + ex * x + ey * y, a.c + ex * x - ey * y]
@@ -603,8 +617,8 @@ pub fn curve_curve(
         (Form::Line { .. }, Form::Line { .. }) => {
             line_line(&e1, r1, &e2, r2, &mut out).unwrap_or_default()
         }
-        (Form::Line { .. }, Form::Trig(g)) => line_conic(&e1, r1, g, &on2),
-        (Form::Trig(g), Form::Line { .. }) => line_conic(&e2, r2, g, &on1),
+        (Form::Line { .. }, Form::Trig(g)) => line_conic(&e1, r1, g, &|p| i2.distance(p).0),
+        (Form::Trig(g), Form::Line { .. }) => line_conic(&e2, r2, g, &|p| i1.distance(p).0),
         _ => {
             let circles = match (&e1.form, &e2.form) {
                 (Form::Trig(a), Form::Trig(b)) => {

@@ -13,13 +13,14 @@
 
 use super::arrange::{direction_angle, Geometry, Half};
 use super::chart::Chart;
-use super::edge_curve::{EdgeCurve, Form};
+use super::edge_curve::{EdgeCurve, Form, Trig};
 use super::error::GeneralBooleanError;
 use super::surface::unit;
 use super::swept::SweptBranch;
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::{Curve, NurbsCurve};
+use crate::tessellation::edge_cache::plane_axis;
 use std::sync::Arc;
 
 /// The curve a piece lies on, in the closed form it is written back as.
@@ -196,6 +197,41 @@ pub(crate) struct PieceShape {
 /// Points sampled along a curved piece.
 pub(crate) const SAMPLES: usize = 64;
 
+/// The parameters an arc of a circle over `t0..t1` is sampled at: its ends,
+/// and between them the angles its plane gives every circle in it
+/// ([`plane_axis`]), a fixed share of a turn apart (a power of two's, halved
+/// until eight fall on a short arc). Two arcs a hair apart are drawn with
+/// their chords along each other then, one the other moved by the gap, and
+/// the crescent between them has its own side; each drawn from its own ends,
+/// their chords stood off the arcs by a hundred times the gap, and the
+/// crescent was read as a hole. `None` for an ellipse.
+fn matched_stations(g: &Trig, t0: f64, t1: f64) -> Option<Vec<f64>> {
+    const TURN: f64 = 2.0 * SAMPLES as f64;
+    const FEWEST: f64 = 8.0;
+    /// A station this share of a step from an end is the end.
+    const AT_END: f64 = 1e-6;
+    g.circle_radius()?;
+    let axis = plane_axis(g.normal()?)?;
+    let first = axis.dot(&g.v).atan2(axis.dot(&g.u));
+    let (a, b) = (g.angle(t0), g.angle(t1));
+    let (lo, hi) = (a.min(b), a.max(b));
+    let round = std::f64::consts::TAU;
+    let halved = (FEWEST * round / (TURN * (hi - lo))).log2().ceil().max(0.0);
+    let step = round / (TURN * halved.exp2());
+    if !(step > 0.0 && step.is_finite()) {
+        return None;
+    }
+    let (from, to) = ((lo - first) / step, (hi - first) / step);
+    let mut ts = vec![t0];
+    let ks = (from + AT_END).ceil() as i64..=(to - AT_END).floor() as i64;
+    ts.extend(ks.map(|k| g.param(first + k as f64 * step)));
+    if b < a {
+        ts[1..].reverse();
+    }
+    ts.push(t1);
+    Some(ts)
+}
+
 impl PieceShape {
     /// The straight piece from `a` to `b`.
     pub(crate) fn line(a: Point3, b: Point3) -> PieceShape {
@@ -349,9 +385,16 @@ impl PieceShape {
                 ))
             }
         };
-        let samples: Vec<Point3> = (0..=SAMPLES)
-            .map(|k| at(t0 + (t1 - t0) * k as f64 / SAMPLES as f64))
-            .collect();
+        let stations = match &e.form {
+            Form::Trig(g) => matched_stations(g, t0, t1),
+            _ => None,
+        };
+        let samples: Vec<Point3> = match stations {
+            Some(ts) => ts.into_iter().map(at).collect(),
+            None => (0..=SAMPLES)
+                .map(|k| at(t0 + (t1 - t0) * k as f64 / SAMPLES as f64))
+                .collect(),
+        };
         if samples.iter().any(|p| !p.is_finite()) {
             return Err(GeneralBooleanError::Arrangement(
                 "a piece does not evaluate",

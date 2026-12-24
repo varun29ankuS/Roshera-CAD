@@ -83,6 +83,7 @@ use crate::primitives::provenance::{BettiNumbers, TopologyCertificate, TopologyC
 use crate::primitives::shell::ShellId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
+use crate::queries::point::{side_of_shell, BoundaryIndex};
 use crate::tessellation::mesh::TriangleMesh;
 
 /// Points of each surface tested for containment in each other surface.
@@ -97,6 +98,11 @@ const NESTING_CANDIDATES: usize = 16;
 /// How near a mesh surface a point is ON it, for the winding number about
 /// that surface: the distance the certification mesh welds vertices at.
 const ON_SURFACE: f64 = crate::primitives::topology_builder::CERTIFICATE_MESH_WELD_EPS;
+
+/// How far two surfaces of the certification mesh may cross each other where
+/// the surfaces they follow do not: each stands off its own by up to the
+/// mesh's chord.
+const MESH_REACH: f64 = 2.0 * crate::primitives::topology_builder::CERTIFICATE_MESH_CHORD;
 
 /// The squared distance from `p` to the triangle `a b c` (closest point by
 /// the triangle's Voronoi regions: Ericson, Real-Time Collision Detection,
@@ -168,17 +174,20 @@ fn genus_of_characteristic(chi: i64) -> Option<usize> {
 /// `encloses(i, j)` says whether surface `i` encloses surface `j`.
 fn nesting_depths(
     n: usize,
-    mut encloses: impl FnMut(usize, usize) -> Result<bool, String>,
+    encloses: impl Fn(usize, usize) -> Result<bool, String> + Sync,
 ) -> Result<Vec<usize>, String> {
-    let mut depths = vec![0usize; n];
-    for (j, depth) in depths.iter_mut().enumerate() {
+    use rayon::prelude::*;
+    let depth_of = |j: usize| -> Result<usize, String> {
+        let mut depth = 0;
         for i in (0..n).filter(|&i| i != j) {
-            if encloses(i, j)? {
-                *depth += 1;
-            }
+            depth += usize::from(encloses(i, j)?);
         }
-    }
-    Ok(depths)
+        Ok(depth)
+    };
+    // Gathered in order first, so that the refusal named does not depend on
+    // which surface was read soonest.
+    let depths: Vec<Result<usize, String>> = (0..n).into_par_iter().map(depth_of).collect();
+    depths.into_iter().collect()
 }
 
 /// The verdict of several containment readings of one surface's sample
@@ -301,6 +310,22 @@ fn brep_shell_edge_points(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
     out
 }
 
+/// A point well inside each face of a shell: where every edge of a shell
+/// lies on another shell, the nesting is read from these.
+fn brep_shell_face_points(model: &BRepModel, shell: ShellId) -> Vec<Point3> {
+    let Some(sh) = model.shells.get(shell) else {
+        return Vec::new();
+    };
+    sh.faces
+        .iter()
+        .filter_map(|&face| {
+            let domain =
+                crate::operations::boolean_general::face_domain::face_domain(model, face).ok()?;
+            Some(domain.surface.eval(domain.interior_point()?))
+        })
+        .collect()
+}
+
 /// Points spanning where a shell lies: its vertices, a few points along each
 /// of its edges, and a parameter grid over each face that has no edges. Only
 /// used to place a point certainly outside every shell.
@@ -405,13 +430,15 @@ pub(crate) fn brep_betti(model: &BRepModel, solid_id: SolidId) -> Result<BettiNu
         .collect();
     let far = far_point(&extent).ok_or_else(|| "B-Rep shells have no points".to_string())?;
     // Which side of each shell the far point is on: its outside.
+    let indices: Vec<BoundaryIndex<'_>> = shells
+        .iter()
+        .map(|&s| BoundaryIndex::over_shells(model, &[s]))
+        .collect();
     let mut outside = Vec::with_capacity(shells.len());
-    for &shell in &shells {
-        outside.push(
-            crate::queries::point::side_of_shell(model, shell, far, tol).ok_or_else(|| {
-                format!("B-Rep shell {shell}: the side of a far point could not be classified")
-            })?,
-        );
+    for (&shell, index) in shells.iter().zip(&indices) {
+        outside.push(side_of_shell(shell, index, far, tol).ok_or_else(|| {
+            format!("B-Rep shell {shell}: the side of a far point could not be classified")
+        })?);
     }
     let samples: Vec<Vec<Point3>> = shells
         .iter()
@@ -421,7 +448,7 @@ pub(crate) fn brep_betti(model: &BRepModel, solid_id: SolidId) -> Result<BettiNu
         let read = |points: &[Point3]| -> Vec<bool> {
             points
                 .iter()
-                .filter_map(|&p| crate::queries::point::side_of_shell(model, shells[i], p, tol))
+                .filter_map(|&p| side_of_shell(shells[i], &indices[i], p, tol))
                 .map(|side| side != outside[i])
                 .collect()
         };
@@ -431,6 +458,11 @@ pub(crate) fn brep_betti(model: &BRepModel, solid_id: SolidId) -> Result<BettiNu
         // along), none reads; points along its edges, off the contact, do.
         if readings.is_empty() {
             readings = read(&brep_shell_edge_points(model, shells[j]));
+        }
+        // A shell whose one edge is the contact (a cone's tip standing on
+        // the rim of the hole that cut it off) is read inside its faces.
+        if readings.is_empty() {
+            readings = read(&brep_shell_face_points(model, shells[j]));
         }
         agreed(&readings, || {
             format!(
@@ -535,24 +567,37 @@ pub(crate) fn mesh_betti(
             .collect()
     };
     // A surface's samples about every other surface: candidates in turn
-    // until each other surface has NESTING_SAMPLES of them off it. Where two
-    // bodies touch (at a point, along a line), candidates lie ON the other
+    // until each other surface has NESTING_SAMPLES of them clear of it. Where
+    // two bodies touch (at a point, along a line), candidates lie ON the other
     // surface, where the winding number is no reading at all (one half, or
     // nought or one by the sign of a rounded zero); those are passed over,
     // as the B-Rep count passes over a point `side_of_shell` cannot place.
+    // Those within what the meshes stand off their surfaces are read only
+    // where no candidate is clear: a facet of the ball round a smaller one
+    // that touches it from inside cuts the smaller one off near the contact.
     let readings_of = |j: usize| -> Vec<Vec<f64>> {
-        let mut out: Vec<Vec<f64>> = vec![Vec::new(); n];
+        let mut clear: Vec<Vec<f64>> = vec![Vec::new(); n];
+        let mut close: Vec<Vec<f64>> = vec![Vec::new(); n];
         for p in &candidates[j] {
-            if (0..n).all(|i| i == j || out[i].len() >= NESTING_SAMPLES) {
+            if (0..n).all(|i| i == j || clear[i].len() >= NESTING_SAMPLES) {
                 break;
             }
             for (i, (w, d)) in reading_about_each(p).into_iter().enumerate() {
-                if i != j && out[i].len() < NESTING_SAMPLES && d > ON_SURFACE {
+                if i == j || d <= ON_SURFACE {
+                    continue;
+                }
+                let reads_clear = d > MESH_REACH;
+                let out = if reads_clear { &mut clear } else { &mut close };
+                if out[i].len() < NESTING_SAMPLES {
                     out[i].push(w);
                 }
             }
         }
-        out
+        clear
+            .into_iter()
+            .zip(close)
+            .map(|(clear, close)| if clear.is_empty() { close } else { clear })
+            .collect()
     };
     let windings: Vec<Vec<Vec<f64>>> = {
         use rayon::prelude::*;
@@ -632,6 +677,12 @@ pub(crate) fn compare(
 /// The topology certificate of `solid_id` against its certification mesh:
 /// `mesh` is `(manifold_report_mesh(m), m)`, or `None` when the solid does
 /// not tessellate.
+///
+/// Where the two counts differ the mesh is counted again at a finer weld: a
+/// lens a micrometre thick, which two rods that overlap by that much share,
+/// has its two sides welded to each other near its rim, and reads as pierced
+/// there. A finer weld only joins less, so a mesh that still bounds a solid
+/// at it is read more truly.
 pub fn topology_certificate(
     model: &BRepModel,
     solid_id: SolidId,
@@ -641,7 +692,18 @@ pub fn topology_certificate(
         Some((report, m)) => mesh_betti(report, m),
         None => Err(MeshBettiError::Absent),
     };
-    compare(brep_betti(model, solid_id), mesh_count)
+    let brep_count = brep_betti(model, solid_id);
+    let certificate = compare(brep_count.clone(), mesh_count);
+    if certificate.consistent == TopologyConsistency::Inconsistent {
+        let finer = mesh.and_then(|(_, m)| {
+            let report = crate::harness::watertight::finer_report(model, solid_id, m, ON_SURFACE)?;
+            Some(compare(brep_count, mesh_betti(&report, m)))
+        });
+        if let Some(agreed) = finer.filter(|c| c.consistent == TopologyConsistency::Consistent) {
+            return agreed;
+        }
+    }
+    certificate
 }
 
 #[cfg(test)]
@@ -738,7 +800,7 @@ mod tests {
             &mesh,
             ON_SURFACE,
             Some(&body),
-            &[],
+            &Default::default(),
         )
         .ok_or(MeshBettiError::Absent)?;
         mesh_betti(&report, &mesh)

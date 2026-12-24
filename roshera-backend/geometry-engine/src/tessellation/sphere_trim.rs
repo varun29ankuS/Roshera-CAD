@@ -133,6 +133,47 @@ pub(crate) fn meets_its_rims(part: &TriangleMesh, rims: &Rims) -> bool {
     open == bounds.len()
 }
 
+/// Whether every facet of `part`, the mesh of `face` on `sphere`, is seen
+/// from the side the face looks to. A mesh can end on its rims and still be
+/// folded over itself, or cover the rest of the ball: then facets look the
+/// other way. A facet whose plane passes near the centre is seen edge on and
+/// says nothing, nor does one thinner than the tolerance.
+pub(crate) fn faces_its_way(part: &TriangleMesh, face: &Face, sphere: &Sphere) -> bool {
+    let (o, r, out) = (sphere.center, sphere.radius, face.orientation.sign());
+    part.triangles.iter().all(|t| {
+        let [a, b, c] = t.map(|i| part.vertices[i as usize].position);
+        let normal = (b - a).cross(&(c - a));
+        let (twice, longest) = (
+            normal.magnitude(),
+            a.distance(&b).max(b.distance(&c)).max(c.distance(&a)),
+        );
+        twice <= longest * crate::operations::boolean_general::tol::LINEAR
+            || normal.dot(&(a - o)) * out > -0.5 * r * twice
+    })
+}
+
+/// Whether `part`, a mesh on `sphere`, holds the point `inside`, seen from
+/// the centre. A mesh that ends on a face's rims and faces its way covers
+/// the face or the rest of the ball, and a point inside the face says which.
+pub(crate) fn holds(part: &TriangleMesh, sphere: &Sphere, inside: Point3) -> bool {
+    let o = sphere.center;
+    let d = inside - o;
+    part.triangles.iter().any(|t| {
+        let [a, b, c] = t.map(|i| part.vertices[i as usize].position - o);
+        // `d` within the cone over the facet: on one side of its three
+        // walls, whichever way the facet is walked. A wall `d` lies on, to
+        // rounding, does not shut it out.
+        let walls = [
+            a.cross(&b).dot(&d),
+            b.cross(&c).dot(&d),
+            c.cross(&a).dot(&d),
+        ];
+        let slack = 1e-12 * sphere.radius * sphere.radius * d.magnitude();
+        (a + b + c).dot(&d) > 0.0
+            && (walls.iter().all(|w| *w >= -slack) || walls.iter().all(|w| *w <= slack))
+    })
+}
+
 /// The stereographic projection of the unit sphere from `pole`.
 struct Projection {
     pole: Vector3,
@@ -250,11 +291,11 @@ pub(crate) fn mesh_from_rims(
             encloses(&outline, &rims.segments, chart.map(&inside)).then_some((chart, outline))
         })?;
     // Interior points, clear of the outline by half their spacing.
-    let count = ((4.0 * std::f64::consts::PI) / (step * step * 0.75_f64.sqrt())).ceil();
+    let count = interior_points(step);
     let clear2 = 0.25 * step * step;
     let mut points = outline.clone();
     let mut free: Vec<Vector3> = Vec::new();
-    for d in spread((count as usize).min(MAX_INTERIOR)) {
+    for d in spread(count.min(MAX_INTERIOR)) {
         if dirs.iter().any(|q| (*q - d).magnitude_squared() < clear2) {
             continue;
         }
@@ -302,6 +343,17 @@ pub(crate) fn mesh_from_rims(
         }
     }
     meets_its_rims(&mesh, rims).then_some(mesh)
+}
+
+/// How many points `step` radians apart cover a whole sphere.
+fn interior_points(step: f64) -> usize {
+    ((4.0 * std::f64::consts::PI) / (step * step * 0.75_f64.sqrt())).ceil() as usize
+}
+
+/// Whether [`mesh_from_rims`] can put its points `step` radians apart: past
+/// [`MAX_INTERIOR`] of them its mesh is coarser than that.
+pub(crate) fn as_fine_as(step: f64) -> bool {
+    interior_points(step) <= MAX_INTERIOR
 }
 
 /// The most interior points a face is given.
@@ -420,6 +472,34 @@ mod tests {
             ("short", short),
         ] {
             assert!(!meets_its_rims(&mesh, &rims), "{what}");
+        }
+    }
+
+    /// A mesh that ends on its edges and is folded, or covers the ball
+    /// turned about, meets its rims all the same: which way its facets look
+    /// is what tells it.
+    #[test]
+    fn a_folded_mesh_that_ends_on_its_edges_is_caught() {
+        let (m, face) = holed_ball();
+        let face = m.faces.get(face).unwrap();
+        let params = TessellationParams::default();
+        let cache = EdgeSampleCache::new(&params);
+        let sphere = Sphere::new(Point3::ORIGIN, 5.0).unwrap();
+        let rims = rims(face, &m, &cache).unwrap();
+        let good = mesh_from_rims(face, &sphere, &m, &rims, 0.06).unwrap();
+        assert!(faces_its_way(&good, face, &sphere));
+        let mut turned = good.clone();
+        for t in &mut turned.triangles {
+            t.swap(0, 1);
+        }
+        let mut folded = good.clone();
+        let (from, to) = (rims.points.len(), rims.points.len() + 1);
+        let over = folded.vertices[to].position;
+        let turn = crate::math::Matrix4::rotation_axis(Point3::ORIGIN, Vector3::X, 0.3).unwrap();
+        folded.vertices[from].position = turn.transform_point(&over);
+        for (what, mesh) in [("turned", turned), ("folded", folded)] {
+            assert!(meets_its_rims(&mesh, &rims), "{what}: ends on its edges");
+            assert!(!faces_its_way(&mesh, face, &sphere), "{what}");
         }
     }
 }

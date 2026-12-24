@@ -2153,7 +2153,9 @@ fn build_analytic_bands(
             let cos_t = ref_dir.dot(&rhat).clamp(-1.0, 1.0);
             let sin_t = axis.dot(&ref_dir.cross(&rhat));
             let theta = sin_t.atan2(cos_t);
-            let rot = Matrix4::from_axis_angle(&axis, -theta)?;
+            // About the axis line, which need not pass through the origin.
+            let about = axis_origin;
+            let rot = Matrix4::rotation_axis(about, axis, -theta)?;
 
             let base_curve = model.curves.get(curve_id).ok_or_else(|| {
                 OperationError::InvalidGeometry("revolve: curved profile curve".into())
@@ -2182,6 +2184,7 @@ fn build_analytic_bands(
             // the outward check below are IDENTICAL for all three classes.
             let band_surface =
                 classify_curved_band(seam_curve.as_ref(), axis_origin, axis, ref_dir);
+            let on_sphere = matches!(band_surface, CurvedBandSurface::Sphere(_));
             let surf_box: Box<dyn crate::primitives::surface::Surface> = match band_surface {
                 CurvedBandSurface::Torus(t) => Box::new(t),
                 CurvedBandSurface::Sphere(sp) => Box::new(sp),
@@ -2263,6 +2266,16 @@ fn build_analytic_bands(
             let mut f = Face::new(0, surf_id, lp_id, orient);
             f.outer_loop = lp_id;
             let face_id = model.faces.add(f);
+            // A cap of a sphere is bounded by its rim alone, and so is the
+            // rest of the ball: the pole it closes at says which it is.
+            let pole = match (apex_s, apex_en) {
+                (true, false) => Some(c0),
+                (false, true) => Some(c1),
+                _ => None,
+            };
+            if let Some(pole) = pole.filter(|_| on_sphere) {
+                model.cap_apex_hint.insert(face_id, pole);
+            }
             // Measure the minted face's parametric domain from its own boundary
             // loop - see `measure_and_set_face_uv_bounds`.
             crate::tessellation::surface::measure_and_set_face_uv_bounds(model, face_id);

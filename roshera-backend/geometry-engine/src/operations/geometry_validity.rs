@@ -19,6 +19,7 @@
 //! cross without the surface itself self-overlapping, which would false-positive.
 
 use crate::math::{Point3, Vector3};
+use crate::operations::boolean_general::cci::curve_curve;
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
@@ -323,7 +324,20 @@ pub fn planar_face_outline_closed(
         })
         .collect();
 
-    let crossings = polygon_crossings(&p2d, MAX_CROSSINGS_EXAMINED);
+    // Whether two edges' chords alone cross is read once from their curves,
+    // however many of their chords do: two arcs a hundredth of a micrometre
+    // apart cross in their chords from end to end.
+    let mut chords_only = std::collections::HashMap::new();
+    let mut counts = |i: usize, j: usize| {
+        let (a, b): (&OutlinePoint, &OutlinePoint) = (&pts[i], &pts[j]);
+        if !own_ends || a.is_end || b.is_end {
+            return true;
+        }
+        !*chords_only
+            .entry((a.edge.min(b.edge), a.edge.max(b.edge)))
+            .or_insert_with(|| only_the_chords_cross(model, lp, a, b))
+    };
+    let crossings = polygon_crossings(&p2d, MAX_CROSSINGS_EXAMINED, &mut counts);
     if crossings.len() >= MAX_CROSSINGS_EXAMINED {
         finding.self_overlaps = true;
         return finding;
@@ -346,6 +360,44 @@ pub fn planar_face_outline_closed(
         finding.at_tolerant_vertices.clear();
     }
     finding
+}
+
+/// Whether the edges two crossing outline segments lie on meet nowhere but at
+/// a vertex they share, so that only their chords cross: in the tip of a
+/// crescent half a micrometre wide two arcs run nearer each other than their
+/// chords stand off them. Read from the curves, lines and conics only, whose
+/// meetings are found in closed form; any other pair, and an edge with
+/// itself, is left to its chords.
+fn only_the_chords_cross(
+    model: &BRepModel,
+    lp: &crate::primitives::r#loop::Loop,
+    a: &OutlinePoint,
+    b: &OutlinePoint,
+) -> bool {
+    if a.is_end || b.is_end || a.edge == b.edge {
+        return false;
+    }
+    let read = |i: usize| {
+        let edge = model.edges.get(*lp.edges.get(i)?)?;
+        let curve = model.curves.get(edge.curve_id)?;
+        let closed_form = matches!(curve.type_name(), "Line" | "Arc" | "Circle" | "Ellipse");
+        let (s, t) = (edge.param_range.start, edge.param_range.end);
+        closed_form.then_some((edge, curve, (s.min(t), s.max(t))))
+    };
+    let (Some((ea, ca, ra)), Some((eb, cb, rb))) = (read(a.edge), read(b.edge)) else {
+        return false;
+    };
+    let Ok(meet) = curve_curve(ca, ra, cb, rb) else {
+        return false;
+    };
+    let shared: Vec<_> = [ea.start_vertex, ea.end_vertex]
+        .into_iter()
+        .filter(|v| [eb.start_vertex, eb.end_vertex].contains(v))
+        .filter_map(|v| model.vertices.get(v))
+        .collect();
+    let near = model.tolerance().distance();
+    let at_a_vertex = |p: Point3| shared.iter().any(|v| v.point().distance(&p) <= near);
+    meet.overlaps.is_empty() && meet.hits.iter().all(|h| at_a_vertex(h.point))
 }
 
 /// If outline segments `a` and `b` (each named by its first point) belong
@@ -550,27 +602,32 @@ fn segments_properly_cross(p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), p4: (
 /// non-adjacent edges that properly cross?
 #[cfg(test)]
 fn polygon_has_crossing(p2d: &[(f64, f64)]) -> bool {
-    !polygon_crossings(p2d, 1).is_empty()
+    !polygon_crossings(p2d, 1, &mut |_, _| true).is_empty()
 }
 
 /// The pairs of non-adjacent edges of the closed polygon `p2d` (implicitly
 /// closed last→first) that properly cross, each edge named by its first
 /// point's index, in order of `(i, j)`; at most `most` of them. Where there
 /// are `most` or more, which `most` come back is not defined.
+/// Only pairs `counts` says yes to are counted.
 ///
 /// Two segments that properly cross have boxes that meet, so only pairs
 /// whose boxes share a cell of a grid are tested. A curved edge of a part
 /// metres across is followed to 1e-5 mm in up to 2^18 segments, and every
 /// pair of those was tested: 3.4e10 tests for one cap of a 37 m cylinder,
 /// which stalled every validation of it.
-fn polygon_crossings(p2d: &[(f64, f64)], most: usize) -> Vec<(usize, usize)> {
+fn polygon_crossings(
+    p2d: &[(f64, f64)],
+    most: usize,
+    counts: &mut dyn FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
     let m = p2d.len();
     let adjacent = |i: usize, j: usize| j == i + 1 || (i == 0 && j == m - 1);
     let seg = |i: usize| (p2d[i], p2d[(i + 1) % m]);
     let mut found = Vec::new();
     // Few segments: every pair.
     const FEW: usize = 256;
-    let brute = |found: &mut Vec<(usize, usize)>| {
+    let mut brute = |found: &mut Vec<(usize, usize)>| {
         for i in 0..m {
             let (a1, a2) = seg(i);
             for j in (i + 1)..m {
@@ -579,7 +636,7 @@ fn polygon_crossings(p2d: &[(f64, f64)], most: usize) -> Vec<(usize, usize)> {
                     continue;
                 }
                 let (b1, b2) = seg(j);
-                if segments_properly_cross(a1, a2, b1, b2) {
+                if segments_properly_cross(a1, a2, b1, b2) && counts(i, j) {
                     found.push((i, j));
                     if found.len() >= most {
                         return;
@@ -636,13 +693,13 @@ fn polygon_crossings(p2d: &[(f64, f64)], most: usize) -> Vec<(usize, usize)> {
             }
         }
     }
-    let test = |i: usize, j: usize, found: &mut Vec<(usize, usize)>| {
+    let mut test = |i: usize, j: usize, found: &mut Vec<(usize, usize)>| {
         let (i, j) = (i.min(j), i.max(j));
         if i == j || adjacent(i, j) {
             return;
         }
         let ((a1, a2), (b1, b2)) = (seg(i), seg(j));
-        if segments_properly_cross(a1, a2, b1, b2) {
+        if segments_properly_cross(a1, a2, b1, b2) && counts(i, j) {
             found.push((i, j));
         }
     };
@@ -733,13 +790,19 @@ mod tests {
                 (37253.3 * t.cos(), 37253.3 * t.sin())
             })
             .collect();
-        assert_eq!(polygon_crossings(&circle, usize::MAX), every_pair(&circle));
-        assert!(polygon_crossings(&circle, 64).is_empty());
+        assert_eq!(
+            polygon_crossings(&circle, usize::MAX, &mut |_, _| true),
+            every_pair(&circle)
+        );
+        assert!(polygon_crossings(&circle, 64, &mut |_, _| true).is_empty());
         let mut cut = circle.clone();
         cut.truncate(2000);
         cut.push((0.0, 40000.0));
         cut.push((-30000.0, -40000.0));
-        assert_eq!(polygon_crossings(&cut, usize::MAX), every_pair(&cut));
+        assert_eq!(
+            polygon_crossings(&cut, usize::MAX, &mut |_, _| true),
+            every_pair(&cut)
+        );
         let wound: Vec<(f64, f64)> = (0..900)
             .map(|k| {
                 let t = 3.0 * TAU * k as f64 / 900.0;
@@ -753,7 +816,7 @@ mod tests {
             "{} crossings",
             want.len()
         );
-        assert_eq!(polygon_crossings(&wound, 64), want);
+        assert_eq!(polygon_crossings(&wound, 64, &mut |_, _| true), want);
     }
 
     #[test]

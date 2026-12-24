@@ -350,7 +350,11 @@ impl Chart {
     /// The chart, mirrored where needed so that a small loop traced
     /// counter-clockwise in it runs counter-clockwise about `outward` at
     /// the surface point `p`; `step` is a length small beside the surface's
-    /// curvature and large beside rounding.
+    /// radius and large beside rounding. The chart's rates are taken across
+    /// `p`, not from it: ahead of `p` the image of a circle bends by the
+    /// chart's radius times the angle squared, and on a needle thousands of
+    /// times as long as it is thick that was more than the step along it, so
+    /// the needle's wall was read inside out.
     pub(crate) fn oriented(self, p: Point3, outward: Vector3, step: f64) -> Chart {
         let Some(n) = unit(outward) else {
             return self;
@@ -359,9 +363,8 @@ impl Chart {
             return self;
         };
         let t2 = n.cross(&t1);
-        let q0 = self.map(p);
-        let a = self.map(p + t1 * step) - q0;
-        let b = self.map(p + t2 * step) - q0;
+        let rate = |t: Vector3| self.map(p + t * step) - self.map(p - t * step);
+        let (a, b) = (rate(t1), rate(t2));
         if a.perp_dot(&b) < 0.0 {
             self.mirrored()
         } else {

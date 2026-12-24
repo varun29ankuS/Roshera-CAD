@@ -1914,6 +1914,34 @@ fn dispatch_generic(
             Ok(())
         }
 
+        "boolean_union_all" | "boolean_difference_all" => {
+            use geometry_engine::operations::boolean_general::{difference_all, union_all};
+            // Many solids in one call, by the boolean that recorded it; a
+            // difference names its target apart from the solids it cuts away.
+            let solids = inner
+                .get("solids")
+                .and_then(|v| v.as_array())
+                .and_then(|ids| ids.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
+                .ok_or_else(|| ReplayError::InvalidParameters {
+                    kind: kind.to_string(),
+                    reason: "missing or non-integer field `solids`".to_string(),
+                })?;
+            let solids: Vec<SolidId> = solids
+                .into_iter()
+                .map(|s| remap_id(s, id_remap) as SolidId)
+                .collect();
+            let new_solid = if kind == "boolean_union_all" {
+                union_all(model, &solids, BooleanOptions::default())
+            } else {
+                let target = num_field(inner, "target", kind)? as u64;
+                let target = remap_id(target, id_remap) as SolidId;
+                difference_all(model, target, &solids, BooleanOptions::default())
+            }
+            .map_err(|e| kernel_err(kind, &e))?;
+            stamp_outputs(new_solid as u64, &recorded_outputs, id_remap);
+            Ok(())
+        }
+
         "fillet_edges" => {
             // Recorded as inputs[0] = solid_id, inputs[1..] = edge ids
             // (see fillet.rs:187-188).
@@ -3415,11 +3443,17 @@ const RAW_FACE_EDGE_ARMS: &[&str] = &[
 /// [`rederive_part_drawing`]) read a recorded SOLID id. The structural drift
 /// gate checks every `num_field(inner, "<key>", kind)? as u64` read in an arm
 /// that casts `as SolidId` against this list (plus `face_id`, a face).
-const SOLID_PARAM_KEYS: &[&str] = &["solid_a", "solid_b", "solid_id", "source_solid_id"];
+const SOLID_PARAM_KEYS: &[&str] = &[
+    "solid_a",
+    "solid_b",
+    "solid_id",
+    "source_solid_id",
+    "target",
+];
 
 /// The recorded solid ids an event's replay takes as INPUT: every
-/// [`SOLID_PARAM_KEYS`] value in its `params`, and every `solid:<id>` in its
-/// recorded `inputs`. Replay resolves each through `id_remap`, which holds
+/// [`SOLID_PARAM_KEYS`] value in its `params`, every id in its `solids` (a
+/// boolean of many), and every `solid:<id>` in its recorded `inputs`. Replay resolves each through `id_remap`, which holds
 /// only solids some EARLIER replayed event produced; any other id takes the
 /// raw fallback and binds whatever solid now carries that number. A caller
 /// replaying a history uses this with [`recorded_solid_outputs`] to refuse an
@@ -3434,6 +3468,9 @@ pub fn recorded_solid_inputs(event: &TimelineEvent) -> Vec<u64> {
         .filter_map(|key| inner.get(*key).and_then(|v| v.as_f64()))
         .map(|id| id as u64)
         .collect();
+    if let Some(solids) = inner.get("solids").and_then(|v| v.as_array()) {
+        ids.extend(solids.iter().filter_map(Value::as_u64));
+    }
     if let Some(inputs) = parameters.get("inputs").and_then(|v| v.as_array()) {
         ids.extend(inputs.iter().filter_map(|v| parse_entity_ref(v, "solid")));
     }
@@ -5650,6 +5687,15 @@ mod tests {
         );
         assert_eq!(recorded_solid_inputs(&clone), vec![4]);
         assert_eq!(recorded_solid_outputs(&clone), vec![5]);
+        let many = mk_event(
+            "boolean_difference_all",
+            serde_json::json!({
+                "params": { "target": 6, "solids": [7, 8] },
+                "inputs": [],
+                "outputs": ["solid:9"]
+            }),
+        );
+        assert_eq!(recorded_solid_inputs(&many), vec![6, 7, 8]);
     }
 
     /// Structural drift gate for the raw-reference mirrors. `dispatch_generic`
@@ -6240,6 +6286,13 @@ mod tests {
             // BooleanOp::X => "boolean_x" … }`, the same three kinds the
             // classic boolean records, so the same replay arms.
             ("operations/boolean_general/write.rs", "op_kind", |code| {
+                literals_of(code)
+                    .into_iter()
+                    .filter(|s| s.starts_with("boolean_") && is_kind_literal(s))
+                    .collect()
+            }),
+            // Many solids in one boolean: `let op_kind = match target { … }`.
+            ("operations/boolean_general/many.rs", "op_kind", |code| {
                 literals_of(code)
                     .into_iter()
                     .filter(|s| s.starts_with("boolean_") && is_kind_literal(s))

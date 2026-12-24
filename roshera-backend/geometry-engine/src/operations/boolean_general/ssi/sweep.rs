@@ -43,7 +43,7 @@ use crate::operations::boolean_general::numeric;
 use crate::operations::boolean_general::surface::{
     any_perpendicular, unit, AnalyticSurface, Frame,
 };
-use crate::operations::boolean_general::swept::{map_frame, map_unit, Chart, SweptBranch};
+use crate::operations::boolean_general::swept::{map_frame, map_unit, Chart, SweptBranch, EXACT};
 use crate::operations::boolean_general::tol;
 
 type Result<T> = std::result::Result<T, GeneralSsiError>;
@@ -184,13 +184,18 @@ fn snap(m: f64) -> i8 {
 /// [`snap`] for a node at θ = 0 or π, where two branches are bent to end on
 /// one point: the bend takes the node's margin out of their chords, which
 /// moves their points off the other surface by up to the margin. So a node's
-/// margin is within half the tolerance; past it the members miss or cross
-/// there, by the margin's sign.
+/// margin is within what a branch may be bent and still be the intersection
+/// ([`EXACT`]); past it the members miss or cross there, by the margin's
+/// sign. The branches then pass `√(2·margin·radius)` from each other, which
+/// at that margin is a hundred times the tolerance: two curves, not one
+/// point.
 fn node_snap(m: f64) -> i8 {
-    match snap(m) {
-        0 if m > 0.5 * tol::LINEAR => 1,
-        0 if m < -0.5 * tol::LINEAR => -1,
-        s => s,
+    if m.abs() <= EXACT {
+        0
+    } else if m > 0.0 {
+        1
+    } else {
+        -1
     }
 }
 

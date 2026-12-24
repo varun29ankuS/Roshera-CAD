@@ -41,8 +41,8 @@
 // segment grid's cells by indices clamped into its size.
 #![allow(clippy::indexing_slicing)]
 
-use std::cell::OnceCell;
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 use super::cci::solve2;
 use super::pcurve::{lift_onto, project_on, TrimCurve};
@@ -558,7 +558,7 @@ fn angle(a: Vector2, b: Vector2) -> f64 {
 
 /// The chords a trim's winding is read from: one for a trim that is a line
 /// in the parameter plane, the steps of its polyline otherwise.
-fn chords<'s>(tr: &Trim, samples: &'s [Vector2], ends: &'s mut [Vector2; 2]) -> &'s [Vector2] {
+fn chords_of<'s>(tr: &Trim, samples: &'s [Vector2], ends: &'s mut [Vector2; 2]) -> &'s [Vector2] {
     match tr.straight() {
         Some(two) => {
             *ends = two;
@@ -568,7 +568,7 @@ fn chords<'s>(tr: &Trim, samples: &'s [Vector2], ends: &'s mut [Vector2; 2]) -> 
     }
 }
 
-/// The parameters [`chords`] run between.
+/// The parameters [`chords_of`] run between.
 fn chord_ends<'s>(tr: &Trim, marks: &'s [f64], ends: &'s mut [f64; 2]) -> &'s [f64] {
     if tr.straight().is_some() {
         *ends = [tr.param(0.0), tr.param(1.0)];
@@ -600,7 +600,7 @@ fn arc_of(
     (m, dev)
 }
 
-/// [`arc_of`] each of the trim's [`chords`].
+/// [`arc_of`] each of the trim's [`chords_of`].
 fn chord_arcs(
     s: &AnalyticSurface,
     tr: &Trim,
@@ -608,7 +608,7 @@ fn chord_arcs(
     samples: &[Vector2],
 ) -> Vec<(Vector2, f64)> {
     let (mut ends, mut at) = ([Vector2::ZERO; 2], [0.0; 2]);
-    let pts = chords(tr, samples, &mut ends);
+    let pts = chords_of(tr, samples, &mut ends);
     let ts = chord_ends(tr, marks, &mut at);
     (1..pts.len())
         .map(|i| arc_of(s, tr, (ts[i - 1], pts[i - 1]), (ts[i], pts[i])))
@@ -647,7 +647,10 @@ fn trim_angle_clear(
         let mid = (a + b) * 0.5;
         let d = segment_distance(q, a, b);
         if depth >= MAX_DEPTH || dev * 4.0 < d || dev <= 1e-15 * (1.0 + mid.magnitude()) {
-            *clear = clear.min(d - 4.0 * dev);
+            // Halved that far, a chord is where the image jumps (a curve
+            // through a sphere's pole), and nothing stands off it.
+            let jumps = depth >= MAX_DEPTH;
+            *clear = clear.min(if jumps { d } else { d - 4.0 * dev });
             return angle(a - q, b - q);
         }
         let mut half = |(t0, p0): (f64, Vector2), (t1, p1): (f64, Vector2)| {
@@ -657,7 +660,7 @@ fn trim_angle_clear(
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
     }
     let (mut ends, mut at) = ([Vector2::ZERO; 2], [0.0; 2]);
-    let pts = chords(tr, samples, &mut ends);
+    let pts = chords_of(tr, samples, &mut ends);
     let ts = chord_ends(tr, marks, &mut at);
     let mut sum = 0.0;
     for (i, &arc) in arcs.iter().enumerate() {
@@ -715,7 +718,9 @@ pub(crate) struct Domain<'a> {
     /// Each trim's [`Trim::marks`], and its polyline through them.
     samples: Vec<Vec<(Vec<f64>, Vec<Vector2>)>>,
     /// Each trim's [`chord_arcs`], worked out at the first winding asked for.
-    arcs: OnceCell<Vec<Vec<Vec<(Vector2, f64)>>>>,
+    arcs: OnceLock<Vec<Vec<Vec<(Vector2, f64)>>>>,
+    /// [`Domain::past_samples`], worked out with the first image asked for.
+    past: OnceLock<f64>,
 }
 
 /// A joint of a face's loop whose two edges end apart.
@@ -772,7 +777,8 @@ impl<'a> Domain<'a> {
             hi,
             boxes,
             samples,
-            arcs: OnceCell::new(),
+            arcs: OnceLock::new(),
+            past: OnceLock::new(),
         }
     }
 
@@ -925,12 +931,28 @@ impl<'a> Domain<'a> {
         out
     }
 
+    /// How far a trim may run past the box of its samples, in the parameter
+    /// plane: four times what one stands off a chord of them where it is read
+    /// ([`arc_of`]).
+    fn past_samples(&self) -> f64 {
+        *self.past.get_or_init(|| {
+            let arcs = self.arcs().iter().flatten().flatten();
+            arcs.map(|(_, off)| 4.0 * off)
+                .filter(|d| d.is_finite())
+                .fold(0.0, f64::max)
+        })
+    }
+
     /// `uv` and its images a whole number of periods away within the
-    /// domain's parameter window.
+    /// domain's parameter window: the box of the trims' samples, and as far
+    /// past it as a trim runs. (A hole in a rod's wall reached half a degree
+    /// past its samples; a point there was not asked for its image beside
+    /// the hole, and read inside the face.)
     fn images(&self, uv: Vector2) -> Vec<Vector2> {
+        let past = self.past_samples();
         let images = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> Vec<f64> {
             let Some(p) = period else { return vec![x] };
-            let eps = 1e-9 * p;
+            let eps = 1e-9 * p + past.min(0.5 * p);
             let first = x + ((lo - eps - x) / p).ceil() * p;
             let mut all = Vec::new();
             let mut c = first;
@@ -1236,7 +1258,7 @@ pub(crate) fn continue_image(
 mod tests {
     use super::*;
     use crate::primitives::curve::NurbsCurve;
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     /// A face of the plane z = 0 whose one edge is the closed cubic spline
     /// through these control points, a piece to each three of them.
@@ -1251,7 +1273,7 @@ mod tests {
         let start = Vector2::new(points[0].x, points[0].y);
         let weights = vec![1.0; points.len()];
         let curve = NurbsCurve::new(3, points, weights, knots).unwrap();
-        let edge = Rc::new(super::super::edge_curve::EdgeCurve::read(&curve).unwrap());
+        let edge = Arc::new(super::super::edge_curve::EdgeCurve::read(&curve).unwrap());
         let trim = Trim {
             piece: 0,
             forward: true,

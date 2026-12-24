@@ -20,9 +20,10 @@ use geometry_engine::operations::boolean_general::{self, probe_write, GeneralBoo
 use geometry_engine::operations::recorder::{OperationRecorder, RecordedOperation, RecorderError};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{boolean_operation, BooleanOp, BooleanOptions};
+use geometry_engine::primitives::shell::ShellId;
 use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
-use geometry_engine::queries::point::{classify_point, side_of_shell, PointClass};
+use geometry_engine::queries::point::{self, classify_point, BoundaryIndex, PointClass};
 use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
 
 use BooleanOp::{Difference as Diff, Intersection as Inter, Union};
@@ -49,6 +50,11 @@ fn solid(g: GeometryId) -> u32 {
         GeometryId::Solid(id) => id,
         other => panic!("expected a solid, got {other:?}"),
     }
+}
+
+/// Which side of one shell `p` lies on.
+fn side_of_shell(m: &BRepModel, shell: ShellId, p: Point3, tol: f64) -> Option<bool> {
+    point::side_of_shell(shell, &BoundaryIndex::over_shells(m, &[shell]), p, tol)
 }
 
 /// The box from `lo` to `hi`, placed by `pose`.
@@ -361,23 +367,32 @@ fn balls_overlapping_within_the_tolerance_touch() {
     report(failures);
 }
 
-/// Past the tolerance an overlap is no contact: the lens is there, too thin
-/// to be shown right, and the pair stays refused with a type.
+/// Past the tolerance an overlap is no contact: the lens is there, however
+/// thin. To first order in its depth `d` it stands on an ellipse of half axes
+/// `sqrt(2 * 4 * d)` and `sqrt(2 * 1.5 * d)`, and holds half that times `d`.
 #[test]
-fn crossed_rods_overlapping_past_the_tolerance_are_refused() {
+fn crossed_rods_overlapping_past_the_tolerance_share_a_lens() {
+    let mut failures = Vec::new();
+    let (a, b) = (cylinder_measure(4.0, 9.0), cylinder_measure(1.5, 14.0));
     for (pose_name, pose) in poses() {
-        for overlap in [2e-7, 1e-6, 1e-5] {
-            for op in [Union, Inter, Diff] {
-                let mut m = BRepModel::new();
-                let (a, b) = crossed_rods(&mut m, pose, 5.5 - overlap);
-                let r = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default());
-                assert!(
-                    matches!(r, Err(GeneralBooleanError::UnsupportedContact(_))),
-                    "{pose_name}, overlap {overlap:e}, {op:?}: {r:?}"
-                );
-            }
+        for overlap in [2e-7, 1e-6, 5e-6] {
+            let side = PI * 24f64.sqrt() * overlap;
+            let lens = 0.5 * side * overlap;
+            let make = move |m: &mut BRepModel| crossed_rods(m, pose, 5.5 - overlap);
+            all_ops(
+                &format!("rods overlapping by {overlap:e}, {pose_name}"),
+                &make,
+                [
+                    want(a.0 + b.0 - lens, a.1 + b.1 - 2.0 * side, 1, 0),
+                    want(lens, 2.0 * side, 1, 0),
+                    want(a.0 - lens, a.1, 1, 0),
+                    want(b.0 - lens, b.1, 1, 0),
+                ],
+                &mut failures,
+            );
         }
     }
+    report(failures);
 }
 
 /// The other pairs that can stand outside each other, a hair clear: two

@@ -391,3 +391,43 @@ fn a_finished_sketch_chapter_carries_the_sketchs_name() {
         ]
     );
 }
+
+/// Three holes cut by ONE boolean of many tools: one chapter, a hole, that
+/// owns the three cutters; and the base joined to its bosses is not taken for
+/// a tool of its own union.
+#[test]
+fn a_boolean_of_many_tools_is_one_chapter_with_its_tools() {
+    let many = |seq: u64, kind: &str, inputs: &[u64], out: u64| {
+        let named: Vec<String> = inputs.iter().map(|s| format!("solid:{s}")).collect();
+        ev(
+            seq,
+            kind,
+            json!({ "inputs": named, "params": {}, "outputs": [format!("solid:{out}")] }),
+        )
+    };
+    let h = vec![
+        boxx(0, 0, 40.0),
+        cylinder(1, 1, [0.0, 0.0, 0.0], 2.0, 50.0),
+        cylinder(2, 2, [9.0, 0.0, 0.0], 2.0, 50.0),
+        cylinder(3, 3, [0.0, 9.0, 0.0], 2.0, 50.0),
+        many(4, "boolean_difference_all", &[0, 1, 2, 3], 4),
+        cylinder(5, 5, [5.0, 5.0, 40.0], 2.0, 9.0),
+        many(6, "boolean_union_all", &[4, 5], 4),
+    ];
+    let got: Vec<(String, Vec<u64>)> = chapters(&h)
+        .into_iter()
+        .map(|c: Chapter| {
+            let mut events = c.events;
+            events.sort_unstable();
+            (c.kind, events)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("box".to_string(), vec![0]),
+            ("hole".to_string(), vec![1, 2, 3, 4]),
+            ("boss".to_string(), vec![5, 6]),
+        ]
+    );
+}

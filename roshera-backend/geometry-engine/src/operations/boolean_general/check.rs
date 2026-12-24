@@ -34,6 +34,7 @@
 use super::error::GeneralBooleanError;
 use super::planar::{Class, FaceSplit};
 use super::sew::SewnMeasure;
+use super::swept::EXACT;
 use super::tol;
 use crate::math::Point3;
 use crate::operations::BooleanOp;
@@ -254,7 +255,7 @@ fn witnessed(
         };
         if holds != w.inside {
             return Err(GeneralBooleanError::WitnessDisagrees(format!(
-                "the point ({}, {}, {}) is {} by the operands but {} the result",
+                "the point ({}, {}, {}) is {} by the operands but {} the result{}",
                 w.at.x,
                 w.at.y,
                 w.at.z,
@@ -263,7 +264,13 @@ fn witnessed(
                 } else {
                     "out of the result"
                 },
-                if holds { "inside" } else { "outside" }
+                if holds { "inside" } else { "outside" },
+                index.nearest(w.at).map_or(String::new(), |n| {
+                    format!(
+                        ", whose nearest point is {:.3e} off on face {}",
+                        n.distance, n.face
+                    )
+                })
             )));
         }
     }
@@ -309,6 +316,35 @@ fn certified(
     })
 }
 
+/// How long the edges of `id` are together, by the chords between
+/// [`EDGE_READINGS`] points of each: never more than they are.
+fn edge_length(model: &BRepModel, id: SolidId) -> f64 {
+    let Some(solid) = model.solids.get(id) else {
+        return 0.0;
+    };
+    let mut edges: Vec<u32> = solid
+        .shell_ids()
+        .into_iter()
+        .filter_map(|s| model.shells.get(s))
+        .filter_map(|s| s.edges(&model.faces, &model.loops).ok())
+        .flatten()
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let length = |e: u32| -> Option<f64> {
+        let edge = model.edges.get(e)?;
+        let at: Vec<Point3> = (0..EDGE_READINGS)
+            .map(|k| edge.evaluate(k as f64 / (EDGE_READINGS - 1) as f64, &model.curves))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some(at.windows(2).map(|w| w[0].distance(&w[1])).sum())
+    };
+    edges.into_iter().filter_map(length).sum()
+}
+
+/// Points of an edge its length is read from.
+const EDGE_READINGS: usize = 17;
+
 /// Steps 2 and 3.
 fn measured(
     model: &mut BRepModel,
@@ -337,12 +373,23 @@ fn measured(
     // Both measures are of one boundary: how far its edges may be off is in
     // both alike, and excuses no difference between them.
     let (area_own, volume_own) = exact.own_errors;
-    let volume_allowed =
-        AGREE * measure.share_scale.max(props.volume.abs()) + measure.volume_bound + volume_own;
-    let area_allowed =
+    // The curves a cut leaves lie on their surfaces to `EXACT`; a boundary
+    // that far off encloses that much more or less over its area. It is all
+    // there is to a lens a millionth of a millimetre deep.
+    let placed = EXACT;
+    let volume_allowed = AGREE * measure.share_scale.max(props.volume.abs())
+        + measure.volume_bound
+        + volume_own
+        + placed * props.surface_area;
+    let mut area_allowed =
         AGREE * measure.area.abs().max(props.surface_area.abs()) + measure.area_bound + area_own;
     let volume_gap = (props.volume - measure.volume).abs();
     let area_gap = (props.surface_area - measure.area).abs();
+    if area_gap > area_allowed {
+        // And the edges off by that much take that much more or less of the
+        // faces along them: a lens a hair wide is mostly its edges.
+        area_allowed += placed * edge_length(model, id);
+    }
     if !(volume_gap <= volume_allowed && area_gap <= area_allowed) {
         return Err(GeneralBooleanError::MeasureDisagrees(format!(
             "volume {} by the boundary integral, {} by the faces' measures (gap {:.3e}, allowed \

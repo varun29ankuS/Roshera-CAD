@@ -57,6 +57,7 @@ pub(crate) mod edge_curve;
 pub mod error;
 pub(crate) mod face_domain;
 pub(crate) mod jet;
+pub mod many;
 pub(crate) mod numeric;
 pub(crate) mod param;
 pub(crate) mod pcurve;
@@ -74,6 +75,7 @@ pub mod surface;
 pub mod swept;
 pub(crate) mod thin;
 pub mod tol;
+pub(crate) mod turned;
 pub(crate) mod whole;
 pub(crate) mod write;
 
@@ -82,6 +84,7 @@ pub use csi::{curve_surface, CsiHit, CurveSurfaceMeet, HitKind};
 pub use curve::IntersectionCurve;
 pub use domain::{OnBoundary, Where};
 pub use error::{CsiError, DomainError, GeneralBooleanError, GeneralSsiError};
+pub use many::{difference_all, union_all};
 pub use pool::VertexPool;
 pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
@@ -121,6 +124,21 @@ pub fn boolean(
     op: BooleanOp,
     options: BooleanOptions,
 ) -> Result<SolidId, GeneralBooleanError> {
+    boolean_step(model, a, b, op, options, true).map(|(id, _)| id)
+}
+
+/// [`boolean`], recorded as an operation of its own or not: a step of a call
+/// that records itself whole ([`many`]) is not, and that call records the
+/// overlaps this one took as contacts (how deep, where), returned with the
+/// result.
+pub(crate) fn boolean_step(
+    model: &mut BRepModel,
+    a: SolidId,
+    b: SolidId,
+    op: BooleanOp,
+    options: BooleanOptions,
+    recorded: bool,
+) -> Result<(SolidId, Vec<(f64, crate::math::Point3)>), GeneralBooleanError> {
     let refused = |e: OperationError| match e {
         OperationError::EmptyResult => GeneralBooleanError::EmptyResult,
         other => GeneralBooleanError::Operation(other.to_string()),
@@ -172,7 +190,7 @@ pub fn boolean(
         // stays cached for that caller. A refusal still records nothing:
         // the rollback holds every record pending until the body succeeds
         // and drops them on a refusal.
-        write::finish(model, a, b, op, id, &contact.taken)?;
+        write::finish(model, a, b, op, id, &contact.taken, recorded)?;
         lap("finish", &mut t);
         if let Err(e) = check::self_check(model, id, &measure, &contact) {
             refusal = Some(e);
@@ -182,10 +200,10 @@ pub fn boolean(
                 received: "a result it refuses".into(),
             });
         }
-        Ok(id)
+        Ok((id, contact.taken))
     });
     match (out, refusal) {
-        (Ok(id), _) => Ok(id),
+        (Ok(done), _) => Ok(done),
         (Err(_), Some(e)) => Err(e),
         (Err(e), None) => Err(refused(e)),
     }
@@ -203,6 +221,22 @@ pub(crate) fn lap(stage: &str, since: &mut std::time::Instant) {
         );
         *since = std::time::Instant::now();
     }
+}
+
+/// Whether a difference's tool never meets its target: no contact, and no
+/// face of it kept.
+fn removes_nothing(work: &planar::Work<'_>, selected: &planar::Selected) -> bool {
+    !work.touches() && selected.faces.iter().all(|f| f.from.0 == 0)
+}
+
+/// Whether `tool` never meets `target`, as [`BooleanOptions`]'s
+/// `refuse_disjoint_difference` asks of a difference. Operands the pipeline
+/// does not take are not said to miss: the boolean itself answers for them.
+fn misses(model: &BRepModel, target: SolidId, tool: SolidId) -> bool {
+    planar::Work::new(model, target, tool).is_ok_and(|work| {
+        work.select(BooleanOp::Difference)
+            .is_ok_and(|(selected, _)| removes_nothing(&work, &selected))
+    })
 }
 
 /// Faces a hair apart made one ([`snap`]), then stages 1 to 9: the result
@@ -234,8 +268,7 @@ fn sewn(
     lap("classify and select", &mut t);
     if options.refuse_disjoint_difference
         && op == BooleanOp::Difference
-        && !work.touches()
-        && selected.faces.iter().all(|f| f.from.0 == 0)
+        && removes_nothing(&work, &selected)
     {
         return Err(GeneralBooleanError::DisjointDifference);
     }

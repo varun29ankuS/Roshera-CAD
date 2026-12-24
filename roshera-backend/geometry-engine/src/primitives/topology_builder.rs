@@ -37,6 +37,10 @@ use std::sync::LazyLock;
 /// `oriented = false`. That equality is the whole point of the check, and it
 /// held only by coincidence while each site carried its own literal.
 pub(crate) const CERTIFICATE_MESH_CHORD: f64 = 0.1;
+/// The certification chord of a small part, as a share of its size: under
+/// 10 mm it follows the part. A rod 0.03 mm long meshed to 0.1 mm keeps one
+/// straight chord of each cut, and its faces' meshes part along them.
+const CERTIFICATE_CHORD_SHARE: f64 = 1e-2;
 
 /// Weld epsilon the certificate's mesh dimensions use. See
 /// [`CERTIFICATE_MESH_CHORD`] for why it is shared.
@@ -3430,6 +3434,18 @@ impl BRepModel {
         checks
     }
 
+    /// The chord `solid_id` is meshed to for its certificate:
+    /// [`CERTIFICATE_MESH_CHORD`], or a share of a small part's size.
+    pub(crate) fn certificate_chord(&self, solid_id: SolidId) -> f64 {
+        self.solids
+            .get(solid_id)
+            .map(|s| crate::tessellation::solid_extent(&s, self))
+            .filter(|extent| *extent > 0.0)
+            .map_or(CERTIFICATE_MESH_CHORD, |extent| {
+                CERTIFICATE_MESH_CHORD.min(CERTIFICATE_CHORD_SHARE * extent)
+            })
+    }
+
     /// [`Self::gate_checks`], computed.
     fn compute_gate_checks(&self, solid_id: SolidId) -> GateChecks {
         let prof = cert_profile_enabled();
@@ -3460,7 +3476,7 @@ impl BRepModel {
         // mesh serves both -- CADGenBench part 211 meshed twice for 46 + 27 s.
         let display_params = crate::tessellation::TessellationParams::default();
         let certificate_params = crate::tessellation::TessellationParams {
-            chord_tolerance: CERTIFICATE_MESH_CHORD,
+            chord_tolerance: self.certificate_chord(solid_id),
             ..crate::tessellation::TessellationParams::default()
         };
         let shared_mesh = self.solids.get(solid_id).and_then(|s| {

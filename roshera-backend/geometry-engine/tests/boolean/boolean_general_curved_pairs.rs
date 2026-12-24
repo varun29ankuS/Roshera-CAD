@@ -1028,103 +1028,6 @@ fn a_rod_through_a_balls_poles() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Two curved faces within the band of touching but past rounding, where the
-/// sliver between them cannot be shown right: a ball in a ball a hair (5e-8
-/// mm) short of its skin, balls overlapping by ten hairs, cylinders side by
-/// side overlapping by a hair, and equal crossing cylinders whose radii differ
-/// by one. Each is refused as a contact, with nothing written.
-///
-/// Until P3d6 this held balls a hair apart and a hair overlapping, and
-/// cylinders a hair apart, refused too. Surfaces each outside the other a hair
-/// apart meet nowhere, and balls that overlap by less than the tolerance are
-/// taken as touching: both are answered now
-/// (`tests/boolean_general_contacts.rs`), and the test stands on pairs that
-/// are still refused.
-#[test]
-fn curved_faces_a_hair_from_touching_are_refused() {
-    let hair = 5e-8;
-    let mut failures = Vec::new();
-    type Make = Box<dyn Fn(&mut BRepModel) -> (u32, u32)>;
-    let cases: Vec<(&str, Make)> = vec![
-        (
-            "a ball in a ball a hair short of its skin",
-            Box::new(move |m: &mut BRepModel| {
-                (
-                    ball(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0),
-                    ball(m, Matrix4::IDENTITY, Point3::new(0.5 - hair, 0.0, 0.0), 1.5),
-                )
-            }),
-        ),
-        (
-            "balls overlapping by ten hairs",
-            Box::new(move |m: &mut BRepModel| {
-                (
-                    ball(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0),
-                    ball(
-                        m,
-                        Matrix4::IDENTITY,
-                        Point3::new(3.5 - 10.0 * hair, 0.0, 0.0),
-                        1.5,
-                    ),
-                )
-            }),
-        ),
-        (
-            "cylinders side by side overlapping by a hair",
-            Box::new(move |m: &mut BRepModel| {
-                (
-                    cylinder(m, Matrix4::IDENTITY, Point3::ORIGIN, 2.0, 5.0),
-                    cylinder(
-                        m,
-                        Matrix4::IDENTITY,
-                        Point3::new(3.0 - hair, 0.0, 0.0),
-                        1.0,
-                        5.0,
-                    ),
-                )
-            }),
-        ),
-        (
-            "crossing rods whose radii differ by a hair",
-            Box::new(move |m: &mut BRepModel| {
-                (
-                    rod(
-                        m,
-                        Matrix4::IDENTITY,
-                        Point3::new(0.0, 0.0, -5.0),
-                        Vector3::Z,
-                        2.0,
-                        10.0,
-                    ),
-                    rod(
-                        m,
-                        Matrix4::IDENTITY,
-                        Point3::new(-5.0, 0.0, 0.0),
-                        Vector3::X,
-                        2.0 + hair,
-                        10.0,
-                    ),
-                )
-            }),
-        ),
-    ];
-    for (name, make) in &cases {
-        for op in [Union, Inter, Diff] {
-            let mut m = BRepModel::new();
-            let (a, b) = make(&mut m);
-            let before = (m.faces.len(), m.edges.len(), m.solids.len());
-            let r = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default());
-            if !matches!(r, Err(GeneralBooleanError::UnsupportedContact(_))) {
-                failures.push(format!("{name} {op:?}: want UnsupportedContact, got {r:?}"));
-            }
-            if before != (m.faces.len(), m.edges.len(), m.solids.len()) {
-                failures.push(format!("{name} {op:?}: wrote to the model"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
 /// Coaxial cylinders of one radius whose seams lie a quarter turn apart:
 /// the second's seam runs across the first's face inside their common
 /// stretch, and bounds nothing there.
@@ -1224,14 +1127,13 @@ fn crossing_volume(ra: f64, rb: f64, d: f64) -> f64 {
 }
 
 /// Cylinders of radii `ra` (along z) and `rb` (along x, its axis through
-/// (0, `d`, 0)), 12 long, placed by `pose`: `op` must be refused as a
-/// contact with nothing written (`want` None), or certified and measured
-/// by the exact boundary integral to 1e-9 of `want`.
+/// (0, `d`, 0)), 12 long, placed by `pose`: `op` must be certified
+/// and measured by the exact boundary integral to 1e-9 of `v`.
 fn crossing_case(
     name: &str,
     (ra, rb, d): (f64, f64, f64),
     op: BooleanOp,
-    want: Option<f64>,
+    v: f64,
     failures: &mut Vec<String>,
 ) {
     for (pose_name, pose) in poses().into_iter().take(2) {
@@ -1252,18 +1154,8 @@ fn crossing_case(
             rb,
             12.0,
         );
-        let before = (m.faces.len(), m.edges.len(), m.solids.len());
         let r = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default());
         let tag = format!("{name}, {pose_name}, {op:?}");
-        let Some(v) = want else {
-            if !matches!(r, Err(GeneralBooleanError::UnsupportedContact(_))) {
-                failures.push(format!("{tag}: want UnsupportedContact, got {r:?}"));
-            }
-            if before != (m.faces.len(), m.edges.len(), m.solids.len()) {
-                failures.push(format!("{tag}: wrote to the model"));
-            }
-            continue;
-        };
         let id = match r {
             Ok(id) => id,
             Err(e) => {
@@ -1297,68 +1189,56 @@ fn crossing_case(
     }
 }
 
-/// Equal crossing cylinders (radius 2) whose axes miss by 3e-3 of the
-/// radius lie inside the measured band (p3d2/band_measured.txt: the exact
-/// integral does not converge there) and are refused, nothing written; at
-/// 2e-2 they are answered exactly.
+/// Equal crossing cylinders (radius 2) whose axes miss by 3e-3 and 2e-2 of
+/// the radius: their two cuts pass each other close by, and every answer is
+/// exact.
 #[test]
-fn equal_crossing_cylinders_just_missing_are_refused_or_exact() {
+fn equal_crossing_cylinders_just_missing_are_exact() {
     let mut failures = Vec::new();
     let r = 2.0;
-    for op in [Union, Inter] {
+    let near = crossing_volume(r, r, 3e-3 * r);
+    for (op, volume) in [(Union, 2.0 * PI * r * r * 12.0 - near), (Inter, near)] {
         crossing_case(
             "axes 3e-3 r apart",
             (r, r, 3e-3 * r),
             op,
-            None,
+            volume,
             &mut failures,
         );
     }
     let d = 2e-2 * r;
     let vi = crossing_volume(r, r, d);
     let rods = 2.0 * PI * r * r * 12.0;
-    crossing_case(
-        "axes 2e-2 r apart",
-        (r, r, d),
-        Inter,
-        Some(vi),
-        &mut failures,
-    );
+    crossing_case("axes 2e-2 r apart", (r, r, d), Inter, vi, &mut failures);
     crossing_case(
         "axes 2e-2 r apart",
         (r, r, d),
         Union,
-        Some(rods - vi),
+        rods - vi,
         &mut failures,
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Crossing cylinders (radii 2 and 1.2) overlapping by 3e-5 of the smaller
-/// radius lie inside the measured band (the union's exact integral does
-/// not converge there) and are refused, nothing written; overlapping by
-/// 1e-3 of it they are answered exactly.
+/// Crossing cylinders (radii 2 and 1.2) overlapping by 3e-5 and by 1e-3 of
+/// the smaller radius: the lens they share is thin, and is exact.
 #[test]
-fn crossing_cylinders_near_touch_are_refused_or_exact() {
+fn crossing_cylinders_near_touch_are_exact() {
     let mut failures = Vec::new();
     let (ra, rb) = (2.0, 1.2);
-    for op in [Union, Inter] {
-        crossing_case(
-            "overlap 3e-5 r",
-            (ra, rb, ra + rb - 3e-5 * rb),
-            op,
-            None,
-            &mut failures,
-        );
+    let rods = PI * (ra * ra + rb * rb) * 12.0;
+    let d = ra + rb - 3e-5 * rb;
+    let lens = crossing_volume(ra, rb, d);
+    for (op, volume) in [(Union, rods - lens), (Inter, lens)] {
+        crossing_case("overlap 3e-5 r", (ra, rb, d), op, volume, &mut failures);
     }
     let d = ra + rb - 1e-3 * rb;
     let vi = crossing_volume(ra, rb, d);
-    let rods = PI * (ra * ra + rb * rb) * 12.0;
     crossing_case(
         "overlap 1e-3 r",
         (ra, rb, d),
         Union,
-        Some(rods - vi),
+        rods - vi,
         &mut failures,
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1450,15 +1330,12 @@ fn a_hair_cap_far_from_another_sheet_keeps_its_sign() {
 
 /// Coaxial cylinders (radius 2, z 0..10) and a shorter one (z 2..8) whose
 /// radius is larger by `rel` of it, from 1e-6 to 1e-3: every operation,
-/// both differences, comes back exact; only the sleeve b − a at 1e-6 may
-/// instead be refused with a type and nothing written (the certificate's
-/// mesh does not close round a sleeve that thin); never empty, never
-/// wrong. (Round 3 refused the whole
+/// both differences, comes back exact. (Round 3 refused the whole
 /// pair up to 3e-4 of the radius because the sleeve b − a came back empty;
 /// its cause, the sleeve's share measured by chart quadrature, is fixed in
 /// `sew::cylinder_measure`.)
 #[test]
-fn coaxial_cylinders_a_hair_apart_are_refused_or_exact() {
+fn coaxial_cylinders_a_hair_apart_are_exact() {
     let mut failures = Vec::new();
     let r = 2.0_f64;
     for rel in [1e-6, 1e-5, 1e-4, 1e-3] {
@@ -1501,25 +1378,7 @@ fn coaxial_cylinders_a_hair_apart_are_refused_or_exact() {
                 );
                 let ops: &dyn Fn(&mut BRepModel) -> (u32, u32) =
                     if b_first { &flip } else { &make };
-                // Only the sleeve at 1e-6 of the radius may be refused (its
-                // result does not certify); everything else must be exact.
-                if !(b_first && rel < 1e-5) {
-                    check(&name, ops, op, want(volume, area, bodies, 0), &mut failures);
-                    continue;
-                }
-                let mut m = BRepModel::new();
-                let (x, y) = ops(&mut m);
-                let before = (m.faces.len(), m.edges.len(), m.solids.len());
-                match boolean_general::boolean(&mut m, x, y, op, BooleanOptions::default()) {
-                    Ok(_) => check(&name, ops, op, want(volume, area, bodies, 0), &mut failures),
-                    Err(GeneralBooleanError::EmptyResult) => {
-                        failures.push(format!("{name} {op:?}: came back empty"))
-                    }
-                    Err(e) if before != (m.faces.len(), m.edges.len(), m.solids.len()) => {
-                        failures.push(format!("{name} {op:?}: refused ({e}) but wrote"))
-                    }
-                    Err(_) => {}
-                }
+                check(&name, ops, op, want(volume, area, bodies, 0), &mut failures);
             }
         }
     }

@@ -62,12 +62,14 @@
 
 use super::TessellationParams;
 use crate::math::{Point3, Tolerance, Vector3};
+use crate::operations::boolean_general::tol;
 use crate::primitives::curve::Curve;
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
 use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 use dashmap::DashMap;
+use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 /// Magnitude threshold for the 3-point collinearity probe used to
@@ -441,13 +443,21 @@ impl EdgeSampleCache {
             n = n.saturating_mul(1usize << (*doublings).min(MAX_CLASH_DOUBLINGS));
         }
 
+        // The two arcs of a crescent narrower than their chords' sagitta are
+        // sampled at the same angles ([`crescent_stations`]).
+        let stations = crescent_stations(edge_id, model, adjacent, n, &self.params);
+        let n = stations.as_ref().map_or(n, |s| s.len() - 1);
+
         // Emit n+1 samples spanning [t_start, t_end] inclusive of both
         // endpoints. Any individual point_at failure leaves a gap; the
         // resulting vector is dropped down to the runs of valid samples
         // by callers via the `samples.len() < 2` skip guard.
         let mut out = Vec::with_capacity(n + 1);
         for j in 0..=n {
-            let t = t_start + (j as f64) * (t_end - t_start) / (n as f64);
+            let t = match &stations {
+                Some(s) => s[j],
+                None => t_start + (j as f64) * (t_end - t_start) / (n as f64),
+            };
             if let Ok(p) = curve.point_at(t) {
                 out.push(p);
             } else {
@@ -499,6 +509,157 @@ impl EdgeSampleCache {
         }
         out
     }
+}
+
+/// An edge's circle, and which way the edge runs round it.
+struct Round {
+    centre: Point3,
+    normal: Vector3,
+    radius: f64,
+}
+
+fn round_of(model: &BRepModel, edge: EdgeId) -> Option<Round> {
+    use crate::primitives::curve::{Arc as CircleArc, Circle};
+    let curve = model.curves.get(model.edges.get(edge)?.curve_id)?.as_any();
+    if let Some(c) = curve.downcast_ref::<Circle>() {
+        Some(Round {
+            centre: c.center(),
+            normal: c.normal(),
+            radius: c.radius(),
+        })
+    } else {
+        curve.downcast_ref::<CircleArc>().map(|a| Round {
+            centre: a.center,
+            normal: a.normal,
+            radius: a.radius,
+        })
+    }
+}
+
+/// The unit direction edge `edge` leaves vertex `v` in.
+fn leaves(model: &BRepModel, edge: EdgeId, v: u32) -> Option<Vector3> {
+    let ed = model.edges.get(edge)?;
+    let (t, sign) = if ed.start_vertex == v {
+        (ed.param_range.start, 1.0)
+    } else {
+        (ed.param_range.end, -1.0)
+    };
+    let d = model.curves.get(ed.curve_id)?.evaluate(t).ok()?.derivative1;
+    (d * sign).normalize().ok()
+}
+
+/// A direction in the plane square to the unit vector `normal`, the same for
+/// every circle in it and for its opposite normal: the axis least along the
+/// normal, turned into the plane. Angles measured from it are the same angles
+/// on every circle of the plane.
+pub(crate) fn plane_axis(normal: Vector3) -> Option<Vector3> {
+    let along = [normal.x.abs(), normal.y.abs(), normal.z.abs()].map(|c| (c * 1e6).round());
+    let axis = if along[0] <= along[1] && along[0] <= along[2] {
+        Vector3::X
+    } else if along[1] <= along[2] {
+        Vector3::Y
+    } else {
+        Vector3::Z
+    };
+    (axis - normal * axis.dot(&normal)).normalize().ok()
+}
+
+/// The most stations a full turn of a crescent's arc is given.
+const MOST_ROUND: f64 = 4096.0;
+
+/// The parameters circular edge `edge` is sampled at where it is one arc of a
+/// crescent: another circular edge leaves one of its vertices the same way,
+/// on a circle nearer to its own than the chord tolerance (a shaft half a
+/// micrometre off the axis of a bore of its width leaves one). Sampled each
+/// from its own end, the two arcs' chords cross all along; sampled at the same
+/// angles, one polygon is the other moved by the gap, and they meet at the
+/// tips alone. The angles are the multiples of a power of two's share of a
+/// turn from a direction that only the plane gives, so that every such arc
+/// has the same ones, close enough that a chord stands off its arc by less
+/// than a quarter of the gap: a vertex on one arc alone then stands clear of
+/// the other's chords. `n` is the least number of stretches. `None` for any
+/// other edge.
+fn crescent_stations(
+    edge: EdgeId,
+    model: &BRepModel,
+    faces: &[FaceId],
+    n: usize,
+    params: &TessellationParams,
+) -> Option<Vec<f64>> {
+    let own = round_of(model, edge)?;
+    let ed = model.edges.get(edge)?;
+    let ends = [ed.start_vertex, ed.end_vertex];
+    let mut gap = f64::INFINITY;
+    let loops = faces
+        .iter()
+        .filter_map(|&f| model.faces.get(f))
+        .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()))
+        .filter_map(|l| model.loops.get(l));
+    for lp in loops {
+        let m = lp.edges.len();
+        for i in (0..m).filter(|&i| lp.edges[i] == edge) {
+            for other in [lp.edges[(i + 1) % m], lp.edges[(i + m - 1) % m]] {
+                let (Some(round), Some(o)) = (round_of(model, other), model.edges.get(other))
+                else {
+                    continue;
+                };
+                let apart = round.centre.distance(&own.centre)
+                    + (round.radius - own.radius).abs()
+                    + round.normal.cross(&own.normal).magnitude() * own.radius;
+                if other == edge || apart <= tol::LINEAR || apart >= params.chord_tolerance {
+                    continue;
+                }
+                let crescent = ends
+                    .into_iter()
+                    .filter(|v| [o.start_vertex, o.end_vertex].contains(v))
+                    .filter_map(|v| leaves(model, edge, v).zip(leaves(model, other, v)))
+                    .any(|(a, b)| a.dot(&b) > 0.5);
+                if crescent {
+                    gap = gap.min(apart);
+                }
+            }
+        }
+    }
+    if !gap.is_finite() {
+        return None;
+    }
+    let normal = own.normal.normalize().ok()?;
+    let x = plane_axis(normal)?;
+    let y = normal.cross(&x);
+    let (t0, t1) = (ed.param_range.start, ed.param_range.end);
+    let curve = model.curves.get(ed.curve_id)?;
+    let angle = |t: f64| -> Option<f64> {
+        let d = curve.point_at(t).ok()? - own.centre;
+        Some(d.dot(&y).atan2(d.dot(&x)))
+    };
+    // The turn from one end to the other, by steps of less than half of one.
+    const STEPS: usize = 8;
+    let start = angle(t0)?;
+    let (mut turn, mut last) = (0.0, start);
+    for k in 1..=STEPS {
+        let a = angle(t0 + (t1 - t0) * k as f64 / STEPS as f64)?;
+        let d = (a - last + PI).rem_euclid(TAU) - PI;
+        turn += d;
+        last = a;
+    }
+    if turn.abs() < 1e-9 {
+        return None;
+    }
+    let by_gap = PI / (1.0 - 0.25 * gap / own.radius).clamp(-1.0, 1.0).acos();
+    let round = by_gap.max(n as f64 * TAU / turn.abs());
+    let step = TAU / round.min(MOST_ROUND).log2().ceil().exp2();
+    let (lo, hi) = (start.min(start + turn), start.max(start + turn));
+    let mut stations: Vec<f64> = ((lo / step).ceil() as i64..=(hi / step).floor() as i64)
+        .map(|k| (k as f64 * step - start) / turn)
+        .filter(|s| *s > 1e-9 && *s < 1.0 - 1e-9)
+        .map(|s| t0 + (t1 - t0) * s)
+        .collect();
+    stations.extend([t0, t1]);
+    stations.sort_by(f64::total_cmp);
+    if t1 < t0 {
+        stations.reverse();
+    }
+    Some(stations)
 }
 
 /// Compute the curvature-adaptive sample count for a curve segment.

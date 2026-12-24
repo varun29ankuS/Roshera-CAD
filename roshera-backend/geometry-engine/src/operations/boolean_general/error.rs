@@ -247,6 +247,13 @@ pub enum GeneralBooleanError {
     /// `boolean_operation`'s `OperationError::DisjointDifference`.
     #[error("general boolean: the tool never touches the target")]
     DisjointDifference,
+    /// [`Self::DisjointDifference`] of one tool of a cut by many: the others
+    /// may cut, and the call is refused whole.
+    #[error("general boolean: tool {tool} never touches the target")]
+    DisjointTool {
+        /// The tool, as the caller named it.
+        tool: u32,
+    },
     /// A pre-flight check or a write to the model refused.
     #[error("general boolean: {0}")]
     Operation(String),

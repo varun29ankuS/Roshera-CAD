@@ -401,10 +401,14 @@ fn a_pass_within_the_tolerance_is_one_touch_and_beyond_it_nothing() {
 }
 
 #[test]
-fn a_dip_within_the_tolerance_is_one_touch_and_beyond_it_two_crossings() {
+fn a_dip_within_the_touch_limit_is_one_touch_and_beyond_it_two_crossings() {
     for pose in poses() {
-        for (off, expect) in [(-0.5 * L, 1usize), (-2.0 * L, 2)] {
+        for off in [-0.5 * TOUCH, -0.5 * L, -2.0 * L] {
             for (name, c, s, want) in near_misses(&pose, off) {
+                // A line and a circle are what they say to rounding; a
+                // fitted curve is no truer than the tolerance.
+                let limit = if name.contains("NURBS") { L } else { TOUCH };
+                let expect = if -off <= limit { 1 } else { 2 };
                 let m = meet(c.as_ref(), whole(c.as_ref()), &s);
                 checked_hits(c.as_ref(), whole(c.as_ref()), &s, &m);
                 if expect == 1 {

@@ -1805,23 +1805,10 @@ fn suite_tolerance_cases() {
     for (id, why) in &failed {
         eprintln!("FAIL {id}: {}", why.join(" | "));
     }
-    let ids: Vec<&str> = failed.iter().map(|f| f.0).collect();
-    eprintln!(
-        "suite tolerance cases: {} of {} pass",
-        planar_tolerance_cases::CASES.len() - ids.len(),
-        planar_tolerance_cases::CASES.len()
-    );
-    // Known, with its cause: a key moved 2e-6 across its pocket. The suite
-    // asks for the 2e-6 sliver (past the band), and the certificate mesh's
-    // weld (4e-6) tears it. The old boolean fails it too.
-    const KNOWN: [&str; 2] = [
-        "key-in-pocket-d174653d6ed70c1b",
-        "key-in-pocket-c45eb7508ab023e2",
-    ];
-    let unexpected: Vec<&&str> = ids.iter().filter(|i| !KNOWN.contains(i)).collect();
-    let now_pass: Vec<&&str> = KNOWN.iter().filter(|k| !ids.contains(k)).collect();
     assert!(
-        unexpected.is_empty() && now_pass.is_empty(),
-        "unexpected failures {unexpected:?}; known failures that now pass {now_pass:?}"
+        failed.is_empty(),
+        "{} of {} suite tolerance cases fail",
+        failed.len(),
+        planar_tolerance_cases::CASES.len()
     );
 }

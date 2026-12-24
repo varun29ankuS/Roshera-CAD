@@ -2276,7 +2276,7 @@ fn validate_loft_inputs(
 /// So the loft also asks the mesh. `manifold_report` is called with the SAME
 /// parameters [`crate::primitives::topology_builder::BRepModel::certify_solid`]
 /// uses for its `oriented` dimension -- literally the same, via the shared
-/// [`crate::primitives::topology_builder::CERTIFICATE_MESH_CHORD`] and
+/// [`crate::primitives::topology_builder::BRepModel::certificate_chord`] and
 /// [`crate::primitives::topology_builder::CERTIFICATE_MESH_WELD_EPS`], so the
 /// agreement is structural and not a coincidence of two matching literals.
 /// This check and the certificate therefore cannot disagree: whatever would
@@ -2310,7 +2310,7 @@ fn validate_lofted_solid(model: &BRepModel, solid_id: SolidId) -> OperationResul
     match crate::harness::watertight::manifold_report(
         model,
         solid_id,
-        crate::primitives::topology_builder::CERTIFICATE_MESH_CHORD,
+        model.certificate_chord(solid_id),
         crate::primitives::topology_builder::CERTIFICATE_MESH_WELD_EPS,
     ) {
         Some(report) if report.oriented => Ok(()),

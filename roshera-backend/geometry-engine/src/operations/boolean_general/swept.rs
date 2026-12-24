@@ -58,8 +58,10 @@ use crate::primitives::curve::{
 /// zero.
 pub const NEAR_TURN: f64 = 1e-3;
 
-/// A branch whose node bend is at most this, in mm, is exact: rounding level.
-pub const EXACT: f64 = 1e-12;
+/// A branch whose node bend is at most this, in mm, is exact: what placing an
+/// exactly built node by a rotation leaves, a thousandth of
+/// [`super::tol::LINEAR`].
+pub const EXACT: f64 = 1e-3 * super::tol::LINEAR;
 
 /// How a branch's parameter maps to the family's angle.
 #[derive(Clone, Copy, Debug, PartialEq)]

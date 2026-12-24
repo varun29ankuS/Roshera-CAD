@@ -223,7 +223,7 @@ impl From<&shared_types::DisplayQuality> for TessellationParams {
 /// Largest distance between any two boundary vertices of a solid (a cheap
 /// over-estimate of the bbox diagonal) — used to floor the chord tolerance
 /// relative to part size.
-fn solid_extent(solid: &Solid, model: &BRepModel) -> f64 {
+pub(crate) fn solid_extent(solid: &Solid, model: &BRepModel) -> f64 {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     let mut any = false;

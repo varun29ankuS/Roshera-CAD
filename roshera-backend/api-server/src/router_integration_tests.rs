@@ -17067,3 +17067,108 @@ async fn part_section_refuses_a_section_the_kernel_cannot_decide() {
         "names the bore wall {wall}: {body}"
     );
 }
+
+/// A plate and `at.len()` bores of radius 2 through it, over HTTP: the
+/// plate's id and the bores'.
+async fn plate_and_bores(state: &AppState, at: &[[f64; 2]]) -> (String, Vec<String>) {
+    let (s, b) = dispatch(
+        state,
+        json_post(
+            "/api/geometry/box",
+            json!({"width": 40.0, "depth": 40.0, "height": 6.0}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "plate create must 200; body = {b}");
+    let plate = b["object"]["id"].as_str().expect("plate id").to_string();
+    let mut bores = Vec::new();
+    for c in at {
+        let (s, b) = dispatch(
+            state,
+            json_post(
+                "/api/geometry/cylinder",
+                json!({"center": [c[0], c[1], -20.0], "axis": [0.0, 0.0, 1.0],
+                       "radius": 2.0, "height": 40.0}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "bore create must 200; body = {b}");
+        bores.push(b["object"]["id"].as_str().expect("bore id").to_string());
+    }
+    (plate, bores)
+}
+
+/// `tools` on the boolean route: every bore cut in one operation, one
+/// timeline step, one certificate; the plate keeps its id and the tools are
+/// gone.
+#[tokio::test]
+async fn boolean_of_many_tools_is_one_certified_operation() {
+    let state = make_test_state().await;
+    let (plate, bores) = plate_and_bores(
+        &state,
+        &[[-10.0, -10.0], [10.0, -10.0], [0.0, 8.0], [3.0, 8.0]],
+    )
+    .await;
+    let v0 = part_volume_by_uuid(&state, &plate).await;
+    let before = state.timeline.read().await.get_stats().total_events;
+    let (s, b) = dispatch(
+        &state,
+        json_post(
+            "/api/geometry/boolean",
+            json!({"operation": "difference", "object_a": plate, "tools": bores}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "many cuts must 200; body = {b}");
+    assert_eq!(b["object"]["id"].as_str(), Some(plate.as_str()));
+    assert_eq!(b["perception"]["sound"].as_bool(), Some(true), "{b}");
+    assert_eq!(b["consumed"], json!(bores));
+    let after = state.timeline.read().await.get_stats().total_events;
+    assert_eq!(after, before + 1, "one call is one timeline step");
+    // The last two overlap: 3 mm apart, 4 mm across.
+    let disc = std::f64::consts::PI * 4.0;
+    let lens = 8.0 * (3.0_f64 / 4.0).acos() - 1.5 * (16.0_f64 - 9.0).sqrt();
+    let want = v0 - 6.0 * (4.0 * disc - lens);
+    let v1 = part_volume_by_uuid(&state, &plate).await;
+    assert!((v1 - want).abs() < 1e-6, "volume {v1}, want {want}");
+    for t in &bores {
+        let id = Uuid::parse_str(t).expect("uuid");
+        assert!(state.get_local_id(&id).is_none(), "tool {t} still resolves");
+    }
+}
+
+/// One tool of many that misses is named, and nothing at all is cut; a bad
+/// list of tools is refused before the kernel is asked.
+#[tokio::test]
+async fn boolean_of_many_tools_is_refused_whole() {
+    let state = make_test_state().await;
+    let (plate, bores) = plate_and_bores(&state, &[[0.0, 0.0], [90.0, 0.0], [9.0, 9.0]]).await;
+    let v0 = part_volume_by_uuid(&state, &plate).await;
+    let post = |body: serde_json::Value| dispatch(&state, json_post("/api/geometry/boolean", body));
+    let (s, b) = post(json!({"operation": "difference", "object_a": plate, "tools": bores})).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["error_code"].as_str(), Some("boolean_disjoint"), "{b}");
+    assert_eq!(
+        b["details"]["object_b"].as_str(),
+        Some(bores[1].as_str()),
+        "{b}"
+    );
+    for body in [
+        json!({"operation": "intersection", "object_a": plate, "tools": bores}),
+        json!({"operation": "union", "object_a": plate, "tools": []}),
+        json!({"operation": "union", "object_a": plate, "tools": ["bore"]}),
+        json!({"operation": "union", "object_a": plate, "tools": [bores[0], bores[0]]}),
+        json!({"operation": "union", "object_a": plate, "tools": [plate]}),
+        json!({"operation": "union", "object_a": plate, "tools": bores, "object_b": bores[0]}),
+    ] {
+        let (s, b) = post(body.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert_eq!(b["error_code"].as_str(), Some("invalid_parameter"), "{b}");
+    }
+    let v1 = part_volume_by_uuid(&state, &plate).await;
+    assert!((v0 - v1).abs() < 1e-9, "a refused cut changed the plate");
+    for t in &bores {
+        let id = Uuid::parse_str(t).expect("uuid");
+        assert!(state.get_local_id(&id).is_some(), "tool {t} is gone");
+    }
+}

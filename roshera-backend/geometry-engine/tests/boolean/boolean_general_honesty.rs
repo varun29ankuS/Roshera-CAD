@@ -5,7 +5,7 @@
 //! P3d4-H: results of the general boolean that certified sound and measured
 //! right while a query read them wrong. Every result here is judged against
 //! closed forms of its operands, computed in this file from their sizes, at
-//! points sampled through it: the point query (`classify_point`) must place
+//! points sampled through it: the point query (`classify_points`) must place
 //! every one on its true side. Both boolean paths are held to it where the
 //! code that reads the result is shared.
 //!
@@ -17,7 +17,7 @@ use geometry_engine::operations::boolean_general;
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
-use geometry_engine::queries::point::{classify_point, PointClass};
+use geometry_engine::queries::point::{classify_points, PointClass};
 
 /// The poses the whole configuration is placed in.
 fn poses() -> Vec<(&'static str, Matrix4)> {
@@ -88,7 +88,7 @@ fn sample(lo: [f64; 3], hi: [f64; 3], n: usize) -> Vec<Point3> {
         .collect()
 }
 
-/// The points of `pts` (given unplaced) that `classify_point` puts on the
+/// The points of `pts` (given unplaced) that `classify_points` puts on the
 /// wrong side of the result `id` built in `pose`, against `inside`, the
 /// closed form; points within 1e-6 of a boundary are not judged.
 fn misplaced(
@@ -99,19 +99,22 @@ fn misplaced(
     inside: &dyn Fn(Point3) -> Option<bool>,
 ) -> Vec<Point3> {
     let tol = Tolerance::default().distance();
+    let placed: Vec<Point3> = pts.iter().map(|q| pose.transform_point(q)).collect();
+    let read = classify_points(m, id, &placed, tol);
     pts.iter()
-        .filter(|&&q| {
+        .zip(read)
+        .filter(|&(&q, class)| {
             let Some(truth) = inside(q) else {
                 return false;
             };
-            match classify_point(m, id, pose.transform_point(&q), tol) {
+            match class {
                 PointClass::Inside => !truth,
                 PointClass::Outside => truth,
                 PointClass::On => false,
                 PointClass::Undetermined => true,
             }
         })
-        .copied()
+        .map(|(q, _)| *q)
         .collect()
 }
 

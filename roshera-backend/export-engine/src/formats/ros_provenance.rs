@@ -223,6 +223,8 @@ pub fn command_type_for_kind(kind: &str) -> CommandType {
         "boolean_union"
         | "boolean_intersection"
         | "boolean_difference"
+        | "boolean_union_all"
+        | "boolean_difference_all"
         | "fillet_edges"
         | "chamfer_edges"
         | "offset_solid"

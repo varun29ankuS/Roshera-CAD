@@ -4,7 +4,7 @@
 //! from the solid itself, not a picture. Both states are sampled on ONE grid
 //! over their combined bounds; each sample is the EXACT inside/outside of the
 //! material (the analytic signed distance with the pseudonormal sign,
-//! [`signed_distance`], which handles every surface kind -- a fillet's torus
+//! [`SignedDistanceField`], which handles every surface kind -- a fillet's torus
 //! included). Cells inside in one state and outside in the other are grouped
 //! into connected regions, each `Added` or `Removed`.
 //!
@@ -17,7 +17,7 @@
 //! between samples, so this query alone never proves "no change" -- callers
 //! pair it with the states' exact volumes (see the api-server route).
 
-use super::field::{signed_distance, SignedDistanceField};
+use super::field::SignedDistanceField;
 use super::occupancy::solid_world_box;
 use crate::math::Point3;
 use crate::primitives::topology_builder::BRepModel;
@@ -100,12 +100,16 @@ fn in_material(fields: &[SignedDistanceField<'_>], p: Point3) -> bool {
         .any(|field| matches!(field.at(p), Some((sd, _)) if sd <= 0.0))
 }
 
-/// The kind of surface nearest `p` over every solid of `model`, with its
-/// distance.
-fn nearest_surface(model: &BRepModel, p: Point3) -> Option<(f64, &'static str)> {
+/// The kind of surface nearest `p` over every solid of `model`, whose prepared
+/// `fields` are given, with its distance.
+fn nearest_surface(
+    model: &BRepModel,
+    fields: &[SignedDistanceField<'_>],
+    p: Point3,
+) -> Option<(f64, &'static str)> {
     let mut best: Option<(f64, crate::primitives::face::FaceId)> = None;
-    for (sid, _) in model.solids.iter() {
-        if let Some((sd, face)) = signed_distance(model, sid, p) {
+    for field in fields {
+        if let Some((sd, face)) = field.at(p) {
             if best.is_none_or(|(d, _)| sd.abs() < d) {
                 best = Some((sd.abs(), face));
             }
@@ -125,14 +129,14 @@ fn nearest_surface(model: &BRepModel, p: Point3) -> Option<(f64, &'static str)> 
 /// it has only distant planes there); a hole filled back in, by its wall in
 /// the state BEFORE. On a tie, the state that has the material (`prefer`).
 fn naming_surface(
-    before: &BRepModel,
-    after: &BRepModel,
+    (before, before_fields): (&BRepModel, &[SignedDistanceField<'_>]),
+    (after, after_fields): (&BRepModel, &[SignedDistanceField<'_>]),
     probe: Point3,
     prefer_after: bool,
 ) -> Option<&'static str> {
     match (
-        nearest_surface(before, probe),
-        nearest_surface(after, probe),
+        nearest_surface(before, before_fields, probe),
+        nearest_surface(after, after_fields, probe),
     ) {
         (None, None) => None,
         (Some((_, k)), None) | (None, Some((_, k))) => Some(k),
@@ -306,7 +310,12 @@ pub fn material_change(before: &BRepModel, after: &BRepModel, n: usize) -> Mater
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap_or(center);
-        let surface = naming_surface(before, after, probe, kind == ChangeKind::Added);
+        let surface = naming_surface(
+            (before, &before_fields),
+            (after, &after_fields),
+            probe,
+            kind == ChangeKind::Added,
+        );
         regions.push(ChangeRegion {
             kind,
             cells: cells.len(),

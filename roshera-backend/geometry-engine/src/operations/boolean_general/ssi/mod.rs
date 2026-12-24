@@ -369,6 +369,17 @@ fn plane_plane(a: &Frame, b: &Frame, region: &BBox) -> Ssi {
     curves_only(line_curve(p0, dir, region, false).into_iter().collect())
 }
 
+/// How near two surfaces come where they are read as touching, not as
+/// crossing in two curves or standing apart. A plane 5e-8 mm into a ball of
+/// radius 5 mm cuts it in a circle of radius 7e-4 mm, thousands of times the
+/// tolerance; read as a touch, the plane's face would have no boundary there
+/// and be judged by a point inside that circle. The same limit as for their
+/// edges (`cci::grazes`): a rod's end circles would cross a plane at two
+/// points each, and its side touch it along one line.
+fn touch() -> f64 {
+    super::swept::EXACT
+}
+
 fn plane_cylinder(p: &Frame, c: &Frame, r: f64, region: &BBox) -> Ssi {
     let (n, a) = (p.z, c.z);
     let an = a.dot(&n);
@@ -383,10 +394,10 @@ fn plane_cylinder(p: &Frame, c: &Frame, r: f64, region: &BBox) -> Ssi {
     if an.abs() <= tol::ANGULAR {
         let delta = (c.origin - p.origin).dot(&n);
         let foot = c.origin - n * delta;
-        if delta.abs() > r + tol::LINEAR {
+        if delta.abs() > r + touch() {
             return none();
         }
-        let curves = if delta.abs() >= r - tol::LINEAR {
+        let curves = if delta.abs() >= r - touch() {
             // Midway between the plane and the cylinder's nearest line, so
             // within the tolerance of both however the gap falls in the band.
             let mid = c.origin - n * (0.5 * (delta + delta.signum() * r));
@@ -481,9 +492,9 @@ fn plane_sphere(p: &Frame, centre: Point3, r: f64, x_hint: Vector3) -> Ssi {
     let n = p.z;
     let delta = (centre - p.origin).dot(&n);
     let foot = centre - n * delta;
-    if delta.abs() > r + tol::LINEAR {
+    if delta.abs() > r + touch() {
         none()
-    } else if delta.abs() >= r - tol::LINEAR {
+    } else if delta.abs() >= r - touch() {
         Ssi::Curves(Curves {
             touching: vec![centre - n * (0.5 * (delta + delta.signum() * r))],
             ..Curves::default()
@@ -558,9 +569,9 @@ fn meridian_points(a: Meridian, b: Meridian) -> Option<Vec<([f64; 2], bool)>> {
         let q = [p[0] + d[0] * t_near, p[1] + d[1] * t_near];
         let m = sub(q, c);
         let m = m[0].hypot(m[1]);
-        if m > r + tol::LINEAR {
+        if m > r + touch() {
             Vec::new()
-        } else if m >= r - tol::LINEAR {
+        } else if m >= r - touch() {
             vec![(q, true)]
         } else {
             let h = ((r - m) * (r + m)).sqrt();
@@ -596,14 +607,14 @@ fn meridian_points(a: Meridian, b: Meridian) -> Option<Vec<([f64; 2], bool)>> {
                     Some(Vec::new())
                 };
             }
-            if d > r1 + r2 + tol::LINEAR || d < (r1 - r2).abs() - tol::LINEAR {
+            if d > r1 + r2 + touch() || d < (r1 - r2).abs() - touch() {
                 return Some(Vec::new());
             }
             let ex = [w[0] / d, w[1] / d];
             let ey = [-ex[1], ex[0]];
             let x = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
             let touching =
-                (d - (r1 + r2)).abs() <= tol::LINEAR || (d - (r1 - r2).abs()).abs() <= tol::LINEAR;
+                (d - (r1 + r2)).abs() <= touch() || (d - (r1 - r2).abs()).abs() <= touch();
             if touching {
                 return Some(vec![([c1[0] + ex[0] * x, c1[1] + ex[1] * x], true)]);
             }
@@ -759,14 +770,13 @@ fn cylinder_cylinder(a: (&Frame, f64), b: (&Frame, f64), region: &BBox) -> Optio
         let w = fb.origin - fa.origin;
         let off = w - a1 * w.dot(&a1);
         let d = off.magnitude();
-        if d > ra + rb + tol::LINEAR || d < (ra - rb).abs() - tol::LINEAR || d <= 1e-300 {
+        if d > ra + rb + touch() || d < (ra - rb).abs() - touch() || d <= 1e-300 {
             return Some(none());
         }
         let ex = off * (1.0 / d);
         let ey = a1.cross(&ex);
         let x = (d * d + ra * ra - rb * rb) / (2.0 * d);
-        let touching =
-            (d - (ra + rb)).abs() <= tol::LINEAR || (d - (ra - rb).abs()).abs() <= tol::LINEAR;
+        let touching = (d - (ra + rb)).abs() <= touch() || (d - (ra - rb).abs()).abs() <= touch();
         let feet: Vec<Point3> = if touching {
             vec![fa.origin + ex * x]
         } else {
@@ -783,9 +793,12 @@ fn cylinder_cylinder(a: (&Frame, f64), b: (&Frame, f64), region: &BBox) -> Optio
         let (s, t) = closest(fa.origin, a1, fb.origin, a2)?;
         let (p, q) = (fa.origin + a1 * s, fb.origin + a2 * t);
         // About the axes' midpoint with the mean radius, the ellipses lie
-        // within half the radii's and the axes' gaps of each surface. Past
-        // that the generators sweep (`sweep.rs`).
-        if p.distance(&q) + (ra - rb).abs() <= tol::LINEAR {
+        // within half the radii's and the axes' gaps of each surface: the
+        // intersection itself where the gaps are what placing the cylinders
+        // left. Past that the generators sweep (`sweep.rs`), whose curves pass
+        // the nodes apart: two ellipses 5e-8 off both surfaces measured
+        // 8e-7 mm³ off the parts they bound.
+        if p.distance(&q) + (ra - rb).abs() <= super::swept::EXACT {
             let r = 0.5 * (ra + rb);
             return equal_crossing_cylinders((p + q) * 0.5, a1, a2, r);
         }
@@ -933,7 +946,7 @@ pub fn intersect(
             // Every other pair is marched: no pair of the five kinds is left
             // without an answer, only with a typed refusal where the marcher
             // runs past its bounds or meets a singular point.
-            None => match apex::intersect(a, b) {
+            None => match apex::intersect(a, b, region) {
                 Some(r) => r,
                 None => march::intersect(a, b, region)?,
             },

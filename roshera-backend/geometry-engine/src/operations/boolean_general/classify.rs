@@ -308,6 +308,10 @@ fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
             }
             continue;
         }
+        // A probe on the plane itself, to rounding: a cone lying on a block
+        // touches it along a line, and a probe that falls on that line starts
+        // on the block's face or a few ulps to either side of it.
+        let on = tol::within(off.abs(), super::swept::EXACT, p);
         let t = off / along;
         let q = p + d * t;
         match (f.locate)(q) {
@@ -315,7 +319,7 @@ fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
             Where::Inside(_) => {}
             Where::Boundary => return None,
         }
-        if t == 0.0 {
+        if on {
             return None;
         }
         if t < 0.0 {

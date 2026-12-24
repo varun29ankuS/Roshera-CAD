@@ -14,6 +14,10 @@
 //! shared-vertex pruning), so a clean watertight solid reports `false`.
 
 use crate::math::{Point3, Vector3};
+use crate::operations::boolean_general::csi;
+use crate::operations::boolean_general::domain::{Domain, Where};
+use crate::operations::boolean_general::face_domain::face_domain;
+use crate::operations::boolean_general::surface::{any_perpendicular, AnalyticSurface};
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::tessellation::edge_cache::EdgeSampleCache;
@@ -22,6 +26,18 @@ use crate::tessellation::{tessellate_solid, TessellationParams};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const EPS: f64 = 1.0e-9;
+
+/// What rounding may leave of `e1 · (dir × e2)` where the three lie in one
+/// plane: each corner is out by a few units in the last place of its
+/// coordinates, and that times the other two lengths is the product's share.
+/// On a part tens of metres across, or a small one that far out, it is well
+/// past [`EPS`]: two facets side by side in one flat strip of a cone then
+/// read as crossing at a point made of rounding.
+fn rounding_of_det(corners: [Point3; 5], e1: Vector3, e2: Vector3, dir: Vector3) -> f64 {
+    let far = corners.iter().fold(0.0_f64, |m, p| m.max(p.magnitude()));
+    let (l1, l2, l3) = (e1.magnitude(), e2.magnitude(), dir.magnitude());
+    16.0 * f64::EPSILON * far * (l1 * l2 + l2 * l3 + l3 * l1)
+}
 
 /// Does the segment `p0→p1` pierce the INTERIOR of triangle `abc`? Strictly
 /// interior in both the barycentric coords and the segment parameter, so shared
@@ -32,7 +48,8 @@ fn segment_pierces_triangle(p0: Point3, p1: Point3, a: Point3, b: Point3, c: Poi
     let e2: Vector3 = c - a;
     let pvec = dir.cross(&e2);
     let det = e1.dot(&pvec);
-    if det.abs() < EPS {
+    let rounding = rounding_of_det([p0, p1, a, b, c], e1, e2, dir);
+    if det.abs() < EPS.max(rounding) {
         return false; // segment parallel to the triangle plane
     }
     let inv = 1.0 / det;
@@ -193,30 +210,86 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
             }
         }
     }
-    let mut test_pair = |i: usize, j: usize, found: &mut Vec<(usize, usize)>| -> bool {
+    // Each triangle's plane: a normal, its height, and what rounding may add
+    // to a corner's height over it.
+    let planes: Vec<(Vector3, f64, f64)> = tris
+        .iter()
+        .map(|t| {
+            let n = (t[1] - t[0]).cross(&(t[2] - t[0]));
+            let far = t.iter().fold(0.0_f64, |m, p| m.max(p.magnitude()));
+            (n, n.dot(&t[0]), 32.0 * f64::EPSILON * far * n.magnitude())
+        })
+        .collect();
+    // Whether triangle `j` lies wholly to one side of `i`'s plane: the two do
+    // not cross then. Of the thousands of strips side by side round one wall
+    // nearly every pair is told here, for a tenth of the whole test.
+    let to_one_side = |i: usize, j: usize| -> bool {
+        let (n, d, rounding) = planes[i];
+        let margin = rounding
+            + 32.0 * f64::EPSILON * n.magnitude() * {
+                let (lo, hi) = aabbs[j];
+                (0..3).fold(0.0_f64, |m, a| m.max(lo[a].abs()).max(hi[a].abs()))
+            };
+        let heights = tris[j].map(|p| n.dot(&p) - d);
+        heights.iter().all(|&h| h > margin) || heights.iter().all(|&h| h < -margin)
+    };
+    let cross = |i: usize, j: usize| -> bool {
         // Skip topological neighbours (any shared welded vertex).
         let (wi, wj) = (wtri[i], wtri[j]);
-        if wi.iter().any(|x| wj.contains(x)) || aabb_disjoint(&aabbs[i], &aabbs[j]) {
-            return false;
+        !wi.iter().any(|x| wj.contains(x))
+            && !aabb_disjoint(&aabbs[i], &aabbs[j])
+            && !to_one_side(i, j)
+            && !to_one_side(j, i)
+            && triangles_intersect(tris[i], tris[j])
+    };
+    let mut keep = |i: usize, j: usize, found: &mut Vec<(usize, usize)>| -> bool {
+        let pair = (i.min(j), i.max(j));
+        if seen.insert(pair) {
+            found.push(pair);
         }
-        if triangles_intersect(tris[i], tris[j]) {
-            let pair = (i.min(j), i.max(j));
-            if seen.insert(pair) {
-                found.push(pair);
-                return found.len() >= cap;
-            }
-        }
-        false
+        found.len() >= cap
     };
     // NARROW PHASE — triangles co-located in a cell. The exact per-pair AABB
     // test guarantees the grid never turns a non-crossing into a crossing;
-    // it only PRUNES pairs that cannot overlap.
-    for bucket in grid.values() {
-        for a in 0..bucket.len() {
-            for &jb in bucket.iter().skip(a + 1) {
-                if test_pair(bucket[a] as usize, jb as usize, &mut found) {
-                    return found;
+    // it only PRUNES pairs that cannot overlap. The cells are read a batch at
+    // a time, each batch on every core and gathered in the cells' order, so
+    // the pairs found, and where a full list stops, do not depend on timing.
+    // Two triangles that share many cells (the strips of a tall wall share
+    // every one along it) are tested in the first of them alone.
+    const BATCH: usize = 256;
+    let first_shared = |i: u32, j: u32| -> Option<(i64, i64, i64)> {
+        let (a, b) = (plan.spans[i as usize]?, plan.spans[j as usize]?);
+        Some((a[0].0.max(b[0].0), a[1].0.max(b[1].0), a[2].0.max(b[2].0)))
+    };
+    let buckets: Vec<(&(i64, i64, i64), &Vec<u32>)> =
+        grid.iter().filter(|(_, b)| b.len() > 1).collect();
+    for batch in buckets.chunks(BATCH) {
+        use rayon::prelude::*;
+        let crossing: Vec<Vec<(u32, u32)>> = batch
+            .par_iter()
+            .map(|(cell, bucket)| {
+                let mut here = Vec::new();
+                let (sorted, axis) = swept_along(bucket, &aabbs);
+                for (a, &i) in sorted.iter().enumerate() {
+                    // Sorted by where they begin: past this triangle's end
+                    // none overlaps it.
+                    let end = aabbs[i as usize].1[axis] + EPS;
+                    here.extend(
+                        sorted[a + 1..]
+                            .iter()
+                            .take_while(|&&j| aabbs[j as usize].0[axis] <= end)
+                            .filter(|&&j| {
+                                first_shared(i, j) == Some(**cell) && cross(i as usize, j as usize)
+                            })
+                            .map(|&j| (i, j)),
+                    );
                 }
+                here
+            })
+            .collect();
+        for (i, j) in crossing.into_iter().flatten() {
+            if keep(i as usize, j as usize, &mut found) {
+                return found;
             }
         }
     }
@@ -227,7 +300,7 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
     // its normal), only grid triangles whose low end lies in
     // [lo - max_ext, hi] can overlap it -- a binary-searched window of the
     // triangles sorted on that axis. Exact: the window holds every triangle
-    // whose AABB can overlap, and test_pair's AABB test decides the rest.
+    // whose AABB can overlap, and `cross`'s AABB test decides the rest.
     let in_grid: Vec<usize> = (0..n).filter(|&i| plan.spans[i].is_some()).collect();
     let mut max_ext = [0.0f64; 3];
     for &i in &in_grid {
@@ -255,7 +328,7 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
             if x > hi[axis] {
                 break;
             }
-            if test_pair(o, j, &mut found) {
+            if cross(o, j) && keep(o, j, &mut found) {
                 return found;
             }
         }
@@ -263,12 +336,44 @@ fn crossing_pairs(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize)> {
     // Oversized against oversized: each pair once.
     for (k, &o) in plan.oversized.iter().enumerate() {
         for &j in &plan.oversized[k + 1..] {
-            if test_pair(o, j, &mut found) {
+            if cross(o, j) && keep(o, j, &mut found) {
                 return found;
             }
         }
     }
     found
+}
+
+/// The triangles of one cell in the order they begin along an axis, and that
+/// axis: the one they are shortest along for how far they spread over it. The
+/// mesh of a crescent a hundredth of a micrometre wide is eight thousand
+/// strips in a handful of cells, and tested each against each they took
+/// seconds; along the way the strips follow each other, few overlap.
+fn swept_along(bucket: &[u32], aabbs: &[([f64; 3], [f64; 3])]) -> (Vec<u32>, usize) {
+    let overlap = |axis: usize| -> f64 {
+        let (mut lo, mut hi, mut sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+        for &i in bucket {
+            let (a, b) = (aabbs[i as usize].0[axis], aabbs[i as usize].1[axis]);
+            lo = lo.min(a);
+            hi = hi.max(b);
+            sum += b - a;
+        }
+        if hi > lo {
+            sum / (hi - lo)
+        } else {
+            f64::INFINITY
+        }
+    };
+    let shares = [overlap(0), overlap(1), overlap(2)];
+    let axis = (0..3)
+        .min_by(|&a, &b| shares[a].total_cmp(&shares[b]))
+        .unwrap_or(0);
+    let mut sorted = bucket.to_vec();
+    sorted.sort_by(|&i, &j| {
+        let begins = |t: u32| aabbs[t as usize].0[axis];
+        begins(i).total_cmp(&begins(j)).then(i.cmp(&j))
+    });
+    (sorted, axis)
 }
 
 /// Most grid cells one triangle may occupy. A triangle needing more is
@@ -458,8 +563,17 @@ pub fn self_intersection_report(
         chord_tolerance: chord,
         ..TessellationParams::audit()
     };
+    let began = std::time::Instant::now();
     let mesh = tessellate_solid(solid_ref, model, &params);
+    let meshed = began.elapsed();
     let pairs = crossing_pairs(&mesh, CONFIRM_PAIR_CAP);
+    if std::env::var_os("ROSHERA_CERT_PROFILE").is_some() {
+        eprintln!(
+            "[cert-profile] self-intersection: meshed in {meshed:?}, {} pairs in {:?}",
+            pairs.len(),
+            began.elapsed() - meshed
+        );
+    }
     if pairs.is_empty() {
         return SelfIntersectionReport::default();
     }
@@ -586,12 +700,15 @@ const OFF_PATCH_REACH: f64 = 0.05;
 ///   depth over the faces is within the bound but points beside the other
 ///   face would put it over, or the error bar straddles the bound -- is
 ///   UNRESOLVED: "intersects", with what each figure said.
+/// * before the finer meshes: of every two faces that cross on the first,
+///   one keeps to one side of the other's surface -> free ([`stand_off`]).
 ///
 /// Crossings among separate groups of faces are settled separately, each
 /// within the budgets. The coarse verdict stands, as before, when the pair list reached
 /// [`CONFIRM_PAIR_CAP`] (crossings beyond it were never examined), when the
 /// crossing involves more than [`CONFIRM_FACE_BUDGET`] faces, when the
-/// first finer mesh exceeds [`CONFIRM_TRIANGLE_BUDGET`] triangles, when any
+/// first finer mesh exceeds [`CONFIRM_TRIANGLE_BUDGET`] triangles or crosses
+/// [`CONFIRM_PAIR_CAP`] times and its faces do not stand off, when any
 /// involved face is missing or re-tessellates to nothing, and when a
 /// crossing that persists cannot be measured.
 fn judge_crossings(
@@ -605,13 +722,35 @@ fn judge_crossings(
         intersects: true,
         ..SelfIntersectionReport::default()
     };
-    let Some(faces) = crossing_faces(coarse, pairs) else {
-        return stands();
+    // Where finer meshes cannot be asked, or a list of crossings was cut
+    // short: whether every two faces that cross stand off each other is read
+    // from the faces, and needs neither. A sliver a thousandth of a
+    // millimetre thick takes more facets than the budget at the coarse chord
+    // already, and thousands of them cross.
+    let by_the_faces = |mesh: &TriangleMesh| {
+        let every = crossing_pairs(mesh, usize::MAX);
+        if stand_off(model, mesh, &every) {
+            SelfIntersectionReport::default()
+        } else {
+            stands()
+        }
     };
+    let Some(faces) = crossing_faces(coarse, pairs) else {
+        return by_the_faces(coarse);
+    };
+    // Faces that carry more facets already than a finer mesh gives a whole
+    // turn (the walls of a crescent a hundredth of a micrometre wide, sampled
+    // so that their facets do not cross) are read as they are: refined from
+    // stations that close, they took minutes to mesh.
+    let facets = |f: u32| coarse.face_map.iter().filter(|&&g| g == f).count();
+    let dense = faces.iter().all(|&f| facets(f) >= 4 * params.max_segments);
+    if dense && stand_off(model, coarse, pairs) {
+        return SelfIntersectionReport::default();
+    }
     // The established confirmation: every involved face meshed again, once,
     // together. Clean there: free, nothing further asked.
     let Some(first) = finer_mesh_of_faces(model, &faces, params, tessellate) else {
-        return stands();
+        return by_the_faces(coarse);
     };
     let crossing = crossing_pairs(&first, CONFIRM_PAIR_CAP);
     if trace_enabled() {
@@ -626,7 +765,7 @@ fn judge_crossings(
         return SelfIntersectionReport::default();
     }
     if crossing.len() >= CONFIRM_PAIR_CAP {
-        return stands();
+        return by_the_faces(&first);
     }
 
     // What still crosses is settled one GROUP of faces at a time -- faces
@@ -722,6 +861,9 @@ fn settle_group(
     // itself took the certificate from seconds to minutes).
     if plainly_deep(model, first, &crossing) {
         return Settled::Intersects;
+    }
+    if stand_off(model, first, &crossing) {
+        return Settled::Free;
     }
 
     // Measure 1: finer and finer meshes of these faces.
@@ -853,9 +995,12 @@ const DEPTH_QUICK_PAIRS: usize = 32;
 /// nothing: the crossing goes on to the finer meshes and the full
 /// measurement.
 fn plainly_deep(model: &BRepModel, mesh: &TriangleMesh, pairs: &[(usize, usize)]) -> bool {
-    let _scope = crate::tessellation::surface::MembershipCacheScope::enter(model);
+    let trims = Trims::of(model);
     let corners = |t: usize| mesh.triangles[t].map(|v| mesh.vertices[v as usize].position);
     let stride = pairs.len().div_ceil(DEPTH_QUICK_PAIRS).max(1);
+    let mut over: FxHashSet<(u32, u32)> = FxHashSet::default();
+    let mut sides = Sides::default();
+    let mut whole: FxHashSet<(u32, u32)> = FxHashSet::default();
     pairs.iter().step_by(stride).any(|&(i, j)| {
         let (Some(&fa), Some(&fb)) = (mesh.face_map.get(i), mesh.face_map.get(j)) else {
             return false;
@@ -863,13 +1008,252 @@ fn plainly_deep(model: &BRepModel, mesh: &TriangleMesh, pairs: &[(usize, usize)]
         if fa == fb {
             return false;
         }
-        [(fa, i, fb), (fb, j, fa)]
-            .into_iter()
-            .any(|(own, t, other)| {
-                facet_extremes(model, own, &corners(t), other, false)
-                    .is_some_and(|d| d.over_the_face > SELF_INTERSECTION_DEPTH_BOUND)
-            })
+        let key = (fa.min(fb), fa.max(fb));
+        for (own, t, other) in [(fa, i, fb), (fb, j, fa)] {
+            if let Some(d) = facet_extremes(&trims, own, &corners(t), other, false) {
+                sides.count(own, other, &d);
+                if d.over_the_face > SELF_INTERSECTION_DEPTH_BOUND {
+                    over.insert(key);
+                }
+            }
+        }
+        if !over.contains(&key) {
+            return false;
+        }
+        if whole.insert(key) {
+            sides.whole(model, mesh, key);
+        }
+        sides
+            .through(key)
+            .is_some_and(|(d, _)| d > SELF_INTERSECTION_DEPTH_BOUND)
     })
+}
+
+/// How far each of two faces gets on either side of the other's surface,
+/// over all their facets read and the whole of each face
+/// ([`Sides::whole`]): `(own, other)` to the farthest on the side the normal
+/// points to and the farthest on the other, each with its error.
+#[derive(Default)]
+struct Sides(FxHashMap<(u32, u32), [(f64, f64); 2]>);
+
+impl Sides {
+    /// Counts a facet of face `own` read against face `other`.
+    fn count(&mut self, own: u32, other: u32, d: &FaceDepth) {
+        if d.samples > 0 {
+            self.hold(own, other, d.sides);
+        }
+    }
+
+    fn hold(&mut self, own: u32, other: u32, sides: [(f64, f64); 2]) {
+        let far = self.0.entry((own, other)).or_default();
+        for (far, side) in far.iter_mut().zip(sides) {
+            if side.0 > far.0 {
+                *far = side;
+            }
+        }
+    }
+
+    /// Counts the whole of either face against the other's surface: every
+    /// vertex `mesh` has on it, and its boundary edges, along which the
+    /// farthest point either way is searched for. The facets that cross are
+    /// not enough to say that a face stays on one side: a fine mesh's
+    /// crossing facets are a narrow band along the crossing, and a disc that
+    /// reached 0.1 mm out through the wall round it read as staying inside.
+    fn whole(&mut self, model: &BRepModel, mesh: &TriangleMesh, (a, b): (u32, u32)) {
+        for (own, other) in [(a, b), (b, a)] {
+            let mut far = [(0.0_f64, 0.0_f64); 2];
+            let mut reach = |signed: f64| {
+                far[0].0 = far[0].0.max(signed);
+                far[1].0 = far[1].0.max(-signed);
+            };
+            for p in vertices_of(mesh, own) {
+                if let Some(d) = side_of(model, p, other) {
+                    reach(d);
+                }
+            }
+            for d in edge_extremes(model, own, &|p| side_of(model, p, other)) {
+                reach(d);
+            }
+            self.hold(own, other, far);
+        }
+    }
+
+    /// The most two faces can run through each other. Where they cross, each
+    /// has points on both sides of the other's surface; so a face that stays
+    /// on one side of the other's surface does not cross it, wherever the
+    /// other's points lie. (The wall of a rod runs past the plane of a disc
+    /// that touches it from inside, on both sides, and does not cross the
+    /// disc: the disc never leaves the rod.) With its error; `None` where a
+    /// face was not read.
+    fn through(&self, (a, b): (u32, u32)) -> Option<(f64, f64)> {
+        let lesser = |x: (f64, f64), y: (f64, f64)| if x.0 <= y.0 { x } else { y };
+        let own = |k| self.0.get(&k).map(|&[x, y]| lesser(x, y));
+        Some(lesser(own((a, b))?, own((b, a))?))
+    }
+}
+
+/// The vertices `mesh` has on face `own`.
+fn vertices_of(mesh: &TriangleMesh, own: u32) -> Vec<Point3> {
+    let mut seen: FxHashSet<u32> = FxHashSet::default();
+    let facets = mesh.triangles.iter().zip(&mesh.face_map);
+    facets
+        .filter(|(_, &f)| f == own)
+        .flat_map(|(t, _)| *t)
+        .filter(|&v| seen.insert(v))
+        .map(|v| mesh.vertices[v as usize].position)
+        .collect()
+}
+
+/// The greatest and the least of `side` along each boundary edge of face
+/// `own`: from the best of 65 points of the edge, by steps that halve.
+fn edge_extremes(model: &BRepModel, own: u32, side: &dyn Fn(Point3) -> Option<f64>) -> Vec<f64> {
+    const STEPS: usize = 64;
+    const HALVINGS: usize = 40;
+    let loops = model
+        .faces
+        .get(own)
+        .into_iter()
+        .flat_map(|f| std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()));
+    let mut found = Vec::new();
+    for e in loops.flat_map(|l| model.loops.get(l).map_or(&[][..], |l| &l.edges[..])) {
+        let Some((range, curve)) = model
+            .edges
+            .get(*e)
+            .and_then(|e| Some((e.param_range, model.curves.get(e.curve_id)?)))
+        else {
+            continue;
+        };
+        let at = |x: f64| -> Option<f64> {
+            let t = range.start + (range.end - range.start) * x / STEPS as f64;
+            side(curve.point_at(t).ok()?)
+        };
+        let read: Vec<Option<f64>> = (0..=STEPS).map(|k| at(k as f64)).collect();
+        for sign in [1.0, -1.0] {
+            let best = (0..=STEPS)
+                .filter_map(|k| Some((k, sign * read[k]?)))
+                .max_by(|x, y| x.1.total_cmp(&y.1));
+            let Some((k, value)) = best else {
+                continue;
+            };
+            let (mut x, mut held, mut step) = (k as f64, value, 0.5);
+            for _ in 0..HALVINGS {
+                let next = [x - step, x + step]
+                    .into_iter()
+                    .filter(|&x| (0.0..=STEPS as f64).contains(&x))
+                    .filter_map(|x| Some((x, sign * at(x)?)))
+                    .max_by(|p, q| p.1.total_cmp(&q.1));
+                match next {
+                    Some((to, v)) if v > held => (x, held) = (to, v),
+                    _ => step *= 0.5,
+                }
+            }
+            found.push(sign * held);
+        }
+    }
+    found
+}
+
+/// Whether no two of the faces that `crossing` (pairs of facets of `mesh`)
+/// says cross do: of every two, one keeps to one side of the other's
+/// surface ([`keeps_to_one_side`]). A ball that comes out through a rod's
+/// side meets it along their edge so flatly that their facets cross at every
+/// density, and three finer meshes took half a minute to say what this reads
+/// off the faces. Only between planes, cylinders, cones, spheres and tori,
+/// whose distance to one another has few turning points, all of them seen by
+/// a mesh this fine; a freeform face goes on to the finer meshes.
+fn stand_off(model: &BRepModel, mesh: &TriangleMesh, crossing: &[(usize, usize)]) -> bool {
+    let mut pairs: FxHashSet<(u32, u32)> = FxHashSet::default();
+    for &(i, j) in crossing {
+        match (mesh.face_map.get(i), mesh.face_map.get(j)) {
+            (Some(&a), Some(&b)) if a != b => pairs.insert((a.min(b), a.max(b))),
+            _ => return false,
+        };
+    }
+    let mut domains: FxHashMap<u32, Option<Domain<'_>>> = FxHashMap::default();
+    pairs.into_iter().all(|(a, b)| {
+        for f in [a, b] {
+            domains
+                .entry(f)
+                .or_insert_with(|| face_domain(model, f).ok());
+        }
+        let of = |f: u32| domains.get(&f).and_then(Option::as_ref);
+        let (Some(da), Some(db)) = (of(a), of(b)) else {
+            return false;
+        };
+        keeps_to_one_side(model, mesh, (a, da), &db.surface)
+            || keeps_to_one_side(model, mesh, (b, db), &da.surface)
+    })
+}
+
+/// Whether face `own` keeps to one side of the surface `other`, all of it
+/// past the face that lies on it included, to [`ONE_SIDE`], and stands off
+/// it somewhere (a face lying in the surface is on neither side of it): by
+/// every vertex `mesh` has on the face, by its edges, each searched for its
+/// farthest point either way, and by its inside, climbed to the farthest
+/// point either way from the vertex that is farthest.
+fn keeps_to_one_side(
+    model: &BRepModel,
+    mesh: &TriangleMesh,
+    (own, domain): (u32, &Domain<'_>),
+    other: &AnalyticSurface,
+) -> bool {
+    /// How far past the surface a face may read and be on one side of it:
+    /// what the vertices of an edge the two share may stand off it (mm).
+    const ONE_SIDE: f64 = 1e-6;
+    let side = |p: Point3| csi::signed_distance(other, p);
+    let vertices = vertices_of(mesh, own);
+    let along = edge_extremes(model, own, &|p| Some(side(p)));
+    let past = |sign: f64| -> f64 {
+        let edges = along.iter().map(|d| sign * d).fold(f64::MIN, f64::max);
+        let top = vertices
+            .iter()
+            .map(|&p| (sign * side(p), p))
+            .max_by(|x, y| x.0.total_cmp(&y.0));
+        let Some((mut held, mut at)) = top else {
+            return edges;
+        };
+        // As far as the next vertices stand, and halved from there.
+        let mut step = vertices
+            .iter()
+            .map(|p| p.distance(&at))
+            .filter(|d| *d > ONE_SIDE)
+            .fold(f64::MAX, f64::min);
+        for _ in 0..40 {
+            let Some(n) = domain.surface.normal_near(at) else {
+                break;
+            };
+            let e1 = any_perpendicular(n);
+            let e2 = n.cross(&e1);
+            let next = [e1, -e1, e2, -e2]
+                .into_iter()
+                .map(|d| domain.surface.foot(at + d * step))
+                .map(|p| (sign * side(p), p))
+                .filter(|x| x.0 > held && matches!(domain.locate(x.1), Where::Inside(_)))
+                .max_by(|x, y| x.0.total_cmp(&y.0));
+            match next {
+                Some(x) => (held, at) = x,
+                None => step *= 0.5,
+            }
+        }
+        held.max(edges)
+    };
+    let (front, back) = (past(1.0), past(-1.0));
+    front.min(back) <= ONE_SIDE && front.max(back) > 2.0 * ONE_SIDE
+}
+
+/// How far `p` stands off face `other`'s surface, positive on the side its
+/// normal points to; `None` where it has no foot there, or is beyond the
+/// surface's patch by more than [`OFF_PATCH_REACH`].
+fn side_of(model: &BRepModel, p: Point3, other: u32) -> Option<f64> {
+    let surface = model.surfaces.get(model.faces.get(other)?.surface_id)?;
+    let (u, v) = surface
+        .closest_point(&p, crate::math::Tolerance::default())
+        .ok()?;
+    let (q, n) = (surface.point_at(u, v).ok()?, surface.normal_at(u, v).ok()?);
+    let gap = (p - q).magnitude();
+    let signed = (p - q).dot(&n);
+    let perpendicular = gap <= 1e-12 || signed.abs() >= 0.999 * gap;
+    (signed.is_finite() && (perpendicular || gap <= OFF_PATCH_REACH)).then_some(signed)
 }
 
 /// `ROSHERA_SELFX_TRACE` set: print each level of the finer-mesh ladder and
@@ -964,6 +1348,9 @@ fn shared_corner_crossings(mesh: &TriangleMesh, cap: usize) -> Vec<(usize, usize
 ///   never dropped: they are what makes a depth UNRESOLVED when the two
 ///   figures fall on different sides of the bound.
 ///
+/// Neither is more than what the face that crosses least gets on both sides
+/// of the other's surface, over the whole of it ([`Sides::through`]).
+///
 /// Each extreme is searched for, not sampled: from the best of a coarse
 /// grid of the facet, by steps that halve [`DEPTH_SEARCH_HALVINGS`] times.
 /// `error` is how far the figures still moved over the last two halvings.
@@ -974,6 +1361,9 @@ struct FaceDepth {
     error: f64,
     /// Points of either face read at all (zero: nothing was measured).
     samples: usize,
+    /// Of one face's facet: how far its points get on either side of the
+    /// other face's surface, each with its error ([`Sides`]).
+    sides: [(f64, f64); 2],
 }
 
 /// One point of a face read against the other face's surface.
@@ -992,7 +1382,7 @@ fn face_depths(
     mesh: &TriangleMesh,
     pairs: &[(usize, usize)],
 ) -> Option<Vec<((u32, u32), FaceDepth)>> {
-    let _scope = crate::tessellation::surface::MembershipCacheScope::enter(model);
+    let trims = Trims::of(model);
     let corners = |t: usize| mesh.triangles[t].map(|v| mesh.vertices[v as usize].position);
     // Every crossing facet read on the coarse grid first: (face pair, own
     // face, facet, other face, grid figures).
@@ -1008,14 +1398,14 @@ fn face_depths(
             fa,
             i,
             fb,
-            facet_extremes(model, fa, &corners(i), fb, false)?,
+            facet_extremes(&trims, fa, &corners(i), fb, false)?,
         ));
         read.push((
             key,
             fb,
             j,
             fa,
-            facet_extremes(model, fb, &corners(j), fa, false)?,
+            facet_extremes(&trims, fb, &corners(j), fa, false)?,
         ));
     }
     // Then, for each pair of faces, the extremes of the facets the grid
@@ -1026,7 +1416,19 @@ fn face_depths(
     }
     let mut deepest: FxHashMap<(u32, u32), FaceDepth> = FxHashMap::default();
     for (key, members) in by_pair {
+        // The facets that get farthest on either side, of each face: where
+        // its share of the crossing is read ([`Sides`]).
         let mut searched: Vec<usize> = Vec::new();
+        for own in [key.0, key.1] {
+            for side in 0..2 {
+                let far = members
+                    .iter()
+                    .copied()
+                    .filter(|&k| read[k].1 == own && read[k].4.sides[side].0 > 0.0)
+                    .max_by(|&x, &y| read[x].4.sides[side].0.total_cmp(&read[y].4.sides[side].0));
+                searched.extend(far.filter(|k| !searched.contains(k)));
+            }
+        }
         for figure in [
             (|d: &FaceDepth| d.over_the_face) as fn(&FaceDepth) -> f64,
             |d: &FaceDepth| d.counting_beside,
@@ -1044,17 +1446,27 @@ fn face_depths(
             }
         }
         let slot = deepest.entry(key).or_default();
+        let mut sides = Sides::default();
         for &k in &members {
             let (_, own, facet, other, grid) = read[k];
             let d = if searched.contains(&k) {
-                facet_extremes(model, own, &corners(facet), other, true)?
+                facet_extremes(&trims, own, &corners(facet), other, true)?
             } else {
                 grid
             };
+            sides.count(own, other, &d);
             slot.over_the_face = slot.over_the_face.max(d.over_the_face);
             slot.counting_beside = slot.counting_beside.max(d.counting_beside);
             slot.error = slot.error.max(d.error);
             slot.samples += grid.samples;
+        }
+        sides.whole(model, mesh, key);
+        if let Some((through, error)) = sides.through(key) {
+            if through < slot.counting_beside {
+                slot.over_the_face = slot.over_the_face.min(through);
+                slot.counting_beside = through;
+                slot.error = error;
+            }
         }
     }
     let mut out: Vec<((u32, u32), FaceDepth)> = deepest.into_iter().collect();
@@ -1062,27 +1474,68 @@ fn face_depths(
     Some(out)
 }
 
+/// The faces' trims, each read once however many points are asked.
+struct Trims<'m> {
+    model: &'m BRepModel,
+    /// A face's loops as the curves they are; `None` for a freeform surface,
+    /// or loops [`face_domain`] refuses.
+    domains: std::cell::RefCell<FxHashMap<u32, Option<std::rc::Rc<Domain<'m>>>>>,
+    /// The chord polygons of the other faces.
+    _polygons: crate::tessellation::surface::MembershipCacheScope<'m>,
+}
+
+impl<'m> Trims<'m> {
+    fn of(model: &'m BRepModel) -> Self {
+        Trims {
+            model,
+            domains: std::cell::RefCell::default(),
+            _polygons: crate::tessellation::surface::MembershipCacheScope::enter(model),
+        }
+    }
+
+    /// Whether `face` holds the point `p` of its surface, at `(u, v)`. Read
+    /// through chords, a plate's face reached into the hole a shaft fills as
+    /// far as the chords of the hole's rim do, six micrometres, and so did
+    /// the points under its facets: the plate read as cutting into the shaft.
+    fn hold(&self, face: &crate::primitives::face::Face, (u, v): (f64, f64), p: Point3) -> bool {
+        let domain = self
+            .domains
+            .borrow_mut()
+            .entry(face.id)
+            .or_insert_with(|| face_domain(self.model, face.id).ok().map(std::rc::Rc::new))
+            .clone();
+        match domain.map(|d| d.locate(p)) {
+            Some(Where::Inside(_)) => true,
+            Some(Where::Outside) => false,
+            Some(Where::Boundary) | None => {
+                crate::tessellation::surface::point_inside_face_uv_scoped(u, v, face, self.model)
+            }
+        }
+    }
+}
+
 /// The point of face `own` under barycentric `(a, b)` of `facet`, read
 /// against face `other`'s surface; `None` if the lifted point is not on
 /// face `own`, cannot be projected, or is beyond the other surface's patch
 /// by more than [`OFF_PATCH_REACH`].
 fn read_point(
-    model: &BRepModel,
+    trims: &Trims<'_>,
     own: u32,
     facet: &[Point3; 3],
     other: u32,
     (a, b): (f64, f64),
 ) -> Option<Reading> {
+    let model = trims.model;
     let tolerance = crate::math::Tolerance::default();
     let (own_face, other_face) = (model.faces.get(own)?, model.faces.get(other)?);
     let own_surface = model.surfaces.get(own_face.surface_id)?;
     let other_surface = model.surfaces.get(other_face.surface_id)?;
     let on_facet = facet[0] + (facet[1] - facet[0]) * a + (facet[2] - facet[0]) * b;
     let (u, v) = own_surface.closest_point(&on_facet, tolerance).ok()?;
-    if !crate::tessellation::surface::point_inside_face_uv_scoped(u, v, own_face, model) {
+    let p = own_surface.point_at(u, v).ok()?;
+    if !trims.hold(own_face, (u, v), p) {
         return None; // not a point of this face
     }
-    let p = own_surface.point_at(u, v).ok()?;
     let (u, v) = other_surface.closest_point(&p, tolerance).ok()?;
     let (q, n) = (
         other_surface.point_at(u, v).ok()?,
@@ -1098,8 +1551,7 @@ fn read_point(
     if !perpendicular && gap > OFF_PATCH_REACH {
         return None;
     }
-    let over = perpendicular
-        && crate::tessellation::surface::point_inside_face_uv_scoped(u, v, other_face, model);
+    let over = perpendicular && trims.hold(other_face, (u, v), q);
     Some(Reading { signed, over })
 }
 
@@ -1109,15 +1561,16 @@ fn read_point(
 /// without, the grid's own figures are returned (error bar zero: nothing
 /// was refined).
 fn facet_extremes(
-    model: &BRepModel,
+    trims: &Trims<'_>,
     own: u32,
     facet: &[Point3; 3],
     other: u32,
     search: bool,
 ) -> Option<FaceDepth> {
+    let model = trims.model;
     model.faces.get(own)?;
     model.faces.get(other)?;
-    let read = |at: (f64, f64)| read_point(model, own, facet, other, at);
+    let read = |at: (f64, f64)| read_point(trims, own, facet, other, at);
     // The coarse grid: the best start for each of the four extremes
     // (either side; over the other face only, or anywhere).
     let mut samples = 0usize;
@@ -1181,6 +1634,7 @@ fn facet_extremes(
         counting_beside: beside.0.max(over.0),
         error: over.1.max(beside.1),
         samples,
+        sides: [extreme[2], extreme[3]],
     })
 }
 
@@ -1486,49 +1940,85 @@ mod tests {
         );
     }
 
-    /// A pair list that reached the collection cap may be truncated: the
-    /// crossings beyond it were never examined. Even when every listed pair
-    /// re-tests clean (here: triangles of a plain box, which cross nothing),
-    /// the coarse verdict must stand.
+    /// Two walls of long strips that cross share many cells a pair, and each
+    /// pair is tested in one of them: what is found is what testing every
+    /// pair finds, each once.
     #[test]
-    fn a_truncated_crossing_list_is_never_confirmed_away() {
+    fn long_strips_that_cross_are_found_as_by_testing_every_pair() {
+        let mut strips = Vec::new();
+        for k in 0..40 {
+            let at = f64::from(k) * 0.05;
+            strips.push([
+                Point3::new(at, 1.0, -1.0),
+                Point3::new(at + 0.04, 1.0, 1.0),
+                Point3::new(at + 0.02, 1.003, 1.0),
+            ]);
+            strips.push([
+                Point3::new(-1.0, 0.99 + 0.001 * at, at - 1.0),
+                Point3::new(3.0, 1.02 - 0.003 * at, at - 0.96),
+                Point3::new(3.0, 1.01, at - 0.98),
+            ]);
+        }
+        let mesh = tiny_field_plus(1, &strips);
+        let tris: Vec<[Point3; 3]> = mesh
+            .triangles
+            .iter()
+            .map(|t| t.map(|v| mesh.vertices[v as usize].position))
+            .collect();
+        let every: std::collections::BTreeSet<(usize, usize)> = (0..tris.len())
+            .flat_map(|i| (i + 1..tris.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| triangles_intersect(tris[i], tris[j]))
+            .collect();
+        let found = crossing_pairs(&mesh, usize::MAX);
+        assert!(every.len() > 100, "{} crossings", every.len());
+        assert_eq!(found.len(), every.len());
+        assert_eq!(
+            found.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            every
+        );
+    }
+
+    /// A pair list that reached the collection cap may be truncated: the
+    /// crossings beyond it were never examined. The listed pairs testing
+    /// clean says nothing then, and the mesh is read again whole: two bodies
+    /// that overlap still cross though every pair listed is two triangles
+    /// side by side, and a plain box is free.
+    #[test]
+    fn a_truncated_crossing_list_is_read_again_whole() {
+        let judged = |model: &BRepModel, id: SolidId, pairs: &[(usize, usize)]| {
+            let params = |chord_tolerance: f64| TessellationParams {
+                chord_tolerance,
+                ..TessellationParams::audit()
+            };
+            let solid = model.solids.get(id).expect("solid");
+            let coarse = tessellate_solid(solid, model, &params(0.5));
+            assert!(coarse.triangles.len() >= 2, "fixture: a mesh");
+            let tess = |face_id: u32,
+                        p: &TessellationParams,
+                        cache: &EdgeSampleCache,
+                        out: &mut TriangleMesh| {
+                if let Some(face) = model.faces.get(face_id) {
+                    crate::tessellation::surface::tessellate_face(face, model, p, cache, out);
+                }
+            };
+            confirm_crossings(model, &coarse, pairs, &params(0.5 / 16.0), &tess)
+        };
+        let at_cap = vec![(0usize, 1usize); CONFIRM_PAIR_CAP];
+        let (overlapping, id, _) = overlapping_bodies();
+        assert!(
+            !judged(&overlapping, id, &[(0, 1)]),
+            "fixture: the listed pair alone re-tests clean"
+        );
+        assert!(
+            judged(&overlapping, id, &at_cap),
+            "a list at the cap is truncated: what it left out still crosses"
+        );
         let mut model = BRepModel::new();
         let id = match TopologyBuilder::new(&mut model).create_box_3d(10.0, 10.0, 10.0) {
             Ok(GeometryId::Solid(id)) => id,
             other => panic!("expected a solid, got {other:?}"),
         };
-        let solid = model.solids.get(id).expect("solid");
-        let coarse = tessellate_solid(
-            solid,
-            &model,
-            &TessellationParams {
-                chord_tolerance: 0.5,
-                ..TessellationParams::audit()
-            },
-        );
-        assert!(coarse.triangles.len() >= 2, "fixture: a tessellated box");
-        let finer = TessellationParams {
-            chord_tolerance: 0.5 / 16.0,
-            ..TessellationParams::audit()
-        };
-        let tess = |face_id: u32,
-                    p: &TessellationParams,
-                    cache: &EdgeSampleCache,
-                    out: &mut TriangleMesh| {
-            if let Some(face) = model.faces.get(face_id) {
-                crate::tessellation::surface::tessellate_face(face, &model, p, cache, out);
-            }
-        };
-        // Control: below the cap, clean faces DO overturn the verdict.
-        assert!(
-            !confirm_crossings(&model, &coarse, &[(0, 1)], &finer, &tess),
-            "fixture: a box's faces re-test clean"
-        );
-        let at_cap = vec![(0usize, 1usize); CONFIRM_PAIR_CAP];
-        assert!(
-            confirm_crossings(&model, &coarse, &at_cap, &finer, &tess),
-            "a crossing list at the cap is truncated and must not be confirmed away"
-        );
+        assert!(!judged(&model, id, &at_cap), "nothing of a box crosses");
     }
 
     #[test]
@@ -1613,6 +2103,38 @@ mod tests {
             !triangles_intersect(a, d),
             "edge-sharing triangles do not self-intersect"
         );
+    }
+
+    /// Two facets side by side in one flat strip, tens of metres long: never
+    /// a crossing, however the strip is placed. Rounding made about one
+    /// placement in thirty read as one. One of them turned to run through the
+    /// other still is.
+    #[test]
+    fn facets_side_by_side_in_a_long_strip_do_not_cross() {
+        let p = Point3::new;
+        let left = [p(0.0, 0.0, 0.0), p(900.0, 0.0, 0.0), p(0.0, 60_000.0, 0.0)];
+        let right = [
+            p(1000.0, 100.0, 0.0),
+            p(1000.0, 59_000.0, 0.0),
+            p(1900.0, 59_000.0, 0.0),
+        ];
+        let through = [
+            p(300.0, 9_000.0, -500.0),
+            p(300.0, 11_000.0, -500.0),
+            p(300.0, 10_000.0, 500.0),
+        ];
+        let (mut false_ones, mut missed) = (0, 0);
+        for k in 0..2000 {
+            let t = k as f64;
+            let axis = Vector3::new((1.3 * t).sin(), (2.1 * t).cos(), (0.7 * t + 1.0).sin());
+            let at = Vector3::new((3.1 * t).sin(), (1.9 * t).cos(), (2.3 * t).sin()) * 5.0e4;
+            let pose = Matrix4::from_translation(&at)
+                * Matrix4::rotation_axis(Point3::ORIGIN, axis, 0.37 * t).unwrap();
+            let put = |c: [Point3; 3]| c.map(|q| pose.transform_point(&q));
+            false_ones += usize::from(triangles_intersect(put(left), put(right)));
+            missed += usize::from(!triangles_intersect(put(left), put(through)));
+        }
+        assert_eq!((false_ones, missed), (0, 0));
     }
 
     /// NON-BLINDNESS AT AUDIT QUALITY: the segment ceiling was lowered to

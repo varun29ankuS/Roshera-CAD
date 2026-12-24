@@ -3371,8 +3371,8 @@ pub struct PointQueryResponse {
 ///
 /// Returns signed distance (negative inside / positive outside), the
 /// inside/outside/on classification, and the nearest boundary face + point. All
-/// values come from the kernel's analytic `signed_distance` / `nearest_on_solid`
-/// (ray-parity sign, analytic nearest magnitude) — never a tessellation lookup.
+/// values come from one analytic `SignedDistanceField::probe` (nearest boundary
+/// point, side by the pseudonormal there) — never a tessellation lookup.
 /// Read lock only; `404` on unknown id or a degenerate solid with no reachable
 /// boundary face.
 pub async fn point_query(
@@ -3382,7 +3382,7 @@ pub async fn point_query(
     Json(req): Json<PointQueryRequest>,
 ) -> Result<Json<PointQueryResponse>, ApiError> {
     use geometry_engine::math::{Point3, Tolerance};
-    use geometry_engine::queries::{classify_point, nearest_on_solid, signed_distance, PointClass};
+    use geometry_engine::queries::{PointClass, SignedDistanceField};
 
     let sid = id as SolidId;
     let p = Point3::new(req.point[0], req.point[1], req.point[2]);
@@ -3391,19 +3391,20 @@ pub async fn point_query(
     if model.solids.get(sid).is_none() {
         return Err(ApiError::solid_not_found(id));
     }
-    // Nearest boundary point + face (the recoverable handle) and the signed
-    // distance share the same analytic nearest; compute both honestly. A
+    // Nearest boundary point + face (the recoverable handle), the signed
+    // distance and the side all come from one search of the boundary. A
     // `None` here means the (confirmed-existing) solid has no reachable
     // boundary face — degenerate, not an unknown id — but the catalog has no
     // separate code for that; `solid_not_found` is reused as the closest
     // honest fit (see the module-level report).
-    let (face_id, near_pt, dist) =
-        nearest_on_solid(&model, sid, p).ok_or_else(|| ApiError::solid_not_found(id))?;
+    let probe = SignedDistanceField::new(&model, sid)
+        .and_then(|field| field.probe(p))
+        .ok_or_else(|| ApiError::solid_not_found(id))?;
+    let (near_pt, dist) = (probe.nearest.point, probe.nearest.distance);
     // `None` here (the solid exists and has a nearest boundary point) means
     // the SIGN is undetermined -- reported as such, never guessed (A7).
-    let sd = signed_distance(&model, sid, p).map(|(d, _)| d);
-    let class = classify_point(&model, sid, p, Tolerance::default().distance());
-    let classification = match class {
+    let sd = probe.signed_distance();
+    let classification = match probe.class(Tolerance::default().distance()) {
         PointClass::Inside => "inside",
         PointClass::Outside => "outside",
         PointClass::On => "on",
@@ -3420,7 +3421,7 @@ pub async fn point_query(
         signed_distance: sd,
         inside: sd.map(|d| d < 0.0),
         classification: classification.to_string(),
-        nearest_face_id: face_id,
+        nearest_face_id: probe.nearest.face,
         nearest_point: Vec3Wire {
             x: near_pt.x,
             y: near_pt.y,
