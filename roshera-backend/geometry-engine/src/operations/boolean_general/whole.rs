@@ -3,9 +3,12 @@
 //! A face the pipeline cannot read (a spline, a turned or ruled surface it
 //! does not recognise, a loop with a gap) used to refuse the whole boolean,
 //! though the cut were at the other end of the part. Where a box that holds
-//! the face stands clear of every face of the other operand, no intersection
-//! curve crosses it, and it is in the result all or not at all: it goes there
-//! with its own surface and its own edges, and no stage cuts it.
+//! the face stands clear of every face of the other operand, or the face and
+//! its edges are proved clear of those it does not ([`super::standoff`]), no
+//! intersection curve crosses it, and it is in the result all or not at all:
+//! it goes there with its own surface and its own edges, and no stage cuts it.
+//! It may then stand inside the other operand; which side it is on is read
+//! where every region's is, from a point of it.
 //!
 //! The boxes hold the face by construction, not by samples: a spline lies in
 //! the hull of its control points, a ruled surface in the hull of its two
@@ -15,6 +18,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::error::GeneralBooleanError;
+use super::standoff::{self, Against};
 use super::surface::AnalyticSurface;
 use super::tol;
 use crate::math::{Point3, Tolerance, Vector3};
@@ -23,6 +27,8 @@ use crate::primitives::curve::Curve;
 use crate::primitives::face::FaceId;
 use crate::primitives::surface::{GeneralNurbsSurface, RuledSurface, SurfaceOfRevolution};
 use crate::primitives::topology_builder::BRepModel;
+use std::cell::{Cell, OnceCell};
+use std::collections::HashMap;
 
 pub(crate) type Box3 = (Point3, Point3);
 
@@ -97,6 +103,197 @@ pub(crate) fn clear(a: &Box3, b: &Box3) -> bool {
         || apart(a.0.z, a.1.z, b.0.z, b.1.z)
 }
 
+/// A face of either operand, as another is held clear of it.
+#[derive(Clone, Debug)]
+pub(crate) struct Beside {
+    pub side: usize,
+    pub id: FaceId,
+    pub bbox: Box3,
+    /// Its surface, where it was read.
+    on: Option<AnalyticSurface>,
+    /// How far its edges and vertices stand off that ([`stray`]), worked out
+    /// when first asked: its box holds them, its surface does not.
+    stray: OnceCell<Option<f64>>,
+}
+
+impl Beside {
+    pub(crate) fn new(side: usize, id: FaceId, bbox: Box3, on: Option<AnalyticSurface>) -> Self {
+        Beside {
+            side,
+            id,
+            bbox,
+            on,
+            stray: OnceCell::new(),
+        }
+    }
+
+    /// The face to prove what strays `own` from where it is read clear of;
+    /// `None` where only its box is known, or how far its edges stand off its
+    /// surface is not.
+    fn against(&self, model: &BRepModel, own: f64) -> Option<Against> {
+        let on = self.on?;
+        let stray = (*self
+            .stray
+            .get_or_init(|| stray(model, &face_edges(model, self.id)?, &on)))?;
+        Some(Against {
+            on,
+            bbox: self.bbox,
+            margin: CLEAR + stray + own,
+            left: Cell::new(standoff::WORK),
+        })
+    }
+
+    /// Whether everything in `bb` stands clear of this face.
+    pub(crate) fn clear_of_box(&self, model: &BRepModel, bb: &Box3) -> bool {
+        clear(bb, &self.bbox)
+            || self
+                .against(model, 0.0)
+                .is_some_and(|face| standoff::box_clear(bb, &face))
+    }
+
+    /// Whether edge `eid`, held by `bb`, stands clear of this face.
+    pub(crate) fn clear_of_edge(&self, model: &BRepModel, eid: u32, bb: &Box3) -> bool {
+        clear(bb, &self.bbox)
+            || self
+                .against(model, declared(model, &[eid]))
+                .is_some_and(|face| edge_clear(model, eid, &face))
+    }
+
+    /// Whether face `fid`, held with its edges by `bb`, stands clear of this
+    /// one: its surface, and every edge by itself. An edge may stand off its
+    /// face by what it declares, and the margin of both holds what lies
+    /// between them. `told` holds the edges proved clear of this face before,
+    /// for a face beside `fid`, each with the margin it was proved by.
+    fn clear_of_face(
+        &self,
+        model: &BRepModel,
+        fid: FaceId,
+        bb: &Box3,
+        told: &mut HashMap<u32, f64>,
+    ) -> bool {
+        if clear(bb, &self.bbox) {
+            return true;
+        }
+        let Some(edges) = face_edges(model, fid) else {
+            return false;
+        };
+        let Some(face) = self.against(model, declared(model, &edges)) else {
+            return false;
+        };
+        let surface = model
+            .faces
+            .get(fid)
+            .and_then(|f| model.surfaces.get(f.surface_id));
+        surface.is_some_and(|s| standoff::surface_clear(s, &face))
+            && edges.iter().all(|&e| told_clear(model, e, &face, told))
+    }
+}
+
+/// [`edge_clear`], unless `told` holds a proof of it by as wide a margin.
+fn told_clear(model: &BRepModel, eid: u32, face: &Against, told: &mut HashMap<u32, f64>) -> bool {
+    if told.get(&eid).is_some_and(|by| *by >= face.margin) {
+        return true;
+    }
+    let clear = edge_clear(model, eid, face);
+    if clear {
+        told.insert(eid, face.margin);
+    }
+    clear
+}
+
+fn face_edges(model: &BRepModel, fid: FaceId) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for l in model.faces.get(fid)?.all_loops() {
+        out.extend(model.loops.get(l)?.edges.iter().copied());
+    }
+    Some(out)
+}
+
+/// The most any of `edges` declares it may stand off its faces; zero within
+/// [`tol::BAND`], which [`CLEAR`] is ten times over for.
+fn declared(model: &BRepModel, edges: &[u32]) -> f64 {
+    let each = edges.iter().filter_map(|&e| model.edges.get(e));
+    past_band(each.map(|e| e.tolerance).fold(0.0, f64::max))
+}
+
+fn past_band(off: f64) -> f64 {
+    if off > tol::BAND {
+        off
+    } else {
+        0.0
+    }
+}
+
+/// Times [`stray`] lets an edge out by half as much again: from the band to
+/// some ten millimetres.
+const LET_OUT: usize = 40;
+
+/// How far `edges` may stand off `on`, which they bound: what each declares
+/// or its vertices show, let out until its whole curve is proved within it.
+/// What an edge declares may be a few samples' word, and between them it may
+/// bow. Zero within [`tol::BAND`]; `None` where an edge has no such proof.
+fn stray(model: &BRepModel, edges: &[u32], on: &AnalyticSurface) -> Option<f64> {
+    let left = Cell::new(standoff::WORK);
+    let mut most = 0.0_f64;
+    for &eid in edges {
+        let Ends { curve, range, ends } = Ends::of(model, eid)?;
+        let shown = ends
+            .iter()
+            .map(|(_, v)| on.distance(*v))
+            .fold(model.edges.get(eid)?.tolerance, f64::max);
+        let mut by = shown.max(tol::BAND);
+        let mut tries = 0;
+        while !standoff::curve_within(curve, range, on, by, &left) {
+            if tries == LET_OUT {
+                return None;
+            }
+            tries += 1;
+            by *= 1.5;
+        }
+        most = most.max(by);
+    }
+    Some(past_band(most))
+}
+
+/// An edge's curve as the edge runs along it, and where it ends: the curve's
+/// point at the start of the range and at the end, each with the vertex there.
+struct Ends<'m> {
+    curve: &'m dyn Curve,
+    range: (f64, f64),
+    ends: [(Point3, Point3); 2],
+}
+
+impl<'m> Ends<'m> {
+    fn of(model: &'m BRepModel, eid: u32) -> Option<Self> {
+        let edge = model.edges.get(eid)?;
+        let curve = model.curves.get(edge.curve_id)?;
+        let range = (edge.param_range.start, edge.param_range.end);
+        let v = |v: u32| model.vertices.get(v).map(|v| v.point());
+        let (s, e) = (v(edge.start_vertex)?, v(edge.end_vertex)?);
+        let (s, e) = if edge.orientation.is_forward() {
+            (s, e)
+        } else {
+            (e, s)
+        };
+        let ends = [
+            (curve.point_at(range.0).ok()?, s),
+            (curve.point_at(range.1).ok()?, e),
+        ];
+        Some(Ends { curve, range, ends })
+    }
+}
+
+/// Whether edge `eid` is proved clear of `face`: its curve, and the way from
+/// the curve's ends to its vertices.
+fn edge_clear(model: &BRepModel, eid: u32, face: &Against) -> bool {
+    Ends::of(model, eid).is_some_and(|Ends { curve, range, ends }| {
+        standoff::curve_clear(curve, range, face)
+            && ends
+                .iter()
+                .all(|(p, v)| standoff::box_clear(&(p.min(v), p.max(v)), face))
+    })
+}
+
 /// A box holding edge `eid`: its curve's own over the edge, and its vertices,
 /// which on a STEP file's part may stand off the curve.
 pub(crate) fn edge_box(model: &BRepModel, eid: u32) -> Option<Box3> {
@@ -117,22 +314,13 @@ pub(crate) fn edge_box(model: &BRepModel, eid: u32) -> Option<Box3> {
 pub(crate) fn loose_ends(model: &BRepModel, eid: u32) -> [Option<(Point3, Point3)>; 2] {
     let read = || {
         let edge = model.edges.get(eid)?;
-        let curve = model.curves.get(edge.curve_id)?;
-        let at = |t: f64| curve.point_at(t).ok();
-        let v = |v: u32| model.vertices.get(v).map(|v| v.point());
-        let (s, e) = (v(edge.start_vertex)?, v(edge.end_vertex)?);
-        let (s, e) = if edge.orientation.is_forward() {
-            (s, e)
-        } else {
-            (e, s)
-        };
-        let (p, q) = (at(edge.param_range.start)?, at(edge.param_range.end)?);
+        let ends = Ends::of(model, eid)?.ends;
         // Round a closed edge that starts away from its vertex the curve's
         // own ends meet: it is cut at the vertex.
-        if edge.start_vertex == edge.end_vertex && p.distance(&q) <= tol::LINEAR {
+        if edge.start_vertex == edge.end_vertex && ends[0].0.distance(&ends[1].0) <= tol::LINEAR {
             return None;
         }
-        Some([(p, s), (q, e)].map(|(p, v)| (p.distance(&v) > tol::LINEAR).then_some((p, v))))
+        Some(ends.map(|(p, v)| (p.distance(&v) > tol::LINEAR).then_some((p, v))))
     };
     read().unwrap_or([None; 2])
 }
@@ -273,38 +461,45 @@ pub(crate) fn face_box(model: &BRepModel, fid: FaceId) -> Option<Box3> {
 }
 
 /// The faces that could not be read, as faces taken whole: `refused` gives
-/// each with the refusal it met, `read` the side and box of every face that
-/// was read. The first refusal where one of them has no box, comes near a face
-/// of the other operand, or cannot be measured.
+/// each with the refusal it met, `read` every face that was read. The first
+/// refusal where one of them has no box or is not clear of a face of the other
+/// operand; where one cannot be measured, that.
 pub(crate) fn take(
     model: &BRepModel,
-    read: &[(usize, Box3)],
+    read: &[Beside],
     refused: Vec<(usize, FaceId, GeneralBooleanError)>,
 ) -> Result<Vec<WholeFace>, GeneralBooleanError> {
-    let mut boxes = Vec::with_capacity(refused.len());
+    let mut unread = Vec::with_capacity(refused.len());
     for (side, id, why) in &refused {
-        boxes.push((*side, face_box(model, *id).ok_or_else(|| why.clone())?));
+        let bbox = face_box(model, *id).ok_or_else(|| why.clone())?;
+        unread.push(Beside::new(*side, *id, bbox, None));
     }
     let mut all = EMPTY;
-    for (_, bb) in read.iter().chain(&boxes) {
-        join(&mut all, *bb);
+    for f in read.iter().chain(&unread) {
+        join(&mut all, f.bbox);
     }
-    for ((side, bb), (_, _, why)) in boxes.iter().zip(&refused) {
-        if read
-            .iter()
-            .chain(&boxes)
-            .any(|(other, b)| other != side && !clear(bb, b))
-        {
-            return Err(why.clone());
+    // An edge between two of these faces is proved once against each other.
+    let mut told: HashMap<FaceId, HashMap<u32, f64>> = HashMap::new();
+    for (f, (_, _, why)) in unread.iter().zip(&refused) {
+        for other in read.iter().chain(&unread).filter(|o| o.side != f.side) {
+            let told = told.entry(other.id).or_default();
+            if !other.clear_of_face(model, f.id, &f.bbox, told) {
+                return Err(why.clone());
+            }
         }
     }
     let (about, size) = ((all.0 + all.1) * 0.5, all.0.distance(&all.1));
     use rayon::prelude::*;
-    boxes
+    unread
         .into_par_iter()
         .zip(refused)
-        .map(|((side, bbox), (_, id, why))| {
-            let share = measure_face(id, model, about, size).map_err(|_| why)?;
+        .map(|(Beside { side, id, bbox, .. }, _)| {
+            let share = measure_face(id, model, about, size).map_err(|why| {
+                GeneralBooleanError::UnmeasuredFace {
+                    face: id,
+                    why: format!("{why:?}"),
+                }
+            })?;
             let loops = oriented_loops(model, id, &share)?;
             Ok(WholeFace {
                 side,
@@ -369,4 +564,156 @@ pub(crate) fn edge_curve(
         .get(edge.curve_id)
         .ok_or(GeneralBooleanError::Missing("curve"))?;
     Ok((curve, (edge.param_range.start, edge.param_range.end)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::curve::{Arc, Line, ParameterRange, Polyline};
+    use crate::primitives::edge::{Edge, EdgeOrientation};
+
+    /// An edge along x at height `h`, its far vertex `off` its curve's end.
+    fn edge(m: &mut BRepModel, h: f64, off: Vector3, tolerance: f64, forward: bool) -> u32 {
+        let (a, b) = (Point3::new(0.0, 0.0, h), Point3::new(10.0, 0.0, h));
+        let curve = m.curves.add(Box::new(Line::new(a, b)));
+        let end = b + off;
+        let (s, e) = (
+            m.vertices.add(a.x, a.y, a.z),
+            m.vertices.add(end.x, end.y, end.z),
+        );
+        let ((s, e), run) = if forward {
+            ((s, e), EdgeOrientation::Forward)
+        } else {
+            ((e, s), EdgeOrientation::Backward)
+        };
+        m.edges.add(Edge::new_with_tolerance(
+            0,
+            s,
+            e,
+            curve,
+            run,
+            ParameterRange::new(0.0, 1.0),
+            tolerance,
+        ))
+    }
+
+    fn floor() -> AnalyticSurface {
+        AnalyticSurface::plane(Point3::ZERO, Vector3::Z).expect("plane")
+    }
+
+    /// An edge is clear with its curve and the way to both its vertices, or
+    /// not at all.
+    #[test]
+    fn an_edge_is_clear_to_its_vertices() {
+        let face = Against {
+            on: floor(),
+            bbox: (
+                Point3::ZERO - Vector3::ONE * 1e3,
+                Point3::ZERO + Vector3::ONE * 1e3,
+            ),
+            margin: CLEAR,
+            left: Cell::new(standoff::WORK),
+        };
+        let mut m = BRepModel::new();
+        for forward in [true, false] {
+            for (h, down, clear) in [
+                (1.0, 0.0, true),
+                (1.0, 0.9, true),
+                (1.0, 1.0, false),
+                (1.0, 2.0, false),
+                (0.0, 0.0, false),
+                (0.0, -1.0, false),
+            ] {
+                let e = edge(&mut m, h, Vector3::Z * -down, 1e-6, forward);
+                let ends = Ends::of(&m, e).expect("ends").ends;
+                assert!(ends[0].0 == ends[0].1, "each end by its own vertex");
+                let got = edge_clear(&m, e, &face);
+                assert_eq!(got, clear, "height {h}, corner {down} below, {forward}");
+            }
+        }
+        assert!(
+            !edge_clear(&m, u32::MAX, &face),
+            "an edge that is not there"
+        );
+    }
+
+    /// What was proved of an edge by one margin says nothing of a wider one.
+    #[test]
+    fn an_edge_is_told_clear_by_its_own_margin() {
+        let mut m = BRepModel::new();
+        let e = edge(&mut m, 1.5 * CLEAR, Vector3::ZERO, 1e-6, true);
+        let by = |times: f64| Against {
+            on: floor(),
+            bbox: (-Vector3::ONE * 1e3, Vector3::ONE * 1e3),
+            margin: times * CLEAR,
+            left: Cell::new(standoff::WORK),
+        };
+        let mut told = HashMap::new();
+        assert!(told_clear(&m, e, &by(1.0), &mut told));
+        assert!(!told_clear(&m, e, &by(2.0), &mut told));
+        assert!(told_clear(&m, e, &by(1.0), &mut told));
+    }
+
+    /// An edge that bows off its face between its ends strays by that,
+    /// whatever it declares; one whose curve has no proof has no bound.
+    #[test]
+    fn an_edge_strays_as_far_as_it_bows() {
+        let on = floor();
+        let mut m = BRepModel::new();
+        let flat = edge(&mut m, 0.0, Vector3::ZERO, 1e-6, true);
+        for sag in [1e-5_f64, 1e-3, 0.05] {
+            let bowed = edge(&mut m, 0.0, Vector3::ZERO, 1e-6, true);
+            // Ten long, up by `sag` at its middle.
+            let r = (25.0 + sag * sag) / (2.0 * sag);
+            let half = (5.0 / r).asin();
+            let up = 0.5 * std::f64::consts::PI;
+            let mut arc = Arc::new(
+                Point3::new(5.0, 0.0, sag - r),
+                -Vector3::Y,
+                r,
+                up + half,
+                -2.0 * half,
+            )
+            .expect("arc");
+            arc.x_axis = Vector3::X;
+            let curve = m.edges.get(bowed).expect("edge").curve_id;
+            *m.curves.get_mut(curve).expect("curve") = Box::new(arc);
+            let ends = Ends::of(&m, bowed).expect("ends").ends;
+            assert!(ends.iter().all(|(p, v)| p.distance(v) < 1e-8), "{ends:?}");
+            let got = stray(&m, &[flat, bowed], &on).expect("bounded");
+            assert!(sag <= got && got <= 1.51 * sag, "{sag:e}: {got:e}");
+        }
+        let broken = edge(&mut m, 0.0, Vector3::ZERO, 1e-6, true);
+        let curve = m.edges.get(broken).expect("edge").curve_id;
+        let ends = vec![Point3::ZERO, Point3::new(10.0, 0.0, 0.0)];
+        *m.curves.get_mut(curve).expect("curve") = Box::new(Polyline::new(ends).expect("line"));
+        assert_eq!(stray(&m, &[flat, broken], &on), None);
+    }
+
+    /// A face's edges stray by what they declare or by where their corners
+    /// are, whichever is more, and by nothing within the band.
+    #[test]
+    fn edges_stray_by_the_most_of_either() {
+        let on = floor();
+        let mut m = BRepModel::new();
+        for (tolerance, corner, want) in [
+            (1e-6, 0.0, 0.0),
+            (3e-4, 0.0, 3e-4),
+            (1e-6, 2e-3, 2e-3),
+            (3e-3, 2e-3, 3e-3),
+            (1e-7, 5e-7, 0.0),
+        ] {
+            let quiet = edge(&mut m, 0.0, Vector3::ZERO, 1e-6, true);
+            let e = edge(&mut m, 0.0, Vector3::Z * corner, tolerance, true);
+            let got = stray(&m, &[quiet, e], &on).expect("bounded");
+            assert!(
+                (got - want).abs() < 1e-15,
+                "{tolerance:e}, {corner:e}: {got:e}"
+            );
+        }
+        let e = edge(&mut m, 0.0, Vector3::Z, 1e-6, true);
+        assert!(declared(&m, &[e]).abs() < 1e-15);
+        let e = edge(&mut m, 0.0, Vector3::Z, 3e-4, true);
+        assert!((declared(&m, &[e]) - 3e-4).abs() < 1e-15);
+    }
 }

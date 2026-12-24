@@ -195,19 +195,62 @@ fn a_saw_through_an_edge_with_a_gap_at_its_far_end() {
     }
 }
 
+/// The rod's skin through the corner itself, and short of it by 2e-6 mm in
+/// x and in y, 2.8e-6 mm in all.
 #[test]
 fn a_cut_at_the_gapped_corner_is_refused() {
-    let got = cut(Vector3::X * -1e-4, BooleanOp::Difference, |m| {
-        rod(m, 40.0, 30.0, 5.0)
-    });
-    assert!(
-        matches!(
-            got,
-            Err(GeneralBooleanError::Domain(DomainError::Gap { .. }))
-        ),
-        "{:?}",
-        got.err()
-    );
+    for off in [0.0, 2e-6] {
+        let by = 5.0 / 2.0_f64.sqrt() + off;
+        let got = cut(Vector3::X * -1e-4, BooleanOp::Difference, |m| {
+            rod(m, 40.0 - by, 30.0 - by, 5.0)
+        });
+        assert!(
+            matches!(
+                got,
+                Err(GeneralBooleanError::Domain(DomainError::Gap { .. }))
+            ),
+            "{off}: {:?}",
+            got.err()
+        );
+    }
+}
+
+/// A rod that takes both sides next to the gapped corner and leaves the corner
+/// itself standing, 0.66 mm off the rod and within its box.
+#[test]
+fn a_hole_whose_box_holds_the_gapped_corner() {
+    // Out of the rod each side leaves a segment 4 off its axis.
+    let round = 25.0 * PI - 2.0 * (25.0 * 0.8_f64.acos() - 12.0);
+    for (op, want) in [
+        (BooleanOp::Difference, BLOCK - 10.0 * round),
+        (BooleanOp::Intersection, 10.0 * round),
+    ] {
+        let (m, got) = cut(Vector3::X * -1e-4, op, |m| rod(m, 36.0, 26.0, 5.0))
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        let v = volume(&m, got);
+        assert!((v - want).abs() <= 1e-9 * want, "{op:?}: {v}, want {want}");
+    }
+    // Swallowing it, the corner goes with what the rod takes: a quarter of the
+    // circle whole, two cut off 3.5 from its middle, and the square between it
+    // and the corner; or, about the corner, one quarter.
+    let strip = 0.5 * (3.5 * 12.75_f64.sqrt() + 25.0 * 0.7_f64.asin());
+    for (x, y, taken) in [
+        (36.5, 26.5, 6.25 * PI + 2.0 * strip + 3.5 * 3.5),
+        (40.0, 30.0, 6.25 * PI),
+    ] {
+        for (op, want) in [
+            (BooleanOp::Difference, BLOCK - 10.0 * taken),
+            (BooleanOp::Intersection, 10.0 * taken),
+        ] {
+            let (m, got) = cut(Vector3::X * -1e-4, op, |m| rod(m, x, y, 5.0))
+                .unwrap_or_else(|e| panic!("{op:?} at {x}: {e}"));
+            let v = volume(&m, got);
+            assert!(
+                (v - want).abs() <= 1e-9 * want,
+                "{op:?} at {x}: {v}, want {want}"
+            );
+        }
+    }
 }
 
 /// An edge the saw cuts whose far end stands off its corner sideways: it is

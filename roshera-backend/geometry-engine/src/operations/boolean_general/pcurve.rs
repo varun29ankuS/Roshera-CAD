@@ -116,6 +116,12 @@ impl TrimCurve<'_> {
         }
     }
 
+    /// Whether it is a spline: polynomial pieces of any shape and length,
+    /// where a line's or a conic's lie evenly.
+    pub(crate) fn is_spline(&self) -> bool {
+        matches!(self, TrimCurve::Edge(e) if matches!(e.form, Form::Spline(_)))
+    }
+
     /// The distance from `p` to the curve over `[lo, hi]`, and the
     /// parameter of the nearest point.
     pub(crate) fn nearest(&self, p: Point3, lo: f64, hi: f64) -> (f64, f64) {

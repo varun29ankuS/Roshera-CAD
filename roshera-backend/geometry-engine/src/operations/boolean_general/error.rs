@@ -195,6 +195,16 @@ pub enum GeneralBooleanError {
         /// The edge.
         edge: u32,
     },
+    /// An operand face that the pipeline cannot cut, and need not, but whose
+    /// share of the solid the exact boundary integral does not measure. Taken
+    /// whole its share is needed; carries the integral's reason.
+    #[error("general boolean: face {face} is clear of the cut, but cannot be measured: {why}")]
+    UnmeasuredFace {
+        /// The face.
+        face: u32,
+        /// The integral's reason.
+        why: String,
+    },
     /// The model has no such solid, or an entity the solid names is missing.
     #[error("general boolean: the model has no {0}")]
     Missing(&'static str),

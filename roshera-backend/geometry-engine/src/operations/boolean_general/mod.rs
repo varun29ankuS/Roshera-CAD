@@ -69,6 +69,7 @@ pub(crate) mod snap;
 pub(crate) mod spline;
 pub mod split;
 pub mod ssi;
+pub(crate) mod standoff;
 pub mod surface;
 pub mod swept;
 pub mod tol;

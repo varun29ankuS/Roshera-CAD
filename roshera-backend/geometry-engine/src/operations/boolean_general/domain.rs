@@ -11,8 +11,8 @@
 //! near the boundary gets the side it is on.
 //!
 //! Ported from springrep `src/boolean/domain.rs` (`UvMap`, `Trim`, `uv_rate`,
-//! `rate_of`, `pole_rate`, `SegmentGrid`, `chords`, `chord_mids`,
-//! `trim_angle`, `OnBoundary`, `Where`, `DomainOf`/`Domain` and its winding,
+//! `rate_of`, `pole_rate`, `SegmentGrid`, `chords`, `chord_mids`
+//! (here `chord_arcs`), `trim_angle`, `OnBoundary`, `Where`, `DomainOf`/`Domain` and its winding,
 //! location and interior-point methods, `scan_candidates`, `polygon_area`,
 //! `wrap_angle`, `continue_image`, `direction_angle`) (MIT OR Apache-2.0,
 //! Copyright (c) 2026 Springcraft, Inc.). See `geometry-engine/NOTICE`.
@@ -31,6 +31,10 @@
 //!   operation), no `Frozen` domain (springrep's thread-crossing copy: these
 //!   trims borrow the model) and no bounding-volume tree over many loops;
 //!   the surfaces of revolution's double cover does not arise.
+//! - A spline trim is sampled piece by piece, not evenly over its range, and
+//!   its arc is read at three places of a chord, not one (`Trim::marks`,
+//!   [`arc_of`]): a notch in a long spline lay unseen between two samples, and
+//!   a point in it read as inside the face.
 
 // Reason: loop, trim, sample and chord vectors are indexed by positions
 // bounded by their own lengths (built together in `Domain::new`), and the
@@ -192,18 +196,33 @@ impl Trim<'_> {
     /// axis; a gap is stepped through more finely until the walk arrives at
     /// the trim's own end.
     pub(crate) fn polyline(&self, s: &AnalyticSurface, n: usize) -> Vec<Vector2> {
+        self.polyline_at(s, &self.even(n))
+    }
+
+    /// The parameters of `n + 1` points evenly from start to end.
+    fn even(&self, n: usize) -> Vec<f64> {
+        (0..=n).map(|i| self.param(i as f64 / n as f64)).collect()
+    }
+
+    /// [`Trim::polyline`] at these parameters, the trim's ends first and last.
+    fn polyline_at(&self, s: &AnalyticSurface, marks: &[f64]) -> Vec<Vector2> {
         let periodic = s.u_period().is_some() || s.v_period().is_some();
         let projected = matches!(self.map, UvMap::Projected);
         let lifts = projected && s.u_period().is_some();
         let mut sub = 1;
         loop {
-            let mut out = Vec::with_capacity(n + 1);
+            let mut out = Vec::with_capacity(marks.len());
             out.push(self.uv0);
             let mut hint = self.uv0;
             let mut at = self.t0;
-            let steps = n * sub;
+            let steps = (marks.len() - 1) * sub;
             for j in 1..=steps {
-                let t = self.param(j as f64 / steps as f64);
+                let (i, part) = ((j - 1) / sub, (j - 1) % sub + 1);
+                let t = if part == sub {
+                    marks[i + 1]
+                } else {
+                    marks[i] + (marks[i + 1] - marks[i]) * part as f64 / sub as f64
+                };
                 let near = self.uv(s, t, hint);
                 let uv = match self.curve.as_ref() {
                     Some(c) if lifts => lift_onto(s, c, (at, hint), t, near).unwrap_or(near),
@@ -223,18 +242,32 @@ impl Trim<'_> {
         }
     }
 
-    /// The steps its image is sampled at: [`SAMPLES`], or two to each
-    /// polynomial piece of its curve where that is more.
-    pub(crate) fn steps(&self) -> usize {
-        let pieces = match (&self.map, &self.curve) {
-            (UvMap::Projected, Some(c)) => {
-                c.breakpoints(self.t0.min(self.t1), self.t0.max(self.t1))
-                    .len()
-                    + 1
-            }
-            _ => 1,
+    /// The parameters its image is sampled at: [`SAMPLES`] steps, or two to
+    /// each polynomial piece of its curve where that is more. A spline's
+    /// pieces may be of any length, so each has its own steps: a step over a
+    /// whole piece would not see what the curve does there.
+    fn marks(&self) -> Vec<f64> {
+        let (UvMap::Projected, Some(c)) = (&self.map, &self.curve) else {
+            return self.even(SAMPLES);
         };
-        (2 * pieces).max(SAMPLES)
+        let mut ends = c.breakpoints(self.t0.min(self.t1), self.t0.max(self.t1));
+        let pieces = ends.len() + 1;
+        if !c.is_spline() {
+            return self.even((2 * pieces).max(SAMPLES));
+        }
+        if self.t1 < self.t0 {
+            ends.reverse();
+        }
+        ends.push(self.t1);
+        let each = SAMPLES.div_ceil(pieces).max(2);
+        let mut out = vec![self.t0];
+        let mut from = self.t0;
+        for to in ends {
+            out.extend((1..each).map(|k| from + (to - from) * k as f64 / each as f64));
+            out.push(to);
+            from = to;
+        }
+        out
     }
 
     pub(crate) fn reversed(&self) -> Self {
@@ -535,17 +568,50 @@ fn chords<'s>(tr: &Trim, samples: &'s [Vector2], ends: &'s mut [Vector2; 2]) -> 
     }
 }
 
-/// Where the trim itself passes at the middle of each of its [`chords`].
-fn chord_mids(s: &AnalyticSurface, tr: &Trim, samples: &[Vector2]) -> Vec<Vector2> {
-    let mut ends = [Vector2::ZERO; 2];
+/// The parameters [`chords`] run between.
+fn chord_ends<'s>(tr: &Trim, marks: &'s [f64], ends: &'s mut [f64; 2]) -> &'s [f64] {
+    if tr.straight().is_some() {
+        *ends = [tr.param(0.0), tr.param(1.0)];
+        return ends;
+    }
+    marks
+}
+
+/// Where the trim itself passes at the middle of its chord from `a` to `b`,
+/// and how far it stands off the chord: there, and for a spline a quarter of
+/// the way from either end as well, since a cubic may cross its chord at the
+/// middle. What a cubic in the plane does over the chord follows from two of
+/// the three: it stands off no more than 1.2 times the most of them.
+fn arc_of(
+    s: &AnalyticSurface,
+    tr: &Trim,
+    (ta, a): (f64, Vector2),
+    (tb, b): (f64, Vector2),
+) -> (Vector2, f64) {
+    let mid = (a + b) * 0.5;
+    let m = tr.uv(s, 0.5 * (ta + tb), mid);
+    let mut dev = m.distance(&mid);
+    if tr.curve.as_ref().is_some_and(TrimCurve::is_spline) {
+        for f in [0.25, 0.75] {
+            let on = a + (b - a) * f;
+            dev = dev.max(tr.uv(s, ta + (tb - ta) * f, on).distance(&on));
+        }
+    }
+    (m, dev)
+}
+
+/// [`arc_of`] each of the trim's [`chords`].
+fn chord_arcs(
+    s: &AnalyticSurface,
+    tr: &Trim,
+    marks: &[f64],
+    samples: &[Vector2],
+) -> Vec<(Vector2, f64)> {
+    let (mut ends, mut at) = ([Vector2::ZERO; 2], [0.0; 2]);
     let pts = chords(tr, samples, &mut ends);
-    let n = pts.len() - 1;
-    (0..n)
-        .map(|i| {
-            let ta = tr.param(i as f64 / n as f64);
-            let tb = tr.param((i + 1) as f64 / n as f64);
-            tr.uv(s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
-        })
+    let ts = chord_ends(tr, marks, &mut at);
+    (1..pts.len())
+        .map(|i| arc_of(s, tr, (ts[i - 1], pts[i - 1]), (ts[i], pts[i])))
         .collect()
 }
 
@@ -555,16 +621,17 @@ const MAX_DEPTH: u32 = 48;
 /// The angle the trim sweeps as seen from `q`, exactly: each chord stands in
 /// for its arc only once the arc lies well clear of `q`; and `clear` brought
 /// down to how far `q` stands clear of the trim (each chord's distance less
-/// four times what its arc stands off it at its middle).
+/// four times what its arc stands off it, [`arc_of`]).
 fn trim_angle_clear(
     s: &AnalyticSurface,
     tr: &Trim,
-    samples: &[Vector2],
-    mids: &[Vector2],
+    (marks, samples): (&[f64], &[Vector2]),
+    arcs: &[(Vector2, f64)],
     q: Vector2,
     clear: &mut f64,
 ) -> f64 {
-    /// The chord from `a` to `b`, whose arc passes through `m` at its middle.
+    /// The chord from `a` to `b`, whose arc passes through `m` at its middle
+    /// and stands off it by `dev`.
     #[allow(clippy::too_many_arguments)]
     fn rec(
         s: &AnalyticSurface,
@@ -572,32 +639,30 @@ fn trim_angle_clear(
         q: Vector2,
         (ta, a): (f64, Vector2),
         (tb, b): (f64, Vector2),
-        m: Vector2,
+        (m, dev): (Vector2, f64),
         depth: u32,
         clear: &mut f64,
     ) -> f64 {
         let tm = 0.5 * (ta + tb);
         let mid = (a + b) * 0.5;
-        let dev = m.distance(&mid);
         let d = segment_distance(q, a, b);
         if depth >= MAX_DEPTH || dev * 4.0 < d || dev <= 1e-15 * (1.0 + mid.magnitude()) {
             *clear = clear.min(d - 4.0 * dev);
             return angle(a - q, b - q);
         }
         let mut half = |(t0, p0): (f64, Vector2), (t1, p1): (f64, Vector2)| {
-            let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
-            rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1, clear)
+            let arc = arc_of(s, tr, (t0, p0), (t1, p1));
+            rec(s, tr, q, (t0, p0), (t1, p1), arc, depth + 1, clear)
         };
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
     }
-    let mut ends = [Vector2::ZERO; 2];
+    let (mut ends, mut at) = ([Vector2::ZERO; 2], [0.0; 2]);
     let pts = chords(tr, samples, &mut ends);
-    let n = pts.len() - 1;
+    let ts = chord_ends(tr, marks, &mut at);
     let mut sum = 0.0;
-    for i in 0..n {
-        let ta = tr.param(i as f64 / n as f64);
-        let tb = tr.param((i + 1) as f64 / n as f64);
-        sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0, clear);
+    for (i, &arc) in arcs.iter().enumerate() {
+        let (a, b) = ((ts[i], pts[i]), (ts[i + 1], pts[i + 1]));
+        sum += rec(s, tr, q, a, b, arc, 0, clear);
     }
     sum
 }
@@ -647,10 +712,10 @@ pub(crate) struct Domain<'a> {
     pub lo: Vector2,
     pub hi: Vector2,
     boxes: Vec<Vec<(Point3, Point3)>>,
-    /// Each trim's [`Trim::steps`]-step polyline.
-    samples: Vec<Vec<Vec<Vector2>>>,
-    /// Each trim's [`chord_mids`], worked out at the first winding asked for.
-    mids: OnceCell<Vec<Vec<Vec<Vector2>>>>,
+    /// Each trim's [`Trim::marks`], and its polyline through them.
+    samples: Vec<Vec<(Vec<f64>, Vec<Vector2>)>>,
+    /// Each trim's [`chord_arcs`], worked out at the first winding asked for.
+    arcs: OnceCell<Vec<Vec<Vec<(Vector2, f64)>>>>,
 }
 
 /// A joint of a face's loop whose two edges end apart.
@@ -676,13 +741,14 @@ const WHOLE: f64 = 1e-6;
 
 impl<'a> Domain<'a> {
     pub(crate) fn new(surface: AnalyticSurface, reversed: bool, loops: Vec<Vec<Trim<'a>>>) -> Self {
-        let samples: Vec<Vec<Vec<Vector2>>> = loops
+        let sampled = |tr: &Trim| {
+            let marks = tr.marks();
+            let points = tr.polyline_at(&surface, &marks);
+            (marks, points)
+        };
+        let samples: Vec<Vec<(Vec<f64>, Vec<Vector2>)>> = loops
             .iter()
-            .map(|l| {
-                l.iter()
-                    .map(|tr| tr.polyline(&surface, tr.steps()))
-                    .collect()
-            })
+            .map(|l| l.iter().map(sampled).collect())
             .collect();
         let boxes = loops
             .iter()
@@ -692,7 +758,7 @@ impl<'a> Domain<'a> {
             Vector2::new(f64::INFINITY, f64::INFINITY),
             Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
         );
-        for &p in samples.iter().flatten().flatten() {
+        for &p in samples.iter().flatten().flat_map(|(_, points)| points) {
             lo = Vector2::new(lo.x.min(p.x), lo.y.min(p.y));
             hi = Vector2::new(hi.x.max(p.x), hi.y.max(p.y));
         }
@@ -706,7 +772,7 @@ impl<'a> Domain<'a> {
             hi,
             boxes,
             samples,
-            mids: OnceCell::new(),
+            arcs: OnceCell::new(),
         }
     }
 
@@ -719,16 +785,16 @@ impl<'a> Domain<'a> {
         self.loops.iter().flatten()
     }
 
-    /// Each loop's trims' chord middles.
-    fn mids(&self) -> &Vec<Vec<Vec<Vector2>>> {
-        self.mids.get_or_init(|| {
+    /// Each loop's trims' arcs.
+    fn arcs(&self) -> &Vec<Vec<Vec<(Vector2, f64)>>> {
+        self.arcs.get_or_init(|| {
             self.loops
                 .iter()
                 .zip(&self.samples)
                 .map(|(l, samples)| {
                     l.iter()
                         .zip(samples)
-                        .map(|(tr, pl)| chord_mids(&self.surface, tr, pl))
+                        .map(|(tr, (marks, pl))| chord_arcs(&self.surface, tr, marks, pl))
                         .collect()
                 })
                 .collect()
@@ -742,8 +808,10 @@ impl<'a> Domain<'a> {
         let total: f64 = self
             .trims()
             .zip(self.samples.iter().flatten())
-            .zip(self.mids().iter().flatten())
-            .map(|((tr, pl), mids)| trim_angle_clear(&self.surface, tr, pl, mids, uv, &mut clear))
+            .zip(self.arcs().iter().flatten())
+            .map(|((tr, (marks, pl)), arcs)| {
+                trim_angle_clear(&self.surface, tr, (marks, pl), arcs, uv, &mut clear)
+            })
             .sum();
         (total / TAU, (0.5 * clear).max(0.0))
     }
@@ -1162,4 +1230,119 @@ pub(crate) fn continue_image(
     }
     let h = continue_image(tr, s, (t0, mid), hint, halve_u, depth + 1);
     continue_image(tr, s, (mid, t1), h, halve_u, depth + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::curve::NurbsCurve;
+    use std::rc::Rc;
+
+    /// A face of the plane z = 0 whose one edge is the closed cubic spline
+    /// through these control points, a piece to each three of them.
+    fn turns_about(points: &[[f64; 2]], ends: &[f64], at: [f64; 2]) -> i64 {
+        let mut knots = vec![ends[0]; 4];
+        ends[1..].iter().for_each(|&k| knots.extend([k; 3]));
+        knots.push(ends[ends.len() - 1]);
+        let points: Vec<Point3> = points
+            .iter()
+            .map(|p| Point3::new(p[0], p[1], 0.0))
+            .collect();
+        let start = Vector2::new(points[0].x, points[0].y);
+        let weights = vec![1.0; points.len()];
+        let curve = NurbsCurve::new(3, points, weights, knots).unwrap();
+        let edge = Rc::new(super::super::edge_curve::EdgeCurve::read(&curve).unwrap());
+        let trim = Trim {
+            piece: 0,
+            forward: true,
+            curve: Some(TrimCurve::Edge(edge)),
+            pole: Point3::ZERO,
+            t0: ends[0],
+            t1: ends[ends.len() - 1],
+            map: UvMap::Projected,
+            uv0: start,
+            uv1: start,
+            v0: 0,
+            v1: 0,
+            kind: TrimKind::Edge,
+            tol: tol::LINEAR,
+        };
+        let plane = AnalyticSurface::Plane {
+            frame: super::super::surface::Frame {
+                origin: Point3::ZERO,
+                x: Vector3::X,
+                y: Vector3::Y,
+                z: Vector3::Z,
+            },
+        };
+        Domain::new(plane, false, vec![vec![trim]])
+            .winding(Vector2::new(at[0], at[1]))
+            .abs()
+    }
+
+    /// The control points between `corners` for straight pieces.
+    fn straight(corners: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        corners
+            .windows(2)
+            .flat_map(|w| {
+                let at = |f: f64| [0, 1].map(|i| w[0][i] + (w[1][i] - w[0][i]) * f);
+                [at(1.0 / 3.0), at(2.0 / 3.0), w[1]]
+            })
+            .collect()
+    }
+
+    /// A square with a notch in its foot that takes a hundredth of the
+    /// spline's range.
+    #[test]
+    fn a_short_piece_of_a_long_spline_is_seen() {
+        let corners = [
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 8.0],
+            [6.0, 8.0],
+            [6.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 0.0],
+        ];
+        let mut points = vec![corners[0]];
+        points.extend(straight(&corners));
+        let ends = [0.0, 1.02, 1.04, 1.06, 1.08, 2.0, 3.0, 4.0, 5.0];
+        for (at, turns) in [
+            ([5.0, 4.0], 0),
+            ([5.0, 9.0], 1),
+            ([2.0, 4.0], 1),
+            ([5.0, -1.0], 0),
+        ] {
+            assert_eq!(turns_about(&points, &ends, at), turns, "{at:?}");
+        }
+    }
+
+    /// `y = 80 x (x - 1/4) (x - 1/2)`: over the first half of the piece it
+    /// crosses its chord at the middle, and stands off it either side.
+    #[test]
+    fn a_cubic_that_crosses_its_chord_is_seen() {
+        let mut points = vec![[0.0, 0.0]];
+        points.extend([
+            [1.0 / 3.0, 10.0 / 3.0],
+            [2.0 / 3.0, -40.0 / 3.0],
+            [1.0, 30.0],
+        ]);
+        points.extend(straight(&[
+            [1.0, 30.0],
+            [5.0, 30.0],
+            [5.0, -5.0],
+            [0.0, -5.0],
+            [0.0, 0.0],
+        ]));
+        let ends = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = |x: f64| 80.0 * x * (x - 0.25) * (x - 0.5);
+        for x in [0.05, 0.106, 0.2, 0.3, 0.394, 0.45, 0.7] {
+            for by in [-0.3, -0.03, 0.03, 0.3] {
+                let turns = turns_about(&points, &ends, [x, y(x) + by]);
+                assert_eq!(turns, i64::from(by < 0.0), "{x} {by}");
+            }
+        }
+    }
 }

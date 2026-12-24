@@ -112,6 +112,9 @@
 //! shell on top of it added every void instead of removing it.
 
 mod free;
+mod sphere_interior;
+
+pub use sphere_interior::record_sphere_interiors;
 
 use rayon::prelude::*;
 use std::collections::HashMap;

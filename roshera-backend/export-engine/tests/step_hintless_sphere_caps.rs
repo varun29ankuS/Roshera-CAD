@@ -5,9 +5,12 @@
 
 //! A sphere face bounded by ONE loop round a pole bounds two caps, and which
 //! one is the face is not in the loop alone. A boolean records the face's
-//! interior point (`BRepModel::cap_apex_hint`); a face read from STEP or from
-//! a `.ros` snapshot carries none, and the producers wind such a loop
-//! differently: the boolean keeps the face on the loop's left about the
+//! interior point (`BRepModel::cap_apex_hint`), and so does the STEP importer;
+//! a face read from a `.ros` snapshot carries none, nor does one from STEP
+//! whose neighbours do not tell its side. Every STEP reading is asked twice,
+//! with the points the importer records and with them taken away. The
+//! producers wind such a loop differently: the boolean keeps the face on the
+//! loop's left about the
 //! SURFACE normal, ISO 10303-42 (and so the STEP importer) about the FACE's
 //! outward normal. For a face turned inward (a ball's dent in a rod) the two
 //! are opposite.
@@ -351,16 +354,22 @@ async fn misplaced(dent: bool, via_ros: bool) -> Vec<String> {
                 .import_step_content(&step, "caps")
                 .expect("STEP import");
             assert!(
-                imported.cap_apex_hint.is_empty(),
-                "the importer records no interior point"
+                !imported.cap_apex_hint.is_empty(),
+                "the importer records an interior point"
             );
-            let (bad, tried, shown) = wrong_points(&imported, &pose, &truth(dent));
-            eprintln!("{what} {pose_name} STEP {reading:?}: {bad} of {tried} points wrong");
-            if bad > 0 {
-                wrong.push(format!(
-                    "{what} {pose_name} STEP {reading:?}: {bad} of {tried} wrong; {}",
-                    shown.join("; ")
-                ));
+            for hint in ["with", "without"] {
+                if hint == "without" {
+                    imported.cap_apex_hint.clear();
+                }
+                let (bad, tried, shown) = wrong_points(&imported, &pose, &truth(dent));
+                let told = format!("{what} {pose_name} STEP {reading:?} {hint} a hint");
+                eprintln!("{told}: {bad} of {tried} points wrong");
+                if bad > 0 {
+                    wrong.push(format!(
+                        "{told}: {bad} of {tried} wrong; {}",
+                        shown.join("; ")
+                    ));
+                }
             }
         }
         if !via_ros {

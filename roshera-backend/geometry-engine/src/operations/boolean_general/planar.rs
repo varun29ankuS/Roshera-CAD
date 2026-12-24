@@ -77,7 +77,7 @@ use super::split::{split_curves, BaseCurve, Origin, Piece, Split};
 use super::ssi::{self, BranchCurve, SurfaceIntersection};
 use super::surface::{AnalyticSurface, Frame};
 use super::tol;
-use super::whole::{self, Box3, Whole, WholeFace};
+use super::whole::{self, Beside, Box3, Whole, WholeFace};
 use crate::math::{BBox, Point3, Tolerance, Vector2, Vector3};
 use crate::operations::BooleanOp;
 use crate::primitives::curve::{Curve, Line};
@@ -156,6 +156,12 @@ pub(crate) struct OpFace<'m> {
 impl OpFace<'_> {
     fn is_plane(&self) -> bool {
         matches!(self.surface, AnalyticSurface::Plane { .. })
+    }
+
+    /// Whether the face's own curves hold the point `p` of its surface.
+    fn holds(&self, p: Point3) -> bool {
+        let uv = self.dom.surface.project(p);
+        self.dom.inside_image(uv).is_some()
     }
 
     /// The outward unit normal at the face's point `p`.
@@ -1070,23 +1076,33 @@ impl<'m> Work<'m> {
                 }
             }
         }
+        let mut beside: Vec<Beside> = faces
+            .iter()
+            .map(|f| Beside::new(f.side, f.id, f.bbox, Some(f.surface)))
+            .collect();
         let whole = if refused.is_empty() {
             Vec::new()
         } else {
-            let read: Vec<_> = faces.iter().map(|f| (f.side, f.bbox)).collect();
-            whole::take(model, &read, refused)?
+            whole::take(model, &beside, refused)?
         };
-        let boxes: Vec<(usize, Box3)> = faces
-            .iter()
-            .map(|f| (f.side, f.bbox))
-            .chain(whole.iter().map(|f| (f.side, f.bbox)))
-            .collect();
+        beside.extend(
+            whole
+                .iter()
+                .map(|f| Beside::new(f.side, f.id, f.bbox, None)),
+        );
         // Whether what `bb` holds of operand `side` is clear of every face of
         // the other, so that nothing cuts it.
         let apart = |side: usize, bb: Box3| {
-            boxes
+            beside
                 .iter()
-                .all(|(other, b)| *other == side || whole::clear(&bb, b))
+                .all(|other| other.side == side || other.clear_of_box(model, &bb))
+        };
+        let edge_apart = |side: usize, eid: u32| {
+            whole::edge_box(model, eid).is_some_and(|bb| {
+                beside
+                    .iter()
+                    .all(|other| other.side == side || other.clear_of_edge(model, eid, &bb))
+            })
         };
         for f in &faces {
             for j in &f.dom.joints {
@@ -1137,7 +1153,7 @@ impl<'m> Work<'m> {
                         edges[f.side].insert(eid, e);
                     }
                     Err(why @ GeneralBooleanError::UnsupportedCurve { .. }) => {
-                        if !whole::edge_box(model, eid).is_some_and(|bb| apart(f.side, bb)) {
+                        if !edge_apart(f.side, eid) {
                             return Err(why);
                         }
                         kept[f.side].insert(eid, keep_edge(model, eid, &mut pool)?);
@@ -2660,12 +2676,17 @@ impl<'m> Work<'m> {
     /// Points inside a region of face `f`, the one farthest from its loops
     /// first ([`Work::probe`]), then the others a scan finds, for a probe
     /// that lands where the other operand touches the face and no ray from
-    /// it can be read.
+    /// it can be read. The scan reads the loops as they are drawn, in chords,
+    /// and a wavy edge may pass a chord's far side: only a point the face's
+    /// own curves hold is one. None may be.
     fn probes(&self, f: usize, region: &Region, unbounded: bool) -> Vec<Point3> {
         let face = &self.faces[f];
         if unbounded {
             if let Chart::Sphere { c, r, d, .. } = face.chart {
-                return vec![c + d * r];
+                return Some(c + d * r)
+                    .filter(|&p| face.holds(p))
+                    .into_iter()
+                    .collect();
             }
         }
         let geo = self.geo(f);
@@ -2673,14 +2694,15 @@ impl<'m> Work<'m> {
             .iter()
             .map(|l| super::piece::loop_polygon(&geo, l))
             .collect();
-        let mut found: Vec<(Vector2, f64)> = arrange::interior_points(&polys)
-            .into_iter()
-            .take(PROBES)
-            .collect();
-        found.extend(arrange::spread_points(&polys).into_iter().take(PROBES));
-        found
-            .into_iter()
-            .map(|(q, _)| face.chart.inverse(q))
+        let held = |found: Vec<(Vector2, f64)>| {
+            found
+                .into_iter()
+                .map(move |(q, _)| face.chart.inverse(q))
+                .filter(move |&p| face.holds(p))
+                .take(PROBES)
+        };
+        held(arrange::interior_points(&polys))
+            .chain(held(arrange::spread_points(&polys)))
             .collect()
     }
 
