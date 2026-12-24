@@ -19,6 +19,7 @@ mod certify_solids_batch;
 mod clear_geometry;
 mod closed_edge_bore_rim_blends;
 mod coedge_orientation_invariant;
+mod coil;
 mod construction_consistency;
 mod continuity_smooth_joint;
 mod cyl_sphere_boolean;

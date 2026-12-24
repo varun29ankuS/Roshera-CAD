@@ -11036,7 +11036,7 @@ fn v_of_row(j: usize, jlo: usize, jhi: usize, v_lo: f64, v_hi: f64) -> f64 {
 ///   * no inner loops;
 ///   * boundary is exactly two OPEN arc edges (`> 2` cached samples, distinct
 ///     endpoints — NOT a closed full-circle seam) plus exactly two straight
-///     rails (each one edge), and the two arcs carry equal sample counts.
+///     rails (each one edge), and each arc turns one way round the axis.
 /// Anything else declines and falls through to `curved_cdt`.
 fn tessellate_cylinder_edge_band_conforming(
     face: &Face,
@@ -11110,7 +11110,8 @@ fn tessellate_cylinder_edge_band_conforming(
     }
     // Where each arc sample sits round the axis, as a fraction of the band's
     // sweep from its first rail (0) to its second (1). Rails are rulings, so
-    // both arcs start and end at the same angles.
+    // both arcs start and end at the same angles. The angle is added up sample
+    // by sample: a band may run past half a turn, or round several times.
     let Ok(axis) = cyl.axis.normalize() else {
         return false;
     };
@@ -11118,27 +11119,28 @@ fn tessellate_cylinder_edge_band_conforming(
         let w = p - cyl.origin;
         w - axis * w.dot(&axis)
     };
-    let r_start = radial(a0[0]);
-    let angle = |p: Point3| {
-        let r = radial(p);
-        r_start.cross(&r).dot(&axis).atan2(r_start.dot(&r))
+    let angles = |arc: &[Point3]| -> Vec<f64> {
+        let mut at = 0.0;
+        let turned = arc.windows(2).map(|w| {
+            let (a, b) = (radial(w[0]), radial(w[1]));
+            at += a.cross(&b).dot(&axis).atan2(a.dot(&b));
+            at
+        });
+        std::iter::once(0.0).chain(turned).collect()
     };
-    let sweep = angle(a0[a0.len() - 1]);
-    if sweep.abs() < 1e-12 {
+    let (f0, f1) = (angles(&a0), angles(&a1));
+    let (sweep, other) = (f0[f0.len() - 1], f1[f1.len() - 1]);
+    // Arcs a turn or more apart are not two sides of one band.
+    if sweep.abs() < 1e-12 || (sweep - other).abs() > std::f64::consts::PI {
         return false;
     }
     // Each arc must turn one way round the axis for the walk below.
-    let fractions = |arc: &[Point3]| -> Option<Vec<f64>> {
-        let f: Vec<f64> = arc.iter().map(|&p| angle(p) / sweep).collect();
+    let fractions = |arc: Vec<f64>, sweep: f64| -> Option<Vec<f64>> {
+        let f: Vec<f64> = arc.iter().map(|a| a / sweep).collect();
         f.windows(2).all(|w| w[1] > w[0]).then_some(f)
     };
-    let (f0, f1) = if a0.len() == a1.len() {
-        (Vec::new(), Vec::new())
-    } else {
-        let (Some(f0), Some(f1)) = (fractions(&a0), fractions(&a1)) else {
-            return false;
-        };
-        (f0, f1)
+    let (Some(f0), Some(f1)) = (fractions(f0, sweep), fractions(f1, other)) else {
+        return false;
     };
 
     let orient_sign = face.orientation.sign();
@@ -11162,20 +11164,14 @@ fn tessellate_cylinder_edge_band_conforming(
     };
     let r0 = row(mesh, &a0);
     let r1 = row(mesh, &a1);
-    // Open-band stitch (no wraparound — the ruled band is not closed in θ).
-    if r0.len() == r1.len() {
-        for i in 0..r0.len() - 1 {
-            emit_outward_triangle(mesh, r0[i], r0[i + 1], r1[i + 1]);
-            emit_outward_triangle(mesh, r0[i], r1[i + 1], r1[i]);
-        }
-        return true;
-    }
-    // Different counts: walk both arcs round the axis together, advancing
+    // Open-band stitch (no wraparound — the ruled band is not closed in θ):
+    // walk both arcs round the axis together, advancing
     // whichever's next sample comes first, so every triangle spans the band
     // along the wall's straight rulings. Joining samples of one arc to each
     // other instead (what the general triangulator did on CADGenBench part
     // 130, whose top arc rises 0.9 mm over the quarter turn) cuts a facet
-    // flat across the curve, 77 degrees off the wall.
+    // flat across the curve, 77 degrees off the wall. So does joining them by
+    // their count, where two arcs of as many samples run at different paces.
     let (mut i, mut j) = (0usize, 0usize);
     while i + 1 < r0.len() || j + 1 < r1.len() {
         let advance0 = if i + 1 >= r0.len() {

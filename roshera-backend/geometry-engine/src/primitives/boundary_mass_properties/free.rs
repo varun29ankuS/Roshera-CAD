@@ -24,7 +24,8 @@
 //!   Between the two the track is bridged while the edge stands still.
 //!
 //! The roles of the surface's own parameters are exchanged where a loop winds
-//! in its `v`, so that loops wind in `u` alone.
+//! in its `v`, so that loops wind in `u` alone, and where `v` is the longer
+//! way, in smooth pieces, and no loop can wind in `u`.
 
 use super::*;
 use crate::math::Tolerance;
@@ -146,6 +147,17 @@ impl<'a> Sheet<'a> {
         self.closed.swap(0, 1);
         self.breaks.swap(0, 1);
         self.find_collapsed()
+    }
+
+    /// Whether `v` runs over more smooth pieces than `u` and the two may
+    /// change places. The inner rule runs over every piece between a point
+    /// and `v_ref`, so up a coil the measure would cost the square of its
+    /// length. Not where a loop may wind in `u`, nor where a side in `v` is a
+    /// point that `v` is to be measured from.
+    fn longer_up(&self) -> bool {
+        self.breaks[1].len() > self.breaks[0].len()
+            && !self.closed[0]
+            && self.collapsed == [false; 2]
     }
 
     fn span(&self, k: usize) -> f64 {
@@ -981,6 +993,10 @@ pub(super) fn integrate(
         .flat_map(|s| &s.samples)
         .fold(check_size, |m, p| m.max(p.magnitude()));
     let mut sheet = Sheet::new(&*prep.surface, reach, check_size)?;
+
+    if sheet.longer_up() {
+        sheet.swap()?;
+    }
 
     // ── The loops over the surface, and which way they wind.
     let mut followed = follow_loops(prep, &sheet, allowed)?;
