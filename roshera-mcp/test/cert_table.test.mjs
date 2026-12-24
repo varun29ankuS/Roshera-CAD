@@ -57,6 +57,18 @@ const rowOf = (o, name) => {
   return row;
 };
 
+check("a shell too thin to tell is said not to be verified, not turned inward", () => {
+  const row = (shells) =>
+    rowOf({ ...SOUND, sound: false, shells_outward: false, misoriented_shells: shells }, "Shells face outward");
+  const inward = { shell_id: 1, role: "outer", signed_volume: -5, verified: true };
+  const unknown = { shell_id: 2, role: "outer", signed_volume: 1e-9, verified: false };
+  assert.match(row([inward]), /1 turned inward/);
+  assert.doesNotMatch(row([inward]), /not verified/);
+  assert.match(row([unknown]), /1 not verified/);
+  assert.doesNotMatch(row([unknown]), /turned inward/);
+  assert.match(row([inward, unknown]), /1 turned inward, 1 not verified/);
+});
+
 check("the header names the part and the overall verdict", () => {
   assert.match(lines(SOUND)[0], /part 7/);
   assert.match(lines(SOUND)[0], /SOUND$/);

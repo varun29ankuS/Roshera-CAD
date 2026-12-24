@@ -61,7 +61,9 @@ fn blocking_why(conjunct: &str) -> &'static str {
         "watertight" => "the mesh of this face has open edges: the solid is not closed here",
         "manifold" => "a mesh edge here is shared by three or more facets",
         "oriented" => "facets here wind the same way as a neighbour across a shared edge",
-        "shells_outward" => "a shell encloses volume of the wrong sign for its role",
+        "shells_outward" => {
+            "a shell faces the wrong way, or is too thin to tell which way it faces"
+        }
         "mesh_quality" => {
             "a facet here crosses the face boundary or folds off the surface by more than its chord"
         }

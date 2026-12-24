@@ -68,7 +68,7 @@ const CHECKS: ReadonlyArray<{
     verdict: (o) => o.shells_outward,
     value: (o) =>
       Array.isArray(o.misoriented_shells) && o.misoriented_shells.length
-        ? `${o.misoriented_shells.length} turned inward`
+        ? shellsNote(o.misoriented_shells)
         : undefined,
   },
   { icon: "⨯", name: "No self-intersection", verdict: (o) => o.self_intersection_free },
@@ -122,4 +122,16 @@ export function certificateTable(o: any): string {
   const facts: string[] = [];
   if (typeof o?.euler_characteristic === "number") facts.push(`Euler characteristic χ = ${o.euler_characteristic}`);
   return [header, rule, ...rows, ...(facts.length ? [rule, ...facts] : [])].join("\n");
+}
+
+/** How many shells are turned inward, and how many are too thin to tell. */
+function shellsNote(shells: Array<{ verified?: boolean }>): string {
+  const unverified = shells.filter((s) => s.verified === false).length;
+  const inward = shells.length - unverified;
+  return [
+    inward ? `${inward} turned inward` : "",
+    unverified ? `${unverified} not verified` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
 }

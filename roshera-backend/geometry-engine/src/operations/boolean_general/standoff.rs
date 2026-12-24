@@ -47,6 +47,10 @@
 //! of the face's box instead, and different cells by different proofs: what
 //! is proved is that no point of the patch comes within the margin of the
 //! face. The whole patch is tested, not the part inside the face's trims.
+//!
+//! A face on a plane, a cylinder or a cone may be held clear too
+//! ([`trimmed_clear`]): a rectangle, or the strip between two circles, is such
+//! a patch of degree 1 by 1 or 2 by 1.
 
 // Reason: nets and grids are indexed within the sizes they are built with.
 #![allow(clippy::indexing_slicing)]
@@ -156,6 +160,106 @@ pub(crate) fn curve_within(
         nets.iter()
             .all(|n| within(n, on, by).is_some_and(|ways| cell_clear(n, &ways, &face, 0, left)))
     })
+}
+
+/// Whether a face on `s`, a plane, a cylinder or a cone, whose edges `rim`
+/// holds, is proved clear of `face`. Between the lowest and the highest of its
+/// edges the whole way round is tested, and a plane's face as a rectangle, so
+/// a face that is only part of that may stand clear and not be told so.
+/// `false` for any other surface.
+pub(crate) fn trimmed_clear(s: &AnalyticSurface, rim: &Box3, face: &Against) -> bool {
+    let nets = match *s {
+        AnalyticSurface::Plane { frame } => rectangle(&frame, rim).map(|n| vec![n]),
+        AnalyticSurface::Cylinder { frame, radius } => {
+            let (lo, hi) = reach_along(rim, &frame, frame.z);
+            barrel(&frame, (lo, radius), (hi, radius))
+        }
+        AnalyticSurface::Cone { frame, half_angle } => {
+            // A face may hold the apex with no edge there.
+            let (_, hi) = reach_along(rim, &frame, frame.z);
+            let hi = hi.max(0.0);
+            barrel(&frame, (0.0, 0.0), (hi, hi * half_angle.tan()))
+        }
+        _ => None,
+    };
+    nets.is_some_and(|nets| nets.iter().all(|n| net_clear(n, face)))
+}
+
+/// How far along `a` from `frame`'s origin `bb` reaches.
+fn reach_along(bb: &Box3, frame: &Frame, a: Vector3) -> (f64, f64) {
+    super::whole::heights(*bb, frame.origin, a)
+}
+
+/// The rectangle of `frame`'s plane that holds what `rim` does of it.
+fn rectangle(frame: &Frame, rim: &Box3) -> Option<Net> {
+    let ((x0, x1), (y0, y1)) = (
+        reach_along(rim, frame, frame.x),
+        reach_along(rim, frame, frame.y),
+    );
+    let corner = |x: f64, y: f64| {
+        let p = frame.origin + frame.x * x + frame.y * y;
+        let far = furthest(&[p, frame.origin]).max(x.abs()).max(y.abs());
+        around(&p, far, exact(1.0)?)
+    };
+    let at = vec![
+        corner(x0, y0)?,
+        corner(x0, y1)?,
+        corner(x1, y0)?,
+        corner(x1, y1)?,
+    ];
+    Some(Net { p: 1, q: 1, at })
+}
+
+/// The surface straight between two circles about `frame`'s axis, each given
+/// by its height and its radius: a cylinder, or a cone from its apex.
+fn barrel(frame: &Frame, low: (f64, f64), high: (f64, f64)) -> Option<Vec<Net>> {
+    let ring = |(h, r): (f64, f64)| {
+        let centre = frame.origin + frame.z * h;
+        // The unit circle's own pieces, so that both rings run alike.
+        let unit = Circle::new(Point3::ZERO, frame.z, 1.0).ok()?.to_nurbs();
+        let far = furthest(&[frame.origin]).max(h.abs()) + 2.0 * r.abs();
+        let net: Vec<Homogeneous> = unit
+            .control_points
+            .iter()
+            .zip(&unit.weights)
+            .map(|(x, &w)| around(&(centre + *x * r), far, worked_out(w, w)?))
+            .collect::<Option<_>>()?;
+        let (k, p) = (&unit.knots, unit.degree);
+        spans(k, p, net.len())?
+            .into_iter()
+            .map(|s| bezier(&net[s - p..=s], k, p, s))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (a, b) = (ring(low)?, ring(high)?);
+    Some(
+        a.into_iter()
+            .zip(b)
+            .map(|(a, b)| Net {
+                p: a.len() - 1,
+                q: 1,
+                at: a.into_iter().zip(b).flat_map(|(x, y)| [x, y]).collect(),
+            })
+            .collect(),
+    )
+}
+
+/// The largest coordinate of `ps`.
+fn furthest(ps: &[Point3]) -> f64 {
+    ps.iter().fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    })
+}
+
+/// `p`, worked out from numbers as large as `far`, of weight `w`.
+fn around(p: &Point3, far: f64, w: Interval) -> Option<Homogeneous> {
+    Some(weighed(
+        [
+            worked_out(p.x, far)?,
+            worked_out(p.y, far)?,
+            worked_out(p.z, far)?,
+        ],
+        w,
+    ))
 }
 
 /// Whether everything in `bb` is proved clear of `face`.
@@ -321,11 +425,7 @@ fn bezier(points: &[Homogeneous], k: &[f64], p: usize, s: usize) -> Option<Vec<H
 /// `c` over `range` as Bezier pieces that hold it.
 fn curve_nets(c: &dyn Curve, range: (f64, f64)) -> Option<Vec<Net>> {
     let any = c.as_any();
-    let reach = |ps: &[Point3]| {
-        ps.iter().fold(0.0_f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        })
-    };
+    let reach = furthest;
     if let Some(line) = any.downcast_ref::<Line>() {
         // Between the edge's ends, which may be nearer than the segment's.
         let ends = [c.point_at(range.0).ok()?, c.point_at(range.1).ok()?];

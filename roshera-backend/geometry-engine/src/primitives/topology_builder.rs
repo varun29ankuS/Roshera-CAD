@@ -3779,8 +3779,20 @@ impl BRepModel {
                 .to_string(),
             );
         }
-        if !misoriented_shells.is_empty() {
-            let witnesses = misoriented_shells
+        for m in misoriented_shells.iter().filter(|m| !m.verified) {
+            errors.push(format!(
+                concat!(
+                    "cert: shells_outward=false — not verified: {} shell {} holds less ",
+                    "than its mesh stands off its faces, and the faces have no exact ",
+                    "measure that tells which way it faces"
+                ),
+                m.role.label(),
+                m.shell_id
+            ));
+        }
+        let inside_out: Vec<_> = misoriented_shells.iter().filter(|m| m.verified).collect();
+        if !inside_out.is_empty() {
+            let witnesses = inside_out
                 .iter()
                 .map(|m| {
                     format!(
@@ -3799,7 +3811,7 @@ impl BRepModel {
                     "a void negative; a body turned inside-out, or a void filed as a ",
                     "peer body): {}"
                 ),
-                misoriented_shells.len(),
+                inside_out.len(),
                 witnesses
             ));
         }
@@ -8674,6 +8686,7 @@ fn blocking_evidence(
                 vec![
                     ("shell".into(), m.shell_id as f64),
                     ("signed_volume".into(), m.signed_volume),
+                    ("verified".into(), f64::from(u8::from(m.verified))),
                 ],
             );
         }

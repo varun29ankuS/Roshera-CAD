@@ -666,8 +666,9 @@ fn vertex_bodies(model: &BRepModel, solid: SolidId, mesh: &TriangleMesh) -> Opti
 /// wrong by that much over their area. A shell that encloses less than that --
 /// the ring a ball leaves round a rod a hair thinner -- is measured from its
 /// exact faces instead ([`exact_shell_volume`]); its mesh volume has the sign
-/// the facets happen to give it. Where the exact measure cannot tell either,
-/// the mesh's sign stands.
+/// the facets happen to give it. Where the exact measure cannot tell either, a
+/// finer mesh is asked; where that stands off by as much as the shell holds
+/// too, the shell is returned as not verified.
 pub fn misoriented_shells(
     model: &BRepModel,
     solid: SolidId,
@@ -679,6 +680,7 @@ pub fn misoriented_shells(
     let Some(solid_ref) = model.solids.get(solid) else {
         return Vec::new();
     };
+    let mut finer: Option<(Vec<Option<ShellSum>>, f64)> = None;
     let mut shells: Vec<(u32, ShellRole)> = vec![(solid_ref.outer_shell, ShellRole::Outer)];
     shells.extend(solid_ref.inner_shells.iter().map(|&s| (s, ShellRole::Void)));
     shells.extend(solid_ref.peer_shells.iter().map(|&s| (s, ShellRole::Peer)));
@@ -692,10 +694,77 @@ pub fn misoriented_shells(
         }
     }
 
-    // Per shell: reference vertex, 6·signed volume, 6·unsigned tetra volume,
-    // 2·area of its curved faces, reach from the reference vertex.
-    let mut sums: Vec<Option<(crate::math::Vector3, f64, f64, f64, f64)>> =
-        vec![None; shells.len()];
+    let sums = shell_sums(model, mesh, &shell_of_face, shells.len());
+    let mut wrong = Vec::new();
+    for (index, (&(shell_id, role), sum)) in shells.iter().zip(sums).enumerate() {
+        let Some(sum) = sum else { continue };
+        let mut volume = sum.six_signed / 6.0;
+        let mut told = !sum.within(chord);
+        if !told {
+            if let Some(v) = exact_shell_volume(model, shell_id, sum.about, 2.0 * sum.reach) {
+                (volume, told) = (v, true);
+            }
+        }
+        if !told {
+            let (sums, off) = finer.get_or_insert_with(|| {
+                let params = TessellationParams::default();
+                let off = crate::tessellation::effective_params(solid_ref, model, &params)
+                    .chord_tolerance;
+                let mesh = tessellate_solid(solid_ref, model, &params);
+                (shell_sums(model, &mesh, &shell_of_face, shells.len()), off)
+            });
+            if let Some(fine) = sums.get(index).copied().flatten() {
+                if !fine.within(*off) {
+                    (volume, told) = (fine.six_signed / 6.0, true);
+                }
+            }
+        }
+        // A sign rounding could give is no witness.
+        let wrong_way = volume * role.expected_volume_sign() < 0.0
+            && (sum.within(chord) || volume.abs() * 6.0 > 1e-6 * sum.six_unsigned);
+        if wrong_way || !told {
+            wrong.push(MisorientedShell {
+                shell_id,
+                role,
+                signed_volume: volume,
+                verified: told,
+            });
+        }
+    }
+    wrong
+}
+
+/// What a mesh says of one shell.
+#[derive(Clone, Copy)]
+struct ShellSum {
+    /// One of its own vertices: the point its volume is summed about.
+    about: crate::math::Point3,
+    /// Six times the signed volume, and the same with every tetrahedron
+    /// counted as positive.
+    six_signed: f64,
+    six_unsigned: f64,
+    /// Twice the area of its curved faces.
+    twice_curved: f64,
+    /// How far it reaches from `about`.
+    reach: f64,
+}
+
+impl ShellSum {
+    /// Whether the shell holds no more than a mesh standing `chord` off its
+    /// curved faces may be wrong by.
+    fn within(&self, chord: f64) -> bool {
+        self.twice_curved > 0.0 && self.six_signed.abs() / 6.0 <= chord * 0.5 * self.twice_curved
+    }
+}
+
+/// `mesh`'s sum for each of `count` shells; none for one it has no facet of.
+fn shell_sums(
+    model: &BRepModel,
+    mesh: &TriangleMesh,
+    shell_of_face: &FxHashMap<u32, usize>,
+    count: usize,
+) -> Vec<Option<ShellSum>> {
+    let mut sums: Vec<Option<ShellSum>> = vec![None; count];
     let mut curved: FxHashMap<u32, bool> = FxHashMap::default();
     for (t, tri) in mesh.triangles.iter().enumerate() {
         let Some((face_id, &index)) = mesh
@@ -720,13 +789,19 @@ pub fn misoriented_shells(
         let Some(slot) = sums.get_mut(index) else {
             continue;
         };
-        let entry = slot.get_or_insert((p0, 0.0, 0.0, 0.0, 0.0));
-        let r = entry.0;
+        let entry = slot.get_or_insert(ShellSum {
+            about: p0,
+            six_signed: 0.0,
+            six_unsigned: 0.0,
+            twice_curved: 0.0,
+            reach: 0.0,
+        });
+        let r = entry.about;
         let six = (p0 - r).dot(&(p1 - r).cross(&(p2 - r)));
-        entry.1 += six;
-        entry.2 += six.abs();
+        entry.six_signed += six;
+        entry.six_unsigned += six.abs();
         for p in [p0, p1, p2] {
-            entry.4 = entry.4.max((p - r).magnitude());
+            entry.reach = entry.reach.max((p - r).magnitude());
         }
         let is_curved = *curved.entry(face_id).or_insert_with(|| {
             model
@@ -736,30 +811,11 @@ pub fn misoriented_shells(
                 .is_none_or(|s| s.surface_type() != SurfaceType::Plane)
         });
         if is_curved {
-            entry.3 += (p1 - p0).cross(&(p2 - p0)).magnitude();
+            entry.twice_curved += (p1 - p0).cross(&(p2 - p0)).magnitude();
         }
     }
 
-    shells
-        .iter()
-        .zip(sums)
-        .filter_map(|(&(shell_id, role), sum)| {
-            let (about, six_signed, six_unsigned, twice_curved, reach) = sum?;
-            let volume = six_signed / 6.0;
-            let exact = (volume.abs() <= chord * 0.5 * twice_curved)
-                .then(|| exact_shell_volume(model, shell_id, about, 2.0 * reach))
-                .flatten();
-            let wrong_way = match exact {
-                Some(v) => v * role.expected_volume_sign() < 0.0,
-                None => six_signed * role.expected_volume_sign() < -1e-6 * six_unsigned,
-            };
-            wrong_way.then_some(MisorientedShell {
-                shell_id,
-                role,
-                signed_volume: exact.unwrap_or(volume),
-            })
-        })
-        .collect()
+    sums
 }
 
 /// The signed volume `shell`, `size` across, encloses, from its exact faces
@@ -3471,5 +3527,163 @@ mod corner_projection_tests {
             }
         }
         assert!(asked > 10_000, "only {asked} corners");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod thin_shell_direction_tests {
+    //! A shell that holds less than its mesh stands off its faces, on a
+    //! surface with no exact measure.
+    use super::*;
+    use crate::math::{MathResult, Matrix4, Point3, Tolerance, Vector3};
+    use crate::primitives::surface::{
+        OffsetSurface, Surface, SurfaceIntersectionResult, SurfacePoint, SurfaceType,
+    };
+    use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    /// The surface it wraps, of a kind the exact measure does not know.
+    #[derive(Debug)]
+    struct Unmeasured {
+        inner: Box<dyn Surface>,
+    }
+
+    impl Surface for Unmeasured {
+        fn surface_type(&self) -> SurfaceType {
+            self.inner.surface_type()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn Surface> {
+            Box::new(Unmeasured {
+                inner: self.inner.clone_box(),
+            })
+        }
+        fn evaluate_full(&self, u: f64, v: f64) -> MathResult<SurfacePoint> {
+            self.inner.evaluate_full(u, v)
+        }
+        fn point_at(&self, u: f64, v: f64) -> MathResult<Point3> {
+            self.inner.point_at(u, v)
+        }
+        fn normal_at(&self, u: f64, v: f64) -> MathResult<Vector3> {
+            self.inner.normal_at(u, v)
+        }
+        fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
+            self.inner.parameter_bounds()
+        }
+        fn is_closed_u(&self) -> bool {
+            self.inner.is_closed_u()
+        }
+        fn is_closed_v(&self) -> bool {
+            self.inner.is_closed_v()
+        }
+        fn is_periodic_u(&self) -> bool {
+            self.inner.is_periodic_u()
+        }
+        fn is_periodic_v(&self) -> bool {
+            self.inner.is_periodic_v()
+        }
+        fn period_u(&self) -> Option<f64> {
+            self.inner.period_u()
+        }
+        fn period_v(&self) -> Option<f64> {
+            self.inner.period_v()
+        }
+        fn transform(&self, matrix: &Matrix4) -> Box<dyn Surface> {
+            self.inner.transform(matrix)
+        }
+        fn type_name(&self) -> &'static str {
+            self.inner.type_name()
+        }
+        fn closest_point(&self, point: &Point3, tolerance: Tolerance) -> MathResult<(f64, f64)> {
+            self.inner.closest_point(point, tolerance)
+        }
+        fn closest_point_near(
+            &self,
+            point: &Point3,
+            seed: (f64, f64),
+            tolerance: Tolerance,
+        ) -> MathResult<(f64, f64)> {
+            self.inner.closest_point_near(point, seed, tolerance)
+        }
+        fn offset_exact(&self, distance: f64, tolerance: Tolerance) -> MathResult<OffsetSurface> {
+            self.inner.offset_exact(distance, tolerance)
+        }
+        fn intersect(
+            &self,
+            other: &dyn Surface,
+            tolerance: Tolerance,
+        ) -> Vec<SurfaceIntersectionResult> {
+            self.inner.intersect(other, tolerance)
+        }
+    }
+
+    /// A ball of radius `r`, on its own surface or on one not measured.
+    fn ball(r: f64, measured: bool) -> (BRepModel, SolidId) {
+        let mut m = BRepModel::new();
+        let id = match TopologyBuilder::new(&mut m).create_sphere_3d(Point3::ORIGIN, r) {
+            Ok(GeometryId::Solid(s)) => s,
+            other => panic!("a ball: {other:?}"),
+        };
+        if !measured {
+            let ids: Vec<_> = m.surfaces.iter().map(|(i, _)| i).collect();
+            for i in ids {
+                let inner = m.surfaces.get(i).expect("surface").clone_box();
+                m.surfaces.replace(i, Box::new(Unmeasured { inner }));
+            }
+        }
+        (m, id)
+    }
+
+    /// The ball's mesh with every facet turned over: the sign a mesh coarser
+    /// than its shell may give.
+    fn turned_mesh(m: &BRepModel, id: SolidId) -> TriangleMesh {
+        let solid = m.solids.get(id).expect("solid");
+        let mut mesh = tessellate_solid(solid, m, &TessellationParams::default());
+        assert!(mesh.triangles.len() > 3);
+        for t in &mut mesh.triangles {
+            t.swap(1, 2);
+        }
+        mesh
+    }
+
+    /// Within the first mesh's error and with no exact measure, the finer
+    /// mesh tells; beyond it, the first mesh's own sign stands.
+    #[test]
+    fn a_finer_mesh_tells_what_the_first_cannot() {
+        let (m, id) = ball(0.2, false);
+        let mesh = turned_mesh(&m, id);
+        assert_eq!(misoriented_shells(&m, id, &mesh, 0.1), vec![]);
+        let wrong = misoriented_shells(&m, id, &mesh, 0.001);
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(
+            wrong[0].verified && wrong[0].signed_volume < 0.0,
+            "{wrong:?}"
+        );
+    }
+
+    /// Where no measure tells the shell's volume from nothing it is not
+    /// passed, and is said not to be verified; the same ball on a surface
+    /// with an exact measure is.
+    #[test]
+    fn a_shell_no_measure_can_tell_is_not_verified() {
+        let r = 2e-3;
+        let (mut m, id) = ball(r, false);
+        let solid = m.solids.get(id).expect("solid");
+        let mesh = tessellate_solid(solid, &m, &TessellationParams::default());
+        let wrong = misoriented_shells(&m, id, &mesh, 0.1);
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(!wrong[0].verified, "{wrong:?}");
+        let cert = m.certify_solid(id);
+        assert!(!cert.shells_outward && !cert.is_sound());
+        let said = cert.errors.iter().any(|e| e.contains("not verified"));
+        assert!(said, "{:?}", cert.errors);
+
+        let (m, id) = ball(r, true);
+        assert_eq!(
+            misoriented_shells(&m, id, &turned_mesh(&m, id), 0.1),
+            vec![]
+        );
     }
 }

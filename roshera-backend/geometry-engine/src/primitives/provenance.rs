@@ -605,7 +605,8 @@ impl ShellRole {
 /// Witness behind `shells_outward == false`: a shell whose enclosed signed
 /// volume has the wrong sign for its role — a body turned inside-out, a void
 /// whose faces point into the material, or a correctly-oriented cavity filed
-/// under the wrong role (a void recorded as a peer body).
+/// under the wrong role (a void recorded as a peer body) -- or a shell too thin
+/// for its direction to be told, which is not taken to be right.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MisorientedShell {
     pub shell_id: u32,
@@ -613,6 +614,10 @@ pub struct MisorientedShell {
     /// Signed volume the shell's tessellation encloses (divergence theorem over
     /// its own triangles), in model units³.
     pub signed_volume: f64,
+    /// Whether the volume is told from zero. Where it is not, the shell holds
+    /// less than its meshes stand off its faces and the faces have no exact
+    /// measure: `signed_volume`'s sign says nothing.
+    pub verified: bool,
 }
 
 /// The Betti numbers of a solid region `M ⊂ R³`: `b0` connected pieces

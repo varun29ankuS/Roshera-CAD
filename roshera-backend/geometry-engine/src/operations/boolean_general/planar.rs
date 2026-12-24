@@ -1080,11 +1080,24 @@ impl<'m> Work<'m> {
             .iter()
             .map(|f| Beside::new(f.side, f.id, f.bbox, Some(f.surface)))
             .collect();
-        let whole = if refused.is_empty() {
+        let mut whole = if refused.is_empty() {
             Vec::new()
         } else {
             whole::take(model, &beside, refused)?
         };
+        // A face its drawing cannot hold is taken whole too, where nothing
+        // cuts it; where something may, it is drawn, and the sewing refuses
+        // it if it comes out the wrong way round.
+        let thin: Vec<usize> = (0..faces.len())
+            .filter(|&i| super::thin::too_thin(model, &faces[i].loops, &faces[i].chart))
+            .collect();
+        if !thin.is_empty() {
+            let clear = whole::take_clear(model, &beside, &whole, &thin);
+            let gone: BTreeSet<(usize, FaceId)> = clear.iter().map(|f| (f.side, f.id)).collect();
+            faces.retain(|f| !gone.contains(&(f.side, f.id)));
+            beside.retain(|b| !gone.contains(&(b.side, b.id)));
+            whole.extend(clear);
+        }
         beside.extend(
             whole
                 .iter()

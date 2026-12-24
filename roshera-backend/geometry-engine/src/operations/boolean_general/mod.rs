@@ -72,6 +72,7 @@ pub mod ssi;
 pub(crate) mod standoff;
 pub mod surface;
 pub mod swept;
+pub(crate) mod thin;
 pub mod tol;
 pub(crate) mod whole;
 pub(crate) mod write;

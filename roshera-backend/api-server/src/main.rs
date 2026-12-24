@@ -1403,6 +1403,7 @@ pub(crate) fn certificate_json(
             "shell_id":      m.shell_id,
             "role":          m.role.label(),
             "signed_volume": m.signed_volume,
+            "verified":      m.verified,
         })).collect::<Vec<_>>(),
         "construction_consistent": c.construction_consistent.label(),
         "labels_consistent":       c.labels_consistent.label(),

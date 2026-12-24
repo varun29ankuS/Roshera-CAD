@@ -184,9 +184,24 @@ impl Beside {
             .faces
             .get(fid)
             .and_then(|f| model.surfaces.get(f.surface_id));
-        surface.is_some_and(|s| standoff::surface_clear(s, &face))
-            && edges.iter().all(|&e| told_clear(model, e, &face, told))
+        surface.is_some_and(|s| {
+            standoff::surface_clear(s, &face)
+                || super::recognise::recognise(s).is_ok_and(|on| {
+                    edges_box(model, &edges)
+                        .is_some_and(|rim| standoff::trimmed_clear(&on, &rim, &face))
+                })
+        }) && edges.iter().all(|&e| told_clear(model, e, &face, told))
     }
+}
+
+/// A box holding every one of `edges`; `None` where there is none, or one has
+/// no box.
+fn edges_box(model: &BRepModel, edges: &[u32]) -> Option<Box3> {
+    let mut bb = EMPTY;
+    for &e in edges {
+        join(&mut bb, edge_box(model, e)?);
+    }
+    finite(bb)
 }
 
 /// [`edge_clear`], unless `told` holds a proof of it by as wide a margin.
@@ -362,7 +377,7 @@ fn round_box(o: Point3, a: Vector3, (h0, h1): (f64, f64), radius: f64) -> Box3 {
 }
 
 /// The heights along the axis through `o` along `a` that `bb` reaches.
-fn heights(bb: Box3, o: Point3, a: Vector3) -> (f64, f64) {
+pub(crate) fn heights(bb: Box3, o: Point3, a: Vector3) -> (f64, f64) {
     corners(bb)
         .iter()
         .map(|p| (*p - o).dot(&a))
@@ -488,28 +503,60 @@ pub(crate) fn take(
             }
         }
     }
-    let (about, size) = ((all.0 + all.1) * 0.5, all.0.distance(&all.1));
     use rayon::prelude::*;
     unread
         .into_par_iter()
-        .zip(refused)
-        .map(|(Beside { side, id, bbox, .. }, _)| {
-            let share = measure_face(id, model, about, size).map_err(|why| {
-                GeneralBooleanError::UnmeasuredFace {
-                    face: id,
-                    why: format!("{why:?}"),
-                }
-            })?;
-            let loops = oriented_loops(model, id, &share)?;
-            Ok(WholeFace {
-                side,
-                id,
-                loops,
-                bbox,
-                share,
-            })
+        .map(|f| measured(model, &f, all))
+        .collect()
+}
+
+/// Those of the read faces `thin`, by index in `read`, that no face of the
+/// other operand comes near and that can be measured, as faces taken whole.
+pub(crate) fn take_clear(
+    model: &BRepModel,
+    read: &[Beside],
+    whole: &[WholeFace],
+    thin: &[usize],
+) -> Vec<WholeFace> {
+    let taken: Vec<Beside> = whole
+        .iter()
+        .map(|f| Beside::new(f.side, f.id, f.bbox, None))
+        .collect();
+    let mut all = EMPTY;
+    for f in read.iter().chain(&taken) {
+        join(&mut all, f.bbox);
+    }
+    let mut told: HashMap<FaceId, HashMap<u32, f64>> = HashMap::new();
+    thin.iter()
+        .filter_map(|&i| read.get(i))
+        .filter_map(|f| {
+            let own = Beside::new(f.side, f.id, face_box(model, f.id)?, None);
+            read.iter()
+                .chain(&taken)
+                .filter(|o| o.side != own.side)
+                .all(|o| o.clear_of_face(model, own.id, &own.bbox, told.entry(o.id).or_default()))
+                .then(|| measured(model, &own, all).ok())?
         })
         .collect()
+}
+
+/// Face `f` taken whole, measured about the middle of `all`, the box of every
+/// face.
+fn measured(model: &BRepModel, f: &Beside, all: Box3) -> Result<WholeFace, GeneralBooleanError> {
+    let (about, size) = ((all.0 + all.1) * 0.5, all.0.distance(&all.1));
+    let share = measure_face(f.id, model, about, size).map_err(|why| {
+        GeneralBooleanError::UnmeasuredFace {
+            face: f.id,
+            why: format!("{why:?}"),
+        }
+    })?;
+    Ok(WholeFace {
+        side: f.side,
+        id: f.id,
+        loops: oriented_loops(model, f.id, &share)?,
+        bbox: f.bbox,
+        share,
+    })
 }
 
 /// Face `id`'s loops with its material on their left seen from outside,

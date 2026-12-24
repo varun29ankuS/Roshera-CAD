@@ -27,6 +27,7 @@ mod boolean_general_planar_vs_old;
 mod boolean_general_ssi;
 mod boolean_general_ssi_vs_old;
 mod boolean_general_standoff;
+mod boolean_general_thin_faces;
 mod boolean_general_torus;
 mod boolean_general_torus_write;
 mod boolean_general_untouched_faces;

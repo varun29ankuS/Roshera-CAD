@@ -1252,3 +1252,132 @@ fn the_pieces_of_a_sheet_share_their_work() {
         assert_eq!(surface_clear(&s, &face), clear, "{left} of {used}");
     }
 }
+
+/// The least distance from a face on `s` between heights `lo` and `hi` (a
+/// plane's, a square of half side `hi`) to `on`, by sampling and then closing
+/// in on the nearest sample.
+fn nearest_on_ring(s: &AnalyticSurface, (lo, hi): (f64, f64), on: &AnalyticSurface) -> f64 {
+    let at = |u: f64, v: f64| {
+        let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        match *s {
+            AnalyticSurface::Plane { frame } => {
+                frame.origin + frame.x * (hi * (2.0 * u - 1.0)) + frame.y * (hi * (2.0 * v - 1.0))
+            }
+            AnalyticSurface::Cylinder { frame, radius } => {
+                let (sin, cos) = (std::f64::consts::TAU * u).sin_cos();
+                let h = lo + (hi - lo) * v;
+                frame.origin + frame.z * h + (frame.x * cos + frame.y * sin) * radius
+            }
+            AnalyticSurface::Cone { frame, half_angle } => {
+                let (sin, cos) = (std::f64::consts::TAU * u).sin_cos();
+                let h = lo + (hi - lo) * v;
+                let r = h * half_angle.tan();
+                frame.origin + frame.z * h + (frame.x * cos + frame.y * sin) * r
+            }
+            _ => unreachable!("a ring"),
+        }
+    };
+    let n = 60;
+    let mut best = (f64::INFINITY, 0.0, 0.0);
+    for i in 0..=n {
+        for j in 0..=n {
+            let (u, v) = (f64::from(i) / f64::from(n), f64::from(j) / f64::from(n));
+            let d = on.distance(at(u, v));
+            if d < best.0 {
+                best = (d, u, v);
+            }
+        }
+    }
+    let mut step = 1.0 / f64::from(n);
+    while step > 1e-7 {
+        let (_, u, v) = best;
+        let mut better = false;
+        for (a, b) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let (p, q) = (u + a * step, v + b * step);
+            let d = on.distance(at(p, q));
+            if d < best.0 {
+                best = (d, p.clamp(0.0, 1.0), q.clamp(0.0, 1.0));
+                better = true;
+            }
+        }
+        if !better {
+            step *= 0.5;
+        }
+    }
+    best.0
+}
+
+/// A face on a plane, a cylinder or a cone proved clear of a surface is
+/// nowhere nearer it than the margin, and one that stands well clear is
+/// proved so.
+#[test]
+fn a_face_on_a_plain_surface_is_clear_as_far_as_it_stands() {
+    let mut rng = StdRng::seed_from_u64(243);
+    let (mut proved, mut near) = (0, 0);
+    for round in 0..40 {
+        let at = unit(&mut rng) * rng.gen_range(0.0..50.0);
+        let axis = unit(&mut rng);
+        let size = rng.gen_range(2.0..8.0);
+        let faces = [
+            AnalyticSurface::plane(at, axis).expect("plane"),
+            AnalyticSurface::cylinder(at, axis, size).expect("cylinder"),
+            AnalyticSurface::cone(at, axis, rng.gen_range(0.2..1.0)).expect("cone"),
+        ];
+        for s in faces {
+            let far = rng.gen_range(1.0..5.0);
+            // The heights, and a box about the edges that lies along the axis
+            // no farther than they do only where the axis is along a side: the
+            // face is tested between the box's own.
+            let (frame, r) = match s {
+                AnalyticSurface::Cylinder { frame, radius } => (frame, radius),
+                AnalyticSurface::Cone { frame, half_angle } => (frame, far * half_angle.tan()),
+                AnalyticSurface::Plane { frame } => (frame, far),
+                _ => unreachable!("a ring"),
+            };
+            let reach = Vector3::new(r, r, r);
+            let top = frame.origin + frame.z * far;
+            let rim = (
+                frame.origin.min(&top) - reach,
+                frame.origin.max(&top) + reach,
+            );
+            let (lo, hi) = match s {
+                AnalyticSurface::Plane { .. } => {
+                    let (a, b) = reach_along(&rim, &frame, frame.x);
+                    let (c, d) = reach_along(&rim, &frame, frame.y);
+                    (0.0, a.abs().max(b.abs()).max(c.abs()).max(d.abs()))
+                }
+                AnalyticSurface::Cone { .. } => (0.0, reach_along(&rim, &frame, frame.z).1),
+                _ => reach_along(&rim, &frame, frame.z),
+            };
+            for on in surfaces(&mut rng, at) {
+                let d = nearest_on_ring(&s, (lo, hi), &on);
+                let whole = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let told = |margin: f64| {
+                    let face = Against {
+                        on,
+                        bbox: (-whole, whole),
+                        margin,
+                        left: Cell::new(WORK),
+                    };
+                    trimmed_clear(&s, &rim, &face)
+                };
+                // A plane is sampled on a larger square than it is tested on.
+                if !matches!(s, AnalyticSurface::Plane { .. }) {
+                    let margin = (d * 1.001).max(1e-5);
+                    assert!(!told(margin), "{round}: {s:?} is {d} from {on:?}");
+                    near += usize::from(d < 1e-5);
+                }
+                // A cone's skin is taken on past its apex.
+                let cone = matches!(on, AnalyticSurface::Cone { .. });
+                if d > 0.5 && !cone {
+                    assert!(told(1e-5), "{round}: {s:?} stands {d} clear of {on:?}");
+                    proved += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        proved > 200 && near > 100,
+        "{proved} clear, {near} touching"
+    );
+}

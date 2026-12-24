@@ -194,7 +194,7 @@ pub(crate) struct PieceShape {
 }
 
 /// Points sampled along a curved piece.
-const SAMPLES: usize = 64;
+pub(crate) const SAMPLES: usize = 64;
 
 impl PieceShape {
     /// The straight piece from `a` to `b`.
