@@ -188,7 +188,7 @@ fn cut_wall(model: &mut BRepModel, seam: bool) -> (SolidId, u32) {
     // `align_inner_loops`, whose only failure sources are the projection and
     // validation of an INNER loop, and a face with none returns `Ok(vec![])`.
     // Same argument as
-    // `a_hole_free_cylinder_meshes_identically_and_never_reaches_the_re_cut`,
+    // `a_hole_free_cylinder_is_one_strip_and_two_caps_and_never_reaches_the_re_cut`,
     // stated here on the cut wall instead of the untouched cylinder.
     let expected_inner = usize::from(!seam);
     assert_eq!(
@@ -253,19 +253,19 @@ fn off_seam_window_is_a_hole_in_the_mesh() {
     );
 }
 
-/// A face with no inner loop must mesh EXACTLY as it did before this task, and
-/// the reason is structural, not incidental.
+/// A face with no inner loop never reaches the re-cut, and the reason is
+/// structural, not incidental.
 ///
 /// The branch re-cut is reachable only through an `Err` from
 /// `align_inner_loops`, and that function's only failure sources are the
 /// projection and validation of an INNER loop. A face with no inner loops
 /// cannot produce one: the walk has nothing to walk, so it returns `Ok(vec![])`
-/// and the new arm is never entered. This test pins both halves — the count the
-/// pre-fix tessellator produced (792) and the precondition that makes it
+/// and the new arm is never entered. This test pins both halves — the count a
+/// cylinder needs and the precondition that makes the re-cut
 /// unreachable — rather than an exact-bit hash, which would fingerprint this
 /// machine's libm rather than the tessellator.
 #[test]
-fn a_hole_free_cylinder_meshes_identically_and_never_reaches_the_re_cut() {
+fn a_hole_free_cylinder_is_one_strip_and_two_caps_and_never_reaches_the_re_cut() {
     let mut model = BRepModel::new();
     let cyl = cylinder(&mut model, CYL_R, CYL_H);
 
@@ -277,15 +277,18 @@ fn a_hole_free_cylinder_meshes_identically_and_never_reaches_the_re_cut() {
         assert!(
             model.faces.get(*fid).expect("face").inner_loops.is_empty(),
             "face {fid} carries an inner loop; the re-cut arm is then reachable \
-             and this test no longer proves byte-identity by construction"
+             and this test no longer proves it out of reach by construction"
         );
     }
 
     let s = model.solids.get(cyl).expect("solid");
     let mesh = tessellate_solid(s, &model, &TessellationParams::default());
+    // Two triangles to each side of the wall, and a cap of `n` corners is
+    // `n - 2` triangles.
+    let sides = 100;
     assert_eq!(
         mesh.triangles.len(),
-        792,
+        2 * sides + 2 * (sides - 2),
         "hole-free cylinder triangle count moved"
     );
 }

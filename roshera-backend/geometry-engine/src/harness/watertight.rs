@@ -13,8 +13,9 @@
 //! call [`is_watertight`] on its result; it is the shared, operation-agnostic
 //! correctness primitive the whole geometry module is held to.
 
+use crate::primitives::boundary_mass_properties::measure_face;
 use crate::primitives::solid::SolidId;
-use crate::primitives::surface::Surface;
+use crate::primitives::surface::{Surface, SurfaceType};
 use crate::primitives::topology_builder::BRepModel;
 use crate::tessellation::mesh::TriangleMesh;
 use crate::tessellation::{tessellate_solid, TessellationParams};
@@ -524,17 +525,19 @@ pub fn manifold_and_shell_orientation_report(
         ..TessellationParams::default()
     };
     let mesh = tessellate_solid(solid_ref, model, &params);
-    manifold_and_shell_orientation_report_of_mesh(model, solid, &mesh, weld_eps)
+    let off = crate::tessellation::effective_params(solid_ref, model, &params).chord_tolerance;
+    manifold_and_shell_orientation_report_of_mesh(model, solid, &mesh, off, weld_eps)
 }
 
 /// [`manifold_and_shell_orientation_report`] of a mesh the caller already
 /// has: `mesh` must be `solid`'s own tessellation (the certificate passes its
 /// display mesh when both checks would mesh the solid at the same effective
-/// parameters).
+/// parameters), and `chord` how far it may stand off the faces.
 pub fn manifold_and_shell_orientation_report_of_mesh(
     model: &BRepModel,
     solid: SolidId,
     mesh: &TriangleMesh,
+    chord: f64,
     weld_eps: f64,
 ) -> Option<(
     ManifoldReport,
@@ -543,7 +546,7 @@ pub fn manifold_and_shell_orientation_report_of_mesh(
     let body = vertex_bodies(model, solid, mesh);
     let pinches = pinched_vertices(model, solid, weld_eps);
     let report = manifold_report_mesh_by_body(mesh, weld_eps, body.as_deref(), &pinches)?;
-    let witnesses = misoriented_shells(model, solid, mesh);
+    let witnesses = misoriented_shells(model, solid, mesh, chord);
     Some((report, witnesses))
 }
 
@@ -658,10 +661,18 @@ fn vertex_bodies(model: &BRepModel, solid: SolidId, mesh: &TriangleMesh) -> Opti
 /// more than `1e-6` of the shell's total unsigned tetrahedron volume — a sign
 /// no rounding can produce. A shell enclosing (numerically) nothing is left to
 /// the closure/degeneracy conjuncts rather than guessed at here.
+///
+/// The mesh stands off the curved faces by up to `chord`, so its volume may be
+/// wrong by that much over their area. A shell that encloses less than that --
+/// the ring a ball leaves round a rod a hair thinner -- is measured from its
+/// exact faces instead ([`exact_shell_volume`]); its mesh volume has the sign
+/// the facets happen to give it. Where the exact measure cannot tell either,
+/// the mesh's sign stands.
 pub fn misoriented_shells(
     model: &BRepModel,
     solid: SolidId,
     mesh: &TriangleMesh,
+    chord: f64,
 ) -> Vec<crate::primitives::provenance::MisorientedShell> {
     use crate::primitives::provenance::{MisorientedShell, ShellRole};
 
@@ -681,10 +692,17 @@ pub fn misoriented_shells(
         }
     }
 
-    // Per shell: reference vertex, 6·signed volume, 6·unsigned tetra volume.
-    let mut sums: Vec<Option<(crate::math::Vector3, f64, f64)>> = vec![None; shells.len()];
+    // Per shell: reference vertex, 6·signed volume, 6·unsigned tetra volume,
+    // 2·area of its curved faces, reach from the reference vertex.
+    let mut sums: Vec<Option<(crate::math::Vector3, f64, f64, f64, f64)>> =
+        vec![None; shells.len()];
+    let mut curved: FxHashMap<u32, bool> = FxHashMap::default();
     for (t, tri) in mesh.triangles.iter().enumerate() {
-        let Some(&index) = mesh.face_map.get(t).and_then(|f| shell_of_face.get(f)) else {
+        let Some((face_id, &index)) = mesh
+            .face_map
+            .get(t)
+            .and_then(|f| Some((*f, shell_of_face.get(f)?)))
+        else {
             continue;
         };
         let (Some(a), Some(b), Some(c)) = (
@@ -702,26 +720,65 @@ pub fn misoriented_shells(
         let Some(slot) = sums.get_mut(index) else {
             continue;
         };
-        let entry = slot.get_or_insert((p0, 0.0, 0.0));
+        let entry = slot.get_or_insert((p0, 0.0, 0.0, 0.0, 0.0));
         let r = entry.0;
         let six = (p0 - r).dot(&(p1 - r).cross(&(p2 - r)));
         entry.1 += six;
         entry.2 += six.abs();
+        for p in [p0, p1, p2] {
+            entry.4 = entry.4.max((p - r).magnitude());
+        }
+        let is_curved = *curved.entry(face_id).or_insert_with(|| {
+            model
+                .faces
+                .get(face_id)
+                .and_then(|f| model.surfaces.get(f.surface_id))
+                .is_none_or(|s| s.surface_type() != SurfaceType::Plane)
+        });
+        if is_curved {
+            entry.3 += (p1 - p0).cross(&(p2 - p0)).magnitude();
+        }
     }
 
     shells
         .iter()
         .zip(sums)
         .filter_map(|(&(shell_id, role), sum)| {
-            let (_, six_signed, six_unsigned) = sum?;
-            let wrong_way = six_signed * role.expected_volume_sign() < -1e-6 * six_unsigned;
+            let (about, six_signed, six_unsigned, twice_curved, reach) = sum?;
+            let volume = six_signed / 6.0;
+            let exact = (volume.abs() <= chord * 0.5 * twice_curved)
+                .then(|| exact_shell_volume(model, shell_id, about, 2.0 * reach))
+                .flatten();
+            let wrong_way = match exact {
+                Some(v) => v * role.expected_volume_sign() < 0.0,
+                None => six_signed * role.expected_volume_sign() < -1e-6 * six_unsigned,
+            };
             wrong_way.then_some(MisorientedShell {
                 shell_id,
                 role,
-                signed_volume: six_signed / 6.0,
+                signed_volume: exact.unwrap_or(volume),
             })
         })
         .collect()
+}
+
+/// The signed volume `shell`, `size` across, encloses, from its exact faces
+/// measured about `about`, where that is farther from zero than the measure's
+/// own error; `None` where it is not, or a face has no exact measure.
+fn exact_shell_volume(
+    model: &BRepModel,
+    shell: u32,
+    about: crate::math::Point3,
+    size: f64,
+) -> Option<f64> {
+    let faces = &model.shells.get(shell)?.faces;
+    let (mut volume, mut error) = (0.0, 0.0);
+    for &f in faces {
+        let share = measure_face(f, model, about, size).ok()?;
+        volume += share.about(about).1;
+        error += share.bounds.1;
+    }
+    (volume.abs() > error).then_some(volume)
 }
 
 /// Diagnostic: the 3D segments of every BOUNDARY edge (an undirected mesh edge

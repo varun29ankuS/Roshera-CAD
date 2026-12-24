@@ -15379,15 +15379,15 @@ pub(crate) fn weld_mesh_watertight_range(
     }
 
     // Cell size ≈ the weld tolerance. The dedup only needs coincident
-    // (within-`safe_tol`) vertices to fall within the 3×3×3 neighbourhood
-    // scanned below, which holds whenever `grid_size >= safe_tol` (a
+    // (within-`safe_tol`) vertices to fall in one cell or in two that
+    // touch, which holds whenever `grid_size >= safe_tol` (a
     // within-tol pair is ≤ 1 cell apart per axis). A SMALL multiple keeps
     // that guarantee while keeping buckets SPARSE.
     //
     // NO-HANGS (fine-mesh weld blowup): the previous `safe_tol * 1e3` made
     // cells ~1000× the tolerance, so on a dense `fine()` mesh (vertex
     // spacing ~`max_edge_length` 0.01, tol 0.0001 → cells 0.1) every cell
-    // held ~1000 vertices. The 3×3×3 scan then degraded to ~O(n·1000),
+    // held ~1000 vertices. The scan of 27 of them then degraded to ~O(n·1000),
     // i.e. quasi-quadratic: a 150k-triangle fillet corner-cap fragment
     // (~76k verts) took minutes, wedging the api-server write lock via the
     // mass-props `fine()` tessellation. Sizing cells at the tolerance keeps
@@ -15413,11 +15413,23 @@ pub(crate) fn weld_mesh_watertight_range(
     // under-welded mesh announces itself instead of passing silently.
     let mut refusals = WeldRefusals::default();
 
-    let mut spatial_hash: FxHashMap<(i64, i64, i64), Vec<u32>> =
+    // Vertices are found by BLOCK, a cube of `1 << BLOCK` cells a side, so
+    // that a vertex and the cells next to its own nearly always lie in one:
+    // one lookup where 27 cells took one each. Each block is a chain through
+    // `next`, lowest index first.
+    const BLOCK: u32 = 8;
+    const END: u32 = u32::MAX;
+    let mut cells: Vec<Option<(i64, i64, i64)>> = vec![None; n - v_start];
+    let mut next: Vec<u32> = vec![END; n - v_start];
+    let mut blocks: FxHashMap<(i64, i64, i64), u32> =
         FxHashMap::with_capacity_and_hasher(n - v_start, Default::default());
-    for i in v_start..n {
+    for i in (v_start..n).rev() {
         match weld_cell(mesh.vertices[i].position, inv_grid) {
-            Ok(cell) => spatial_hash.entry(cell).or_default().push(i as u32),
+            Ok(cell) => {
+                cells[i - v_start] = Some(cell);
+                let block = (cell.0 >> BLOCK, cell.1 >> BLOCK, cell.2 >> BLOCK);
+                next[i - v_start] = blocks.insert(block, i as u32).unwrap_or(END);
+            }
             Err(WeldCellRefusal::NonFinite) => refusals.non_finite += 1,
             Err(WeldCellRefusal::Unaddressable) => refusals.unaddressable += 1,
         }
@@ -15473,40 +15485,40 @@ pub(crate) fn weld_mesh_watertight_range(
         let pos = mesh.vertices[i].position;
         let ni = mesh.vertices[i].normal;
 
-        // Scan the 3×3×3 neighbourhood. Stop at the first vertex with
-        // a strictly-smaller original index (still inside the welding
-        // range — `cand >= v_start`) that is within tolerance AND whose
-        // normal agrees (smooth seam) — we keep the lowest such index as
-        // canonical, a deterministic mapping regardless of insertion order.
+        // The lowest earlier vertex of the welding range that is within
+        // tolerance AND whose normal agrees (smooth seam) is canonical, a
+        // deterministic mapping regardless of insertion order. Whatever is
+        // within tolerance lies in this cell or one next to it.
         //
         // `weld_cell` guarantees |cell| ≤ 2^53 on every axis, so the ±1
         // below is exact and in range for `i64` — the scan cannot overflow.
         // An un-addressable vertex has no cell to scan around and keeps
         // itself as canonical.
-        let mut canonical = i as u32;
-        if let Ok((cx, cy, cz)) = weld_cell(pos, inv_grid) {
-            'scan: for dx in -1..=1i64 {
-                for dy in -1..=1i64 {
-                    for dz in -1..=1i64 {
-                        if let Some(bucket) = spatial_hash.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &cand in bucket {
-                                if (cand as usize) < v_start || cand >= i as u32 {
-                                    continue;
-                                }
-                                let dp = mesh.vertices[cand as usize].position - pos;
-                                if dp.dot(&dp) <= tol_sq
-                                    && ni.dot(&mesh.vertices[cand as usize].normal)
-                                        >= WELD_NORMAL_DOT_MIN
-                                {
-                                    canonical = remap[cand as usize];
-                                    break 'scan;
-                                }
+        let mut found = END;
+        if let Some((cx, cy, cz)) = cells[i - v_start] {
+            let span = |k: i64| (k - 1) >> BLOCK..=(k + 1) >> BLOCK;
+            for bx in span(cx) {
+                for by in span(cy) {
+                    for bz in span(cz) {
+                        let mut cand = blocks.get(&(bx, by, bz)).copied().unwrap_or(END);
+                        while cand < i as u32 && cand < found {
+                            let other = &mesh.vertices[cand as usize];
+                            let dp = other.position - pos;
+                            if dp.dot(&dp) <= tol_sq && ni.dot(&other.normal) >= WELD_NORMAL_DOT_MIN
+                            {
+                                found = cand;
                             }
+                            cand = next[cand as usize - v_start];
                         }
                     }
                 }
             }
         }
+        let canonical = if found == END {
+            i as u32
+        } else {
+            remap[found as usize]
+        };
         remap[i] = canonical;
     }
 
@@ -15538,22 +15550,21 @@ pub(crate) fn weld_mesh_watertight_range(
     // `weld_mesh_watertight` is preserved — only the canonical's
     // `MeshVertex.normal` is mutated in place.
     const G1_SMOOTHNESS_THRESHOLD: f64 = 0.95;
-    let mut normal_accum: FxHashMap<u32, (Vector3, u32)> =
-        FxHashMap::with_capacity_and_hasher(n - v_start, Default::default());
+    let mut normal_accum: FxHashMap<u32, (Vector3, u32)> = FxHashMap::default();
     for i in v_start..n {
         let canon = remap[i];
+        if canon == i as u32 {
+            continue;
+        }
         let ni = mesh.vertices[i].normal;
         let entry = normal_accum
             .entry(canon)
-            .or_insert((Vector3::new(0.0, 0.0, 0.0), 0));
+            .or_insert((mesh.vertices[canon as usize].normal, 1));
         entry.0 = entry.0 + ni;
         entry.1 += 1;
     }
     let mut g1_smoothed: u32 = 0;
     for (canon, (sum, count)) in normal_accum.iter() {
-        if *count <= 1 {
-            continue;
-        }
         let inv_count = 1.0 / (*count as f64);
         let avg = *sum * inv_count;
         let mag = avg.dot(&avg).sqrt();
@@ -15620,15 +15631,20 @@ pub(crate) fn weld_mesh_watertight_range(
             let inv = (t[0] > t[1]) as u8 + (t[0] > t[2]) as u8 + (t[1] > t[2]) as u8;
             inv % 2 == 0
         };
-        let mut groups: FxHashMap<[u32; 3], Vec<usize>> = FxHashMap::default();
-        for i in t_start..new_triangles.len() {
-            let mut k = new_triangles[i];
-            k.sort_unstable();
-            groups.entry(k).or_default().push(i);
-        }
+        // Each triangle as its three vertices, sorted, and its index, packed
+        // so that sorting puts the triangles of one triple side by side.
+        let mut keyed: Vec<u128> = (t_start..new_triangles.len())
+            .map(|i| {
+                let mut k = new_triangles[i];
+                k.sort_unstable();
+                let [a, b, c] = k.map(u128::from);
+                a << 96 | b << 64 | c << 32 | i as u128
+            })
+            .collect();
+        keyed.sort_unstable();
         let mut remove = vec![false; new_triangles.len()];
-        for idxs in groups.values() {
-            if idxs.len() < 2 {
+        for same in keyed.chunk_by(|a, b| a >> 32 == b >> 32) {
+            if same.len() < 2 {
                 continue;
             }
             // Greedily pair opposite-winding indices (cancel both); keep one
@@ -15636,7 +15652,7 @@ pub(crate) fn weld_mesh_watertight_range(
             // covered.
             let mut even: Vec<usize> = Vec::new();
             let mut odd: Vec<usize> = Vec::new();
-            for &i in idxs {
+            for i in same.iter().map(|&k| k as u32 as usize) {
                 if parity(&new_triangles[i]) {
                     if let Some(j) = odd.pop() {
                         remove[i] = true;
@@ -15695,6 +15711,91 @@ pub(crate) fn weld_mesh_watertight_range(
     WeldReport {
         welded: welded as usize,
         refusals,
+    }
+}
+
+#[cfg(test)]
+mod weld_finds_every_pair_tests {
+    use super::weld_mesh_watertight_range;
+    use crate::math::{Point3, Vector3};
+    use crate::tessellation::{MeshVertex, TriangleMesh};
+
+    /// Points crowded about places on both sides of the origin and of the
+    /// weld grid's own blocks, many of them within the tolerance of another,
+    /// with normals that agree and that do not: each goes to the lowest
+    /// earlier point it may weld to, as comparing every pair finds it.
+    #[test]
+    fn the_weld_is_the_one_comparing_every_pair_gives() {
+        const TOL: f64 = 1e-6;
+        const BLOCK_SIDE: f64 = 2.0 * TOL * 256.0;
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let start = 3;
+        let mut mesh = TriangleMesh::new();
+        let mut add = |position: Point3, normal: Vector3| {
+            mesh.add_vertex(MeshVertex {
+                position,
+                normal,
+                uv: None,
+            })
+        };
+        for _ in 0..start {
+            add(Point3::ORIGIN, Vector3::Z);
+        }
+        for _ in 0..3000 {
+            let mut near = |places: f64| {
+                let place = (random() * places).floor() - (places / 2.0).floor();
+                place * BLOCK_SIDE + (random() - 0.5) * 5.0 * TOL
+            };
+            let at = Point3::new(near(5.0), near(5.0), near(3.0));
+            let normal = if random() < 0.5 {
+                Vector3::Z
+            } else {
+                Vector3::X
+            };
+            add(at, normal);
+        }
+        let n = mesh.vertices.len();
+        let mut want: Vec<usize> = (0..n).collect();
+        for i in start..n {
+            let v = &mesh.vertices[i];
+            let first = (start..i).find(|&j| {
+                let w = &mesh.vertices[j];
+                let d = w.position - v.position;
+                d.dot(&d) <= TOL * TOL && w.normal.dot(&v.normal) >= 0.5
+            });
+            if let Some(j) = first {
+                want[i] = want[j];
+            }
+        }
+        let welded = (start..n).filter(|&i| want[i] != i).count();
+        assert!(welded > 500 && welded < 2900, "{welded} of {n} weld");
+
+        // One triangle to a point, its other two corners far from all others.
+        let mut far = 10.0;
+        for i in start..n {
+            let mut corner = || {
+                far += 1.0;
+                mesh.vertices.push(MeshVertex {
+                    position: Point3::new(far, 0.0, 0.0),
+                    normal: Vector3::Z,
+                    uv: None,
+                });
+                mesh.vertices.len() as u32 - 1
+            };
+            let (b, c) = (corner(), corner());
+            mesh.triangles.push([i as u32, b, c]);
+        }
+        let report = weld_mesh_watertight_range(&mut mesh, TOL, start, 0);
+        assert_eq!(report.welded, welded);
+        for (i, t) in (start..n).zip(&mesh.triangles) {
+            assert_eq!(t[0] as usize, want[i], "point {i}");
+        }
     }
 }
 

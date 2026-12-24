@@ -3487,10 +3487,13 @@ impl BRepModel {
         };
         let certificate_mesh = shared_mesh.as_deref().or(own_certificate_mesh.as_ref());
         let analysed = certificate_mesh.and_then(|mesh| {
+            let solid = self.solids.get(solid_id)?;
             crate::harness::watertight::manifold_and_shell_orientation_report_of_mesh(
                 self,
                 solid_id,
                 mesh,
+                crate::tessellation::effective_params(&solid, self, &certificate_params)
+                    .chord_tolerance,
                 CERTIFICATE_MESH_WELD_EPS,
             )
         });

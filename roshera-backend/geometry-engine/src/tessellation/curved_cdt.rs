@@ -5296,6 +5296,73 @@ fn report_boundary_clashes(
     }
 }
 
+/// The triangles of an outline that is two rims, each along one end of `v`,
+/// joined at their ends by two straight sides along `v`: rim point to rim
+/// point, in the order they come in `u`. Indices into `outline`, wound
+/// counter-clockwise in the chart. `None` for any other outline.
+///
+/// Every facet has one side on a rim and its third corner on the other rim
+/// at or between that side's ends, up to a sample: on a surface whose rulings
+/// run along `v` it stands off the wall no farther than the rims' own chords
+/// do. No point inside could bring it closer.
+fn rim_to_rim_strip(outline: &[(f64, f64)], bbox: UvBBox) -> Option<Vec<[usize; 3]>> {
+    // How far a rim's points may scatter about their line, and a side lean,
+    // of the box: rounding in the projection.
+    const SCATTER: f64 = 1e-9;
+    let (u_lo, u_hi, v_lo, v_hi) = bbox;
+    let (near_u, near_v) = (SCATTER * (u_hi - u_lo), SCATTER * (v_hi - v_lo));
+    if !(near_u > 0.0 && near_v > 0.0) {
+        return None;
+    }
+    let n = outline.len();
+    let low = |i: usize| outline[i % n].1 - v_lo <= near_v;
+    if !(0..n).all(|i| low(i) || v_hi - outline[i].1 <= near_v) {
+        return None;
+    }
+    // One run of points along each rim.
+    let mut starts = (0..n).filter(|&i| low(i + 1) && !low(i)).map(|i| i + 1);
+    let (Some(start), None) = (starts.next(), starts.next()) else {
+        return None;
+    };
+    let (mut bottom, mut top): (Vec<usize>, Vec<usize>) =
+        (start..start + n).map(|i| i % n).partition(|&i| low(i));
+    let u = |i: usize| outline[i].0;
+    if u(*bottom.first()?) > u(*bottom.last()?) {
+        bottom.reverse();
+    } else {
+        top.reverse();
+    }
+    let forward = |rim: &[usize]| rim.len() >= 2 && rim.windows(2).all(|w| u(w[0]) < u(w[1]));
+    let upright = |a: Option<&usize>, b: Option<&usize>| {
+        a.zip(b)
+            .is_some_and(|(&a, &b)| (u(a) - u(b)).abs() <= near_u)
+    };
+    if !(forward(&bottom)
+        && forward(&top)
+        && upright(bottom.first(), top.first())
+        && upright(bottom.last(), top.last()))
+    {
+        return None;
+    }
+    let mut triangles = Vec::with_capacity(n - 2);
+    let (mut b, mut t) = (0, 0);
+    loop {
+        let along_bottom = match (bottom.get(b + 1), top.get(t + 1)) {
+            (Some(&i), Some(&j)) => u(i) <= u(j),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Some(triangles),
+        };
+        if along_bottom {
+            triangles.push([bottom[b], bottom[b + 1], top[t]]);
+            b += 1;
+        } else {
+            triangles.push([bottom[b], top[t + 1], top[t]]);
+            t += 1;
+        }
+    }
+}
+
 /// Steps 1–5 of [`tessellate_curved_cdt`], in whichever chart the face is
 /// meshed in (native or developed): handedness, Steiner seeding, CDT,
 /// refinement, emission. `outer` / `inners` carry chart coordinates.
@@ -5316,15 +5383,26 @@ fn mesh_in_chart<S: MeshChart + ?Sized>(
     let chart_sign = compute_chart_sign(surface, outer_bbox);
     let t_stage = std::time::Instant::now();
 
-    // Step 2 — Steiner candidates on a curvature-driven grid.
     let inner_polygons: Vec<Vec<(f64, f64)>> = inners.iter().map(|p| p.points_uv.clone()).collect();
-    let steiner = generate_steiner_candidates(
-        surface,
-        outer_bbox,
-        &outer.points_uv,
-        &inner_polygons,
-        params,
-    );
+    // A wall of straight rulings between two rims needs no point inside it.
+    let strip = if inners.is_empty() && surface.is_developable() && surface.rulings_along_v() {
+        rim_to_rim_strip(&outer.points_uv, outer_bbox)
+    } else {
+        None
+    };
+
+    // Step 2 — Steiner candidates on a curvature-driven grid.
+    let steiner = if strip.is_some() {
+        Vec::new()
+    } else {
+        generate_steiner_candidates(
+            surface,
+            outer_bbox,
+            &outer.points_uv,
+            &inner_polygons,
+            params,
+        )
+    };
 
     if std::env::var("ROSHERA_TESS_TRACE").is_ok() {
         eprintln!(
@@ -5341,7 +5419,11 @@ fn mesh_in_chart<S: MeshChart + ?Sized>(
     // Step 3 — first CDT run.
     let t_steiner = t_stage.elapsed();
     let t_stage = std::time::Instant::now();
-    let (pts2d, triangles) = match run_cdt(&outer.points_uv, &inner_polygons, &steiner) {
+    let first = match strip {
+        Some(triangles) => Ok((outer.points_uv.clone(), triangles)),
+        None => run_cdt(&outer.points_uv, &inner_polygons, &steiner),
+    };
+    let (pts2d, triangles) = match first {
         Ok(v) => v,
         Err(e) => {
             if std::env::var("ROSHERA_TESS_TRACE").is_ok() {
@@ -8454,5 +8536,101 @@ mod standing_facet_tests {
             mesh.triangles.len(),
             standing.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod rim_to_rim_strip_tests {
+    use super::rim_to_rim_strip;
+
+    type Uv = (f64, f64);
+
+    fn twice_area(p: &[Uv], t: [usize; 3]) -> f64 {
+        let [a, b, c] = t.map(|i| p[i]);
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    }
+
+    /// The rims `bottom` and `top`, each given left to right, as an outline.
+    fn outline(bottom: &[f64], top: &[f64]) -> Vec<Uv> {
+        let below = bottom.iter().map(|&u| (u, 0.0));
+        below.chain(top.iter().rev().map(|&u| (u, 2.0))).collect()
+    }
+
+    /// Rims sampled alike, unlike, and one with a single chord; walked either
+    /// way round and from any first point: the wall is covered once, each
+    /// facet counter-clockwise, and none is longer along the rims than one
+    /// chord of either.
+    #[test]
+    fn a_wall_between_two_rims_is_one_strip() {
+        for (bottom, top) in [
+            (vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 2.0, 3.0]),
+            (vec![0.0, 0.4, 1.1, 3.0], vec![0.0, 0.9, 1.7, 2.2, 3.0]),
+            (vec![0.0, 3.0], vec![0.0, 1.5, 3.0]),
+        ] {
+            let ahead = outline(&bottom, &top);
+            let mut back = ahead.clone();
+            back.reverse();
+            for walk in [ahead, back] {
+                for first in 0..walk.len() {
+                    let mut p = walk.clone();
+                    p.rotate_left(first);
+                    let strip = rim_to_rim_strip(&p, (0.0, 3.0, 0.0, 2.0)).expect("a strip");
+                    assert_eq!(strip.len(), p.len() - 2);
+                    let areas: Vec<f64> = strip.iter().map(|&t| twice_area(&p, t)).collect();
+                    assert!(areas.iter().all(|&a| a > 0.0), "{areas:?}");
+                    assert!((areas.iter().sum::<f64>() - 12.0).abs() < 1e-12);
+                    let chord =
+                        |rim: &[f64]| rim.windows(2).map(|w| w[1] - w[0]).fold(0.0_f64, f64::max);
+                    let most = chord(&bottom).max(chord(&top));
+                    for t in strip {
+                        let us = t.map(|i| p[i].0);
+                        let wide = us.iter().copied().fold(f64::MIN, f64::max)
+                            - us.iter().copied().fold(f64::MAX, f64::min);
+                        assert!(wide <= most + 1e-12, "{us:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A rim that rises, a point on a side, a side that leans, a notch, and a
+    /// rim that turns back are not two rims and two rulings.
+    #[test]
+    fn any_other_outline_is_not_a_strip() {
+        let square = outline(&[0.0, 1.0, 3.0], &[0.0, 1.0, 3.0]);
+        let with = |at: usize, p: Uv| {
+            let mut o = square.clone();
+            o[at] = p;
+            o
+        };
+        let on_a_side = {
+            let mut o = square.clone();
+            o.insert(3, (3.0, 1.0));
+            o
+        };
+        let notch = vec![
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 2.0),
+            (2.0, 2.0),
+            (2.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 2.0),
+            (0.0, 2.0),
+        ];
+        for (what, o) in [
+            ("a rim that rises", with(1, (1.0, 1e-3))),
+            ("a point on a side", on_a_side),
+            ("a side that leans", with(5, (0.1, 2.0))),
+            ("a notch", notch),
+            ("a rim that turns back", with(1, (3.5, 0.0))),
+        ] {
+            assert!(
+                rim_to_rim_strip(&o, (0.0, 3.0, 0.0, 2.0)).is_none(),
+                "{what}"
+            );
+        }
+        assert!(rim_to_rim_strip(&[], (0.0, 3.0, 0.0, 2.0)).is_none());
+        assert!(rim_to_rim_strip(&square, (0.0, 3.0, 0.0, 0.0)).is_none());
     }
 }

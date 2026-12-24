@@ -818,6 +818,51 @@ fn a_ball_a_hair_wider_than_the_rod_round_it() {
     report(failures);
 }
 
+/// Every face of `solid`'s outer shell seen from its other side.
+fn turn_inside_out(m: &mut BRepModel, solid: u32) {
+    let shell = m.solids.get(solid).unwrap().outer_shell;
+    for f in m.shells.get(shell).unwrap().faces.clone() {
+        let face = m.faces.get_mut(f).unwrap();
+        face.orientation = face.orientation.flipped();
+        let loops: Vec<u32> = std::iter::once(face.outer_loop)
+            .chain(face.inner_loops.iter().copied())
+            .collect();
+        for l in loops {
+            let l = m.loops.get_mut(l).unwrap();
+            l.edges.reverse();
+            l.orientations.reverse();
+            l.orientations.iter_mut().for_each(|o| *o = !*o);
+        }
+    }
+    // Through the store's mutable accessor, which drops the certificate.
+    let _ = m.solids.get_mut(solid);
+}
+
+/// The ring a ball leaves round a rod 0.0003 mm thinner is thinner than its
+/// mesh stands off it, so the sign of the mesh's volume says nothing: the
+/// ring stands the right way out, and turned inside out it is refused.
+#[test]
+fn a_ring_thinner_than_its_mesh_is_off_is_told_from_one_inside_out() {
+    let (r, big) = (2.09624083100564, 2.096575546053518);
+    // A ball with a round hole through its middle holds what a ball as wide
+    // as the hole is deep does.
+    let z = (big * big - r * r as f64).sqrt();
+    let ring = 4.0 / 3.0 * PI * z * z * z;
+    for (name, pose) in poses() {
+        let mut m = BRepModel::new();
+        let rod = cylinder(&mut m, pose, Point3::new(0.0, 0.0, -5.0), r, 10.0);
+        let round = ball(&mut m, pose, Point3::ORIGIN, big);
+        let id = probe_write::unchecked(&mut m, round, rod, Diff).unwrap();
+        let c = m.certify_solid(id);
+        assert!(c.shells_outward, "{name}: {:?}", c.misoriented_shells);
+        turn_inside_out(&mut m, id);
+        let c = m.certify_solid(id);
+        assert!(!c.shells_outward, "{name}: inside out, and not refused");
+        let got = c.misoriented_shells[0].signed_volume;
+        assert!((got + ring).abs() < 1e-9, "{name}: {got}, want {}", -ring);
+    }
+}
+
 /// The suite's long-chains db49caa9 cut down to what fails: a cube with a
 /// smaller one standing half out of its side, against a tilted cube. All
 /// faces are planes; the volumes are held by the identities.

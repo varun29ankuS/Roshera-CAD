@@ -19,6 +19,7 @@ mod tess_analytic_watertight;
 mod tess_curved_cdt;
 mod tess_quality_names_every_off_surface_face;
 mod tess_seam_tjunction_65;
+mod tess_wall_between_rims;
 mod tessellated_window;
 mod tessellation_chart_unlike_the_surface;
 mod tessellation_properties;
