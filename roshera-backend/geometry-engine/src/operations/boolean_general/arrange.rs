@@ -189,18 +189,12 @@ pub(crate) fn segment_distance(q: Vector2, a: Vector2, b: Vector2) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// A point well inside the region whose loops are `loops` (each closed, the
-/// region on their left), and its distance from the nearest loop: of the
+/// Points well inside the region whose loops are `loops` (each closed, the
+/// region on their left), each with its distance from the nearest loop: the
 /// midpoints of the inside stretches of scan lines run halfway between the
-/// loops' vertex heights (springrep's `scan_candidates`), the one farthest
-/// from every loop. `None` where no scan line finds an inside stretch.
-pub(crate) fn interior_point(loops: &[Vec<Vector2>]) -> Option<(Vector2, f64)> {
-    interior_points(loops).into_iter().next()
-}
-
-/// Every candidate [`interior_point`] weighs, farthest from the loops first
-/// (of two as far, the one met first), for a caller whose first choice
-/// proves ambiguous.
+/// loops' vertex heights (springrep's `scan_candidates`), farthest from the
+/// loops first, and of two as far the one met first. None where no scan line
+/// finds an inside stretch.
 pub(crate) fn interior_points(loops: &[Vec<Vector2>]) -> Vec<(Vector2, f64)> {
     let mut ys: Vec<f64> = loops.iter().flatten().map(|p| p.y).collect();
     ys.sort_by(f64::total_cmp);
@@ -699,7 +693,7 @@ mod tests {
         let (regions, _) = split_on(&geo, vec![lp.clone()], vec![], false).unwrap_or_default();
         assert_eq!(regions.len(), 1);
         // Drawn along its arcs, the strip has points inside it.
-        let (at, _) = interior_point(&[followed_polygon(&geo, &lp)]).unwrap_or_default();
+        let (at, _) = interior_points(&[followed_polygon(&geo, &lp)])[0];
         assert!(at.magnitude() > r && at.magnitude() < r + w, "{at:?}");
     }
 

@@ -18,7 +18,8 @@
 //!   2. The GEOM snapshot (`BRepSnapshot`) drops every semantic sidecar:
 //!      persistent ids, labels, datums, GD&T, solid provenance, construction
 //!      geometry, sketch planes, materials, assemblies.
-//!   3. Edge `param_range`s are reconstructed as `ParameterRange::unit()`.
+//!   3. Edge `param_range`s are reconstructed as `ParameterRange::unit()`
+//!      (closed: the snapshot stores them, and where a circle starts).
 //!   4. Pcurves are dropped.
 //!   5. Surfaces/curves the analytic downcasts don't recognise are refit to
 //!      degree-1 polyline B-splines (lossy).
@@ -42,6 +43,7 @@
 use export_engine::formats::ros::{
     export_brep_to_ros, import_ros, HistData, RosExportOptions, RosExportPayload,
 };
+use export_engine::formats::ros_snapshot::BRepSnapshot;
 use export_engine::formats::timeline_chunk::BranchManifest;
 
 use geometry_engine::harness::watertight::manifold_report;
@@ -681,13 +683,10 @@ async fn box_edge_endpoints_survive() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// GEOMETRY — edge parameter ranges (KNOWN GAP)
+// GEOMETRY — edge parameter ranges
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-#[ignore = "GAP: snapshot reconstructs every edge with ParameterRange::unit() \
-            (ros_snapshot.rs:549); the writer never stores Edge::param_range. \
-            Slice: add param_range to EdgeData + round-trip it."]
 async fn edge_param_ranges_survive() {
     let (model, _) = build_cylinder();
     let rebuilt = roundtrip_geometry(&model).await;
@@ -715,6 +714,51 @@ async fn edge_param_ranges_survive() {
         assert!(
             (s0 - s1).abs() <= POS_EPS && (e0 - e1).abs() <= POS_EPS,
             "param range drift ({s0},{e0}) -> ({s1},{e1})"
+        );
+    }
+}
+
+/// A file from before edges stored their range, and circles and arcs their
+/// start, reads as it did: every edge over its whole curve.
+#[test]
+fn a_file_without_edge_ranges_still_reads() {
+    let (model, _) = build_cylinder();
+    let snapshot = BRepSnapshot::from_model(&model).expect("snapshot");
+    let mut old = serde_json::to_value(&snapshot).expect("json");
+    let mut dropped = 0;
+    for e in old["edges"].as_array_mut().expect("edges") {
+        dropped += usize::from(
+            e[1].as_object_mut()
+                .expect("edge")
+                .remove("range")
+                .is_some(),
+        );
+    }
+    for c in old["curves"].as_array_mut().expect("curves") {
+        for (_, form) in c[1].as_object_mut().expect("curve") {
+            let form = form.as_object_mut().expect("form");
+            if form.contains_key("radius") {
+                dropped += usize::from(form.remove("reference").is_some());
+            }
+        }
+    }
+    assert!(
+        dropped > model.edges.len(),
+        "the new fields were there to drop"
+    );
+    let rebuilt = serde_json::from_value::<BRepSnapshot>(old)
+        .expect("an older file reads")
+        .to_model();
+    assert_eq!(rebuilt.edges.len(), model.edges.len());
+    for (_, e) in rebuilt.edges.iter() {
+        let whole = rebuilt
+            .curves
+            .get(e.curve_id)
+            .expect("curve")
+            .parameter_range();
+        assert_eq!(
+            (e.param_range.start, e.param_range.end),
+            (whole.start, whole.end)
         );
     }
 }
@@ -764,12 +808,6 @@ async fn bore_is_watertight_when_built() {
 }
 
 #[tokio::test]
-#[ignore = "GAP: a watertight box−cylinder bore re-imports with ~208 open edges \
-            (two disconnected mesh components). The snapshot drops pcurves and \
-            rebuilds every edge with ParameterRange::unit(), so the boolean-split \
-            cylinder-wall faces lose the shared-edge wiring that made the bore \
-            watertight. Slice: round-trip edge param_range + pcurves so split \
-            faces re-weld. (See edge_param_ranges_survive — same root cause.)"]
 async fn bore_watertight_after_roundtrip() {
     let (model, solid) = build_box_minus_cylinder_bore();
     assert_watertight(&model, solid, "bore (pre-roundtrip baseline)");

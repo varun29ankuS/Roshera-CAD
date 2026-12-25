@@ -172,17 +172,10 @@ pub(crate) fn opposed(on: &AnalyticSurface, s: &dyn Surface) -> Option<bool> {
     (d.is_finite() && d.abs() > 0.5).then_some(d < 0.0)
 }
 
-/// The kernel surface to write for a face on `s`, and whether it looks the
-/// other way: the one `s` is recognised as, so that the result is
-/// measured, exported and cut again as what it is. `None` where `s` is
-/// already of its own type, as a turned conic or spindle is.
-pub(crate) fn written(s: &dyn Surface) -> Option<(Box<dyn Surface>, bool)> {
-    if AnalyticSurface::from_surface(s).is_ok() {
-        return None;
-    }
-    let on = recognise(s).ok()?;
+/// The kernel's own surface that `on` is, in its own chart.
+pub(crate) fn kernel_surface(on: &AnalyticSurface) -> Option<Box<dyn Surface>> {
     let f = *on.frame();
-    let kernel: Box<dyn Surface> = match on {
+    Some(match *on {
         AnalyticSurface::Plane { .. } => Box::new(Plane::new(f.origin, f.z, f.x).ok()?),
         AnalyticSurface::Cylinder { radius, .. } => {
             Box::new(Cylinder::new(f.origin, f.z, radius).ok()?)
@@ -196,7 +189,18 @@ pub(crate) fn written(s: &dyn Surface) -> Option<(Box<dyn Surface>, bool)> {
         }
         // The kernel's own kind for these is the turned profile `s` is.
         AnalyticSurface::Revolved { .. } => return None,
-    };
+    })
+}
+
+/// The kernel surface to write for a face on `s`, and whether it looks the
+/// other way: the one `s` is recognised as, so that the result is
+/// measured, exported and cut again as what it is. `None` where `s` is
+/// already of its own type, as a turned conic or spindle is.
+pub(crate) fn written(s: &dyn Surface) -> Option<(Box<dyn Surface>, bool)> {
+    if AnalyticSurface::from_surface(s).is_ok() {
+        return None;
+    }
+    let kernel = kernel_surface(&recognise(s).ok()?)?;
     let ((u0, u1), (v0, v1)) = s.parameter_bounds();
     let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let p = s.point_at(u, v).ok()?;

@@ -11,8 +11,10 @@
 //!   both surfaces and of the closed form at ¼, ½ and ¾).
 //! - [`ssi`]: the intersection of two analytic surfaces (plane, cylinder,
 //!   cone, sphere, torus) in general position, exactly where a closed form
-//!   exists and along a swept family where one sweeps; every other pair is a
-//!   typed refusal.
+//!   exists and along a swept family where one sweeps; every other pair as
+//!   the exact solution on both surfaces, proved branch by branch
+//!   ([`solved`], [`guide`], over the surfaces as [`carrier`] states them), or
+//!   a typed refusal.
 //! - [`csi`] (phase P3a): where an edge curve meets a face surface, each
 //!   meeting a crossing or a touch by the touch rule, or the curve lying in
 //!   the surface; [`cci`]: where two edge curves meet or run together;
@@ -32,8 +34,7 @@
 //!   (phase P3d5: a torus face is traced in an annulus chart cut along its
 //!   own seam meridian, [`chart`]); a torus face that winds round its axis
 //!   with no meridian seam ([`GeneralBooleanError::UnsupportedSurface`]),
-//!   any pair of faces
-//!   that come near each other ([`GeneralBooleanError::UnsupportedPair`])
+//!   a pair whose intersection cannot be proved ([`GeneralBooleanError::Ssi`])
 //!   and a tangent contact ([`GeneralBooleanError::UnsupportedContact`]) are
 //!   refused with a type. It is not yet called by `boolean_operation`.
 //!
@@ -46,6 +47,7 @@
 // production call site lands with that switch (spec, "Phases").
 
 pub(crate) mod arrange;
+pub mod carrier;
 pub mod cci;
 pub(crate) mod chart;
 pub mod check;
@@ -56,6 +58,7 @@ pub(crate) mod domain;
 pub(crate) mod edge_curve;
 pub mod error;
 pub(crate) mod face_domain;
+pub mod guide;
 pub(crate) mod jet;
 pub mod many;
 pub mod meridian;
@@ -69,6 +72,7 @@ pub(crate) mod recognise;
 pub(crate) mod revolved;
 pub(crate) mod sew;
 pub(crate) mod snap;
+pub mod solved;
 pub(crate) mod spline;
 pub(crate) mod spline_form;
 pub mod split;
@@ -92,6 +96,7 @@ pub use domain::{OnBoundary, Where};
 pub use error::{CsiError, DomainError, GeneralBooleanError, GeneralSsiError};
 pub use many::{difference_all, union_all};
 pub use pool::VertexPool;
+pub use solved::{SolvedBranch, StoredBranch};
 pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
 };
@@ -114,8 +119,7 @@ use crate::primitives::topology_builder::BRepModel;
 /// Refused, before anything is written, with a [`GeneralBooleanError`]: an
 /// operand face off the five surfaces, or a torus face that winds round its
 /// axis with no meridian seam ([`GeneralBooleanError::UnsupportedSurface`]),
-/// two faces near each other
-/// on surfaces not intersected yet ([`GeneralBooleanError::UnsupportedPair`]),
+/// two faces whose intersection cannot be proved ([`GeneralBooleanError::Ssi`]),
 /// a tangent contact ([`GeneralBooleanError::UnsupportedContact`]), an
 /// empty result ([`GeneralBooleanError::EmptyResult`], as
 /// `boolean_operation`'s `OperationError::EmptyResult`), and every case the

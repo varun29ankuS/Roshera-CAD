@@ -4907,6 +4907,27 @@ fn tessellate_conical_cut(
     }
 }
 
+/// Whether a closed ring of points on a cone goes round its axis; `None` for
+/// another surface or a ring that reaches the axis.
+fn winds_round_axis(surface: &dyn Surface, ring: &[Point3]) -> Option<bool> {
+    let cone = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::Cone>()?;
+    let out = |p: &Point3| {
+        let w = *p - cone.apex;
+        w - cone.axis * w.dot(&cone.axis)
+    };
+    let mut turn = 0.0;
+    for (p, q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let (a, b) = (out(p), out(q));
+        if a.magnitude() <= 0.0 || b.magnitude() <= 0.0 {
+            return None;
+        }
+        turn += cone.axis.dot(&a.cross(&b)).atan2(a.dot(&b));
+    }
+    Some(turn.abs() > std::f64::consts::PI)
+}
+
 fn tessellate_conical_face(
     face: &Face,
     model: &BRepModel,
@@ -4967,11 +4988,14 @@ fn tessellate_conical_face(
     // base-circle edge (the apex is a point); a frustum's lateral loop is a
     // seamed rectangle — bottom circle + seam + top circle + seam (4 edge
     // entries) — exactly like the cylinder. So a >1-edge outer loop ⇒ frustum.
-    let is_apex_cone = model
-        .loops
-        .get(face.outer_loop)
-        .map(|l| l.edges.len() <= 1)
-        .unwrap_or(true);
+    // One edge alone does not say it: a patch of the wall inside one closed cut
+    // (where a ring's tube comes through it) has one edge too, but its loop does
+    // not go round the axis.
+    let is_apex_cone = model.loops.get(face.outer_loop).is_none_or(|l| {
+        l.edges.is_empty()
+            || (l.edges.len() == 1
+                && winds_round_axis(surface, &loop_rim_samples(l, model, cache)) != Some(false))
+    });
 
     // Radial subdivision uses the MAXIMUM cross-section radius (at the
     // wide end) because chord-height demands more steps as radius grows.
@@ -6224,6 +6248,10 @@ fn tessellate_toroidal_trimmed(
         // right when the rim is a FLAT cut (a boolean's planar cutting face).
         // A rim that is not planar -- a fillet patch bounded by ring and tube
         // arcs -- is not an oval; decline so the patch is meshed from its edges.
+        // Flat for its own size: a patch small beside the tube bows by less
+        // than any share of the tube's radius, and past the plane fitted to
+        // one on the ring's inside lies most of the ring (CADGenBench 240: a
+        // patch 1.5 across on a tube of radius 29.5 was drawn 60 wide).
         let Some(rim_normal) = newell_normal(&rim_pos) else {
             return false;
         };
@@ -6233,7 +6261,8 @@ fn tessellate_toroidal_trimmed(
             .iter()
             .map(|p| (p.to_vec() - mid).dot(&rim_normal).abs())
             .fold(0.0_f64, f64::max);
-        if off_plane > 1e-3 * small_r {
+        let size = span(&|p| p.x).hypot(span(&|p| p.y)).hypot(span(&|p| p.z));
+        if off_plane > 1e-3 * small_r.min(size) {
             return false;
         }
         let pts: Vec<(Point3, u32)> = rim_pos

@@ -103,6 +103,12 @@ fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve
             Ok((Box::new(part), t0, t1))
         }
         PieceCurve::Kept { ref curve, t0, t1 } => Ok((curve.clone_box(), t0, t1)),
+        PieceCurve::Solved { ref branch, t0, t1 } => {
+            let part = branch
+                .edge_part((t0, t1))
+                .ok_or_else(|| bad("a solved edge is read backwards"))?;
+            Ok((Box::new(part), t0, t1))
+        }
         PieceCurve::Swept { ref branch, t0, t1 } => {
             // The branch over the edge's own range, so the curve's range is
             // the edge's (read through its period past a loop's end).

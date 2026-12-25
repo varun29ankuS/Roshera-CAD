@@ -521,7 +521,7 @@ impl SweptBranch {
 
 /// The scale of `m` where its linear part is a similarity (rotation,
 /// reflection and uniform scale), to rounding.
-fn similarity_scale(m: &Matrix4) -> Option<f64> {
+pub(crate) fn similarity_scale(m: &Matrix4) -> Option<f64> {
     let cols = [Vector3::X, Vector3::Y, Vector3::Z].map(|v| m.transform_vector(&v));
     let k = cols[0].magnitude();
     let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * k.max(1.0);
@@ -548,7 +548,11 @@ pub(crate) fn map_frame(f: &Frame, m: &Matrix4, k: f64) -> Option<Frame> {
     )
 }
 
-fn transform_surface(s: &AnalyticSurface, m: &Matrix4, k: f64) -> Option<AnalyticSurface> {
+pub(crate) fn transform_surface(
+    s: &AnalyticSurface,
+    m: &Matrix4,
+    k: f64,
+) -> Option<AnalyticSurface> {
     Some(match *s {
         AnalyticSurface::Plane { frame } => AnalyticSurface::Plane {
             frame: map_frame(&frame, m, k)?,
@@ -901,7 +905,7 @@ impl Curve for SweptBranch {
 /// refused: the polyline through the branch's own finite exact points, so the
 /// shape is still the branch's, never a stand-in. Built field by field, as the
 /// kernel's polyline is, so it cannot fail.
-fn exact_point_polyline(points: Vec<Point3>) -> NurbsCurve {
+pub(crate) fn exact_point_polyline(points: Vec<Point3>) -> NurbsCurve {
     let mut pts: Vec<Point3> = points.into_iter().filter(|p| p.is_finite()).collect();
     if pts.is_empty() {
         // A branch with no finite point is never built (its solver checks

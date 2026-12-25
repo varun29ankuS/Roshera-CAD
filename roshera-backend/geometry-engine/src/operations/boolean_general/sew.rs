@@ -830,6 +830,7 @@ fn off_nodes(f: &KeptFace, sel: &Selected, piece: usize, parts: usize) -> Option
     }
     let cuts = match &sel.shapes[piece].curve {
         PieceCurve::Kept { curve, .. } => smooth_spans(curve.as_ref(), t0, t1),
+        PieceCurve::Solved { branch, .. } => smooth_spans(branch.as_ref(), t0, t1),
         PieceCurve::Conic { curve, .. } => {
             let mut cuts = vec![t0];
             cuts.extend(curve.knots.iter().copied().filter(|&k| k > t0 && k < t1));
@@ -1166,6 +1167,17 @@ fn cylinder_measure_at(
                 i_area += along * a;
                 i_volume += along * v;
             }
+            PieceCurve::Solved { branch, t0, t1 } => {
+                let at = |t: f64| {
+                    let q = branch.evaluate(t).ok()?;
+                    Some((q.position, q.derivative1))
+                };
+                for w in smooth_spans(branch.as_ref(), *t0, *t1).windows(2) {
+                    let (a, v) = along_cylinder(&at, w[0], w[1], span_parts(parts))?;
+                    i_area += along * a;
+                    i_volume += along * v;
+                }
+            }
             PieceCurve::Conic { curve, t0, t1 } => {
                 let at = |t: f64| {
                     let q = curve.evaluate(t).ok()?;
@@ -1256,6 +1268,14 @@ fn piece_curve(
             ))
         }
         PieceCurve::Swept { branch, t0, t1 } => Some((
+            Box::new(move |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            }),
+            *t0,
+            *t1,
+        )),
+        PieceCurve::Solved { branch, t0, t1 } => Some((
             Box::new(move |t: f64| {
                 let q = branch.evaluate(t).ok()?;
                 Some((q.position, q.derivative1))
@@ -1355,7 +1375,17 @@ fn torus_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Op
             } else {
                 let (at, t0, t1) = piece_curve(sel, h.piece)?;
                 let (a, b) = if h.fwd { (t0, t1) } else { (t1, t0) };
-                walk = curve_nodes(&*at, a, b, parts)?;
+                if let PieceCurve::Solved { branch, .. } = &sel.shapes[h.piece].curve {
+                    let mut cuts = smooth_spans(branch.as_ref(), t0, t1);
+                    if !h.fwd {
+                        cuts.reverse();
+                    }
+                    for w in cuts.windows(2) {
+                        walk.extend(curve_nodes(&*at, w[0], w[1], span_parts(parts))?);
+                    }
+                } else {
+                    walk = curve_nodes(&*at, a, b, parts)?;
+                }
             }
             for (p, d, w) in walk {
                 let (u0, v0) = angles(p);
@@ -1389,6 +1419,12 @@ fn torus_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Op
 /// Equal parts of a curved piece's parameter range (or of each of a
 /// conic's knot spans), each integrated by [`GAUSS`], for [`vector_area`].
 const CURVE_PARTS: usize = 32;
+
+/// The parts each span of a solved branch is given where a whole curved piece
+/// is given `parts`: a branch has many spans, each short beside its bends.
+fn span_parts(parts: usize) -> usize {
+    (parts / 8).max(1)
+}
 
 /// `∫ (p − o) × dp` along half-edge `h`, from its first vertex to its last:
 /// closed form on a segment and on a circle's arc, Gauss–Legendre along the
@@ -1451,6 +1487,17 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3, parts: usize) -> Option<Vect
                 Some((q.position, q.derivative1))
             };
             gauss(&at, *t0, *t1, parts)?
+        }
+        PieceCurve::Solved { branch, t0, t1 } => {
+            let at = |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            let mut sum = Vector3::ZERO;
+            for w in smooth_spans(branch.as_ref(), *t0, *t1).windows(2) {
+                sum = sum + gauss(&at, w[0], w[1], span_parts(parts))?;
+            }
+            sum
         }
         PieceCurve::Conic { curve, t0, t1 } => {
             let at = |t: f64| {
@@ -1674,6 +1721,17 @@ fn loop_cap_angle(
                 Some((q.position, q.derivative1))
             };
             gauss(&at, *t0, *t1)?
+        }
+        PieceCurve::Solved { branch, t0, t1 } => {
+            let at = |t: f64| {
+                let q = branch.evaluate(t).ok()?;
+                Some((q.position, q.derivative1))
+            };
+            let mut sum = 0.0;
+            for w in smooth_spans(branch.as_ref(), *t0, *t1).windows(2) {
+                sum += gauss(&at, w[0], w[1])?;
+            }
+            sum
         }
         PieceCurve::Conic { curve, t0, t1 } => {
             let at = |t: f64| {

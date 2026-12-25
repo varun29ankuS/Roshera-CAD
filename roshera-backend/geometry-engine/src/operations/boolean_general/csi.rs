@@ -814,7 +814,7 @@ fn piece_roots(
 
 /// The meetings of a curve with `s` by sampling the signed distance along
 /// it: the span between breakpoints read at 96 points (12 where there are
-/// breakpoints), every sample interval whose ends could still hide a meeting
+/// breakpoints, 4 between a solved branch's stations), every sample interval whose ends could still hide a meeting
 /// (their distances add to less than twice its chord, a bound on its arc)
 /// halved until they cannot or the chord is below `RESOLVED / 1000`, then
 /// the sign changes and the near-zero minima of the readings.
@@ -822,7 +822,13 @@ fn numeric_hits(e: &EdgeCurve, range: (f64, f64), s: &AnalyticSurface) -> Result
     let mut cuts = vec![range.0];
     cuts.extend(e.breakpoints(range.0, range.1));
     cuts.push(range.1);
-    let n = if cuts.len() > 2 { 12 } else { 96 };
+    let n = match e.form {
+        // A solved branch's span is proved to turn less than sixty degrees
+        // from its chord, so two readings bound the arc between them.
+        Form::Solved(_) => 4,
+        _ if cuts.len() > 2 => 12,
+        _ => 96,
+    };
     let spans = cuts.len() - 1;
     if spans.saturating_mul(n) > MAX_SAMPLES {
         return Err(CsiError::Budget {
@@ -1213,7 +1219,7 @@ fn raw_meet(
             None => piece_surface(e, range, s, boxes)?,
         },
         Form::Spline(_) => piece_surface(e, range, s, boxes)?,
-        Form::Swept(_) | Form::Sampled => None,
+        Form::Swept(_) | Form::Solved(_) | Form::Sampled => None,
     };
     match raw {
         Some(r) => Ok(r),
@@ -1256,7 +1262,7 @@ pub fn proved_curve_surface(
 ) -> Result<Option<CurveSurfaceMeet>> {
     let range = checked_range(c, range)?;
     let e = EdgeCurve::read(c)?;
-    if matches!(e.form, Form::Swept(_) | Form::Sampled) {
+    if matches!(e.form, Form::Swept(_) | Form::Solved(_) | Form::Sampled) {
         return Ok(None);
     }
     let raw = raw_meet(&e, range, s, &mut CurveBoxes::default())?;

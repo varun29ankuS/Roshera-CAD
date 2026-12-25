@@ -461,6 +461,18 @@ impl Param {
         (at, (du, dv))
     }
 
+    /// The points where a torus's tube closes on its axis: one, twice, where it
+    /// only reaches it, and none on a ring torus.
+    fn pinches(&self) -> Option<[Point3; 2]> {
+        match *self {
+            Param::Torus { c, a, big, r, .. } if big - r <= 1e-9 * r => {
+                let up = a * ((r - big) * (r + big)).max(0.0).sqrt();
+                Some([c + up, c - up])
+            }
+            _ => None,
+        }
+    }
+
     fn periodic(&self) -> bool {
         !matches!(self, Param::Plane { .. })
     }
@@ -590,6 +602,41 @@ impl VLift {
         let i = ((t * PRE_SAMPLES as f64).round() as usize).min(PRE_SAMPLES);
         v + TAU * ((self.v[i] - v) / TAU).round()
     }
+}
+
+/// One visit of a trim loop to the point where a torus's tube closes on its
+/// axis ([`Param::pinches`]). The point has every `u`: in the parameter plane
+/// the loop runs along the line `v = v_p` from the `u` it comes in at to the
+/// one it leaves by. `H` taken from `v_p` is nothing on that line, as a cone's
+/// is at its apex, so the line adds nothing whichever way it runs.
+#[derive(Clone, Copy, Default)]
+struct Pinch {
+    comes: usize,
+    leaves: usize,
+    /// Its `v`, on the loop's own branch.
+    v: f64,
+    /// The way along the line, but for whole turns.
+    jump: f64,
+    /// The first point of the loop's track past it.
+    next: usize,
+}
+
+/// The `u` a curve has in the limit at `s0`, where it meets the axis, read
+/// from within the segment `s0` to `s1`: a quadratic through three points.
+fn limit_u(curve: &dyn Curve, param: &Param, s0: f64, s1: f64) -> Result<f64, BoundaryRefusal> {
+    let u = |f: f64| {
+        curve
+            .point_at(s0 + (s1 - s0) * f)
+            .map(|p| param.invert(&p).0)
+            .map_err(|_| BoundaryRefusal::CurveEvaluation)
+    };
+    let u1 = u(1.0 / 256.0)?;
+    let u2 = u1 + wrap(u(1.0 / 512.0)? - u1);
+    let u3 = u2 + wrap(u(1.0 / 1024.0)? - u2);
+    if !((u2 - u1).abs() < 0.1 && (u3 - u2).abs() < 0.1) {
+        return Err(BoundaryRefusal::SingularBoundary);
+    }
+    Ok((4.0 * (2.0 * u3 - u2) - (2.0 * u2 - u1)) / 3.0)
 }
 
 /// The even samples of a segment along `curve`.
@@ -1923,8 +1970,9 @@ impl<'a> FacePrep<'a> {
     /// one, or seams that do not cut the whole torus open are refused, typed.
     ///
     /// A torus as wide as its ring (horn) or wider (spindle) meets its own
-    /// axis at one or two points, where `u` is undefined. A boundary sample
-    /// there is refused. Everywhere else `R + r cos v > 0` holds along the
+    /// axis at one or two points, where `u` is undefined. A trim loop may turn
+    /// there once, between two of its edges ([`Pinch`]); any other boundary
+    /// sample there is refused. Everywhere else `R + r cos v > 0` holds along the
     /// boundary, since `v` is read from the distance to the axis and the
     /// sample is checked to lie at the point that `v` names; `v` then stays on
     /// one side of the crossing, so it holds over every disc and seamed band
@@ -2011,6 +2059,11 @@ impl<'a> FacePrep<'a> {
         let mut loop_dv = vec![0.0_f64; self.loops];
         let mut loop_v_min = vec![f64::INFINITY; self.loops];
         let mut loop_track: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.loops];
+        let pinches = param.pinches();
+        let at_pinch =
+            |p: &Point3| pinches.is_some_and(|two| two.iter().any(|q| p.distance(q) <= same));
+        let mut pinched = vec![Pinch::default(); self.loops];
+        let mut meets_pinch = vec![false; n];
         let (mut seam_du, mut seam_dv) = (0.0_f64, 0.0_f64);
         // Where the previous trim edge of the same loop ended, lifted.
         let mut carried: Option<(usize, f64, f64)> = None;
@@ -2023,13 +2076,24 @@ impl<'a> FacePrep<'a> {
             let mut first = (0.0, 0.0);
             let mut track = [0.0; PRE_SAMPLES + 1];
             for (i, p) in seg.samples.iter().enumerate() {
-                let (u, v) = param.invert(p);
+                let (mut u, v) = param.invert(p);
+                let mut turns = false;
+                if (*p - centre).cross(&axis).magnitude() <= MIN_POLE_CLEARANCE * tube {
+                    let (s0, s1) = match i {
+                        0 => (seg.s0, seg.s1),
+                        PRE_SAMPLES => (seg.s1, seg.s0),
+                        _ => return Err(BoundaryRefusal::SingularBoundary),
+                    };
+                    if !(tracked(idx) && at_pinch(p)) {
+                        return Err(BoundaryRefusal::SingularBoundary);
+                    }
+                    u = limit_u(seg.curve.curve(), param, s0, s1)?;
+                    turns = true;
+                    meets_pinch[idx] = true;
+                }
                 let (r, ru, rv) = param.eval(u, v);
                 deviation = deviation.max(p.distance(&r));
-                if (*p - centre).cross(&axis).magnitude() <= MIN_POLE_CLEARANCE * tube {
-                    return Err(BoundaryRefusal::SingularBoundary);
-                }
-                if i % 8 == 0 {
+                if i % 8 == 0 && !turns {
                     // The point below it must be on the KERNEL's torus.
                     let (uk, vk) = self
                         .surface
@@ -2053,13 +2117,25 @@ impl<'a> FacePrep<'a> {
                 let lifted = match last {
                     Some((pu, pv)) => {
                         let (su, sv) = (wrap(u - pu), wrap(v - pv));
-                        if su.abs() > 0.75 * PI || sv.abs() > 0.75 * PI {
+                        let leaves = turns && i == 0;
+                        if (su.abs() > 0.75 * PI && !leaves) || sv.abs() > 0.75 * PI {
                             return Err(BoundaryRefusal::SingularBoundary);
                         }
                         (pu + su, pv + sv)
                     }
                     None => (u, v),
                 };
+                if turns {
+                    let at = &mut pinched[l];
+                    at.v = lifted.1;
+                    if i == 0 {
+                        at.leaves += 1;
+                        at.next = loop_track[l].len();
+                        at.jump = last.map_or(0.0, |(pu, _)| lifted.0 - pu);
+                    } else {
+                        at.comes += 1;
+                    }
+                }
                 if i == 0 {
                     first = lifted;
                 }
@@ -2100,6 +2176,27 @@ impl<'a> FacePrep<'a> {
                 deviation,
                 tolerance: dev_tol,
             });
+        }
+
+        // ── A loop that turns at a pinch: its edges and the line at the pinch
+        // close it as a disc, so the way along the line is what they leave.
+        for (l, at) in pinched.iter().enumerate() {
+            match (at.comes, at.leaves) {
+                (0, 0) => continue,
+                (1, 1) => {}
+                _ => return Err(BoundaryRefusal::SingularBoundary),
+            }
+            if at.next > 0 {
+                let whole_turns = TAU * ((loop_du[l] + at.jump) / TAU).round();
+                loop_du[l] += at.jump - whole_turns;
+                for point in &mut loop_track[l][at.next..] {
+                    point.0 -= whole_turns;
+                }
+            } else {
+                // The loop begins and ends there: its close is the line.
+                loop_du[l] = 0.0;
+            }
+            loop_v_min[l] = at.v;
         }
 
         // ── What each loop is.
@@ -2214,7 +2311,7 @@ impl<'a> FacePrep<'a> {
         }
 
         // ── Main pass: every trim edge, `v` on its loop's branch, from the
-        // loop's own lowest `v`.
+        // loop's own lowest `v`, or the pinch it turns at.
         let tol = component_tolerances(param, size, rel);
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
@@ -2238,7 +2335,9 @@ impl<'a> FacePrep<'a> {
                 )
             };
             let (k, e) = along_spans(&mut eval, seg.curve.curve(), seg.s0, seg.s1, &tol)?;
-            if (k[C_DU] - du_pre[idx]).abs() > 1e-8 * (1.0 + du_pre[idx].abs())
+            // A limit read at a pinch ([`limit_u`]) is good to a millionth.
+            let du_near = if meets_pinch[idx] { 1e-6 } else { 1e-8 };
+            if (k[C_DU] - du_pre[idx]).abs() > du_near * (1.0 + du_pre[idx].abs())
                 || (k[C_DV] - dv_pre[idx]).abs() > 1e-8 * (1.0 + dv_pre[idx].abs())
             {
                 return Err(BoundaryRefusal::DerivativeMismatch);
@@ -2472,9 +2571,14 @@ fn edge_integrand(
     *out = [0.0; N];
     out[C_LEN] = cd.magnitude();
     if !(det > 1e-24 * g * g) {
-        // Only a cone's apex, integrated FROM the apex (H = 0 there), may be
-        // met: its generator has u' = 0 and contributes nothing.
-        if matches!(param, Param::Cone { .. }) && v_ref == 0.0 && g > 0.0 {
+        // Only a cone's apex or a torus's pinch, integrated FROM it (H = 0
+        // there), may be met: the curve through it contributes nothing.
+        let from_it = match *param {
+            Param::Cone { .. } => v_ref == 0.0,
+            Param::Torus { big, r, .. } => big + r * v_ref.cos() <= 1e-9 * r,
+            _ => false,
+        };
+        if from_it && g > 0.0 {
             out[C_DV] = dv;
             return Ok(());
         }

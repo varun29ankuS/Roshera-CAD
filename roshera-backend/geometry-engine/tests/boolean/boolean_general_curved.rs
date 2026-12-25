@@ -14,7 +14,7 @@
 use std::f64::consts::PI;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
-use geometry_engine::operations::boolean_general::{self, GeneralBooleanError};
+use geometry_engine::operations::boolean_general::{self, GeneralBooleanError, GeneralSsiError};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
 use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
@@ -400,30 +400,48 @@ fn a_ball_inside_a_box_and_a_ball_apart_from_one() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A cylinder crossed by a torus (their axes square, missing each other):
-/// the pair's intersection has no closed form and no swept family, and the
-/// marcher's fitted branch is not taken, so the pair is refused with its
-/// type, before anything is written. (Until P3d2 this test crossed two
-/// cylinders, until P3d3 a cylinder and a cone, and until P3d5 it was refused
-/// for the torus face itself; it is re-pointed each time at a pair still
+/// A cylinder crossed by a torus (their axes square): the cut has no closed
+/// form and is solved. The three results add up. (Until M13 this pair was
+/// refused, and this test held the refusal; the one below holds what is still
 /// refused.)
 #[test]
-fn crossing_cylinders_are_refused_and_nothing_is_written() {
-    let mut m = BRepModel::new();
-    let a = cylinder(
-        &mut m,
-        Matrix4::IDENTITY,
-        Point3::new(0.0, 0.0, -5.0),
-        1.0,
-        10.0,
-    );
-    let turn = Matrix4::rotation_x(PI / 2.0);
+fn a_cylinder_crossed_by_a_ring_adds_up() {
+    let volume = |op: BooleanOp| {
+        let mut m = BRepModel::new();
+        let (a, b) = rod_and_ring(&mut m, 1.0, Point3::ORIGIN);
+        let id = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default())
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        assert!(m.certify_solid(id).is_sound(), "{op:?}");
+        m.calculate_solid_volume(id).unwrap()
+    };
+    let (rod, ring) = (10.0 * PI, 2.0 * PI * PI * 0.09);
+    let (u, i, d) = (volume(Union), volume(Inter), volume(Diff));
+    assert!(i > 0.0 && i < ring, "{i}");
+    assert!((u + i - rod - ring).abs() < 1e-9 * rod, "{u} + {i}");
+    assert!((d + i - rod).abs() < 1e-9 * rod, "{d} + {i}");
+}
+
+/// A cylinder up the z axis and a ring of radius 1 and tube 0.3 about y, `at`.
+fn rod_and_ring(m: &mut BRepModel, r: f64, at: Point3) -> (u32, u32) {
+    let a = cylinder(m, Matrix4::IDENTITY, Point3::new(0.0, 0.0, -5.0), r, 10.0);
     let b = solid(
-        TopologyBuilder::new(&mut m)
+        TopologyBuilder::new(m)
             .create_torus_3d(Point3::ORIGIN, Vector3::Z, 1.0, 0.3)
             .unwrap(),
     );
-    transform_solid(&mut m, b, turn, TransformOptions::default()).unwrap();
+    let to = Matrix4::from_translation(&(at - Point3::ORIGIN)) * Matrix4::rotation_x(PI / 2.0);
+    transform_solid(m, b, to, TransformOptions::default()).unwrap();
+    (a, b)
+}
+
+/// A thinner cylinder within the ring's tube, its far line touching the tube's
+/// outermost point: across, the cylinder is the rounder of the two, and along,
+/// the ring is, so they cross there as well: a node, which no span proves. It
+/// is refused before anything is written.
+#[test]
+fn a_node_of_two_curved_faces_is_refused_and_nothing_is_written() {
+    let mut m = BRepModel::new();
+    let (a, b) = rod_and_ring(&mut m, 0.2, Point3::new(-1.1, 0.0, 0.0));
     let before = (
         m.faces.len(),
         m.edges.len(),
@@ -435,10 +453,7 @@ fn crossing_cylinders_are_refused_and_nothing_is_written() {
         assert!(
             matches!(
                 r,
-                Err(GeneralBooleanError::UnsupportedPair {
-                    a: "cylinder",
-                    b: "torus"
-                })
+                Err(GeneralBooleanError::Ssi(GeneralSsiError::Unproved(_)))
             ),
             "{op:?}: {r:?}"
         );

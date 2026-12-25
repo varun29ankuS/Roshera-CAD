@@ -582,6 +582,8 @@ impl<W: Write> StepWriter<W> {
                     closed,
                 )
             }
+            // STEP has no curve solved on two surfaces: its spline goes out.
+            CurveData::Solved { fitted, .. } => self.write_curve(fitted, _vertex_map, closed),
             CurveData::Ellipse {
                 center,
                 normal,

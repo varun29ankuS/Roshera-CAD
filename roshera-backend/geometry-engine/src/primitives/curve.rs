@@ -924,7 +924,12 @@ fn conic_box(c: Point3, u: Vector3, v: Vector3, a: f64, b: f64) -> (Point3, Poin
 
 /// How smoothly two curves join where they meet: at the end of `a` and the
 /// start of `b` if `at_end`, at the start of `a` and the end of `b` if not.
-fn continuity(a: &dyn Curve, b: &dyn Curve, at_end: bool, tolerance: Tolerance) -> Continuity {
+pub(crate) fn continuity(
+    a: &dyn Curve,
+    b: &dyn Curve,
+    at_end: bool,
+    tolerance: Tolerance,
+) -> Continuity {
     let (mine, theirs) = (a.parameter_range(), b.parameter_range());
     let (my_t, other_t) = if at_end {
         (mine.end, theirs.start)

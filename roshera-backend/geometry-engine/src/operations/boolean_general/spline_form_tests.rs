@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use crate::math::Vector3;
 
 /// A Bezier patch over the unit square, `(x, y, z, w)` its control points.
 fn patch(at: Vec<Vec<[f64; 4]>>) -> NurbsSurface {

@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::error::CsiError;
 use super::meridian::Meridian;
 use super::numeric::bisect;
+use super::solved::SolvedBranch;
 use super::surface::AnalyticSurface;
 use super::swept::SweptBranch;
 use crate::math::{Point3, Vector3};
@@ -245,6 +246,8 @@ pub(crate) enum Form<'a> {
     Spline(Rational),
     /// A swept branch, its position read without its derivatives' jets.
     Swept(&'a SweptBranch),
+    /// A branch solved for on both surfaces, its position read alone.
+    Solved(&'a SolvedBranch),
     /// Any other curve, through the kernel's trait.
     Sampled,
 }
@@ -336,6 +339,8 @@ impl<'a> EdgeCurve<'a> {
             }
         } else if let Some(b) = any.downcast_ref::<SweptBranch>() {
             Form::Swept(b)
+        } else if let Some(b) = any.downcast_ref::<SolvedBranch>() {
+            Form::Solved(b)
         } else {
             Form::Sampled
         };
@@ -370,6 +375,7 @@ impl<'a> EdgeCurve<'a> {
             }
             Form::Spline(r) => self.flag(r.eval(t)),
             Form::Swept(b) => self.flag(b.position(t)),
+            Form::Solved(b) => self.flag(b.position(t)),
             Form::Sampled => match self.src.point_at(t) {
                 Ok(p) => self.flag(p),
                 Err(_) => {
@@ -393,13 +399,15 @@ impl<'a> EdgeCurve<'a> {
                 let (i, _) = poly_locate(n, t);
                 (pts[i + 1] - pts[i]) * n as f64
             }
-            Form::Spline(_) | Form::Swept(_) | Form::Sampled => match self.src.evaluate(t) {
-                Ok(e) => self.flag(e.derivative1),
-                Err(_) => {
-                    self.failed.store(true, Ordering::Relaxed);
-                    Vector3::new(f64::NAN, f64::NAN, f64::NAN)
+            Form::Spline(_) | Form::Swept(_) | Form::Solved(_) | Form::Sampled => {
+                match self.src.evaluate(t) {
+                    Ok(e) => self.flag(e.derivative1),
+                    Err(_) => {
+                        self.failed.store(true, Ordering::Relaxed);
+                        Vector3::new(f64::NAN, f64::NAN, f64::NAN)
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -415,7 +423,7 @@ impl<'a> EdgeCurve<'a> {
                 let (s, c) = g.angle(t).sin_cos();
                 (g.u * c + g.v * s) * (-g.w * g.w)
             }
-            Form::Spline(_) | Form::Swept(_) | Form::Sampled => {
+            Form::Spline(_) | Form::Swept(_) | Form::Solved(_) | Form::Sampled => {
                 if let Ok(Some(d2)) = self.src.evaluate(t).map(|e| e.derivative2) {
                     if d2.is_finite() {
                         return d2;
@@ -434,7 +442,7 @@ impl<'a> EdgeCurve<'a> {
 
     /// The parameters inside `(lo, hi)` where the curve is not smooth or a
     /// polynomial piece ends: a NURBS curve's knots, a polyline's vertices,
-    /// a conic's quarter turns.
+    /// a conic's quarter turns, a solved branch's stations.
     pub(crate) fn breakpoints(&self, lo: f64, hi: f64) -> Vec<f64> {
         match &self.form {
             Form::Line { .. } | Form::Swept(_) | Form::Sampled => Vec::new(),
@@ -456,6 +464,7 @@ impl<'a> EdgeCurve<'a> {
                     .collect()
             }
             Form::Spline(r) => r.breakpoints(lo, hi),
+            Form::Solved(b) => b.stations_within(lo, hi),
         }
     }
 

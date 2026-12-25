@@ -1729,6 +1729,13 @@ fn at_pole_point(surface: &dyn Surface, q: crate::math::Point3, p: f64) -> bool 
 /// pole is far from that plane, or the plane passes through the pole and
 /// cuts the surface in a curve through all three corners and the pole, and
 /// a point of that curve is not inside a triangle of three others on it.
+///
+/// The pole may also stand over an edge two facets share. They meet there in
+/// a ridge, so its foot along either one's normal lies just past the edge, and
+/// each would leave the pole to the other (CADGenBench part 240: a pocket
+/// floor whose mesh has an edge 1.4 micrometres under the pole). So it is also
+/// asked along the surface's own axis at the pole, which passes through one
+/// facet or the edge of two: no farther below the pole than `on_surface_tol`.
 fn facet_encloses_pole(
     surface: &dyn Surface,
     corners: [crate::math::Point3; 3],
@@ -1743,6 +1750,24 @@ fn facet_encloses_pole(
         return false;
     }
     let unit = normal * (1.0 / area2);
+    // The smallest of the barycentric coordinates of a point of the facet's
+    // plane: each a sub-triangle's share of the facet's area, signed.
+    let least_share = |q: crate::math::Point3| {
+        [(b, c), (c, a), (a, b)]
+            .iter()
+            .map(|(x, y)| (*x - q).cross(&(*y - q)).dot(&unit) / area2)
+            .fold(f64::INFINITY, f64::min)
+    };
+    const INSIDE: f64 = 1e-6;
+    // The middle of the surface's middle row, on its axis.
+    let v_mid = 0.5 * (v_lo + v_hi);
+    let middle = match (
+        surface.point_at(0.0, v_mid),
+        surface.point_at(0.5 * p, v_mid),
+    ) {
+        (Ok(x), Ok(y)) if v_mid.is_finite() => Some(x + (y - x) * 0.5),
+        _ => None,
+    };
     [v_lo, v_hi].iter().filter(|v| v.is_finite()).any(|&v| {
         if !u_is_degenerate_at(surface, v, p) {
             return false;
@@ -1754,14 +1779,14 @@ fn facet_encloses_pole(
         if height.abs() > on_surface_tol {
             return false;
         }
-        let foot = pole - unit * height;
-        // Barycentric coordinates of the foot: each a sub-triangle's share
-        // of the facet's area, signed.
-        let share = |x: crate::math::Point3, y: crate::math::Point3| {
-            (x - foot).cross(&(y - foot)).dot(&unit) / area2
+        if least_share(pole - unit * height) > INSIDE {
+            return true;
+        }
+        let Some(axis) = middle.and_then(|m| (pole - m).normalize().ok()) else {
+            return false;
         };
-        const INSIDE: f64 = 1e-6;
-        share(b, c) > INSIDE && share(c, a) > INSIDE && share(a, b) > INSIDE
+        let depth = height / axis.dot(&unit);
+        depth.abs() <= on_surface_tol && least_share(pole - axis * depth) >= -INSIDE
     })
 }
 
@@ -3570,6 +3595,29 @@ mod pole_enclosing_facet_tests {
             one_facet([(0.3, near), (0.3 + third, near), (0.3 + 2.0 * third, near)]);
         let q = mesh_quality_of_mesh(&model, &mesh).expect("quality");
         assert_eq!(q.boundary_crossing_facets, 0, "{q:?}");
+    }
+
+    /// Two facets that share an edge running over the pole, each corner of it
+    /// 0.04 mm away, their far corners twice that: a roof whose ridge the pole
+    /// stands over. Neither bridges anything; wide, both do.
+    #[test]
+    fn facets_that_meet_under_a_pole_are_not_bridges() {
+        let (pole, near) = pole_and_near();
+        let quarter = 0.25 * std::f64::consts::TAU;
+        for (reach, bridges) in [(1.0, 0), (30.0, 2)] {
+            let (at, far) = (
+                pole + (near - pole) * reach,
+                pole + (near - pole) * 2.0 * reach,
+            );
+            let ridge = [(0.3, at), (0.3 + 2.0 * quarter, at)];
+            let (model, mut mesh) = one_facet([ridge[0], ridge[1], (0.3 + 3.0 * quarter, far)]);
+            let (_, other) = one_facet([ridge[1], ridge[0], (0.3 + quarter, far)]);
+            mesh.vertices.extend(other.vertices);
+            mesh.triangles.push([3, 4, 5]);
+            mesh.face_map.push(mesh.face_map[0]);
+            let q = mesh_quality_of_mesh(&model, &mesh).expect("quality");
+            assert_eq!(q.boundary_crossing_facets, bridges, "{reach}: {q:?}");
+        }
     }
 
     /// The same three directions at the equator: a facet through the middle

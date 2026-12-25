@@ -1580,25 +1580,25 @@ impl<'m> Work<'m> {
             min: bb.0,
             max: bb.1,
         };
-        let (branches, touching, nodes, cuts) =
-            match ssi::intersect(&x.surface, &y.surface, &region)? {
-                // One surface to rounding is a same-surface pair, never
-                // intersected; a hair off it was refused before.
-                SurfaceIntersection::Coincident => {
-                    return Err(GeneralBooleanError::UnsupportedContact(
-                        "two curved faces lie a hair off one surface".into(),
-                    ))
-                }
-                SurfaceIntersection::Meets {
-                    branches,
-                    touching,
-                    nodes,
-                    cuts,
-                } => (branches, touching, nodes, cuts),
-            };
+        let met = ssi::exact(&x.surface, &y.surface, &region, common(x, y))?;
+        let (branches, touching, nodes, cuts) = match met.meets {
+            // One surface to rounding is a same-surface pair, never
+            // intersected; a hair off it was refused before.
+            SurfaceIntersection::Coincident => {
+                return Err(GeneralBooleanError::UnsupportedContact(
+                    "two curved faces lie a hair off one surface".into(),
+                ))
+            }
+            SurfaceIntersection::Meets {
+                branches,
+                touching,
+                nodes,
+                cuts,
+            } => (branches, touching, nodes, cuts),
+        };
         let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
         let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
-        let mut touched = touching.iter().chain(&nodes).any(reached);
+        let mut touched = met.near || touching.iter().chain(&nodes).any(reached);
         let mut points: Vec<Point3> = touching
             .iter()
             .chain(&nodes)
@@ -1647,7 +1647,8 @@ impl<'m> Work<'m> {
             min: bb.0,
             max: bb.1,
         };
-        let (meets, points) = match ssi::intersect(&x.surface, &y.surface, &region)? {
+        let met = ssi::exact(&x.surface, &y.surface, &region, common(x, y))?;
+        let (meets, points) = match met.meets {
             SurfaceIntersection::Coincident => return Ok((Vec::new(), false, Vec::new())),
             SurfaceIntersection::Meets {
                 branches,
@@ -1660,7 +1661,7 @@ impl<'m> Work<'m> {
             ),
         };
         let mut out = Vec::new();
-        let mut touched = false;
+        let mut touched = met.near;
         // A plane through a cone's apex meets it there: rulings crossing at
         // the apex (a node), or the apex alone (a touch). That point cuts the
         // rulings and is a contact, checked as a touch is, where both faces
@@ -3021,6 +3022,20 @@ impl<'m> Work<'m> {
     }
 }
 
+/// The box both faces reach, widened so that a branch runs out of it clear of
+/// both.
+fn common(x: &OpFace, y: &OpFace) -> (Point3, Point3) {
+    let size = x
+        .bbox
+        .0
+        .distance(&x.bbox.1)
+        .min(y.bbox.0.distance(&y.bbox.1));
+    padded(
+        (x.bbox.0.max(&y.bbox.0), x.bbox.1.min(&y.bbox.1)),
+        1e-3 * size + 4.0 * tol::BAND,
+    )
+}
+
 /// Whether a branch of two curved faces' intersection is one the pipeline
 /// writes exactly: a line, a circle, an ellipse, or a swept branch that
 /// lies on both surfaces to rounding (not bent onto a node).
@@ -3028,6 +3043,7 @@ fn curved_branch_taken(c: &BranchCurve) -> bool {
     match c {
         BranchCurve::Line(_) | BranchCurve::Circle(_) | BranchCurve::Ellipse(_) => true,
         BranchCurve::Swept(b) => b.is_exact(),
+        BranchCurve::Solved(_) => true,
         _ => false,
     }
 }
@@ -3192,6 +3208,10 @@ fn read_face<'m>(
             let reach = Vector3::new(major + minor, major + minor, major + minor);
             grow(&mut bbox, frame.origin - reach);
             grow(&mut bbox, frame.origin + reach);
+            if major - minor <= tol::LINEAR && reaches_pinch(model, &frame, (major, minor), &loops)
+            {
+                return Err(unsupported("torus face that reaches where its tube closes"));
+            }
             let u_cut = torus_cut(model, &frame, &loops, &dom).ok_or_else(|| {
                 unsupported("torus face that winds round its axis with no seam along a meridian")
             })?;
@@ -3244,6 +3264,36 @@ fn read_face<'m>(
         bbox: padded(bbox, tol::LINEAR),
         chart,
         unbounded: false,
+    })
+}
+
+/// Whether a face of a torus whose tube closes on its axis (`major` at most
+/// `minor`, but for rounding) runs an edge through a point where it does: that
+/// point has no angle about the axis, so no chart here draws the face, and it
+/// is taken whole or refused.
+fn reaches_pinch(
+    model: &BRepModel,
+    frame: &super::surface::Frame,
+    (major, minor): (f64, f64),
+    loops: &[Vec<(u32, bool)>],
+) -> bool {
+    let up = frame.z * ((minor - major) * (minor + major)).max(0.0).sqrt();
+    let near = crate::math::Tolerance::from_distance(tol::LINEAR);
+    loops.iter().flatten().any(|&(e, _)| {
+        let Some(edge) = model.edges.get(e) else {
+            return false;
+        };
+        let Some(curve) = model.curves.get(edge.curve_id) else {
+            return false;
+        };
+        let (a, b) = (edge.param_range.start, edge.param_range.end);
+        let slack = 1e-6 * (b - a).abs();
+        [frame.origin + up, frame.origin - up].iter().any(|pinch| {
+            curve
+                .parameters_at_point(pinch, near)
+                .iter()
+                .any(|&t| t >= a.min(b) - slack && t <= a.max(b) + slack)
+        })
     })
 }
 
@@ -3381,6 +3431,7 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         let exact = match e.form {
             Form::Trig(_) => true,
             Form::Swept(b) => b.is_exact(),
+            Form::Solved(_) => true,
             _ => false,
         };
         if !exact {

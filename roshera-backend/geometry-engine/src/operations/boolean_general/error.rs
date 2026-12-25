@@ -56,6 +56,10 @@ pub enum GeneralSsiError {
     /// through.
     #[error("general SSI: the surfaces meet at a singular point: {0}")]
     Singular(&'static str),
+    /// A branch, or that there is no other, could not be proved: the
+    /// surfaces are tangent somewhere, or a proof ran past its limits.
+    #[error("general SSI: the intersection could not be proved: {0}")]
+    Unproved(&'static str),
     /// Neither surface is bounded and the region is empty: there is nowhere
     /// to march.
     #[error("general SSI: no bounded region to march in")]
@@ -172,10 +176,8 @@ pub enum GeneralBooleanError {
         /// The surface's kind.
         kind: &'static str,
     },
-    /// Two faces of different operands come near each other on surfaces
-    /// this phase does not intersect: it intersects a plane against a
-    /// plane, a cylinder or a sphere; every other pair (cylinder ×
-    /// cylinder, cylinder × sphere, sphere × sphere) is phases P3d2 to P3d4.
+    /// Two faces of different operands meet along a branch the pipeline does
+    /// not take: one fitted to the intersection, not the intersection itself.
     #[error("general boolean: a {a} face against a {b} face is not intersected yet")]
     UnsupportedPair {
         /// The first face's surface kind.
@@ -188,9 +190,9 @@ pub enum GeneralBooleanError {
     /// cylinder's seam.
     #[error("general boolean: {0}")]
     UnsupportedContact(String),
-    /// An edge's curve is not one this phase writes back: a line, a circle
-    /// or arc, or an ellipse or its arc.
-    #[error("general boolean: edge {edge}'s curve is not a line, circle or ellipse")]
+    /// An edge's curve is not one the pipeline cuts: a line, a circle or an
+    /// ellipse or an arc of one, or a branch of two surfaces' intersection.
+    #[error("general boolean: edge {edge}'s curve is not a line, circle, ellipse or intersection branch")]
     UnsupportedCurve {
         /// The edge.
         edge: u32,

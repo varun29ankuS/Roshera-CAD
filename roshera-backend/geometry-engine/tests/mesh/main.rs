@@ -25,3 +25,4 @@ mod tessellation_chart_unlike_the_surface;
 mod tessellation_properties;
 mod tessellation_quality_invariant;
 mod tessellation_trimmed_face_meets_its_edges;
+mod torus_small_patch;

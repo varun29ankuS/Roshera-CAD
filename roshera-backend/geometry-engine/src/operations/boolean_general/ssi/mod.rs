@@ -10,9 +10,11 @@
 //! axis ([`ruled`]), and a cone meeting a sphere or another cone at its apex
 //! alone ([`apex`]), and a turned conic or spindle meeting what it does in
 //! closed form ([`quadric`]; its other pairs are refused). Every other pair
-//! is marched ([`march`]): no pair of the
-//! five kinds goes unanswered, only refused, typed, where the marcher runs
-//! past a work bound or the surfaces meet at a singular point.
+//! the boolean solves ([`solve`], through `exact`): its branches are the exact
+//! solution on both surfaces ([`SolvedBranch`]), each proved and none missed,
+//! or the pair is refused, typed ([`GeneralSsiError::Unproved`]).
+//! [`intersect`] marches the same pairs ([`march`]) to fitted branches; the
+//! boolean does not take those.
 //!
 //! Each result is a set of branches: an exact line, circle, ellipse or conic
 //! where there is one; an exact swept or ruled branch ([`SweptBranch`]);
@@ -28,6 +30,7 @@ use super::curve::IntersectionCurve;
 use super::error::GeneralSsiError;
 use super::meridian::Meridian as Turned;
 use super::recognise::recognise;
+use super::solved::SolvedBranch;
 use super::surface::{AnalyticSurface, Frame};
 use super::swept::SweptBranch;
 use crate::math::{BBox, Point3, Vector3};
@@ -53,6 +56,9 @@ pub enum BranchCurve {
     /// A branch of a swept family or of a ruled surface's rulings, evaluated
     /// exactly from the family's angle and the root's sign.
     Swept(Box<SweptBranch>),
+    /// A branch no closed form holds, solved for on both surfaces wherever
+    /// it is read.
+    Solved(Box<SolvedBranch>),
 }
 
 impl BranchCurve {
@@ -65,6 +71,7 @@ impl BranchCurve {
             BranchCurve::Conic(c) => c,
             BranchCurve::Fitted(c) => &c.approx,
             BranchCurve::Swept(c) => c.as_ref(),
+            BranchCurve::Solved(c) => c.as_ref(),
         }
     }
 
@@ -137,6 +144,7 @@ mod conic;
 mod march;
 mod quadric;
 mod ruled;
+pub mod solve;
 pub(crate) mod sweep;
 mod tori;
 
@@ -972,6 +980,81 @@ pub fn intersect(
         },
     };
     publish(raw)
+}
+
+/// An intersection the boolean may cut with: every branch exact, and none
+/// missing.
+#[derive(Clone, Debug)]
+pub(crate) struct Exact {
+    /// The branches and points.
+    pub meets: SurfaceIntersection,
+    /// Whether the surfaces come so near touching that what is made of them
+    /// is to be checked.
+    pub near: bool,
+}
+
+/// The intersection of two surfaces with every branch exact: from the closed
+/// forms over `region` where they give one, solved for inside the box from
+/// `reach.0` to `reach.1` where they do not ([`solve`]). Nothing here is
+/// marched or fitted: a pair neither holds is refused.
+pub(crate) fn exact(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    region: &BBox,
+    reach: (Point3, Point3),
+) -> Result<Exact> {
+    let whole = |meets| Exact { meets, near: false };
+    if same_domain(a, b) {
+        return Ok(whole(SurfaceIntersection::Coincident));
+    }
+    // A turned conic or spindle has its closed forms alone: the solver has
+    // no bound of its bend yet.
+    if let Some(r) = quadric::intersect(a, b, region) {
+        return publish(r?).map(whole);
+    }
+    let closed = closed_form(a, b, region).or_else(|| closed_form(b, a, region));
+    // A closed form's refusal is of its own family: the solver may still
+    // prove the pair.
+    let raw = match closed {
+        Some(r) => r.ok(),
+        None => apex::intersect(a, b, region),
+    };
+    if let Some(raw) = raw {
+        let meets = publish(raw)?;
+        let taken = match &meets {
+            SurfaceIntersection::Coincident => true,
+            SurfaceIntersection::Meets { branches, .. } => {
+                branches.iter().all(|b| b.tangent || b.curve.is_exact())
+            }
+        };
+        if taken {
+            return Ok(whole(meets));
+        }
+    }
+    let found = solve::intersect(a, b, reach.0, reach.1)?;
+    let branches = found
+        .branches
+        .into_iter()
+        .map(|b| {
+            let (lo, hi) = b.domain();
+            let closed = b.is_closed();
+            IntersectionBranch {
+                ends: (!closed).then(|| [b.position(lo), b.position(hi)]),
+                curve: BranchCurve::Solved(Box::new(b)),
+                closed,
+                tangent: false,
+            }
+        })
+        .collect();
+    Ok(Exact {
+        meets: SurfaceIntersection::Meets {
+            branches,
+            touching: found.touching,
+            nodes: Vec::new(),
+            cuts: Vec::new(),
+        },
+        near: found.near,
+    })
 }
 
 /// The raw intersection as kernel curves.

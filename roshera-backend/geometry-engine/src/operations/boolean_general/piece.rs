@@ -15,6 +15,7 @@ use super::arrange::{direction_angle, Geometry, Half};
 use super::chart::Chart;
 use super::edge_curve::{EdgeCurve, Form, Trig};
 use super::error::GeneralBooleanError;
+use super::solved::SolvedBranch;
 use super::surface::unit;
 use super::swept::SweptBranch;
 use super::tol;
@@ -55,6 +56,13 @@ pub enum PieceCurve {
         t0: f64,
         t1: f64,
     },
+    /// A branch solved for on both its surfaces over `t0..t1` of its own
+    /// parameter, `t1 > t0` ([`super::solved`]).
+    Solved {
+        branch: Box<SolvedBranch>,
+        t0: f64,
+        t1: f64,
+    },
     /// A plane's section of a cone that is not an ellipse (a parabola's or a
     /// hyperbola's arc), exact as the rational quadratic curve it is, over
     /// `t0..t1` of its own parameter, `t1 > t0`.
@@ -74,11 +82,15 @@ pub enum PieceCurve {
 }
 
 /// The parameters in `t0..t1` a curve is measured between: its ends, and a
-/// spline's knots, across which it is not smooth.
+/// spline's knots or a solved branch's stations, across which it is not
+/// smooth.
 pub(crate) fn smooth_spans(curve: &dyn Curve, t0: f64, t1: f64) -> Vec<f64> {
     let mut cuts = vec![t0];
     if let Some(n) = curve.as_any().downcast_ref::<NurbsCurve>() {
         cuts.extend(n.knots.iter().copied().filter(|&k| k > t0 && k < t1));
+    }
+    if let Some(b) = curve.as_any().downcast_ref::<SolvedBranch>() {
+        cuts.extend(b.stations_within(t0, t1));
     }
     cuts.push(t1);
     cuts.dedup();
@@ -136,6 +148,20 @@ impl PartialEq for PieceCurve {
             (
                 P::Swept { branch, t0, t1 },
                 P::Swept {
+                    branch: b2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => {
+                t0 == s0
+                    && t1 == s1
+                    && [*t0, 0.5 * (t0 + t1), *t1]
+                        .iter()
+                        .all(|&t| branch.position(t) == b2.position(t))
+            }
+            (
+                P::Solved { branch, t0, t1 },
+                P::Solved {
                     branch: b2,
                     t0: s0,
                     t1: s1,
@@ -367,6 +393,11 @@ impl PieceShape {
                 t0,
                 t1,
             },
+            Form::Solved(b) => PieceCurve::Solved {
+                branch: Box::new((*b).clone()),
+                t0,
+                t1,
+            },
             Form::Spline(_) => match curve.as_any().downcast_ref::<NurbsCurve>() {
                 Some(n) => PieceCurve::Conic {
                     curve: Box::new(n.clone()),
@@ -381,7 +412,7 @@ impl PieceShape {
             },
             _ => {
                 return Err(GeneralBooleanError::Arrangement(
-                    "a piece's curve is not a line, circle, ellipse, conic or swept branch",
+                    "a piece's curve is not a line, circle, ellipse, conic, swept or solved branch",
                 ))
             }
         };

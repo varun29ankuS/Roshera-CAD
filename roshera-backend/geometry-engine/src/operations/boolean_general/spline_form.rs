@@ -16,7 +16,7 @@
 use super::surface::{unit, AnalyticSurface};
 use crate::math::bezier_patch::BezierPatch;
 use crate::math::nurbs::NurbsSurface;
-use crate::math::{Point3, Vector3};
+use crate::math::Point3;
 
 /// The plane or the cylinder `s` lies on, everywhere within `within`.
 pub(crate) fn spline_form(s: &NurbsSurface, within: f64) -> Option<AnalyticSurface> {

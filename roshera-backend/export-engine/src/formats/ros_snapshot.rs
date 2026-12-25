@@ -4,6 +4,7 @@
 //! serializable representation for export/import
 
 use geometry_engine::math::{Point3, Vector3};
+use geometry_engine::operations::boolean_general::{SolvedBranch, StoredBranch};
 use geometry_engine::primitives::{
     blending_surfaces::{CubicG2Blend, G2BlendingSurface, QuarticG2Blend},
     curve::{
@@ -117,6 +118,22 @@ pub enum CurveData {
         /// elsewhere. Missing (an older file): `[0, 2π]`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<[f64; 2]>,
+    },
+    /// A branch of two surfaces' intersection that no closed form holds (the
+    /// kernel's `SolvedBranch`): the surfaces and the points it is solved
+    /// between, from which it is proved again on the way in. `fitted` is the
+    /// spline for a format that has no such curve (STEP) and for a reader
+    /// that cannot prove it.
+    Solved {
+        surfaces: Box<[SurfaceData; 2]>,
+        stations: Vec<[f64; 3]>,
+        along: [f64; 3],
+        ring: bool,
+        scale: f64,
+        range: [f64; 2],
+        closed: bool,
+        reversed: bool,
+        fitted: Box<CurveData>,
     },
 }
 
@@ -356,7 +373,11 @@ impl BRepSnapshot {
                     end_vertex: id_to_uuid(edge.end_vertex as u64),
                     curve: Some(id_to_uuid(edge.curve_id as u64)),
                     orientation: matches!(edge.orientation, EdgeOrientation::Forward),
-                    range: Some([edge.param_range.start, edge.param_range.end]),
+                    range: model
+                        .curves
+                        .get(edge.curve_id)
+                        .filter(|c| keeps_its_parameter(*c))
+                        .map(|_| [edge.param_range.start, edge.param_range.end]),
                 },
             ));
         }
@@ -490,9 +511,16 @@ impl BRepSnapshot {
 
         // ── Curves ──
         let mut cmap: HashMap<Uuid, u32> = HashMap::new();
+        // Solved branches not believed and read as splines: another parameter.
+        let mut refitted: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for (uuid, c) in &self.curves {
             if let Some(curve) = build_curve_from_data(c) {
+                let other = matches!(c, CurveData::Solved { .. })
+                    && curve.as_any().downcast_ref::<SolvedBranch>().is_none();
                 let id = model.curves.add(curve);
+                if other {
+                    refitted.insert(id);
+                }
                 cmap.insert(*uuid, id);
             }
         }
@@ -500,155 +528,7 @@ impl BRepSnapshot {
         // ── Surfaces ──
         let mut smap: HashMap<Uuid, u32> = HashMap::new();
         for (uuid, s) in &self.surfaces {
-            let surface: Option<Box<dyn Surface>> = match s {
-                SurfaceData::Plane { origin, normal } => {
-                    GeoPlane::from_point_normal(pt(*origin), vec(*normal))
-                        .ok()
-                        .map(|p| Box::new(p) as Box<dyn Surface>)
-                }
-                // The stored frame, when there is one, re-seats the chart.
-                SurfaceData::Cylinder {
-                    origin,
-                    axis,
-                    radius,
-                    ref_dir,
-                } => GeoCylinder::new(pt(*origin), vec(*axis), *radius)
-                    .ok()
-                    .map(|mut c| {
-                        if let Some(r) = ref_dir {
-                            c.ref_dir = vec(*r);
-                        }
-                        Box::new(c) as Box<dyn Surface>
-                    }),
-                SurfaceData::Sphere {
-                    center,
-                    radius,
-                    axis,
-                    ref_dir,
-                } => GeoSphere::new(pt(*center), *radius).ok().map(|mut s| {
-                    if let (Some(a), Some(r)) = (axis, ref_dir) {
-                        s.north_dir = vec(*a);
-                        s.ref_dir = vec(*r);
-                    }
-                    Box::new(s) as Box<dyn Surface>
-                }),
-                SurfaceData::Cone {
-                    apex,
-                    axis,
-                    half_angle,
-                    ref_dir,
-                } => GeoCone::new(pt(*apex), vec(*axis), *half_angle)
-                    .ok()
-                    .map(|mut c| {
-                        if let Some(r) = ref_dir {
-                            c.ref_dir = vec(*r);
-                        }
-                        Box::new(c) as Box<dyn Surface>
-                    }),
-                SurfaceData::Torus {
-                    center,
-                    axis,
-                    major_radius,
-                    minor_radius,
-                    ref_dir,
-                } => GeoTorus::new(pt(*center), vec(*axis), *major_radius, *minor_radius)
-                    .ok()
-                    .map(|mut t| {
-                        if let Some(r) = ref_dir {
-                            t.ref_dir = vec(*r);
-                        }
-                        Box::new(t) as Box<dyn Surface>
-                    }),
-                SurfaceData::BSpline {
-                    control_points,
-                    knots_u,
-                    knots_v,
-                    degree_u,
-                    degree_v,
-                } => {
-                    let cps: Vec<Vec<Point3>> = control_points
-                        .iter()
-                        .map(|row| row.iter().map(|p| pt(*p)).collect())
-                        .collect();
-                    let weights: Vec<Vec<f64>> =
-                        cps.iter().map(|row| vec![1.0; row.len()]).collect();
-                    geometry_engine::math::nurbs::NurbsSurface::new(
-                        cps,
-                        weights,
-                        knots_u.clone(),
-                        knots_v.clone(),
-                        *degree_u as usize,
-                        *degree_v as usize,
-                    )
-                    .ok()
-                    .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
-                }
-                SurfaceData::Nurbs {
-                    control_points,
-                    weights,
-                    knots_u,
-                    knots_v,
-                    degree_u,
-                    degree_v,
-                } => {
-                    let cps: Vec<Vec<Point3>> = control_points
-                        .iter()
-                        .map(|row| row.iter().map(|p| pt(*p)).collect())
-                        .collect();
-                    geometry_engine::math::nurbs::NurbsSurface::new(
-                        cps,
-                        weights.clone(),
-                        knots_u.clone(),
-                        knots_v.clone(),
-                        *degree_u as usize,
-                        *degree_v as usize,
-                    )
-                    .ok()
-                    .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
-                }
-                SurfaceData::SurfaceOfRevolution {
-                    axis_origin,
-                    axis_direction,
-                    profile,
-                    angle,
-                } => build_curve_from_data(profile).and_then(|pc| {
-                    GeoSurfaceOfRevolution::new(pt(*axis_origin), vec(*axis_direction), pc, *angle)
-                        .ok()
-                        .map(|s| Box::new(s) as Box<dyn Surface>)
-                }),
-                // The kernel has no "this is a sampled approximation"
-                // surface type to reconstruct into — `source_type` is
-                // preserved in the FILE FORMAT so a reader of the raw
-                // .ros/.step surfaces list can tell this face was
-                // approximated, but a live in-memory model necessarily
-                // represents it as the sampled grid geometry it is (the
-                // same reconstruction `BSpline` already used above).
-                SurfaceData::Approximated {
-                    control_points,
-                    knots_u,
-                    knots_v,
-                    degree_u,
-                    degree_v,
-                    ..
-                } => {
-                    let cps: Vec<Vec<Point3>> = control_points
-                        .iter()
-                        .map(|row| row.iter().map(|p| pt(*p)).collect())
-                        .collect();
-                    let weights: Vec<Vec<f64>> =
-                        cps.iter().map(|row| vec![1.0; row.len()]).collect();
-                    geometry_engine::math::nurbs::NurbsSurface::new(
-                        cps,
-                        weights,
-                        knots_u.clone(),
-                        knots_v.clone(),
-                        *degree_u as usize,
-                        *degree_v as usize,
-                    )
-                    .ok()
-                    .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
-                }
-            };
+            let surface = build_surface_from_data(s);
             if let Some(surface) = surface {
                 let id = model.surfaces.add(surface);
                 smap.insert(*uuid, id);
@@ -671,12 +551,14 @@ impl BRepSnapshot {
             } else {
                 EdgeOrientation::Backward
             };
+            // The edge's own part of its curve; the whole curve where the file
+            // does not say, or the curve was read as another one.
             let range = e
                 .range
-                .map_or_else(ParameterRange::unit, |[start, end]| ParameterRange {
-                    start,
-                    end,
-                });
+                .filter(|_| !refitted.contains(&curve_id))
+                .map(|[a, b]| ParameterRange::new(a, b))
+                .or_else(|| model.curves.get(curve_id).map(|c| c.parameter_range()))
+                .unwrap_or_else(ParameterRange::unit);
             let edge = Edge::new(0, start, end, curve_id, orientation, range);
             let id = model.edges.add(edge);
             emap.insert(*uuid, id);
@@ -790,6 +672,160 @@ pub(crate) fn id_to_uuid(id: u64) -> Uuid {
     Uuid::from_bytes(uuid_bytes)
 }
 
+/// Reconstruct a kernel surface from its serialized `SurfaceData`; `None`
+/// where its numbers make no surface.
+fn build_surface_from_data(s: &SurfaceData) -> Option<Box<dyn Surface>> {
+    let pt = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
+    let vec = |a: [f64; 3]| Vector3::new(a[0], a[1], a[2]);
+    match s {
+        SurfaceData::Plane { origin, normal } => {
+            GeoPlane::from_point_normal(pt(*origin), vec(*normal))
+                .ok()
+                .map(|p| Box::new(p) as Box<dyn Surface>)
+        }
+        // The stored frame, when there is one, re-seats the chart.
+        SurfaceData::Cylinder {
+            origin,
+            axis,
+            radius,
+            ref_dir,
+        } => GeoCylinder::new(pt(*origin), vec(*axis), *radius)
+            .ok()
+            .map(|mut c| {
+                if let Some(r) = ref_dir {
+                    c.ref_dir = vec(*r);
+                }
+                Box::new(c) as Box<dyn Surface>
+            }),
+        SurfaceData::Sphere {
+            center,
+            radius,
+            axis,
+            ref_dir,
+        } => GeoSphere::new(pt(*center), *radius).ok().map(|mut s| {
+            if let (Some(a), Some(r)) = (axis, ref_dir) {
+                s.north_dir = vec(*a);
+                s.ref_dir = vec(*r);
+            }
+            Box::new(s) as Box<dyn Surface>
+        }),
+        SurfaceData::Cone {
+            apex,
+            axis,
+            half_angle,
+            ref_dir,
+        } => GeoCone::new(pt(*apex), vec(*axis), *half_angle)
+            .ok()
+            .map(|mut c| {
+                if let Some(r) = ref_dir {
+                    c.ref_dir = vec(*r);
+                }
+                Box::new(c) as Box<dyn Surface>
+            }),
+        SurfaceData::Torus {
+            center,
+            axis,
+            major_radius,
+            minor_radius,
+            ref_dir,
+        } => GeoTorus::new(pt(*center), vec(*axis), *major_radius, *minor_radius)
+            .ok()
+            .map(|mut t| {
+                if let Some(r) = ref_dir {
+                    t.ref_dir = vec(*r);
+                }
+                Box::new(t) as Box<dyn Surface>
+            }),
+        SurfaceData::BSpline {
+            control_points,
+            knots_u,
+            knots_v,
+            degree_u,
+            degree_v,
+        } => {
+            let cps: Vec<Vec<Point3>> = control_points
+                .iter()
+                .map(|row| row.iter().map(|p| pt(*p)).collect())
+                .collect();
+            let weights: Vec<Vec<f64>> = cps.iter().map(|row| vec![1.0; row.len()]).collect();
+            geometry_engine::math::nurbs::NurbsSurface::new(
+                cps,
+                weights,
+                knots_u.clone(),
+                knots_v.clone(),
+                *degree_u as usize,
+                *degree_v as usize,
+            )
+            .ok()
+            .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
+        }
+        SurfaceData::Nurbs {
+            control_points,
+            weights,
+            knots_u,
+            knots_v,
+            degree_u,
+            degree_v,
+        } => {
+            let cps: Vec<Vec<Point3>> = control_points
+                .iter()
+                .map(|row| row.iter().map(|p| pt(*p)).collect())
+                .collect();
+            geometry_engine::math::nurbs::NurbsSurface::new(
+                cps,
+                weights.clone(),
+                knots_u.clone(),
+                knots_v.clone(),
+                *degree_u as usize,
+                *degree_v as usize,
+            )
+            .ok()
+            .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
+        }
+        SurfaceData::SurfaceOfRevolution {
+            axis_origin,
+            axis_direction,
+            profile,
+            angle,
+        } => build_curve_from_data(profile).and_then(|pc| {
+            GeoSurfaceOfRevolution::new(pt(*axis_origin), vec(*axis_direction), pc, *angle)
+                .ok()
+                .map(|s| Box::new(s) as Box<dyn Surface>)
+        }),
+        // The kernel has no "this is a sampled approximation"
+        // surface type to reconstruct into — `source_type` is
+        // preserved in the FILE FORMAT so a reader of the raw
+        // .ros/.step surfaces list can tell this face was
+        // approximated, but a live in-memory model necessarily
+        // represents it as the sampled grid geometry it is (the
+        // same reconstruction `BSpline` already used above).
+        SurfaceData::Approximated {
+            control_points,
+            knots_u,
+            knots_v,
+            degree_u,
+            degree_v,
+            ..
+        } => {
+            let cps: Vec<Vec<Point3>> = control_points
+                .iter()
+                .map(|row| row.iter().map(|p| pt(*p)).collect())
+                .collect();
+            let weights: Vec<Vec<f64>> = cps.iter().map(|row| vec![1.0; row.len()]).collect();
+            geometry_engine::math::nurbs::NurbsSurface::new(
+                cps,
+                weights,
+                knots_u.clone(),
+                knots_v.clone(),
+                *degree_u as usize,
+                *degree_v as usize,
+            )
+            .ok()
+            .map(|nurbs| Box::new(GeneralNurbsSurface { nurbs }) as Box<dyn Surface>)
+        }
+    }
+}
+
 /// Extract curve parameters into serializable CurveData
 /// Reconstruct a kernel curve from its serialized `CurveData`. Shared by the
 /// curve-import loop and the surface-of-revolution profile reconstruction.
@@ -879,7 +915,47 @@ pub(crate) fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
                     Box::new(e) as Box<dyn Curve>
                 })
         }
+        CurveData::Solved {
+            surfaces,
+            stations,
+            along,
+            ring,
+            scale,
+            range,
+            closed,
+            reversed,
+            fitted,
+        } => {
+            let [a, b] = &**surfaces;
+            let stored = StoredBranch {
+                stations: stations.iter().map(|p| pt(*p)).collect(),
+                along: vc(*along),
+                ring: *ring,
+                scale: *scale,
+                range: (range[0], range[1]),
+                closed: *closed,
+                reversed: *reversed,
+            };
+            build_surface_from_data(a)
+                .zip(build_surface_from_data(b))
+                .and_then(|(a, b)| SolvedBranch::from_stored([&*a, &*b], &stored))
+                .map(|s| Box::new(s) as Box<dyn Curve>)
+                .or_else(|| build_curve_from_data(fitted))
+        }
     }
+}
+
+/// Whether [`extract_curve_data`] writes `curve` with its own parameter, so
+/// that a range over it means the same when it is read back.
+fn keeps_its_parameter(curve: &dyn Curve) -> bool {
+    use geometry_engine::primitives::curve::{Arc, Circle, Ellipse, Line, NurbsCurve};
+    let any = curve.as_any();
+    any.is::<Line>()
+        || any.is::<Circle>()
+        || any.is::<Arc>()
+        || any.is::<Ellipse>()
+        || any.is::<NurbsCurve>()
+        || any.is::<SolvedBranch>()
 }
 
 pub(crate) fn extract_curve_data(curve: &dyn Curve) -> CurveData {
@@ -1031,18 +1107,19 @@ pub(crate) fn extract_curve_data(curve: &dyn Curve) -> CurveData {
                 })
             })
     };
-    if exact {
-        let cps: Vec<[f64; 3]> = nurbs
-            .control_points
-            .iter()
-            .map(|p| [p.x, p.y, p.z])
-            .collect();
-        return CurveData::Nurbs {
-            control_points: cps,
-            weights: nurbs.weights.clone(),
-            knots: nurbs.knots.clone(),
-            degree: nurbs.degree as u32,
-        };
+    let solved = any.downcast_ref::<SolvedBranch>();
+    if exact && solved.is_none() {
+        return spline_data(&nurbs);
+    }
+    // Second: a spline fitted to the curve closer than the file's own stated
+    // uncertainty (a branch of two curved faces' intersection, which no spline
+    // holds exactly). Its chords, 64 of them, strayed from the faces by a
+    // thousand times that.
+    if strays_at_most(curve, &nurbs, FITTED_WITHIN) {
+        let fitted = spline_data(&nurbs);
+        return solved
+            .and_then(|b| solved_data(b, &fitted))
+            .unwrap_or(fitted);
     }
     let n_samples = 64;
     let mut cps = Vec::with_capacity(n_samples + 1);
@@ -1059,6 +1136,77 @@ pub(crate) fn extract_curve_data(curve: &dyn Curve) -> CurveData {
         knots,
         degree: degree as u32,
     }
+}
+
+/// How far a fitted spline may stray from the curve it is written for, in mm:
+/// the uncertainty every STEP file written here states (`writer.rs`,
+/// `UNCERTAINTY_MEASURE_WITH_UNIT`).
+const FITTED_WITHIN: f64 = 1e-7;
+
+/// A solved branch as it is written, with the spline fitted to it.
+fn solved_data(branch: &SolvedBranch, fitted: &CurveData) -> Option<CurveData> {
+    let ([a, b], own) = branch.stored()?;
+    Some(CurveData::Solved {
+        surfaces: Box::new([
+            extract_surface_data(&*a).ok()?,
+            extract_surface_data(&*b).ok()?,
+        ]),
+        stations: own.stations.iter().map(|p| [p.x, p.y, p.z]).collect(),
+        along: [own.along.x, own.along.y, own.along.z],
+        ring: own.ring,
+        scale: own.scale,
+        range: [own.range.0, own.range.1],
+        closed: own.closed,
+        reversed: own.reversed,
+        fitted: Box::new(fitted.clone()),
+    })
+}
+
+/// A spline as it is written.
+fn spline_data(nurbs: &geometry_engine::primitives::curve::NurbsCurve) -> CurveData {
+    CurveData::Nurbs {
+        control_points: nurbs
+            .control_points
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect(),
+        weights: nurbs.weights.clone(),
+        knots: nurbs.knots.clone(),
+        degree: nurbs.degree as u32,
+    }
+}
+
+/// Whether `nurbs` keeps within `most` of `curve`: its ends are the curve's,
+/// and four points between each two of its knots lie that near the curve.
+fn strays_at_most(
+    curve: &dyn Curve,
+    nurbs: &geometry_engine::primitives::curve::NurbsCurve,
+    most: f64,
+) -> bool {
+    const EACH: usize = 4;
+    let (cr, nr) = (curve.parameter_range(), nurbs.parameter_range());
+    let meets = |a: f64, b: f64| match (curve.point_at(a), nurbs.point_at(b)) {
+        (Ok(p), Ok(q)) => (p - q).magnitude() <= most,
+        _ => false,
+    };
+    if !(meets(cr.start, nr.start) && meets(cr.end, nr.end)) {
+        return false;
+    }
+    let near = geometry_engine::math::Tolerance::from_distance(1e-12);
+    let mut stops = vec![nr.start];
+    stops.extend(nurbs.breakpoints());
+    stops.push(nr.end);
+    stops.windows(2).all(|w| {
+        (1..=EACH).all(|i| {
+            let [a, b] = *w else { return false };
+            let t = a + (b - a) * i as f64 / (EACH + 1) as f64;
+            nurbs.point_at(t).is_ok_and(|q| {
+                curve
+                    .closest_point(&q, near)
+                    .is_ok_and(|(_, p)| (q - p).magnitude() <= most)
+            })
+        })
+    })
 }
 
 /// Build a clamped, uniformly-spaced knot vector for a B-spline with

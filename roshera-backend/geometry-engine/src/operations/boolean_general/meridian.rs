@@ -292,7 +292,7 @@ impl Meridian {
     }
 
     /// `(ρ″, z″)` at `v`.
-    fn turn(&self, v: f64) -> (f64, f64) {
+    pub(crate) fn turn(&self, v: f64) -> (f64, f64) {
         match *self {
             Meridian::Ellipse { a, b } => (-a * v.cos(), -b * v.sin()),
             Meridian::Parabola { k } => (0.0, 2.0 * k),
