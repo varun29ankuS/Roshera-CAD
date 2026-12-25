@@ -27,7 +27,7 @@ use crate::math::bspline::KnotVector;
 use crate::math::{consts, MathError, MathResult, Matrix4, Point3, Vector3};
 
 // SIMD optimizations
-use super::spline_view::{basis_table, CurveView, STACK_DEGREE};
+use super::spline_view::{basis_table, bernstein_piece_in, CurveView, STACK_DEGREE};
 use wide::f64x4;
 
 /// NURBS curve representation
@@ -1442,115 +1442,69 @@ impl NurbsSurface {
         )
     }
 
-    /// Decompose this NURBS surface into rational Bézier patches (Piegl &
-    /// Tiller A5.7): raise every interior knot to multiplicity = degree, then
-    /// slice the refined control net into independent
-    /// `(degree_u + 1) × (degree_v + 1)` blocks. Lossless — each patch
+    /// Decompose this NURBS surface into rational Bézier patches, one to a
+    /// knot span each way: its `(degree_u + 1) × (degree_v + 1)` control
+    /// points turned into the span's own by blossoming at the span's ends
+    /// (Ramshaw 1989). Lossless — each patch
     /// reproduces the surface exactly over its parameter sub-rectangle, with
     /// per-patch control net + weights + parent `(u, v)` domain recorded on the
     /// returned [`BezierPatch`](crate::math::bezier_patch::BezierPatch).
     ///
-    /// Assumes a clamped (open) knot vector, which every surface built through
-    /// `NurbsSurface::new` and the kernel's surface constructors satisfies. A
-    /// surface already in Bézier form (no interior knots) yields a single patch
+    /// The knots need not be clamped: a closed surface's may run on past the
+    /// ends of its range, as STEP files write them. A surface already in Bézier form (no interior knots) yields a single patch
     /// spanning the full parameter domain.
     pub fn to_bezier_patches(&self) -> Vec<crate::math::bezier_patch::BezierPatch> {
         use crate::math::bezier_patch::BezierPatch;
 
-        let p_u = self.degree_u;
-        let p_v = self.degree_v;
+        let (p_u, p_v) = (self.degree_u, self.degree_v);
+        let (ku, kv) = (self.knots_u.values(), self.knots_v.values());
+        let spans = |knots: &[f64], degree: usize| -> Vec<usize> {
+            (degree..knots.len() - degree - 1)
+                .filter(|&k| knots[k + 1] - knots[k] > consts::EPSILON)
+                .collect()
+        };
+        let (spans_u, spans_v) = (spans(ku, p_u), spans(kv, p_v));
+        let longest = p_u.max(p_v) + 1;
+        let (mut from, mut to) = (vec![[0.0; 4]; longest], vec![[0.0; 4]; longest]);
+        let mut net = vec![[0.0; 4]; (p_u + 1) * (p_v + 1)];
 
-        // Work on a copy: raising each interior knot to full multiplicity makes
-        // the control net partition cleanly into Bézier segments. The set of
-        // distinct interior knot values is stable under insertion (insertion
-        // only raises multiplicity, never introduces new values), so the
-        // snapshot taken before the loop stays valid throughout.
-        let mut surf = self.clone();
-        for value in surf.distinct_interior_knots(true) {
-            let mult = surf.knots_u.multiplicity(value);
-            if mult < p_u {
-                let _ = surf.insert_knot_u(value, p_u - mult);
-            }
-        }
-        for value in surf.distinct_interior_knots(false) {
-            let mult = surf.knots_v.multiplicity(value);
-            if mult < p_v {
-                let _ = surf.insert_knot_v(value, p_v - mult);
-            }
-        }
-
-        let breaks_u = Self::distinct_knot_values(surf.knots_u.values());
-        let breaks_v = Self::distinct_knot_values(surf.knots_v.values());
-        let seg_u = breaks_u.len().saturating_sub(1);
-        let seg_v = breaks_v.len().saturating_sub(1);
-
-        let mut patches = Vec::with_capacity(seg_u * seg_v);
-        for su in 0..seg_u {
-            for sv in 0..seg_v {
-                let mut control_points = Vec::with_capacity(p_u + 1);
-                let mut weights = Vec::with_capacity(p_u + 1);
-                for i in 0..=p_u {
-                    let row = su * p_u + i;
-                    let mut crow = Vec::with_capacity(p_v + 1);
-                    let mut wrow = Vec::with_capacity(p_v + 1);
-                    for j in 0..=p_v {
-                        let col = sv * p_v + j;
-                        crow.push(surf.control_points[row][col]);
-                        wrow.push(surf.weights[row][col]);
+        let mut patches = Vec::with_capacity(spans_u.len() * spans_v.len());
+        for &a in &spans_u {
+            for &b in &spans_v {
+                for (i, row) in net.chunks_mut(p_v + 1).enumerate() {
+                    let r = a - p_u + i;
+                    for (j, h) in from[..=p_v].iter_mut().enumerate() {
+                        let (p, w) = (
+                            self.control_points[r][b - p_v + j],
+                            self.weights[r][b - p_v + j],
+                        );
+                        *h = [p.x * w, p.y * w, p.z * w, w];
                     }
-                    control_points.push(crow);
-                    weights.push(wrow);
+                    bernstein_piece_in(kv, p_v, b, &mut from, &mut to);
+                    row.copy_from_slice(&to[..=p_v]);
                 }
+                for j in 0..=p_v {
+                    for i in 0..=p_u {
+                        from[i] = net[i * (p_v + 1) + j];
+                    }
+                    bernstein_piece_in(ku, p_u, a, &mut from, &mut to);
+                    for i in 0..=p_u {
+                        net[i * (p_v + 1) + j] = to[i];
+                    }
+                }
+                let rows = || net.chunks(p_v + 1);
+                let point = |h: &[f64; 4]| Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
                 patches.push(BezierPatch {
                     degree_u: p_u,
                     degree_v: p_v,
-                    control_points,
-                    weights,
-                    domain_u: (breaks_u[su], breaks_u[su + 1]),
-                    domain_v: (breaks_v[sv], breaks_v[sv + 1]),
+                    control_points: rows().map(|r| r.iter().map(point).collect()).collect(),
+                    weights: rows().map(|r| r.iter().map(|h| h[3]).collect()).collect(),
+                    domain_u: (ku[a], ku[a + 1]),
+                    domain_v: (kv[b], kv[b + 1]),
                 });
             }
         }
         patches
-    }
-
-    /// Distinct interior knot values — strictly inside the clamped domain
-    /// endpoints — in the u direction when `u_dir` is true, otherwise v.
-    fn distinct_interior_knots(&self, u_dir: bool) -> Vec<f64> {
-        let (knots, degree) = if u_dir {
-            (&self.knots_u, self.degree_u)
-        } else {
-            (&self.knots_v, self.degree_v)
-        };
-        let vals = knots.values();
-        let lo = vals[degree];
-        let hi = vals[vals.len() - degree - 1];
-        let mut out: Vec<f64> = Vec::new();
-        for &k in vals {
-            let is_interior = k > lo + consts::EPSILON && k < hi - consts::EPSILON;
-            let is_new = out
-                .last()
-                .map_or(true, |last: &f64| (k - *last).abs() > consts::EPSILON);
-            if is_interior && is_new {
-                out.push(k);
-            }
-        }
-        out
-    }
-
-    /// Sorted distinct breakpoints from a non-decreasing knot vector, merging
-    /// runs of equal values within `consts::EPSILON`.
-    fn distinct_knot_values(values: &[f64]) -> Vec<f64> {
-        let mut out: Vec<f64> = Vec::new();
-        for &k in values {
-            if out
-                .last()
-                .map_or(true, |last: &f64| (k - *last).abs() > consts::EPSILON)
-            {
-                out.push(k);
-            }
-        }
-        out
     }
 
     /// Tessellate surface into triangles
@@ -1693,10 +1647,9 @@ impl NurbsSurface {
 
         // Transpose, insert, transpose back
         self.transpose();
-        self.insert_knot_u(v, times)?;
+        let done = self.insert_knot_u(v, times);
         self.transpose();
-
-        Ok(())
+        done
     }
 
     /// Elevate degree in U direction
@@ -2790,6 +2743,78 @@ mod tests {
             assert_eq!(patch.control_points.len(), 3);
             assert_eq!(patch.control_points[0].len(), 3);
         }
+    }
+
+    /// A closed surface's knots run on past its range: the pieces tile the
+    /// range and are the surface on it, whatever the ends' multiplicity.
+    #[test]
+    fn bezier_decomposition_of_knots_that_do_not_stop_at_the_ends() {
+        for (degree, knots) in [
+            (2, vec![-1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0]),
+            (3, vec![-2.0, -1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]),
+            (2, vec![-1.0, -0.5, 0.0, 1.0, 2.0, 2.5, 3.0, 4.0]),
+        ] {
+            let count = knots.len() - degree - 1;
+            let at = |i: usize, j: usize| {
+                let a = 1.1 * i as f64;
+                Point3::new(a.cos(), a.sin() + 0.2 * j as f64, 3.0 * j as f64)
+            };
+            let net = (0..count).map(|i| (0..2).map(|j| at(i, j)).collect());
+            let weights = (0..count).map(|i| vec![1.0 + 0.3 * (i % 3) as f64; 2]);
+            let straight = vec![0.0, 0.0, 1.0, 1.0];
+            let surf = NurbsSurface::new(
+                net.collect(),
+                weights.collect(),
+                knots.clone(),
+                straight,
+                degree,
+                1,
+            )
+            .unwrap();
+            let ((u0, u1), _) = surf.parameter_bounds();
+            for turned in [false, true] {
+                let mut surf = surf.clone();
+                if turned {
+                    surf.transpose();
+                }
+                let patches = surf.to_bezier_patches();
+                let range = |p: &crate::math::bezier_patch::BezierPatch| {
+                    if turned {
+                        p.domain_v
+                    } else {
+                        p.domain_u
+                    }
+                };
+                assert_eq!(range(&patches[0]).0, u0);
+                assert_eq!(range(&patches[patches.len() - 1]).1, u1);
+                for w in patches.windows(2) {
+                    assert_eq!(range(&w[0]).1, range(&w[1]).0);
+                }
+                for p in &patches {
+                    for s in [0.1, 0.5, 0.8] {
+                        for t in [0.2, 0.7] {
+                            let u = p.domain_u.0 + s * (p.domain_u.1 - p.domain_u.0);
+                            let v = p.domain_v.0 + t * (p.domain_v.1 - p.domain_v.0);
+                            let off = p.evaluate(s, t) - surf.evaluate(u, v).point;
+                            assert!(off.magnitude() < 1e-12, "{knots:?}: {off:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A knot refused leaves the surface as it was.
+    #[test]
+    fn a_refused_v_knot_leaves_the_surface_alone() {
+        let mut surf = two_span_rational_surface();
+        let ((_, _), (v0, v1)) = surf.parameter_bounds();
+        surf.control_points.truncate(3);
+        surf.weights.truncate(3);
+        surf.knots_u = KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        assert!(surf.insert_knot_v(0.5, 5).is_err());
+        assert_eq!(surf.control_points.len(), 3);
+        assert_eq!(surf.parameter_bounds().1, (v0, v1));
     }
 
     /// A surface already in Bézier form (no interior knots) decomposes to a

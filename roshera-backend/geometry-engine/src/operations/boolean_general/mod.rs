@@ -68,6 +68,7 @@ pub(crate) mod recognise;
 pub(crate) mod sew;
 pub(crate) mod snap;
 pub(crate) mod spline;
+pub(crate) mod spline_form;
 pub mod split;
 pub mod ssi;
 pub(crate) mod standoff;

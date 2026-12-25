@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::arrange::{self, Half, Region};
 use super::chart::Chart;
 use super::classify::{self, RayFace, RaySurface};
-use super::csi::{curve_surface, CurveSurfaceMeet};
+use super::csi::{curve_surface, proved_curve_surface, CurveSurfaceMeet};
 use super::domain::{Domain, Where};
 use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
@@ -192,6 +192,9 @@ struct OpEdge<'m> {
     forward: bool,
     /// Whether it is straight.
     straight: bool,
+    /// Whether it is a spline that is no chain of conic arcs: cut only where
+    /// every meeting with a face is proved.
+    freeform: bool,
     bbox: (Point3, Point3),
     base: usize,
     /// The pool vertices at the curve's start and end of the range, as the
@@ -1272,7 +1275,14 @@ impl<'m> Work<'m> {
                         continue;
                     }
                     if !(oe.straight && gf.is_plane()) {
-                        match curve_surface(oe.curve, oe.range, &gf.surface)? {
+                        let refused = || GeneralBooleanError::UnsupportedCurve { edge: eid };
+                        let meet = if oe.freeform {
+                            proved_curve_surface(oe.curve, oe.range, &gf.surface)?
+                                .ok_or_else(refused)?
+                        } else {
+                            curve_surface(oe.curve, oe.range, &gf.surface)?
+                        };
+                        match meet {
                             CurveSurfaceMeet::InSurface => {
                                 self.meet_edges((eid, oe), 1 - s, g, &stray, &mut found)?;
                             }
@@ -1338,7 +1348,13 @@ impl<'m> Work<'m> {
             let Some(he) = self.edges[side].get(&hid) else {
                 continue;
             };
-            let meet = super::cci::curve_curve(oe.curve, oe.range, he.curve, he.range)?;
+            let meet = if oe.freeform || he.freeform {
+                let edge = if oe.freeform { eid } else { hid };
+                super::cci::proved_curve_curve(oe.curve, oe.range, he.curve, he.range)?
+                    .ok_or(GeneralBooleanError::UnsupportedCurve { edge })?
+            } else {
+                super::cci::curve_curve(oe.curve, oe.range, he.curve, he.range)?
+            };
             found.extend(meet.hits.iter().map(|h| {
                 let t = stray(eid, oe.tol, h.point).max(stray(hid, he.tol, h.point));
                 (h.point, t)
@@ -3241,8 +3257,8 @@ fn keep_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
     })
 }
 
-/// Edge `eid`, read: refused unless it is straight, a circle or arc, or an
-/// ellipse or its arc; its vertices go into the pool.
+/// Edge `eid`, read: refused unless it is straight, a conic or its arc, an
+/// exact swept branch or a spline; its vertices go into the pool.
 fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Result<OpEdge<'m>> {
     let edge = model
         .edges
@@ -3260,34 +3276,45 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
             .map_err(|_| GeneralBooleanError::UnsupportedCurve { edge: eid })
     };
     let (c0, c1) = (at(r0)?, at(r1)?);
+    let e = EdgeCurve::read(curve).map_err(|_| unsupported.clone())?;
     let chord = c1 - c0;
     let len = chord.magnitude();
-    let mut straight = true;
-    for f in [0.25, 0.5, 0.75] {
-        let q = at(r0 + (r1 - r0) * f)?;
+    let on_chord = |q: Point3| {
         let off = if len > 0.0 {
             (q - c0).cross(&chord).magnitude() / len
         } else {
             q.distance(&c0)
         };
-        if off > tol::LINEAR {
-            straight = false;
-        }
-    }
+        off <= tol::LINEAR
+    };
     let mut bbox = EMPTY_BOX;
+    let mut freeform = false;
+    let straight = if let Form::Spline(ref r) = e.form {
+        // The control points hold the whole curve between them, where
+        // samples of it could miss a bend.
+        let hull = r.hull(r0, r1);
+        for &q in &hull {
+            grow(&mut bbox, q);
+        }
+        // Rational quadratic arcs end to end, each a conic: how a plane's
+        // hyperbola or parabola on a cone is written.
+        let arcs = r.breakpoints(r.lo, r.hi).len() + 1;
+        let straight = hull.iter().all(|&q| on_chord(q));
+        freeform = !(straight || r.degree == 2 && r.pw.len() == 2 * arcs + 1);
+        straight
+    } else {
+        let mut straight = true;
+        for f in [0.25, 0.5, 0.75] {
+            straight &= on_chord(at(r0 + (r1 - r0) * f)?);
+        }
+        straight
+    };
     grow(&mut bbox, c0);
     grow(&mut bbox, c1);
-    if !straight {
-        let e = EdgeCurve::read(curve).map_err(|_| unsupported.clone())?;
+    if !straight && !matches!(e.form, Form::Spline(_)) {
         let exact = match e.form {
             Form::Trig(_) => true,
             Form::Swept(b) => b.is_exact(),
-            // Rational quadratic arcs end to end, each a conic: how a plane's
-            // hyperbola or parabola on a cone is written.
-            Form::Spline(ref r) => {
-                let arcs = r.breakpoints(r.lo, r.hi).len() + 1;
-                r.degree == 2 && r.pw.len() == 2 * arcs + 1
-            }
             _ => false,
         };
         if !exact {
@@ -3335,6 +3362,7 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         ends,
         forward,
         straight,
+        freeform,
         bbox,
         base: usize::MAX,
         curve_ends,
@@ -3342,3 +3370,7 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         tol: edge.tolerance,
     })
 }
+
+#[cfg(test)]
+#[path = "read_edge_tests.rs"]
+mod read_edge_tests;

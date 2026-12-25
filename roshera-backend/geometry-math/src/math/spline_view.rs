@@ -610,11 +610,25 @@ pub(crate) fn bernstein_piece(
     span: usize,
     c: &mut [[f64; 4]; STACK_DEGREE + 1],
 ) {
+    let mut e = [[0.0f64; 4]; STACK_DEGREE + 1];
+    bernstein_piece_in(knots, degree, span, c, &mut e);
+    *c = e;
+}
+
+/// [`bernstein_piece`] of any degree: read from `c`, which it uses up, into
+/// `e`, both `degree + 1` long or longer. The knots need not stop at the ends
+/// of the spline: only the `degree` on either side of the span are read.
+pub(crate) fn bernstein_piece_in(
+    knots: &[f64],
+    degree: usize,
+    span: usize,
+    c: &mut [[f64; 4]],
+    e: &mut [[f64; 4]],
+) {
     let d = degree;
     let (a, b) = (knots[span], knots[span + 1]);
     // The blossom at `a` as often as it takes, keeping the right-hand side
     // of the triangle: the points over the knots a, .., a, t[s+1], ...
-    let mut e = [[0.0f64; 4]; STACK_DEGREE + 1];
     e[d] = c[d];
     for r in 1..=d {
         for j in (r..=d).rev() {
@@ -631,7 +645,6 @@ pub(crate) fn bernstein_piece(
             e[j] = mix(&e[j - 1], &e[j], t);
         }
     }
-    *c = e;
 }
 
 /// `x` at `t = 0`, `y` at `t = 1`.

@@ -650,41 +650,44 @@ fn spline_rimmed(m: &mut BRepModel, raise: usize) -> SolidId {
     s
 }
 
-/// A spline edge between two faces that are read, its box in the tool's:
-/// proved clear by itself; cut where the tool meets it, if it is made of
-/// conic arcs, and refused if it is not.
+/// A spline edge between two faces that are read: beside the tool, across it,
+/// and along its floor. The rims are written as conic arcs, and as cubics and
+/// quintics that do not say what they are.
 #[test]
 fn a_spline_edge_of_faces_that_are_read() {
-    for raise in [0, 1] {
+    // A rod of radius 3 about a point of the rim, less what the hole of
+    // radius 8 takes of it.
+    let lens = 9.0 * (3.0_f64 / 16.0).acos() + 64.0 * (119.0_f64 / 128.0).acos()
+        - 0.5 * (3.0 * 13.0 * 3.0 * 19.0_f64).sqrt();
+    let shared = 9.0 * PI - lens;
+    for raise in [0, 1, 3] {
+        let part = |m: &mut BRepModel| spline_rimmed(m, raise);
+        let beside = |m: &mut BRepModel| rod(m, 23.3, 23.3, 3.0);
+        halves("beside the rim", part, beside, Some(90.0 * PI), [0, 0]);
+        let across = |m: &mut BRepModel| rod(m, 23.0, 15.0, 3.0);
+        halves("over the rim", part, across, Some(10.0 * shared), [0, 0]);
+        // A post that stands on the top face, over the rim.
+        let mut m = BRepModel::new();
+        let a = part(&mut m);
+        let whole = volume(&m, a);
+        let post = solid(
+            TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(Point3::new(23.0, 15.0, 10.0), Vector3::Z, 3.0, 5.0)
+                .unwrap(),
+        );
+        let got = boolean(&mut m, a, post, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("post, degree raised by {raise}: {e}"));
+        assert!(m.ground_truth(got).unwrap().certificate.is_sound());
+        close(volume(&m, got), whole + 45.0 * PI, "a post over the rim");
+        // A block's side through the hole's axis takes half of it.
         halves(
-            "beside the rim",
-            |m| spline_rimmed(m, raise),
-            |m| rod(m, 23.3, 23.3, 3.0),
-            Some(90.0 * PI),
+            "half the hole",
+            part,
+            |m| block(m, [15.0, -5.0, -5.0], [40.0, 40.0, 20.0]),
+            Some(10.0 * (25.0 * 30.0 - 32.0 * PI)),
             [0, 0],
         );
     }
-    // A rod of radius 3 about a point of the rim, less what the hole of
-    // radius 8 takes of it.
-    let across = |m: &mut BRepModel| rod(m, 23.0, 15.0, 3.0);
-    let lens = 9.0 * (3.0_f64 / 16.0).acos() + 64.0 * (119.0_f64 / 128.0).acos()
-        - 0.5 * (3.0 * 13.0 * 3.0 * 19.0_f64).sqrt();
-    let shared = 10.0 * (9.0 * PI - lens);
-    halves(
-        "over the rim",
-        |m| spline_rimmed(m, 0),
-        across,
-        Some(shared),
-        [0, 0],
-    );
-    let mut m = BRepModel::new();
-    let a = spline_rimmed(&mut m, 1);
-    let b = across(&mut m);
-    let got = boolean(&mut m, a, b, BooleanOp::Difference);
-    assert!(
-        matches!(got, Err(GeneralBooleanError::UnsupportedCurve { .. })),
-        "{got:?}"
-    );
 }
 
 /// A blind hole beside a spline side: its floor's plane runs through the

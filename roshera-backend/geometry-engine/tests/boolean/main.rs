@@ -31,6 +31,7 @@ mod boolean_general_operand_curves;
 mod boolean_general_planar;
 mod boolean_general_planar_vs_old;
 mod boolean_general_ridges;
+mod boolean_general_spline_forms;
 mod boolean_general_ssi;
 mod boolean_general_ssi_vs_old;
 mod boolean_general_standoff;

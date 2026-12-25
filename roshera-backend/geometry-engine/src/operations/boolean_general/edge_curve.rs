@@ -62,6 +62,21 @@ impl Trig {
         self.c + self.u * c + self.v * s
     }
 
+    /// The angle of the conic's point in the direction of `p` from its
+    /// centre, seen in its plane: `p`'s own angle where `p` is on it.
+    pub(crate) fn angle_of(&self, p: Point3) -> Option<f64> {
+        let q = p - self.c;
+        let (uu, uv, vv) = (
+            self.u.dot(&self.u),
+            self.u.dot(&self.v),
+            self.v.dot(&self.v),
+        );
+        let (a, b) = (q.dot(&self.u), q.dot(&self.v));
+        // The coordinates of `q` along `u` and `v`, both by the determinant.
+        let (x, y) = (vv * a - uv * b, uu * b - uv * a);
+        (x != 0.0 || y != 0.0).then(|| y.atan2(x))
+    }
+
     /// The unit normal of the conic's plane, `u × v`.
     pub(crate) fn normal(&self) -> Option<Vector3> {
         super::surface::unit(self.u.cross(&self.v))
@@ -187,6 +202,18 @@ impl Rational {
             }
         }
         out
+    }
+
+    /// The control points of the spans `(lo, hi)` reaches into: with positive
+    /// weights the curve over that range lies in their convex hull.
+    pub(crate) fn hull(&self, lo: f64, hi: f64) -> Vec<Point3> {
+        // At a knot, `span` gives the span after it: the range's end may ask
+        // for one more than it needs, never one less.
+        let (a, b) = (self.span(lo), self.span(hi));
+        self.pw[a - self.degree..=b.max(a)]
+            .iter()
+            .map(|h| Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]))
+            .collect()
     }
 
     /// The box of the control points of the span holding `t`: by the convex

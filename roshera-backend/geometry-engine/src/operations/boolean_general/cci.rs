@@ -259,10 +259,26 @@ impl<'a, 'b> Near<'a, 'b> {
                 take(hi);
                 best
             }
-            _ => self
-                .index
-                .get_or_init(|| CurveIndex::new(self.e, self.range))
-                .distance(p),
+            _ => {
+                let read = self
+                    .index
+                    .get_or_init(|| CurveIndex::new(self.e, self.range))
+                    .distance(p);
+                // A point of an ellipse has its angle in closed form, however
+                // sharp the ellipse's ends are to samples.
+                let own = match &self.e.form {
+                    Form::Trig(g) => g.angle_of(p).and_then(|a| {
+                        let th0 = g.angle(lo);
+                        let a = th0 + (a - th0).rem_euclid(std::f64::consts::TAU);
+                        (a <= g.angle(hi)).then(|| g.param(a).clamp(lo, hi))
+                    }),
+                    _ => None,
+                };
+                match own.map(|t| (self.e.eval(t).distance(&p), t)) {
+                    Some(o) if o.0 < read.0 => o,
+                    _ => read,
+                }
+            }
         }
     }
 }
@@ -458,7 +474,7 @@ fn as_splines(
     e2: &EdgeCurve,
     r2: (f64, f64),
     out: &mut CurveCurveMeet,
-) -> Option<Vec<Point3>> {
+) -> Option<Vec<Spot>> {
     if !(curve_meet::is_exactly_a_spline(e1.src) && curve_meet::is_exactly_a_spline(e2.src)) {
         return None;
     }
@@ -468,7 +484,11 @@ fn as_splines(
     for m in found {
         if curve_meet::is_spot(&m) {
             let (p, q) = (e1.eval(m.at.0), e2.eval(m.at.1));
-            points.push(p + (q - p) * 0.5);
+            points.push(Spot {
+                p: p + (q - p) * 0.5,
+                t1: Some(m.at.0),
+                t2: Some(m.at.1),
+            });
         } else {
             out.overlaps.push(CurveOverlap { t1: m.a, t2: m.b });
         }
@@ -568,21 +588,50 @@ fn sampled_curve_curve(
     Ok(points)
 }
 
+/// A place found for a meeting, with the parameters the search found it at:
+/// `None` where it is still to be looked up. A look-up reads samples, and
+/// where a curve runs close beside itself may settle on the wrong pass.
+struct Spot {
+    p: Point3,
+    t1: Option<f64>,
+    t2: Option<f64>,
+}
+
+impl From<Point3> for Spot {
+    fn from(p: Point3) -> Spot {
+        Spot {
+            p,
+            t1: None,
+            t2: None,
+        }
+    }
+}
+
 /// The meeting points through the plane of a conic: a curve meets a conic
 /// only where it crosses the conic's plane. `None` where the curve lies in
-/// that plane.
+/// that plane, and with `proved` where only samples could tell. Each comes
+/// with its parameter on `e`.
 fn through_plane(
     e: &EdgeCurve,
     range: (f64, f64),
     g: &Trig,
     on_other: &dyn Fn(Point3) -> bool,
-) -> Result<Option<Vec<Point3>>> {
+    proved: bool,
+) -> Result<Option<Vec<(Point3, f64)>>> {
     let Some(n) = g.normal() else {
         return Ok(None);
     };
     let plane =
         AnalyticSurface::plane(g.c, n).map_err(|_| CsiError::DegenerateCurve("conic plane"))?;
-    Ok(match csi::curve_surface(e.src, range, &plane)? {
+    let meet = if proved {
+        match csi::proved_curve_surface(e.src, range, &plane)? {
+            Some(meet) => meet,
+            None => return Ok(None),
+        }
+    } else {
+        csi::curve_surface(e.src, range, &plane)?
+    };
+    Ok(match meet {
         CurveSurfaceMeet::InSurface => None,
         CurveSurfaceMeet::Meets { hits, along } => {
             if !along.is_empty() {
@@ -590,8 +639,8 @@ fn through_plane(
             } else {
                 Some(
                     hits.into_iter()
-                        .map(|h| h.point)
-                        .filter(|&p| on_other(p))
+                        .filter(|h| on_other(h.point))
+                        .map(|h| (h.point, h.t))
                         .collect(),
                 )
             }
@@ -607,18 +656,46 @@ pub fn curve_curve(
     c2: &dyn Curve,
     r2: (f64, f64),
 ) -> Result<CurveCurveMeet> {
+    Ok(meetings(c1, r1, c2, r2, false)?.unwrap_or_default())
+}
+
+/// [`curve_curve`] with no sample deciding what is found: `None` where only
+/// the sampled search can answer, and where the curves share a stretch and
+/// part midway along both.
+pub(crate) fn proved_curve_curve(
+    c1: &dyn Curve,
+    r1: (f64, f64),
+    c2: &dyn Curve,
+    r2: (f64, f64),
+) -> Result<Option<CurveCurveMeet>> {
+    meetings(c1, r1, c2, r2, true)
+}
+
+/// The meetings; with `proved`, `None` in place of a sampled search.
+fn meetings(
+    c1: &dyn Curve,
+    r1: (f64, f64),
+    c2: &dyn Curve,
+    r2: (f64, f64),
+    proved: bool,
+) -> Result<Option<CurveCurveMeet>> {
     let (r1, r2) = (checked(c1, r1)?, checked(c2, r2)?);
     let (e1, e2) = (EdgeCurve::read(c1)?, EdgeCurve::read(c2)?);
     let (i1, i2) = (Near::new(&e1, r1), Near::new(&e2, r2));
     let on1 = |p: Point3| i1.distance(p).0 <= tol::LINEAR;
     let on2 = |p: Point3| i2.distance(p).0 <= tol::LINEAR;
     let mut out = CurveCurveMeet::default();
-    let points: Vec<Point3> = match (&e1.form, &e2.form) {
+    let looked_up = |v: Vec<Point3>| v.into_iter().map(Spot::from).collect::<Vec<Spot>>();
+    let points: Vec<Spot> = match (&e1.form, &e2.form) {
         (Form::Line { .. }, Form::Line { .. }) => {
-            line_line(&e1, r1, &e2, r2, &mut out).unwrap_or_default()
+            looked_up(line_line(&e1, r1, &e2, r2, &mut out).unwrap_or_default())
         }
-        (Form::Line { .. }, Form::Trig(g)) => line_conic(&e1, r1, g, &|p| i2.distance(p).0),
-        (Form::Trig(g), Form::Line { .. }) => line_conic(&e2, r2, g, &|p| i1.distance(p).0),
+        (Form::Line { .. }, Form::Trig(g)) => {
+            looked_up(line_conic(&e1, r1, g, &|p| i2.distance(p).0))
+        }
+        (Form::Trig(g), Form::Line { .. }) => {
+            looked_up(line_conic(&e2, r2, g, &|p| i1.distance(p).0))
+        }
         _ => {
             let circles = match (&e1.form, &e2.form) {
                 (Form::Trig(a), Form::Trig(b)) => {
@@ -636,25 +713,38 @@ pub fn curve_curve(
                 _ => None,
             };
             let planar = match (circles, &e2.form, &e1.form) {
-                (Some(p), _, _) => Some(p),
-                (None, Form::Trig(g), _) => through_plane(&e1, r1, g, &on2)?,
+                (Some(p), _, _) => Some(looked_up(p)),
+                (None, Form::Trig(g), _) => through_plane(&e1, r1, g, &on2, proved)?.map(|found| {
+                    let at = |(p, t)| Spot {
+                        t1: Some(t),
+                        ..Spot::from(p)
+                    };
+                    found.into_iter().map(at).collect()
+                }),
                 _ => None,
             };
             let planar = match (planar, &e1.form) {
                 (Some(p), _) => Some(p),
-                (None, Form::Trig(g)) => through_plane(&e2, r2, g, &on1)?,
+                (None, Form::Trig(g)) => through_plane(&e2, r2, g, &on1, proved)?.map(|found| {
+                    let at = |(p, t)| Spot {
+                        t2: Some(t),
+                        ..Spot::from(p)
+                    };
+                    found.into_iter().map(at).collect()
+                }),
                 _ => None,
             };
             match planar {
                 Some(p) => p,
                 None => match as_splines(&e1, r1, &e2, r2, &mut out) {
                     Some(p) => p,
+                    None if proved => return Ok(None),
                     None => {
                         // Sample along the curve with the more pieces.
                         let more1 =
                             e1.breakpoints(r1.0, r1.1).len() >= e2.breakpoints(r2.0, r2.1).len();
                         if more1 {
-                            sampled_curve_curve(&e1, r1, &e2, &i2, &mut out)?
+                            looked_up(sampled_curve_curve(&e1, r1, &e2, &i2, &mut out)?)
                         } else {
                             let mut swapped = CurveCurveMeet::default();
                             let pts = sampled_curve_curve(&e2, r2, &e1, &i1, &mut swapped)?;
@@ -664,20 +754,23 @@ pub fn curve_curve(
                                     .into_iter()
                                     .map(|o| CurveOverlap { t1: o.t2, t2: o.t1 }),
                             );
-                            pts
+                            looked_up(pts)
                         }
                     }
                 },
             }
         }
     };
-    for p in points {
+    for Spot { p, t1, t2 } in points {
         if out.hits.iter().any(|h| h.point.distance(&p) <= tol::LINEAR) {
             continue;
         }
-        let (d1, t1) = i1.distance(p);
-        let (d2, t2) = i2.distance(p);
+        let (d1, t1) = t1.map_or_else(|| i1.distance(p), |t| (e1.eval(t).distance(&p), t));
+        let (d2, t2) = t2.map_or_else(|| i2.distance(p), |t| (e2.eval(t).distance(&p), t));
         if d1 > tol::LINEAR || d2 > tol::LINEAR {
+            if proved {
+                return Ok(None);
+            }
             continue;
         }
         if out.overlaps.iter().any(|o| {
@@ -706,7 +799,22 @@ pub fn curve_curve(
     if e1.failed() || e2.failed() {
         return Err(CsiError::Numerical("a curve could not be evaluated"));
     }
-    Ok(out)
+    // A shared stretch that ends inside both curves has no vertex there yet,
+    // and where two smooth curves part is known only to the width they part
+    // within: not a proved place.
+    let inside = |e: &EdgeCurve, r: (f64, f64), t: f64| {
+        let p = e.eval(t);
+        p.distance(&e.eval(r.0)) > tol::LINEAR && p.distance(&e.eval(r.1)) > tol::LINEAR
+    };
+    let parts = |o: &CurveOverlap| {
+        [(o.t1.0, o.t2.0), (o.t1.1, o.t2.1)]
+            .iter()
+            .any(|&(a, b)| inside(&e1, r1, a) && inside(&e2, r2, b))
+    };
+    if proved && out.overlaps.iter().any(parts) {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 /// Where `c1` crosses `c2` while the two run within [`GRAZE_GAP`] of each
@@ -905,3 +1013,7 @@ pub fn on_three(surfs: [&AnalyticSurface; 3], p: Point3) -> Option<Point3> {
         .all(|&(_, d)| d.abs() <= 1e-3 * tol::LINEAR)
         .then_some(p)
 }
+
+#[cfg(test)]
+#[path = "cci_tests.rs"]
+mod cci_tests;

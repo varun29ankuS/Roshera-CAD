@@ -2,7 +2,8 @@
 //! is. The kernel's fillets, chamfers, extrusions and part turns write their
 //! faces as surfaces of their own kinds: a rolled edge is a cylinder or a
 //! torus, a strip between two straight rails a plane, one between two coaxial
-//! circles a cylinder, a cone or a flat ring.
+//! circles a cylinder, a cone or a flat ring. Other systems write flats and
+//! extruded arcs as splines ([`spline_form`]).
 //!
 //! The surface is guessed from the curves it was built on and then measured
 //! against the face's own surface over its whole window: nothing is taken for
@@ -10,12 +11,14 @@
 
 use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralSsiError;
+use super::spline_form::spline_form;
 use super::surface::{unit, AnalyticSurface};
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::curve::Curve;
 use crate::primitives::fillet_surfaces::{CylindricalFillet, ToroidalFillet};
 use crate::primitives::surface::{
-    Cone, Cylinder, Plane, RuledSurface, Sphere, Surface, SurfaceOfRevolution, Torus,
+    Cone, Cylinder, GeneralNurbsSurface, Plane, RuledSurface, Sphere, Surface, SurfaceOfRevolution,
+    Torus,
 };
 
 /// How far a surface may lie off the one it is read as, mm: far inside the
@@ -66,6 +69,9 @@ fn guess(s: &dyn Surface) -> Option<AnalyticSurface> {
             unit(r.axis_direction)?,
             r.profile_curve.as_ref(),
         );
+    }
+    if let Some(n) = any.downcast_ref::<GeneralNurbsSurface>() {
+        return spline_form(&n.nurbs, EXACT);
     }
     None
 }
