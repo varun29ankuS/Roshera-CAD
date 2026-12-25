@@ -58,6 +58,7 @@ pub mod error;
 pub(crate) mod face_domain;
 pub(crate) mod jet;
 pub mod many;
+pub mod meridian;
 pub(crate) mod numeric;
 pub(crate) mod param;
 pub(crate) mod pcurve;
@@ -65,6 +66,7 @@ pub(crate) mod piece;
 pub(crate) mod planar;
 pub mod pool;
 pub(crate) mod recognise;
+pub(crate) mod revolved;
 pub(crate) mod sew;
 pub(crate) mod snap;
 pub(crate) mod spline;
@@ -77,6 +79,9 @@ pub mod swept;
 pub(crate) mod thin;
 pub mod tol;
 pub(crate) mod turned;
+pub(crate) mod turned_conic;
+#[cfg(test)]
+mod turned_conic_tests;
 pub(crate) mod whole;
 pub(crate) mod write;
 

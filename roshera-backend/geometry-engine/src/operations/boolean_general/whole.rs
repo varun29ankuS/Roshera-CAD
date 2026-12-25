@@ -19,8 +19,9 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::error::GeneralBooleanError;
+use super::meridian::Meridian;
 use super::standoff::{self, Against};
-use super::surface::AnalyticSurface;
+use super::surface::{AnalyticSurface, Frame};
 use super::tol;
 use super::turned::turned_clear;
 use crate::math::{Point3, Tolerance, Vector3};
@@ -407,6 +408,13 @@ fn round_box(o: Point3, a: Vector3, (h0, h1): (f64, f64), radius: f64) -> Box3 {
     bb
 }
 
+/// A box holding the part of a turned conic or spindle whose edges `rim`
+/// holds ([`super::revolved::extent`]).
+pub(crate) fn turned_box(f: &Frame, m: &Meridian, rim: Box3) -> Box3 {
+    let (h, radius) = super::revolved::extent(m, heights(rim, f.origin, f.z));
+    round_box(f.origin, f.z, h, radius)
+}
+
 /// The heights along the axis through `o` along `a` that `bb` reaches.
 pub(crate) fn heights(bb: Box3, o: Point3, a: Vector3) -> (f64, f64) {
     corners(bb)
@@ -443,12 +451,7 @@ pub(crate) fn face_box(model: &BRepModel, fid: FaceId) -> Option<Box3> {
         return finite(bb);
     }
     if let Ok(known) = super::recognise::recognise(surface) {
-        if loops == 0
-            && !matches!(
-                known,
-                AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
-            )
-        {
+        if loops == 0 && !known.is_closed() {
             return None;
         }
         match known {
@@ -482,6 +485,9 @@ pub(crate) fn face_box(model: &BRepModel, fid: FaceId) -> Option<Box3> {
                 &mut bb,
                 round_box(frame.origin, frame.z, (-minor, minor), major + minor),
             ),
+            AnalyticSurface::Revolved { frame, meridian } => {
+                join(&mut bb, turned_box(&frame, &meridian, rim));
+            }
         }
         return finite(bb);
     }

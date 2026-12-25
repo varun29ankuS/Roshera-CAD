@@ -198,6 +198,24 @@ impl Quadric {
                     k: 0.0,
                 })
             }
+            // `ρ² − c2 z² = c0`, of unit norm. (A paraboloid has no centre.)
+            AnalyticSurface::Revolved { frame, meridian } => {
+                let q = meridian.squared().filter(|q| q.c1 == 0.0)?;
+                let by = 1.0 / (1.0_f64).max(q.c2.abs());
+                let z = [frame.z.x, frame.z.y, frame.z.z];
+                let mut m = [[0.0; 3]; 3];
+                for (i, row) in m.iter_mut().enumerate() {
+                    for (j, v) in row.iter_mut().enumerate() {
+                        let one = if i == j { 1.0 } else { 0.0 };
+                        *v = by * (one - (1.0 + q.c2) * z[i] * z[j]);
+                    }
+                }
+                Some(Quadric {
+                    origin: frame.origin,
+                    m,
+                    k: -q.c0 * by,
+                })
+            }
             _ => None,
         }
     }

@@ -84,6 +84,7 @@ fn distance(on: &AnalyticSurface, p: &P3) -> Q {
             let a = rho - q(major);
             (root(&(&a * &a + &h * &h)) - q(minor)).abs()
         }
+        AnalyticSurface::Revolved { .. } => unreachable!("no root of a square gives it"),
     }
 }
 
@@ -324,6 +325,7 @@ fn moved(on: &AnalyticSurface, p: Point3, want: f64) -> AnalyticSurface {
             };
         }
         AnalyticSurface::Torus { minor, .. } => *minor += by,
+        AnalyticSurface::Revolved { .. } => unreachable!("not among the planted"),
     }
     on
 }
@@ -540,6 +542,7 @@ fn every_coefficient_holds_the_exact_one() {
                 AnalyticSurface::sphere(o, 5.3),
                 AnalyticSurface::cone(o, axis, half),
                 AnalyticSurface::torus(o, axis, 9.1, 2.3),
+                AnalyticSurface::revolved(o, axis, Meridian::Ellipse { a: 6.3, b: 2.9 }),
             ];
             let shifted: Vec<Exact> = [x, y, z]
                 .iter()
@@ -620,6 +623,22 @@ fn every_coefficient_holds_the_exact_one() {
                             ])],
                         ]
                     }
+                    // `ρ² b² + h² a²` against `(1 ± m/b)² a² b²`, `b` the
+                    // lesser half axis here.
+                    AnalyticSurface::Revolved {
+                        meridian: Meridian::Ellipse { a, b },
+                        ..
+                    } => {
+                        let (a2, b2) = (sq(q(a)), sq(q(b)));
+                        let of = exact_sum(&[(b2.clone(), &rho), (a2.clone(), &hh)]);
+                        let by = |s: Q| sq(s) * &a2 * &b2;
+                        let share = &m / q(b);
+                        vec![
+                            vec![exact_sum(&[(one.clone(), &of), (-by(&one + &share), &ww)])],
+                            vec![exact_sum(&[(-one.clone(), &of), (by(&one - &share), &ww)])],
+                        ]
+                    }
+                    AnalyticSurface::Revolved { .. } => unreachable!("not among the kinds"),
                 };
                 assert_eq!(got.len(), want.len(), "{}", on.kind());
                 for (g, e) in got.iter().zip(&want) {

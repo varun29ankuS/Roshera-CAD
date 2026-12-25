@@ -1,4 +1,4 @@
-//! The five analytic surfaces as maps of a parameter plane: the point and
+//! The analytic surfaces as maps of a parameter plane: the point and
 //! first derivatives at `(u, v)`, the periods, the poles, and the parameters
 //! of the nearest point, continued toward a hint across a period.
 //!
@@ -11,6 +11,8 @@
 //! - sphere: `origin + radius·(cos v·radial(u) + sin v·z)`, `v` the latitude,
 //!   the poles at `v = ±π/2`;
 //! - torus: `origin + (major + minor·cos v)·radial(u) + minor·sin v·z`;
+//! - a turned meridian: `origin + ρ(v)·radial(u) + z(v)·z`
+//!   ([`super::meridian`]);
 //!
 //! with `radial(u) = x·cos u + y·sin u`. Every `∂S/∂u × ∂S/∂v` points along
 //! the natural normal: away from the axis or centre, along a plane's `z`.
@@ -108,6 +110,15 @@ impl AnalyticSurface {
                     (frame.z * cv - e * sv) * minor,
                 )
             }
+            AnalyticSurface::Revolved { frame, meridian } => {
+                let e = radial(&frame, u);
+                let ((rho, z), (dr, dz)) = (meridian.at(v), meridian.rate(v));
+                (
+                    frame.origin + e * rho + frame.z * z,
+                    d_radial(&frame, u) * rho,
+                    e * dr + frame.z * dz,
+                )
+            }
         }
     }
 
@@ -128,6 +139,10 @@ impl AnalyticSurface {
             AnalyticSurface::Torus { frame, .. } => {
                 let (sv, cv) = v.sin_cos();
                 radial(&frame, u) * cv + frame.z * sv
+            }
+            AnalyticSurface::Revolved { frame, meridian } => {
+                let (nr, nz) = meridian.normal(v);
+                radial(&frame, u) * nr + frame.z * nz
             }
         }
     }
@@ -151,7 +166,7 @@ impl AnalyticSurface {
     /// Whether the line of `uv` along which `u` (or, `along_v`, `v`) runs is
     /// one point: a cone's apex, a sphere's pole. No line of a plane, a
     /// cylinder or a torus whose tube clears its axis is a point, and no
-    /// line along `v` of any of the five.
+    /// line along `v` of any of them.
     pub(crate) fn line_is_point(&self, uv: Vector2, along_v: bool) -> bool {
         if along_v {
             return false;
@@ -160,35 +175,39 @@ impl AnalyticSurface {
             AnalyticSurface::Cone { half_angle, .. } => (uv.y * half_angle.sin()).abs(),
             AnalyticSurface::Sphere { radius, .. } => radius * uv.y.cos().abs(),
             AnalyticSurface::Torus { major, minor, .. } => (major + minor * uv.y.cos()).abs(),
+            AnalyticSurface::Revolved { meridian, .. } => meridian.at(uv.y).0.abs(),
             AnalyticSurface::Plane { .. } | AnalyticSurface::Cylinder { .. } => return false,
         };
         radius <= tol::LINEAR
     }
 
     /// The `v` of each pole, where the whole `u`-line is one point: a cone's
-    /// apex at 0, a sphere's at `±π/2`.
-    pub(crate) fn pole_vs(&self) -> &'static [f64] {
+    /// apex at 0, a sphere's at `±π/2`, a turned meridian's where it meets
+    /// the axis. The one the surface starts from, and the one it ends at.
+    pub(crate) fn pole_vs(&self) -> (Option<f64>, Option<f64>) {
         match self {
-            AnalyticSurface::Cone { .. } => &[0.0],
-            AnalyticSurface::Sphere { .. } => &[-FRAC_PI_2, FRAC_PI_2],
-            _ => &[],
+            AnalyticSurface::Cone { .. } => (Some(0.0), None),
+            AnalyticSurface::Sphere { .. } => (Some(-FRAC_PI_2), Some(FRAC_PI_2)),
+            AnalyticSurface::Revolved { meridian, .. } => meridian.poles(),
+            _ => (None, None),
         }
     }
 
-    /// The range `v` may take: a cone's from its apex, a sphere's latitude.
+    /// The range `v` may take: from pole to pole, where there are any.
     pub(crate) fn v_range(&self) -> (f64, f64) {
-        match self {
-            AnalyticSurface::Cone { .. } => (0.0, f64::INFINITY),
-            AnalyticSurface::Sphere { .. } => (-FRAC_PI_2, FRAC_PI_2),
-            _ => (f64::NEG_INFINITY, f64::INFINITY),
-        }
+        let (lo, hi) = self.pole_vs();
+        (lo.unwrap_or(f64::NEG_INFINITY), hi.unwrap_or(f64::INFINITY))
     }
 
     /// Whether the pole at `v` is a point where the surface has no single
-    /// normal (a cone's apex), as opposed to a smooth point that the `u`
+    /// normal (a cone's apex, a spindle's tip), as opposed to a smooth point that the `u`
     /// parametrisation alone collapses (a sphere's pole).
     pub(crate) fn pole_is_singular(&self) -> bool {
-        matches!(self, AnalyticSurface::Cone { .. })
+        match self {
+            AnalyticSurface::Cone { .. } => true,
+            AnalyticSurface::Revolved { meridian, .. } => meridian.pointed(),
+            _ => false,
+        }
     }
 
     /// The parameters of the surface point nearest `p`, periodic ones in
@@ -209,6 +228,9 @@ impl AnalyticSurface {
             AnalyticSurface::Torus { major, .. } => {
                 let rho = l.x.hypot(l.y);
                 Vector2::new(angle_of(l), l.z.atan2(rho - major).rem_euclid(TAU))
+            }
+            AnalyticSurface::Revolved { meridian, .. } => {
+                Vector2::new(angle_of(l), meridian.nearest(l.x.hypot(l.y), l.z))
             }
         }
     }

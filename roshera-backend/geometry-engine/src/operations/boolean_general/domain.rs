@@ -369,7 +369,8 @@ fn pole_rate(
     let z = match s {
         AnalyticSurface::Sphere { frame, .. }
         | AnalyticSurface::Cone { frame, .. }
-        | AnalyticSurface::Torus { frame, .. } => frame.z,
+        | AnalyticSurface::Torus { frame, .. }
+        | AnalyticSurface::Revolved { frame, .. } => frame.z,
         _ => return None,
     };
     if su.magnitude() > tol::LINEAR || sv.magnitude() <= tol::LINEAR {

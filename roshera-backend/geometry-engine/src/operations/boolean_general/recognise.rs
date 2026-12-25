@@ -2,17 +2,19 @@
 //! is. The kernel's fillets, chamfers, extrusions and part turns write their
 //! faces as surfaces of their own kinds: a rolled edge is a cylinder or a
 //! torus, a strip between two straight rails a plane, one between two coaxial
-//! circles a cylinder, a cone or a flat ring. Other systems write flats and
-//! extruded arcs as splines ([`spline_form`]).
+//! circles a cylinder, a cone or a flat ring, a conic turned about its axis a
+//! quadric ([`turned_conic`]). Other systems write flats and extruded arcs as
+//! splines ([`spline_form`]).
 //!
 //! The surface is guessed from the curves it was built on and then measured
 //! against the face's own surface over its whole window: nothing is taken for
-//! one of the five unless it lies on it.
+//! an analytic surface unless it lies on it.
 
 use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralSsiError;
 use super::spline_form::spline_form;
 use super::surface::{unit, AnalyticSurface};
+use super::turned_conic;
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::curve::Curve;
 use crate::primitives::fillet_surfaces::{CylindricalFillet, ToroidalFillet};
@@ -141,14 +143,7 @@ fn revolved(origin: Point3, axis: Vector3, profile: &dyn Curve) -> Option<Analyt
         );
         return side(origin, axis, split(ends.0), split(ends.1));
     }
-    let c = circle(profile)?;
-    let (reach, height) = split(c.centre);
-    let centre = origin + axis * height;
-    if reach <= EXACT {
-        AnalyticSurface::sphere(centre, c.radius).ok()
-    } else {
-        AnalyticSurface::torus(centre, axis, reach, c.radius).ok()
-    }
+    turned_conic::turned(origin, axis, profile, EXACT)
 }
 
 /// The surface through two circles about `axis`, each a radius and a height
@@ -178,9 +173,9 @@ pub(crate) fn opposed(on: &AnalyticSurface, s: &dyn Surface) -> Option<bool> {
 }
 
 /// The kernel surface to write for a face on `s`, and whether it looks the
-/// other way: the one of the five `s` is recognised as, so that the result is
+/// other way: the one `s` is recognised as, so that the result is
 /// measured, exported and cut again as what it is. `None` where `s` is
-/// already of its own type.
+/// already of its own type, as a turned conic or spindle is.
 pub(crate) fn written(s: &dyn Surface) -> Option<(Box<dyn Surface>, bool)> {
     if AnalyticSurface::from_surface(s).is_ok() {
         return None;
@@ -199,6 +194,8 @@ pub(crate) fn written(s: &dyn Surface) -> Option<(Box<dyn Surface>, bool)> {
         AnalyticSurface::Torus { major, minor, .. } => {
             Box::new(Torus::new(f.origin, f.z, major, minor).ok()?)
         }
+        // The kernel's own kind for these is the turned profile `s` is.
+        AnalyticSurface::Revolved { .. } => return None,
     };
     let ((u0, u1), (v0, v1)) = s.parameter_bounds();
     let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));

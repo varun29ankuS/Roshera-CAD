@@ -84,7 +84,10 @@ const WITNESS_OFF: f64 = 10.0 * tol::LINEAR;
 /// kernel's point query (`classify_point`, independent of the boolean's own
 /// classification) and in the result by the op's table. A point the query
 /// puts on a boundary or cannot decide is no witness, nor is one the query
-/// and the boolean's own classification place differently in the operands.
+/// and the boolean's own classification place differently in the operands,
+/// nor one the other operand's boundary passes as near: where two solids
+/// touch at a point the result has a face of each there, and the nearer of
+/// the two is anybody's.
 pub(crate) fn witnesses(
     model: &BRepModel,
     a: SolidId,
@@ -116,6 +119,12 @@ fn read_witnesses(
         let index = if s == a { &index_a } else { &index_b };
         side_in(model, s, index, q)
     };
+    let beside = |s: SolidId, q: Point3| {
+        let index = if s == a { &index_a } else { &index_b };
+        index
+            .nearest(q)
+            .is_some_and(|n| n.distance <= 2.0 * WITNESS_OFF)
+    };
     let table = |in_a: bool, in_b: bool| match op {
         BooleanOp::Union => in_a || in_b,
         BooleanOp::Intersection => in_a && in_b,
@@ -132,6 +141,9 @@ fn read_witnesses(
             let Some((p, n)) = inside else {
                 continue;
             };
+            if beside(if account.side == 0 { b } else { a }, *p) {
+                continue;
+            }
             // Just outside the face (along its outward normal) and just
             // inside it.
             for (q, in_own) in [

@@ -574,6 +574,10 @@ fn transform_surface(s: &AnalyticSurface, m: &Matrix4, k: f64) -> Option<Analyti
             major: major * k,
             minor: minor * k,
         },
+        AnalyticSurface::Revolved { frame, meridian } => AnalyticSurface::Revolved {
+            frame: map_frame(&frame, m, k)?,
+            meridian: meridian.scaled(k),
+        },
     })
 }
 

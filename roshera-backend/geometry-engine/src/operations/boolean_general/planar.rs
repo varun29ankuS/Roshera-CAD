@@ -64,7 +64,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrange::{self, Half, Region};
-use super::chart::Chart;
+use super::chart::{self, Chart};
 use super::classify::{self, RayFace, RaySurface};
 use super::csi::{curve_surface, proved_curve_surface, CurveSurfaceMeet};
 use super::domain::{Domain, Where};
@@ -551,6 +551,16 @@ fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Optio
                     .max(axes * (ra + sa).max(rb + sb)),
             )
         }
+        (
+            A::Revolved {
+                frame: fa,
+                meridian: ma,
+            },
+            A::Revolved {
+                frame: fb,
+                meridian: mb,
+            },
+        ) => super::revolved::offset((fa, ma), (fb, mb), reach),
         _ => None,
     }
 }
@@ -1451,12 +1461,25 @@ impl<'m> Work<'m> {
                             pairs.push((fa, fb));
                         }
                     }
-                    (
-                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. } | A::Torus { .. },
-                        A::Cylinder { .. } | A::Sphere { .. } | A::Cone { .. } | A::Torus { .. },
-                    ) => {
-                        let (cut, touched, points) = self.curved_pair(fa, fb)?;
+                    (A::Plane { .. }, turned @ A::Revolved { .. })
+                    | (turned @ A::Revolved { .. }, A::Plane { .. }) => {
+                        let plane = if x.is_plane() { x } else { y };
+                        tangent |= super::revolved::near(turned, &plane.surface);
+                        let (cut, touched, points) = self.surface_pair(fa, fb)?;
                         tangent |= touched;
+                        extra.extend(points);
+                        for b in cut {
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
+                    // Two curved ones.
+                    _ => {
+                        let (cut, touched, points) = self.curved_pair(fa, fb)?;
+                        // How near two of these come to touching is not read:
+                        // the result is checked.
+                        let turned = |s: &A| matches!(s, A::Revolved { .. });
+                        tangent |= touched || turned(&x.surface) || turned(&y.surface);
                         curved |= !cut.is_empty();
                         extra.extend(points);
                         for b in cut {
@@ -1645,13 +1668,16 @@ impl<'m> Work<'m> {
         // A plane meets a torus at points too: touching its top or its
         // outside, and crossing itself where it touches the tube's inside
         // (a figure eight).
-        let cone = matches!(
-            x.surface,
-            AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
-        ) || matches!(
-            y.surface,
-            AnalyticSurface::Cone { .. } | AnalyticSurface::Torus { .. }
-        );
+        // A spindle at its tips, and a hyperboloid's waist where two of its
+        // rulings cross.
+        let cone = [x, y].into_iter().any(|f| {
+            matches!(
+                f.surface,
+                AnalyticSurface::Cone { .. }
+                    | AnalyticSurface::Torus { .. }
+                    | AnalyticSurface::Revolved { .. }
+            )
+        });
         let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
         let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
         let points: Vec<Point3> = if cone {
@@ -2063,12 +2089,7 @@ impl<'m> Work<'m> {
         }
         self.boundary = boundary;
         for f in 0..n {
-            if matches!(
-                self.faces[f].surface,
-                AnalyticSurface::Plane { .. }
-                    | AnalyticSurface::Cylinder { .. }
-                    | AnalyticSurface::Cone { .. }
-            ) {
+            if !self.faces[f].surface.is_closed() {
                 self.orient_bounded_loops(f);
             } else if self.faces[f].dom.against {
                 // A sphere's or torus's: turned as its domain was.
@@ -2124,10 +2145,14 @@ impl<'m> Work<'m> {
         // A face's own boundary pieces are not its cuts. A cut along a
         // curved face's seam is its seam piece, which the face's loop already
         // runs both ways: its chart's slit, which bounds the regions either
-        // side of it as the cut would.
+        // side of it as the cut would. A loop that is only such a slit bounds
+        // nothing by itself and is not drawn: there the cut stays.
         for f in 0..n {
-            let once: BTreeSet<usize> =
-                self.boundary[f].iter().flatten().map(|h| h.piece).collect();
+            let once: BTreeSet<usize> = self.boundary[f]
+                .iter()
+                .flat_map(|l| arrange::without_spikes(l.clone()))
+                .map(|h| h.piece)
+                .collect();
             cuts[f].retain(|p| !once.contains(p));
         }
         self.cuts = cuts;
@@ -2197,8 +2222,11 @@ impl<'m> Work<'m> {
     /// its unbounded region is the face's where that point is inside it.
     fn sphere_chart(&mut self, f: usize) {
         let face = &self.faces[f];
-        let AnalyticSurface::Sphere { frame, radius } = face.surface else {
-            return;
+        let (frame, radius) = match face.surface {
+            AnalyticSurface::Sphere { frame, radius } => (frame, radius),
+            // Chosen on the unit sphere it is taken onto.
+            AnalyticSurface::Revolved { frame, meridian } if meridian.closed() => (frame, 1.0),
+            _ => return,
         };
         let mut on: Vec<Point3> = Vec::new();
         let pieces = self.boundary[f]
@@ -2208,6 +2236,18 @@ impl<'m> Work<'m> {
             .chain(self.cuts[f].iter().copied());
         for p in pieces {
             on.extend(self.shapes[p].samples.iter().copied());
+        }
+        if let AnalyticSurface::Revolved { frame, meridian } = face.surface {
+            for p in &mut on {
+                *p = frame.origin + chart::onto_ball(&frame, &meridian, *p);
+            }
+            // A tip of the face is on its boundary, with no edge there.
+            for tip in [frame.z, -frame.z] {
+                let at = chart::off_ball(&frame, &meridian, tip);
+                if matches!(face.dom.locate(at), Where::Boundary) {
+                    on.push(frame.origin + tip);
+                }
+            }
         }
         let mut dirs: Vec<Vector3> = vec![frame.z, -frame.z, frame.x, -frame.x, frame.y, -frame.y];
         dirs.extend(
@@ -2226,14 +2266,19 @@ impl<'m> Work<'m> {
             .into_iter()
             .max_by(|a, b| clearance(a).total_cmp(&clearance(b)))
             .unwrap_or(frame.z);
-        let pole = frame.origin + d * radius;
         let side = if face.dom.reversed { -1.0 } else { 1.0 };
         let chart = Chart::sphere(frame.origin, radius, d).oriented(
             frame.origin - d * radius,
             -d * side,
             1e-3 * radius,
         );
-        let unbounded = matches!(face.dom.locate(pole), Where::Inside(_));
+        let chart = match face.surface {
+            AnalyticSurface::Revolved { frame, meridian } => chart.standing_for(frame, meridian),
+            _ => chart,
+        };
+        let unbounded = chart
+            .pole()
+            .is_some_and(|pole| matches!(face.dom.locate(pole), Where::Inside(_)));
         let face = &mut self.faces[f];
         face.chart = chart;
         face.unbounded = unbounded;
@@ -2462,6 +2507,7 @@ impl<'m> Work<'m> {
                         cos: half_angle.cos(),
                     },
                     AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
+                    AnalyticSurface::Revolved { .. } => RaySurface::Turned(f.surface),
                     AnalyticSurface::Plane { .. } => RaySurface::Plane {
                         origin: f.origin,
                         normal: f.normal,
@@ -2542,11 +2588,8 @@ impl<'m> Work<'m> {
     fn probes(&self, f: usize, region: &Region, unbounded: bool) -> Vec<Point3> {
         let face = &self.faces[f];
         if unbounded {
-            if let Chart::Sphere { c, r, d, .. } = face.chart {
-                return Some(c + d * r)
-                    .filter(|&p| face.holds(p))
-                    .into_iter()
-                    .collect();
+            if let Some(pole) = face.chart.pole() {
+                return Some(pole).filter(|&p| face.holds(p)).into_iter().collect();
             }
         }
         let geo = self.geo(f);
@@ -3162,6 +3205,29 @@ fn read_face<'m>(
                 e * side_sign,
                 1e-3 * minor,
             )
+        }
+        AnalyticSurface::Revolved { meridian, .. } => {
+            let bb = super::whole::turned_box(&frame, &meridian, bbox);
+            grow(&mut bbox, bb.0);
+            grow(&mut bbox, bb.1);
+            if meridian.closed() {
+                Chart::closed(frame, meridian, frame.z)
+            } else {
+                let side_sign = if dom.reversed { -1.0 } else { 1.0 };
+                let v = 0.5 * (dom.lo.y + dom.hi.y);
+                let (nr, nz) = meridian.normal(v);
+                Chart::open(
+                    frame,
+                    meridian,
+                    meridian.at(dom.lo.y).1,
+                    meridian.at(dom.hi.y).1,
+                )
+                .oriented(
+                    super::revolved::point(&frame, &meridian, frame.x, v),
+                    (frame.x * nr + frame.z * nz) * side_sign,
+                    1e-3 * meridian.finest(),
+                )
+            }
         }
     };
     Ok(OpFace {

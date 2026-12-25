@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::{Curves, RawCurve, Ssi, SsiCurve};
-use crate::math::{BBox, Point3, Vector3};
+use crate::math::{BBox, Point3, Vector2, Vector3};
 use crate::operations::boolean_general::curve::IntersectionCurve;
 use crate::operations::boolean_general::error::GeneralSsiError;
 use crate::operations::boolean_general::surface::{unit, AnalyticSurface};
@@ -165,6 +165,8 @@ impl Param {
                     ..base
                 }
             }
+            // Not marched: `quadric::intersect` answers or refuses it.
+            AnalyticSurface::Revolved { .. } => base,
         }
     }
 
@@ -188,6 +190,7 @@ impl Param {
             AnalyticSurface::Torus { major, minor, .. } => {
                 self.o + self.radial(u) * (major + minor * v.cos()) + self.z * (minor * v.sin())
             }
+            AnalyticSurface::Revolved { .. } => self.s.eval(Vector2::new(u, v)),
         }
     }
 
@@ -202,6 +205,7 @@ impl Param {
             AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. } => {
                 self.radial(u) * v.cos() + self.z * v.sin()
             }
+            AnalyticSurface::Revolved { .. } => self.s.normal_at(Vector2::new(u, v)),
         }
     }
 
@@ -409,6 +413,9 @@ fn signed(s: &AnalyticSurface, p: Point3) -> f64 {
             let z = w.dot(&frame.z);
             let rho = (w - frame.z * z).magnitude();
             (rho - major).hypot(z) - minor
+        }
+        AnalyticSurface::Revolved { .. } => {
+            crate::operations::boolean_general::csi::signed_distance(s, p)
         }
     }
 }
@@ -747,6 +754,7 @@ fn step_at(s: &AnalyticSurface, p: Point3) -> f64 {
         AnalyticSurface::Cylinder { radius, .. } | AnalyticSurface::Sphere { radius, .. } => radius,
         AnalyticSurface::Torus { minor, .. } => minor,
         AnalyticSurface::Cone { frame, half_angle } => p.distance(&frame.origin) * half_angle.sin(),
+        AnalyticSurface::Revolved { meridian, .. } => meridian.finest(),
     }
 }
 

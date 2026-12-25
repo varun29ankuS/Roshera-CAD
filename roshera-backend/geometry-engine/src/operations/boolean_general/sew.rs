@@ -50,6 +50,9 @@ use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::Curve;
 use crate::primitives::face::FaceId;
 
+#[path = "revolved_measure.rs"]
+mod revolved_measure;
+
 type Result<T> = std::result::Result<T, GeneralBooleanError>;
 
 /// The average thickness below which a separate sheet of a result holds no
@@ -211,6 +214,7 @@ fn bend(f: &KeptFace, at: Point3, into: Vector3, turn: Vector3) -> f64 {
         }
         AnalyticSurface::Cone { frame, .. } => round(frame),
         AnalyticSurface::Torus { minor, .. } => *minor,
+        AnalyticSurface::Revolved { meridian, .. } => meridian.finest(),
     };
     let step = 1e-2 * size;
     let p = at + into * step;
@@ -762,6 +766,9 @@ fn foot_rate(surface: &AnalyticSurface, p: Point3, d: Vector3) -> Option<(Point3
             let (q, dq) = direction(p - ring, d - dring)?;
             (ring + q * minor, dring + dq * minor)
         }
+        AnalyticSurface::Revolved { frame, meridian } => {
+            super::revolved::foot_rate(&frame, &meridian, p, d)?
+        }
     })
 }
 
@@ -926,6 +933,7 @@ fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) 
         AnalyticSurface::Cone { .. } => cone_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Sphere { .. } => sphere_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS / 2),
+        AnalyticSurface::Revolved { .. } => revolved_measure::at(f, sel, c, CURVE_PARTS / 2),
         _ => None,
     };
     match (exact_measure(f, sel, c), coarse) {
@@ -961,6 +969,7 @@ fn exact_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> 
         AnalyticSurface::Cone { .. } => cone_measure(f, sel, c),
         AnalyticSurface::Sphere { .. } => sphere_measure(f, sel, c),
         AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS),
+        AnalyticSurface::Revolved { .. } => revolved_measure::at(f, sel, c, CURVE_PARTS),
         _ => None,
     }
 }
@@ -1707,7 +1716,9 @@ fn curved_integrals(f: &KeptFace, sel: &Selected, c: Point3) -> (f64, f64, Vecto
         return integrate_region(f, &polys, c);
     }
     let AnalyticSurface::Sphere { frame, radius } = f.surface else {
-        return integrate_region(f, &polys, c);
+        // Any other whole is measured from its loops alone, or not known.
+        let none = f64::NAN;
+        return (none, none, Vector3::new(none, none, none));
     };
     // The whole sphere: `⅓ ∬ (x − c)·n dA` is `±r/3` of its area, `∬ n dA`
     // over a closed surface is zero, and `∬ x dA` is its area at its centre.
@@ -1923,6 +1934,11 @@ fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
         lo = lo.min(&(frame.origin - r));
         hi = hi.max(&(frame.origin + r));
     }
+    if let AnalyticSurface::Revolved { frame, meridian } = f.surface {
+        let bb = super::whole::turned_box(&frame, &meridian, (lo, hi));
+        lo = lo.min(&bb.0);
+        hi = hi.max(&bb.1);
+    }
     // A cone face holding its apex reaches it, past every edge.
     if let AnalyticSurface::Cone { frame, .. } = f.surface {
         let g = geo(f, sel);
@@ -1965,6 +1981,7 @@ fn ray_surface(f: &KeptFace) -> RaySurface {
             cos: half_angle.cos(),
         },
         AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
+        AnalyticSurface::Revolved { .. } => RaySurface::Turned(f.surface),
         AnalyticSurface::Plane { .. } => RaySurface::Plane {
             origin: f.origin,
             normal: f.normal,

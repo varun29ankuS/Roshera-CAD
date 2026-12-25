@@ -63,6 +63,8 @@ pub(crate) enum RaySurface {
     },
     /// A torus, met at the roots of its quartic along the ray.
     Torus(AnalyticSurface),
+    /// A turned conic or spindle ([`super::revolved::ray`]).
+    Turned(AnalyticSurface),
     /// A face taken whole, of which only its box is known here: a ray that
     /// reaches the box is ambiguous.
     Whole,
@@ -115,6 +117,9 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
     if let RaySurface::Torus(t) = *s {
         return torus_hits(&t, p, d);
     }
+    if let RaySurface::Turned(s) = *s {
+        return super::revolved::ray(&s, p, d);
+    }
     // |w + t·e|² = r² with w, e the parts of p − centre and d the surface
     // reads (square to a cylinder's axis; whole for a sphere).
     let (w, e, r, axis) = match *s {
@@ -126,6 +131,7 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
         RaySurface::Plane { .. }
         | RaySurface::Cone { .. }
         | RaySurface::Torus(_)
+        | RaySurface::Turned(_)
         | RaySurface::Whole => return Some(Vec::new()),
     };
     let a = e.dot(&e);

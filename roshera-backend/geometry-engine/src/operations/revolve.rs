@@ -19,6 +19,8 @@ use crate::primitives::{
     vertex::VertexId,
 };
 
+pub(crate) mod pole_to_pole;
+
 /// Options for revolution operations
 #[derive(Debug, Clone)]
 pub struct RevolveOptions {
@@ -1901,6 +1903,7 @@ fn try_analytic_band_revolution(
             &prof,
             axis_origin,
             axis,
+            strict,
         )
     });
     match attempt {
@@ -1928,6 +1931,7 @@ fn build_analytic_bands(
     prof: &[(VertexId, VertexId, u32, bool)],
     axis_origin: Point3,
     axis: Vector3,
+    strict: bool,
 ) -> OperationResult<SolidId> {
     use super::orientation::orient_face_for_outward;
     use crate::primitives::curve::{Circle, Line};
@@ -2016,10 +2020,11 @@ fn build_analytic_bands(
             // degenerate (empty) boundary loop and real uv-bounds, exactly
             // the `create_sphere_3d` layout (whose comment documents why the
             // bounds must be set on a boundary-less face). A curved
-            // pole-to-pole edge that is NOT an on-axis circular arc keeps
-            // the old behaviour: no band is emitted, the shell fails the
-            // watertight self-check below and rolls back to the grid path —
-            // never a silently mistagged surface.
+            // pole-to-pole edge that is NOT an on-axis circular arc is its
+            // own closed wall in strict mode ([`pole_to_pole`]); otherwise no
+            // band is emitted, the shell fails the watertight self-check
+            // below and rolls back to the grid path -- never a silently
+            // mistagged surface.
             let mut built: Option<(crate::primitives::surface::Sphere, Vector3)> = None;
             if let Some(curve) = model.curves.get(curve_id) {
                 if let Some(sphere) = classify_full_sphere_band(curve, axis_origin, axis, ref_dir) {
@@ -2064,6 +2069,21 @@ fn build_analytic_bands(
                 }
             }
             let Some((sphere, target)) = built else {
+                // Any other such edge closes to a wall of its own, for a
+                // caller that asked for exact walls only: a revolve recorded
+                // without that asks for what it was given, the faceted one.
+                if let Some(curve) = model.curves.get(curve_id).filter(|_| strict) {
+                    let curve = curve.clone_box();
+                    let ends = [ring_seamv[&s], ring_seamv[&en]];
+                    faces.push(pole_to_pole::wall(
+                        model,
+                        curve.as_ref(),
+                        ends,
+                        axis_origin,
+                        axis,
+                        ref_dir,
+                    )?);
+                }
                 continue;
             };
             let ((u0, u1), (v0, v1)) = {

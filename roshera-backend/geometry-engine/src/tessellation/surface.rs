@@ -21,6 +21,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing;
 
+mod closed_revolution;
+
 /// Number of subdivisions across an angular `span` on a circle of given
 /// `radius` to satisfy every quality bound in `params`. Returns the max
 /// of three step counts so the strictest constraint always wins:
@@ -543,7 +545,36 @@ pub fn tessellate_face(
             // Anything the grid declines (a flat radial rim sector, an apex
             // triangle, a slanted unequal-radius wedge) falls back to the
             // generic planar-or-curved-CDT routing the `_` arm uses.
-            if !tessellate_revolution_wedge(face, model, cache, mesh) {
+            let whole = model.loops.get(face.outer_loop).is_some_and(|around| {
+                face.inner_loops.is_empty()
+                    && closed_revolution::mesh(face, around, model, params, cache, mesh)
+            });
+            // A face of rings and meridians is a grid. One of a turned conic,
+            // a lemon or an apple with any other edges is meshed from them.
+            // The grid turns one side about the axis, and reads how far from
+            // where the side lies: a side that runs half way round could be
+            // either way, but not a seam.
+            let gridded = model.loops.get(face.outer_loop).is_some_and(|around| {
+                let seamed = around
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .any(|(k, e)| around.edges[..k].contains(e));
+                face.inner_loops.is_empty()
+                    && (around.edges.len() == 1
+                        || (around.edges.len() == 4 && seamed)
+                        || rim_of_arcs(face, around, model, cache).is_some())
+            });
+            let from_edges = |mesh: &mut TriangleMesh| {
+                super::turned_trim::mesh(face, model, params, cache)
+                    .map(|part| add_part(mesh, part))
+                    .is_some()
+            };
+            if !(whole
+                || (!gridded && from_edges(mesh))
+                || tessellate_revolution_wedge(face, model, cache, mesh)
+                || (gridded && from_edges(mesh)))
+            {
                 if std::env::var("ROSHERA_WEDGE_TRACE").is_ok() {
                     let ne = model
                         .loops
@@ -4232,6 +4263,15 @@ fn tessellate_spherical_polygon(
         tri(prev[i], prev[i2], apex, mesh);
     }
     true
+}
+
+/// Adds a face's own mesh to the shell's.
+fn add_part(mesh: &mut TriangleMesh, part: TriangleMesh) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend(part.vertices);
+    for [a, b, c] in part.triangles {
+        mesh.add_triangle(base + a, base + b, base + c);
+    }
 }
 
 /// A sphere face, meshed by the first of the paths below that takes it, and
@@ -8466,6 +8506,61 @@ fn tessellate_revolution_pole_patch_stitched(
     true
 }
 
+/// The samples round a loop of two or more edges, each used once, that all
+/// lie on one ring about the axis of the face's surface of revolution, each
+/// point once; `None` for any other loop.
+fn rim_of_arcs(
+    face: &Face,
+    around: &crate::primitives::r#loop::Loop,
+    model: &BRepModel,
+    cache: &EdgeSampleCache,
+) -> Option<Vec<Point3>> {
+    let turned = model
+        .surfaces
+        .get(face.surface_id)?
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::SurfaceOfRevolution>()?;
+    let axis = turned.axis_direction.normalize().ok()?;
+    let repeats = |(k, e)| around.edges[..k].contains(e);
+    if around.edges.len() < 2 || around.edges.iter().enumerate().any(repeats) {
+        return None;
+    }
+    let place = |p: Point3| {
+        let w = p - turned.axis_origin;
+        let up = w.dot(&axis);
+        (up, (w - axis * up).magnitude())
+    };
+    let mut rim: Vec<Point3> = Vec::new();
+    let mut level = None;
+    for (&e, &forward) in around.edges.iter().zip(&around.orientations) {
+        let samples = cache.get_or_compute(e, model);
+        let last = samples.len().checked_sub(1)?;
+        for k in 0..last {
+            let p = samples[if forward { k } else { last - k }];
+            let (up, out) = place(p);
+            let (up0, out0) = *level.get_or_insert((up, out));
+            let tol = 1e-4 * f64::max(out0, 1.0);
+            if (up - up0).abs() > tol || (out - out0).abs() > tol {
+                return None;
+            }
+            rim.push(p);
+        }
+    }
+    // Once round: arcs that ran back over themselves would not turn a whole
+    // turn.
+    let turned: f64 = (0..rim.len())
+        .map(|k| {
+            let flat = |p: Point3| {
+                let w = p - turned.axis_origin;
+                w - axis * w.dot(&axis)
+            };
+            let (a, b) = (flat(rim[k]), flat(rim[(k + 1) % rim.len()]));
+            axis.dot(&a.cross(&b)).atan2(a.dot(&b))
+        })
+        .sum();
+    ((turned.abs() - std::f64::consts::TAU).abs() < 1e-6).then_some(rim)
+}
+
 /// Tessellate a single `SurfaceOfRevolution` wedge face as a structured grid
 /// whose four boundary edges are sampled from the `EdgeSampleCache` (so shared
 /// seams are bit-exact with neighbours) and whose interior is a transfinite
@@ -8509,7 +8604,9 @@ fn tessellate_revolution_wedge(
     // triangle in (u,v) — positions stay the EXACT 3D cache samples so the
     // meridian/rim seams match the neighbouring wedges bit-for-bit (watertight);
     // only the 2D connectivity is computed in param space — and triangulate.
-    if loop_data.edges.len() == 3 {
+    // A rim of several arcs is the same ring as one circle.
+    let ring = rim_of_arcs(face, loop_data, model, cache);
+    if loop_data.edges.len() == 3 && ring.is_none() {
         let mut chains: Vec<Vec<Point3>> = Vec::with_capacity(3);
         for (k, &eid) in loop_data.edges.iter().enumerate() {
             let samples = cache.get_or_compute(eid, model);
@@ -8632,7 +8729,7 @@ fn tessellate_revolution_wedge(
     // as a fan: the rim ring (EXACT edge-cache samples → watertight with the base
     // disc) marched up through intermediate ON-SURFACE rings to a single
     // collapsed apex vertex.
-    if loop_data.edges.len() == 1 {
+    if loop_data.edges.len() == 1 || ring.is_some() {
         let surf = match model.surfaces.get(face.surface_id) {
             Some(s) => s,
             None => return false,
@@ -8657,19 +8754,21 @@ fn tessellate_revolution_wedge(
             let h = w.dot(&axis);
             (h, w - axis * h)
         };
-        let rim_eid = loop_data.edges[0];
-        let mut rim: Vec<Point3> = cache
-            .get_or_compute(rim_eid, model)
-            .iter()
-            .copied()
-            .collect();
-        if !loop_data.orientations.first().copied().unwrap_or(true) {
-            rim.reverse();
-        }
-        // Drop the duplicated closing sample of the closed circle.
-        if rim.len() >= 2 && (rim[0] - rim[rim.len() - 1]).magnitude() < 1e-6 {
-            rim.pop();
-        }
+        let rim = ring.unwrap_or_else(|| {
+            let mut rim: Vec<Point3> = cache
+                .get_or_compute(loop_data.edges[0], model)
+                .iter()
+                .copied()
+                .collect();
+            if !loop_data.orientations.first().copied().unwrap_or(true) {
+                rim.reverse();
+            }
+            // Drop the duplicated closing sample of the closed circle.
+            if rim.len() >= 2 && (rim[0] - rim[rim.len() - 1]).magnitude() < 1e-6 {
+                rim.pop();
+            }
+            rim
+        });
         let na = rim.len();
         if na < 3 {
             return false;
@@ -8721,6 +8820,11 @@ fn tessellate_revolution_wedge(
             // from the face's outward side, so the cap is the one lying to the
             // left of the rim's travel.
             [hi, lo] => {
+                // Its recorded interior point says; else its rim's travel.
+                let inside = model.cap_apex_hint.get(&face.id).and_then(|p| {
+                    let (u, _) = surf.closest_point(&p, Tolerance::default()).ok()?;
+                    ((u - u_rim).abs() > 1e-9).then_some(if u > u_rim { hi } else { lo })
+                });
                 let (Some(out), Ok(sp)) = (outward_at(rim[0]), surf.evaluate_full(u_rim, v_rim))
                 else {
                     return false;
@@ -8730,11 +8834,7 @@ fn tessellate_revolution_wedge(
                 if toward_hi.abs() <= 1e-12 * rim_r {
                     return false;
                 }
-                if toward_hi > 0.0 {
-                    hi
-                } else {
-                    lo
-                }
+                inside.unwrap_or(if toward_hi > 0.0 { hi } else { lo })
             }
             _ => return false,
         };
@@ -8768,18 +8868,33 @@ fn tessellate_revolution_wedge(
                     .collect(),
             );
         }
+        // The surface's normal on ring `k`: its parts along the axis and out
+        // of it, read once for the ring.
+        let leans: Vec<Option<(f64, f64)>> = (0..m)
+            .map(|k| {
+                let u = u_rim + (u_apex - u_rim) * (k as f64 / m as f64);
+                let n = surf.normal_at(u, v_lo).ok()?.normalize().ok()? * sign;
+                let (_, r) = split(surf.point_at(u, v_lo).ok()?);
+                Some((n.dot(&axis), n.dot(&r.normalize().ok()?)))
+            })
+            .collect();
+        let facing = |k: usize, p: Point3| -> Option<Vector3> {
+            let (up, out) = leans[k]?;
+            Some(axis * up + split(p).1.normalize().ok()? * out)
+        };
         // Outward side from the SURFACE at each point, times the face's
         // sense; the rim's winding times the sense turned a Backward dome
         // inside out, and one direction for the whole wall cannot serve a
         // wall that turns a quarter circle.
         let ids: Vec<Vec<u32>> = rings
             .iter()
-            .map(|ring| {
+            .enumerate()
+            .map(|(k, ring)| {
                 ring.iter()
                     .map(|&p| {
                         mesh.add_vertex(MeshVertex {
                             position: p,
-                            normal: outward_at(p).unwrap_or(axis),
+                            normal: facing(k, p).or_else(|| outward_at(p)).unwrap_or(axis),
                             uv: None,
                         })
                     })
@@ -8815,7 +8930,9 @@ fn tessellate_revolution_wedge(
                 (p0.y + p1.y + p2.y) / 3.0,
                 (p0.z + p1.z + p2.z) / 3.0,
             );
-            if let Some(out) = outward_at(centroid) {
+            // A strip's facets face as the ring they start from does.
+            let ring = ((t - first_tri) / (2 * na)).min(m - 1);
+            if let Some(out) = facing(ring, centroid).or_else(|| outward_at(centroid)) {
                 if (p1 - p0).cross(&(p2 - p0)).dot(&out) < 0.0 {
                     mesh.triangles[t] = [tri[0], tri[2], tri[1]];
                 }
@@ -13184,6 +13301,11 @@ pub(crate) struct FaceMembership<'a> {
     /// outside the face ([`membership_v_window`]): an O(1) reject before the
     /// loop tests. `None` where no such window holds.
     v_window: Option<[f64; 2]>,
+    /// The face as the general boolean reads it, its edges the exact curves
+    /// they are, where it is on a turned conic, a lemon or an apple: there a
+    /// loop may run through a pole or round one, which its polygon in `(u,
+    /// v)` does not close over. It answers instead of the polygons.
+    traced: Option<crate::operations::boolean_general::domain::Domain<'a>>,
 }
 
 /// The `v` range a face's loop polygons confine it to, padded for rounding:
@@ -13936,6 +14058,32 @@ impl LoopMembership {
 impl<'a> FaceMembership<'a> {
     pub(crate) fn new(face: &'a Face, model: &'a BRepModel) -> Self {
         let surface = model.surfaces.get(face.surface_id);
+        let traced = surface.and_then(|s| {
+            use crate::operations::boolean_general::{face_domain, recognise, AnalyticSurface};
+            s.as_any()
+                .downcast_ref::<crate::primitives::surface::SurfaceOfRevolution>()?;
+            let on = recognise::recognise(s).ok()?;
+            matches!(on, AnalyticSurface::Revolved { .. })
+                .then(|| face_domain::face_domain(model, face.id).ok())
+                .flatten()
+        });
+        if traced.is_some() {
+            return Self {
+                face,
+                model,
+                surface,
+                period_u: surface.and_then(|s| s.period_u()),
+                period_v: surface.and_then(|s| s.period_v()),
+                outer: LoopMembership::Fixed(true),
+                outer_complement: false,
+                holes: Vec::new(),
+                wrapping_flipped: std::sync::OnceLock::new(),
+                unwrapped: std::sync::OnceLock::new(),
+                chords: std::sync::OnceLock::new(),
+                v_window: None,
+                traced,
+            };
+        }
         let outer = LoopMembership::build(face.outer_loop, model, surface);
         let outer_complement =
             surface.is_some_and(|s| outer_loop_bounds_complement(face, model, s, &outer));
@@ -13959,6 +14107,7 @@ impl<'a> FaceMembership<'a> {
             unwrapped: std::sync::OnceLock::new(),
             chords: std::sync::OnceLock::new(),
             v_window,
+            traced: None,
         }
     }
 
@@ -14064,6 +14213,9 @@ impl<'a> FaceMembership<'a> {
                 .cloned()
                 .collect()
         };
+        if self.traced.is_some() {
+            return Vec::new();
+        }
         if let Some(all) = self.chords.get() {
             return all
                 .iter()
@@ -14293,6 +14445,12 @@ impl<'a> FaceMembership<'a> {
             if !(v >= lo && v <= hi) {
                 return false;
             }
+        }
+        if let Some(face) = &self.traced {
+            use crate::operations::boolean_general::domain::Where;
+            return surface
+                .point_at(u, v)
+                .is_ok_and(|p| !matches!(face.locate(p), Where::Outside));
         }
         if let Some(inside) = self.circle_trimmed_answer(surface, u, v) {
             return inside;

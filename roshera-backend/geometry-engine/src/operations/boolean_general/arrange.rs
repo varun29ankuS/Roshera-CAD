@@ -413,7 +413,7 @@ fn segments_area(p: &[Vector2]) -> f64 {
 
 /// `lp` without spikes: half-edges that run out along a piece and straight
 /// back (springrep's `without_spikes`, a boundary tangent to itself).
-fn without_spikes(lp: Vec<Half>) -> Vec<Half> {
+pub(crate) fn without_spikes(lp: Vec<Half>) -> Vec<Half> {
     let spike = |a: &Half, b: &Half| *b == a.reversed() && a.from != a.to;
     let mut out: Vec<Half> = Vec::with_capacity(lp.len());
     for h in lp {

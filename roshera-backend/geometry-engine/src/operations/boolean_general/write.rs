@@ -37,6 +37,7 @@ use super::planar::Part;
 use super::sew::{FaceSurface, Sewn, SewnEdge};
 use crate::math::Point3;
 use crate::operations::result_names::{boolean_face_ids, Offspring};
+use crate::operations::revolve::pole_to_pole;
 use crate::operations::{BooleanOp, OperationError, OperationResult};
 use crate::primitives::curve::{Circle, Curve, Ellipse, Line, ParameterRange};
 use crate::primitives::edge::{Edge, EdgeOrientation};
@@ -223,11 +224,14 @@ pub(crate) fn write_solid(
         }
         if loop_ids.is_empty() {
             // A whole closed surface: one empty outer loop, as the kernel
-            // writes a whole sphere.
-            if whole.is_none() {
-                return Err(bad("a face has no loop and is not a whole sphere"));
-            }
-            loop_ids.push(model.loops.add(Loop::new(0, LoopType::Outer)));
+            // writes a whole sphere, or the profile up and back, as revolve
+            // writes a whole wall from the axis to the axis.
+            let around = match whole {
+                Some(_) => Some(model.loops.add(Loop::new(0, LoopType::Outer))),
+                None => pole_to_pole::cut_open(model, surface),
+            };
+            loop_ids
+                .push(around.ok_or_else(|| bad("a face has no loop and is not a whole surface"))?);
         }
         let Some((&outer, inner)) = loop_ids.split_first() else {
             return Err(bad("a face has no loop"));

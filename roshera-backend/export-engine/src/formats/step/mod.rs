@@ -53,7 +53,7 @@ pub use writer::*;
 
 pub use diagnostics::ImportReport;
 
-use geometry_engine::primitives::boundary_mass_properties::record_sphere_interiors;
+use geometry_engine::primitives::boundary_mass_properties::record_closed_surface_interiors;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use std::path::Path;
 
@@ -233,12 +233,12 @@ pub fn import_step_text_uncertified(
     reverse_loops_walking_against_neighbours(&mut model, &mut caches, &mut report);
     lap("reverse loops against neighbours", t);
     let t = std::time::Instant::now();
-    // A trimmed sphere's loops do not say which part of the sphere the face
-    // is. A recorded point of the face does, and a file has none.
+    // The loops of a trimmed sphere, spheroid, lemon or apple do not say
+    // which part of it the face is. A recorded point of the face does, and a file has none.
     for (solid, _) in model.solids.iter() {
-        record_sphere_interiors(&model, solid);
+        record_closed_surface_interiors(&model, solid);
     }
-    lap("record a point in each trimmed sphere", t);
+    lap("record a point in each trimmed closed surface", t);
 
     // Place assembly instances from the product tree, then give every solid
     // and face its identity — PIDs keyed by this file's CONTENT and the STEP

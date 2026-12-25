@@ -17,6 +17,12 @@
 //!   rulings are the rays from it, in their order about the axis, so curves
 //!   through the apex leave it in the chart as they leave it on the surface.
 //!   A frustum's seam edge is a radial slit, as a cylinder's is.
+//! - **Spheroid, lemon, apple:** the sphere's chart, the surface first taken
+//!   onto the unit sphere along its meridians ([`onto_ball`]). A tip goes to a
+//!   pole, and the curves leaving it keep their order about it.
+//! - **Paraboloid, a hyperboloid's cup:** the projection along the axis, as a
+//!   cone's; the vertex is the origin.
+//! - **A hyperboloid's waist:** the annulus of a cylinder, by the height.
 //! - **Torus:** `(u, v) ↦ ρ(u′)·(cos v, sin v)`, `u′ = (u − u_cut) mod 2π` and
 //!   `ρ = ρ₀ + u′`: the torus less its meridian at `u_cut` becomes an
 //!   annulus, seamless round the tube, so a seam along a parallel is a radial
@@ -34,6 +40,9 @@
 //! the cyclic order of curves leaving a point, which the arrangement's turn
 //! rule reads, is the order on the surface.
 
+use super::meridian::Meridian;
+use super::param::to_local;
+use super::revolved;
 use super::surface::{unit, Frame};
 use crate::math::{Point3, Vector2, Vector3};
 
@@ -63,6 +72,19 @@ pub(crate) enum Chart {
         d: Vector3,
         e1: Vector3,
         e2: Vector3,
+        /// The closed surface that stands for the sphere, taken onto it
+        /// along its meridians; `None` for the sphere itself.
+        of: Option<(Frame, Meridian)>,
+        mirror: bool,
+    },
+    /// An open turned meridian by its angle about the axis and, from the
+    /// origin, its distance from the axis where it closes over a pole, or
+    /// `rho0` and its height over `z0` where it does not.
+    Open {
+        frame: Frame,
+        meridian: Meridian,
+        z0: f64,
+        rho0: f64,
         mirror: bool,
     },
     /// The projection along the axis of the cone whose apex and axis are
@@ -116,7 +138,68 @@ impl Chart {
             d,
             e1,
             e2,
+            of: None,
             mirror: false,
+        }
+    }
+
+    /// The chart of the closed `meridian` turned about `frame`: the unit
+    /// sphere's from direction `d`, the surface first taken onto it.
+    pub(crate) fn closed(frame: Frame, meridian: Meridian, d: Vector3) -> Chart {
+        Chart::sphere(frame.origin, 1.0, d).standing_for(frame, meridian)
+    }
+
+    /// The unit sphere's chart as that of the closed `meridian` turned about
+    /// `frame`: [`onto_ball`] keeps the way round, so that it is still
+    /// mirrored where it was.
+    pub(crate) fn standing_for(self, frame: Frame, meridian: Meridian) -> Chart {
+        match self {
+            Chart::Sphere {
+                c,
+                r,
+                d,
+                e1,
+                e2,
+                mirror,
+                ..
+            } => Chart::Sphere {
+                c,
+                r,
+                d,
+                e1,
+                e2,
+                of: Some((frame, meridian)),
+                mirror,
+            },
+            other => other,
+        }
+    }
+
+    /// The chart of the open `meridian` turned about `frame`, for a face
+    /// whose heights run from `z_lo` to `z_hi`.
+    pub(crate) fn open(frame: Frame, meridian: Meridian, z_lo: f64, z_hi: f64) -> Chart {
+        let rho0 = if meridian.poles().0.is_some() {
+            0.0
+        } else {
+            (z_hi - z_lo).abs() + std::f64::consts::TAU * meridian.widest(z_lo, z_hi)
+        };
+        Chart::Open {
+            frame,
+            meridian,
+            z0: z_lo,
+            rho0,
+            mirror: false,
+        }
+    }
+
+    /// The point a sphere's chart is projected from, which has no image.
+    pub(crate) fn pole(&self) -> Option<Point3> {
+        match *self {
+            Chart::Sphere { c, r, d, of, .. } => Some(match of {
+                Some((frame, meridian)) => off_ball(&frame, &meridian, d),
+                None => c + d * r,
+            }),
+            _ => None,
         }
     }
 
@@ -206,10 +289,14 @@ impl Chart {
                 d,
                 e1,
                 e2,
+                of,
                 mirror,
                 ..
             } => {
-                let w = unit(p - c).unwrap_or(-d);
+                let w = match of {
+                    Some((frame, meridian)) => onto_ball(&frame, &meridian, p),
+                    None => unit(p - c).unwrap_or(-d),
+                };
                 let den = 1.0 - w.dot(&d);
                 // The chart's own pole has no image: past every one there is.
                 // Divided by a rounded nought its image came out at the
@@ -226,6 +313,23 @@ impl Chart {
                 let w = p - frame.origin;
                 let y = w.dot(&frame.y);
                 Vector2::new(w.dot(&frame.x), if mirror { -y } else { y })
+            }
+            Chart::Open {
+                frame,
+                meridian,
+                z0,
+                rho0,
+                mirror,
+            } => {
+                let l = to_local(&frame, p);
+                let len = l.x.hypot(l.y);
+                let grow = if meridian.poles().0.is_some() {
+                    1.0
+                } else {
+                    (rho0 + l.z - z0) / len
+                };
+                let y = l.y * grow;
+                Vector2::new(l.x * grow, if mirror { -y } else { y })
             }
             // Read by `torus_angles` above.
             Chart::Torus { .. } => Vector2::new(0.0, 0.0),
@@ -259,12 +363,37 @@ impl Chart {
                 d,
                 e1,
                 e2,
+                of,
                 mirror,
             } => {
                 let y = if mirror { -q.y } else { q.y };
                 let s = q.x * q.x + y * y;
                 let w = (e1 * (2.0 * q.x) + e2 * (2.0 * y) + d * (s - 1.0)) * (1.0 / (s + 1.0));
-                c + w * r
+                match of {
+                    Some((frame, meridian)) => off_ball(&frame, &meridian, w),
+                    None => c + w * r,
+                }
+            }
+            Chart::Open {
+                frame,
+                meridian,
+                z0,
+                rho0,
+                mirror,
+            } => {
+                let y = if mirror { -q.y } else { q.y };
+                let rho = q.x.hypot(y);
+                let e = if rho > 0.0 {
+                    frame.x * (q.x / rho) + frame.y * (y / rho)
+                } else {
+                    frame.x
+                };
+                let v = if meridian.poles().0.is_some() {
+                    meridian.at_radius(rho)
+                } else {
+                    meridian.at_height(rho - rho0 + z0)
+                };
+                revolved::point(&frame, &meridian, e, v)
             }
             Chart::Cone { frame, tan, mirror } => {
                 let y = if mirror { -q.y } else { q.y };
@@ -317,6 +446,7 @@ impl Chart {
                 d,
                 e1,
                 e2,
+                of,
                 mirror,
             } => Chart::Sphere {
                 c,
@@ -324,6 +454,20 @@ impl Chart {
                 d,
                 e1,
                 e2,
+                of,
+                mirror: !mirror,
+            },
+            Chart::Open {
+                frame,
+                meridian,
+                z0,
+                rho0,
+                mirror,
+            } => Chart::Open {
+                frame,
+                meridian,
+                z0,
+                rho0,
                 mirror: !mirror,
             },
             Chart::Cone { frame, tan, mirror } => Chart::Cone {
@@ -371,4 +515,42 @@ impl Chart {
             self
         }
     }
+}
+
+/// How far the latitude on the sphere runs for each step along the closed
+/// `meridian`: its ends go to the poles.
+pub(crate) fn latitude(meridian: &Meridian) -> f64 {
+    meridian
+        .poles()
+        .1
+        .map_or(1.0, |top| std::f64::consts::FRAC_PI_2 / top)
+}
+
+/// The unit vector a point of the closed `meridian` turned about `frame` is
+/// taken to: its own angle about the axis, and the latitude as far from the
+/// equator as it is along its meridian. A spheroid is stretched onto it.
+pub(crate) fn onto_ball(frame: &Frame, meridian: &Meridian, p: Point3) -> Vector3 {
+    let l = to_local(frame, p);
+    let (x, y, z) = match *meridian {
+        Meridian::Ellipse { a, b } => (l.x / a, l.y / a, l.z / b),
+        _ => {
+            let rho = l.x.hypot(l.y);
+            let (s, c) = (meridian.nearest(rho, l.z) * latitude(meridian)).sin_cos();
+            let c = if rho > 0.0 { c / rho } else { 0.0 };
+            (l.x * c, l.y * c, s)
+        }
+    };
+    unit(frame.x * x + frame.y * y + frame.z * z).unwrap_or(frame.z)
+}
+
+/// The point [`onto_ball`] takes to the unit vector `w`.
+pub(crate) fn off_ball(frame: &Frame, meridian: &Meridian, w: Vector3) -> Point3 {
+    let (x, y, z) = (w.dot(&frame.x), w.dot(&frame.y), w.dot(&frame.z));
+    let c = x.hypot(y);
+    let e = if c > 0.0 {
+        frame.x * (x / c) + frame.y * (y / c)
+    } else {
+        frame.x
+    };
+    revolved::point(frame, meridian, e, z.atan2(c) / latitude(meridian))
 }

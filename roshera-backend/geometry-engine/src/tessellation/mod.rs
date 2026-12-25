@@ -7,10 +7,12 @@ pub(crate) mod contact_chords;
 pub mod curve;
 pub(crate) mod curved_cdt;
 pub mod edge_cache;
+mod even_facets;
 pub mod mesh;
 pub(crate) mod sphere_trim;
 pub mod surface;
 pub(crate) mod trim_index;
+mod turned_trim;
 
 #[cfg(test)]
 mod planar_collinear_run_tests;

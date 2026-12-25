@@ -39,6 +39,7 @@ mod boolean_general_thin_faces;
 mod boolean_general_torus;
 mod boolean_general_torus_write;
 mod boolean_general_touching_faces;
+mod boolean_general_turned_conics;
 mod boolean_general_untouched_faces;
 mod boolean_intersection_adversarial;
 mod boolean_merges_coplanar_faces;

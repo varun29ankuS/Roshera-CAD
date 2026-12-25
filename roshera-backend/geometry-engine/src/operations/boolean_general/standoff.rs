@@ -55,6 +55,7 @@
 // Reason: nets and grids are indexed within the sizes they are built with.
 #![allow(clippy::indexing_slicing)]
 
+use super::meridian::Meridian;
 use super::surface::{AnalyticSurface, Frame};
 use super::whole::Box3;
 use crate::math::enclosure::Interval;
@@ -946,6 +947,33 @@ fn ways(net: &Net, on: &AnalyticSurface, margin: f64) -> Option<Vec<Way>> {
                 out.push(way(false, vec![ring.plus(one.neg(), &tube(near)?)]));
             }
         }
+        // A spheroid `1 + m/r` times as large, `r` its lesser half axis, has
+        // every tangent plane farther out by `m` or more, and one `1 − m/r`
+        // times as large farther in: past them is farther than `m`.
+        AnalyticSurface::Revolved {
+            meridian: Meridian::Ellipse { a, b },
+            ..
+        } => {
+            let (a2, b2) = (square(exact(a)?), square(exact(b)?));
+            let r = a.min(b);
+            let of = g.across.scaled(b2).plus(a2, &g.along.square()?);
+            let by = |scale: Interval| square(scale).mul(&a2.mul(&b2)).mul(&g.zz);
+            // Over and under the quotient's rounding.
+            let share = worked_out(margin / r, 1.0 + margin / r)?;
+            out.push(way(
+                true,
+                vec![of.plus(by(one.add(&share)).neg(), &g.weight2)],
+            ));
+            let near = one.sub(&share);
+            if near.lo() > 0.0 {
+                out.push(way(
+                    false,
+                    vec![g.weight2.scaled(by(near)).plus(one.neg(), &of)],
+                ));
+            }
+        }
+        // No proof is worked out for the others: only their boxes tell.
+        AnalyticSurface::Revolved { .. } => {}
     }
     Some(out)
 }

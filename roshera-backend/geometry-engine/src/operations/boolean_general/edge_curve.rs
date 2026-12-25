@@ -25,6 +25,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::error::CsiError;
+use super::meridian::Meridian;
 use super::numeric::bisect;
 use super::surface::AnalyticSurface;
 use super::swept::SweptBranch;
@@ -719,5 +720,22 @@ pub(crate) fn implicit_along(s: &AnalyticSurface, piece: &Piece) -> Vec<f64> {
             );
             padd(&sq(&r2), &pscale(&pmul(&rho2, &w2), -4.0 * major * major))
         }
+        AnalyticSurface::Revolved { frame, meridian } => match (meridian.squared(), meridian) {
+            (Some(q), _) => {
+                let by_height = padd(&pscale(&pmul(&lz, w), q.c1), &pscale(&sq(&lz), q.c2));
+                padd(&rho2, &pscale(&padd(&pscale(&w2, q.c0), &by_height), -1.0))
+            }
+            // The torus's own quartic, of which this is one sheet.
+            (None, Meridian::Spindle { major, minor }) => implicit_along(
+                &AnalyticSurface::Torus {
+                    frame,
+                    major: major.abs(),
+                    minor,
+                },
+                piece,
+            ),
+            // Every other meridian is a quadric's.
+            (None, _) => rho2,
+        },
     }
 }

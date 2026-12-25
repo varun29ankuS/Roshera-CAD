@@ -114,7 +114,7 @@
 mod free;
 mod sphere_interior;
 
-pub use sphere_interior::record_sphere_interiors;
+pub use sphere_interior::record_closed_surface_interiors;
 
 use rayon::prelude::*;
 use std::collections::HashMap;

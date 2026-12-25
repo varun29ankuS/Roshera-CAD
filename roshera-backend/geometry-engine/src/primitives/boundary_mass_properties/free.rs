@@ -929,6 +929,13 @@ fn follow_loops(
     let mut tracks: Vec<Track> = Vec::with_capacity(prep.segments.len());
     let mut leaps = Vec::new();
     let mut ends: Vec<Option<([f64; 2], [f64; 2], Point3)>> = vec![None; prep.loops];
+    // A loop that is one seam run up and back between two points holds the
+    // whole surface: it comes back a turn on.
+    let between = sheet.closed[0] && sheet.collapsed == [true; 2];
+    let slits: Vec<bool> = (0..prep.loops)
+        .map(|l| between && up_and_back(prep, l))
+        .collect();
+    let mut run = vec![false; prep.loops];
     // From one end to the next start, the edges standing at one point.
     let meet = |from: [f64; 2], to: [f64; 2], c: Point3, l: usize, leaps: &mut Vec<_>| {
         if from != to {
@@ -949,13 +956,22 @@ fn follow_loops(
             Some((_, end, at)) => {
                 let mut start = track.first();
                 sheet.lift(&mut start, *end);
+                if slits[seg.loop_index] && matches!(seg.curve, Along::Edge(_)) {
+                    if run[seg.loop_index] {
+                        start[0] += sheet.span(0);
+                    }
+                    run[seg.loop_index] = true;
+                }
                 let was = track.first();
                 track.shift([start[0] - was[0], start[1] - was[1]]);
                 meet(*end, track.first(), *at, seg.loop_index, &mut leaps);
                 *end = track.last();
                 *at = seg.samples[PRE_SAMPLES];
             }
-            none => *none = Some((track.first(), track.last(), seg.samples[PRE_SAMPLES])),
+            none => {
+                run[seg.loop_index] = matches!(seg.curve, Along::Edge(_));
+                *none = Some((track.first(), track.last(), seg.samples[PRE_SAMPLES]));
+            }
         }
         leaps.extend(track.leaps.iter().map(|&l| (seg.loop_index, l)));
         tracks.push(track);
@@ -966,13 +982,96 @@ fn follow_loops(
             continue;
         };
         let mut back = start;
-        sheet.lift(&mut back, end);
+        if !slits[l] {
+            sheet.lift(&mut back, end);
+        }
         meet(end, back, at, l, &mut leaps);
         for k in 0..2 {
             round[l][k] = back[k] - start[k];
         }
     }
     Ok((tracks, leaps, round))
+}
+
+/// Turns the leaps along a point of the surface the way a loop with the face
+/// on side `keeps` runs there (+1 its left, −1 its right), and says how far
+/// each loop then is from where it began.
+///
+/// Coming up to the point where `v` ends with the face on its left, a loop
+/// goes on along that end toward falling `u`, by all the turn there is to
+/// where it leaves; where `v` begins, toward rising `u`. A whole turn moves
+/// nothing over the surface, so the tracks after the leap stay as they are.
+fn turn_leaps(sheet: &Sheet, leaps: &mut [(usize, Leap)], round: &mut [[f64; 2]], keeps: f64) {
+    let turn = sheet.span(0);
+    for (l, leap) in leaps {
+        if !along_a_point(sheet, leap) {
+            continue;
+        }
+        let way = if sheet.side(leap.to[1]) == Some(1) {
+            -keeps
+        } else {
+            keeps
+        };
+        let by = leap.to[0] - leap.from[0];
+        let more = way * (way * by).rem_euclid(turn) - by;
+        leap.to[0] += more;
+        round[*l][0] += more;
+    }
+}
+
+/// Whether `leap` runs along a side of the surface that is one point, by more
+/// than rounding and less than a turn.
+fn along_a_point(sheet: &Sheet, leap: &Leap) -> bool {
+    let turn = sheet.span(0);
+    let by = (leap.to[0] - leap.from[0]).abs().rem_euclid(turn);
+    let side = sheet.side(leap.to[1]);
+    side.is_some() && side == sheet.side(leap.from[1]) && by.min(turn - by) > 1e-9 * turn
+}
+
+/// Whether the loops, run with the face on side `keeps`, have the point at
+/// `at` in it: what they cross first going up from it says, and where they
+/// cross nothing, going down.
+fn loops_hold(
+    sheet: &Sheet,
+    tracks: &[Track],
+    leaps: &[(usize, Leap)],
+    at: [f64; 2],
+    keeps: f64,
+) -> bool {
+    let turn = sheet.span(0);
+    let marks = tracks
+        .iter()
+        .flat_map(|t| t.marks.windows(2).map(|w| (w[0], w[1])));
+    let (mut above, mut below) = ((f64::INFINITY, 0.0), (f64::INFINITY, 0.0));
+    for (a, b) in marks.chain(leaps.iter().map(|(_, l)| (l.from, l.to))) {
+        let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+        let mut u = at[0] + ((lo - at[0]) / turn).ceil() * turn;
+        while u < hi {
+            let v = a[1] + (b[1] - a[1]) * (u - a[0]) / (b[0] - a[0]);
+            let nearest = if v >= at[1] { &mut above } else { &mut below };
+            if (v - at[1]).abs() < nearest.0 {
+                *nearest = ((v - at[1]).abs(), (b[0] - a[0]) * keeps);
+            }
+            u += turn;
+        }
+    }
+    if above.0.is_finite() {
+        above.1 < 0.0
+    } else {
+        below.1 > 0.0
+    }
+}
+
+/// Whether loop `l` is one edge, up and back.
+fn up_and_back(prep: &FacePrep, l: usize) -> bool {
+    let mut edges = prep
+        .segments
+        .iter()
+        .filter(|s| s.loop_index == l && matches!(s.curve, Along::Edge(_)));
+    let (Some(up), Some(down), None) = (edges.next(), edges.next(), edges.next()) else {
+        return false;
+    };
+    up.edge_id == down.edge_id && (up.s0, up.s1) == (down.s1, down.s0)
 }
 
 /// The face's integrals about `p0`, as [`FacePrep::integrate`].
@@ -997,6 +1096,11 @@ pub(super) fn integrate(
     if sheet.longer_up() {
         sheet.swap()?;
     }
+    // A loop along the seam alone shows no winding: the way the surface is
+    // closed says which way it is read.
+    if sheet.closed[1] && !sheet.closed[0] && (0..prep.loops).any(|l| up_and_back(prep, l)) {
+        sheet.swap()?;
+    }
 
     // ── The loops over the surface, and which way they wind.
     let mut followed = follow_loops(prep, &sheet, allowed)?;
@@ -1013,7 +1117,25 @@ pub(super) fn integrate(
             return Err(unusable("loops wind both ways round the surface"));
         }
     }
-    let (tracks, leaps, round) = followed;
+    let (tracks, mut leaps, mut round) = followed;
+    // A loop through a point of the surface may leave it either way round:
+    // the way that has the face's recorded point in the face is its own.
+    let mut keeps = None;
+    if let (true, Some(inside)) = (
+        sheet.closed[0] && leaps.iter().any(|(_, l)| along_a_point(&sheet, l)),
+        prep.interior_hint,
+    ) {
+        let at = sheet.foot_near(&inside, None, allowed)?.at;
+        let turned = |side: f64| {
+            let (mut leaps, mut round) = (leaps.clone(), round.clone());
+            turn_leaps(&sheet, &mut leaps, &mut round, side);
+            loops_hold(&sheet, &tracks, &leaps, at, side).then_some((leaps, round, side))
+        };
+        if let (Some(one), None) | (None, Some(one)) = (turned(1.0), turned(-1.0)) {
+            (leaps, round) = (one.0, one.1);
+            keeps = Some(one.2);
+        }
+    }
     let mut deviation = tracks.iter().fold(0.0_f64, |m, t| m.max(t.off));
     let sigma = prep.facing() * if sheet.swapped { -1.0 } else { 1.0 };
     let turn = sheet.span(0);
@@ -1049,9 +1171,18 @@ pub(super) fn integrate(
             low
         }
         // The face holds the one collapsed side there is, or the one its own
-        // border comes to.
-        &[l] if winding[l].abs() == 1 => match if touched[0] != touched[1] {
+        // border comes to, or of two the one its recorded point is towards.
+        &[l] if winding[l].abs() == 1 => match if let Some(side) = keeps {
+            let up = side * winding[l] as f64 > 0.0;
+            [!up, up]
+        } else if touched[0] != touched[1] {
             touched
+        } else if sheet.collapsed == [true; 2] {
+            let inside = prep
+                .interior_hint
+                .ok_or_else(|| unusable("one loop round a surface with two ends"))?;
+            let up = sheet.foot_near(&inside, None, allowed)?.at[1] > mean(l);
+            [!up, up]
         } else {
             sheet.collapsed
         } {

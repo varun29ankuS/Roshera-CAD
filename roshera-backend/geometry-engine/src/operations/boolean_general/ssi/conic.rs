@@ -203,7 +203,7 @@ const MAX_PIECES: usize = 64;
 /// each takes the parameter in which it starts and ends at unit speed. `None`
 /// where a middle weight is not positive, or the arc is shorter than the
 /// tolerance.
-fn conic_arc(
+pub(super) fn conic_arc(
     apex: Point3,
     hom: &dyn Fn(f64, f64, f64) -> (Vector3, f64),
     (t0, t1): (f64, f64),

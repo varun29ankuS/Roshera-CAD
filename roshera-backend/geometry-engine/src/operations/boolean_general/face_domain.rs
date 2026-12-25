@@ -57,9 +57,12 @@ use super::pcurve::{follow, project_on, TrimCurve};
 use super::recognise::{opposed, recognise};
 use super::surface::AnalyticSurface;
 use super::tol;
-use crate::math::{Tolerance, Vector2};
+use crate::math::{Point3, Tolerance, Vector2};
 use crate::primitives::face::{Face, FaceId};
 use crate::primitives::topology_builder::BRepModel;
+
+mod poles;
+use poles::{opened, parted_at_poles, poles_past};
 
 type Result<T> = std::result::Result<T, DomainError>;
 
@@ -114,18 +117,15 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
         if lp.edges.is_empty() {
             continue;
         }
-        let raw = read_loop(model, lp)?;
-        lifted.push(lift_loop(&s, raw, index, &mut joints)?);
+        let raw = parted_at_poles(&s, read_loop(model, lp)?);
+        lifted.push(opened(&s, lift_loop(&s, raw, index, &mut joints)?));
     }
-    let closed = matches!(
-        s,
-        AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
-    );
+    let closed = s.is_closed();
     let seamed = lifted
         .iter()
         .any(|l| l.has_seam && matches!(l.closure, Closure::Ordinary(_)));
     let default = if closed && !seamed && !lifted.is_empty() && !face.orientation.is_forward() {
-        settled_side(model, face_id, face, &s, reversed, &lifted)?
+        settled_side(model, (face_id, face), ks, &s, reversed, &lifted)?
     } else if reversed {
         -1.0
     } else {
@@ -141,28 +141,36 @@ pub(crate) fn face_domain(model: &BRepModel, face_id: FaceId) -> Result<Domain<'
 /// Which way round `lifted`, the seamless loops of a sphere's or torus's face
 /// that looks against its surface's normal, keep the face on their left in
 /// the parameter plane: +1 as they run, −1 against. The way that takes in the
-/// face's recorded interior point; else the way that runs an edge against a
+/// face's recorded interior point; else the way that leaves out a pole its
+/// kernel surface does not reach; else the way that runs an edge against a
 /// neighbour whose own side is certain.
 fn settled_side(
     model: &BRepModel,
-    face_id: FaceId,
-    face: &Face,
+    (face_id, face): (FaceId, &Face),
+    ks: &dyn crate::primitives::surface::Surface,
     s: &AnalyticSurface,
     reversed: bool,
     lifted: &[Lifted<'_>],
 ) -> Result<f64> {
+    let holds = |side: f64, p| {
+        close(s, side, lifted.to_vec()).is_ok_and(|(loops, _)| {
+            matches!(
+                Domain::new(*s, reversed, loops).locate(p),
+                super::domain::Where::Inside(_)
+            )
+        })
+    };
     if let Some(p) = model.cap_apex_hint.get(&face_id).map(|h| *h.value()) {
-        let holds = |side: f64| {
-            close(s, side, lifted.to_vec()).is_ok_and(|(loops, _)| {
-                matches!(
-                    Domain::new(*s, reversed, loops).locate(p),
-                    super::domain::Where::Inside(_)
-                )
-            })
-        };
-        match (holds(1.0), holds(-1.0)) {
+        match (holds(1.0, p), holds(-1.0, p)) {
             (true, false) => return Ok(1.0),
             (false, true) => return Ok(-1.0),
+            _ => {}
+        }
+    }
+    for p in poles_past(s, ks) {
+        match (holds(1.0, p), holds(-1.0, p)) {
+            (true, false) => return Ok(-1.0),
+            (false, true) => return Ok(1.0),
             _ => {}
         }
     }
@@ -216,12 +224,7 @@ fn settled_side(
 /// says) drawn the same way by either rule.
 fn certain_run(model: &BRepModel, gid: FaceId, g: &Face, eid: u32, stored: bool) -> Option<bool> {
     let ks = model.surfaces.get(g.surface_id)?;
-    let open = recognise(ks).is_ok_and(|s| {
-        !matches!(
-            s,
-            AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
-        )
-    });
+    let open = recognise(ks).is_ok_and(|s| !s.is_closed());
     if open {
         let d = face_domain(model, gid).ok()?;
         let t = d
@@ -265,6 +268,7 @@ fn against_kernel(
 }
 
 /// One coedge of a loop before lifting: a directed piece of an edge's curve.
+#[derive(Clone)]
 struct Raw<'m> {
     curve: TrimCurve<'m>,
     t0: f64,
@@ -664,10 +668,7 @@ fn close<'m>(
         .iter()
         .find(|l| l.has_seam && matches!(l.closure, Closure::Ordinary(_)))
         .map(|l| area_of(l).signum());
-    let open = !matches!(
-        s,
-        AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. }
-    );
+    let open = !s.is_closed();
     let lifted = if open && !winding && seamed.is_none() {
         holes_against_outline(s, lifted)
     } else {
@@ -737,7 +738,7 @@ fn close<'m>(
 fn whole_surface<'m>(s: &AnalyticSurface) -> Result<Vec<Trim<'m>>> {
     let v = |x: f64, y: f64| Vector2::new(x, y);
     match s {
-        AnalyticSurface::Sphere { .. } => {
+        AnalyticSurface::Sphere { .. } | AnalyticSurface::Revolved { .. } if s.is_closed() => {
             let (lo, hi) = s.v_range();
             Ok(vec![
                 pole_trim(s, v(0.0, lo), v(TAU, lo)),
@@ -856,7 +857,7 @@ fn bands<'m>(s: &AnalyticSurface, winders: &[Lifted<'m>], side: f64) -> Result<V
     let mut k = 0;
     if !cyclic && rows.first().is_some_and(|r| !r.1) {
         // The face runs from the first loop down to the pole below it.
-        let Some(&low) = s.pole_vs().first().filter(|_| a == 0) else {
+        let Some(low) = s.pole_vs().0.filter(|_| a == 0) else {
             return Err(DomainError::Windings(
                 "the face runs off the surface's lower end",
             ));
@@ -876,7 +877,7 @@ fn bands<'m>(s: &AnalyticSurface, winders: &[Lifted<'m>], side: f64) -> Result<V
                     "an odd number of loops round a torus",
                 ));
             }
-            let Some(&high) = s.pole_vs().last().filter(|&&v| a == 0 && v > 0.0) else {
+            let Some(high) = s.pole_vs().1.filter(|_| a == 0) else {
                 return Err(DomainError::Windings(
                     "the face runs off the surface's upper end",
                 ));

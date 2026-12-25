@@ -45,8 +45,8 @@ fn key(p: &Point3) -> Key {
 /// ones. A segment the loops walk both ways (a seam) bounds nothing and is
 /// left out.
 pub(crate) struct Rims {
-    points: Vec<Point3>,
-    segments: Vec<[usize; 2]>,
+    pub(super) points: Vec<Point3>,
+    pub(super) segments: Vec<[usize; 2]>,
 }
 
 /// `face`'s [`Rims`]; `None` where an edge or a loop is missing, or no
@@ -204,7 +204,7 @@ impl Projection {
 
 /// Whether `q` lies inside the closed outline `segments` of `pts`, by the
 /// parity of a ray's crossings.
-fn encloses(pts: &[(f64, f64)], segments: &[[usize; 2]], q: (f64, f64)) -> bool {
+pub(super) fn encloses(pts: &[(f64, f64)], segments: &[[usize; 2]], q: (f64, f64)) -> bool {
     let mut inside = false;
     for &[a, b] in segments {
         let (p, r) = (pts[a], pts[b]);
@@ -229,7 +229,7 @@ fn spread(n: usize) -> impl Iterator<Item = Vector3> {
 /// Directions a chart may be projected from: spread over the sphere, and
 /// close beside the outline on either side of it, where a hole too small for
 /// the first is found.
-fn poles(dirs: &[Vector3], segments: &[[usize; 2]]) -> Vec<(f64, Vector3)> {
+pub(super) fn poles(dirs: &[Vector3], segments: &[[usize; 2]]) -> Vec<(f64, Vector3)> {
     let mut out: Vec<Vector3> = spread(POLES).collect();
     let step = segments.len().div_ceil(POLES);
     for &[a, b] in segments.iter().step_by(step) {

@@ -8,7 +8,9 @@
 //! have closed forms; so do a cylinder's or a cone's rulings crossing a
 //! sphere, a cylinder or a cone, and a cylinder's generators along a torus's
 //! axis ([`ruled`]), and a cone meeting a sphere or another cone at its apex
-//! alone ([`apex`]). Every other pair is marched ([`march`]): no pair of the
+//! alone ([`apex`]), and a turned conic or spindle meeting what it does in
+//! closed form ([`quadric`]; its other pairs are refused). Every other pair
+//! is marched ([`march`]): no pair of the
 //! five kinds goes unanswered, only refused, typed, where the marcher runs
 //! past a work bound or the surfaces meet at a singular point.
 //!
@@ -24,6 +26,7 @@
 
 use super::curve::IntersectionCurve;
 use super::error::GeneralSsiError;
+use super::meridian::Meridian as Turned;
 use super::recognise::recognise;
 use super::surface::{AnalyticSurface, Frame};
 use super::swept::SweptBranch;
@@ -132,6 +135,7 @@ pub fn intersect_surfaces(
 mod apex;
 mod conic;
 mod march;
+mod quadric;
 mod ruled;
 pub(crate) mod sweep;
 mod tori;
@@ -287,6 +291,11 @@ pub fn same_domain(a: &AnalyticSurface, b: &AnalyticSurface) -> bool {
                 && fa.z.dot(&fb.z) > 0.0
                 && (p - q).abs() <= tol::ANGULAR
         }
+        (
+            AnalyticSurface::Revolved { meridian: p, .. },
+            AnalyticSurface::Revolved { meridian: q, .. },
+        ) => super::revolved::offset((fa, p), (fb, q), tol::MODEL_SIZE)
+            .is_some_and(|off| off <= tol::LINEAR),
         _ => false,
     }
 }
@@ -554,7 +563,14 @@ fn meridian(s: &AnalyticSurface, axis: Axis) -> Option<Meridian> {
             c: [major, z_of(frame.origin)],
             r: minor,
         }),
-        AnalyticSurface::Plane { .. } => None,
+        AnalyticSurface::Revolved {
+            frame,
+            meridian: Turned::Spindle { major, minor },
+        } => Some(Meridian::Circle {
+            c: [major, z_of(frame.origin)],
+            r: minor,
+        }),
+        AnalyticSurface::Plane { .. } | AnalyticSurface::Revolved { .. } => None,
     }
 }
 
@@ -938,6 +954,9 @@ pub fn intersect(
 ) -> Result<SurfaceIntersection> {
     if same_domain(a, b) {
         return Ok(SurfaceIntersection::Coincident);
+    }
+    if let Some(r) = quadric::intersect(a, b, region) {
+        return publish(r?);
     }
     let raw = match closed_form(a, b, region) {
         Some(r) => r?,

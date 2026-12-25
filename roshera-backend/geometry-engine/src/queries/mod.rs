@@ -24,6 +24,7 @@ pub mod raytrace;
 pub mod region;
 pub mod relational;
 pub mod select;
+mod spindle_tip;
 pub mod trim;
 
 pub use distance::{

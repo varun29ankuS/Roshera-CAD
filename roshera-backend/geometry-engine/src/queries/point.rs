@@ -1016,6 +1016,12 @@ fn pseudonormal_or_cusp(
                     weights += nc.magnitude();
                     continue;
                 }
+                // Nor at a lemon's or an apple's tip.
+                if let Some((nt, filled)) = super::spindle_tip::corner_normal(model, fid, vid) {
+                    n = n + nt;
+                    weights += filled;
+                    continue;
+                }
                 let Some(nf) = outward(fid) else {
                     continue;
                 };

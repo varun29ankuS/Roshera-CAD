@@ -1,4 +1,6 @@
-//! The five analytic surfaces the general boolean intersects, each read once
+//! The analytic surfaces the general boolean intersects: the plane, the
+//! cylinder, the cone, the sphere, the torus, and the quadrics and spindle
+//! tori a [`Meridian`] turns into ([`super::revolved`]). Each is read once
 //! out of the kernel's own surface types into a frame and its sizes, with
 //! closed-form distance, foot point and normal.
 //!
@@ -9,6 +11,8 @@
 //! rays from the apex along `+axis` at the half angle.
 
 use super::error::GeneralSsiError;
+use super::meridian::Meridian;
+use super::revolved;
 use crate::math::{Point3, Vector3};
 use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 
@@ -58,7 +62,8 @@ impl Frame {
     }
 }
 
-/// A plane, cylinder, cone, sphere or torus, unbounded.
+/// A plane, cylinder, cone, sphere or torus, or a turned conic or spindle,
+/// unbounded.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnalyticSurface {
     /// The plane through `frame.origin` square to `frame.z`.
@@ -98,6 +103,15 @@ pub enum AnalyticSurface {
         major: f64,
         /// Radius of the tube, positive.
         minor: f64,
+    },
+    /// The meridian turned about the axis through `frame.origin` along
+    /// `frame.z`: a spheroid, a paraboloid or a hyperboloid, or a lemon or an
+    /// apple.
+    Revolved {
+        /// Centre (a paraboloid's vertex) and axis.
+        frame: Frame,
+        /// What is turned.
+        meridian: Meridian,
     },
 }
 
@@ -172,6 +186,38 @@ impl AnalyticSurface {
         })
     }
 
+    /// The meridian turned about the line through `origin` along `axis`.
+    pub fn revolved(
+        origin: Point3,
+        axis: Vector3,
+        meridian: Meridian,
+    ) -> Result<Self, GeneralSsiError> {
+        let frame = Frame::from_axis(finite(origin, "centre")?, axis)
+            .ok_or(GeneralSsiError::DegenerateSurface("axis of revolution"))?;
+        let sound = match meridian {
+            Meridian::Ellipse { a, b } | Meridian::Cup { a, b } | Meridian::Waist { a, b } => {
+                positive(a, "half axis")?;
+                positive(b, "half axis")?;
+                true
+            }
+            Meridian::Parabola { k } => positive(k, "paraboloid's rise").is_ok(),
+            Meridian::Spindle { major, minor } => minor.is_finite() && major.abs() < minor,
+        };
+        if !sound {
+            return Err(GeneralSsiError::DegenerateSurface("meridian"));
+        }
+        Ok(AnalyticSurface::Revolved { frame, meridian })
+    }
+
+    /// Whether the surface closes on itself: its whole bounds a solid.
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. } => true,
+            AnalyticSurface::Revolved { meridian, .. } => meridian.closed(),
+            _ => false,
+        }
+    }
+
     /// The analytic surface a kernel surface is, read through its concrete
     /// type. Any other surface is refused.
     pub fn from_surface(s: &dyn Surface) -> Result<Self, GeneralSsiError> {
@@ -227,7 +273,8 @@ impl AnalyticSurface {
             | AnalyticSurface::Cylinder { frame, .. }
             | AnalyticSurface::Cone { frame, .. }
             | AnalyticSurface::Sphere { frame, .. }
-            | AnalyticSurface::Torus { frame, .. } => frame,
+            | AnalyticSurface::Torus { frame, .. }
+            | AnalyticSurface::Revolved { frame, .. } => frame,
         }
     }
 
@@ -239,6 +286,7 @@ impl AnalyticSurface {
             AnalyticSurface::Cone { .. } => "cone",
             AnalyticSurface::Sphere { .. } => "sphere",
             AnalyticSurface::Torus { .. } => "torus",
+            AnalyticSurface::Revolved { meridian, .. } => revolved::kind(meridian),
         }
     }
 
@@ -274,6 +322,9 @@ impl AnalyticSurface {
                 let z = w.dot(&frame.z);
                 let rho = (w - frame.z * z).magnitude();
                 ((rho - major).hypot(z) - minor).abs()
+            }
+            AnalyticSurface::Revolved { frame, meridian } => {
+                revolved::signed_distance(&frame, &meridian, p).abs()
             }
         }
     }
@@ -315,11 +366,12 @@ impl AnalyticSurface {
                 let spine = frame.origin + e * major;
                 spine + unit(p - spine).unwrap_or(frame.z) * minor
             }
+            AnalyticSurface::Revolved { frame, meridian } => revolved::foot(&frame, &meridian, p),
         }
     }
 
     /// The unit normal at the surface's point nearest `p`; `None` at a cone's
-    /// apex or a torus's pinch, where the surface has no one normal.
+    /// apex, a spindle's tip or a torus's pinch, where the surface has no one normal.
     pub fn normal_near(&self, p: Point3) -> Option<Vector3> {
         match *self {
             AnalyticSurface::Plane { frame } => Some(frame.z),
@@ -343,6 +395,9 @@ impl AnalyticSurface {
                 let z = w.dot(&frame.z);
                 let e = unit(w - frame.z * z).unwrap_or(frame.x);
                 unit(p - (frame.origin + e * major))
+            }
+            AnalyticSurface::Revolved { frame, meridian } => {
+                revolved::normal_near(&frame, &meridian, p)
             }
         }
     }

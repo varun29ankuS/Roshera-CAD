@@ -22,6 +22,32 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use uuid::Uuid;
 
+/// The arc `profile` as the exact rational B-spline it is, where the circle
+/// it is part of crosses the axis it is turned about. An arc is written as its
+/// whole circle, which its edges bound; turned about a line that cuts it, the
+/// whole circle makes a lemon and an apple through each other, and nothing in
+/// the file says which of the two the arc made. `None` for every other
+/// profile, whose untrimmed curve turns into one surface.
+fn arc_beside_axis(
+    profile: &crate::formats::ros_snapshot::CurveData,
+    axis_origin: &[f64; 3],
+    axis_direction: &[f64; 3],
+) -> Option<crate::formats::ros_snapshot::CurveData> {
+    use crate::formats::ros_snapshot::{build_curve_from_data, extract_curve_data, CurveData};
+    use geometry_engine::math::Vector3;
+    let CurveData::Arc { center, radius, .. } = profile else {
+        return None;
+    };
+    let from = |a: &[f64; 3]| Vector3::new(a[0], a[1], a[2]);
+    let axis = from(axis_direction).normalize().ok()?;
+    let to = from(center) - from(axis_origin);
+    if (to - axis * to.dot(&axis)).magnitude() >= *radius {
+        return None;
+    }
+    let arc = build_curve_from_data(profile)?;
+    Some(extract_curve_data(&arc.to_nurbs()))
+}
+
 /// STEP file header information
 #[derive(Debug, Clone)]
 pub struct StepHeader {
@@ -474,6 +500,7 @@ impl<W: Write> StepWriter<W> {
                 center,
                 radius,
                 normal,
+                reference: _,
             } => {
                 // write_circle emits the placement + CIRCLE itself.
                 self.write_circle(
@@ -561,6 +588,7 @@ impl<W: Write> StepWriter<W> {
                 major_dir,
                 major,
                 minor,
+                range: _,
             } => {
                 // ELLIPSE('', AXIS2_PLACEMENT_3D(centre, normal, major axis),
                 // semi_axis_1 along the placement's x, semi_axis_2 along
@@ -582,6 +610,7 @@ impl<W: Write> StepWriter<W> {
                 radius,
                 start_angle: _,
                 end_angle: _,
+                reference: _,
             } => {
                 // In an ADVANCED_BREP an arc edge references its
                 // *unbounded* basis CIRCLE as `edge_geometry`; the arc
@@ -773,7 +802,9 @@ impl<W: Write> StepWriter<W> {
                     std::collections::HashMap::new();
                 // A revolution profile is an OPEN generating curve, never the
                 // closed iso-`v` case, so `closed = false`.
-                let curve_id = self.write_curve(profile, &empty_map, false)?;
+                let arc = arc_beside_axis(profile, axis_origin, axis_direction);
+                let curve_id =
+                    self.write_curve(arc.as_ref().unwrap_or(profile), &empty_map, false)?;
                 // The kernel's revolution normal is the reverse of ISO
                 // 10303-42's (its u and v are swapped), so the axis is
                 // written NEGATED: about it, STEP's normal is the kernel's and
@@ -2528,6 +2559,7 @@ mod tests {
                 center: [0.0, 0.0, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 radius: 5.0,
+                reference: None,
             };
             let vmap: HashMap<&Uuid, StepId> = HashMap::new();
             w.write_curve(&curve, &vmap, false)?;
@@ -2548,6 +2580,7 @@ mod tests {
                 radius: 1.0,
                 start_angle: 0.0,
                 end_angle: std::f64::consts::PI,
+                reference: None,
             };
             let vmap: HashMap<&Uuid, StepId> = HashMap::new();
             w.write_curve(&curve, &vmap, false)?;

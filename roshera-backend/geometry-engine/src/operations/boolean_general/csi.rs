@@ -43,7 +43,9 @@ use std::f64::consts::TAU;
 
 use super::edge_curve::{self, EdgeCurve, Form, Piece, Rational, Trig};
 use super::error::CsiError;
+use super::meridian::Meridian;
 use super::numeric::bisect;
+use super::revolved;
 use super::surface::{unit, AnalyticSurface, Frame};
 use super::tol;
 use crate::math::{Point3, Vector3};
@@ -174,6 +176,9 @@ pub(crate) fn signed_distance(s: &AnalyticSurface, p: Point3) -> f64 {
             } else {
                 far * near.signum()
             }
+        }
+        AnalyticSurface::Revolved { frame, meridian } => {
+            revolved::signed_distance(&frame, &meridian, p)
         }
     }
 }
@@ -425,14 +430,20 @@ pub(crate) fn ray_torus(o: Point3, d: Vector3, s: &AnalyticSurface) -> Option<Ve
 /// a sphere a little wider than the torus's, cut at the quartic's stationary
 /// points ([`line_torus`]); `None` where the line misses that sphere.
 fn torus_knots(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> Option<Vec<f64>> {
-    let AnalyticSurface::Torus {
+    let (AnalyticSurface::Torus {
         frame,
         major,
         minor,
-    } = *s
+    }
+    | AnalyticSurface::Revolved {
+        frame,
+        meridian: Meridian::Spindle { major, minor },
+    }) = *s
     else {
         return None;
     };
+    // (A lemon's arc has its centre across the axis; its circle is the same.)
+    let major = major.abs();
     let (lo, ld) = (to_local(&frame, o), dir_to_local(&frame, d));
     let (big, small) = (major, minor);
     // Only where the line is within a sphere a little wider than the torus's
@@ -959,7 +970,16 @@ fn line_surface(o: Point3, d: Vector3, range: (f64, f64), s: &AnalyticSurface) -
                 .collect();
             raw
         }
-        AnalyticSurface::Torus { .. } => Raw {
+        AnalyticSurface::Revolved { frame, meridian }
+            if revolved::along_line(&frame, &meridian, o, u).is_some() =>
+        {
+            let mut raw = line_turned(o, u, s, mm_range);
+            for t in raw.ts.iter_mut() {
+                t.0 = to_t(t.0);
+            }
+            raw
+        }
+        AnalyticSurface::Torus { .. } | AnalyticSurface::Revolved { .. } => Raw {
             ts: line_torus(o, u, s, mm_range)
                 .into_iter()
                 .map(|m| (to_t(m), false))
@@ -967,6 +987,43 @@ fn line_surface(o: Point3, d: Vector3, range: (f64, f64), s: &AnalyticSurface) -
             proved: true,
             ..Raw::default()
         },
+    }
+}
+
+/// A line `o + t·d` (`d` unit) over `range` against a turned conic: its
+/// equation's roots on the surface's own sheet, or all of it where it is one
+/// of a waist's rulings. Its equation there is a quadratic, zero to rounding
+/// where it is at both ends and the middle.
+fn line_turned(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> Raw {
+    let AnalyticSurface::Revolved { frame, meridian } = s else {
+        return Raw::default();
+    };
+    let Some([a, b, c]) = revolved::along_line(frame, meridian, o, d) else {
+        return Raw::default();
+    };
+    let far = signed_distance(s, o).abs() + frame.origin.distance(&o) + meridian.finest();
+    let straight = matches!(meridian, Meridian::Waist { .. })
+        && a.abs() * far * far <= tol::LINEAR * far
+        && [range.0, 0.5 * (range.0 + range.1), range.1]
+            .iter()
+            .all(|&t| signed_distance(s, o + d * t).abs() <= tol::LINEAR);
+    if straight {
+        return Raw {
+            whole: true,
+            proved: true,
+            ..Raw::default()
+        };
+    }
+    let hits = line_quadric(o, d, s, a, b, c);
+    Raw {
+        ts: hits
+            .ts
+            .into_iter()
+            .filter(|&t| signed_distance(s, o + d * t).abs() <= tol::LINEAR)
+            .map(|t| (t, hits.touch))
+            .collect(),
+        proved: true,
+        ..Raw::default()
     }
 }
 

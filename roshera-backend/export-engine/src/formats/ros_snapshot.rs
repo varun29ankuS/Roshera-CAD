@@ -8,6 +8,7 @@ use geometry_engine::primitives::{
     blending_surfaces::{CubicG2Blend, G2BlendingSurface, QuarticG2Blend},
     curve::{
         Arc as GeoArc, Circle as GeoCircle, Curve, Line as GeoLine, NurbsCurve as GeoNurbsCurve,
+        ParameterRange,
     },
     edge::{Edge, EdgeOrientation},
     face::{Face, FaceOrientation},
@@ -76,6 +77,11 @@ pub enum CurveData {
         center: [f64; 3],
         normal: [f64; 3],
         radius: f64,
+        /// The direction from the centre to where the curve starts. Files
+        /// written before it was kept read as they did: from the kernel's own
+        /// direction for the normal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<[f64; 3]>,
     },
     Arc {
         center: [f64; 3],
@@ -83,6 +89,10 @@ pub enum CurveData {
         radius: f64,
         start_angle: f64,
         end_angle: f64,
+        /// The direction the angles are measured from; where it is missing
+        /// (an older file), the kernel's own for the normal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<[f64; 3]>,
     },
     BSpline {
         control_points: Vec<[f64; 3]>,
@@ -103,6 +113,10 @@ pub enum CurveData {
         major_dir: [f64; 3],
         major: f64,
         minor: f64,
+        /// The stretch of `t` the curve is: an arc of it, or one that starts
+        /// elsewhere. Missing (an older file): `[0, 2π]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<[f64; 2]>,
     },
 }
 
@@ -113,6 +127,10 @@ pub struct EdgeData {
     pub end_vertex: Uuid,
     pub curve: Option<Uuid>,
     pub orientation: bool,
+    /// The stretch of its curve the edge is; where it is missing (an older
+    /// file), the curve's `[0, 1]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<[f64; 2]>,
 }
 
 /// Serializable loop data
@@ -130,6 +148,10 @@ pub struct FaceData {
     pub outer_loop: Option<Uuid>,
     pub inner_loops: Vec<Uuid>,
     pub orientation: bool,
+    /// A point inside the face, where the kernel recorded one: on a surface
+    /// that closes on itself the loops alone do not say which side it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior: Option<[f64; 3]>,
 }
 
 /// Serializable surface data
@@ -334,6 +356,7 @@ impl BRepSnapshot {
                     end_vertex: id_to_uuid(edge.end_vertex as u64),
                     curve: Some(id_to_uuid(edge.curve_id as u64)),
                     orientation: matches!(edge.orientation, EdgeOrientation::Forward),
+                    range: Some([edge.param_range.start, edge.param_range.end]),
                 },
             ));
         }
@@ -379,6 +402,7 @@ impl BRepSnapshot {
                         .map(|&lid| id_to_uuid(lid as u64))
                         .collect(),
                     orientation: matches!(face.orientation, FaceOrientation::Forward),
+                    interior: model.cap_apex_hint.get(&fid).map(|p| [p.x, p.y, p.z]),
                 },
             ));
         }
@@ -632,7 +656,6 @@ impl BRepSnapshot {
         }
 
         // ── Edges ── (depend on vertices + curves)
-        use geometry_engine::primitives::curve::ParameterRange;
         let mut emap: HashMap<Uuid, u32> = HashMap::new();
         for (uuid, e) in &self.edges {
             let (Some(&start), Some(&end)) = (vmap.get(&e.start_vertex), vmap.get(&e.end_vertex))
@@ -648,7 +671,13 @@ impl BRepSnapshot {
             } else {
                 EdgeOrientation::Backward
             };
-            let edge = Edge::new(0, start, end, curve_id, orientation, ParameterRange::unit());
+            let range = e
+                .range
+                .map_or_else(ParameterRange::unit, |[start, end]| ParameterRange {
+                    start,
+                    end,
+                });
+            let edge = Edge::new(0, start, end, curve_id, orientation, range);
             let id = model.edges.add(edge);
             emap.insert(*uuid, id);
         }
@@ -695,6 +724,9 @@ impl BRepSnapshot {
                 }
             }
             let id = model.faces.add(face);
+            if let Some([x, y, z]) = f.interior {
+                model.cap_apex_hint.insert(id, Point3::new(x, y, z));
+            }
             fmap.insert(*uuid, id);
         }
 
@@ -761,7 +793,7 @@ pub(crate) fn id_to_uuid(id: u64) -> Uuid {
 /// Extract curve parameters into serializable CurveData
 /// Reconstruct a kernel curve from its serialized `CurveData`. Shared by the
 /// curve-import loop and the surface-of-revolution profile reconstruction.
-fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
+pub(crate) fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
     let pt = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
     let vc = |a: [f64; 3]| Vector3::new(a[0], a[1], a[2]);
     match c {
@@ -770,22 +802,40 @@ fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
             center,
             normal,
             radius,
-        } => GeoCircle::new(pt(*center), vc(*normal), *radius)
-            .ok()
-            .map(|c| Box::new(c) as Box<dyn Curve>),
+            reference,
+        } => match reference {
+            Some(r) => {
+                let center = pt(*center);
+                GeoCircle::new_starting_at(center, vc(*normal), *radius, center + vc(*r))
+            }
+            None => GeoCircle::new(pt(*center), vc(*normal), *radius),
+        }
+        .ok()
+        .map(|c| Box::new(c) as Box<dyn Curve>),
         CurveData::Arc {
             center,
             normal,
             radius,
             start_angle,
             end_angle,
-        } => GeoArc::new(
-            pt(*center),
-            vc(*normal),
-            *radius,
-            *start_angle,
-            *end_angle - *start_angle,
-        )
+            reference,
+        } => match reference {
+            Some(r) => GeoArc::with_x_axis(
+                pt(*center),
+                vc(*normal),
+                vc(*r),
+                *radius,
+                *start_angle,
+                *end_angle - *start_angle,
+            ),
+            None => GeoArc::new(
+                pt(*center),
+                vc(*normal),
+                *radius,
+                *start_angle,
+                *end_angle - *start_angle,
+            ),
+        }
         .ok()
         .map(|a| Box::new(a) as Box<dyn Curve>),
         CurveData::BSpline {
@@ -816,17 +866,23 @@ fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
             major_dir,
             major,
             minor,
+            range,
         } => {
             let x = vc(*major_dir);
             let y = vc(*normal).cross(&x);
             geometry_engine::primitives::curve::Ellipse::new(pt(*center), x, y, *major, *minor)
                 .ok()
-                .map(|e| Box::new(e) as Box<dyn Curve>)
+                .map(|mut e| {
+                    if let Some([start, end]) = *range {
+                        e.range = ParameterRange { start, end };
+                    }
+                    Box::new(e) as Box<dyn Curve>
+                })
         }
     }
 }
 
-fn extract_curve_data(curve: &dyn Curve) -> CurveData {
+pub(crate) fn extract_curve_data(curve: &dyn Curve) -> CurveData {
     use geometry_engine::primitives::curve::{Arc, Circle, Line, NurbsCurve};
 
     let any = curve.as_any();
@@ -846,6 +902,11 @@ fn extract_curve_data(curve: &dyn Curve) -> CurveData {
             center: [center.x, center.y, center.z],
             normal: [normal.x, normal.y, normal.z],
             radius,
+            reference: circle
+                .point_at(0.0)
+                .ok()
+                .and_then(|p| (p - center).normalize().ok())
+                .map(|r| [r.x, r.y, r.z]),
         };
     }
 
@@ -873,12 +934,19 @@ fn extract_curve_data(curve: &dyn Curve) -> CurveData {
             }
             _ => arc.normal,
         };
+        // About the opposite normal every angle runs the other way.
+        let (n, way) = if emit_normal.dot(&arc.normal) < 0.0 {
+            (-arc.normal, -1.0)
+        } else {
+            (arc.normal, 1.0)
+        };
         return CurveData::Arc {
             center: [c.x, c.y, c.z],
-            normal: [emit_normal.x, emit_normal.y, emit_normal.z],
+            normal: [n.x, n.y, n.z],
             radius: arc.radius,
-            start_angle: arc.start_angle,
-            end_angle: arc.start_angle + arc.sweep_angle,
+            start_angle: way * arc.start_angle,
+            end_angle: way * (arc.start_angle + arc.sweep_angle),
+            reference: Some([arc.x_axis.x, arc.x_axis.y, arc.x_axis.z]),
         };
     }
 
@@ -895,6 +963,7 @@ fn extract_curve_data(curve: &dyn Curve) -> CurveData {
             major_dir: [x.x, x.y, x.z],
             major: ellipse.major_length,
             minor: ellipse.minor_length,
+            range: Some([ellipse.range.start, ellipse.range.end]),
         };
     }
 
@@ -1486,6 +1555,55 @@ mod surface_of_revolution_export_tests {
     use geometry_engine::math::{Point3, Vector3};
     use geometry_engine::primitives::curve::Line as GeoLine;
     use geometry_engine::primitives::surface::SurfaceOfRevolution as SoR;
+
+    use super::{build_curve_from_data, extract_curve_data, Curve, GeoArc, GeoCircle};
+
+    /// A file written before the start, the range and the interior point were
+    /// kept still reads.
+    #[test]
+    fn data_without_the_newer_fields_reads() {
+        let circle = r#"{"Circle":{"center":[0,0,1],"normal":[0,0,1],"radius":2}}"#;
+        let circle: CurveData = serde_json::from_str(circle).unwrap();
+        let p = build_curve_from_data(&circle)
+            .unwrap()
+            .point_at(0.0)
+            .unwrap();
+        assert!(p.distance(&Point3::new(2.0, 0.0, 1.0)) < 1e-12, "{p:?}");
+        let id = uuid::Uuid::nil();
+        let edge = format!(
+            r#"{{"start_vertex":"{id}","end_vertex":"{id}","curve":null,"orientation":true}}"#
+        );
+        let edge: super::EdgeData = serde_json::from_str(&edge).unwrap();
+        assert_eq!(edge.range, None);
+        let face = r#"{"surface":null,"outer_loop":null,"inner_loops":[],"orientation":true}"#;
+        let face: super::FaceData = serde_json::from_str(face).unwrap();
+        assert_eq!(face.interior, None);
+    }
+
+    /// An arc that runs against its normal, one measured from a direction of
+    /// its own (as any moved arc is), and a circle that starts elsewhere than
+    /// the kernel would start it come back point for point.
+    #[test]
+    fn arcs_and_circles_come_back_as_they_run() {
+        let c = Point3::new(1.0, -2.0, 0.5);
+        let n = Vector3::new(0.3, -0.7, 0.5);
+        let from = n.cross(&Vector3::new(0.2, 0.9, 0.4));
+        let start = c + from.normalize().unwrap() * 2.5;
+        let curves: Vec<Box<dyn Curve>> = vec![
+            Box::new(GeoArc::new(c, n, 2.5, 0.4, 1.3).unwrap()),
+            Box::new(GeoArc::new(c, n, 2.5, 0.4, -1.3).unwrap()),
+            Box::new(GeoArc::new(c, Vector3::Z, 2.5, 1.0, -4.0).unwrap()),
+            Box::new(GeoArc::with_x_axis(c, n, from, 2.5, 0.4, 1.3).unwrap()),
+            Box::new(GeoCircle::new_starting_at(c, n, 2.5, start).unwrap()),
+        ];
+        for (k, had) in curves.iter().enumerate() {
+            let got = build_curve_from_data(&extract_curve_data(had.as_ref())).unwrap();
+            for t in [0.0, 0.2, 0.7, 1.0] {
+                let (p, q) = (had.point_at(t).unwrap(), got.point_at(t).unwrap());
+                assert!(p.distance(&q) < 1e-13, "curve {k} at {t}: {p:?} {q:?}");
+            }
+        }
+    }
 
     /// A SurfaceOfRevolution must export as an EXACT analytic surface, not the
     /// degree-1 grid fallback that faceted revolved parts in FreeCAD. The extract
