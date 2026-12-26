@@ -201,6 +201,7 @@ export-engine::add_failed  # class=dead-symbol file=roshera-backend/export-engin
 export-engine::add_unsupported  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/diagnostics.rs:198 date=2026-08-10
 export-engine::ADVANCED_FACE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:894 date=2026-08-10
 export-engine::AdvancedFaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:892 date=2026-08-10
+export-engine::AnnotationRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:316 date=2026-12-26 diag: field type of `StateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::application_context  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:2002 date=2026-08-10
 export-engine::as_enum  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:179 date=2026-08-10
 export-engine::as_typed  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/params.rs:303 date=2026-08-10
@@ -216,6 +217,7 @@ export-engine::BSplineCurveHandler  # class=dead-symbol file=roshera-backend/exp
 export-engine::BSplineSurfaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/bspline.rs:244 date=2026-08-10
 export-engine::CARTESIAN_POINT_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:76 date=2026-08-10
 export-engine::CartesianPointHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:74 date=2026-08-10
+export-engine::ChartRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/curve_rows.rs:219 date=2026-12-26 diag: field type of `QuarticRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::CIRCLE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:490 date=2026-08-10
 export-engine::CircleHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:488 date=2026-08-10
 export-engine::CLOSED_SHELL_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:1119 date=2026-08-10
@@ -224,6 +226,9 @@ export-engine::command_type_for_kind  # class=dead-symbol file=roshera-backend/e
 export-engine::command_type_for_operation  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_provenance.rs:152 date=2026-08-10
 export-engine::CONICAL_SURFACE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:333 date=2026-08-10
 export-engine::ConicalSurfaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:331 date=2026-08-10
+export-engine::ContinuityRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/attribute_rows.rs:68 date=2026-12-26 diag: field type of `EdgeAttributesRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::CubicRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/surface_rows.rs:166 date=2026-12-26 diag: field type of `SurfaceRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::CurvatureRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/surface_rows.rs:199 date=2026-12-26 diag: field type of `QuarticBlendRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::CYLINDRICAL_SURFACE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:657 date=2026-08-10
 export-engine::CylindricalSurfaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:655 date=2026-08-10
 export-engine::DIRECTION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:141 date=2026-08-10
@@ -238,27 +243,40 @@ export-engine::ExportValidator  # class=dead-symbol file=roshera-backend/export-
 export-engine::FACE_BOUND_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:762 date=2026-08-10
 export-engine::FACE_OUTER_BOUND_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:787 date=2026-08-10
 export-engine::FaceBoundHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:760 date=2026-08-10
+export-engine::FaceMaterialRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/attribute_rows.rs:186 date=2026-12-26 diag: field type of `FaceAttributesRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::FaceOuterBoundHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:785 date=2026-08-10
 export-engine::FacePcurve  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/pcurve.rs:110 date=2026-08-10
 export-engine::fork_point_seq  # class=dead-symbol file=roshera-backend/export-engine/src/formats/timeline_chunk.rs:50 date=2026-08-10
+export-engine::HistoryRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/attribute_rows.rs:367 date=2026-12-26 diag: field type of `SolidStateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::import_step_content  # class=dead-symbol file=roshera-backend/export-engine/src/engine.rs:202 date=2026-08-10
 export-engine::INTENT_UNPARSEABLE_TAG  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_provenance.rs:50 date=2026-08-10
+export-engine::JoinRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/surface_rows.rs:156 date=2026-12-26 diag: field type of `SurfaceRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::LINE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:396 date=2026-08-10
 export-engine::LineHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:394 date=2026-08-10
+export-engine::MadeByRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:250 date=2026-12-26 diag: field type of `ProvenanceRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::MANIFOLD_SOLID_BREP_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:1216 date=2026-08-10
 export-engine::ManifoldSolidBrepHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:1214 date=2026-08-10
 export-engine::MAPPED_ITEM_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier3/assembly.rs:60 date=2026-08-10
 export-engine::MappedItemHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier3/assembly.rs:58 date=2026-08-10
+export-engine::MaterialRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/attribute_rows.rs:345 date=2026-12-26 diag: field type of `SolidStateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::MeshOptimizer  # class=dead-symbol file=roshera-backend/export-engine/src/validation.rs:75 date=2026-08-10
 export-engine::MeshStatistics  # class=dead-symbol file=roshera-backend/export-engine/src/validation.rs:18 date=2026-08-10
+export-engine::NamesRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:86 date=2026-12-26 diag: field type of `StateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::OPEN_SHELL_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier3/shells.rs:29 date=2026-08-10
 export-engine::OpenShellHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier3/shells.rs:27 date=2026-08-10
 export-engine::optimize_for_export  # class=dead-symbol file=roshera-backend/export-engine/src/validation.rs:94 date=2026-08-10
 export-engine::ORIENTED_EDGE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:551 date=2026-08-10
 export-engine::OrientedEdgeHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/topology.rs:549 date=2026-08-10
+export-engine::PCurveKindRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:160 date=2026-12-26 diag: field type of `PCurveRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::PCurveRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:151 date=2026-12-26 diag: field type of `StateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::PLANE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:578 date=2026-08-10
 export-engine::PlaneHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/geometry.rs:576 date=2026-08-10
 export-engine::protocol_definition  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:2014 date=2026-08-10
+export-engine::ProvenanceRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:244 date=2026-12-26 diag: field type of `StateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::QuadricRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/curve_rows.rs:204 date=2026-12-26 diag: field type of `QuarticRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::QualityRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/surface_rows.rs:188 date=2026-12-26 diag: field type of `CubicRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::QuarticBlendRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/surface_rows.rs:177 date=2026-12-26 diag: field type of `SurfaceRow`, part of the native file's layout: read and written with it by serde, never named by a caller
+export-engine::QuarticRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/curve_rows.rs:189 date=2026-12-26 diag: field type of `CurveRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::ResolveOutcome  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/resolver.rs:45 date=2026-08-10
 export-engine::RosChunkSummary  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:1125 date=2026-08-10
 export-engine::RosKeyRecoverability  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros.rs:1152 date=2026-08-10
@@ -268,6 +286,7 @@ export-engine::RosWriteSignature  # class=dead-symbol file=roshera-backend/expor
 export-engine::schema_name  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:1984 date=2026-08-10
 export-engine::SHAPE_REPRESENTATION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/root.rs:68 date=2026-08-10
 export-engine::ShapeRepresentationHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/root.rs:66 date=2026-08-10
+export-engine::SketchPlaneRow  # class=dead-symbol file=roshera-backend/export-engine/src/formats/ros_geometry/state_rows.rs:232 date=2026-12-26 diag: field type of `StateRow`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::SPHERICAL_SURFACE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:63 date=2026-08-10
 export-engine::SphericalSurfaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:61 date=2026-08-10
 export-engine::StepApplicationProtocol  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/writer.rs:1959 date=2026-08-10
@@ -280,6 +299,7 @@ export-engine::SurfaceOfLinearExtrusionHandler  # class=dead-symbol file=roshera
 export-engine::SurfaceOfRevolutionHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/swept.rs:82 date=2026-08-10
 export-engine::TOROIDAL_SURFACE_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:175 date=2026-08-10
 export-engine::ToroidalSurfaceHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier2/analytic.rs:173 date=2026-08-10
+export-engine::UndoneTail  # class=dead-symbol file=roshera-backend/export-engine/src/formats/branch_standing.rs:30 date=2026-12-26 diag: field type of `BranchStanding`, part of the native file's layout: read and written with it by serde, never named by a caller
 export-engine::UNIT_CONTEXT_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/units.rs:500 date=2026-08-10
 export-engine::UNIT_DECLARATION_HANDLER  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/units.rs:246 date=2026-08-10
 export-engine::UnitContextHandler  # class=dead-symbol file=roshera-backend/export-engine/src/formats/step/handlers/tier1/units.rs:499 date=2026-08-10
@@ -391,7 +411,6 @@ ros-format::SecureRng  # class=dead-symbol file=roshera-backend/ros-format/src/u
 ros-format::SecureString  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:75 date=2026-08-10
 ros-format::SecurityAuditLog  # class=dead-symbol file=roshera-backend/ros-format/src/audit.rs:210 date=2026-08-10
 ros-format::sha512  # class=dead-symbol file=roshera-backend/ros-format/src/util.rs:29 date=2026-08-10
-ros-format::should_encrypt  # class=dead-symbol file=roshera-backend/ros-format/src/chunk.rs:97 date=2026-08-10
 ros-format::should_track_parameters  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:49 date=2026-08-10
 ros-format::should_track_responses  # class=dead-symbol file=roshera-backend/ros-format/src/aipr.rs:45 date=2026-08-10
 ros-format::SignatureRecord  # class=dead-symbol file=roshera-backend/ros-format/src/signature.rs:48 date=2026-08-10

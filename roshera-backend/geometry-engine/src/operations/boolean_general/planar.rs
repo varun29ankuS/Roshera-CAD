@@ -64,6 +64,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::arrange::{self, Half, Region};
+use super::cci::Near;
 use super::chart::{self, Chart};
 use super::classify::{self, RayFace, RaySurface};
 use super::csi::{curve_surface, proved_curve_surface, CurveSurfaceMeet};
@@ -226,6 +227,20 @@ struct KeptEdge<'m> {
     /// The tolerance the model declares for it.
     tol: f64,
 }
+
+/// Where an edge that stands off its own faces, by up to what it declares,
+/// meets a face of the other operand.
+struct Strayed {
+    at: Point3,
+    /// Its side and the edge.
+    edge: (usize, u32),
+    face: usize,
+    declared: f64,
+}
+
+/// How many times farther than square to a face a cut along it may lie from
+/// such a point: not told past a slant of some six degrees.
+const STEEPEST: f64 = 10.0;
 
 /// What one operand face gave a face of the result: all of the result face,
 /// or the part of it that came from there where faces of several operand
@@ -956,6 +971,9 @@ pub(crate) struct Work<'m> {
     pub pool: VertexPool,
     /// The vertices some edge ends off, clear of the other operand.
     loose: BTreeSet<usize>,
+    /// Where an edge that stands off its own faces meets a face of the other
+    /// operand.
+    strayed: Vec<Strayed>,
     coplanar: Vec<Vec<usize>>,
     pub split: Split,
     /// The intersection curves, by `Origin::Branch` index.
@@ -1138,6 +1156,7 @@ impl<'m> Work<'m> {
             kept,
             pool,
             loose,
+            strayed: Vec::new(),
             coplanar: Vec::new(),
             split: Split {
                 pieces: Vec::new(),
@@ -1258,6 +1277,7 @@ impl<'m> Work<'m> {
     fn meet(&mut self) -> Result<()> {
         // Each meeting with how far it stands off the faces of its edge.
         let mut found: Vec<(Point3, f64)> = Vec::new();
+        let mut strayed: Vec<Strayed> = Vec::new();
         let mut beside: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (i, f) in self.faces.iter().enumerate() {
             for (e, _) in f.loops.iter().flatten() {
@@ -1290,7 +1310,6 @@ impl<'m> Work<'m> {
             }
             // How many times as far: not told past a slant of some six
             // degrees. Faces that touch or lie along each other leave no cut.
-            const STEEPEST: f64 = 10.0;
             let slant = |n: Vector3| {
                 across
                     .iter()
@@ -1367,6 +1386,14 @@ impl<'m> Work<'m> {
                                         let across = [gf.outward_at(h.point)];
                                         let t = stray(eid, oe.tol, h.point, &across);
                                         found.push((h.point, t));
+                                        if oe.tol > tol::LINEAR {
+                                            strayed.push(Strayed {
+                                                at: h.point,
+                                                edge: (s, eid),
+                                                face: g,
+                                                declared: oe.tol,
+                                            });
+                                        }
                                     }
                                 }
                                 if !along.is_empty() {
@@ -1398,6 +1425,14 @@ impl<'m> Work<'m> {
                     let q = p0 + (p1 - p0) * (d0 / (d0 - d1));
                     if gf.dom.locate(q) != Where::Outside {
                         found.push((q, stray(eid, oe.tol, q, &[gf.normal])));
+                        if oe.tol > tol::LINEAR {
+                            strayed.push(Strayed {
+                                at: q,
+                                edge: (s, eid),
+                                face: g,
+                                declared: oe.tol,
+                            });
+                        }
                     }
                 }
             }
@@ -1405,6 +1440,7 @@ impl<'m> Work<'m> {
         for (p, t) in found {
             self.pool.vertex_with(p, t)?;
         }
+        self.strayed = strayed;
         Ok(())
     }
 
@@ -1571,9 +1607,57 @@ impl<'m> Work<'m> {
         pairs.extend(with);
         self.branches = branches;
         self.cut_pairs = pairs;
+        self.hold_ends()?;
         self.tangent = tangent;
         self.curved = curved;
         self.taken = taken;
+        Ok(())
+    }
+
+    /// Lets each vertex an edge that stands off its faces makes hold the end
+    /// of the cut those faces are given there. [`Work::meet`] works out how
+    /// far off that is from the faces' normals; a face that bends, or whose
+    /// patch ends before its edge does, is that much farther or nearer. Here
+    /// it is measured, on the cut itself.
+    fn hold_ends(&mut self) -> Result<()> {
+        if self.strayed.is_empty() {
+            return Ok(());
+        }
+        let runs = |m: Member, (side, eid): (usize, u32)| {
+            let (own, loops) = match m {
+                Member::Face(i) => (self.faces[i].side, &self.faces[i].loops),
+                Member::Sheet(i) => (self.sheets[i].side(), &self.sheets[i].of.face.loops),
+            };
+            own == side && loops.iter().flatten().any(|&(e, _)| e == eid)
+        };
+        // For each such vertex and each face of its edge, its nearest cut.
+        let mut nearest: BTreeMap<(usize, Member), f64> = BTreeMap::new();
+        for (b, &(x, y)) in self.branches.iter().zip(&self.cut_pairs) {
+            let mut ends: Vec<(usize, Member)> = Vec::new();
+            for (own, by) in [(x, y), (y, x)] {
+                ends.extend(
+                    (self.strayed.iter().enumerate())
+                        .filter(|(_, m)| by == Member::Face(m.face) && runs(own, m.edge))
+                        .map(|(k, _)| (k, own)),
+                );
+            }
+            if ends.is_empty() {
+                continue;
+            }
+            let curve = EdgeCurve::read(b.curve.as_curve())?;
+            let near = Near::new(&curve, b.range);
+            for (k, own) in ends {
+                let (off, _) = near.distance(self.strayed[k].at);
+                let least = nearest.entry((k, own)).or_insert(f64::INFINITY);
+                *least = least.min(off);
+            }
+        }
+        for ((k, _), off) in nearest {
+            let m = &self.strayed[k];
+            if off > tol::LINEAR && off <= STEEPEST * m.declared {
+                self.pool.vertex_with(m.at, off + tol::LINEAR)?;
+            }
+        }
         Ok(())
     }
 
@@ -2574,18 +2658,23 @@ impl<'m> Work<'m> {
             .whole
             .iter()
             .filter(move |f| f.side == side)
-            .map(|f| f.bbox)
-            .chain(
-                self.sheets
-                    .iter()
-                    .filter(move |f| f.side() == side)
-                    .map(SheetFace::bbox),
-            )
-            .map(|bbox| RayFace {
-                surface: RaySurface::Whole,
-                bbox: padded(bbox, tol::LINEAR),
-                locate: Box::new(|_| Where::Boundary),
+            .map(|f| (f.bbox, RaySurface::Whole));
+        let sheets = self
+            .sheets
+            .iter()
+            .filter(move |f| f.side() == side)
+            .map(|f| {
+                let surface = match f.trimmed(&f.boundary) {
+                    Some(t) => RaySurface::Freeform(Box::new(move |p, d| t.crossings(p, d))),
+                    None => RaySurface::Whole,
+                };
+                (f.bbox(), surface)
             });
+        let whole = whole.chain(sheets).map(|(bbox, surface)| RayFace {
+            surface,
+            bbox: padded(bbox, tol::LINEAR),
+            locate: Box::new(|_| Where::Boundary),
+        });
         self.sides(side)
             .map(|i| {
                 let f = &self.faces[i];
@@ -2705,9 +2794,8 @@ impl<'m> Work<'m> {
                 .collect()
         };
         let found = scan(&|l| super::piece::loop_polygon(&geo, l));
-        // (A half drawn alone may take another turn of a ring's chart.)
-        if found.is_empty() && !matches!(face.chart, Chart::Torus { .. }) {
-            return scan(&|l| arrange::followed_polygon(&geo, l));
+        if found.is_empty() {
+            return scan(&|l| super::piece::followed_polygon(&geo, l));
         }
         found
     }
@@ -2914,6 +3002,7 @@ impl<'m> Work<'m> {
                 share: w.share.clone(),
                 bbox: w.bbox,
                 cut: false,
+                ray: None,
             }),
         }
     }

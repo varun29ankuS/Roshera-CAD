@@ -580,11 +580,35 @@ impl ChartGeo<'_> {
 /// annulus never crosses the cut, and a stretch along it takes the image its
 /// neighbours lead to.
 pub(crate) fn loop_polygon(geo: &ChartGeo, lp: &[Half]) -> Vec<Vector2> {
+    match ring_runs(geo, lp) {
+        Some(runs) => (runs.iter())
+            .flat_map(|r| r[..r.len() - 1].iter().copied())
+            .collect(),
+        None => super::arrange::loop_polygon(geo, lp),
+    }
+}
+
+/// [`loop_polygon`] drawn along its arcs, for a region thinner than its chords
+/// stand off it ([`super::arrange::followed_polygon`]).
+pub(crate) fn followed_polygon(geo: &ChartGeo, lp: &[Half]) -> Vec<Vector2> {
+    match ring_runs(geo, lp) {
+        Some(runs) => (runs.iter())
+            .flat_map(|r| super::arrange::followed(r))
+            .collect(),
+        None => super::arrange::followed_polygon(geo, lp),
+    }
+}
+
+/// On a torus chart, the image of each half of a loop with both its ends, the
+/// whole loop continued as [`loop_polygon`] says; `None` on any other chart.
+fn ring_runs(geo: &ChartGeo, lp: &[Half]) -> Option<Vec<Vec<Vector2>>> {
     let Chart::Torus { frame, .. } = geo.chart else {
-        return super::arrange::loop_polygon(geo, lp);
+        return None;
     };
     let mut pts: Vec<Point3> = Vec::new();
+    let mut starts: Vec<usize> = Vec::with_capacity(lp.len());
     for h in lp {
+        starts.push(pts.len());
         pts.push(geo.points[h.from]);
         let s = &geo.shapes[h.piece];
         let n = s.samples.len();
@@ -604,7 +628,7 @@ pub(crate) fn loop_polygon(geo: &ChartGeo, lp: &[Half]) -> Vec<Vector2> {
         up.min(std::f64::consts::TAU - up) * w.dot(&frame.x).hypot(w.dot(&frame.y))
     };
     let Some(k) = (0..pts.len()).max_by(|&a, &b| clear(a).total_cmp(&clear(b))) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let m = pts.len();
     let mut ups = vec![0.0; m];
@@ -615,9 +639,16 @@ pub(crate) fn loop_polygon(geo: &ChartGeo, lp: &[Half]) -> Vec<Vector2> {
         prev = ChartGeo::continued(angles[i].0, prev);
         ups[i] = prev;
     }
-    (0..m)
+    let drawn: Vec<Vector2> = (0..m)
         .map(|i| geo.chart.torus_image(ups[i], angles[i].1))
-        .collect()
+        .collect();
+    let runs = starts.iter().enumerate().map(|(n, &from)| {
+        let to = starts.get(n + 1).copied().unwrap_or(m);
+        let mut run = drawn[from..to].to_vec();
+        run.push(drawn[to % m]);
+        run
+    });
+    Some(runs.collect())
 }
 
 impl Geometry for ChartGeo<'_> {
@@ -671,3 +702,7 @@ impl Geometry for ChartGeo<'_> {
         (angle(near[0]), angle(near[1]))
     }
 }
+
+#[cfg(test)]
+#[path = "piece_tests.rs"]
+mod tests;

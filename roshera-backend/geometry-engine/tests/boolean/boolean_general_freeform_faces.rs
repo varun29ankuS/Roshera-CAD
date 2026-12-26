@@ -223,8 +223,17 @@ fn a_slanting_cut_ends_on_an_edge_that_stands_off_its_face() {
         sound(&mut m, s);
         volume(&m, s)
     };
-    let (on, off) = (half(0.0), half(3.5e-6));
-    assert!((on - off).abs() < 2e-3, "{off} not {on}");
+    let on = half(0.0);
+    // As far as files' edges are found to stand, the bend of the face between
+    // the edge and the end of the cut counts as well: one way it is farther
+    // than the slant alone says, the other way nearer.
+    for by in [3.5e-6, 5e-3, -5e-3] {
+        let off = half(by);
+        assert!(
+            (on - off).abs() < 500.0 * f64::abs(by),
+            "{by:e}: {off} not {on}"
+        );
+    }
 }
 
 /// A patch that runs on past its face and sags there: a slot into the side
@@ -279,11 +288,8 @@ fn a_hollow_of_the_tool_under_a_freeform_face_is_never_lost() {
             let id = boolean_general::boolean(m, full, hollow, BooleanOp::Difference, options);
             turned(m, id.unwrap())
         };
-        let (mut m, s) = match cut(BooleanOp::Intersection, part, tool) {
-            Ok(made) => made,
-            Err(GeneralBooleanError::Undecided { .. }) => continue,
-            Err(e) => panic!("turned {turn}: {e}"),
-        };
+        let (mut m, s) = cut(BooleanOp::Intersection, part, tool)
+            .unwrap_or_else(|e| panic!("turned {turn}: {e}"));
         let got = volume(&m, s);
         assert!((got - want).abs() < 1e-6, "turned {turn}: {got} not {want}");
         sound(&mut m, s);

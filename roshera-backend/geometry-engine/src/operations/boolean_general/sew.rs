@@ -2022,9 +2022,12 @@ fn face_box(f: &KeptFace, sel: &Selected) -> (Point3, Point3) {
 }
 
 /// A kept face as a ray meets it.
-fn ray_surface(f: &KeptFace) -> RaySurface {
-    if f.whole.is_some() {
-        return RaySurface::Whole;
+fn ray_surface(f: &KeptFace) -> RaySurface<'static> {
+    if let Some(whole) = &f.whole {
+        return match whole.ray.clone() {
+            Some(t) => RaySurface::Freeform(Box::new(move |p, d| t.crossings(p, d))),
+            None => RaySurface::Whole,
+        };
     }
     match f.surface {
         AnalyticSurface::Cylinder { frame, radius } => RaySurface::Cylinder {

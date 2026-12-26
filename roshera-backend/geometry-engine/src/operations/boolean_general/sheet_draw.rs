@@ -8,11 +8,13 @@
 //! by what it declares.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::arrange::{direction_angle, Geometry, Half};
 use super::carrier::{Carrier, Patch};
 use super::piece::{PieceShape, SAMPLES};
 use super::sheet::Sheet;
+use super::surface::unit;
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 
@@ -23,8 +25,20 @@ const GUESSES: usize = 8;
 /// A piece in the patch's parameters, from its first vertex to its last.
 struct Drawn {
     image: Vec<Vector2>,
+    /// Where its own ends are, which may stand off its vertices: the way it
+    /// leaves is told from there, by points nearer than that.
+    ends: [Vector2; 2],
     /// [`PieceShape::near`].
     near: [[Vector2; 2]; 2],
+}
+
+/// The most a way `long` on the surface measures where its steps in the two
+/// parameters, of derivatives `du` and `dv`, are drawn square to each other;
+/// `None` where these run along one another. With `c` the cosine between them
+/// `|a·du + b·dv|² ≥ (1 − |c|)(a²|du|² + b²|dv|²)`.
+pub(crate) fn drawn_length(long: f64, du: Vector3, dv: Vector3) -> Option<f64> {
+    let lean = 1.0 - du.dot(&dv).abs() / (du.magnitude() * dv.magnitude());
+    (lean > tol::TANGENT).then(|| long / lean.sqrt())
 }
 
 /// The pieces on a freeform face, drawn.
@@ -97,13 +111,18 @@ fn drawn(sheet: &Sheet, shape: &PieceShape, ends: [Point3; 2]) -> Option<Drawn> 
         image.push(step(p)?);
     }
     image.push(step(ends[1])?);
-    let (first, end) = (*image.first()?, *image.last()?);
+    let own = |p: Option<&Point3>, near: Option<&Vector2>| foot(sheet, *p?, near.copied(), within);
+    let ends = [
+        own(shape.samples.first(), image.first())?,
+        own(shape.samples.last(), image.last())?,
+    ];
     let near = |k: usize, from: Vector2| -> Option<[Vector2; 2]> {
         let a = foot(sheet, shape.near[k][0], Some(from), within)?;
         Some([a, foot(sheet, shape.near[k][1], Some(a), within)?])
     };
     Some(Drawn {
-        near: [near(0, first)?, near(1, end)?],
+        near: [near(0, ends[0])?, near(1, ends[1])?],
+        ends,
         image,
     })
 }
@@ -156,14 +175,21 @@ impl SheetGeo {
     }
 
     /// Whether the drawn point `q` is inside `loops`, a step in each parameter
-    /// being `size` long there; `None` where the chords do not tell.
-    pub(crate) fn holds(&self, loops: &[Vec<Half>], q: Vector2, size: (f64, f64)) -> Option<bool> {
+    /// being `size` long there; `None` where the chords do not tell, or it is
+    /// within `room` of them.
+    pub(crate) fn holds(
+        &self,
+        loops: &[Vec<Half>],
+        q: Vector2,
+        size: (f64, f64),
+        room: f64,
+    ) -> Option<bool> {
         if !(size.0 > 0.0 && size.1 > 0.0) {
             return None;
         }
         // Drawn as long as they are here, the parameters tell a distance.
         let long = |p: Vector2| Vector2::new(p.x * size.0, p.y * size.1);
-        let (floor, q) = (4.0 * tol::LINEAR, long(q));
+        let (floor, q) = (4.0 * tol::LINEAR + room, long(q));
         let mut turns = 0.0;
         for h in loops.iter().flatten() {
             let image: Vec<Vector2> = self.image(h).into_iter().map(long).collect();
@@ -213,18 +239,59 @@ impl Geometry for SheetGeo {
             return (0.0, 0.0);
         };
         let (from, near) = if h.fwd {
-            (d.image.first(), d.near[0])
+            (d.ends[0], d.near[0])
         } else {
-            (d.image.last(), d.near[1])
+            (d.ends[1], d.near[1])
         };
-        let Some(o) = from.map(|&q| self.turned(q)) else {
-            return (0.0, 0.0);
-        };
+        let o = self.turned(from);
         let angle = |q: Vector2| {
             let q = self.turned(q);
             direction_angle(Vector2::new(q.x - o.x, q.y - o.y)).unwrap_or(0.0)
         };
         (angle(near[0]), angle(near[1]))
+    }
+}
+
+/// A part of a freeform face, bounded by pieces drawn on it.
+pub(crate) struct Trimmed {
+    pub sheet: Arc<Sheet>,
+    pub geo: Arc<SheetGeo>,
+    pub loops: Vec<Vec<Half>>,
+    /// How far any of its edges stands off it.
+    pub apart: f64,
+}
+
+impl std::fmt::Debug for Trimmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Trimmed({} loops)", self.loops.len())
+    }
+}
+
+impl Trimmed {
+    /// How often the ray from `p` along the unit `d` crosses it; `None` where
+    /// it starts on it, grazes it, or passes so near one of its edges that it
+    /// may go between the face and its neighbour, which may stand apart by
+    /// what the edge stands off either.
+    pub(crate) fn crossings(&self, p: Point3, d: Vector3) -> Option<usize> {
+        let mut count = 0;
+        for met in self.sheet.met_by(p, d, 2.0 * self.apart)? {
+            if met.t.abs() <= tol::LINEAR {
+                return None;
+            }
+            if met.t < 0.0 {
+                continue;
+            }
+            let (_, du, dv) = self.sheet.jet(met.uv);
+            let across = unit(du.cross(&dv))?.dot(&d).abs();
+            if across < tol::TANGENT {
+                return None;
+            }
+            let size = (du.magnitude(), dv.magnitude());
+            let q = self.geo.turned(met.uv);
+            let room = drawn_length(2.0 * self.apart / across, du, dv)?;
+            count += usize::from(self.geo.holds(&self.loops, q, size, room)?);
+        }
+        Some(count)
     }
 }
 

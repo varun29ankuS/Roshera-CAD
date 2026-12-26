@@ -44,8 +44,7 @@ pub(crate) const DIRECTIONS: [[f64; 3]; 9] = [
 ];
 
 /// The surface of a face as a ray meets it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RaySurface {
+pub(crate) enum RaySurface<'a> {
     /// The plane through `origin` square to the unit `normal`.
     Plane { origin: Point3, normal: Vector3 },
     /// The cylinder of radius `r` about the line through `o` along the unit
@@ -65,6 +64,9 @@ pub(crate) enum RaySurface {
     Torus(AnalyticSurface),
     /// A turned conic or spindle ([`super::revolved::ray`]).
     Turned(AnalyticSurface),
+    /// A freeform face something cuts, which counts its own crossings of the
+    /// ray from a point along a unit direction; `None` where it is ambiguous.
+    Freeform(Box<dyn Fn(Point3, Vector3) -> Option<usize> + 'a>),
     /// A face taken whole, of which only its box is known here: a ray that
     /// reaches the box is ambiguous.
     Whole,
@@ -74,7 +76,7 @@ pub(crate) enum RaySurface {
 /// surface lies relative to it.
 pub(crate) struct RayFace<'a> {
     /// The surface.
-    pub surface: RaySurface,
+    pub surface: RaySurface<'a>,
     /// The face's box.
     pub bbox: (Point3, Point3),
     /// Where a point lies relative to the face.
@@ -132,6 +134,7 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
         | RaySurface::Cone { .. }
         | RaySurface::Torus(_)
         | RaySurface::Turned(_)
+        | RaySurface::Freeform(_)
         | RaySurface::Whole => return Some(Vec::new()),
     };
     let a = e.dot(&e);
@@ -281,13 +284,15 @@ fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
         if ray_box(p, d, &f.bbox).is_none() {
             continue;
         }
-        if matches!(f.surface, RaySurface::Whole) {
-            return None;
-        }
-        let (origin, normal) = match f.surface {
-            RaySurface::Plane { origin, normal } => (origin, normal),
+        let (origin, normal) = match &f.surface {
+            RaySurface::Whole => return None,
+            RaySurface::Freeform(crossings) => {
+                count += crossings(p, d)?;
+                continue;
+            }
+            RaySurface::Plane { origin, normal } => (*origin, *normal),
             other => {
-                for (t, _) in quadric_hits(&other, p, d)? {
+                for (t, _) in quadric_hits(other, p, d)? {
                     let q = p + d * t;
                     match (f.locate)(q) {
                         Where::Outside => continue,

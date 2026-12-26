@@ -331,7 +331,7 @@ fn an_edge_drawn_unevenly_is_not_taken_for_a_bowed_one() {
             to: (k + 1) % 4,
             fwd: true,
         };
-        geo.holds(&[(0..4).map(half).collect()], q, (20.0, 20.0))
+        geo.holds(&[(0..4).map(half).collect()], q, (20.0, 20.0), 0.0)
     };
     assert_eq!(told(0.0, Vector2::new(0.55, 0.05)), Some(true));
     assert_eq!(told(0.0, Vector2::new(0.55, -0.05)), Some(false));
@@ -352,4 +352,29 @@ fn the_nearest_foot_is_taken_not_the_first() {
         let off = s.point(uv).distance(&p);
         assert!(off < 1e-9, "from {near:?}: {uv:?}, {off} off");
     }
+}
+
+/// Where the parameters run aslant, a way over the surface is drawn longer
+/// than it is, never by more than is allowed for.
+#[test]
+fn a_way_on_a_skewed_patch_is_drawn_no_longer_than_allowed() {
+    let du = Vector3::new(3.0, 0.0, 0.0);
+    for turn in [90.0_f64, 60.0, 20.0, 170.0, 3.0] {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let dv = Vector3::new(cos, sin, 0.0) * 0.5;
+        let most = drawn_length(1.0, du, dv).unwrap();
+        let mut longest = 0.0_f64;
+        for k in 0..720 {
+            let (y, x) = (k as f64 * 0.25_f64.to_radians()).sin_cos();
+            // `x` along `du` and `y` along `dv`, each as long as drawn.
+            let way = du * (x / 3.0) + dv * (y / 0.5);
+            longest = longest.max(1.0 / way.magnitude());
+        }
+        assert!(
+            longest <= most * (1.0 + 1e-9),
+            "{turn}: {longest} past {most}"
+        );
+        assert!(longest > 0.99 * most, "{turn}: {longest} far under {most}");
+    }
+    assert!(drawn_length(1.0, du, du * 2.0).is_none());
 }

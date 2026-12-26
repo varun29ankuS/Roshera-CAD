@@ -137,20 +137,6 @@ impl HistChunk {
             source: None,
         })
     }
-
-    /// Group events by branch id, preserving original order within each
-    /// branch. Useful for replay drivers that operate per-branch.
-    pub fn events_by_branch(&self) -> std::collections::HashMap<BranchId, Vec<&TimelineEvent>> {
-        let mut grouped: std::collections::HashMap<BranchId, Vec<&TimelineEvent>> =
-            std::collections::HashMap::new();
-        for event in &self.events {
-            grouped
-                .entry(event.metadata.branch_id)
-                .or_default()
-                .push(event);
-        }
-        grouped
-    }
 }
 
 #[cfg(test)]
@@ -194,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn test_events_by_branch_grouping() {
+    fn events_come_back_on_their_own_branches() {
         let main = BranchId::main();
         let alt = BranchId::new();
 
@@ -233,9 +219,12 @@ mod tests {
         let bytes = chunk.serialize().unwrap();
         let decoded = HistChunk::deserialize(&bytes).unwrap();
 
-        let grouped = decoded.events_by_branch();
-        assert_eq!(grouped.get(&main).map(|v| v.len()).unwrap_or(0), 2);
-        assert_eq!(grouped.get(&alt).map(|v| v.len()).unwrap_or(0), 1);
+        let of = |b: BranchId| {
+            let on = |e: &&TimelineEvent| e.metadata.branch_id == b;
+            decoded.events.iter().filter(on).count()
+        };
+        assert_eq!(of(main), 2);
+        assert_eq!(of(alt), 1);
         assert_eq!(decoded.branches.len(), 1);
         assert_eq!(decoded.branches[0].fork_point_seq(), 0);
     }

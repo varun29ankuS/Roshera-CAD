@@ -21,6 +21,7 @@
 use super::error::GeneralBooleanError;
 use super::meridian::Meridian;
 use super::sheet::Sheet;
+use super::sheet_draw::Trimmed;
 use super::standoff::{self, Against};
 use super::surface::{AnalyticSurface, Frame};
 use super::tol;
@@ -62,6 +63,8 @@ pub(crate) struct Whole {
     /// Whether it is a region cut from the face: the face's surface, and
     /// nothing else that was recorded of the face.
     pub cut: bool,
+    /// The face as a ray meets it, where that can be told.
+    pub ray: Option<Arc<Trimmed>>,
 }
 
 /// A freeform face the other operand's planes come near: measured as a face

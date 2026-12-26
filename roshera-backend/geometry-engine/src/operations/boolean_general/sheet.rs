@@ -37,6 +37,9 @@ use super::surface::unit;
 use crate::math::nurbs::NurbsSurface;
 use crate::math::{Matrix4, Point3, Vector2, Vector3};
 
+#[path = "sheet_ray.rs"]
+mod ray;
+
 /// What rounding may take off a bound, relative to it.
 const SAFE: f64 = 1.0 + 1e-9;
 /// Newton steps to a foot.

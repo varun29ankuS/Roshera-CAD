@@ -326,23 +326,25 @@ pub(crate) fn loop_area(geo: &dyn Geometry, lp: &[Half]) -> f64 {
 /// the arc its samples bend in: it stands off the piece by thousands of times
 /// less, for a region thinner than its chords stand off it.
 pub(crate) fn followed_polygon(geo: &dyn Geometry, lp: &[Half]) -> Vec<Vector2> {
+    lp.iter().flat_map(|h| followed(&geo.image(h))).collect()
+}
+
+/// A sampled curve drawn along its arcs ([`followed_polygon`]), its last
+/// sample left out.
+pub(crate) fn followed(im: &[Vector2]) -> Vec<Vector2> {
     const PARTS: usize = 8;
-    let mut out = Vec::new();
-    for h in lp {
-        let im = geo.image(h);
-        let Some(bends) = bends(&im) else {
-            out.extend_from_slice(&im[..im.len().saturating_sub(1)]);
-            continue;
-        };
-        for (w, bend) in im.windows(2).zip(bends) {
-            let along = w[1] - w[0];
-            // The arc stands off its chord to the right of its way.
-            let off = Vector2::new(along.y, -along.x) * (0.5 * bend * along.magnitude());
-            out.extend((0..PARTS).map(|k| {
-                let t = k as f64 / PARTS as f64;
-                w[0] + along * t + off * (t * (1.0 - t))
-            }));
-        }
+    let Some(bends) = bends(im) else {
+        return im[..im.len().saturating_sub(1)].to_vec();
+    };
+    let mut out = Vec::with_capacity(PARTS * im.len());
+    for (w, bend) in im.windows(2).zip(bends) {
+        let along = w[1] - w[0];
+        // The arc stands off its chord to the right of its way.
+        let off = Vector2::new(along.y, -along.x) * (0.5 * bend * along.magnitude());
+        out.extend((0..PARTS).map(|k| {
+            let t = k as f64 / PARTS as f64;
+            w[0] + along * t + off * (t * (1.0 - t))
+        }));
     }
     out
 }

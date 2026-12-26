@@ -10,14 +10,14 @@
 
 use super::*;
 use crate::operations::boolean_general::carrier::Carrier;
-use crate::operations::boolean_general::sheet_draw::SheetGeo;
+use crate::operations::boolean_general::sheet_draw::{SheetGeo, Trimmed};
 use crate::operations::boolean_general::sheet_measure::{measure_region, Cut};
 use crate::operations::boolean_general::ssi::solve::intersect_carriers;
 use crate::operations::boolean_general::whole::Sheeted;
 use std::sync::Arc;
 
 /// A face either kind of pair is made of: one the pipeline reads, or a sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Member {
     Face(usize),
     Sheet(usize),
@@ -30,7 +30,7 @@ pub(super) struct SheetFace {
     pub boundary: Vec<Vec<Half>>,
     pub cuts: BTreeSet<usize>,
     /// Its boundary drawn, then its cuts with it.
-    geo: Option<SheetGeo>,
+    geo: Option<Arc<SheetGeo>>,
 }
 
 impl SheetFace {
@@ -57,7 +57,7 @@ impl SheetFace {
 
     fn geo(&self) -> Result<&SheetGeo> {
         self.geo
-            .as_ref()
+            .as_deref()
             .ok_or(GeneralBooleanError::Arrangement("a sheet is not drawn"))
     }
 
@@ -98,13 +98,25 @@ impl SheetFace {
         let (_, du, dv) =
             crate::operations::boolean_general::carrier::Patch::jet(self.of.sheet.as_ref(), uv);
         let size = (du.magnitude(), dv.magnitude());
-        Ok(geo.holds(&self.boundary, q, size).map(|inside| {
+        Ok(geo.holds(&self.boundary, q, size, 0.0).map(|inside| {
             if inside {
                 Where::Inside(uv)
             } else {
                 Where::Outside
             }
         }))
+    }
+}
+
+impl SheetFace {
+    /// The part of it inside `loops`, as a ray meets it.
+    pub(super) fn trimmed(&self, loops: &[Vec<Half>]) -> Option<Trimmed> {
+        Some(Trimmed {
+            sheet: self.of.sheet.clone(),
+            geo: self.geo.clone()?,
+            loops: loops.to_vec(),
+            apart: self.of.stands.values().copied().fold(tol::LINEAR, f64::max),
+        })
     }
 }
 
@@ -184,7 +196,7 @@ impl<'m> Work<'m> {
         for s in 0..self.sheets.len() {
             let f = &self.sheets[s].of.face;
             self.sheets[s].boundary = self.loop_halves(f.side, &f.loops)?;
-            self.sheets[s].geo = Some(self.drawn(s, &BTreeSet::new())?);
+            self.sheets[s].geo = Some(Arc::new(self.drawn(s, &BTreeSet::new())?));
         }
         Ok(())
     }
@@ -207,7 +219,7 @@ impl<'m> Work<'m> {
         if ends.iter().any(|(a, b)| at[a] < 2 || at[b] < 2) {
             return Err(self.unsplit_sheet(s, "a cut ends inside it"));
         }
-        self.sheets[s].geo = Some(self.drawn(s, &cuts)?);
+        self.sheets[s].geo = Some(Arc::new(self.drawn(s, &cuts)?));
         self.sheets[s].cuts = cuts;
         Ok(())
     }
@@ -314,7 +326,11 @@ impl<'m> Work<'m> {
         // Its loops as they were split: an edge it shares with a face that is
         // cut is a piece like any other, and not one kept with the face.
         out.loops = region.clone();
+        let ray = f.trimmed(region).map(Arc::new);
         if f.cuts.is_empty() {
+            if let Some(whole) = &mut out.whole {
+                whole.ray = ray;
+            }
             return Ok(out);
         }
         let share = measure_region(
@@ -339,6 +355,7 @@ impl<'m> Work<'m> {
             share,
             bbox: f.bbox(),
             cut: true,
+            ray,
         });
         Ok(out)
     }

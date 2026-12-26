@@ -22,7 +22,7 @@ fn surface(p: (usize, usize), knots: [Vec<f64>; 2], at: Vec<Vec<[f64; 4]>>) -> N
 
 /// A quarter of the cylinder of radius 5 about z, 8 tall, as the rational
 /// patch a STEP file may write.
-fn quarter() -> Sheet {
+pub(super) fn quarter() -> Sheet {
     let r = 0.5_f64.sqrt();
     let row = |x: f64, y: f64, w: f64| vec![[x, y, 0.0, w], [x, y, 8.0, w]];
     let s = surface(
@@ -35,7 +35,7 @@ fn quarter() -> Sheet {
 
 /// A bent bicubic patch of three pieces by two, its weights uneven, C2 at its
 /// knots, away from the origin.
-fn bent() -> Sheet {
+pub(super) fn bent() -> Sheet {
     let mut rows = Vec::new();
     for i in 0..6 {
         let x = i as f64;
