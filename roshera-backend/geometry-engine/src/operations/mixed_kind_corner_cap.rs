@@ -753,10 +753,10 @@ pub(crate) fn retract_and_cap_mixed_corner(
     tolerance: f64,
 ) -> OperationResult<Vec<FaceId>> {
     use crate::operations::edge_classification::find_adjacent_faces;
-    use crate::primitives::fillet_surfaces::CylindricalFillet;
+    use crate::primitives::fillet_surfaces::straight_round;
 
     // Split rims by kind. Each arc rim resolves its fillet face (the
-    // adjacent face carrying a CylindricalFillet surface) plus that
+    // adjacent face carrying a straight fillet's surface) plus that
     // surface's radius; each line rim resolves its chamfer bevel face
     // (the adjacent RuledSurface face) — both needed by the M1
     // displacement pre-gate below and by the retraction dispatch.
@@ -772,12 +772,12 @@ pub(crate) fn retract_and_cap_mixed_corner(
                             .faces
                             .get(fid)
                             .and_then(|f| model.surfaces.get(f.surface_id))
-                            .and_then(|s| s.as_any().downcast_ref::<CylindricalFillet>())
-                            .map(|cf| (fid, cf.radius))
+                            .and_then(straight_round)
+                            .map(|(_, _, radius)| (fid, radius))
                     })
                     .ok_or_else(|| {
                         OperationError::InvalidGeometry(format!(
-                            "retract_and_cap_mixed_corner: no CylindricalFillet face \
+                            "retract_and_cap_mixed_corner: no straight fillet face \
                              adjacent to arc rim {}",
                             eid
                         ))

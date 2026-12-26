@@ -326,7 +326,8 @@ pub struct FilletCylinder {
 }
 
 /// Read a face whose surface is a constant-radius `CylindricalFillet` on a
-/// STRAIGHT spine (a `Line`, constant axis field) as an exact cylinder:
+/// STRAIGHT spine (a `Line`, constant axis field), or a fillet face kept on a
+/// plain cylinder, as an exact cylinder:
 /// axis = the spine, radius = the fillet radius. The material side is read
 /// from the face's own OUTWARD normal at the surface's mid-parameter
 /// against the radial direction there (never assumed from the
@@ -334,22 +335,39 @@ pub struct FilletCylinder {
 /// own). `None` for any other surface, a curved spine, or a failed
 /// evaluation.
 pub fn fillet_cylinder(model: &BRepModel, face_id: FaceId) -> Option<FilletCylinder> {
-    use crate::primitives::fillet_surfaces::CylindricalFillet;
+    use crate::primitives::fillet_surfaces::{straight_round, CylindricalFillet};
+    use crate::primitives::solid::BlendKind;
     let face = model.faces.get(face_id)?;
     let surface = model.surfaces.get(face.surface_id)?;
-    let f = surface.as_any().downcast_ref::<CylindricalFillet>()?;
-    let line = f.spine.as_any().downcast_ref::<Line>()?;
-    let d = line.end - line.start;
-    let axis = unit([d.x, d.y, d.z])?;
-    if f.axis_field
-        .iter()
-        .any(|a| dot3(unit([a.x, a.y, a.z]).unwrap_or([0.0; 3]), axis).abs() < PARALLEL_COS)
-    {
+    let own = surface.as_any().downcast_ref::<CylindricalFillet>();
+    // A fillet that runs on past a corner is kept on a plain cylinder; any other
+    // plain cylinder is a wall.
+    let made = |(_, s): (_, &crate::primitives::solid::Solid)| {
+        s.blend_kind_at_face(face_id) == Some(BlendKind::Fillet)
+    };
+    if own.is_none() && !model.solids.iter().any(made) {
         return None;
     }
-    let origin = [line.start.x, line.start.y, line.start.z];
-    let p = surface.point_at(0.5, 0.5).ok()?;
-    let n = surface.normal_at(0.5, 0.5).ok()?;
+    let (origin, axis, radius) = straight_round(surface)?;
+    let axis = unit([axis.x, axis.y, axis.z])?;
+    if own.is_some_and(|f| {
+        f.axis_field
+            .iter()
+            .any(|a| dot3(unit([a.x, a.y, a.z]).unwrap_or([0.0; 3]), axis).abs() < PARALLEL_COS)
+    }) {
+        return None;
+    }
+    let origin = [origin.x, origin.y, origin.z];
+    let (u, v) = match own {
+        Some(_) => (0.5, 0.5),
+        None => {
+            let e = *model.loops.get(face.outer_loop)?.edges.first()?;
+            let on = model.edges.get(e)?.evaluate(0.5, &model.curves).ok()?;
+            surface.closest_point(&on, model.tolerance).ok()?
+        }
+    };
+    let p = surface.point_at(u, v).ok()?;
+    let n = surface.normal_at(u, v).ok()?;
     let rel = [p.x - origin[0], p.y - origin[1], p.z - origin[2]];
     let s = dot3(rel, axis);
     let radial = [
@@ -361,6 +379,7 @@ pub fn fillet_cylinder(model: &BRepModel, face_id: FaceId) -> Option<FilletCylin
     if outward.abs() <= 1e-12 {
         return None;
     }
+    let (mut least, mut most) = (0.0f64, 0.0f64);
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut loops = vec![face.outer_loop];
@@ -371,20 +390,38 @@ pub fn fillet_cylinder(model: &BRepModel, face_id: FaceId) -> Option<FilletCylin
             for k in 0..=8 {
                 let q = edge.evaluate(k as f64 / 8.0, &model.curves).ok()?;
                 let v = dot3([q.x - origin[0], q.y - origin[1], q.z - origin[2]], axis);
+                // Its turn, from the middle of the first edge on: less than
+                // half round, so never ambiguous.
+                let out = |q: crate::math::Point3| {
+                    let q = [q.x - origin[0], q.y - origin[1], q.z - origin[2]];
+                    let s = dot3(q, axis);
+                    [q[0] - axis[0] * s, q[1] - axis[1] * s, q[2] - axis[2] * s]
+                };
+                let (a, b) = (radial, out(q));
+                let c = [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ];
+                let angle = dot3(c, axis).atan2(dot3(a, b));
+                (least, most) = (least.min(angle), most.max(angle));
                 lo = lo.min(v);
                 hi = hi.max(v);
             }
         }
     }
-    let sweep = f
-        .angle_span
-        .iter()
-        .map(|(a, b)| (b - a).abs())
-        .fold(0.0f64, f64::max);
+    let sweep = match own {
+        Some(f) => f
+            .angle_span
+            .iter()
+            .map(|(a, b)| (b - a).abs())
+            .fold(0.0f64, f64::max),
+        None => most - least,
+    };
     (hi >= lo && sweep > 0.0).then_some(FilletCylinder {
         origin,
         axis,
-        radius: f.radius,
+        radius,
         cavity: outward < 0.0,
         station: [lo, hi],
         sweep,

@@ -14,19 +14,20 @@
 //! neither apex synthesizer applies; this is the N-sided Gregory / GB-patch
 //! case (Charrot-Gregory 1984; Vaitkus-Várady-Salvi GB-patches, CAGD 2018).
 //!
-//! CONTRACT (what "cannot lie" requires here): the kernel must refuse this
-//! corner with a *typed* error — never a panic and never a silently-wrong
-//! (non-watertight / self-intersecting) solid. This suite pins that contract
-//! end-to-end through `fillet_edges` on real machined topology, and records
-//! the exact refusal so a future Gregory implementation flips it to a build.
+//! CONTRACT (what "cannot lie" requires here): never a panic and never a
+//! silently-wrong (non-watertight / self-intersecting) solid. Until December
+//! 2026 the kernel refused this corner; it is now made by `mixed_corner` -- the
+//! concave edge filled first, the two convex rounds run over it in a torus --
+//! and this suite pins that the result is right end-to-end through
+//! `fillet_edges` on real machined topology.
 
 use geometry_engine::math::Vector3;
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::operations::fillet::{fillet_edges, FilletOptions, FilletType};
 use geometry_engine::operations::transform::{translate, TransformOptions};
-use geometry_engine::operations::OperationError;
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::solid::SolidId;
+use geometry_engine::primitives::surface::SurfaceType;
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
 use geometry_engine::primitives::vertex::VertexId;
 
@@ -128,62 +129,43 @@ fn fillet_opts(r: f64) -> FilletOptions {
     }
 }
 
-/// CHARACTERIZATION / CONTRACT: filleting every edge incident to a
-/// mixed-convexity corner must refuse with a *typed* error and leave the model
-/// unbuilt for that corner — not panic, not return a broken solid.
+/// Filleting every edge at a mixed-convexity corner makes a sound solid with one
+/// torus at the corner, and the volume Pappus gives.
 #[test]
-fn mixed_convexity_corner_refuses_typed_not_a_lie() {
+fn mixed_convexity_corner_is_built_and_right() {
+    use std::f64::consts::PI;
     let mut model = BRepModel::new();
     let solid = notched_box(&mut model);
+    let before = model.calculate_solid_volume(solid).expect("volume");
 
     // The (20,0,0) notch corner: a concave notch-wall edge meets the convex
-    // outer-box edges — a mixed-convexity (Gregory) vertex.
+    // outer-box edges — a mixed-convexity vertex.
     let corner = vertex_at(&model, 20.0, 0.0, 0.0);
     let corner_edges = edges_at_vertex(&model, solid, corner);
+    assert_eq!(corner_edges.len(), 3);
+
+    let faces =
+        fillet_edges(&mut model, solid, corner_edges, fillet_opts(3.0)).expect("the corner");
+    let tori = faces
+        .iter()
+        .filter(|&&f| {
+            let id = model.faces.get(f).expect("face").surface_id;
+            model.surfaces.get(id).expect("surface").surface_type() == SurfaceType::Torus
+        })
+        .count();
+    assert_eq!(tori, 1, "one torus at the corner");
+    let cert = model.certify_solid(solid);
+    assert!(cert.is_sound(), "{:?}", cert.errors);
+
+    // The sliver a radius-3 round takes off, and how far its centroid lies from
+    // the wall: off both convex edges, 20 long, round a quarter turn of radius
+    // 3 between them; the same sliver is added along the 20 mm concave edge.
+    let sliver = (1.0 - PI / 4.0) * 9.0;
+    let deep = 3.0 - 3.0 / (6.0 * (1.0 - PI / 4.0));
+    let want = sliver * 20.0 - sliver * (2.0 * (20.0 - 3.0) + PI / 2.0 * (3.0 + deep));
+    let got = model.calculate_solid_volume(solid).expect("volume") - before;
     assert!(
-        corner_edges.len() >= 3,
-        "mixed corner (20,0,0) should have >=3 incident edges; got {}",
-        corner_edges.len()
+        (got - want).abs() < 1e-6,
+        "volume change {got}, by hand {want}"
     );
-
-    let result = fillet_edges(&mut model, solid, corner_edges.clone(), fillet_opts(3.0));
-
-    match result {
-        Ok(faces) => panic!(
-            "mixed-convexity corner unexpectedly BUILT ({} faces) — if this is \
-             genuinely sound it must be watertight/G1-verified; if not it is a \
-             silent lie. Investigate before flipping this contract.",
-            faces.len()
-        ),
-        Err(e) => {
-            // The refusal must be a typed, honest one.
-            let typed = matches!(
-                e,
-                OperationError::NotImplemented(_)
-                    | OperationError::InvalidGeometry(_)
-                    | OperationError::BlendFailed(_)
-            );
-            eprintln!("mixed_convexity_corner refusal: {e:?}");
-            assert!(
-                typed,
-                "mixed-convexity corner must refuse with a typed error \
-                 (NotImplemented / InvalidGeometry / BlendFailed); got {e:?}"
-            );
-            // The refusal must be ACCURATE, not merely typed: it must name the
-            // mixed-convexity Gregory remainder and must NOT misdirect the
-            // caller to the mixed-KIND `partial_corner_vertices` workaround,
-            // which does not apply to a mixed-convexity corner.
-            let msg = format!("{e:?}");
-            assert!(
-                msg.contains("MIXED convexity") && msg.contains("Gregory"),
-                "mixed-convexity refusal must name the Gregory/GB-patch \
-                 remainder; got: {msg}"
-            );
-            assert!(
-                !msg.contains("pass `partial_corner_vertices"),
-                "mixed-convexity refusal must NOT advise the mixed-KIND \
-                 partial_corner_vertices route (inapplicable here); got: {msg}"
-            );
-        }
-    }
 }

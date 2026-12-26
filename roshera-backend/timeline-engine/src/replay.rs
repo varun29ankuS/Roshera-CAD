@@ -74,13 +74,15 @@ use std::collections::HashMap;
 use geometry_engine::assembly::instancing::InstancedAssembly;
 use geometry_engine::math::{Matrix4, Point3, Vector3};
 use geometry_engine::operations::{
+    blend_graph::{BlendRadius, EdgeFilletProfile},
     boolean::{boolean_operation, BooleanOp, BooleanOptions},
-    chamfer::{chamfer_edges, ChamferOptions, ChamferType},
+    chamfer::{chamfer_edges, ChamferOptions, ChamferType, PropagationMode as ChamferPropagation},
     deep_clone::deep_clone_solid,
     diagnostics::BlendFailure,
     extrude::{extrude_face, ExtrudeOptions},
     fillet::{fillet_edges, FilletOptions, FilletType, PropagationMode},
     loft::{loft_profiles, LoftOptions, LoftType},
+    mixed_corner::MixedCornerShape,
     revolve::{revolve_face, RevolveOptions},
     sweep::{sweep_profile, SweepOptions, SweepQuality, SweepType},
     transform::{mirror, transform_edges, transform_faces, transform_solid, TransformOptions},
@@ -1270,6 +1272,16 @@ fn dispatch_generic(
     // where the recorder didn't observe the producer).
     let remap_id = |id: u64, remap: &HashMap<u64, u64>| -> u64 { *remap.get(&id).unwrap_or(&id) };
 
+    if let Some(why) = inner
+        .get(crate::mould::REFUSED_EDIT_KEY)
+        .and_then(Value::as_str)
+    {
+        return Err(ReplayError::InvalidParameters {
+            kind: kind.to_string(),
+            reason: why.to_string(),
+        });
+    }
+
     match kind {
         // ----------------------------------------------------------------
         // 2D primitives — recorded as `TimelineOperation::Create2D` (an
@@ -1961,11 +1973,15 @@ fn dispatch_generic(
                     reason: "inputs[0] expected `solid:<id>`".to_string(),
                 }
             })?;
-            let edge_ids: Vec<EdgeId> = inputs
+            let recorded_ids: Vec<EdgeId> = inputs
                 .iter()
                 .skip(1)
                 .filter_map(|v| parse_entity_ref(v, "edge"))
-                .map(|id| remap_id(id, id_remap) as EdgeId)
+                .map(|id| id as EdgeId)
+                .collect();
+            let edge_ids: Vec<EdgeId> = recorded_ids
+                .iter()
+                .map(|&id| remap_id(u64::from(id), id_remap) as EdgeId)
                 .collect();
             let solid = remap_id(solid_raw, id_remap) as SolidId;
             // #64 Slice 5 (Decision d) + #27 edge-PID close-out: bind each
@@ -2001,19 +2017,8 @@ fn dispatch_generic(
             // profile beside it. Where both are present and honest (recorder
             // ≥ 155cdff8) they name the same number, so this is a no-op.
             //
-            // The `radius` scalar remains the fallback for the two classes
-            // that carry no parsable constant profile:
-            //   * truly-old events recorded before the `radius` key existed
-            //     — there `fillet_type` is the only source anyway; and
-            //   * non-Constant profiles (`Variable(`, `VariableStations(`,
-            //     `PerEdgeConstant(`, `PerEdgeProfile(`, `Function(`,
-            //     `Chord(`), none of which `parse_fillet_constant_radius`
-            //     matches. Those replay as a single constant either way —
-            //     the pre-existing lossiness documented on that parser, not
-            //     something precedence can fix.
-            let radius = parse_fillet_constant_radius(inner)
-                .or_else(|| inner.get("radius").and_then(|v| v.as_f64()))
-                .unwrap_or(1.0);
+            // The `radius` scalar remains the fallback for events recorded
+            // without a `fillet_type`.
             // Re-run the SAME call: the recorded propagation (a `Debug`
             // string — `None` / `Tangent` / `Smooth` / `All`) and the
             // recorded round-what-it-can mode. Replaying with the default
@@ -2033,11 +2038,32 @@ fn dispatch_generic(
                 .get("graceful_corner_skip")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let fillet_type = recorded_fillet_type(kind, inner, &recorded_ids, &edge_ids)?;
+            // Radii given per edge name every edge built, so none is added.
+            let propagation = match fillet_type {
+                FilletType::PerEdgeConstant(_) | FilletType::PerEdgeProfile(_) => {
+                    PropagationMode::None
+                }
+                _ => propagation,
+            };
+            // The shape chosen where convex and concave edges meet. An event
+            // from before there was a choice was refused (or skipped the edges)
+            // at such a corner, and still is.
+            let mixed_corner = match inner.get("mixed_corner") {
+                None | Some(Value::Null) => MixedCornerShape::Refuse,
+                Some(v) => v
+                    .as_str()
+                    .and_then(MixedCornerShape::from_name)
+                    .ok_or_else(|| ReplayError::InvalidParameters {
+                        kind: kind.to_string(),
+                        reason: format!("unknown mixed_corner {v}"),
+                    })?,
+            };
             let options = FilletOptions {
-                fillet_type: FilletType::Constant(radius),
-                radius,
+                fillet_type,
                 propagation,
                 graceful_corner_skip,
+                mixed_corner,
                 ..FilletOptions::default()
             };
             // An event recorded before fillets reported what they built (no
@@ -2062,6 +2088,12 @@ fn dispatch_generic(
                         .collect();
                     if rest.is_empty() {
                         return Err(kernel_err(kind, &OperationError::BlendFailed(failure)));
+                    }
+                    let mut options = options;
+                    match &mut options.fillet_type {
+                        FilletType::PerEdgeConstant(m) => m.retain(|e, _| rest.contains(e)),
+                        FilletType::PerEdgeProfile(m) => m.retain(|e, _| rest.contains(e)),
+                        _ => {}
                     }
                     fillet_edges(model, solid, rest, options).map_err(|e| kernel_err(kind, &e))?;
                 }
@@ -2102,12 +2134,25 @@ fn dispatch_generic(
             // it was renumbered/consumed (see fillet_edges above).
             let recorded_pids = parse_recorded_edge_pids(inner);
             let edge_ids = bind_blend_edges(model, kind, &edge_ids, &recorded_pids)?;
-            let distance = inner
-                .get("distance1")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0);
+            let chamfer_type = recorded_chamfer_type(kind, inner)?;
+            let first_faces = recorded_first_faces(model, kind, inner, &edge_ids, &chamfer_type)?;
+            // An event that names the faces names every edge chamfered.
+            let propagation = match inner.get("propagation").and_then(Value::as_str) {
+                None | Some("None") => ChamferPropagation::None,
+                Some(_) if !first_faces.is_empty() => ChamferPropagation::None,
+                Some("Tangent") => ChamferPropagation::Tangent,
+                Some("Smooth") => ChamferPropagation::Smooth,
+                Some(other) => {
+                    return Err(ReplayError::InvalidParameters {
+                        kind: kind.to_string(),
+                        reason: format!("unknown propagation {other}"),
+                    })
+                }
+            };
             let options = ChamferOptions {
-                chamfer_type: ChamferType::EqualDistance(distance),
+                chamfer_type,
+                propagation,
+                first_faces,
                 ..ChamferOptions::default()
             };
             let _faces =
@@ -3156,15 +3201,178 @@ fn stamp_outputs(new_id: u64, recorded: &[u64], id_remap: &mut HashMap<u64, u64>
     }
 }
 
-/// Best-effort parse of a Debug-formatted `FilletType::Constant(<r>)`
-/// string back into the radius value. Fillet records use
-/// `format!("{:?}", options.fillet_type)`, which is lossy by nature.
-/// Variable / Function / Chord variants fall back to the constant
-/// default at the call site.
-fn parse_fillet_constant_radius(params: &Value) -> Option<f64> {
-    let s = params.get("fillet_type")?.as_str()?;
-    let inner = s.strip_prefix("Constant(")?.strip_suffix(')')?;
-    inner.trim().parse::<f64>().ok()
+/// The radii a fillet was made with.
+///
+/// From `edge_radii`, where there is one: per edge a number,
+/// `{"linear": [start, end]}` or `{"stations": [[parameter, radius], ...]}`.
+/// Else from the text `fillet_type`; a text naming edges names them as
+/// `recorded` does (ids of when it was recorded), and `live` are the same edges
+/// now. A radius given as a function is in neither, and is refused. A step
+/// without the text has the one number `radius`.
+fn recorded_fillet_type(
+    kind: &str,
+    inner: &Value,
+    recorded: &[EdgeId],
+    live: &[EdgeId],
+) -> Result<FilletType, ReplayError> {
+    let refuse = |reason: String| ReplayError::InvalidParameters {
+        kind: kind.to_string(),
+        reason,
+    };
+    let Some(radii) = inner.get("edge_radii").filter(|v| !v.is_null()) else {
+        let Some(text) = inner.get("fillet_type").and_then(Value::as_str) else {
+            let radius = inner.get("radius").and_then(Value::as_f64);
+            return Ok(FilletType::Constant(radius.unwrap_or(1.0)));
+        };
+        let edges = EdgesThenAndNow {
+            recorded,
+            live,
+            skipped: inner
+                .get("skipped_edges")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|s| s.get("edge")?.as_u64()).collect())
+                .unwrap_or_default(),
+        };
+        return match crate::blend_text::fillet(text) {
+            Some(FilletType::PerEdgeConstant(m)) => edges.pair(m).map(FilletType::PerEdgeConstant),
+            Some(FilletType::PerEdgeProfile(m)) => edges.pair(m).map(FilletType::PerEdgeProfile),
+            other => other,
+        }
+        .ok_or_else(|| {
+            refuse(format!(
+                "the fillet was made with {text}, which does not say the radius of each of its edges"
+            ))
+        });
+    };
+    let profile = |v: &Value| -> Option<BlendRadius> {
+        if let Some(r) = v.as_f64() {
+            return Some(BlendRadius::Constant(r));
+        }
+        let pair = |v: &Value| match v.as_array()?.as_slice() {
+            [a, b] => Some((a.as_f64()?, b.as_f64()?)),
+            _ => None,
+        };
+        if let Some(ends) = v.get("linear") {
+            let (start, end) = pair(ends)?;
+            return Some(BlendRadius::Linear { start, end });
+        }
+        let stations = v.get("stations")?.as_array()?;
+        stations
+            .iter()
+            .map(pair)
+            .collect::<Option<Vec<_>>>()
+            .map(BlendRadius::Variable)
+    };
+    let radii: Vec<BlendRadius> = radii
+        .as_array()
+        .and_then(|a| a.iter().map(profile).collect())
+        .filter(|r: &Vec<BlendRadius>| r.len() == live.len())
+        .ok_or_else(|| refuse("edge_radii must give one radius per edge".to_string()))?;
+    let edges = live.iter().copied();
+    let numbers: Option<Vec<f64>> = radii
+        .iter()
+        .map(|r| match r {
+            BlendRadius::Constant(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    Ok(match numbers {
+        Some(numbers) => FilletType::PerEdgeConstant(edges.zip(numbers).collect()),
+        None => FilletType::PerEdgeProfile(
+            edges
+                .zip(radii.into_iter().map(EdgeFilletProfile::Radius))
+                .collect(),
+        ),
+    })
+}
+
+/// The edges a step built, by the ids of when it was recorded and by today's,
+/// and those it was asked for and did not build.
+struct EdgesThenAndNow<'a> {
+    recorded: &'a [EdgeId],
+    live: &'a [EdgeId],
+    skipped: Vec<u64>,
+}
+
+impl EdgesThenAndNow<'_> {
+    /// `given` by today's ids, if it names each built edge and no edge the step
+    /// does not account for.
+    fn pair<T>(&self, mut given: HashMap<EdgeId, T>) -> Option<HashMap<EdgeId, T>> {
+        let paired: HashMap<EdgeId, T> = self
+            .recorded
+            .iter()
+            .zip(self.live)
+            .map(|(then, &now)| Some((now, given.remove(then)?)))
+            .collect::<Option<_>>()?;
+        let accounted = given.keys().all(|&e| self.skipped.contains(&u64::from(e)));
+        (accounted && paired.len() == self.live.len()).then_some(paired)
+    }
+}
+
+/// The sort and sizes of a chamfer, from the text `chamfer_type`: the numbers
+/// beside it were once written as the caller left them. A step without the text
+/// has the one number `distance1`.
+fn recorded_chamfer_type(kind: &str, inner: &Value) -> Result<ChamferType, ReplayError> {
+    let Some(text) = inner.get("chamfer_type").and_then(Value::as_str) else {
+        let distance = inner.get("distance1").and_then(Value::as_f64);
+        return Ok(ChamferType::EqualDistance(distance.unwrap_or(1.0)));
+    };
+    crate::blend_text::chamfer(text).ok_or_else(|| ReplayError::InvalidParameters {
+        kind: kind.to_string(),
+        reason: format!("the chamfer was made with {text}, which is not a chamfer's sizes"),
+    })
+}
+
+/// The face each edge's first distance is measured on: by its persistent id,
+/// or by its id for a face that has none. Empty where both sides are alike.
+///
+/// An event from before the faces were recorded is refused where they matter.
+fn recorded_first_faces(
+    model: &BRepModel,
+    kind: &str,
+    inner: &Value,
+    edges: &[EdgeId],
+    sort: &ChamferType,
+) -> Result<HashMap<EdgeId, FaceId>, ReplayError> {
+    match sort {
+        ChamferType::EqualDistance(_) => return Ok(HashMap::new()),
+        ChamferType::TwoDistances(a, b) if a == b => return Ok(HashMap::new()),
+        _ => {}
+    }
+    let list = |key: &str| inner.get(key).and_then(Value::as_array);
+    let ids = list("first_faces")
+        .filter(|a| a.len() == edges.len())
+        .ok_or_else(|| ReplayError::InvalidParameters {
+            kind: kind.to_string(),
+            reason: format!(
+                "the chamfer was made with {sort:?}, and the face its first distance is \
+                 measured on was not recorded for each edge"
+            ),
+        })?;
+    let dangling = |entity: String| ReplayError::DanglingReference {
+        kind: kind.to_string(),
+        entity,
+    };
+    edges
+        .iter()
+        .enumerate()
+        .map(|(i, &edge)| {
+            let pid = list("first_face_pids")
+                .and_then(|a| a.get(i)?.as_str()?.parse::<u128>().ok())
+                .map(geometry_engine::primitives::persistent_id::PersistentId);
+            let face = match pid {
+                Some(pid) => model
+                    .face_by_pid(pid)
+                    .ok_or_else(|| dangling(format!("face-pid:{}", pid.as_u128())))?,
+                None => ids[i]
+                    .as_u64()
+                    .and_then(|id| FaceId::try_from(id).ok())
+                    .filter(|&f| model.faces.get(f).is_some())
+                    .ok_or_else(|| dangling(format!("face:{}", ids[i])))?,
+            };
+            Ok((edge, face))
+        })
+        .collect()
 }
 
 /// The recorded fillet propagation (`format!("{:?}", options.propagation)`).
@@ -3415,10 +3623,28 @@ pub fn raw_topology_references(event: &TimelineEvent) -> Vec<String> {
                 .enumerate()
                 .filter(|(i, _)| pids.get(*i).copied().flatten().is_none())
                 .map(|(_, id)| format!("edge:{id}"))
+                .chain(raw_first_faces(inner))
                 .collect()
         }
         _ => Vec::new(),
     }
+}
+
+/// The first faces of a chamfer that have no persistent id.
+fn raw_first_faces(inner: &Value) -> Vec<String> {
+    let list = |key: &str| {
+        inner
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let pids = list("first_face_pids");
+    list("first_faces")
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| pids.get(*i).is_none_or(Value::is_null))
+        .map(|(_, id)| format!("face:{id}"))
+        .collect()
 }
 
 /// The `dispatch_generic` arms that resolve a face or edge through
@@ -4207,14 +4433,6 @@ mod tests {
         let outcome = rebuild_model_from_events(&mut model, &[event]);
         assert_eq!(outcome.events_applied, 0);
         assert_eq!(outcome.events_skipped, 1);
-    }
-
-    #[test]
-    fn parse_fillet_radius_constant() {
-        let p = serde_json::json!({"fillet_type": "Constant(2.5)"});
-        assert_eq!(parse_fillet_constant_radius(&p), Some(2.5));
-        let p2 = serde_json::json!({"fillet_type": "Variable(1.0, 2.0)"});
-        assert_eq!(parse_fillet_constant_radius(&p2), None);
     }
 
     // ---- #11 slice 40-G: replay-driven persistent-id lineage ----
@@ -5232,12 +5450,10 @@ mod tests {
     // precedence change — not a guess.
     //
     // Replay therefore reads `fillet_type` FIRST and only falls back to
-    // the `radius` scalar when the event carries no parsable constant
-    // profile — which covers both the truly-old (pre-`radius`) events and
-    // the non-Constant profile kinds, whose Debug forms
-    // (`Variable(`, `VariableStations(`, `PerEdgeConstant(`,
-    // `PerEdgeProfile(`, `Function(`, `Chord(`) are all distinct from
-    // `Constant(` and so never match the parser.
+    // the `radius` scalar when the event carries no `fillet_type`. The
+    // other kinds, whose Debug forms (`Variable(`, `VariableStations(`,
+    // `PerEdgeConstant(`, `PerEdgeProfile(`, `Function(`, `Chord(`) are all
+    // distinct from `Constant(`, are built from `edge_radii` or refused.
     // ==================================================================
 
     /// A 4×4×4 box event. `validate_fillet_parameters` rejects a 5.0
@@ -5410,45 +5626,26 @@ mod tests {
         );
     }
 
-    /// GUARD (the case the flip could actually regress): a NON-Constant
-    /// `fillet_type` must keep falling through to the `radius` scalar.
-    /// `PerEdgeConstant(...)` is the adversarial string — it *ends* in a
-    /// constant-looking payload and contains the substring `Constant(`,
-    /// so a prefix check written as `contains` instead of `strip_prefix`
-    /// would reroute this event onto the per-edge value (2.0) instead of
-    /// the recorded default (0.5). The numbers are deliberately different
-    /// so the test can tell them apart.
+    /// Where the text does not say the radius of the step's own edge, `radius` is
+    /// a default nobody asked for: refused naming the text, never built from it.
     #[test]
-    fn non_constant_fillet_type_still_falls_back_to_the_radius_scalar() {
+    fn a_fillet_type_that_does_not_say_its_radii_is_refused() {
         for fillet_type in [
-            "PerEdgeConstant([(3, 2.0)])",
-            "Variable(2.0, 3.0)",
-            "VariableStations([(0.0, 2.0), (1.0, 3.0)])",
-            "PerEdgeProfile([(3, Radius(Constant(2.0)))])",
-            "Chord(2.0)",
+            "PerEdgeConstant([(9999, 2.0)])",
+            "PerEdgeProfile([(9999, Radius(Constant(2.0)))])",
+            "Variable(2.0)",
             "Function(\"<function>\")",
         ] {
-            let (mut model, cert) = task14_replay_fillet(serde_json::json!({
+            let (_, cert) = task14_replay_fillet(serde_json::json!({
                 "fillet_type": fillet_type,
                 "radius": 0.5,
                 "propagation": "Tangent",
                 "preserve_edges": true,
                 "quality": "Standard"
             }));
-            assert!(
-                cert.first_break().is_none(),
-                "a non-Constant `fillet_type` ({fillet_type}) must fall back to \
-                 the recorded radius scalar, not break: {:?}",
-                cert.first_break()
-            );
-            let solid = task14_only_solid(&model);
-            let replayed = task14_volume(&mut model, solid);
-            assert!(
-                (replayed - task14_reference_volume(0.5)).abs() < 1e-9,
-                "`{fillet_type}` carries no parsable constant profile, so replay \
-                 must use the 0.5 scalar — never a number scraped out of the \
-                 Debug string; got {replayed}"
-            );
+            let broken = format!("{:?}", cert.first_break());
+            let name = fillet_type.split('(').next().unwrap_or_default();
+            assert!(broken.contains(name), "{fillet_type}: {broken}");
         }
     }
 
@@ -5522,12 +5719,10 @@ mod tests {
         );
     }
 
-    /// GUARD: a radius mould on a NON-Constant `fillet_type` must leave the
-    /// profile string verbatim (there is no single constant a scalar could
-    /// replace) and simply apply the moulded scalar — the pre-existing
-    /// constant-only reconstruction, unchanged by #14.
+    /// An edit of `radius` does not turn an old event of a changing radius into a
+    /// constant one: refused as it is without the edit.
     #[test]
-    fn a_radius_mould_on_a_non_constant_profile_applies_the_scalar() {
+    fn a_radius_mould_does_not_make_a_changing_radius_one() {
         let edge = task14_box_edge();
         let mut fillet = mk_event(
             "fillet_edges",
@@ -5547,20 +5742,10 @@ mod tests {
         mould.operation = crate::mould::mould_operation(1, None, "radius", 0.5);
         mould.sequence_number = 2;
 
-        let (mut model, cert) =
+        let (_, cert) =
             crate::rebuild_certificate::certify_rebuild(&[task14_box4(0), fillet, mould], Some(1));
-        assert!(
-            cert.first_break().is_none(),
-            "the moulded non-Constant fillet must rebuild: {:?}",
-            cert.first_break()
-        );
-        let solid = task14_only_solid(&model);
-        let replayed = task14_volume(&mut model, solid);
-        assert!(
-            (replayed - task14_reference_volume(0.5)).abs() < 1e-9,
-            "a non-Constant profile carries no parsable constant, so the moulded \
-             0.5 scalar must be applied; got {replayed}"
-        );
+        let broken = format!("{:?}", cert.first_break());
+        assert!(broken.contains("Variable(2.0, 3.0)"), "{broken}");
     }
 
     /// GUARD: an event with ONLY the `radius` scalar and no `fillet_type`

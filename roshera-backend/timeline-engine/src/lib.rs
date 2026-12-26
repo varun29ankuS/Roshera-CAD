@@ -19,6 +19,7 @@ pub mod types;
 
 // Re-export timeline_impl types
 pub use timeline_impl::{BranchInfo, ReplayResult, TimelineState};
+mod blend_text;
 pub mod branch;
 pub mod brep_serialization;
 pub mod cache;

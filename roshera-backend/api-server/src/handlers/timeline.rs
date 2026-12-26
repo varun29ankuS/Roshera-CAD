@@ -3562,6 +3562,19 @@ pub async fn mould_parameter(
         ));
     }
 
+    if let Some(reason) = timeline_engine::mould::refused_edit(target, &parameter) {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "status": "MouldRejected",
+                "reason": reason,
+                "kind": "NotOneSize",
+                "target_sequence": target_sequence,
+                "parameter": parameter,
+            })),
+        ));
+    }
+
     // ── Honesty pre-check: CERTIFY the edit on a scratch model ────────
     // Build the candidate log (current events + the proposed override) and a
     // baseline (current events), and certify each rebuild (#64 Slice 5,

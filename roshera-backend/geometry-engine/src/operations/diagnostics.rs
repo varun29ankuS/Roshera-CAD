@@ -187,6 +187,12 @@ pub enum VertexBlendUnsupportedReason {
     /// ([`BlendVertexKind::Mixed`]). Single-sign corner patches are
     /// not defined for sign-change neighbourhoods.
     MixedConvexity,
+    /// Convex and concave edges meet at the vertex and this corner is outside
+    /// what the kernel can make right; `detail` says why.
+    MixedCorner {
+        /// The reason, said of the corner.
+        detail: String,
+    },
     /// Vertex is [`BlendVertexKind::Smooth`] — no corner exists to
     /// blend, the dihedral is continuous through the vertex.
     SmoothVertex,
@@ -240,6 +246,7 @@ impl std::fmt::Display for VertexBlendUnsupportedReason {
                     "mixed convex/concave incidence — sign change not supported"
                 )
             }
+            VertexBlendUnsupportedReason::MixedCorner { detail } => write!(f, "{detail}"),
             VertexBlendUnsupportedReason::SmoothVertex => {
                 write!(f, "vertex is smooth — no corner to blend")
             }

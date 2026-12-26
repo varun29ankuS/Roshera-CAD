@@ -13,6 +13,7 @@
  *   (f1) the result's filleted_edges is the server's built list, not the
  *        edge_ids sent, and skipped_edges carries the server's reasons;
  *   (f2) a server answer with no report gives filleted_edges null — no guess;
+ *   (f4) the corner shape asked for (`mixed_corner`) reaches the server;
  *   (f3) the premise holds in the server source: the endpoint answers
  *        `filleted_edges` and `skipped_edges` from the kernel report.
  *
@@ -119,6 +120,17 @@ await check("(f2) no report from the server gives null, not the request", async 
   const out = jsonOf(result);
   assert.equal(out.filleted_edges, null);
   assert.deepEqual(out.skipped_edges, []);
+});
+
+await check("(f4) the corner shape asked for is sent, and none is sent when none is", async () => {
+  const sentFor = async (extra) => {
+    seen = [];
+    const r = await call("fillet_edges", { part_id: 7, radius: 20, edge_ids: [5], ...extra });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    return seen.find((s) => s.url === "/api/geometry/fillet").body;
+  };
+  assert.equal((await sentFor({ mixed_corner: "raised" })).mixed_corner, "raised");
+  assert.equal("mixed_corner" in (await sentFor({})), false);
 });
 
 await check("(f3) the server answers the kernel's report", async () => {

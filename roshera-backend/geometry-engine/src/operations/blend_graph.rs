@@ -2010,7 +2010,7 @@ fn fillet_cap_spine(
     fillet_face: FaceId,
     v_pos: Point3,
 ) -> Result<FilletCapSpine, PostSurgeryCornerError> {
-    use crate::primitives::fillet_surfaces::CylindricalFillet;
+    use crate::primitives::fillet_surfaces::straight_round;
 
     let face = model
         .faces
@@ -2020,27 +2020,11 @@ fn fillet_cap_spine(
         .surfaces
         .get(face.surface_id)
         .ok_or(PostSurgeryCornerError::MissingTopology)?;
-    let fillet = surface
-        .as_any()
-        .downcast_ref::<CylindricalFillet>()
-        .ok_or(PostSurgeryCornerError::FilletNotCylinder)?;
-
-    if !(fillet.radius > 0.0 && fillet.radius.is_finite()) {
+    let (origin, axis_dir, radius) =
+        straight_round(surface).ok_or(PostSurgeryCornerError::FilletNotCylinder)?;
+    if !(radius > 0.0 && radius.is_finite()) {
         return Err(PostSurgeryCornerError::InvalidRadius);
     }
-
-    // Cylinder axis = spine tangent (constant for a straight-edge
-    // constant-radius fillet); spine origin = any spine point.
-    let axis_dir = fillet
-        .spine
-        .tangent_at(0.0)
-        .map_err(|_| PostSurgeryCornerError::DegenerateAxisSystem)?
-        .normalize()
-        .map_err(|_| PostSurgeryCornerError::DegenerateAxisSystem)?;
-    let origin = fillet
-        .spine
-        .point_at(0.0)
-        .map_err(|_| PostSurgeryCornerError::MissingTopology)?;
 
     // Foot of V on the axis line through the spine origin.
     let w = v_pos - origin;
@@ -2054,7 +2038,7 @@ fn fillet_cap_spine(
     Ok(FilletCapSpine {
         q,
         axis_dir,
-        radius: fillet.radius,
+        radius,
     })
 }
 

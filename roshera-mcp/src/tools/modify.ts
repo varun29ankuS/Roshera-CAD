@@ -175,9 +175,15 @@ export function registerModifyTools(server: ToolHost) {
         .describe(
           "edges to round (from select_edge or a render 'ids' legend); omit for ALL edges",
         ),
+      mixed_corner: z
+        .enum(["hollow", "raised"])
+        .optional()
+        .describe(
+          "shape where convex and concave edges meet at one vertex: hollow (default) or raised",
+        ),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ part_id, radius, edge_ids, acknowledge_unsound }) => {
+    async ({ part_id, radius, edge_ids, mixed_corner, acknowledge_unsound }) => {
       try {
         const object = await uuidForPart(part_id);
         const allEdges = !(edge_ids && edge_ids.length > 0);
@@ -191,6 +197,7 @@ export function registerModifyTools(server: ToolHost) {
           edges,
           radius,
           all_edges: allEdges,
+          ...(mixed_corner ? { mixed_corner } : {}),
           ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
         });
         const id = r.solid_id ?? part_id;

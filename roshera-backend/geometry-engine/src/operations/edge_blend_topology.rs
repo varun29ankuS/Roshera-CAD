@@ -473,11 +473,11 @@ fn find_third_face_at_vertex(
     }
 }
 
-/// Replace `old_edge` with `new_edge` in `face_id`'s outer loop and
+/// Replace `old_edge` with `new_edge` in the loop of `face_id` it lies on and
 /// re-vertex the loop neighbours so loop continuity is preserved.
 ///
 /// Pre-conditions
-/// * `face_id`'s outer loop contains `old_edge` exactly once.
+/// * One loop of `face_id` contains `old_edge`, exactly once.
 /// * `old_v0`/`old_v1` are the endpoints of `old_edge`.
 /// * `new_edge` was created with vertex pair `(new_v0, new_v1)` going
 ///   in the same canonical direction as `old_edge` did
@@ -502,7 +502,20 @@ fn splice_face_along_edge(
             .faces
             .get(face_id)
             .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {} missing", face_id)))?;
-        face.outer_loop
+        // The mouth of a pocket is a hole in the face it opens on.
+        face.all_loops()
+            .into_iter()
+            .find(|&l| {
+                model
+                    .loops
+                    .get(l)
+                    .is_some_and(|l| l.edges.contains(&old_edge))
+            })
+            .ok_or_else(|| {
+                OperationError::InvalidGeometry(format!(
+                    "Face {face_id} has no loop containing edge {old_edge}"
+                ))
+            })?
     };
 
     // Locate old_edge in the loop.
@@ -524,7 +537,7 @@ fn splice_face_along_edge(
             .position(|&e| e == old_edge)
             .ok_or_else(|| {
                 OperationError::InvalidGeometry(format!(
-                    "Face {} outer loop does not contain edge {}",
+                    "Face {} loop does not contain edge {}",
                     face_id, old_edge
                 ))
             })?;
@@ -942,7 +955,7 @@ mod surgery_tests {
 /// circle — into several co-curve arcs joined at 2-valent smooth vertices.
 /// Blending that arc CHAIN per-edge cannot coordinate the shared adjacent
 /// faces: one arc's splice removes a sibling arc's edge that the sibling's
-/// splice still needs ("Face N outer loop does not contain edge M"), and the
+/// splice still needs ("Face N has no loop containing edge M"), and the
 /// blend pre-flight reads the 2-valent joints as shared CORNER vertices and
 /// refuses. Merging the arcs back into the single canonical edge — for a
 /// closed rim, the standard cylinder-lateral closed-circle edge — restores the

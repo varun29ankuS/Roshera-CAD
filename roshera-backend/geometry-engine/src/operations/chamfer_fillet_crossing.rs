@@ -80,8 +80,8 @@ use crate::primitives::{
     curve::{Arc, Curve, Ellipse, Line, ParameterRange},
     edge::{EdgeId, EdgeOrientation},
     face::FaceId,
-    fillet_surfaces::CylindricalFillet,
-    solid::SolidId,
+    fillet_surfaces::{straight_round, CylindricalFillet},
+    solid::{BlendKind, SolidId},
     topology_builder::BRepModel,
     vertex::VertexId,
 };
@@ -480,11 +480,19 @@ fn plan_one_endpoint(
     let Some(surface) = model.surfaces.get(face.surface_id) else {
         return Ok(None);
     };
-    let Some(cf) = surface.as_any().downcast_ref::<CylindricalFillet>() else {
+    // A fillet that runs on past a corner is kept on a plain cylinder; any other
+    // plain cylinder is a wall, not a fillet.
+    let cf = surface.as_any().downcast_ref::<CylindricalFillet>();
+    let kind = model
+        .solids
+        .get(solid_id)
+        .and_then(|s| s.blend_kind_at_face(fillet_face));
+    if cf.is_none() && kind != Some(BlendKind::Fillet) {
         return Ok(None);
-    };
-    let Some(spine) = cf.spine.as_any().downcast_ref::<Line>() else {
-        return Ok(None); // curved-spine fillet — out of scope, legacy path
+    }
+    // `None` on a curved spine: out of scope, legacy path.
+    let Some((c0, axis, radius)) = straight_round(surface) else {
+        return Ok(None);
     };
     let planar = |fid: FaceId| {
         model
@@ -522,14 +530,6 @@ fn plan_one_endpoint(
     let last2 = offsets2.len() - 1;
     let (end1, far1) = if at_t1_end { (last1, 0) } else { (0, last1) };
     let (end2, far2) = if at_t1_end { (last2, 0) } else { (0, last2) };
-
-    // Cylinder frame from the straight spine.
-    let axis = match (spine.end - spine.start).normalize() {
-        Ok(a) => a,
-        Err(_) => return Ok(None),
-    };
-    let c0 = spine.start;
-    let radius = cf.radius;
 
     // Corrected rail endpoints on the fillet boundary.
     let dir1 = match (offsets1[end1] - offsets1[far1]).normalize() {
@@ -664,6 +664,12 @@ fn plan_one_endpoint(
         let rel_c = t_mid.cos();
         let rel_s = t_mid.sin();
         let pm = center + major_dir * (semi_major * rel_c) + minor_dir * (semi_minor * rel_s);
+        // On a plain cylinder there is no chart that ends with the fillet: the
+        // fillet turns less than half round between its two faces, so the
+        // short branch between them is the one on it.
+        let Some(cf) = cf else {
+            return true;
+        };
         // Exact chart inversion (straight spine — guaranteed by the
         // downcast gate above); round-trip closure is then a true
         // on-patch membership test, immune to iterative-projection

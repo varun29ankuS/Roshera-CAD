@@ -165,19 +165,19 @@ pub fn recognize_features(solid_id: u32, model: &BRepModel) -> Vec<RecognizedFea
 
             match surface.surface_type() {
                 SurfaceType::Cylinder => {
-                    if let Some(cyl) = surface.as_any().downcast_ref::<Cylinder>() {
-                        cylindrical_faces.push((
-                            face_id,
-                            cyl.radius,
-                            [cyl.axis.x, cyl.axis.y, cyl.axis.z],
-                        ));
-                    } else if let Some(fc) =
+                    if let Some(fc) =
                         crate::dfm::analyzers::features::fillet_cylinder(model, face_id)
                     {
                         // A constant-radius blend on a straight edge: it
                         // reports a cylinder but is the fillet op's own
                         // surface, read exactly (radius = the fillet's).
                         fillet_faces.push((face_id, fc.radius));
+                    } else if let Some(cyl) = surface.as_any().downcast_ref::<Cylinder>() {
+                        cylindrical_faces.push((
+                            face_id,
+                            cyl.radius,
+                            [cyl.axis.x, cyl.axis.y, cyl.axis.z],
+                        ));
                     }
                 }
                 SurfaceType::Torus => {

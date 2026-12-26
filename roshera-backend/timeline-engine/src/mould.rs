@@ -46,7 +46,11 @@
 //! no-op (see `resolve_target`).
 
 use crate::types::{Operation, TimelineEvent};
-use serde_json::{json, Value};
+use geometry_engine::operations::blend_graph::{BlendRadius, EdgeFilletProfile};
+use geometry_engine::operations::chamfer::ChamferType;
+use geometry_engine::operations::fillet::FilletType;
+use geometry_engine::primitives::edge::EdgeId;
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -494,6 +498,11 @@ impl OverrideSet {
                     // encodes the same quantity twice, re-state the textual
                     // sibling too — see `reconcile_redundant_encodings`.
                     reconcile_redundant_encodings(inner, param, value);
+                    if let Err(why) = restate_blend(command_type, inner, param, value) {
+                        if let Some(obj) = inner.as_object_mut() {
+                            obj.insert(REFUSED_EDIT_KEY.to_string(), json!(why));
+                        }
+                    }
                 }
             }
         }
@@ -556,9 +565,7 @@ fn find_numeric_recursive(value: &Value, key: &str) -> bool {
 /// applying the profile's constant, and that stale scalar quarantined live
 /// documents with `Invalid radius: 5`).
 ///
-/// `chamfer_edges` also records a `chamfer_type` string beside `distance1`,
-/// but its replay arm reads only the number and never parses the string, so
-/// there is nothing to keep in step; it is deliberately not listed here.
+/// A chamfer's text holds two sizes under one key: see [`restate_chamfer`].
 const REDUNDANT_PROFILE_ENCODINGS: &[(&str, &str)] = &[("radius", "fillet_type")];
 
 /// After a numeric mould rewrites `key`, re-state any sibling textual
@@ -576,8 +583,7 @@ const REDUNDANT_PROFILE_ENCODINGS: &[(&str, &str)] = &[("radius", "fillet_type")
 /// Only a `Constant(<x>)` profile is re-stated. `Variable(...)`,
 /// `VariableStations(...)`, `PerEdgeConstant(...)`, `PerEdgeProfile(...)`,
 /// `Chord(...)` and `Function(...)` encode no single constant that one scalar
-/// could replace, so they are left verbatim — replay does not parse them
-/// either, and falls back to the moulded scalar.
+/// could replace, so they are left to [`restate_blend`].
 fn reconcile_redundant_encodings(value: &mut Value, key: &str, new_value: f64) -> bool {
     let Some(profile_key) = REDUNDANT_PROFILE_ENCODINGS
         .iter()
@@ -589,11 +595,127 @@ fn reconcile_redundant_encodings(value: &mut Value, key: &str, new_value: f64) -
     restate_constant_profile(value, key, profile_key, new_value)
 }
 
+/// Set by an edit the step cannot take: replay refuses the step with this reason
+/// instead of rebuilding it without the edit.
+pub(crate) const REFUSED_EDIT_KEY: &str = "refused_edit";
+
+/// Why setting `parameter` of `event` is no edit it can take, if it is not.
+pub fn refused_edit(event: &TimelineEvent, parameter: &str) -> Option<String> {
+    let Operation::Generic {
+        command_type,
+        parameters,
+    } = &event.operation
+    else {
+        return None;
+    };
+    let mut inner = envelope_params(parameters).clone();
+    restate_blend(command_type, &mut inner, parameter, 1.0).err()
+}
+
+/// Carries an edit of a blend's size to what the step records beside it, or
+/// says why the blend has no such size of its own.
+fn restate_blend(command: &str, inner: &mut Value, key: &str, new: f64) -> Result<(), String> {
+    let Some(obj) = inner.as_object_mut() else {
+        return Ok(());
+    };
+    match (command, key) {
+        ("fillet_edges", "radius") => restate_fillet(obj, new),
+        ("chamfer_edges", "distance1" | "distance2" | "angle") => restate_chamfer(obj, key, new),
+        _ => Ok(()),
+    }
+}
+
+/// A fillet given edge by edge is rebuilt from its `edge_radii`, or from its
+/// text where it is older than those, not from `radius`: one radius on every
+/// edge is set on every edge; different ones have no single radius to set.
+fn restate_fillet(obj: &mut Map<String, Value>, new: f64) -> Result<(), String> {
+    if let Some(Value::Array(radii)) = obj.get_mut("edge_radii") {
+        let one =
+            radii.first().is_some_and(Value::is_number) && radii.iter().all(|r| *r == radii[0]);
+        if !one {
+            let mut said: Vec<String> = Vec::new();
+            for r in radii.iter().map(Value::to_string) {
+                if !said.contains(&r) {
+                    said.push(r);
+                }
+            }
+            return Err(format!(
+                "the fillet has different radii along its edges ({}): there is no one radius to set",
+                said.join(", ")
+            ));
+        }
+        radii.iter_mut().for_each(|r| *r = json!(new));
+        obj.insert(
+            "fillet_type".to_string(),
+            json!(format!("Constant({new:?})")),
+        );
+        return Ok(());
+    }
+    let Some(text) = obj.get("fillet_type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let edge_by_edge: Option<Vec<(EdgeId, f64)>> = match crate::blend_text::fillet(text) {
+        Some(FilletType::Constant(_)) => return Ok(()),
+        Some(FilletType::PerEdgeConstant(m)) => Some(m.into_iter().collect()),
+        Some(FilletType::PerEdgeProfile(m)) => m
+            .into_iter()
+            .map(|(e, p)| match p {
+                EdgeFilletProfile::Radius(BlendRadius::Constant(r)) => Some((e, r)),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    match edge_by_edge {
+        Some(m) if m.iter().all(|(_, r)| *r == m[0].1) => {
+            let all = FilletType::PerEdgeConstant(m.iter().map(|(e, _)| (*e, new)).collect());
+            obj.insert("fillet_type".to_string(), json!(format!("{all:?}")));
+            Ok(())
+        }
+        _ => Err(format!(
+            "the fillet was made with {text}: there is no one radius to set"
+        )),
+    }
+}
+
+/// A chamfer is rebuilt from its text: the edit is set there, and in each number
+/// that says the same.
+fn restate_chamfer(obj: &mut Map<String, Value>, key: &str, new: f64) -> Result<(), String> {
+    let text = match obj.get("chamfer_type").and_then(Value::as_str) {
+        Some(text) => text.to_string(),
+        // Without the text it is an equal one of `distance1`.
+        None if key == "distance1" => return Ok(()),
+        None => return Err("the chamfer has one distance, distance1".to_string()),
+    };
+    let edited = match (crate::blend_text::chamfer(&text), key) {
+        (Some(ChamferType::EqualDistance(_)), "distance1") => ChamferType::EqualDistance(new),
+        (Some(ChamferType::TwoDistances(_, d2)), "distance1") => ChamferType::TwoDistances(new, d2),
+        (Some(ChamferType::TwoDistances(d1, _)), "distance2") => ChamferType::TwoDistances(d1, new),
+        (Some(ChamferType::DistanceAngle(_, a)), "distance1") => ChamferType::DistanceAngle(new, a),
+        (Some(ChamferType::DistanceAngle(d, _)), "angle") => ChamferType::DistanceAngle(d, new),
+        (Some(ChamferType::Angle(_)), "angle") => ChamferType::Angle(new),
+        (Some(ChamferType::EqualDistance(_)), _) => {
+            return Err(format!(
+                "the chamfer was made with {text}: both its distances are distance1, edit that"
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "the chamfer was made with {text}: it has no {key} of its own to set"
+            ))
+        }
+    };
+    if matches!(edited, ChamferType::EqualDistance(_)) {
+        obj.insert("distance2".to_string(), json!(new));
+    }
+    obj.insert("chamfer_type".to_string(), json!(format!("{edited:?}")));
+    Ok(())
+}
+
 /// Depth-first: in every object that carries BOTH a numeric `numeric_key` and
 /// a `profile_key` string of the form `Constant(<x>)`, re-state the profile at
 /// `new_value` using the kernel's own Debug form (`{:?}` on the `f64`, which is
-/// what `FilletType`'s `Debug` emits and what `parse_fillet_constant_radius`
-/// parses back).
+/// what `FilletType`'s `Debug` emits and [`crate::blend_text`] reads back).
 fn restate_constant_profile(
     value: &mut Value,
     numeric_key: &str,
@@ -744,6 +866,110 @@ mod tests {
             orig["params"]["Create3D"]["parameters"]["radius"],
             json!(3.0)
         );
+    }
+
+    /// A size a step records twice is set in both places, and one that no single
+    /// number states is not set at all.
+    #[test]
+    fn an_edit_never_leaves_a_blend_saying_two_things() {
+        let after = |kind: &str, params: Value, key: &str| {
+            let ev = generic_event(kind, 1, json!({ "params": params }));
+            let overrides = OverrideSet::collect(&[ev.clone(), mould_event(1, key, 3.0, 2)]);
+            let refused = refused_edit(&ev, key);
+            let Operation::Generic { parameters, .. } =
+                overrides.overridden_event(&ev).unwrap().operation
+            else {
+                panic!("generic")
+            };
+            (parameters["params"].clone(), refused)
+        };
+        let (p, refused) = after(
+            "fillet_edges",
+            json!({ "radius": 1.0, "fillet_type": "Chord(1.5)", "edge_radii": [1.0, 1.0] }),
+            "radius",
+        );
+        assert_eq!(refused, None);
+        assert_eq!(
+            p,
+            json!({ "radius": 3.0, "fillet_type": "Constant(3.0)", "edge_radii": [3.0, 3.0] })
+        );
+        // Older than `edge_radii`: the text is all there is.
+        let old = |text: &str| json!({ "radius": 5.0, "fillet_type": text });
+        let (p, refused) = after(
+            "fillet_edges",
+            old("PerEdgeConstant([(1, 2.0), (4, 2.0)])"),
+            "radius",
+        );
+        assert_eq!(refused, None);
+        assert_eq!(
+            p,
+            json!({ "radius": 3.0, "fillet_type": "PerEdgeConstant([(1, 3.0), (4, 3.0)])" })
+        );
+        for text in [
+            "PerEdgeConstant([(1, 2.0), (4, 1.0)])",
+            "Chord(2.0)",
+            "Constant(2",
+        ] {
+            assert!(after("fillet_edges", old(text), "radius")
+                .1
+                .unwrap()
+                .contains(text));
+        }
+        for radii in [json!([1.0, 2.0]), json!([1.0, { "linear": [1.0, 2.0] }])] {
+            let (p, refused) = after(
+                "fillet_edges",
+                json!({ "radius": 1.0, "fillet_type": "PerEdge", "edge_radii": radii }),
+                "radius",
+            );
+            let why = refused.unwrap();
+            assert!(why.contains("1.0") && why.contains("2.0"), "{why}");
+            assert_eq!(p[REFUSED_EDIT_KEY], json!(why));
+        }
+        let chamfer = |text: &str| json!({ "distance1": 1.0, "distance2": 2.0, "angle": 0.5, "chamfer_type": text });
+        for (text, key, want) in [
+            (
+                "EqualDistance(1.0)",
+                "distance1",
+                Some("EqualDistance(3.0)"),
+            ),
+            ("EqualDistance(1.0)", "distance2", None),
+            (
+                "TwoDistances(1.0, 2.0)",
+                "distance1",
+                Some("TwoDistances(3.0, 2.0)"),
+            ),
+            (
+                "TwoDistances(1.0, 2.0)",
+                "distance2",
+                Some("TwoDistances(1.0, 3.0)"),
+            ),
+            (
+                "DistanceAngle(1.0, 0.5)",
+                "distance1",
+                Some("DistanceAngle(3.0, 0.5)"),
+            ),
+            ("DistanceAngle(1.0, 0.5)", "distance2", None),
+            (
+                "DistanceAngle(1.0, 0.5)",
+                "angle",
+                Some("DistanceAngle(1.0, 3.0)"),
+            ),
+            ("Angle(0.5)", "angle", Some("Angle(3.0)")),
+            ("Angle(0.5)", "distance1", None),
+        ] {
+            let (p, refused) = after("chamfer_edges", chamfer(text), key);
+            match want {
+                Some(want) => {
+                    assert_eq!(refused, None, "{text} {key}");
+                    assert_eq!(p["chamfer_type"], want);
+                    assert_eq!(p[key], 3.0);
+                }
+                None => assert!(refused.unwrap().contains(text), "{text} {key}"),
+            }
+        }
+        let bare = json!({ "distance1": 1.0, "distance2": 1.0 });
+        assert_eq!(after("chamfer_edges", bare.clone(), "distance1").1, None);
+        assert!(after("chamfer_edges", bare, "distance2").1.is_some());
     }
 
     #[test]

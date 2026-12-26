@@ -42,7 +42,9 @@ use crate::primitives::{
 use std::collections::{HashMap, HashSet};
 
 // Import robust numerical methods
+use super::fillet_clearance::{hole_under, into_face};
 use super::fillet_robust::*;
+use super::mixed_corner::{Corners, MixedCornerShape};
 
 /// Options for fillet operations
 #[derive(Debug, Clone)]
@@ -126,6 +128,10 @@ pub struct FilletOptions {
     /// explicit selections — it only routes the all-edges request to
     /// the graceful pre-filter.
     pub graceful_corner_skip: bool,
+
+    /// The shape taken where convex and concave filleted edges meet at one
+    /// vertex. Default [`MixedCornerShape::Hollow`]. Recorded in the event.
+    pub mixed_corner: MixedCornerShape,
 }
 
 impl Default for FilletOptions {
@@ -140,6 +146,7 @@ impl Default for FilletOptions {
             partial_corner_vertices: Vec::new(),
             seam_continuity: SeamContinuity::default(),
             graceful_corner_skip: false,
+            mixed_corner: MixedCornerShape::default(),
         }
     }
 }
@@ -427,7 +434,7 @@ fn fillet_edges_unguarded(
     model: &mut BRepModel,
     solid_id: SolidId,
     mut edges: Vec<EdgeId>,
-    options: FilletOptions,
+    mut options: FilletOptions,
 ) -> OperationResult<FilletReport> {
     // Heal over-split topology before blending: a boolean can split one smooth
     // curve (e.g. a drilled hole's rim circle) into several co-curve arcs joined
@@ -517,195 +524,18 @@ fn fillet_edges_unguarded(
         }
     }
 
-    // ALL-edges "round what it can" pre-filter (live-dogfood fix,
-    // 2026-07-12). When the caller opts into `graceful_corner_skip` (the
-    // `fillet ALL edges` path — no explicit `edge_ids`), DROP up front every
-    // edge incident to a corner whose same-kind patch synthesis is not yet
-    // implemented (`ConcaveCorner { degree: 1 | 2 }` — e.g. a blind bore rim
-    // meeting a pocket floor — `Mixed` / `Cliff`, non-apex convex degrees)
-    // AND every single-edge termination that is not a clean 3-valent corner
-    // (surgery's `find_third_face_at_vertex` would 500 with "No face
-    // perpendicular to blend … requires a 3-valent corner"). Rounding the
-    // rest honours the `fillet_edges` contract ("seams / over-radius edges
-    // are SKIPPED — it rounds everything it can rather than refusing the
-    // whole op"); without this, ONE unsupported corner made the entry-point
-    // `validate_corner_compatibility` (or later corner surgery) refuse the
-    // ENTIRE operation. Skipped corners are reported, never silently
-    // dropped. The EXPLICIT-`edge_ids` contract (`graceful_corner_skip ==
-    // false`) is untouched: it still honest-refuses via the pre-flight.
+    // Round what can be rounded: drop the edges that cannot be, each named with
+    // its reason, before anything looks at the rest.
     if options.graceful_corner_skip && edges.len() > 1 {
-        let (keep, skipped_corners) = retain_all_mode_synthesizable_edges(
-            model,
-            solid_id,
-            &edges,
-            &options.partial_corner_vertices,
-        );
-        if keep.len() < edges.len() {
-            if keep.is_empty() {
-                // Nothing is roundable — refuse cleanly (transactionally: the
-                // model is untouched here) with a typed reason naming an
-                // offending corner rather than a surgery crash.
-                let (vertex, kind) = skipped_corners
-                    .first()
-                    .copied()
-                    .unwrap_or((0, BlendVertexKind::Cliff));
-                return Err(OperationError::BlendFailed(Box::new(
-                    BlendFailure::VertexBlendUnsupported {
-                        vertex,
-                        kind,
-                        reason: VertexBlendUnsupportedReason::NonManifoldNeighbourhood,
-                    },
-                )));
-            }
-            tracing::warn!(
-                target: "geometry_engine::blend",
-                "fillet (all-edges): skipping {} corner(s) whose patch synthesis is \
-                 unimplemented — {:?}; rounding {} of {} candidate edge(s)",
-                skipped_corners.len(),
-                skipped_corners,
-                keep.len(),
-                edges.len(),
-            );
-            for &e in edges.iter().filter(|e| !keep.contains(e)) {
-                // Name the skipped corner at one of this edge's endpoints;
-                // an edge with no such corner was dropped because the
-                // blend graph does not accept it (seam / open boundary).
-                let corner = model.edges.get(e).and_then(|ed| {
-                    skipped_corners
-                        .iter()
-                        .find(|(v, _)| *v == ed.start_vertex || *v == ed.end_vertex)
-                        .copied()
-                });
-                let reason = match corner {
-                    Some((vertex, corner)) => {
-                        BlendEdgeSkipReason::UnsupportedCorner { vertex, corner }
-                    }
-                    None => BlendEdgeSkipReason::NotFilletable,
-                };
-                skipped.push((e, reason));
-            }
-            edges.retain(|e| keep.contains(e));
-        }
+        edges = roundable(model, solid_id, edges, &options, &chord_radii, &mut skipped)?;
     }
-
-    // ALL-edges over-height rim pre-filter (live-dogfood fix, 2026-07-12). A
-    // closed plane–cylinder rim whose fillet radius would exceed the wall's
-    // AVAILABLE axial height collapses the lateral surface; `cylinder_rim_fillet`
-    // rejects it mid-surgery ("exceeds available cylinder height … the lateral
-    // surface would collapse"). Under `graceful_corner_skip` that mid-surgery
-    // refusal would roll back and abort the WHOLE "round what it can" op on one
-    // bad rim — exactly the contract this mode promises to avoid. Mirror the
-    // corner pre-filter: DROP such rims up front (geometry-derived available
-    // height via `plane_cylinder_rim_available_height`, so a stale / inverted
-    // stored `height_limits` — degenerate or negative — is caught too) and round
-    // the rest, reporting the skip via `tracing::warn`. The explicit-`edge_ids`
-    // path (`graceful_corner_skip == false`) is untouched: it still hits the
-    // honest per-rim refusal.
-    if options.graceful_corner_skip && edges.len() > 1 {
-        let margin = options.common.tolerance.distance();
-        let over_height: Vec<EdgeId> = edges
-            .iter()
-            .copied()
-            .filter(|&e| {
-                let r = edge_representative_radius(&options, &chord_radii, e);
-                r > 0.0
-                    && plane_cylinder_rim_available_height(model, e)
-                        .is_some_and(|avail| r >= avail - margin)
-            })
-            .collect();
-        if !over_height.is_empty() {
-            let kept = edges.len() - over_height.len();
-            if kept == 0 {
-                // Nothing roundable — refuse cleanly (model untouched here) with
-                // the concrete per-rim reason rather than a surgery crash.
-                let e = over_height[0];
-                let avail = plane_cylinder_rim_available_height(model, e).unwrap_or(0.0);
-                let r = edge_representative_radius(&options, &chord_radii, e);
-                return Err(OperationError::InvalidGeometry(format!(
-                    "Fillet radius {r} too large for cylinder rim (edge {e}): exceeds \
-                     available cylinder height ({avail}); the lateral surface would collapse."
-                )));
-            }
-            tracing::warn!(
-                target: "geometry_engine::blend",
-                "fillet (all-edges): skipping {} over-height cylinder rim(s) {:?} (fillet \
-                 radius exceeds the available wall height); rounding {} of {} candidate edge(s)",
-                over_height.len(),
-                over_height,
-                kept,
-                edges.len(),
-            );
-            for &e in &over_height {
-                skipped.push((
-                    e,
-                    BlendEdgeSkipReason::RimHeightExceeded {
-                        radius: edge_representative_radius(&options, &chord_radii, e),
-                        available_height: plane_cylinder_rim_available_height(model, e)
-                            .unwrap_or(0.0),
-                    },
-                ));
-            }
-            edges.retain(|e| !over_height.contains(e));
-        }
-    }
-
-    // ALL-edges bore-rim OVERRUN pre-filter (live-dogfood fix, 2026-07-12). A
-    // CONCAVE closed bore-rim fillet grows the planar cap's opening from the
-    // bore radius R to R+r. On a CROWDED cap — a bore close to the cap's edge or
-    // to an adjacent hole, e.g. a ring of bores through a pocket floor — that
-    // enlarged opening runs OFF the cap boundary. The surgery still yields a
-    // combinatorially valid B-Rep, but the cap face's 2D trimmed region
-    // self-overlaps (the enlarged hole contour crosses the outer boundary), so
-    // its CDT emits ZERO triangles → the whole solid tessellates "geometrically
-    // OPEN" and `validate_blend_geometric_closure` rolls the WHOLE graceful op
-    // back — the live symptom (a dense bored part 500s at an aggressive radius,
-    // succeeds at a small one, with a radius-independent boundary-edge count
-    // once the cap face fails entirely). Mirror the corner / over-height
-    // pre-filters: DROP such rims up front (geometry-derived clearance) and
-    // round the rest. The explicit-`edge_ids` path (`graceful_corner_skip ==
-    // false`) is untouched: it still hits the honest per-face closure refusal.
-    if options.graceful_corner_skip && edges.len() > 1 {
-        let overrun: Vec<EdgeId> = edges
-            .iter()
-            .copied()
-            .filter(|&e| {
-                plane_cap_bore_rim_fillet_overruns(
-                    model,
-                    e,
-                    edge_representative_radius(&options, &chord_radii, e),
-                )
-            })
-            .collect();
-        if !overrun.is_empty() {
-            let kept = edges.len() - overrun.len();
-            if kept == 0 {
-                // Nothing roundable — refuse cleanly (model untouched here) with
-                // the concrete per-rim reason rather than a broken-mesh rollback.
-                let e = overrun[0];
-                let r = edge_representative_radius(&options, &chord_radii, e);
-                return Err(OperationError::InvalidGeometry(format!(
-                    "Fillet radius {r} too large for bore rim (edge {e}): the rounded opening \
-                     would overrun the cap-face boundary (collide with a nearby wall or hole)."
-                )));
-            }
-            tracing::warn!(
-                target: "geometry_engine::blend",
-                "fillet (all-edges): skipping {} bore rim(s) {:?} whose fillet opening would \
-                 overrun the cap-face boundary; rounding {} of {} candidate edge(s)",
-                overrun.len(),
-                overrun,
-                kept,
-                edges.len(),
-            );
-            for &e in &overrun {
-                skipped.push((
-                    e,
-                    BlendEdgeSkipReason::BoreRimOverrun {
-                        radius: edge_representative_radius(&options, &chord_radii, e),
-                    },
-                ));
-            }
-            edges.retain(|e| !overrun.contains(e));
+    // A skipped edge takes its own radius with it; a radius for an edge nobody
+    // asked for is still refused below.
+    for (e, _) in &skipped {
+        match &mut options.fillet_type {
+            FilletType::PerEdgeConstant(map) => drop(map.remove(e)),
+            FilletType::PerEdgeProfile(map) => drop(map.remove(e)),
+            _ => {}
         }
     }
 
@@ -780,12 +610,23 @@ fn fillet_edges_unguarded(
             FilletType::Function(f) => max_finite_function_radius(f.as_ref()),
         };
 
+        // Corners of convex and concave edges: made as planned, or refused by
+        // name. Those that can be made need no other corner check.
+        let mixed = mixed_corners(model, solid_id, &edges, &options, &chord_radii);
+        if explicit {
+            if let Some(refusal) = mixed.refusal() {
+                return Err(refusal);
+            }
+        }
+        let mut cleared_corners = options.partial_corner_vertices.clone();
+        cleared_corners.extend(mixed.vertices());
+
         lifecycle::validate_can_apply(
             model,
             OpSpec::FilletEdges {
                 solid_id,
                 edges: &edges,
-                partial_corner_vertices: &options.partial_corner_vertices,
+                partial_corner_vertices: &cleared_corners,
                 setback: max_radius,
                 graceful_corner_skip: options.graceful_corner_skip,
             },
@@ -815,10 +656,7 @@ fn fillet_edges_unguarded(
         // op outputs) — replay falls back to transient-id remap there.
         let input_edge_pids_for_record: Vec<serde_json::Value> = input_edges_for_record
             .iter()
-            .map(|&e| match model.edge_pid(e) {
-                Some(p) => serde_json::Value::String(p.as_u128().to_string()),
-                None => serde_json::Value::Null,
-            })
+            .map(|&e| edge_pid_value(model, e))
             .collect();
 
         // CF-α: snapshot endpoint vertex IDs of every requested edge
@@ -886,100 +724,12 @@ fn fillet_edges_unguarded(
         let mut first_reject: Option<OperationError> = None;
         let mut preflight_rejects: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
         for &edge_id in &edges {
-            let radii_to_check: Vec<f64> = match &options.fillet_type {
-                FilletType::Constant(r) => vec![*r],
-                FilletType::Variable(r1, r2) => vec![*r1, *r2],
-                FilletType::VariableStations(samples) => samples.iter().map(|&(_, r)| r).collect(),
-                // F5-β.5: pick this edge's per-edge radius out of the
-                // map for half-edge-length bounds-checking. Missing
-                // keys are rejected by `validate_fillet_inputs`
-                // upstream; the fallback to the legacy
-                // `options.radius` here is purely defensive — if
-                // validation passes, the key is present.
-                FilletType::PerEdgeConstant(map) => {
-                    vec![map.get(&edge_id).copied().unwrap_or(options.radius)]
-                }
-                // F5-β.5.6/.7: per-edge profile — feed every sample
-                // of *this* edge's profile (not the global max) into
-                // the half-edge-length bounds check. `Radius(Constant)`
-                // → one sample, `Radius(Linear)` → two endpoints,
-                // `Radius(Variable)` → every station radius, `Chord`
-                // → the radius the seam measured for this edge (the
-                // raw chord value used to be fed here, which is a
-                // different quantity: on a 90° dihedral it overstates
-                // the radius by 41 %, on a shallow one it understates
-                // it without bound).
-                // Missing keys are rejected by `validate_fillet_inputs`
-                // upstream; the fallback to `options.radius` here is
-                // purely defensive — if validation passes, the key is
-                // present.
-                FilletType::PerEdgeProfile(map) => match map.get(&edge_id) {
-                    Some(EdgeFilletProfile::Radius(BlendRadius::Constant(r))) => vec![*r],
-                    Some(EdgeFilletProfile::Radius(BlendRadius::Linear { start, end })) => {
-                        vec![*start, *end]
-                    }
-                    Some(EdgeFilletProfile::Radius(BlendRadius::Variable(samples))) => {
-                        samples.iter().map(|&(_, r)| r).collect()
-                    }
-                    Some(EdgeFilletProfile::Chord(_)) => {
-                        vec![resolved_chord_radius(&chord_radii, edge_id)]
-                    }
-                    None => vec![options.radius],
-                },
-                // AUDIT 2026-09-03: the schedule is SAMPLED here, at
-                // the same density `create_function_radius_fillet`
-                // uses, and every sample is bounds-checked. The old
-                // `vec![1.0]` placeholder validated a radius nobody
-                // asked for — its comment claimed per-sample
-                // validation happened later, and it did not:
-                // `validate_fillet_parameters` has exactly one caller,
-                // this loop.
-                FilletType::Function(f) => sample_radius_function(f.as_ref()),
-                FilletType::Chord(_) => vec![resolved_chord_radius(&chord_radii, edge_id)],
-            };
-            let mut edge_ok = true;
-            for radius in radii_to_check {
-                // A non-finite radius slips through every comparison
-                // in `validate_fillet_parameters` (`NaN <= 0.0` and
-                // `NaN > min_neighbour` are both false), so refuse it
-                // here rather than letting it reach surface assembly.
-                if !radius.is_finite() {
-                    let e = OperationError::InvalidRadius(radius);
-                    preflight_rejects.push((
-                        edge_id,
-                        BlendEdgeSkipReason::Refused {
-                            detail: e.to_string(),
-                        },
-                    ));
-                    first_reject.get_or_insert(e);
-                    edge_ok = false;
-                    break;
-                }
-                if let Err(e) =
-                    validate_fillet_parameters(model, edge_id, radius, &options.common.tolerance)
-                {
-                    let reason = match &e {
-                        OperationError::InvalidRadius(r) if *r > 0.0 => {
-                            let neighbour =
-                                shortest_neighbour_edge(model, edge_id, &options.common.tolerance);
-                            BlendEdgeSkipReason::RadiusExceedsNeighbour {
-                                radius: *r,
-                                neighbour_edge: neighbour.map(|(n, _)| n),
-                                neighbour_length: neighbour.map(|(_, len)| len),
-                            }
-                        }
-                        other => BlendEdgeSkipReason::Refused {
-                            detail: other.to_string(),
-                        },
-                    };
+            match radius_refusal(model, edge_id, &options, &chord_radii) {
+                Some((reason, e)) => {
                     preflight_rejects.push((edge_id, reason));
                     first_reject.get_or_insert(e);
-                    edge_ok = false;
-                    break;
                 }
-            }
-            if edge_ok {
-                feasible.push(edge_id);
+                None => feasible.push(edge_id),
             }
         }
         if feasible.is_empty() && explicit && edges.len() > 1 {
@@ -1125,6 +875,14 @@ fn fillet_edges_unguarded(
             }
         }
 
+        // Persistent ids of the edges propagation added, taken before surgery
+        // like those of the requested ones.
+        let propagated: Vec<(EdgeId, serde_json::Value)> = selected_edges
+            .iter()
+            .filter(|e| !input_edges_for_record.contains(e))
+            .map(|&e| (e, edge_pid_value(model, e)))
+            .collect();
+
         // F3-δ.4: build the F2-β blend graph for the full selection.
         // The graph carries per-edge convexity / dihedral / manifold-
         // kind (F2-α cached classification), plus the per-corner
@@ -1247,12 +1005,49 @@ fn fillet_edges_unguarded(
                 selected_edges.retain(|e| filletable.contains(e));
             }
         }
-        let retained = retain_synthesizable_corner_edges(
-            model,
-            &filletable,
-            &exempt_vertices,
-            is_synthesizable_corner,
-        );
+        // Which corner of convex and concave edges an edge fell to.
+        let mut fell: HashMap<EdgeId, VertexId> = HashMap::new();
+        let mut retained = filletable.clone();
+        let mixed = loop {
+            let mut now: Vec<EdgeId> = retained.iter().copied().collect();
+            now.sort_unstable();
+            let mut mixed = mixed_corners(model, solid_id, &now, &options, &chord_radii);
+            if mixed.unmade.is_empty() {
+                let mut exempt = exempt_vertices.clone();
+                exempt.extend(mixed.vertices());
+                let kept = retain_synthesizable_corner_edges(
+                    model,
+                    &retained,
+                    &exempt,
+                    is_synthesizable_corner,
+                );
+                if kept.len() < retained.len() {
+                    retained = kept.into_iter().collect();
+                    continue;
+                }
+                blend_graph =
+                    blend_graph_of(model, solid_id, &now, &options, &chord_radii, &mixed)?;
+                mixed.give_up_crowded(model, &blend_graph);
+                if mixed.unmade.is_empty() {
+                    break mixed;
+                }
+            }
+            if explicit && retained.len() == filletable.len() {
+                if let Some(refusal) = mixed.refusal() {
+                    return Err(refusal);
+                }
+            }
+            for &v in mixed.unmade.keys() {
+                for &e in now.iter().filter(|&&e| touches(model, e, &[v])) {
+                    fell.entry(e).or_insert(v);
+                    retained.remove(&e);
+                }
+            }
+        };
+        let exempt_vertices: HashSet<VertexId> = exempt_vertices
+            .into_iter()
+            .chain(mixed.vertices())
+            .collect();
         if retained.len() < filletable.len() {
             if retained.is_empty() {
                 // Every filletable edge is incident to an unsupported corner —
@@ -1275,74 +1070,20 @@ fn fillet_edges_unguarded(
                 )));
             }
             // Name every dropped edge with the corner that dropped it.
-            let keep_filletable: HashSet<EdgeId> = retained.iter().copied().collect();
             let mut dropped: Vec<EdgeId> = selected_edges
                 .iter()
                 .copied()
-                .filter(|e| filletable.contains(e) && !keep_filletable.contains(e))
+                .filter(|e| filletable.contains(e) && !retained.contains(e))
                 .collect();
             dropped.sort_unstable();
             for e in dropped {
-                let (vertex, corner) =
-                    unsupported_corner_of_edge(model, e, &filletable, &exempt_vertices);
+                let (vertex, corner) = match fell.get(&e) {
+                    Some(&v) => (v, BlendVertexKind::Mixed),
+                    None => unsupported_corner_of_edge(model, e, &filletable, &exempt_vertices),
+                };
                 skipped.push((e, BlendEdgeSkipReason::UnsupportedCorner { vertex, corner }));
             }
-            selected_edges.retain(|e| keep_filletable.contains(e));
-            let blend_selection: Vec<(EdgeId, BlendRadius)> = selected_edges
-                .iter()
-                .map(|&eid| {
-                    (
-                        eid,
-                        fillet_type_to_blend_radius(&options.fillet_type, eid, &chord_radii),
-                    )
-                })
-                .collect();
-            blend_graph = blend_graph::build(model, &blend_selection)?;
-        }
-
-        blend_graph::compute_setbacks(model, &mut blend_graph)?;
-        // F5-α.3: refine setbacks at `ConvexCorner { degree: 3 }`
-        // apex corners. The Hoffmann smooth-closure value from
-        // `compute_setbacks` is correct for a two-edge corner whose
-        // adjacent cylinders meet tangentially; for apex-sphere
-        // termination each cylinder spine must retract all the way
-        // to the rolling-ball centre `C` so the V-side cap arc lands
-        // on the apex. For a rectilinear box corner this overrides
-        // `r·cos(π/4) ≈ 0.707·r` with `r`; corners outside the
-        // F5-α scope (non-planar adjacencies, mixed radii, rank-
-        // deficient axes) are silently left at the Hoffmann
-        // baseline.
-        blend_graph::compute_apex_setbacks(model, &mut blend_graph)?;
-
-        // CF-β.5.2-B — clear Hoffmann / apex setbacks at partial-mixed
-        // corners so each fillet arc's V-end trims to the simple
-        // offset point `V + r·u` along the face-boundary tangent
-        // direction, matching the chamfer's `offset == r` convention.
-        // Without this, the 3-edge partial-mixed cap loop fails to
-        // close because the fillet arc endpoints sit at the Hoffmann
-        // retraction `r·cos(θ/2)` (≈ 0.71·r for orthogonal corners)
-        // while the chamfer cap-edge endpoints sit at `r` along the
-        // non-chamfered adjacent edges — the two conventions produce
-        // genuinely different points and the cap-walker cannot dedup
-        // them. Two sources of partial-mixed vertices are unioned:
-        //   1. Explicit opt-in via `options.partial_corner_vertices`
-        //      (first call of a kind-mismatched pair).
-        //   2. Auto-detected via `solid.is_mixed_kind_corner_pending`
-        //      (second call after an opposite-kind first call left V
-        //      registered in `pending_mixed_kind_corners`).
-        // Both signals point to the same geometric fact: the V-end of
-        // this fillet arc terminates at a chamfer face, not at a
-        // smooth-closure tangent / apex-sphere.
-        {
-            let mut partial_corners: Vec<VertexId> = options.partial_corner_vertices.clone();
-            if let Some(solid) = model.solids.get(solid_id) {
-                for vid in blend_graph.vertices.keys() {
-                    if solid.is_mixed_kind_corner_pending(*vid) && !partial_corners.contains(vid) {
-                        partial_corners.push(*vid);
-                    }
-                }
-            }
-            blend_graph::clear_setbacks_at(&mut blend_graph, model, &partial_corners);
+            selected_edges.retain(|e| retained.contains(e));
         }
 
         // F5-α: snapshot the original sharp-vertex position for every
@@ -1435,6 +1176,10 @@ fn fillet_edges_unguarded(
             }
             surgeries.extend(chain_surgeries);
         }
+        for s in &mut surgeries {
+            s.original_v0_corner_shared |= mixed.has(s.original_v0);
+            s.original_v1_corner_shared |= mixed.has(s.original_v1);
+        }
 
         // Re-stitch the surrounding topology and add fillet faces to the
         // outer shell so the resulting B-Rep is watertight.
@@ -1450,10 +1195,10 @@ fn fillet_edges_unguarded(
         // O(1) lookup from V to its surviving cap arcs.
         if let Some(solid) = model.solids.get_mut(solid_id) {
             for s in &surgeries {
-                if s.original_v0_corner_shared {
+                if s.original_v0_corner_shared && !mixed.has(s.original_v0) {
                     solid.record_corner_cap_edge(s.original_v0, s.cap_v0_edge, BlendKind::Fillet);
                 }
-                if s.original_v1_corner_shared {
+                if s.original_v1_corner_shared && !mixed.has(s.original_v1) {
                     solid.record_corner_cap_edge(s.original_v1, s.cap_v1_edge, BlendKind::Fillet);
                 }
             }
@@ -1516,6 +1261,9 @@ fn fillet_edges_unguarded(
             options.seam_continuity,
         )?;
         fillet_faces.extend(corner_faces);
+        for plan in &mixed.plans {
+            fillet_faces.extend(plan.build(model, solid_id, &surgeries, &edge_to_face)?);
+        }
 
         // Persistent-id lineage (#11, slice 40-E): each roll face derives from
         // its source edge (via the two faces it bordered), corner patches from
@@ -1568,18 +1316,21 @@ fn fillet_edges_unguarded(
         }
         // Requested edges that were built, in request order (working ids):
         // the recorded event's inputs, so a replay asks for exactly the
-        // edges this call rounded.
-        let built_requested: Vec<EdgeId> = input_edges_for_record
+        // edges this call rounded. When the radius is not one number, each edge
+        // has its own beside it, and then the edges propagation added are
+        // listed too: nothing else in the event says theirs.
+        let one_radius = matches!(options.fillet_type, FilletType::Constant(_));
+        let mut recorded: Vec<(EdgeId, serde_json::Value)> = input_edges_for_record
             .iter()
             .copied()
-            .filter(|e| built.contains(e))
+            .zip(input_edge_pids_for_record.iter().cloned())
             .collect();
-        let built_requested_pids: Vec<serde_json::Value> = input_edges_for_record
-            .iter()
-            .zip(input_edge_pids_for_record.iter())
-            .filter(|(e, _)| built.contains(e))
-            .map(|(_, p)| p.clone())
-            .collect();
+        if !one_radius {
+            recorded.extend(propagated);
+        }
+        recorded.retain(|(e, _)| built.contains(e));
+        let (recorded_edges, recorded_pids): (Vec<EdgeId>, Vec<serde_json::Value>) =
+            recorded.into_iter().unzip();
 
         // CF-α: populate the per-solid blend registry. Edges are
         // recorded by their pre-surgery IDs (they no longer exist in
@@ -1680,9 +1431,8 @@ fn fillet_edges_unguarded(
         // geometrically infeasible, so the event broke with `Invalid radius: 5`
         // and quarantined the document; on a part where 5.0 happens to fit it
         // would have silently rebuilt a wrong-sized blend. Non-constant profile
-        // types keep `options.radius` (their per-station radii are not one
-        // number; replay's constant-only reconstruction of those is a separate,
-        // pre-existing lossiness documented on `parse_fillet_constant_radius`).
+        // types keep `options.radius`; their radii are in `edge_radii`, which
+        // is what replay builds from.
         let applied_radius = match &options.fillet_type {
             FilletType::Constant(r) => *r,
             _ => options.radius,
@@ -1714,6 +1464,23 @@ fn fillet_edges_unguarded(
         // would ask the kernel for work it never did). `propagation` and
         // `graceful_corner_skip` are recorded so replay re-runs the same
         // call; `skipped_edges` keeps the call's honest account in the log.
+        // One radius, or course of radii, per edge of `inputs`: `radius` alone
+        // cannot say those.
+        let edge_radii: Option<Vec<serde_json::Value>> = if one_radius {
+            None
+        } else {
+            recorded_edges
+                .iter()
+                .map(|&e| radius_record(&options.fillet_type, e, &chord_radii))
+                .collect()
+        };
+        // Given edge by edge and all the same, it is the one radius.
+        let applied_radius = match edge_radii.as_deref() {
+            Some([first, rest @ ..]) if rest.iter().all(|r| r == first) => {
+                first.as_f64().unwrap_or(applied_radius)
+            }
+            _ => applied_radius,
+        };
         model.record_operation(
             crate::operations::recorder::RecordedOperation::new("fillet_edges")
                 .with_parameters(serde_json::json!({
@@ -1722,16 +1489,18 @@ fn fillet_edges_unguarded(
                     "radius": applied_radius,
                     "propagation": format!("{:?}", options.propagation),
                     "graceful_corner_skip": options.graceful_corner_skip,
+                    "mixed_corner": options.mixed_corner.name(),
+                    "edge_radii": edge_radii,
                     "preserve_edges": options.preserve_edges,
                     "quality": format!("{:?}", options.quality),
                     "pending_mixed_kind_corners": pending_after_call,
                     "partial_corner_vertices": partial_corner_vertices_payload,
-                    "edge_pids": built_requested_pids,
+                    "edge_pids": recorded_pids,
                     "skipped_edges": serde_json::to_value(&report_skipped)
                         .unwrap_or(serde_json::Value::Null),
                 }))
                 .with_input_solids([solid_id as u64])
-                .with_input_edges(built_requested.iter().map(|&e| e as u64))
+                .with_input_edges(recorded_edges.iter().map(|&e| e as u64))
                 .with_output_solids([solid_id as u64])
                 .with_output_faces(fillet_faces.iter().map(|&f| f as u64)),
         );
@@ -2130,6 +1899,537 @@ fn fillet_type_to_blend_radius(
         // (`resolve_chord_radii`) before this graph was built.
         FilletType::Chord(_) => BlendRadius::Constant(resolved_chord_radius(chord_radii, edge_id)),
     }
+}
+
+/// The radius of `edge_id` when it is one number along the whole edge.
+fn constant_radius(
+    fillet_type: &FilletType,
+    edge_id: EdgeId,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Option<f64> {
+    if matches!(fillet_type, FilletType::Function(_)) {
+        return None;
+    }
+    match fillet_type_to_blend_radius(fillet_type, edge_id, chord_radii) {
+        BlendRadius::Constant(r) if r > 0.0 => Some(r),
+        _ => None,
+    }
+}
+
+/// The radius along `edge_id` as the recorded event states it: a number, or
+/// `{"linear": [start, end]}`, or `{"stations": [[parameter, radius], ...]}`. A
+/// radius given as a function cannot be written down.
+fn radius_record(
+    fillet_type: &FilletType,
+    edge_id: EdgeId,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Option<serde_json::Value> {
+    if matches!(fillet_type, FilletType::Function(_)) {
+        return None;
+    }
+    Some(
+        match fillet_type_to_blend_radius(fillet_type, edge_id, chord_radii) {
+            BlendRadius::Constant(r) => serde_json::json!(r),
+            BlendRadius::Linear { start, end } => serde_json::json!({ "linear": [start, end] }),
+            BlendRadius::Variable(stations) => serde_json::json!({ "stations": stations }),
+        },
+    )
+}
+
+fn edge_pid_value(model: &BRepModel, edge: EdgeId) -> serde_json::Value {
+    model.edge_pid(edge).map_or(serde_json::Value::Null, |p| {
+        serde_json::Value::String(p.as_u128().to_string())
+    })
+}
+
+/// The corners of `edges` where convex and concave edges meet, planned.
+fn mixed_corners(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Corners {
+    let left_open = &options.partial_corner_vertices;
+    Corners::plan(
+        model,
+        solid_id,
+        edges,
+        &|e| constant_radius(&options.fillet_type, e, chord_radii),
+        left_open,
+        options.mixed_corner,
+    )
+}
+
+/// The edges of a round-what-it-can request that can be rounded, the others
+/// named in `skipped`. An edge dropped for one reason can leave a corner without
+/// one of its edges, so the checks repeat until nothing more goes.
+fn roundable(
+    model: &BRepModel,
+    solid_id: SolidId,
+    mut edges: Vec<EdgeId>,
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
+) -> OperationResult<Vec<EdgeId>> {
+    loop {
+        edges = without_unmade_corners(model, solid_id, edges, options, chord_radii, skipped)?;
+        let whole = edges.len();
+        edges = without_over_height_rims(model, edges, options, chord_radii, skipped)?;
+        edges = without_overrun_rims(model, edges, options, chord_radii, skipped)?;
+
+        // A straight edge with a hole where its round would lie, or a radius the
+        // edge has no room for. When that is every edge left, the checks further
+        // on say so.
+        let mixed = mixed_corners(model, solid_id, &edges, options, chord_radii);
+        let mut blocked: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
+        for &e in &edges {
+            let radius = edge_representative_radius(options, chord_radii, e);
+            if let Some(face) = hole_in_the_way(model, e, radius, &mixed) {
+                let detail =
+                    format!("a fillet of radius {radius} would run over a hole in face {face}");
+                blocked.push((e, BlendEdgeSkipReason::Refused { detail }));
+            } else if let Some((reason, _)) = radius_refusal(model, e, options, chord_radii) {
+                blocked.push((e, reason));
+            }
+        }
+        if blocked.len() < edges.len() {
+            edges.retain(|e| !blocked.iter().any(|(b, _)| b == e));
+            skipped.extend(blocked);
+        }
+        if edges.len() == whole {
+            return Ok(edges);
+        }
+    }
+}
+
+/// Whether `edge` ends at one of `vertices`.
+fn touches(model: &BRepModel, edge: EdgeId, vertices: &[VertexId]) -> bool {
+    model
+        .edges
+        .get(edge)
+        .is_some_and(|e| vertices.contains(&e.start_vertex) || vertices.contains(&e.end_vertex))
+}
+
+/// ALL-edges "round what it can" pre-filter (live-dogfood fix,
+/// 2026-07-12). When the caller opts into `graceful_corner_skip` (the
+/// `fillet ALL edges` path — no explicit `edge_ids`), DROP up front every
+/// edge incident to a corner whose same-kind patch synthesis is not yet
+/// implemented (`ConcaveCorner { degree: 1 | 2 }` — e.g. a blind bore rim
+/// meeting a pocket floor — `Mixed` / `Cliff`, non-apex convex degrees)
+/// AND every single-edge termination that is not a clean 3-valent corner
+/// (surgery's `find_third_face_at_vertex` would 500 with "No face
+/// perpendicular to blend … requires a 3-valent corner"). Rounding the
+/// rest honours the `fillet_edges` contract ("seams / over-radius edges
+/// are SKIPPED — it rounds everything it can rather than refusing the
+/// whole op"); without this, ONE unsupported corner made the entry-point
+/// `validate_corner_compatibility` (or later corner surgery) refuse the
+/// ENTIRE operation. Skipped corners are reported, never silently
+/// dropped. The EXPLICIT-`edge_ids` contract (`graceful_corner_skip ==
+/// false`) is untouched: it still honest-refuses via the pre-flight.
+fn without_unmade_corners(
+    model: &BRepModel,
+    solid_id: SolidId,
+    mut edges: Vec<EdgeId>,
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
+) -> OperationResult<Vec<EdgeId>> {
+    let mut keep: HashSet<EdgeId> = edges.iter().copied().collect();
+    let mut skipped_corners: Vec<(VertexId, BlendVertexKind)> = Vec::new();
+    // Why the first corner given up cannot be made, unless its kind says it.
+    let mut why: Option<OperationError> = None;
+    while !keep.is_empty() {
+        let now: Vec<EdgeId> = edges.iter().copied().filter(|e| keep.contains(e)).collect();
+        // Corners of convex and concave edges that can be made are no reason
+        // to skip anything; one that cannot be takes all its edges with it.
+        let mut mixed = mixed_corners(model, solid_id, &now, options, chord_radii);
+        if mixed.unmade.is_empty() {
+            let mut spared = options.partial_corner_vertices.clone();
+            spared.extend(mixed.vertices());
+            let (kept, corners) =
+                retain_all_mode_synthesizable_edges(model, solid_id, &now, &spared);
+            skipped_corners.extend(corners);
+            if kept.len() < keep.len() {
+                keep = kept;
+                continue;
+            }
+            if !mixed.plans.is_empty() {
+                // What the corners at an edge's two ends take of it.
+                let mut probe = BRepModel::new();
+                crate::primitives::snapshot::ModelSnapshot::take(model).restore(&mut probe);
+                let graph =
+                    blend_graph_of(&mut probe, solid_id, &now, options, chord_radii, &mixed);
+                if let Ok(graph) = graph {
+                    mixed.give_up_crowded(&probe, &graph);
+                }
+            }
+            if mixed.unmade.is_empty() {
+                break;
+            }
+        }
+        if skipped_corners.is_empty() {
+            why = mixed.refusal();
+        }
+        let gone: Vec<VertexId> = mixed.unmade.keys().copied().collect();
+        skipped_corners.extend(gone.iter().map(|&v| (v, BlendVertexKind::Mixed)));
+        keep.retain(|&e| !touches(model, e, &gone));
+    }
+    if keep.len() < edges.len() {
+        if keep.is_empty() {
+            // Nothing is roundable — refuse cleanly (transactionally: the
+            // model is untouched here) with a typed reason naming an
+            // offending corner rather than a surgery crash.
+            if let Some(why) = why {
+                return Err(why);
+            }
+            let (vertex, kind) = skipped_corners
+                .first()
+                .copied()
+                .unwrap_or((0, BlendVertexKind::Cliff));
+            return Err(OperationError::BlendFailed(Box::new(
+                BlendFailure::VertexBlendUnsupported {
+                    vertex,
+                    kind,
+                    reason: VertexBlendUnsupportedReason::NonManifoldNeighbourhood,
+                },
+            )));
+        }
+        tracing::warn!(
+            target: "geometry_engine::blend",
+            "fillet (all-edges): skipping {} corner(s) whose patch synthesis is \
+             unimplemented — {:?}; rounding {} of {} candidate edge(s)",
+            skipped_corners.len(),
+            skipped_corners,
+            keep.len(),
+            edges.len(),
+        );
+        for &e in edges.iter().filter(|e| !keep.contains(e)) {
+            // Name the skipped corner at one of this edge's endpoints;
+            // an edge with no such corner was dropped because the
+            // blend graph does not accept it (seam / open boundary).
+            let corner = model.edges.get(e).and_then(|ed| {
+                skipped_corners
+                    .iter()
+                    .find(|(v, _)| *v == ed.start_vertex || *v == ed.end_vertex)
+                    .copied()
+            });
+            let reason = match corner {
+                Some((vertex, corner)) => BlendEdgeSkipReason::UnsupportedCorner { vertex, corner },
+                None => BlendEdgeSkipReason::NotFilletable,
+            };
+            skipped.push((e, reason));
+        }
+        edges.retain(|e| keep.contains(e));
+    }
+    Ok(edges)
+}
+
+/// ALL-edges over-height rim pre-filter (live-dogfood fix, 2026-07-12). A
+/// closed plane–cylinder rim whose fillet radius would exceed the wall's
+/// AVAILABLE axial height collapses the lateral surface; `cylinder_rim_fillet`
+/// rejects it mid-surgery ("exceeds available cylinder height … the lateral
+/// surface would collapse"). Under `graceful_corner_skip` that mid-surgery
+/// refusal would roll back and abort the WHOLE "round what it can" op on one
+/// bad rim — exactly the contract this mode promises to avoid. Mirror the
+/// corner pre-filter: DROP such rims up front (geometry-derived available
+/// height via `plane_cylinder_rim_available_height`, so a stale / inverted
+/// stored `height_limits` — degenerate or negative — is caught too) and round
+/// the rest, reporting the skip via `tracing::warn`. The explicit-`edge_ids`
+/// path (`graceful_corner_skip == false`) is untouched: it still hits the
+/// honest per-rim refusal.
+fn without_over_height_rims(
+    model: &BRepModel,
+    mut edges: Vec<EdgeId>,
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
+) -> OperationResult<Vec<EdgeId>> {
+    let margin = options.common.tolerance.distance();
+    let over_height: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| {
+            let r = edge_representative_radius(options, chord_radii, e);
+            r > 0.0
+                && plane_cylinder_rim_available_height(model, e)
+                    .is_some_and(|avail| r >= avail - margin)
+        })
+        .collect();
+    if !over_height.is_empty() {
+        let kept = edges.len() - over_height.len();
+        if kept == 0 {
+            // Nothing roundable — refuse cleanly (model untouched here) with
+            // the concrete per-rim reason rather than a surgery crash.
+            let e = over_height[0];
+            let avail = plane_cylinder_rim_available_height(model, e).unwrap_or(0.0);
+            let r = edge_representative_radius(options, chord_radii, e);
+            return Err(OperationError::InvalidGeometry(format!(
+                "Fillet radius {r} too large for cylinder rim (edge {e}): exceeds \
+                     available cylinder height ({avail}); the lateral surface would collapse."
+            )));
+        }
+        tracing::warn!(
+            target: "geometry_engine::blend",
+            "fillet (all-edges): skipping {} over-height cylinder rim(s) {:?} (fillet \
+             radius exceeds the available wall height); rounding {} of {} candidate edge(s)",
+            over_height.len(),
+            over_height,
+            kept,
+            edges.len(),
+        );
+        for &e in &over_height {
+            skipped.push((
+                e,
+                BlendEdgeSkipReason::RimHeightExceeded {
+                    radius: edge_representative_radius(options, chord_radii, e),
+                    available_height: plane_cylinder_rim_available_height(model, e).unwrap_or(0.0),
+                },
+            ));
+        }
+        edges.retain(|e| !over_height.contains(e));
+    }
+    Ok(edges)
+}
+
+/// ALL-edges bore-rim OVERRUN pre-filter (live-dogfood fix, 2026-07-12). A
+/// CONCAVE closed bore-rim fillet grows the planar cap's opening from the
+/// bore radius R to R+r. On a CROWDED cap — a bore close to the cap's edge or
+/// to an adjacent hole, e.g. a ring of bores through a pocket floor — that
+/// enlarged opening runs OFF the cap boundary. The surgery still yields a
+/// combinatorially valid B-Rep, but the cap face's 2D trimmed region
+/// self-overlaps (the enlarged hole contour crosses the outer boundary), so
+/// its CDT emits ZERO triangles → the whole solid tessellates "geometrically
+/// OPEN" and `validate_blend_geometric_closure` rolls the WHOLE graceful op
+/// back — the live symptom (a dense bored part 500s at an aggressive radius,
+/// succeeds at a small one, with a radius-independent boundary-edge count
+/// once the cap face fails entirely). Mirror the corner / over-height
+/// pre-filters: DROP such rims up front (geometry-derived clearance) and
+/// round the rest. The explicit-`edge_ids` path (`graceful_corner_skip ==
+/// false`) is untouched: it still hits the honest per-face closure refusal.
+fn without_overrun_rims(
+    model: &BRepModel,
+    mut edges: Vec<EdgeId>,
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
+) -> OperationResult<Vec<EdgeId>> {
+    let overrun: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| {
+            plane_cap_bore_rim_fillet_overruns(
+                model,
+                e,
+                edge_representative_radius(options, chord_radii, e),
+            )
+        })
+        .collect();
+    if !overrun.is_empty() {
+        let kept = edges.len() - overrun.len();
+        if kept == 0 {
+            // Nothing roundable — refuse cleanly (model untouched here) with
+            // the concrete per-rim reason rather than a broken-mesh rollback.
+            let e = overrun[0];
+            let r = edge_representative_radius(options, chord_radii, e);
+            return Err(OperationError::InvalidGeometry(format!(
+                "Fillet radius {r} too large for bore rim (edge {e}): the rounded opening \
+                     would overrun the cap-face boundary (collide with a nearby wall or hole)."
+            )));
+        }
+        tracing::warn!(
+            target: "geometry_engine::blend",
+            "fillet (all-edges): skipping {} bore rim(s) {:?} whose fillet opening would \
+             overrun the cap-face boundary; rounding {} of {} candidate edge(s)",
+            overrun.len(),
+            overrun,
+            kept,
+            edges.len(),
+        );
+        for &e in &overrun {
+            skipped.push((
+                e,
+                BlendEdgeSkipReason::BoreRimOverrun {
+                    radius: edge_representative_radius(options, chord_radii, e),
+                },
+            ));
+        }
+        edges.retain(|e| !overrun.contains(e));
+    }
+    Ok(edges)
+}
+
+/// Why `edge_id` has no room for its radius, if it has none: each radius along
+/// it against the edges beside it.
+fn radius_refusal(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Option<(BlendEdgeSkipReason, OperationError)> {
+    let radii_to_check: Vec<f64> = match &options.fillet_type {
+        FilletType::Constant(r) => vec![*r],
+        FilletType::Variable(r1, r2) => vec![*r1, *r2],
+        FilletType::VariableStations(samples) => samples.iter().map(|&(_, r)| r).collect(),
+        // F5-β.5: pick this edge's per-edge radius out of the
+        // map for half-edge-length bounds-checking. Missing
+        // keys are rejected by `validate_fillet_inputs`
+        // upstream; the fallback to the legacy
+        // `options.radius` here is purely defensive — if
+        // validation passes, the key is present.
+        FilletType::PerEdgeConstant(map) => {
+            vec![map.get(&edge_id).copied().unwrap_or(options.radius)]
+        }
+        // F5-β.5.6/.7: per-edge profile — feed every sample
+        // of *this* edge's profile (not the global max) into
+        // the half-edge-length bounds check. `Radius(Constant)`
+        // → one sample, `Radius(Linear)` → two endpoints,
+        // `Radius(Variable)` → every station radius, `Chord`
+        // → the radius the seam measured for this edge (the
+        // raw chord value used to be fed here, which is a
+        // different quantity: on a 90° dihedral it overstates
+        // the radius by 41 %, on a shallow one it understates
+        // it without bound).
+        // Missing keys are rejected by `validate_fillet_inputs`
+        // upstream; the fallback to `options.radius` here is
+        // purely defensive — if validation passes, the key is
+        // present.
+        FilletType::PerEdgeProfile(map) => match map.get(&edge_id) {
+            Some(EdgeFilletProfile::Radius(BlendRadius::Constant(r))) => vec![*r],
+            Some(EdgeFilletProfile::Radius(BlendRadius::Linear { start, end })) => {
+                vec![*start, *end]
+            }
+            Some(EdgeFilletProfile::Radius(BlendRadius::Variable(samples))) => {
+                samples.iter().map(|&(_, r)| r).collect()
+            }
+            Some(EdgeFilletProfile::Chord(_)) => {
+                vec![resolved_chord_radius(chord_radii, edge_id)]
+            }
+            None => vec![options.radius],
+        },
+        // AUDIT 2026-09-03: the schedule is SAMPLED here, at
+        // the same density `create_function_radius_fillet`
+        // uses, and every sample is bounds-checked. The old
+        // `vec![1.0]` placeholder validated a radius nobody
+        // asked for — its comment claimed per-sample
+        // validation happened later, and it did not:
+        // `validate_fillet_parameters` has exactly one caller,
+        // this loop.
+        FilletType::Function(f) => sample_radius_function(f.as_ref()),
+        FilletType::Chord(_) => vec![resolved_chord_radius(chord_radii, edge_id)],
+    };
+    for radius in radii_to_check {
+        // A non-finite radius slips through every comparison
+        // in `validate_fillet_parameters` (`NaN <= 0.0` and
+        // `NaN > min_neighbour` are both false), so refuse it
+        // here rather than letting it reach surface assembly.
+        let refusal = if radius.is_finite() {
+            validate_fillet_parameters(model, edge_id, radius, &options.common.tolerance).err()
+        } else {
+            Some(OperationError::InvalidRadius(radius))
+        };
+        let Some(e) = refusal else {
+            continue;
+        };
+        let reason = match &e {
+            OperationError::InvalidRadius(r) if r.is_finite() && *r > 0.0 => {
+                let neighbour = shortest_neighbour_edge(model, edge_id, &options.common.tolerance);
+                BlendEdgeSkipReason::RadiusExceedsNeighbour {
+                    radius: *r,
+                    neighbour_edge: neighbour.map(|(n, _)| n),
+                    neighbour_length: neighbour.map(|(_, len)| len),
+                }
+            }
+            other => BlendEdgeSkipReason::Refused {
+                detail: other.to_string(),
+            },
+        };
+        return Some((reason, e));
+    }
+    None
+}
+
+/// The blend graph of `edges` with what the corner at each end takes of every
+/// edge.
+fn blend_graph_of(
+    model: &mut BRepModel,
+    solid_id: SolidId,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    mixed: &Corners,
+) -> OperationResult<BlendGraph> {
+    let selection: Vec<(EdgeId, BlendRadius)> = edges
+        .iter()
+        .map(|&e| {
+            let radius = fillet_type_to_blend_radius(&options.fillet_type, e, chord_radii);
+            (e, radius)
+        })
+        .collect();
+    let mut blend_graph = blend_graph::build(model, &selection)?;
+    // The mixed corners are trimmed and closed by their own plan; the graph
+    // keeps only the corners the steps below know.
+    blend_graph.vertices.retain(|v, _| !mixed.has(*v));
+    blend_graph::compute_setbacks(model, &mut blend_graph)?;
+    for plan in &mixed.plans {
+        for (e, setback) in plan.setbacks() {
+            let at_start = model
+                .edges
+                .get(e)
+                .is_some_and(|ed| ed.start_vertex == plan.vertex);
+            if let Some(b) = blend_graph.edges.get_mut(&e) {
+                if at_start {
+                    b.start_setback = Some(setback);
+                } else {
+                    b.end_setback = Some(setback);
+                }
+            }
+        }
+    }
+    // F5-α.3: refine setbacks at `ConvexCorner { degree: 3 }`
+    // apex corners. The Hoffmann smooth-closure value from
+    // `compute_setbacks` is correct for a two-edge corner whose
+    // adjacent cylinders meet tangentially; for apex-sphere
+    // termination each cylinder spine must retract all the way
+    // to the rolling-ball centre `C` so the V-side cap arc lands
+    // on the apex. For a rectilinear box corner this overrides
+    // `r·cos(π/4) ≈ 0.707·r` with `r`; corners outside the
+    // F5-α scope (non-planar adjacencies, mixed radii, rank-
+    // deficient axes) are silently left at the Hoffmann
+    // baseline.
+    blend_graph::compute_apex_setbacks(model, &mut blend_graph)?;
+
+    // CF-β.5.2-B — clear Hoffmann / apex setbacks at partial-mixed
+    // corners so each fillet arc's V-end trims to the simple
+    // offset point `V + r·u` along the face-boundary tangent
+    // direction, matching the chamfer's `offset == r` convention.
+    // Without this, the 3-edge partial-mixed cap loop fails to
+    // close because the fillet arc endpoints sit at the Hoffmann
+    // retraction `r·cos(θ/2)` (≈ 0.71·r for orthogonal corners)
+    // while the chamfer cap-edge endpoints sit at `r` along the
+    // non-chamfered adjacent edges — the two conventions produce
+    // genuinely different points and the cap-walker cannot dedup
+    // them. Two sources of partial-mixed vertices are unioned:
+    //   1. Explicit opt-in via `options.partial_corner_vertices`
+    //      (first call of a kind-mismatched pair).
+    //   2. Auto-detected via `solid.is_mixed_kind_corner_pending`
+    //      (second call after an opposite-kind first call left V
+    //      registered in `pending_mixed_kind_corners`).
+    // Both signals point to the same geometric fact: the V-end of
+    // this fillet arc terminates at a chamfer face, not at a
+    // smooth-closure tangent / apex-sphere.
+    {
+        let mut partial_corners: Vec<VertexId> = options.partial_corner_vertices.clone();
+        if let Some(solid) = model.solids.get(solid_id) {
+            for vid in blend_graph.vertices.keys() {
+                if solid.is_mixed_kind_corner_pending(*vid) && !partial_corners.contains(vid) {
+                    partial_corners.push(*vid);
+                }
+            }
+        }
+        blend_graph::clear_setbacks_at(&mut blend_graph, model, &partial_corners);
+    }
+    Ok(blend_graph)
 }
 
 /// Validate the structural invariants of a
@@ -3435,6 +3735,45 @@ fn plane_cap_bore_rim_fillet_overruns(model: &BRepModel, edge_id: EdgeId, radius
     // case that still tessellates) on the ROUND side.
     let margin = model.tolerance.distance();
     big_r + radius >= min_clear - margin
+}
+
+/// A flat face beside the straight edge `edge_id` with another of its boundaries
+/// under the strip the fillet takes of it. At a corner of convex and concave
+/// edges the strip stops where the corner's plan says.
+fn hole_in_the_way(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    radius: f64,
+    mixed: &Corners,
+) -> Option<FaceId> {
+    use crate::primitives::surface::Plane;
+    let edge = model.edges.get(edge_id)?;
+    let curve = model.curves.get(edge.curve_id)?;
+    if edge.is_loop() || !curve.is_linear(model.tolerance) {
+        return None;
+    }
+    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
+    let flat = |f: FaceId| -> Option<Vector3> {
+        let face = model.faces.get(f)?;
+        let plane = model.surfaces.get(face.surface_id)?;
+        let plane = plane.as_any().downcast_ref::<Plane>()?;
+        Some(plane.normal * face.orientation.sign())
+    };
+    let turn = flat(f1)?.dot(&flat(f2)?).clamp(-1.0, 1.0).acos();
+    let reach = radius * (0.5 * turn).tan();
+    let a = edge.evaluate(0.0, &model.curves).ok()?;
+    let b = edge.evaluate(1.0, &model.curves).ok()?;
+    let along = (b - a).normalize().ok()?;
+    let taken = |v: VertexId, f: FaceId| mixed.taken(v, edge_id, f).unwrap_or(0.0);
+    [f1, f2].into_iter().find(|&f| {
+        let Some(across) = into_face(model, f, edge_id, along) else {
+            return false;
+        };
+        let from = a + along * taken(edge.start_vertex, f);
+        let to = b - along * taken(edge.end_vertex, f);
+        let strip = [from, to, to + across * reach, from + across * reach];
+        (to - from).dot(&along) > 0.0 && hole_under(model, f, &[edge_id], &strip)
+    })
 }
 
 /// Build the quarter-torus blend that replaces a cylinder/cap rim.

@@ -49,6 +49,10 @@ use crate::primitives::face::FaceId;
 use crate::primitives::surface::{Cylinder, Plane, RuledSurface, Sphere, Surface, SurfaceType};
 use crate::primitives::topology_builder::BRepModel;
 
+/// No spine is solved between faces this near, in radians, to flush or to folded
+/// back on each other.
+pub(super) const NEAR_FLUSH: f64 = 0.1;
+
 /// Which solver produced this spine. Tests pin the kind so a
 /// regression that silently routes plane/plane through marching is
 /// surfaced immediately.
@@ -853,7 +857,7 @@ fn solve_plane_plane(
     .map_err(|e| OperationError::NumericalError(format!("Dihedral compute failed: {:?}", e)))?;
 
     let abs_angle = dihedral.abs();
-    if abs_angle < 0.1 || (std::f64::consts::PI - abs_angle) < 0.1 {
+    if abs_angle < NEAR_FLUSH || (std::f64::consts::PI - abs_angle) < NEAR_FLUSH {
         // Match the legacy near-tangent guard so analytic dispatch
         // doesn't accept inputs the bisector path would reject.
         // F3-γ's marching solver may relax this; F3-α stays
@@ -1099,7 +1103,7 @@ fn solve_plane_cylinder(
     )?;
 
     let abs_dihedral = dihedral.abs();
-    if abs_dihedral < 0.1 || (std::f64::consts::PI - abs_dihedral) < 0.1 {
+    if abs_dihedral < NEAR_FLUSH || (std::f64::consts::PI - abs_dihedral) < NEAR_FLUSH {
         // Near-tangent guard matches the legacy bisector path —
         // analytic dispatch shouldn't accept inputs the bisector
         // would reject. F3-γ may relax this.
@@ -1624,7 +1628,7 @@ fn solve_plane_sphere(
         .map_err(|e| OperationError::NumericalError(format!("Dihedral compute failed: {:?}", e)))?;
 
     let abs_dihedral = dihedral.abs();
-    if abs_dihedral < 0.1 || (std::f64::consts::PI - abs_dihedral) < 0.1 {
+    if abs_dihedral < NEAR_FLUSH || (std::f64::consts::PI - abs_dihedral) < NEAR_FLUSH {
         return Err(OperationError::InvalidGeometry(
             "Near-tangent surfaces require special handling".to_string(),
         ));

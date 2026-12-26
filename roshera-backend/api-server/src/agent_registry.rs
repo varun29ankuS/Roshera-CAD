@@ -417,7 +417,8 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "properties": {
                     "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
                     "radius": {"type": "number", "exclusiveMinimum": 0, "description": "fillet radius (mm)"},
-                    "edge_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "edges to round (from select_edge or a render 'ids' legend); omit for ALL edges"}
+                    "edge_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "edges to round (from select_edge or a render 'ids' legend); omit for ALL edges"},
+                    "mixed_corner": {"type": "string", "enum": ["hollow", "raised"], "description": "shape where convex and concave edges meet at one vertex: hollow (default) or raised"}
                 },
                 "required": ["part_id", "radius"]
             }),

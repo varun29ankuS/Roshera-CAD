@@ -1054,3 +1054,121 @@ async fn an_edit_of_a_parts_step_changes_the_part_and_not_the_document() {
     );
     assert_eq!(state.model.read().await.solids.len(), 0);
 }
+
+/// Two edges of a box rounded edge by edge, then the radius edited in the
+/// history: one radius is set on both edges; two different ones are refused
+/// naming them, with nothing changed.
+#[tokio::test]
+async fn an_edit_of_a_fillets_radius_reaches_every_edge_or_is_refused() {
+    for radii in [[1.0, 1.0], [1.0, 2.0]] {
+        let state = make_test_state().await;
+        let (uuid, solid) = a_box(&state, None, 20.0, [0.0; 3]).await;
+        // The four edges along x share no vertex; any two will do.
+        let edges: Vec<u32> = {
+            let model = state.model.read().await;
+            let x = |v: u32| model.vertices.get(v).expect("vertex").position[0];
+            let mut e: Vec<u32> = model
+                .edges
+                .iter()
+                .filter(|(_, e)| (x(e.start_vertex) - x(e.end_vertex)).abs() > 1.0)
+                .map(|(id, _)| id)
+                .collect();
+            e.sort_unstable();
+            e.truncate(2);
+            e
+        };
+        let (status, body) = post(
+            &state,
+            None,
+            "/api/geometry/fillet",
+            json!({ "object": uuid.to_string(), "edges": edges, "radii": radii }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let step = crate::csketch::live_events(&state)
+            .await
+            .iter()
+            .find(|e| crate::handlers::timeline::operation_kind(&e.operation) == "fillet_edges")
+            .map(|e| e.id.to_string())
+            .expect("the fillet's step");
+        let before = world(&state, None).await;
+        let (status, body) = crate::durability_boot_tests::dispatch_signed_in(
+            &state,
+            crate::durability_boot_tests::post(
+                "/api/timeline/mould",
+                json!({ "target_event_id": step, "parameter": "radius", "value": 3.0 }),
+            ),
+        )
+        .await;
+        if radii[0] != radii[1] {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["kind"], "NotOneSize", "{body}");
+            let why = body["reason"].as_str().unwrap_or_default();
+            assert!(why.contains("1.0") && why.contains("2.0"), "{body}");
+            assert_eq!(world(&state, None).await, before);
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let volume = state
+            .model
+            .write()
+            .await
+            .calculate_solid_volume(solid)
+            .expect("volume");
+        let sliver = 1.0 - std::f64::consts::FRAC_PI_4;
+        let expected = 8000.0 - 2.0 * sliver * 9.0 * 20.0;
+        assert!((volume - expected).abs() < 1e-6, "{volume} for {expected}");
+    }
+}
+
+/// A chamfer of one distance: editing it changes both sides, and the second
+/// distance is refused naming the first, with nothing changed.
+#[tokio::test]
+async fn an_edit_of_a_chamfer_sets_both_sides_or_is_refused() {
+    let state = make_test_state().await;
+    let (uuid, solid) = a_box(&state, None, 20.0, [0.0; 3]).await;
+    let edge = {
+        let model = state.model.read().await;
+        let edge = model.edges.iter().map(|(id, _)| id).min();
+        edge.expect("an edge")
+    };
+    let (status, body) = post(
+        &state,
+        None,
+        "/api/geometry/chamfer",
+        json!({ "object": uuid.to_string(), "edges": [edge], "distance": 2.0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let step = crate::csketch::live_events(&state)
+        .await
+        .iter()
+        .find(|e| crate::handlers::timeline::operation_kind(&e.operation) == "chamfer_edges")
+        .map(|e| e.id.to_string())
+        .expect("the chamfer's step");
+    for (key, refused, taken_off) in [("distance2", true, 2.0), ("distance1", false, 3.0)] {
+        let (status, body) = crate::durability_boot_tests::dispatch_signed_in(
+            &state,
+            crate::durability_boot_tests::post(
+                "/api/timeline/mould",
+                json!({ "target_event_id": step, "parameter": key, "value": 3.0 }),
+            ),
+        )
+        .await;
+        if refused {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            let why = body["reason"].as_str().unwrap_or_default();
+            assert!(why.contains("distance1"), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let volume = state
+            .model
+            .write()
+            .await
+            .calculate_solid_volume(solid)
+            .expect("volume");
+        let expected = 8000.0 - 0.5 * taken_off * taken_off * 20.0;
+        assert!((volume - expected).abs() < 1e-6, "{volume} for {expected}");
+    }
+}

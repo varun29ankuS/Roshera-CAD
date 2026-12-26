@@ -1639,6 +1639,93 @@ async fn fillet_seam_continuity_unknown_string_returns_invalid_parameter_400() {
     );
 }
 
+/// Three convex and three concave edges meeting at the origin: `mixed_corner`
+/// picks the shape, leaving it out makes the hollow one, any other word is a
+/// 400. Volumes are the ones worked out by hand for radius 1.
+#[tokio::test]
+async fn fillet_mixed_corner_picks_the_shape() {
+    use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+    use geometry_engine::operations::transform::{translate, TransformOptions};
+    let seed = |model: &mut BRepModel| -> (SolidId, Vec<EdgeId>) {
+        let boxed = |model: &mut BRepModel, lo: [f64; 3]| {
+            let d = lo.map(|l| 4.0 - l);
+            let GeometryId::Solid(id) = TopologyBuilder::new(model)
+                .create_box_3d(d[0], d[1], d[2])
+                .expect("box")
+            else {
+                panic!("a box is a solid")
+            };
+            for (i, axis) in [Vector3::X, Vector3::Y, Vector3::Z].into_iter().enumerate() {
+                let mid = 0.5 * (4.0 + lo[i]);
+                if mid != 0.0 {
+                    translate(model, vec![id], axis, mid, TransformOptions::default())
+                        .expect("move");
+                }
+            }
+            id
+        };
+        let mut solid = boxed(model, [-4.0; 3]);
+        for lo in [[0.0, 0.0, -4.0], [0.0, -4.0, 0.0], [-4.0, 0.0, 0.0]] {
+            let tool = boxed(model, lo);
+            solid = boolean_operation(
+                model,
+                solid,
+                tool,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("cut");
+        }
+        let zero = |v: u32| {
+            model
+                .vertices
+                .get(v)
+                .is_some_and(|v| v.position.iter().all(|c| c.abs() < 1e-9))
+        };
+        let edges = model
+            .edges
+            .iter()
+            .filter(|(_, e)| zero(e.start_vertex) != zero(e.end_vertex))
+            .map(|(id, _)| id)
+            .collect();
+        (solid, edges)
+    };
+    for (choice, want) in [
+        (None, Some(255.6589837016549)),
+        (Some("hollow"), Some(255.6589837016549)),
+        (Some("raised"), Some(256.3410162983451)),
+        (Some("bumpy"), None),
+    ] {
+        let state = make_test_state().await;
+        let (solid, edges) = seed(&mut *state.model.write().await);
+        assert_eq!(edges.len(), 6);
+        let uuid = Uuid::new_v4();
+        state.register_id_mapping(uuid, solid);
+        let mut request = json!({"object": uuid.to_string(), "edges": edges, "radius": 1.0});
+        if let Some(c) = choice {
+            request["mixed_corner"] = json!(c);
+        }
+        let (status, body) = dispatch(&state, fillet_post(request)).await;
+        let Some(want) = want else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error_code"], "invalid_parameter");
+            assert!(body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mixed_corner"));
+            continue;
+        };
+        assert_eq!(status, StatusCode::OK, "{choice:?}: {body}");
+        let volume = state
+            .model
+            .write()
+            .await
+            .calculate_solid_volume(solid)
+            .expect("volume");
+        assert!((volume - want).abs() < 1e-6, "{choice:?}: {volume}");
+    }
+}
+
 // ---- Chamfer endpoint (mirrors of the fillet shape) -----------------
 
 /// (1, chamfer) — omitting `seam_continuity` must default to C0.

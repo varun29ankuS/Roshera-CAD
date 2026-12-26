@@ -163,7 +163,7 @@ fn wrap_pi(a: f64) -> f64 {
     }
 }
 
-fn binomial(n: usize, k: usize) -> f64 {
+pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     if k > n {
         return 0.0;
     }

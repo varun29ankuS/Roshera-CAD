@@ -3209,6 +3209,26 @@ fn parse_seam_continuity(
     }
 }
 
+/// Read `mixed_corner`: the shape taken where convex and concave filleted edges
+/// meet at one vertex. Absent means the kernel's default, `hollow`.
+fn parse_mixed_corner(
+    payload: &serde_json::Value,
+) -> Result<geometry_engine::operations::mixed_corner::MixedCornerShape, error_catalog::ApiError> {
+    use geometry_engine::operations::mixed_corner::MixedCornerShape;
+    match payload.get("mixed_corner") {
+        None | Some(serde_json::Value::Null) => Ok(MixedCornerShape::default()),
+        Some(v) => v
+            .as_str()
+            .and_then(MixedCornerShape::from_name)
+            .ok_or_else(|| {
+                error_catalog::ApiError::new(
+                    error_catalog::ErrorCode::InvalidParameter,
+                    format!("'mixed_corner' must be \"hollow\", \"raised\" or \"refuse\", got {v}"),
+                )
+            }),
+    }
+}
+
 /// The fillet response's account of the work: every edge a blend face was
 /// built for (in call order, deduplicated) and every skipped edge with its
 /// typed reason, merged across the endpoint's kernel calls.
@@ -3242,6 +3262,7 @@ struct FilletPlan {
     partial_corner_vertices: Vec<geometry_engine::primitives::vertex::VertexId>,
     seam_continuity: geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity,
     graceful_corner_skip: bool,
+    mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape,
 }
 
 /// Read a fillet request into its plan (every wire-shape check).
@@ -3357,6 +3378,7 @@ fn fillet_plan(
         .get("all_edges")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let mixed_corner = parse_mixed_corner(payload)?;
 
     let solid_id = state.get_local_id(&object_uuid).ok_or_else(|| {
         ApiError::new(
@@ -3373,6 +3395,7 @@ fn fillet_plan(
         partial_corner_vertices,
         seam_continuity,
         graceful_corner_skip,
+        mixed_corner,
     })
 }
 
@@ -3394,10 +3417,15 @@ fn fillet_apply(
         partial_corner_vertices,
         seam_continuity,
         graceful_corner_skip,
+        mixed_corner,
         ..
     } = plan;
-    let (solid_id, seam_continuity, graceful_corner_skip) =
-        (*solid_id, *seam_continuity, *graceful_corner_skip);
+    let (solid_id, seam_continuity, graceful_corner_skip, mixed_corner) = (
+        *solid_id,
+        *seam_continuity,
+        *graceful_corner_skip,
+        *mixed_corner,
+    );
     let mut reports: Vec<FilletReport> = Vec::new();
     if radii_parsed.per_edge_overrides.is_some() {
         // F5-β.5.9 — Mixed{default, overrides} → PerEdgeProfile.
@@ -3424,6 +3452,7 @@ fn fillet_apply(
             partial_corner_vertices: partial_corner_vertices.clone(),
             seam_continuity,
             graceful_corner_skip,
+            mixed_corner,
             ..FilletOptions::default()
         };
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
@@ -3434,6 +3463,7 @@ fn fillet_apply(
             partial_corner_vertices: partial_corner_vertices.clone(),
             seam_continuity,
             graceful_corner_skip,
+            mixed_corner,
             ..FilletOptions::default()
         };
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
@@ -3459,6 +3489,7 @@ fn fillet_apply(
             partial_corner_vertices: partial_corner_vertices.clone(),
             seam_continuity,
             graceful_corner_skip,
+            mixed_corner,
             ..FilletOptions::default()
         };
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
@@ -3475,6 +3506,7 @@ fn fillet_apply(
                 partial_corner_vertices: partial_corner_vertices.clone(),
                 seam_continuity,
                 graceful_corner_skip,
+                mixed_corner,
                 ..FilletOptions::default()
             };
             reports

@@ -136,6 +136,7 @@ impl OperationImpl for ChamferOp {
                 partial_corner_vertices: Vec::new(),
                 seam_continuity:
                     geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity::C0,
+                first_faces: std::collections::HashMap::new(),
             };
 
             // Get the solid ID from the BRep (there should be one solid)

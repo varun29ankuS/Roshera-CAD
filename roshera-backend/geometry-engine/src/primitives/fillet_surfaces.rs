@@ -11,12 +11,24 @@
 use crate::math::bspline::KnotVector;
 use crate::math::nurbs::NurbsSurface;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{Curve, Line};
 use crate::primitives::surface::{
-    spline_breakpoints, spline_partials, Surface, SurfaceIntersectionResult, SurfacePoint,
-    SurfaceType,
+    spline_breakpoints, spline_partials, Cylinder, Surface, SurfaceIntersectionResult,
+    SurfacePoint, SurfaceType,
 };
 use std::any::Any;
+
+/// A fillet along a straight edge as the cylinder it is, on either surface the
+/// kernel keeps one on: a point of the axis, the unit axis, the radius.
+pub(crate) fn straight_round(surface: &dyn Surface) -> Option<(Point3, Vector3, f64)> {
+    if let Some(c) = surface.as_any().downcast_ref::<Cylinder>() {
+        return Some((c.origin, c.axis, c.radius));
+    }
+    let f = surface.as_any().downcast_ref::<CylindricalFillet>()?;
+    let spine = f.spine.as_any().downcast_ref::<Line>()?;
+    let axis = (spine.end - spine.start).normalize().ok()?;
+    Some((spine.start, axis, f.radius))
+}
 
 /// Newton-Raphson closest point search on any surface with evaluate_full
 fn newton_closest_point(

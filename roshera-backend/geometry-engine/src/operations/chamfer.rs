@@ -71,6 +71,10 @@ pub struct ChamferOptions {
     /// mixed-kind dispatch site in `handle_chamfer_vertices`; on
     /// non-mixed-kind corners it has no effect.
     pub seam_continuity: SeamContinuity,
+
+    /// The face an edge's first distance (and its angle) is measured on. An
+    /// edge not named here takes the first of its faces in the shell's order.
+    pub first_faces: HashMap<EdgeId, FaceId>,
 }
 
 impl Default for ChamferOptions {
@@ -85,6 +89,7 @@ impl Default for ChamferOptions {
             preserve_edges: false,
             partial_corner_vertices: Vec::new(),
             seam_continuity: SeamContinuity::default(),
+            first_faces: HashMap::new(),
         }
     }
 }
@@ -431,24 +436,32 @@ fn chamfer_edges_unguarded(
         // legacy behaviour exactly. The miter pass only fires for
         // uniform-offset chamfers (`identify_chamfer_corners` gates
         // `corner_set.corners` on that), and the canonical offset is
-        // `options.distance1` (equal to `distance2` within tolerance
-        // by the same gate).
-        let miter_map = if corner_set.corners.is_empty() {
-            MiterOverrideMap::new()
-        } else {
+        // the one distance of the chamfer.
+        let miter_map = if let (ChamferType::EqualDistance(distance), false) =
+            (&options.chamfer_type, corner_set.corners.is_empty())
+        {
             compute_corner_miter_overrides(
                 model,
                 solid_id,
                 &corner_set,
                 &selected_edges,
-                options.distance1,
+                *distance,
                 options.common.tolerance,
             )?
+        } else {
+            MiterOverrideMap::new()
         };
         let miter_overrides: Option<&MiterOverrideMap> = if miter_map.is_empty() {
             None
         } else {
             Some(&miter_map)
+        };
+
+        // Where the two sides differ, the event has to say which face takes the
+        // first distance, for every edge chamfered (propagation adds some).
+        let sided: Option<SidedEdges> = match options.chamfer_type {
+            ChamferType::EqualDistance(_) => None,
+            _ => Some(sided_edges(model, solid_id, &selected_edges, &options)?),
         };
 
         // Persistent-id lineage (#11, slice 40-E): resolve each selected edge's
@@ -749,22 +762,46 @@ fn chamfer_edges_unguarded(
             crate::primitives::provenance::OperationKind::Chamfer,
             Vec::new(),
         );
+        // Each size once, where the chamfer has it: what `chamfer_type` says.
+        let (distance1, distance2, angle) = match options.chamfer_type {
+            ChamferType::EqualDistance(d) => (Some(d), Some(d), None),
+            ChamferType::TwoDistances(d1, d2) => (Some(d1), Some(d2), None),
+            ChamferType::DistanceAngle(d, a) => (Some(d), None, Some(a)),
+            ChamferType::Angle(a) => (None, None, Some(a)),
+        };
+        let (recorded_edges, recorded_pids, first_faces, first_face_pids) = match sided {
+            None => (
+                input_edges_for_record,
+                input_edge_pids_for_record,
+                None,
+                None,
+            ),
+            Some(s) => (
+                selected_edges,
+                s.edge_pids,
+                Some(s.first_faces),
+                Some(s.first_face_pids),
+            ),
+        };
         model.record_operation(
             crate::operations::recorder::RecordedOperation::new("chamfer_edges")
                 .with_parameters(serde_json::json!({
                     "solid_id": solid_id,
                     "chamfer_type": format!("{:?}", options.chamfer_type),
-                    "distance1": options.distance1,
-                    "distance2": options.distance2,
+                    "distance1": distance1,
+                    "distance2": distance2,
+                    "angle": angle,
+                    "first_faces": first_faces,
+                    "first_face_pids": first_face_pids,
                     "symmetric": options.symmetric,
                     "propagation": format!("{:?}", options.propagation),
                     "preserve_edges": options.preserve_edges,
                     "pending_mixed_kind_corners": pending_after_call,
                     "partial_corner_vertices": partial_corner_vertices_payload,
-                    "edge_pids": input_edge_pids_for_record,
+                    "edge_pids": recorded_pids,
                 }))
                 .with_input_solids([solid_id as u64])
-                .with_input_edges(input_edges_for_record.iter().map(|&e| e as u64))
+                .with_input_edges(recorded_edges.iter().map(|&e| e as u64))
                 .with_output_solids([solid_id as u64])
                 .with_output_faces(chamfer_faces.iter().map(|&f| f as u64)),
         );
@@ -777,6 +814,37 @@ fn chamfer_edges_unguarded(
         }
 
         Ok(chamfer_faces)
+    })
+}
+
+/// The edges of a chamfer whose two sides differ, as its event names them: per
+/// edge its persistent id, and the face its first distance is measured on.
+struct SidedEdges {
+    edge_pids: Vec<serde_json::Value>,
+    first_faces: Vec<FaceId>,
+    first_face_pids: Vec<serde_json::Value>,
+}
+
+fn sided_edges(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edges: &[EdgeId],
+    options: &ChamferOptions,
+) -> OperationResult<SidedEdges> {
+    let pid = |p: Option<crate::primitives::persistent_id::PersistentId>| {
+        serde_json::json!(p.map(|p| p.as_u128().to_string()))
+    };
+    let first_faces = edges
+        .iter()
+        .map(|&e| first_and_second_face(model, solid_id, e, options).map(|(first, _)| first))
+        .collect::<OperationResult<Vec<FaceId>>>()?;
+    Ok(SidedEdges {
+        edge_pids: edges.iter().map(|&e| pid(model.edge_pid(e))).collect(),
+        first_face_pids: first_faces
+            .iter()
+            .map(|&f| pid(model.face_pid(f)))
+            .collect(),
+        first_faces,
     })
 }
 
@@ -796,7 +864,7 @@ fn create_edge_chamfer(
     miter_overrides: Option<&MiterOverrideMap>,
 ) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
     // Get adjacent faces
-    let (face1_id, face2_id) = get_adjacent_faces(model, solid_id, edge_id)?;
+    let (face1_id, face2_id) = first_and_second_face(model, solid_id, edge_id, options)?;
 
     // Closed (rim/seam) edges — `start_vertex == end_vertex` — need a
     // distinct topology. The shared `create_chamfer_face` helper assumes
@@ -3021,14 +3089,13 @@ impl ChamferCornerSet {
 }
 
 /// Chamfer-α — true iff every per-edge offset is a single value
-/// (`ChamferType::EqualDistance`) and `distance1 == distance2`.
+/// (`ChamferType::EqualDistance`).
 ///
 /// `TwoDistances`, `DistanceAngle`, and `Angle` modes are deferred to
 /// Chamfer-β.5. The kernel still emits the per-edge chamfer faces in
 /// those modes — the cap synthesis pass simply skips them.
 fn chamfer_offsets_uniform(options: &ChamferOptions) -> bool {
     matches!(options.chamfer_type, ChamferType::EqualDistance(_))
-        && (options.distance1 - options.distance2).abs() <= Tolerance::default().distance()
 }
 
 /// Chamfer-α/β — true iff every adjacent original face around the
@@ -4268,6 +4335,22 @@ fn edge_tangent_at_vertex(model: &BRepModel, edge: &Edge, v: VertexId) -> Option
         -1.0
     };
     Some(tan * walk_sign)
+}
+/// The two faces of an edge, the one its first distance is measured on first.
+fn first_and_second_face(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edge_id: EdgeId,
+    options: &ChamferOptions,
+) -> OperationResult<(FaceId, FaceId)> {
+    let (a, b) = get_adjacent_faces(model, solid_id, edge_id)?;
+    match options.first_faces.get(&edge_id) {
+        Some(&first) if first == b => Ok((b, a)),
+        Some(&first) if first != a => Err(OperationError::InvalidGeometry(format!(
+            "face {first} is not a face of edge {edge_id}, so no distance is measured on it"
+        ))),
+        _ => Ok((a, b)),
+    }
 }
 
 /// Get adjacent faces for an edge by scanning all faces in the solid's shells
@@ -6145,6 +6228,7 @@ mod tests {
                 preserve_edges: false,
                 partial_corner_vertices: Vec::new(),
                 seam_continuity: SeamContinuity::C0,
+                first_faces: HashMap::new(),
             };
 
             let result = chamfer_edges(&mut model, solid_id, vec![*edge_id], opts);
