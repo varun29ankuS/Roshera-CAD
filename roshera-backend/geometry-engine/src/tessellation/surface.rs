@@ -2483,7 +2483,20 @@ fn loop_rim_samples(
     model: &BRepModel,
     cache: &EdgeSampleCache,
 ) -> Vec<Point3> {
+    loop_rim_and_room(loop_data, model, cache).0
+}
+
+/// [`loop_rim_samples`], and how far each may stand off the loop's face: what
+/// its own edge declares, the more of the two where edges meet. A freeform
+/// edge read from a file runs micrometres off the faces it bounds, and each of
+/// them is meshed to it all the same.
+fn loop_rim_and_room(
+    loop_data: &crate::primitives::r#loop::Loop,
+    model: &BRepModel,
+    cache: &EdgeSampleCache,
+) -> (Vec<Point3>, Vec<f64>) {
     let mut rim: Vec<Point3> = Vec::new();
+    let mut room: Vec<f64> = Vec::new();
     for (i, &eid) in loop_data.edges.iter().enumerate() {
         let samples = cache.get_or_compute(eid, model);
         let fwd = loop_data.orientations.get(i).copied().unwrap_or(true);
@@ -2492,18 +2505,25 @@ fn loop_rim_samples(
         } else {
             samples.iter().rev().copied().collect()
         };
+        let declared = model.edges.get(eid).map_or(0.0, |e| e.tolerance);
         for p in ordered {
             if rim.last().map_or(true, |&q| (q - p).magnitude() > 1e-9) {
                 rim.push(p);
+                room.push(declared);
+            } else if let Some(last) = room.last_mut() {
+                *last = last.max(declared);
             }
         }
     }
     if let [first, .., last] = rim.as_slice() {
         if (*first - *last).magnitude() < 1e-9 {
             rim.pop();
+            if let (Some(last), Some(first)) = (room.pop(), room.first_mut()) {
+                *first = first.max(last);
+            }
         }
     }
-    rim
+    (rim, room)
 }
 
 /// Apex-fan tessellation of a small triangular corner-cap NURBS patch
@@ -5340,8 +5360,8 @@ fn tessellate_cone_band(
     if seamed(outer_lp) || seamed(inner_lp) {
         return false;
     }
-    let outer = loop_rim_samples(outer_lp, model, cache);
-    let inner = loop_rim_samples(inner_lp, model, cache);
+    let (outer, outer_room) = loop_rim_and_room(outer_lp, model, cache);
+    let (inner, inner_room) = loop_rim_and_room(inner_lp, model, cache);
     if outer.len() < 3 || inner.len() < 3 {
         return false;
     }
@@ -5364,11 +5384,14 @@ fn tessellate_cone_band(
         let w = p - apex;
         w - axis * w.dot(&axis)
     };
-    // Every sample on the cone, on ONE nappe, none at the apex.
+    // Every sample on the cone, or as near it as its edge declares, on ONE
+    // nappe, none at the apex.
     let mut nappe = 0.0_f64;
-    for &p in outer.iter().chain(inner.iter()) {
+    let rooms = outer_room.iter().chain(&inner_room);
+    for (&p, &room) in outer.iter().chain(&inner).zip(rooms) {
         let along = (p - apex).dot(&axis);
-        if along.abs() <= tol || (radial(p).magnitude() - along.abs() * tan_a).abs() > tol {
+        let off = (radial(p).magnitude() - along.abs() * tan_a).abs();
+        if along.abs() <= tol || (off > tol && off * cos_a > room) {
             return false;
         }
         if nappe == 0.0 {
@@ -5639,15 +5662,17 @@ fn tessellate_cone_holding_apex(
         return false;
     }
     let mut loops: Vec<Vec<Point3>> = Vec::with_capacity(1 + face.inner_loops.len());
+    let mut rooms: Vec<f64> = Vec::new();
     let mut edge_counts: Vec<usize> = Vec::new();
     for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
         let Some(lp) = model.loops.get(lid) else {
             return false;
         };
-        let rim = loop_rim_samples(lp, model, cache);
+        let (rim, room) = loop_rim_and_room(lp, model, cache);
         if rim.len() < 3 {
             return false;
         }
+        rooms.extend(room);
         edge_counts.push(lp.edges.len());
         loops.push(rim);
     }
@@ -5665,16 +5690,18 @@ fn tessellate_cone_holding_apex(
         let w = p - apex;
         w - axis * w.dot(&axis)
     };
-    // Every sample on the cone, on one nappe; the apex itself allowed.
+    // Every sample on the cone, or as near it as its edge declares, on one
+    // nappe; the apex itself allowed.
     let mut nappe = 0.0_f64;
     let mut touches = false;
-    for &p in loops.iter().flatten() {
+    for (&p, &room) in loops.iter().flatten().zip(&rooms) {
         let h = along(p);
         if (p - apex).magnitude() <= tol {
             touches = true;
             continue;
         }
-        if (radial(p).magnitude() - h.abs() * tan_a).abs() > tol || h.abs() <= tol {
+        let off = (radial(p).magnitude() - h.abs() * tan_a).abs();
+        if h.abs() <= tol || (off > tol && off * cos_a > room) {
             return false;
         }
         if nappe == 0.0 {

@@ -27,7 +27,7 @@ use geometry_engine::primitives::{
 };
 use serde::{Deserialize, Serialize};
 use shared_types::ExportError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Serializable snapshot of a B-Rep model
@@ -358,9 +358,13 @@ impl BRepSnapshot {
         }
 
         // ── Curves ──
+        let mut own_parameter: HashSet<u32> = HashSet::new();
         for (cid, curve) in model.curves.iter() {
             let uuid = id_to_uuid(cid as u64);
             let curve_data = extract_curve_data(curve);
+            if keeps_its_parameter(curve, &curve_data) {
+                own_parameter.insert(cid);
+            }
             snapshot.curves.push((uuid, curve_data));
         }
 
@@ -374,11 +378,9 @@ impl BRepSnapshot {
                     end_vertex: id_to_uuid(edge.end_vertex as u64),
                     curve: Some(id_to_uuid(edge.curve_id as u64)),
                     orientation: matches!(edge.orientation, EdgeOrientation::Forward),
-                    range: model
-                        .curves
-                        .get(edge.curve_id)
-                        .filter(|c| keeps_its_parameter(*c))
-                        .map(|_| [edge.param_range.start, edge.param_range.end]),
+                    range: own_parameter
+                        .contains(&edge.curve_id)
+                        .then_some([edge.param_range.start, edge.param_range.end]),
                 },
             ));
         }
@@ -492,7 +494,6 @@ impl BRepSnapshot {
     /// [`Reading::First`] rules, which left out both that and further bodies.
     pub fn to_model(&self, by: Reading) -> Result<BRepModel, ExportError> {
         use geometry_engine::primitives::r#loop::LoopType;
-        use std::collections::{HashMap, HashSet};
 
         let mut model = BRepModel::new();
 
@@ -514,7 +515,7 @@ impl BRepSnapshot {
         // ── Curves ──
         let mut cmap: HashMap<Uuid, u32> = HashMap::new();
         // Solved branches not believed and read as splines: another parameter.
-        let mut refitted: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut refitted: HashSet<u32> = HashSet::new();
         for (uuid, c) in &self.curves {
             if let Some(curve) = build_curve_from_data(c) {
                 let other = matches!(c, CurveData::Solved { .. })
@@ -997,9 +998,11 @@ pub(crate) fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
     }
 }
 
-/// Whether [`extract_curve_data`] writes `curve` with its own parameter, so
-/// that a range over it means the same when it is read back.
-fn keeps_its_parameter(curve: &dyn Curve) -> bool {
+/// Whether `curve`, written by [`extract_curve_data`] as `written`, keeps its
+/// own parameter, so that a range over it means the same when it is read back.
+/// A solved branch on a surface no file holds is written as a spline fitted to
+/// it, which has another.
+fn keeps_its_parameter(curve: &dyn Curve, written: &CurveData) -> bool {
     use geometry_engine::primitives::curve::{Arc, Circle, Ellipse, Line, NurbsCurve};
     let any = curve.as_any();
     any.is::<Line>()
@@ -1007,7 +1010,7 @@ fn keeps_its_parameter(curve: &dyn Curve) -> bool {
         || any.is::<Arc>()
         || any.is::<Ellipse>()
         || any.is::<NurbsCurve>()
-        || any.is::<SolvedBranch>()
+        || matches!(written, CurveData::Solved { .. })
 }
 
 pub(crate) fn extract_curve_data(curve: &dyn Curve) -> CurveData {

@@ -1251,6 +1251,47 @@ fn every_work_cap_ends_in_a_typed_refusal_never_an_empty_answer() {
     }
 }
 
+/// A parabola written as a curve of degree 9, dipping `deep` into a cylinder
+/// of radius 50 and out again: both crossings, at `k²u² + (1 + 2k(R − d))u +
+/// (R − d)² − R² = 0` with `u = x²`, are proved however shallow the dip.
+#[test]
+fn a_curve_of_degree_nine_is_proved_against_a_cylinder() {
+    let (r, k, lo, long) = (50.0_f64, 0.01, -8.0, 17.0);
+    let knots: Vec<f64> = (0..20).map(|i| f64::from(i / 10)).collect();
+    for pose in poses() {
+        let s = S::cyl(&pose, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], r);
+        for deep in [1.0, 1e-2, 1e-5] {
+            let pts: Vec<[f64; 3]> = (0..10)
+                .map(|i| {
+                    let i = f64::from(i);
+                    let x = lo + long * i / 9.0;
+                    let xx =
+                        lo * lo + 2.0 * lo * long * i / 9.0 + long * long * i * (i - 1.0) / 72.0;
+                    [x, r - deep + k * xx, 3.0 + 0.5 * x]
+                })
+                .collect();
+            let c = nurbs(&pose, 9, &pts, &[1.0; 10], &knots);
+            let met = proved_curve_surface(&c, (0.0, 1.0), &s.build()).unwrap();
+            let Some(CurveSurfaceMeet::Meets { hits, along }) = met else {
+                panic!("{deep} deep: {met:?}");
+            };
+            let b = 1.0 + 2.0 * k * (r - deep);
+            let below = deep * (2.0 * r - deep);
+            let u = 2.0 * below / (b + (b * b + 4.0 * k * k * below).sqrt());
+            assert!(along.is_empty());
+            assert_eq!(hits.len(), 2, "{deep} deep");
+            for (h, x) in hits.iter().zip([-u.sqrt(), u.sqrt()]) {
+                assert_eq!(h.kind, HitKind::Crossing);
+                let want = pose.p(x, r - deep + k * u, 3.0 + 0.5 * x);
+                // `LINEAR` off the cylinder is further along a shallow curve.
+                let slope = 2.0 * (k + 0.5 / r) * u.sqrt();
+                let off = h.point.distance(&want);
+                assert!(off <= 1.2 * L / slope.min(1.0), "{deep} deep: {off}");
+            }
+        }
+    }
+}
+
 #[test]
 fn kernel_planes_are_unbounded_as_faces_carry_them() {
     // Evidence for the head to head: a box built by the kernel carries its

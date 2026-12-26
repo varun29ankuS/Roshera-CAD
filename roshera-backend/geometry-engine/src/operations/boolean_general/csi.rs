@@ -83,8 +83,9 @@ pub const MAX_SAMPLES: usize = 1 << 16;
 pub const MAX_PIECES: usize = 1 << 14;
 
 /// The highest degree of a surface's implicit form along a piece that is
-/// solved through its stationary points; a higher one is sampled.
-pub const MAX_PIECE_DEGREE: usize = 16;
+/// solved through its stationary points; a higher one is sampled. A curve of
+/// degree 9, the highest other systems write, against a quadric is of 18.
+pub const MAX_PIECE_DEGREE: usize = 18;
 
 /// How a curve meets a surface at one point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

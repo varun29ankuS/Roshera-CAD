@@ -426,6 +426,48 @@ fn beside(m: &mut BRepModel, gap: f64) -> SolidId {
     rod(m, p[0] + n[0] * off, p[1] + n[1] * off, 1.5)
 }
 
+/// How much thinner the pin gets, a mm up.
+const TAPER: f64 = 1e-3;
+
+/// A pin where the rod of [`beside`] stands, as wide at z 0 and hardly
+/// tapered: no freeform face is cut by a cone yet, so one within the margin
+/// is refused.
+fn pin(m: &mut BRepModel, gap: f64) -> SolidId {
+    let (p, n) = side_at(0.75);
+    let off = 1.5 + gap;
+    let foot = Point3::new(p[0] + n[0] * off, p[1] + n[1] * off, -60.0);
+    let (low, high) = (1.5 + 60.0 * TAPER, 1.5 - 60.0 * TAPER);
+    solid(
+        TopologyBuilder::new(m)
+            .create_cone_3d(foot, Vector3::Z, low, high, 120.0)
+            .unwrap(),
+    )
+}
+
+/// What the pin takes of the plate, z 0 to 10.
+fn pinned() -> f64 {
+    let (a, b) = (1.5, 1.5 - 10.0 * TAPER);
+    PI * 10.0 / 3.0 * (a * a + a * b + b * b)
+}
+
+/// What the rod of [`beside`] takes of the plate: its disc's strips along `x`,
+/// each as far as the side, by the midpoint rule.
+fn rodded(gap: f64) -> f64 {
+    const STEPS: usize = 400_000;
+    let (p, n) = side_at(0.75);
+    let (x, y) = (p[0] + n[0] * (1.5 + gap), p[1] + n[1] * (1.5 + gap));
+    let step = PI / STEPS as f64;
+    let area: f64 = (0..STEPS)
+        .map(|k| {
+            let (sin, cos) = (-0.5 * PI + step * (k as f64 + 0.5)).sin_cos();
+            let half = 1.5 * cos;
+            let side = side_at((y + 1.5 * sin) / 30.0).0[0];
+            ((x + half).min(side) - (x - half)).max(0.0) * half * step
+        })
+        .sum();
+    10.0 * area
+}
+
 fn refused(r: &Result<SolidId, GeneralBooleanError>) -> bool {
     matches!(r, Err(GeneralBooleanError::UnsupportedSurface { .. }))
 }
@@ -442,13 +484,105 @@ fn the_margin_is_ten_bands() {
         for (name, plate) in plates() {
             let mut m = BRepModel::new();
             let a = plate(&mut m);
-            let b = beside(&mut m, gap);
+            let b = pin(&mut m, gap);
             let got = boolean(&mut m, a, b, BooleanOp::Difference);
             if taken {
-                close(volume(&m, got.unwrap()), PLATE - 22.5 * PI, name);
+                close(volume(&m, got.unwrap()), PLATE - pinned(), name);
             } else {
                 assert!(refused(&got), "gap {gap:e} {name}: {got:?}");
                 close(volume(&m, a), PLATE, "the plate after a refusal");
+            }
+        }
+    }
+}
+
+/// The rod of [`beside`] taken from the plate, and kept of it, at each `gap`
+/// and with the plate's edges declaring so much: each half sound and as large
+/// as reckoned without the kernel, or, where it `may` be, refused.
+fn rods(cases: &[(f64, Option<f64>)], may: bool) {
+    let mut wrong = Vec::new();
+    for &(gap, declared) in cases {
+        let inside = rodded(gap);
+        for (op, want) in BOTH.into_iter().zip([PLATE - inside, inside]) {
+            let mut m = BRepModel::new();
+            let a = plates()[1].1(&mut m);
+            let b = beside(&mut m, gap);
+            if let Some(d) = declared {
+                declare(&mut m, a, d);
+            }
+            let what = format!("gap {gap:e}, declared {declared:?}, {op:?}");
+            let began = std::time::Instant::now();
+            let got = boolean(&mut m, a, b, op);
+            println!("{what}: cut in {:?}", began.elapsed());
+            match got {
+                Err(e) => {
+                    println!("{what}: refused, {e}");
+                    if !may {
+                        wrong.push(format!("{what}: refused, {e}"));
+                    }
+                }
+                Ok(got) => {
+                    let sound = m.ground_truth(got).unwrap().certificate.is_sound();
+                    let v = volume(&m, got);
+                    println!(
+                        "{what}: {v}, off by {:e}, sound {sound}, {:?}",
+                        v - want,
+                        began.elapsed()
+                    );
+                    if !sound || (v - want).abs() > 1e-7 * want {
+                        wrong.push(format!("{what}: {v} for {want}, sound {sound}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A rod may cut the side: one beside it or plainly through it is cut right.
+#[test]
+fn a_rod_beside_the_side_or_through_it_is_cut() {
+    rods(
+        &[
+            (1e-3, None),
+            (0.98 * CLEAR, None),
+            (-2.5, None),
+            (-1.5, None),
+            (-0.5, None),
+            (-0.02, None),
+            (0.045, Some(0.05)),
+            (-0.5, Some(0.05)),
+        ],
+        false,
+    );
+}
+
+/// One that all but touches it is cut right or refused.
+#[test]
+fn a_rod_all_but_touching_the_side_is_cut_right_or_refused() {
+    rods(&[1e-7, 0.0, -1e-7].map(|g| (g, None)), true);
+}
+
+/// One a micrometre into it is cut right.
+#[test]
+fn a_rod_a_micrometre_into_the_side_is_cut() {
+    rods(&[(-1e-3, None)], false);
+}
+
+/// One a hundredth of that into it crosses it at a fraction of a degree: its
+/// edges are known no better than their rounding many times over, and the
+/// measure along them asks for no more.
+#[test]
+fn a_rod_that_barely_enters_the_side_is_cut() {
+    rods(&[(-1e-5, None)], false);
+}
+
+/// Has every edge of `s` declare that it stands off its faces by `by`.
+fn declare(m: &mut BRepModel, s: SolidId, by: f64) {
+    for f in faces(m, s) {
+        for l in m.faces.get(f).unwrap().all_loops() {
+            for e in m.loops.get(l).unwrap().edges.clone() {
+                m.edges.set_tolerance(e, by);
             }
         }
     }
@@ -469,16 +603,10 @@ fn the_margin_holds_what_the_edges_declare() {
     ] {
         let mut m = BRepModel::new();
         let a = plates()[1].1(&mut m);
-        let b = beside(&mut m, gap);
+        let b = pin(&mut m, gap);
         for (k, s) in [a, b].into_iter().enumerate() {
             if whose == k || whose == 2 {
-                for f in faces(&m, s) {
-                    for l in m.faces.get(f).unwrap().all_loops() {
-                        for e in m.loops.get(l).unwrap().edges.clone() {
-                            m.edges.set_tolerance(e, DECLARED);
-                        }
-                    }
-                }
+                declare(&mut m, s, DECLARED);
             }
         }
         let got = boolean(&mut m, a, b, BooleanOp::Difference);
@@ -527,9 +655,21 @@ fn a_side_that_bulges_between_its_edges() {
     halves("bulge", less, two_mm, Some(40.0 * PI), [1, 0]);
     let mut m = BRepModel::new();
     let a = bulged(&mut m, 20.0);
-    let b = two_mm(&mut m);
+    let b = solid(
+        TopologyBuilder::new(&mut m)
+            .create_cone_3d(
+                Point3::new(33.0, 22.0, -60.0),
+                Vector3::Z,
+                2.06,
+                1.94,
+                120.0,
+            )
+            .unwrap(),
+    );
     let got = boolean(&mut m, a, b, BooleanOp::Difference);
     assert!(refused(&got), "{got:?}");
+    // A rod may cut the side, and does.
+    halves("into the rod", |m| bulged(m, 20.0), two_mm, None, [1, 1]);
 }
 
 /// Declares nothing and strays all the same: an edge of the spline side that

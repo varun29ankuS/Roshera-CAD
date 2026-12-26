@@ -1,4 +1,4 @@
-//! Freeform faces cut by planes: the faces [`super::whole::take`] finds not
+//! Freeform faces cut by planes and cylinders: the faces [`super::whole::take`] finds not
 //! clear of the other operand, carried through the stages beside the faces
 //! the pipeline reads itself.
 //!
@@ -13,7 +13,7 @@ use crate::operations::boolean_general::carrier::Carrier;
 use crate::operations::boolean_general::sheet_draw::{SheetGeo, Trimmed};
 use crate::operations::boolean_general::sheet_measure::{measure_region, Cut};
 use crate::operations::boolean_general::ssi::solve::intersect_carriers;
-use crate::operations::boolean_general::whole::Sheeted;
+use crate::operations::boolean_general::whole::{cuts_a_sheet, room_beside, Sheeted};
 use std::sync::Arc;
 
 /// A face either kind of pair is made of: one the pipeline reads, or a sheet.
@@ -120,7 +120,56 @@ impl SheetFace {
     }
 }
 
+/// Where a straight edge of the other operand passes through a sheet.
+pub(super) struct Pass {
+    pub at: Point3,
+    /// Its side and the edge.
+    pub edge: (usize, u32),
+    pub declared: f64,
+    pub sheet: usize,
+    /// The sheet's normal there.
+    pub across: Vector3,
+}
+
 impl<'m> Work<'m> {
+    /// Every [`Pass`], those on what is left of a patch past its face too: a
+    /// point no cut runs to is dropped from a straight edge again.
+    pub(super) fn sheet_passes(&self) -> Result<Vec<Pass>> {
+        let mut out = Vec::new();
+        for (s, f) in self.sheets.iter().enumerate() {
+            let side = 1 - f.side();
+            let room = room_beside(&f.of.stands);
+            let reach = padded(f.bbox(), room);
+            for (&eid, oe) in &self.edges[side] {
+                let near = padded(oe.bbox, room);
+                if !oe.straight || !overlap(&near, &reach) || f.of.sheet.stays_out(&near) {
+                    continue;
+                }
+                let end = |k: usize, v: usize| oe.loose[k].or_else(|| self.pool.point(v));
+                let (Some(a), Some(b)) = (end(0, oe.ends.0), end(1, oe.ends.1)) else {
+                    continue;
+                };
+                // `take` proved as much of every edge this near.
+                let Some(passes) = f.of.sheet.passed(a, b, room) else {
+                    return Err(GeneralBooleanError::UnsupportedCurve { edge: eid });
+                };
+                for at in passes {
+                    let Some(across) = f.outward_near(at, tol::BAND) else {
+                        return Err(GeneralBooleanError::UnsupportedCurve { edge: eid });
+                    };
+                    out.push(Pass {
+                        at,
+                        edge: (side, eid),
+                        declared: oe.tol,
+                        sheet: s,
+                        across,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn unsplit_sheet(&self, s: usize, what: &'static str) -> GeneralBooleanError {
         GeneralBooleanError::Split {
             solid: self.solids[self.sheets[s].side()],
@@ -129,8 +178,8 @@ impl<'m> Work<'m> {
         }
     }
 
-    /// Stage 3 for the sheets: each with every plane of the other operand
-    /// near it.
+    /// Stage 3 for the sheets: each with every plane and cylinder of the other
+    /// operand near it.
     #[allow(clippy::type_complexity)] // Reason: one use, the two lists `face_curves` fills.
     pub(super) fn sheet_curves(&self) -> Result<(Vec<Branch>, Vec<(Member, Member)>, bool)> {
         let (mut branches, mut pairs, mut near) = (Vec::new(), Vec::new(), false);
@@ -141,20 +190,21 @@ impl<'m> Work<'m> {
                 if !overlap(&bbox, &padded(face.bbox, tol::LINEAR)) {
                     continue;
                 }
-                // `take` lets none but a plane this near.
-                if !face.is_plane() {
+                // `take` lets nothing else this near.
+                if !cuts_a_sheet(&face.surface) {
                     return Err(GeneralBooleanError::UnsupportedPair {
                         a: "freeform",
                         b: face.surface.kind(),
                     });
                 }
                 let own: Arc<dyn Carrier> = f.of.sheet.clone();
-                let plane: Arc<dyn Carrier> = Arc::new(face.surface);
-                let found = intersect_carriers(f.of.sheet.as_ref(), &own, &plane, bbox.0, bbox.1)?;
+                let cutter: Arc<dyn Carrier> = Arc::new(face.surface);
+                let found = intersect_carriers(f.of.sheet.as_ref(), &own, &cutter, bbox.0, bbox.1)?;
                 if !found.touching.is_empty() {
-                    return Err(GeneralBooleanError::UnsupportedContact(
-                        "a plane touches a freeform face".into(),
-                    ));
+                    return Err(GeneralBooleanError::UnsupportedContact(format!(
+                        "a {} touches a freeform face",
+                        face.surface.kind()
+                    )));
                 }
                 near |= found.near;
                 for b in found.branches {

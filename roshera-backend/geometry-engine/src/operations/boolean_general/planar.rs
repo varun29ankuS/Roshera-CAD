@@ -234,7 +234,7 @@ struct Strayed {
     at: Point3,
     /// Its side and the edge.
     edge: (usize, u32),
-    face: usize,
+    face: Member,
     declared: f64,
 }
 
@@ -1390,7 +1390,7 @@ impl<'m> Work<'m> {
                                             strayed.push(Strayed {
                                                 at: h.point,
                                                 edge: (s, eid),
-                                                face: g,
+                                                face: Member::Face(g),
                                                 declared: oe.tol,
                                             });
                                         }
@@ -1429,12 +1429,24 @@ impl<'m> Work<'m> {
                             strayed.push(Strayed {
                                 at: q,
                                 edge: (s, eid),
-                                face: g,
+                                face: Member::Face(g),
                                 declared: oe.tol,
                             });
                         }
                     }
                 }
+            }
+        }
+        for pass in self.sheet_passes()? {
+            let t = stray(pass.edge.1, pass.declared, pass.at, &[pass.across]);
+            found.push((pass.at, t));
+            if pass.declared > tol::LINEAR {
+                strayed.push(Strayed {
+                    at: pass.at,
+                    edge: pass.edge,
+                    face: Member::Sheet(pass.sheet),
+                    declared: pass.declared,
+                });
             }
         }
         for (p, t) in found {
@@ -1637,7 +1649,7 @@ impl<'m> Work<'m> {
             for (own, by) in [(x, y), (y, x)] {
                 ends.extend(
                     (self.strayed.iter().enumerate())
-                        .filter(|(_, m)| by == Member::Face(m.face) && runs(own, m.edge))
+                        .filter(|(_, m)| by == m.face && runs(own, m.edge))
                         .map(|(k, _)| (k, own)),
                 );
             }

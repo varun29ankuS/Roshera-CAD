@@ -18,6 +18,7 @@
 // Reason: `lo`/`hi` corners and loops are indexed within lengths fixed here.
 #![allow(clippy::indexing_slicing)]
 
+use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
 use super::meridian::Meridian;
 use super::sheet::Sheet;
@@ -81,7 +82,7 @@ pub(crate) struct Sheeted {
 
 /// The farthest an edge is taken to stand off its freeform face, in mm: what
 /// the STEP reader accepts of a gap in a file.
-const GAP: f64 = 0.05;
+pub(crate) const GAP: f64 = 0.05;
 
 /// How far each of `edges` may stand off `sheet`, which they bound: what it
 /// declares, or half as much again as is measured along it where that is
@@ -98,9 +99,13 @@ fn stands(model: &BRepModel, edges: &[u32], sheet: &Sheet) -> Option<HashMap<u32
         let (mut last, mut most) = (None, 0.0_f64);
         for p in along.chain(ends.iter().map(|(_, v)| Some(*v))) {
             let p = p?;
-            let uv = super::sheet_draw::foot(sheet, p, last, GAP)?;
-            most = most.max(sheet.point(uv).distance(&p));
-            last = Some(uv);
+            if let Some(uv) = super::sheet_draw::foot(sheet, p, last, GAP) {
+                most = most.max(sheet.point(uv).distance(&p));
+                last = Some(uv);
+            } else {
+                // No foot is found where the patch narrows to a point.
+                most = most.max(sheet.narrow(p, GAP)?.at.distance(&p));
+            }
         }
         let said = model.edges.get(eid)?.tolerance;
         out.insert(eid, if most > said { 1.5 * most } else { said });
@@ -635,9 +640,31 @@ struct Patched {
     stands: HashMap<u32, f64>,
 }
 
+/// How near a patch its own edges, which stand `stands` off it, leave room
+/// for no other.
+pub(crate) fn room_beside(stands: &HashMap<u32, f64>) -> f64 {
+    CLEAR + past_band(stands.values().copied().fold(0.0, f64::max))
+}
+
+/// The ends of edge `eid` where it is a line from vertex to vertex.
+fn straight_way(model: &BRepModel, eid: u32) -> Option<(Point3, Point3)> {
+    let Ends { curve, ends, .. } = Ends::of(model, eid)?;
+    let line = matches!(EdgeCurve::read(curve).ok()?.form, Form::Line { .. });
+    let held = ends.iter().all(|(p, v)| p.distance(v) <= tol::LINEAR);
+    (line && held).then(|| (ends[0].0, ends[1].0))
+}
+
+/// Whether a face on this surface may cut a sheet.
+pub(crate) fn cuts_a_sheet(surface: &AnalyticSurface) -> bool {
+    matches!(
+        surface,
+        AnalyticSurface::Plane { .. } | AnalyticSurface::Cylinder { .. }
+    )
+}
+
 /// Face `f` as a sheet the faces `near` it cut: a smooth spline patch that
-/// does not close on itself, near nothing but planes, and clear of their
-/// edges.
+/// does not close on itself, near nothing but planes and cylinders, whose
+/// edges are clear of it or go straight through.
 fn sheeted(model: &BRepModel, f: &Beside, near: &[&Beside]) -> Option<Patched> {
     let face = model.faces.get(f.id)?;
     let surface = model.surfaces.get(face.surface_id)?;
@@ -648,18 +675,18 @@ fn sheeted(model: &BRepModel, f: &Beside, near: &[&Beside]) -> Option<Patched> {
     let sheet = Sheet::new(spline).ok()?;
     // Its own edges are as near the patch as they stand off it.
     let stands = stands(model, &face_edges(model, f.id)?, &sheet)?;
-    let room = CLEAR + past_band(stands.values().copied().fold(0.0, f64::max));
-    let room = Vector3::new(room, room, room);
+    let room = room_beside(&stands);
+    let pad = Vector3::new(room, room, room);
     for other in near {
-        let plane = matches!(other.on, Some(AnalyticSurface::Plane { .. }));
+        let cuts = other.on.as_ref().is_some_and(cuts_a_sheet);
         let edges = face_edges(model, other.id)?;
         let off = |&e: &u32| {
             edge_box(model, e).is_some_and(|bb| {
-                let padded = (bb.0 - room, bb.1 + room);
+                let padded = (bb.0 - pad, bb.1 + pad);
                 clear(&bb, &f.bbox) || sheet.stays_out(&padded)
-            })
+            }) || straight_way(model, e).is_some_and(|(a, b)| sheet.passed(a, b, room).is_some())
         };
-        if !(plane && edges.iter().all(off)) {
+        if !(cuts && edges.iter().all(off)) {
             return None;
         }
     }

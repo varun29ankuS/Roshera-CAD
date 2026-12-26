@@ -171,13 +171,13 @@ fn nodes(
                 _ => vec![t0, t1],
             };
             for (a, b) in cuts.iter().zip(cuts.iter().skip(1)) {
-                out.extend(curve_nodes(&*at, *a, *b, parts)?);
+                out.extend(curve_nodes(&*at, *a, *b, parts, 0.0)?);
             }
         }
     }
     for (a, b) in segments {
         let at = |t: f64| Some((a + (b - a) * t, b - a));
-        out.extend(curve_nodes(&at, 0.0, 1.0, parts)?);
+        out.extend(curve_nodes(&at, 0.0, 1.0, parts, 0.0)?);
     }
     for n in &mut out {
         n.2 *= along;

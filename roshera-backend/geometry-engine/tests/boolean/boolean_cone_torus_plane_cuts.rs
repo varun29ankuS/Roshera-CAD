@@ -173,6 +173,68 @@ fn cone_cut_by_a_square_prism_keeps_a_sound_apex_cap() {
     assert_sound_built_and_placed(&mut m, res, "cone ∩ square prism");
 }
 
+/// The cone face of a body made of a cone and a square prism, one of its
+/// conic edges bowed 4 micrometres off the cone, in the prism's wall: the edge
+/// declares `own`, every other `others`. Whether the body's mesh closes.
+fn closes_with_a_bowed_edge(op: BooleanOp, own: f64, others: f64) -> bool {
+    use geometry_engine::harness::watertight::manifold_and_shell_orientation_report;
+    use geometry_engine::primitives::curve::NurbsCurve;
+    let mut m = BRepModel::new();
+    let cone = sid(TopologyBuilder::new(&mut m)
+        .create_cone_3d(Point3::ORIGIN, Vector3::Z, 8.0, 0.0, 10.0)
+        .expect("cone"));
+    let prism = sid(TopologyBuilder::new(&mut m)
+        .create_box_3d(6.0, 6.0, 30.0)
+        .expect("prism"));
+    let res = boolean_operation(&mut m, cone, prism, op, BooleanOptions::default())
+        .expect("cone and square prism");
+    let shell = m.solids.get(res).expect("solid").outer_shell;
+    let faces = m.shells.get(shell).expect("shell").faces.clone();
+    let loops = faces
+        .iter()
+        .filter_map(|&f| m.faces.get(f))
+        .find(|f| m.surfaces.get(f.surface_id).expect("surface").type_name() == "Cone")
+        .expect("a cone face")
+        .all_loops();
+    let edges: Vec<u32> = loops
+        .iter()
+        .flat_map(|&l| m.loops.get(l).expect("loop").edges.clone())
+        .collect();
+    let conic = |m: &BRepModel, e: u32| {
+        let curve = m.curves.get(m.edges.get(e)?.curve_id)?;
+        curve.as_any().downcast_ref::<NurbsCurve>().cloned()
+    };
+    let (bowed, mut curve) = edges
+        .iter()
+        .find_map(|&e| Some((e, conic(&m, e)?)))
+        .expect("a conic edge");
+    let last = curve.control_points.len() - 1;
+    for p in &mut curve.control_points[1..last] {
+        p.z += 4e-3;
+    }
+    let curve = m.curves.add(Box::new(curve));
+    for &e in &edges {
+        let edge = m.edges.get_mut(e).expect("edge");
+        edge.set_tolerance(if e == bowed { own } else { others });
+    }
+    m.edges.get_mut(bowed).expect("edge").curve_id = curve;
+    let (report, turned) =
+        manifold_and_shell_orientation_report(&m, res, 0.1, 1e-6).expect("a mesh");
+    report.closed && report.manifold && turned.is_empty()
+}
+
+/// A file's freeform edge runs micrometres off the cone it bounds, and says
+/// so (the drill point of CADGenBench part 217): the cone is meshed to it, as
+/// its neighbour is, whether the face holds its apex or is a band round it.
+/// Only its own word lets an edge stand off, never another edge's.
+#[test]
+fn a_cone_is_meshed_to_an_edge_that_stands_off_it_as_far_as_that_edge_declares() {
+    for op in [BooleanOp::Intersection, BooleanOp::Difference] {
+        assert!(closes_with_a_bowed_edge(op, 4e-3, 1e-6), "{op:?}");
+        assert!(!closes_with_a_bowed_edge(op, 1e-6, 4e-3), "{op:?}: excused");
+    }
+}
+
 /// cone minus the same square prism: the complement — the eight regions
 /// outside the walls kept, the apex cap removed, a square hole through the
 /// base. Volume = cone − (cone ∩ prism).

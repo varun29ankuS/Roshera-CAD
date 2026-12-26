@@ -304,6 +304,19 @@ impl SolvedBranch {
             .map_or(Point3::new(f64::NAN, f64::NAN, f64::NAN), |(_, x, _)| x)
     }
 
+    /// How far rounding may leave the derivative summed from `t0` to `t1`,
+    /// within one span, from the way between the points there. Each point
+    /// carries what rounding leaves of the surfaces' values as many times over
+    /// as the surfaces cross at a shallow angle, and the derivative its own.
+    pub(crate) fn roughness(&self, t0: f64, t1: f64) -> f64 {
+        let mid = 0.5 * (t0 + t1);
+        let (k, _) = self.guide.locate(self.inner(mid));
+        self.guide.ends(k).map_or(0.0, |(p, _, s)| {
+            2.0 * s.lean * rounding(p.at, size(&self.guide.pair))
+                + self.evaluation_accuracy(mid) * (t1 - t0).abs()
+        })
+    }
+
     /// The point and its first two derivatives at `t`.
     fn eval_all(&self, t: f64) -> MathResult<[Vector3; 3]> {
         let g = &self.guide;

@@ -597,13 +597,17 @@ const EXTRA_PARTS: usize = 2048;
 /// each, the derivative's sum must be the way the curve went. Where two faces
 /// all but touch, their curve turns by a right angle within a ten-thousandth
 /// of its length: equal parts stepped over it, and the volume of two crossing
-/// rods whose axes miss by 5e-8 came out 2e-3 mm³ off. `None` where the curve
+/// rods whose axes miss by 5e-8 came out 2e-3 mm³ off. No part is halved for
+/// less than `rough`, how far rounding alone leaves such a sum from the way
+/// the curve went ([`SolvedBranch::roughness`]): a rod 1e-5 deep in a spline
+/// side was still being measured after twenty minutes. `None` where the curve
 /// does not evaluate.
 fn curve_nodes(
     at: &dyn Fn(f64) -> Option<(Point3, Vector3)>,
     t0: f64,
     t1: f64,
     parts: usize,
+    rough: f64,
 ) -> Option<Vec<(Point3, Vector3, f64)>> {
     let step = (t1 - t0) / parts as f64;
     let mut ends = Vec::with_capacity(parts + 1);
@@ -614,7 +618,7 @@ fn curve_nodes(
         .iter()
         .fold(0.0_f64, |m, p| m.max(p.distance(&ends[0])));
     let far = ends.iter().fold(0.0_f64, |m, p| m.max(p.magnitude()));
-    let slack = FOLLOWS * size + 64.0 * f64::EPSILON * far;
+    let slack = FOLLOWS * size + 64.0 * f64::EPSILON * far + rough;
     let mut extra = 0;
     let mut out = Vec::with_capacity(parts * GAUSS.len());
     for k in 0..parts {
@@ -639,6 +643,14 @@ fn curve_nodes(
         }
     }
     Some(out)
+}
+
+/// What [`curve_nodes`] is to let pass between `t0` and `t1` of piece `piece`.
+fn roughness(sel: &Selected, piece: usize, t0: f64, t1: f64) -> f64 {
+    match &sel.shapes[piece].curve {
+        PieceCurve::Solved { branch, .. } => branch.roughness(t0, t1),
+        _ => 0.0,
+    }
 }
 
 /// Scan lines a curved face's chart region is integrated along.
@@ -811,7 +823,8 @@ impl OffNode {
 fn off_nodes(f: &KeptFace, sel: &Selected, piece: usize, parts: usize) -> Option<Vec<OffNode>> {
     let mut out = Vec::new();
     let mut walk = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
-        for (p, d, weight) in curve_nodes(at, t0, t1, parts)? {
+        let rough = roughness(sel, piece, t0, t1);
+        for (p, d, weight) in curve_nodes(at, t0, t1, parts, rough)? {
             out.push(OffNode {
                 edge: (p, d),
                 foot: foot_rate(&f.surface, p, d)?,
@@ -1057,10 +1070,11 @@ fn cylinder_measure_at(
     let along_cylinder = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>,
                           t0: f64,
                           t1: f64,
-                          parts: usize|
+                          parts: usize,
+                          rough: f64|
      -> Option<(f64, f64)> {
         let (mut a, mut v) = (0.0, 0.0);
-        for (p, d, w) in curve_nodes(at, t0, t1, parts)? {
+        for (p, d, w) in curve_nodes(at, t0, t1, parts, rough)? {
             let (x, y, z) = local(p);
             let (dx, dy) = (d.dot(&frame.x), d.dot(&frame.y));
             let rho2 = x * x + y * y;
@@ -1090,7 +1104,7 @@ fn cylinder_measure_at(
         }
         for (a, b) in joins(sel, h.piece) {
             let at = |t: f64| Some((a + (b - a) * t, b - a));
-            let (da, dv) = along_cylinder(&at, 0.0, 1.0, 1)?;
+            let (da, dv) = along_cylinder(&at, 0.0, 1.0, 1, 0.0)?;
             i_area += along * da;
             i_volume += along * dv;
         }
@@ -1120,7 +1134,7 @@ fn cylinder_measure_at(
                     // too (two equal bores a hundredth of a micrometre
                     // apart). Followed along itself, as an ellipse is.
                     let (at, t0, t1) = piece_curve(sel, h.piece)?;
-                    let (a, v) = along_cylinder(&*at, t0, t1, parts)?;
+                    let (a, v) = along_cylinder(&*at, t0, t1, parts, 0.0)?;
                     i_area += along * a;
                     i_volume += along * v;
                     continue;
@@ -1153,7 +1167,7 @@ fn cylinder_measure_at(
                         *major_axis * (-major * st) + *minor_axis * (minor * ct),
                     ))
                 };
-                let (a, v) = along_cylinder(&at, *t0, *t1, parts)?;
+                let (a, v) = along_cylinder(&at, *t0, *t1, parts, 0.0)?;
                 i_area += along * a;
                 i_volume += along * v;
             }
@@ -1167,7 +1181,7 @@ fn cylinder_measure_at(
                     let q = branch.evaluate(t).ok()?;
                     Some((q.position, q.derivative1))
                 };
-                let (a, v) = along_cylinder(&at, *t0, *t1, parts)?;
+                let (a, v) = along_cylinder(&at, *t0, *t1, parts, 0.0)?;
                 i_area += along * a;
                 i_volume += along * v;
             }
@@ -1177,7 +1191,13 @@ fn cylinder_measure_at(
                     Some((q.position, q.derivative1))
                 };
                 for w in smooth_spans(branch.as_ref(), *t0, *t1).windows(2) {
-                    let (a, v) = along_cylinder(&at, w[0], w[1], span_parts(parts))?;
+                    let (a, v) = along_cylinder(
+                        &at,
+                        w[0],
+                        w[1],
+                        span_parts(parts),
+                        branch.roughness(w[0], w[1]),
+                    )?;
                     i_area += along * a;
                     i_volume += along * v;
                 }
@@ -1192,7 +1212,7 @@ fn cylinder_measure_at(
                 cuts.push(*t1);
                 cuts.dedup();
                 for w in cuts.windows(2) {
-                    let (a, v) = along_cylinder(&at, w[0], w[1], (parts / 4).max(1))?;
+                    let (a, v) = along_cylinder(&at, w[0], w[1], (parts / 4).max(1), 0.0)?;
                     i_area += along * a;
                     i_volume += along * v;
                 }
@@ -1203,7 +1223,7 @@ fn cylinder_measure_at(
                     Some((q.position, q.derivative1))
                 };
                 for w in smooth_spans(curve.as_ref(), *t0, *t1).windows(2) {
-                    let (a, v) = along_cylinder(&at, w[0], w[1], parts)?;
+                    let (a, v) = along_cylinder(&at, w[0], w[1], parts, 0.0)?;
                     i_area += along * a;
                     i_volume += along * v;
                 }
@@ -1385,10 +1405,11 @@ fn torus_measure_at(f: &KeptFace, sel: &Selected, c: Point3, parts: usize) -> Op
                         cuts.reverse();
                     }
                     for w in cuts.windows(2) {
-                        walk.extend(curve_nodes(&*at, w[0], w[1], span_parts(parts))?);
+                        let rough = branch.roughness(w[0], w[1]);
+                        walk.extend(curve_nodes(&*at, w[0], w[1], span_parts(parts), rough)?);
                     }
                 } else {
-                    walk = curve_nodes(&*at, a, b, parts)?;
+                    walk = curve_nodes(&*at, a, b, parts, 0.0)?;
                 }
             }
             for (p, d, w) in walk {
@@ -1438,7 +1459,7 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3, parts: usize) -> Option<Vect
     let (first, last) = sel.pieces[h.piece];
     let along = if h.fwd { 1.0 } else { -1.0 };
     let gauss = |f: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64, parts: usize| {
-        let nodes = curve_nodes(f, t0, t1, parts)?;
+        let nodes = curve_nodes(f, t0, t1, parts, roughness(sel, h.piece, t0, t1))?;
         Some(
             nodes
                 .into_iter()
@@ -1672,7 +1693,7 @@ fn loop_cap_angle(
     }
     let gauss = |at: &dyn Fn(f64) -> Option<(Point3, Vector3)>, t0: f64, t1: f64| {
         let mut sum = 0.0;
-        for (p, d, w) in curve_nodes(at, t0, t1, parts)? {
+        for (p, d, w) in curve_nodes(at, t0, t1, parts, roughness(sel, h.piece, t0, t1))? {
             sum += form(p, d)? * w;
         }
         Some(sum)

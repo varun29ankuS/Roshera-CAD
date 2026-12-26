@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use super::carrier::{Carrier, Cell, Local, Patch, Reach};
 use super::surface::unit;
+use super::tol;
 use crate::math::nurbs::NurbsSurface;
 use crate::math::{Matrix4, Point3, Vector2, Vector3};
 
@@ -177,6 +178,21 @@ impl Net {
     /// The largest size of its weights.
     fn heavy(&self) -> f64 {
         self.at.iter().map(|h| h[3].abs()).fold(0.0, f64::max)
+    }
+
+    /// The control points along one of its sides, across `s` or `t`.
+    fn side(&self, across_s: bool, last: bool) -> Vec<Point3> {
+        let at = |i: usize, j: usize| {
+            let h = &self.at[i * (self.q + 1) + j];
+            Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])
+        };
+        if across_s {
+            let i = if last { self.p } else { 0 };
+            (0..=self.q).map(|j| at(i, j)).collect()
+        } else {
+            let j = if last { self.q } else { 0 };
+            (0..=self.p).map(|i| at(i, j)).collect()
+        }
     }
 
     /// The box of its control points; `None` where a weight is not positive.
@@ -378,6 +394,37 @@ pub struct Sheet {
     size: f64,
 }
 
+/// A point a whole side of a patch narrows to. A way to it ends at any of the
+/// side's parameters, which one is told by the way.
+pub(crate) struct Narrow {
+    pub at: Point3,
+    /// The one place of the side's that stands for the point.
+    pub tip: Vector2,
+    mid: Vector2,
+    across_u: bool,
+}
+
+impl Narrow {
+    /// The place on the side that a way from `uv` runs to.
+    pub(crate) fn beside(&self, uv: Vector2) -> Vector2 {
+        if self.across_u {
+            Vector2::new(self.tip.x, uv.y)
+        } else {
+            Vector2::new(uv.x, self.tip.y)
+        }
+    }
+
+    /// The place level with `uv` in the middle of the patch: seen from the
+    /// tip, ways to the point stand in the order they do round the point.
+    pub(crate) fn before(&self, uv: Vector2) -> Vector2 {
+        if self.across_u {
+            Vector2::new(self.mid.x, uv.y)
+        } else {
+            Vector2::new(uv.x, self.mid.y)
+        }
+    }
+}
+
 /// The largest coordinate of the pieces' points.
 fn widest(pieces: &[Piece]) -> f64 {
     pieces
@@ -455,6 +502,47 @@ impl Sheet {
             sheet.even = sheet.smooth(true);
             Ok(sheet)
         }
+    }
+
+    /// The points whole sides of the patch narrow to.
+    fn narrows(&self) -> Vec<Narrow> {
+        let (m, n) = (self.us.len() - 1, self.vs.len() - 1);
+        let d = self.domain();
+        let mid = d.mid();
+        let mut out = Vec::new();
+        for (across_u, last) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (rows, end) = if across_u {
+                let i = if last { m - 1 } else { 0 };
+                let row = (0..n).flat_map(|j| self.piece(i, j).net.side(true, last));
+                (row.collect(), if last { d.u.1 } else { d.u.0 })
+            } else {
+                let j = if last { n - 1 } else { 0 };
+                let row = (0..m).flat_map(|i| self.piece(i, j).net.side(false, last));
+                (row.collect(), if last { d.v.1 } else { d.v.0 })
+            };
+            let rows: Vec<Point3> = rows;
+            let Some(&at) = rows.first() else { continue };
+            if rows.iter().all(|p| p.distance(&at) <= tol::LINEAR) {
+                let tip = if across_u {
+                    Vector2::new(end, mid.y)
+                } else {
+                    Vector2::new(mid.x, end)
+                };
+                out.push(Narrow {
+                    at,
+                    tip,
+                    mid,
+                    across_u,
+                });
+            }
+        }
+        out
+    }
+
+    /// The point the patch narrows to within `within` of `p`.
+    pub(crate) fn narrow(&self, p: Point3, within: f64) -> Option<Narrow> {
+        let near = |n: &Narrow| n.at.distance(&p) <= within;
+        self.narrows().into_iter().find(near)
     }
 
     fn piece(&self, i: usize, j: usize) -> &Piece {

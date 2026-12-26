@@ -12,7 +12,7 @@
 //! §5.1). What is neither is split. A line that touches the patch never comes
 //! to an end that way, and is not told.
 
-use super::{Cell, Net, Sheet, PAST};
+use super::{Cell, Net, Patch, Sheet, PAST};
 use crate::math::{Point3, Vector2, Vector3};
 
 /// How many cells made by splitting a line is followed through before it is
@@ -21,6 +21,8 @@ const CELLS: usize = 4096;
 /// How often what a patch is carried on by is halved where its weights fail
 /// it, before it is not carried on at all.
 const SHORTER: usize = 3;
+/// The least sine between a straight edge and the patch it passes through.
+const SLANT: f64 = 0.1;
 /// Newton steps to a crossing in a cell known to hold one.
 const STEPS: usize = 60;
 
@@ -142,6 +144,34 @@ impl Sheet {
             }
         }
         Some(found)
+    }
+}
+
+impl Sheet {
+    /// Where the straight way from `a` to `b` passes through the patch, which
+    /// is carried on a little past its ends; `None` where that is not certain,
+    /// where it passes at a slant, or where the patch comes within `room` of
+    /// either end.
+    pub(crate) fn passed(&self, a: Point3, b: Point3, room: f64) -> Option<Vec<Point3>> {
+        let d = (b - a).normalize().ok()?;
+        // Told from a little before the way starts, as the ray is told only
+        // ahead.
+        let (before, long) = (2.0 * room / SLANT, a.distance(&b));
+        let mut out = Vec::new();
+        for met in self.met_by(a - d * before, d, 2.0 * room)? {
+            let t = met.t - before;
+            let (_, du, dv) = self.jet(met.uv);
+            let across = du.cross(&dv).normalize().ok()?.dot(&d).abs();
+            let near = room / across.max(SLANT);
+            if t < -near || t > long + near {
+                continue;
+            }
+            if across < SLANT || t < near || t > long - near {
+                return None;
+            }
+            out.push(a + d * t);
+        }
+        Some(out)
     }
 }
 

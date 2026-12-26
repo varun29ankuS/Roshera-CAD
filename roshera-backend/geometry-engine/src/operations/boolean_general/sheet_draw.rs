@@ -16,6 +16,7 @@ use super::piece::{PieceShape, SAMPLES};
 use super::sheet::Sheet;
 use super::surface::unit;
 use super::tol;
+use super::whole::GAP;
 use crate::math::{Point3, Vector2, Vector3};
 
 /// Guesses along each side of the patch where its cells near a point give no
@@ -30,6 +31,9 @@ struct Drawn {
     ends: [Vector2; 2],
     /// [`PieceShape::near`].
     near: [[Vector2; 2]; 2],
+    /// Where it runs to a point the patch narrows to, along the side that is
+    /// that point: the one place every such piece is drawn from there.
+    tips: [Option<Vector2>; 2],
 }
 
 /// The most a way `long` on the surface measures where its steps in the two
@@ -92,11 +96,6 @@ pub(crate) fn foot(
 
 fn drawn(sheet: &Sheet, shape: &PieceShape, ends: [Point3; 2]) -> Option<Drawn> {
     let within = 2.0 * tol::LINEAR + shape.tol;
-    let mut last = None;
-    let mut step = |p: Point3| {
-        last = Some(foot(sheet, p, last, within)?);
-        last
-    };
     let n = shape.samples.len();
     // A straight piece is seldom straight in the parameters.
     let inner: Vec<Point3> = if shape.straight {
@@ -106,21 +105,55 @@ fn drawn(sheet: &Sheet, shape: &PieceShape, ends: [Point3; 2]) -> Option<Drawn> 
     } else {
         shape.samples.get(1..n.checked_sub(1)?)?.to_vec()
     };
-    let mut image = vec![step(ends[0])?];
-    for p in inner {
-        image.push(step(p)?);
+    let narrow = ends.map(|p| sheet.narrow(p, GAP));
+    // Each looked for from the one before; a point the patch narrows to is
+    // any place on a side, told by the way there.
+    let mut last = None;
+    let start = narrow[0].is_none().then_some(ends[0]);
+    let mut image = (start.into_iter().chain(inner))
+        .map(|p| {
+            last = Some(foot(sheet, p, last, within)?);
+            last
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(n) = &narrow[0] {
+        image.insert(0, n.beside(*image.first()?));
     }
-    image.push(step(ends[1])?);
+    let before = *image.last()?;
+    let last = match &narrow[1] {
+        Some(n) => n.beside(before),
+        None => foot(sheet, ends[1], Some(before), within)?,
+    };
+    image.push(last);
+    let first = *image.first()?;
     let own = |p: Option<&Point3>, near: Option<&Vector2>| foot(sheet, *p?, near.copied(), within);
+    let drawn_ends = [first, last];
+    let end = |k: usize, p: Option<&Point3>| match &narrow[k] {
+        Some(n) => Some(n.tip),
+        None => own(p, Some(&drawn_ends[k])),
+    };
     let ends = [
-        own(shape.samples.first(), image.first())?,
-        own(shape.samples.last(), image.last())?,
+        end(0, shape.samples.first())?,
+        end(1, shape.samples.last())?,
     ];
     let near = |k: usize, from: Vector2| -> Option<[Vector2; 2]> {
-        let a = foot(sheet, shape.near[k][0], Some(from), within)?;
-        Some([a, foot(sheet, shape.near[k][1], Some(a), within)?])
+        if let Some(n) = &narrow[k] {
+            return Some([n.before(drawn_ends[k]); 2]);
+        }
+        // A straight piece leaves for its other end.
+        let to = |p: Point3, from: Vector2| match sheet.narrow(p, GAP) {
+            Some(n) => Some(n.beside(from)),
+            None => foot(sheet, p, Some(from), within),
+        };
+        let a = to(shape.near[k][0], from)?;
+        Some([a, to(shape.near[k][1], a)?])
+    };
+    let tip = |k: usize| {
+        let tip = narrow[k].as_ref()?.tip;
+        (tip != drawn_ends[k]).then_some(tip)
     };
     Some(Drawn {
+        tips: [tip(0), tip(1)],
         near: [near(0, ends[0])?, near(1, ends[1])?],
         ends,
         image,
@@ -193,6 +226,17 @@ impl SheetGeo {
         let mut turns = 0.0;
         for h in loops.iter().flatten() {
             let image: Vec<Vector2> = self.image(h).into_iter().map(long).collect();
+            let tips = self.pieces.get(&h.piece).map_or([0, 0], |d| {
+                let [a, b] = d.tips.map(|t| usize::from(t.is_some()));
+                if h.fwd {
+                    [a, b]
+                } else {
+                    [b, a]
+                }
+            });
+            // A side that is one point is straight, and no part of the piece.
+            let own = image.get(tips[0]..image.len() - tips[1]).unwrap_or(&[]);
+            let bow = |k: usize| k.checked_sub(tips[0]).map_or(0.0, |k| bow(own, k));
             for (k, w) in image.windows(2).enumerate() {
                 let (d, e) = (w[1] - w[0], q - w[0]);
                 let len = d.dot(&d);
@@ -201,7 +245,7 @@ impl SheetGeo {
                 } else {
                     0.0
                 };
-                if (e - d * s).magnitude() <= floor + bow(&image, k).max(bow(&image, k + 1)) {
+                if (e - d * s).magnitude() <= floor + bow(k).max(bow(k + 1)) {
                     return None;
                 }
                 let f = q - w[1];
@@ -227,7 +271,13 @@ impl Geometry for SheetGeo {
         let Some(d) = self.pieces.get(&h.piece) else {
             return Vec::new();
         };
-        let mut out: Vec<Vector2> = d.image.iter().map(|&q| self.turned(q)).collect();
+        let [from, to] = d.tips;
+        let mut out: Vec<Vector2> = from
+            .iter()
+            .chain(&d.image)
+            .chain(&to)
+            .map(|&q| self.turned(q))
+            .collect();
         if !h.fwd {
             out.reverse();
         }
