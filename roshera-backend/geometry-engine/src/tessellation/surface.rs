@@ -2189,7 +2189,17 @@ fn annulus_radial_strip(
             tris.push([a, c, b]);
         }
     }
-    Some(tris)
+    // Corners all on two circles do not make two rings: an outer loop sawn
+    // flat has its corners on the circle still, and a strip joined by angle
+    // doubles back across the flat (CADGenBench part 246, sawn beside a bore).
+    let flat: Vec<(f64, f64)> = vertices
+        .iter()
+        .map(|p| {
+            let r = *p - oc;
+            (r.dot(&u_axis), r.dot(&v_axis))
+        })
+        .collect();
+    tiles_polygon(&flat, &tris, (os, oe), &[(is_, ie)]).then_some(tris)
 }
 
 /// Signed area of a polygon described by indices into `vertices_2d`.
@@ -18385,6 +18395,38 @@ mod annulus_strip_tests {
             (covered - annulus).abs() <= 1e-6 * annulus,
             "the strip covers {covered:.4} mm^2 of the narrow annulus's {annulus:.4}"
         );
+    }
+
+    /// A ring sawn flat close to its bore: every corner of what is left lies
+    /// on the outer circle still, with one long chord between two of them.
+    /// Joined by angle about the centre, the strip doubles back across that
+    /// chord: such a ring is not one the strip takes.
+    #[test]
+    fn a_ring_sawn_flat_beside_its_bore_is_not_taken_for_an_annulus() {
+        let tau = std::f64::consts::TAU;
+        let saw = (7.6f64 / 8.0).acos();
+        let mut vertices = Vec::new();
+        for k in 0..=60 {
+            let a = saw + (tau - 2.0 * saw) * k as f64 / 60.0;
+            vertices.push(Point3::new(8.0 * a.cos(), 8.0 * a.sin(), 0.0));
+        }
+        let n_outer = vertices.len();
+        for k in 0..48 {
+            let a = tau * k as f64 / 48.0;
+            vertices.push(Point3::new(7.5 * a.cos(), 7.5 * a.sin(), 0.0));
+        }
+        let loops = [(0, n_outer, true), (n_outer, vertices.len(), false)];
+        assert!(annulus_radial_strip(&vertices, &loops, &Vector3::Z).is_none());
+        let tris = triangulate_planar_polygon(&vertices, &loops, &Vector3::Z);
+        let covered: f64 = tris
+            .iter()
+            .map(|t| {
+                let (a, b, c) = (vertices[t[0]], vertices[t[1]], vertices[t[2]]);
+                0.5 * (b - a).cross(&(c - a)).magnitude()
+            })
+            .sum();
+        let left = shoelace(&vertices[..n_outer]) - shoelace(&vertices[n_outer..]);
+        assert!((covered - left).abs() <= 1e-9 * left, "{covered} of {left}");
     }
 }
 

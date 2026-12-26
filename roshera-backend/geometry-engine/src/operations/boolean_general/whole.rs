@@ -20,11 +20,12 @@
 
 use super::error::GeneralBooleanError;
 use super::meridian::Meridian;
+use super::sheet::Sheet;
 use super::standoff::{self, Against};
 use super::surface::{AnalyticSurface, Frame};
 use super::tol;
 use super::turned::turned_clear;
-use crate::math::{Point3, Tolerance, Vector3};
+use crate::math::{Point3, Tolerance, Vector2, Vector3};
 use crate::primitives::boundary_mass_properties::{measure_face, FaceShare};
 use crate::primitives::curve::Curve;
 use crate::primitives::face::FaceId;
@@ -32,6 +33,7 @@ use crate::primitives::surface::{GeneralNurbsSurface, RuledSurface, Surface, Sur
 use crate::primitives::topology_builder::BRepModel;
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(crate) type Box3 = (Point3, Point3);
 
@@ -57,6 +59,56 @@ pub(crate) struct WholeFace {
 pub(crate) struct Whole {
     pub share: FaceShare,
     pub bbox: Box3,
+    /// Whether it is a region cut from the face: the face's surface, and
+    /// nothing else that was recorded of the face.
+    pub cut: bool,
+}
+
+/// A freeform face the other operand's planes come near: measured as a face
+/// taken whole, with what it takes to cut it.
+pub(crate) struct Sheeted {
+    pub face: WholeFace,
+    pub surface: Box<dyn Surface>,
+    pub sheet: Arc<Sheet>,
+    /// Whether it looks against its surface's normal.
+    pub reversed: bool,
+    /// How far each of its edges may stand off it.
+    pub stands: HashMap<u32, f64>,
+}
+
+/// The farthest an edge is taken to stand off its freeform face, in mm: what
+/// the STEP reader accepts of a gap in a file.
+const GAP: f64 = 0.05;
+
+/// How far each of `edges` may stand off `sheet`, which they bound: what it
+/// declares, or half as much again as is measured along it where that is
+/// more. `None` where one stands off by more than [`GAP`].
+fn stands(model: &BRepModel, edges: &[u32], sheet: &Sheet) -> Option<HashMap<u32, f64>> {
+    const ALONG: usize = 4 * super::piece::SAMPLES;
+    let mut out = HashMap::new();
+    for &eid in edges {
+        let Ends { curve, range, ends } = Ends::of(model, eid)?;
+        let along = (0..=ALONG).map(|k| {
+            let t = range.0 + (range.1 - range.0) * k as f64 / ALONG as f64;
+            curve.point_at(t).ok()
+        });
+        let (mut last, mut most) = (None, 0.0_f64);
+        for p in along.chain(ends.iter().map(|(_, v)| Some(*v))) {
+            let p = p?;
+            let uv = super::sheet_draw::foot(sheet, p, last, GAP)?;
+            most = most.max(sheet.point(uv).distance(&p));
+            last = Some(uv);
+        }
+        let said = model.edges.get(eid)?.tolerance;
+        out.insert(eid, if most > said { 1.5 * most } else { said });
+    }
+    Some(out)
+}
+
+/// What becomes of the faces the pipeline cannot read.
+pub(crate) struct Taken {
+    pub whole: Vec<WholeFace>,
+    pub sheets: Vec<Sheeted>,
 }
 
 impl Whole {
@@ -513,14 +565,15 @@ pub(crate) fn face_box(model: &BRepModel, fid: FaceId) -> Option<Box3> {
 }
 
 /// The faces that could not be read, as faces taken whole: `refused` gives
-/// each with the refusal it met, `read` every face that was read. The first
-/// refusal where one of them has no box or is not clear of a face of the other
-/// operand; where one cannot be measured, that.
+/// each with the refusal it met, `read` every face that was read. One that is
+/// not clear of a face of the other operand is a sheet to cut where it can be
+/// ([`sheeted`]). The first refusal where one can be neither, or has no box;
+/// where one cannot be measured, that.
 pub(crate) fn take(
     model: &BRepModel,
     read: &[Beside],
     refused: Vec<(usize, FaceId, GeneralBooleanError)>,
-) -> Result<Vec<WholeFace>, GeneralBooleanError> {
+) -> Result<Taken, GeneralBooleanError> {
     let mut unread = Vec::with_capacity(refused.len());
     for (side, id, why) in &refused {
         let bbox = face_box(model, *id).ok_or_else(|| why.clone())?;
@@ -532,19 +585,103 @@ pub(crate) fn take(
     }
     // An edge between two of these faces is proved once against each other.
     let mut told: HashMap<FaceId, HashMap<u32, f64>> = HashMap::new();
+    let mut cut = Vec::with_capacity(unread.len());
     for (f, (_, _, why)) in unread.iter().zip(&refused) {
+        let mut near = Vec::new();
         for other in read.iter().chain(&unread).filter(|o| o.side != f.side) {
             let told = told.entry(other.id).or_default();
             if !other.clear_of_face(model, f.id, &f.bbox, told) {
-                return Err(why.clone());
+                near.push(other);
             }
         }
+        cut.push(if near.is_empty() {
+            None
+        } else {
+            Some(sheeted(model, f, &near).ok_or_else(|| why.clone())?)
+        });
     }
     use rayon::prelude::*;
-    unread
+    let faces: Vec<WholeFace> = unread
         .into_par_iter()
         .map(|f| measured(model, &f, all))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let mut out = Taken {
+        whole: Vec::new(),
+        sheets: Vec::new(),
+    };
+    for (face, cut) in faces.into_iter().zip(cut) {
+        match cut {
+            None => out.whole.push(face),
+            Some(p) => out.sheets.push(Sheeted {
+                face,
+                surface: p.surface,
+                sheet: Arc::new(p.sheet),
+                reversed: p.reversed,
+                stands: p.stands,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// What [`Sheeted`] adds to a face taken whole.
+struct Patched {
+    surface: Box<dyn Surface>,
+    sheet: Sheet,
+    reversed: bool,
+    stands: HashMap<u32, f64>,
+}
+
+/// Face `f` as a sheet the faces `near` it cut: a smooth spline patch that
+/// does not close on itself, near nothing but planes, and clear of their
+/// edges.
+fn sheeted(model: &BRepModel, f: &Beside, near: &[&Beside]) -> Option<Patched> {
+    let face = model.faces.get(f.id)?;
+    let surface = model.surfaces.get(face.surface_id)?;
+    let spline = &surface
+        .as_any()
+        .downcast_ref::<GeneralNurbsSurface>()?
+        .nurbs;
+    let sheet = Sheet::new(spline).ok()?;
+    // Its own edges are as near the patch as they stand off it.
+    let stands = stands(model, &face_edges(model, f.id)?, &sheet)?;
+    let room = CLEAR + past_band(stands.values().copied().fold(0.0, f64::max));
+    let room = Vector3::new(room, room, room);
+    for other in near {
+        let plane = matches!(other.on, Some(AnalyticSurface::Plane { .. }));
+        let edges = face_edges(model, other.id)?;
+        let off = |&e: &u32| {
+            edge_box(model, e).is_some_and(|bb| {
+                let padded = (bb.0 - room, bb.1 + room);
+                clear(&bb, &f.bbox) || sheet.stays_out(&padded)
+            })
+        };
+        if !(plane && edges.iter().all(off)) {
+            return None;
+        }
+    }
+    let reversed = !face.orientation.is_forward();
+    (!closes(&sheet)).then(|| Patched {
+        surface: surface.clone_box(),
+        sheet,
+        reversed,
+        stands,
+    })
+}
+
+/// Whether two opposite sides of the patch meet anywhere between their ends:
+/// its parameters then draw one place twice. At their ends they meet where
+/// the patch narrows to a corner, which is no such thing.
+fn closes(sheet: &Sheet) -> bool {
+    const TRIES: usize = 16;
+    let d = sheet.domain();
+    (1..TRIES).any(|k| {
+        let along = |(lo, hi): (f64, f64)| lo + (hi - lo) * k as f64 / TRIES as f64;
+        let (u, v) = (along(d.u), along(d.v));
+        let met = |a: Vector2, b: Vector2| sheet.point(a).distance(&sheet.point(b)) <= CLEAR;
+        met(Vector2::new(d.u.0, v), Vector2::new(d.u.1, v))
+            || met(Vector2::new(u, d.v.0), Vector2::new(u, d.v.1))
+    })
 }
 
 /// Those of the read faces `thin`, by index in `read`, that no face of the

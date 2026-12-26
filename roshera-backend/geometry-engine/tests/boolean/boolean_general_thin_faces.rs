@@ -11,9 +11,10 @@
 
 use std::f64::consts::PI;
 
-use geometry_engine::math::{Point3, Tolerance, Vector3};
+use geometry_engine::math::{Matrix4, Point3, Tolerance, Vector3};
 use geometry_engine::operations::boolean_general;
 use geometry_engine::operations::extrude::{extrude_profile_regions, ProfileLoop, ProfileRegion};
+use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
 use geometry_engine::primitives::boundary_mass_properties::integrate_solid_exact_boundary;
 use geometry_engine::primitives::curve::ParameterRange;
@@ -152,5 +153,41 @@ fn a_hole_through_a_disc_thinner_than_its_rim_is_drawn() {
                 "{what}: volume {got}, want {want}"
             );
         }
+    }
+}
+
+/// A cup sawn flat outside its bore, down to a rim a fiftieth of a millimetre
+/// wide where the two come nearest: the rim's mesh covers it once, and the
+/// result certifies.
+#[test]
+fn a_cup_sawn_flat_beside_its_bore_keeps_its_thin_rim() {
+    for x in [-7.52_f64, -7.6, -7.8, -7.9] {
+        let mut m = BRepModel::new();
+        let mut rod = |r: f64, z: f64, h: f64| {
+            let at = Point3::new(0.0, -2.5, z);
+            let made = TopologyBuilder::new(&mut m).create_cylinder_3d(at, Vector3::Z, r, h);
+            match made.unwrap() {
+                GeometryId::Solid(s) => s,
+                other => panic!("not a solid: {other:?}"),
+            }
+        };
+        let (outer, bore) = (rod(8.0, 0.0, 3.0), rod(7.5, 1.0, 9.0));
+        let options = BooleanOptions::default;
+        let cup = boolean_general::boolean(&mut m, outer, bore, BooleanOp::Difference, options())
+            .unwrap();
+        let made = TopologyBuilder::new(&mut m).create_box_3d(40.0, 60.0, 60.0);
+        let GeometryId::Solid(saw) = made.unwrap() else {
+            panic!("no saw");
+        };
+        let pose = Matrix4::from_translation(&Vector3::new(x + 20.0, 0.0, 0.0));
+        transform_solid(&mut m, saw, pose, TransformOptions::default()).unwrap();
+        let s = boolean_general::boolean(&mut m, cup, saw, BooleanOp::Intersection, options())
+            .unwrap_or_else(|e| panic!("sawn at {x}: {e}"));
+        let cert = m.certify_solid(s);
+        assert!(cert.is_sound(), "sawn at {x}: {cert:?}");
+        let got = volume(&m, s);
+        let gone = 64.0 * (-x / 8.0).acos() + x * (64.0 - x * x).sqrt();
+        let want = 3.0 * (64.0 * PI - gone) - 2.0 * 7.5 * 7.5 * PI;
+        assert!((got - want).abs() < 1e-6, "sawn at {x}: {got} not {want}");
     }
 }

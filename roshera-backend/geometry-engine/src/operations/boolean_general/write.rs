@@ -34,7 +34,7 @@ use std::f64::consts::TAU;
 
 use super::piece::PieceCurve;
 use super::planar::Part;
-use super::sew::{FaceSurface, Sewn, SewnEdge};
+use super::sew::{FaceSurface, Sewn};
 use crate::math::Point3;
 use crate::operations::result_names::{boolean_face_ids, Offspring};
 use crate::operations::revolve::pole_to_pole;
@@ -52,11 +52,14 @@ fn bad(what: &str) -> OperationError {
     OperationError::InvalidBRep(format!("general boolean: {what}"))
 }
 
-/// An edge copy's curve and the parameter range it runs over, from its
-/// first vertex to its last.
-fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve>, f64, f64)> {
-    let (pa, pb) = (points[e.a], points[e.b]);
-    match e.curve {
+/// The curve of an edge from `pa` to `pb` (one vertex where `closed`), and the
+/// parameter range it runs over from the one to the other.
+pub(crate) fn edge_curve(
+    curve: &PieceCurve,
+    [pa, pb]: [Point3; 2],
+    closed: bool,
+) -> OperationResult<(Box<dyn Curve>, f64, f64)> {
+    match *curve {
         PieceCurve::Line => Ok((Box::new(Line::new(pa, pb)), 0.0, 1.0)),
         PieceCurve::Circle {
             centre,
@@ -68,7 +71,7 @@ fn edge_curve(e: &SewnEdge, points: &[Point3]) -> OperationResult<(Box<dyn Curve
             // The part of the turn from the first vertex to the last,
             // counter-clockwise about the normal; a whole turn where they
             // are one vertex.
-            let frac = if e.a == e.b {
+            let frac = if closed {
                 1.0
             } else {
                 let x = pa - centre;
@@ -135,7 +138,8 @@ pub(crate) fn write_solid(
         let (Some(&va), Some(&vb)) = (vertices.get(e.a), vertices.get(e.b)) else {
             return Err(bad("an edge copy has no vertex copy"));
         };
-        let (curve, t0, t1) = edge_curve(e, &sewn.points)?;
+        let ends = [sewn.points[e.a], sewn.points[e.b]];
+        let (curve, t0, t1) = edge_curve(&e.curve, ends, e.a == e.b)?;
         let curve = model.curves.add(curve);
         let mut edge = Edge::new(
             0,
@@ -184,7 +188,7 @@ pub(crate) fn write_solid(
                 };
                 (model.surfaces.add(copy), orientation, whole)
             }
-            FaceSurface::Whole { from, flipped } => {
+            FaceSurface::Whole { from, flipped, .. } => {
                 let face = model
                     .faces
                     .get(from)
@@ -256,18 +260,21 @@ pub(crate) fn write_solid(
         if let Some(p) = f.inside {
             model.cap_apex_hint.insert(id, p);
         }
-        // A face taken whole keeps its own recorded point, and the domain it
+        // A face taken whole, and not cut, keeps its own recorded point, and the domain it
         // was measured to have.
-        if let FaceSurface::Whole { from, .. } = f.surface {
+        if let FaceSurface::Whole {
+            from, cut: false, ..
+        } = f.surface
+        {
             let hint = model.cap_apex_hint.get(&from).map(|h| *h.value());
             if let Some(p) = hint {
                 model.cap_apex_hint.insert(id, p);
             }
         }
         let kept = match f.surface {
-            FaceSurface::Whole { from, .. } => {
-                model.faces.get(from).and_then(|g| g.measured_uv_bounds())
-            }
+            FaceSurface::Whole {
+                from, cut: false, ..
+            } => model.faces.get(from).and_then(|g| g.measured_uv_bounds()),
             _ => None,
         };
         match (kept, model.faces.get_mut(id)) {

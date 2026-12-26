@@ -97,9 +97,15 @@ pub(crate) fn step_across(v: [f64; 2], g: [Vector3; 2], d: Vector3) -> Option<Ve
     step.is_finite().then_some(step)
 }
 
-/// What rounding leaves of a value read at a point as far out as `p`.
-pub(crate) fn rounding(p: Point3) -> f64 {
-    4.0 * f64::EPSILON * (1.0 + p.x.abs() + p.y.abs() + p.z.abs())
+/// What rounding leaves of a value read at a point as far out as `p` of a
+/// surface written with coordinates of `size`.
+pub(crate) fn rounding(p: Point3, size: f64) -> f64 {
+    4.0 * f64::EPSILON * (1.0 + (p.x.abs() + p.y.abs() + p.z.abs()).max(size))
+}
+
+/// The larger of a pair's sizes.
+pub(crate) fn size(pair: &Pair) -> f64 {
+    pair[0].size().max(pair[1].size())
 }
 
 impl Station {
@@ -158,7 +164,7 @@ pub(crate) fn prove(pair: &Pair, p: &Station, q: &Station) -> Option<Span> {
             .hypot(pair[1].bend(mid, ball, uv[1])?);
         let stiff = lean * h;
         let q = stiff * ball;
-        let sag = stiff * chord * chord / 8.0 + lean * rounding(mid);
+        let sag = stiff * chord * chord / 8.0 + lean * rounding(mid, size(pair));
         // How far the branch leans off the chord, at most: `|y'| =
         // |A(x)⁻¹ (∇F·D)|`.
         let leans = (lean * slope + q) / (1.0 - q);
@@ -176,11 +182,11 @@ pub(crate) fn prove(pair: &Pair, p: &Station, q: &Station) -> Option<Span> {
 impl Span {
     /// How far along the chord `x`, a point of both surfaces, lies on this
     /// span's branch; `None` where it is outside the tube.
-    pub(crate) fn holds(&self, from: &Station, x: Point3) -> Option<f64> {
+    pub(crate) fn holds(&self, pair: &Pair, from: &Station, x: Point3) -> Option<f64> {
         let w = x - from.at;
         let s = w.dot(&self.dir);
         let off = (w - self.dir * s).magnitude();
-        let slack = 1e-9 * self.chord + self.lean * rounding(x);
+        let slack = 1e-9 * self.chord + self.lean * rounding(x, size(pair));
         (s >= -slack && s <= self.chord + slack && off <= self.tube).then_some(s)
     }
 
@@ -202,7 +208,7 @@ impl Span {
             lean(p.along) * (x * (1.0 - x) * (1.0 - x)) + lean(q.along) * (x * x * (x - 1.0));
         let uv0 = [0, 1].map(|k| p.uv[k] + (q.uv[k] - p.uv[k]) * x);
         let (mut at, mut uv) = (foot + guess * self.chord, uv0);
-        let floor = rounding(foot);
+        let floor = rounding(foot, size(pair));
         for _ in 0..NEWTON_STEPS {
             let Some((v, g, next)) = both(pair, at, uv) else {
                 break;
@@ -241,7 +247,7 @@ impl Span {
             let step = step_across(v, g, self.dir)?;
             at += step;
             uv = next;
-            if step.magnitude() <= self.lean * rounding(foot) {
+            if step.magnitude() <= self.lean * rounding(foot, size(pair)) {
                 return Some((at, uv));
             }
         }

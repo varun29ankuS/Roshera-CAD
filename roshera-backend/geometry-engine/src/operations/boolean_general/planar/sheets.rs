@@ -1,0 +1,345 @@
+//! Freeform faces cut by planes: the faces [`super::whole::take`] finds not
+//! clear of the other operand, carried through the stages beside the faces
+//! the pipeline reads itself.
+//!
+//! A sheet's edges are read and split as any other's, and its intersection
+//! curves are proved ([`intersect_carriers`]). What differs is where its
+//! regions are drawn (in the patch's own parameters, [`SheetGeo`]) and how a
+//! region is measured (as the finished solid is, [`measure_region`]). What a
+//! drawing in chords cannot tell is refused, not guessed.
+
+use super::*;
+use crate::operations::boolean_general::carrier::Carrier;
+use crate::operations::boolean_general::sheet_draw::SheetGeo;
+use crate::operations::boolean_general::sheet_measure::{measure_region, Cut};
+use crate::operations::boolean_general::ssi::solve::intersect_carriers;
+use crate::operations::boolean_general::whole::Sheeted;
+use std::sync::Arc;
+
+/// A face either kind of pair is made of: one the pipeline reads, or a sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Member {
+    Face(usize),
+    Sheet(usize),
+}
+
+/// A freeform face something cuts.
+pub(super) struct SheetFace {
+    pub of: Sheeted,
+    /// Its loops along the pieces of its edges.
+    pub boundary: Vec<Vec<Half>>,
+    pub cuts: BTreeSet<usize>,
+    /// Its boundary drawn, then its cuts with it.
+    geo: Option<SheetGeo>,
+}
+
+impl SheetFace {
+    pub(super) fn new(of: Sheeted) -> Self {
+        SheetFace {
+            of,
+            boundary: Vec::new(),
+            cuts: BTreeSet::new(),
+            geo: None,
+        }
+    }
+
+    pub(super) fn side(&self) -> usize {
+        self.of.face.side
+    }
+
+    pub(super) fn id(&self) -> FaceId {
+        self.of.face.id
+    }
+
+    pub(super) fn bbox(&self) -> (Point3, Point3) {
+        self.of.face.bbox
+    }
+
+    fn geo(&self) -> Result<&SheetGeo> {
+        self.geo
+            .as_ref()
+            .ok_or(GeneralBooleanError::Arrangement("a sheet is not drawn"))
+    }
+
+    /// `p`'s parameters, where it lies on the patch or a little past its end.
+    fn foot(&self, p: Point3, within: f64) -> Option<Vector2> {
+        let sheet = &self.of.sheet;
+        super::super::sheet_draw::foot(sheet, p, None, within)
+    }
+
+    /// How far `p`, a point of one of its edges, stands off it; nothing where
+    /// that is past what the edge `declared`.
+    pub(super) fn off(&self, p: Point3, declared: f64) -> f64 {
+        self.foot(p, declared.max(tol::LINEAR))
+            .map_or(0.0, |uv| self.of.sheet.point(uv).distance(&p))
+    }
+
+    /// Its outward unit normal at its point `p`.
+    fn outward(&self, p: Point3) -> Option<Vector3> {
+        self.outward_near(p, tol::BAND)
+    }
+
+    /// Its outward unit normal beside `p`, which may stand `within` off it.
+    pub(super) fn outward_near(&self, p: Point3, within: f64) -> Option<Vector3> {
+        let uv = self.foot(p, within)?;
+        let n = self.of.sheet.local(p, uv)?.grad;
+        Some(if self.of.reversed { -n } else { n })
+    }
+
+    /// Where `p` lies, read in the drawing of its boundary; `None` where the
+    /// drawing's chords do not tell.
+    fn locate(&self, p: Point3) -> Result<Option<Where>> {
+        let Some(uv) = self.foot(p, tol::BAND) else {
+            return Ok(Some(Where::Outside));
+        };
+        let geo = self.geo()?;
+        let q = geo.turned(uv);
+        // How long a step in each parameter is here.
+        let (_, du, dv) =
+            crate::operations::boolean_general::carrier::Patch::jet(self.of.sheet.as_ref(), uv);
+        let size = (du.magnitude(), dv.magnitude());
+        Ok(geo.holds(&self.boundary, q, size).map(|inside| {
+            if inside {
+                Where::Inside(uv)
+            } else {
+                Where::Outside
+            }
+        }))
+    }
+}
+
+impl<'m> Work<'m> {
+    pub(super) fn unsplit_sheet(&self, s: usize, what: &'static str) -> GeneralBooleanError {
+        GeneralBooleanError::Split {
+            solid: self.solids[self.sheets[s].side()],
+            face: self.sheets[s].id(),
+            what,
+        }
+    }
+
+    /// Stage 3 for the sheets: each with every plane of the other operand
+    /// near it.
+    #[allow(clippy::type_complexity)] // Reason: one use, the two lists `face_curves` fills.
+    pub(super) fn sheet_curves(&self) -> Result<(Vec<Branch>, Vec<(Member, Member)>, bool)> {
+        let (mut branches, mut pairs, mut near) = (Vec::new(), Vec::new(), false);
+        for (s, f) in self.sheets.iter().enumerate() {
+            let bbox = padded(f.bbox(), tol::LINEAR);
+            for g in self.sides(1 - f.side()) {
+                let face = &self.faces[g];
+                if !overlap(&bbox, &padded(face.bbox, tol::LINEAR)) {
+                    continue;
+                }
+                // `take` lets none but a plane this near.
+                if !face.is_plane() {
+                    return Err(GeneralBooleanError::UnsupportedPair {
+                        a: "freeform",
+                        b: face.surface.kind(),
+                    });
+                }
+                let own: Arc<dyn Carrier> = f.of.sheet.clone();
+                let plane: Arc<dyn Carrier> = Arc::new(face.surface);
+                let found = intersect_carriers(f.of.sheet.as_ref(), &own, &plane, bbox.0, bbox.1)?;
+                if !found.touching.is_empty() {
+                    return Err(GeneralBooleanError::UnsupportedContact(
+                        "a plane touches a freeform face".into(),
+                    ));
+                }
+                near |= found.near;
+                for b in found.branches {
+                    branches.push(Branch {
+                        range: b.domain(),
+                        closed: b.is_closed(),
+                        curve: BranchCurve::Solved(Box::new(b)),
+                    });
+                    pairs.push((Member::Sheet(s), Member::Face(g)));
+                }
+            }
+        }
+        Ok((branches, pairs, near))
+    }
+
+    /// Draws sheet `s` with its boundary and `cuts`.
+    fn drawn(&self, s: usize, cuts: &BTreeSet<usize>) -> Result<SheetGeo> {
+        let f = &self.sheets[s];
+        let pieces: BTreeSet<usize> = f
+            .boundary
+            .iter()
+            .flatten()
+            .map(|h| h.piece)
+            .chain(cuts.iter().copied())
+            .collect();
+        let mut all = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            let (a, b) = self
+                .ends(p)
+                .ok_or_else(|| self.unsplit_sheet(s, "a piece on it has no ends"))?;
+            all.push((p, &self.shapes[p], [self.point(a), self.point(b)]));
+        }
+        SheetGeo::new(&f.of.sheet, f.of.reversed, all)
+            .map_err(|_| self.unsplit_sheet(s, "an edge or a cut is not found on it"))
+    }
+
+    /// Stage 5's inputs for the sheets, before the cuts are shared out.
+    pub(super) fn sheet_boundaries(&mut self) -> Result<()> {
+        for s in 0..self.sheets.len() {
+            let f = &self.sheets[s].of.face;
+            self.sheets[s].boundary = self.loop_halves(f.side, &f.loops)?;
+            self.sheets[s].geo = Some(self.drawn(s, &BTreeSet::new())?);
+        }
+        Ok(())
+    }
+
+    /// Gives sheet `s` its cuts. A cut that ends where nothing else on the
+    /// face does has lost its other half: refused, where the split would drop
+    /// it.
+    pub(super) fn cut_sheet(&mut self, s: usize, mut cuts: BTreeSet<usize>) -> Result<()> {
+        let mut at: BTreeMap<usize, usize> = BTreeMap::new();
+        for h in self.sheets[s].boundary.iter().flatten() {
+            cuts.remove(&h.piece);
+            *at.entry(h.from).or_default() += 1;
+            *at.entry(h.to).or_default() += 1;
+        }
+        let ends: Vec<(usize, usize)> = cuts.iter().filter_map(|&p| self.ends(p)).collect();
+        for &(a, b) in &ends {
+            *at.entry(a).or_default() += 1;
+            *at.entry(b).or_default() += 1;
+        }
+        if ends.iter().any(|(a, b)| at[a] < 2 || at[b] < 2) {
+            return Err(self.unsplit_sheet(s, "a cut ends inside it"));
+        }
+        self.sheets[s].geo = Some(self.drawn(s, &cuts)?);
+        self.sheets[s].cuts = cuts;
+        Ok(())
+    }
+
+    /// Where the middle of piece `p` lies on `m`.
+    pub(super) fn locate_on(&self, m: Member, p: usize) -> Result<Where> {
+        match m {
+            Member::Face(f) => Ok(self.locate_piece(f, p)),
+            Member::Sheet(s) => {
+                let Some(mid) = self.piece_mid(p) else {
+                    return Ok(Where::Outside);
+                };
+                self.sheets[s]
+                    .locate(mid)?
+                    .ok_or_else(|| self.unsplit_sheet(s, "a cut runs too near its edge to tell"))
+            }
+        }
+    }
+
+    pub(super) fn outward_on(&self, m: Member, p: Point3) -> Option<Vector3> {
+        match m {
+            Member::Face(f) => Some(self.faces[f].outward_at(p)),
+            Member::Sheet(s) => self.sheets[s].outward(p),
+        }
+    }
+
+    /// Stage 5 on every sheet.
+    pub(super) fn sheet_regions(&self) -> Result<Vec<Vec<Region>>> {
+        (0..self.sheets.len())
+            .map(|s| {
+                let f = &self.sheets[s];
+                let cuts = f
+                    .cuts
+                    .iter()
+                    .filter_map(|&p| {
+                        let (from, to) = self.ends(p)?;
+                        Some(Half {
+                            piece: p,
+                            from,
+                            to,
+                            fwd: true,
+                        })
+                    })
+                    .collect();
+                arrange::split_on(f.geo()?, f.boundary.clone(), cuts, false)
+                    .map(|(regions, _)| regions)
+                    .map_err(|e| self.unsplit_sheet(s, e.what()))
+            })
+            .collect()
+    }
+
+    /// Points inside a region of sheet `s`, the farthest from its loops first.
+    fn sheet_probes(&self, s: usize, region: &Region) -> Result<Vec<Point3>> {
+        let f = &self.sheets[s];
+        let geo = f.geo()?;
+        let polys: Vec<Vec<Vector2>> = region
+            .iter()
+            .map(|l| arrange::loop_polygon(geo, l))
+            .collect();
+        Ok(arrange::interior_points(&polys)
+            .into_iter()
+            .chain(arrange::spread_points(&polys))
+            .take(PROBES)
+            .map(|(q, _)| f.of.sheet.point(geo.turned(q)))
+            .collect())
+    }
+
+    /// Stage 6 on a region of sheet `s`: its class, where one of its cuts or
+    /// a ray decides it, and a point inside it.
+    pub(super) fn sheet_class(
+        &self,
+        s: usize,
+        region: &Region,
+        reach: &(Point3, Point3),
+        other: &[RayFace],
+    ) -> Result<(Option<Class>, Point3)> {
+        let f = &self.sheets[s];
+        let probes = self.sheet_probes(s, region)?;
+        let Some(&inside) = probes.first() else {
+            return Err(GeneralBooleanError::Undecided { face: f.id() });
+        };
+        if !overlap(&padded(f.bbox(), tol::LINEAR), reach) {
+            return Ok((Some(Class::Out), inside));
+        }
+        let within = self
+            .local_class(Member::Sheet(s), region)
+            .map(|i| (i, inside))
+            .or_else(|| {
+                probes
+                    .iter()
+                    .find_map(|&p| classify::contains(other, p).map(|i| (i, p)))
+            });
+        Ok(match within {
+            Some((true, p)) => (Some(Class::In), p),
+            Some((false, p)) => (Some(Class::Out), p),
+            None => (None, inside),
+        })
+    }
+
+    /// A region of sheet `s` as the result takes it.
+    pub(super) fn kept_sheet(&self, s: usize, region: &Region, inside: Point3) -> Result<KeptFace> {
+        let f = &self.sheets[s];
+        let mut out = self.kept_whole(&f.of.face);
+        // Its loops as they were split: an edge it shares with a face that is
+        // cut is a piece like any other, and not one kept with the face.
+        out.loops = region.clone();
+        if f.cuts.is_empty() {
+            return Ok(out);
+        }
+        let share = measure_region(
+            &Cut {
+                face: f.id(),
+                surface: f.of.surface.as_ref(),
+                reversed: f.of.reversed,
+                shapes: &self.shapes,
+                points: self.pool_points(),
+            },
+            region,
+            (f.bbox().0 + f.bbox().1) * 0.5,
+            self.scale,
+        )?;
+        out.inside = inside;
+        out.origin = inside;
+        for part in &mut out.parts {
+            part.cut = true;
+            part.centre = loop_centre(region, |v| self.point(v));
+        }
+        out.whole = Some(Whole {
+            share,
+            bbox: f.bbox(),
+            cut: true,
+        });
+        Ok(out)
+    }
+}

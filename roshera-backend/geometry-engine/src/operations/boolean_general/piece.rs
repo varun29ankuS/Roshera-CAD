@@ -307,20 +307,24 @@ impl PieceShape {
             });
         }
         let length: f64 = samples.windows(2).map(|w| w[0].distance(&w[1])).sum();
-        // Points the same lengths in from each end, on the drawn chords.
-        let within = |back: bool, reach: f64| {
+        // The points of the curve some lengths in from an end, the lengths told
+        // by the chords. A curve that ends off its vertex is drawn from the
+        // vertex, and its points moved by as much: it leaves the way it runs.
+        let within = |back: bool, reach: f64| -> Result<Point3, GeneralBooleanError> {
             let n = samples.len();
-            let pick = |k: usize| samples[if back { n - 1 - k } else { k }];
+            let from = |k: usize| if back { n - 1 - k } else { k };
+            let t = |k: f64| t0 + (t1 - t0) * k / SAMPLES as f64;
+            let gap = samples[from(0)] - at(if back { t1 } else { t0 })?;
             let mut left = reach;
             for k in 1..n {
-                let (p, q) = (pick(k - 1), pick(k));
-                let d = p.distance(&q);
+                let (p, q) = (from(k - 1), from(k));
+                let d = samples[p].distance(&samples[q]);
                 if d >= left && d > 0.0 {
-                    return p + (q - p) * (left / d);
+                    return Ok(at(t(p as f64 + (q as f64 - p as f64) * (left / d)))? + gap);
                 }
                 left -= d;
             }
-            pick(n - 1)
+            Ok(samples[from(n - 1)])
         };
         let (s1, s2) = (
             (1e-6 * scale).min(0.25 * length),
@@ -330,8 +334,8 @@ impl PieceShape {
             straight: false,
             tol: 0.0,
             near: [
-                [within(false, s1), within(false, s2)],
-                [within(true, s1), within(true, s2)],
+                [within(false, s1)?, within(false, s2)?],
+                [within(true, s1)?, within(true, s2)?],
             ],
             samples,
             curve,

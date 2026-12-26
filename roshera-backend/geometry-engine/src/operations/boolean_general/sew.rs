@@ -71,9 +71,13 @@ pub enum FaceSurface {
     /// The surface of operand face `from`, the face's outward normal the
     /// operand face's, or against it where `flipped`.
     Copy { from: FaceId, flipped: bool },
-    /// The surface of operand face `from`, which no cut came near, exactly
-    /// as it is.
-    Whole { from: FaceId, flipped: bool },
+    /// The surface of operand face `from`, which the pipeline does not read,
+    /// exactly as it is; `cut` where the face is only a region of it.
+    Whole {
+        from: FaceId,
+        flipped: bool,
+        cut: bool,
+    },
 }
 
 /// An edge copy of the result: its two vertex copies and its curve, run
@@ -2437,6 +2441,7 @@ fn copies(
                 FaceSurface::Whole {
                     from: f.from.1,
                     flipped: f.flipped,
+                    cut: f.whole.as_ref().is_some_and(|w| w.cut),
                 }
             } else if f.is_plane() {
                 FaceSurface::Plane {

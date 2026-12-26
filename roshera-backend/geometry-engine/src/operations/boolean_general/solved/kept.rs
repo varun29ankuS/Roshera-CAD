@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::guide::{both, prove, rounding, Pair, Span, Station};
+use super::super::guide::{both, prove, rounding, size, Pair, Span, Station};
 use super::super::surface::AnalyticSurface;
 use super::super::tol;
 use super::{Guide, SolvedBranch};
@@ -127,7 +127,7 @@ impl SolvedBranch {
         for s in &k.stations {
             let uv = s.uv.map(|[u, v]| Vector2::new(u, v));
             let (v, g, foot) = both(&pair, s.at, uv)?;
-            let off = 1e-3 * tol::LINEAR + rounding(s.at);
+            let off = 1e-3 * tol::LINEAR + rounding(s.at, size(&pair));
             if !(0..2).all(|i| v[i].abs() <= off * g[i].magnitude()) {
                 return None;
             }
@@ -170,7 +170,9 @@ impl SolvedBranch {
             // The knots stay as they are kept: one that is off its place is a
             // jump in the curve, so no more than rounding is let by.
             let gap = k.knots.get(i + 1)? - k.knots.get(i)?;
-            let floor = (1.0 + proved.lean) * (rounding(p.at) + rounding(q.at)) / k.scale;
+            let floor = (1.0 + proved.lean)
+                * (rounding(p.at, size(&pair)) + rounding(q.at, size(&pair)))
+                / k.scale;
             if (gap - step).abs() > SAME * step + floor {
                 return None;
             }

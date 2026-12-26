@@ -3498,10 +3498,22 @@ fn create_wall_face(
 
     // Create loop
     let mut wall_loop = Loop::new(0, LoopType::Outer);
+    let round = [
+        (e_right, e_right_forward),
+        (e_bottom, e_bottom_forward),
+        (e_left, e_left_forward),
+    ];
     wall_loop.add_edge(e_top, forward);
-    wall_loop.add_edge(e_right, e_right_forward);
-    wall_loop.add_edge(e_bottom, e_bottom_forward);
-    wall_loop.add_edge(e_left, e_left_forward);
+    if forward {
+        for (edge, way) in round {
+            wall_loop.add_edge(edge, way);
+        }
+    } else {
+        // The opening runs its edge backwards: so does the wall go round.
+        for (edge, way) in round.into_iter().rev() {
+            wall_loop.add_edge(edge, !way);
+        }
+    }
     let loop_id = model.loops.add(wall_loop);
 
     // The wall lies in the plane of the removed face, so its outward

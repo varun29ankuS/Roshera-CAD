@@ -71,6 +71,12 @@ pub trait Carrier: fmt::Debug + Send + Sync {
     /// Whether the ball certainly holds no point of the surface.
     fn clear(&self, centre: Point3, radius: f64, near: Vector2) -> bool;
 
+    /// The size of the largest coordinate it is written with, where that says
+    /// more than the point does of how far its values are rounded.
+    fn size(&self) -> f64 {
+        0.0
+    }
+
     /// Whether the surface reaches `uv`: a walk ends where it does not.
     fn holds(&self, _uv: Vector2) -> bool {
         true

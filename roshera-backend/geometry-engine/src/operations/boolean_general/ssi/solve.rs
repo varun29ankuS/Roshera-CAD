@@ -33,7 +33,7 @@ use crate::math::{Point3, Vector2, Vector3};
 use crate::operations::boolean_general::carrier::{Carrier, Cell, Patch, Reach};
 use crate::operations::boolean_general::error::GeneralSsiError;
 use crate::operations::boolean_general::guide::{
-    both, prove, rounding, step_across, Pair, Span, Station,
+    both, prove, rounding, size, step_across, Pair, Span, Station,
 };
 use crate::operations::boolean_general::solved::SolvedBranch;
 use crate::operations::boolean_general::surface::AnalyticSurface;
@@ -59,6 +59,9 @@ const NEARLY: f64 = 1e-4;
 /// How far past the box a branch is walked, a share of its diagonal; a kept
 /// cell that reaches the box lies within it.
 const MARGIN: f64 = 0.02;
+/// The least width, a share of its length, of the strip a curve is looked for
+/// in beside a cell's edge.
+const STRIP: f64 = 1e-6;
 
 /// What two surfaces have in common inside a box.
 #[derive(Clone, Debug, Default)]
@@ -84,6 +87,8 @@ struct Reading {
 struct Search<'a> {
     patch: &'a dyn Patch,
     other: &'a dyn Carrier,
+    /// The larger of the two surfaces' sizes.
+    size: f64,
 }
 
 /// A point where `φ` vanishes on a cell's edge, and its image on the map.
@@ -159,7 +164,9 @@ impl Search<'_> {
                     continue;
                 }
                 out.push(self.settle(at, along_u, (t0, t1), v1 > v0, near)?);
-            } else if w * speed <= rounding(s) {
+            } else if let Some(root) = self.beside(at(m), along_u, w, (v, d, curl), uv) {
+                out.push(root);
+            } else if w * speed <= rounding(s, self.size) {
                 out.push((s, at(m), uv));
             } else {
                 stack.push((t0, m));
@@ -167,6 +174,61 @@ impl Search<'_> {
             }
         }
         Some(())
+    }
+
+    /// A point of the one curve an edge's stretch, `w` either way of `mid`,
+    /// runs beside; `None` where there may be more than one, or none.
+    ///
+    /// With `|φ| ≤ most` on the stretch and `φ` changing across it at least at
+    /// a rate `m` all over the strip `x` either way of it, `most ≤ m·x` gives
+    /// `φ = 0` exactly one point on every line across the strip: one curve,
+    /// which holds every root on the stretch, were `φ` zero all along it.
+    fn beside(
+        &self,
+        mid: Vector2,
+        along_u: bool,
+        w: f64,
+        (v, d, curl): (f64, f64, f64),
+        near: Vector2,
+    ) -> Option<Root> {
+        let jet = self.patch.jet(mid);
+        let l = self.other.local(jet.0, near)?;
+        let (su, sv) = (jet.1.magnitude(), jet.2.magnitude());
+        let (rate, scale) = if along_u {
+            (l.grad.dot(&jet.2).abs(), su / sv)
+        } else {
+            (l.grad.dot(&jet.1).abs(), sv / su)
+        };
+        let most = v.abs() + d.abs() * w + 0.5 * curl * w * w;
+        // Twice what the rate at the middle asks for, and never no width.
+        let x = (2.0 * most / rate).max(STRIP * w * scale);
+        if !(x > 0.0 && x.is_finite()) {
+            return None;
+        }
+        let (hu, hv) = if along_u { (w, x) } else { (x, w) };
+        let strip = Cell {
+            u: (mid.x - hu, mid.x + hu),
+            v: (mid.y - hv, mid.y + hv),
+        };
+        let reach = self.patch.reach(&strip);
+        let (r, _) = self.read(&jet, reach.su * hu + reach.sv * hv, &reach, near)?;
+        let [muu, muv, mvv] = r.curl;
+        let least = if along_u {
+            rate - (muv * hu + mvv * hv)
+        } else {
+            rate - (muu * hu + muv * hv)
+        };
+        // Not a number is no proof.
+        if !(least > 0.0 && most <= least * x) {
+            return None;
+        }
+        let (at, c): (Box<dyn Fn(f64) -> Vector2>, f64) = if along_u {
+            (Box::new(move |t| Vector2::new(mid.x, t)), mid.y)
+        } else {
+            (Box::new(move |t| Vector2::new(t, mid.y)), mid.x)
+        };
+        let rising = r.slope[usize::from(along_u)] > 0.0;
+        self.settle(at.as_ref(), !along_u, (c - x, c + x), rising, near)
     }
 
     /// The root of `φ` between `a` and `b`, where it is monotone: Newton's
@@ -435,7 +497,7 @@ fn land(pair: &Pair, p: Point3, mut uv: [Vector2; 2], reach: f64) -> Option<Stat
             return None;
         }
         // The step is rounding over the sine the surfaces cross at.
-        if step.magnitude() * run.magnitude() <= rounding(x) {
+        if step.magnitude() * run.magnitude() <= rounding(x, size(pair)) {
             return Station::at(pair, x, uv, None);
         }
     }
@@ -456,7 +518,7 @@ fn ahead(pair: &Pair, from: &Station, h: f64) -> Option<Station> {
             return None;
         }
         let sine = g[0].cross(&g[1]).magnitude();
-        if step.magnitude() * sine <= rounding(x) {
+        if step.magnitude() * sine <= rounding(x, size(pair)) {
             return Station::at(pair, x, uv, Some(from.along));
         }
     }
@@ -498,13 +560,14 @@ fn walk(
         let back = from.at - p.at;
         let round = spans.len() >= 2
             && back.dot(&span.dir) > 0.0
-            && (span.holds(&p, from.at).is_some() || q.at.distance(&from.at) <= 0.25 * span.chord);
+            && (span.holds(pair, &p, from.at).is_some()
+                || q.at.distance(&from.at) <= 0.25 * span.chord);
         if round {
             if let Some(last) = prove(pair, &p, from) {
                 spans.push(last);
                 return Ok((stations, spans, true));
             }
-            if span.holds(&p, from.at).is_some() {
+            if span.holds(pair, &p, from.at).is_some() {
                 // On this branch, and a shorter span will reach it.
                 h = 0.5 * span.chord;
                 if h < least {
@@ -579,12 +642,13 @@ pub fn intersect_carriers(
     if !(lo.is_finite() && hi.is_finite()) {
         return Err(GeneralSsiError::Unbounded);
     }
+    let pair: Pair = [a.clone(), b.clone()];
     let search = Search {
         patch,
         other: b.as_ref(),
+        size: size(&pair),
     };
     let (roots, touching, near) = search.run(lo, hi)?;
-    let pair: Pair = [a.clone(), b.clone()];
     let diag = (hi - lo).magnitude();
     let grown = Vector3::new(1.0, 1.0, 1.0) * (MARGIN * diag);
     let bounds = (lo - grown, hi + grown);

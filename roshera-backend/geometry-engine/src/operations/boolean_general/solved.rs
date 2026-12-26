@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use super::carrier::Carrier;
 use super::curve::fit_points;
-use super::guide::{both, prove, rounding, step_across, Pair, Span, Station};
+use super::guide::{both, prove, rounding, size, step_across, Pair, Span, Station};
 use super::recognise::kernel_surface;
 use super::surface::AnalyticSurface;
 use super::swept::{exact_point_polyline, similarity_scale};
@@ -179,7 +179,7 @@ impl SolvedBranch {
                 .last()
                 .map_or(([Vector2::ZERO; 2], b.along), |s| (s.uv, p - s.at));
             let (v, g, _) = both(&pair, p, uv)?;
-            let near = 1e-3 * tol::LINEAR + rounding(p);
+            let near = 1e-3 * tol::LINEAR + rounding(p, size(&pair));
             if !(0..2).all(|k| v[k].abs() <= near * g[k].magnitude()) {
                 return None;
             }
@@ -263,7 +263,7 @@ impl SolvedBranch {
         g.spans
             .iter()
             .zip(&g.stations)
-            .any(|(s, p)| s.holds(p, x).is_some())
+            .any(|(s, p)| s.holds(&g.pair, p, x).is_some())
     }
 
     /// The parameters on the two surfaces of the point at `t`.
@@ -732,7 +732,7 @@ impl Curve for SolvedBranch {
     fn evaluation_accuracy(&self, t: f64) -> f64 {
         let (k, _) = self.guide.locate(self.inner(t));
         self.guide.ends(k).map_or(f64::EPSILON, |(p, _, s)| {
-            f64::EPSILON * s.lean + s.stiff * s.lean * rounding(p.at)
+            f64::EPSILON * s.lean + s.stiff * s.lean * rounding(p.at, size(&self.guide.pair))
         })
     }
 

@@ -22,6 +22,7 @@ mod boolean_general_curved_write;
 mod boolean_general_domain;
 mod boolean_general_domain_vs_old;
 mod boolean_general_drawn_operands;
+mod boolean_general_freeform_faces;
 mod boolean_general_gapped_corners;
 mod boolean_general_hollow_faces;
 mod boolean_general_honesty;

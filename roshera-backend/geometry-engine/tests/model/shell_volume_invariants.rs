@@ -183,3 +183,45 @@ fn shell_material_less_than_solid_box() {
     );
     assert!(tess_vol > 0.0, "shell volume must be positive: {tess_vol}");
 }
+
+/// A block is hollowed through any of its faces, whichever way that face runs
+/// its edges.
+#[test]
+fn a_block_is_hollowed_through_any_face() {
+    use geometry_engine::math::Vector3;
+    let (w, h, d, t) = (20.0, 14.0, 10.0, 1.0);
+    let ways = [Vector3::X, Vector3::Y, Vector3::Z];
+    let mut wrong = Vec::new();
+    for (k, way) in ways.into_iter().enumerate() {
+        for sign in [1.0, -1.0] {
+            let mut m = BRepModel::new();
+            let made = TopologyBuilder::new(&mut m).create_box_3d(w, h, d);
+            let Ok(GeometryId::Solid(s)) = made else {
+                panic!("a block: {made:?}");
+            };
+            let shell = m.solids.get(s).expect("solid").outer_shell;
+            let faces = m.shells.get(shell).expect("shell").faces.clone();
+            let open = faces.into_iter().find(|f| {
+                let face = m.faces.get(*f).expect("face");
+                let n = m.surfaces.get(face.surface_id).expect("surface");
+                let n = n.normal_at(0.5, 0.5).expect("normal") * face.orientation.sign();
+                n.dot(&(way * sign)) > 0.9
+            });
+            let open = open.expect("a face that way");
+            let mut inner = [w - 2.0 * t, h - 2.0 * t, d - 2.0 * t];
+            inner[k] += t;
+            let want = w * h * d - inner[0] * inner[1] * inner[2];
+            match offset_solid(&mut m, s, t, vec![open], OffsetOptions::default()) {
+                Err(e) => wrong.push(format!("{way:?} {sign}: {e}")),
+                Ok(hollow) => {
+                    let got = m.mass_properties_for(hollow).expect("volume").volume;
+                    let sound = m.certify_solid(hollow).is_sound();
+                    if !sound || (got - want).abs() > 1e-6 {
+                        wrong.push(format!("{way:?} {sign}: {got} not {want}, sound {sound}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
