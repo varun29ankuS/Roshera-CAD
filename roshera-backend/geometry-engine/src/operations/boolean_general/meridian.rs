@@ -32,7 +32,8 @@
 use std::f64::consts::FRAC_PI_2;
 
 /// A meridian in the half plane `(ρ, z)` about its surface's axis.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Meridian {
     /// The half ellipse of half axes `a` across the axis and `b` along it.
     Ellipse {

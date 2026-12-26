@@ -2080,12 +2080,12 @@ pub struct Circle {
 
 impl Circle {
     /// The arc it is, all the way round.
-    pub(crate) fn arc(&self) -> &Arc {
+    pub fn arc(&self) -> &Arc {
         &self.arc
     }
 
     /// The circle `arc` is, which goes all the way round.
-    pub(crate) fn from_arc(arc: Arc) -> Self {
+    pub fn from_arc(arc: Arc) -> Self {
         Self { arc }
     }
 

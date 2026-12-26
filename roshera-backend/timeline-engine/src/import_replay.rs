@@ -79,6 +79,12 @@ pub struct ImportRecord {
     /// in — say which re-imported part is which recorded part.
     #[serde(default)]
     pub solid_pids: Vec<String>,
+    /// The number of the rules the file was read by (the importer's own
+    /// count; 0 for an import recorded before there was more than one set).
+    /// A replay reads it by the same ones, so the steps after it still name
+    /// what they named.
+    #[serde(default)]
+    pub reading: u32,
 }
 
 /// The hex form [`ImportRecord::solid_pids`] holds.
@@ -172,6 +178,7 @@ mod tests {
             source_label: "part.step".into(),
             name: Some("Bracket".into()),
             solid_pids: vec!["0".repeat(32)],
+            reading: 1,
         }
     }
 

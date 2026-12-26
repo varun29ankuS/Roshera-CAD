@@ -14,7 +14,8 @@
 //! │                          [`RosReplayStatus`])
 //! ├── HIST  (MessagePack)  — timeline events + branch manifest. MANDATORY.
 //! ├── PROV  (MessagePack)  — AI command log + privacy. MANDATORY.
-//! ├── GEOM  (MessagePack)  — BRepSnapshot. OPTIONAL cache.
+//! ├── GEOM  (MessagePack)  — the model bit for bit, see
+//! │                          [`super::ros_geometry`]. OPTIONAL cache.
 //! └── SIGN  (MessagePack)  — Ed25519 signature. OPTIONAL.
 //! ```
 //!
@@ -50,8 +51,10 @@
 //! re-derives it as `sha256(public_key)[..16]` and refuses on mismatch —
 //! see [`RosSignatureVerdict::ForgedSignerId`].
 
-use crate::formats::ros_snapshot::BRepSnapshot;
+use crate::formats::branch_standing::{self, BranchStanding};
+use crate::formats::ros_geometry::{RosGeometry, GEOMETRY_VERSION};
 use crate::formats::timeline_chunk::{BranchManifest, HistChunk};
+use crate::formats::Reading;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use ros_format::keys::{KeyManager, SoftwareKeyManager};
 use ros_format::merkle::{HashAlgorithm, MerkleTree};
@@ -64,9 +67,9 @@ use ros_format::{
 use shared_types::*;
 use std::io::Cursor;
 use std::path::Path;
-use timeline_engine::TimelineEvent;
+use timeline_engine::{Checkpoint, Timeline, TimelineEvent};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 /// Convert `ros_format::RosFileError` to `shared_types::ExportError`.
 ///
@@ -87,11 +90,47 @@ fn ros_err(err: ros_format::error::RosFileError) -> ExportError {
 pub struct HistData {
     pub branches: Vec<BranchManifest>,
     pub events: Vec<TimelineEvent>,
+    /// Which steps each branch holds and how far it was undone.
+    pub standing: Vec<BranchStanding>,
+    /// The named design states.
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 impl HistData {
     pub fn new(branches: Vec<BranchManifest>, events: Vec<TimelineEvent>) -> Self {
-        HistData { branches, events }
+        HistData {
+            branches,
+            events,
+            ..Self::default()
+        }
+    }
+
+    /// All a timeline holds: its branches and where each stands, every event
+    /// once, and its named states.
+    pub fn of(timeline: &Timeline) -> timeline_engine::TimelineResult<Self> {
+        let mut found = timeline.get_all_branches();
+        found.sort_by_key(|b| b.id.0);
+        let branches: Vec<_> = found.iter().map(BranchManifest::from_branch).collect();
+        let mut events = Vec::new();
+        let mut standing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for branch in &branches {
+            standing.push(BranchStanding::of(timeline, branch.id)?);
+            // A branch's history holds the events it had from its parent and
+            // those merged into it; the file has each once.
+            for event in timeline.get_branch_events(&branch.id, None, None)? {
+                if seen.insert(event.id.0) {
+                    events.push(event);
+                }
+            }
+        }
+        events.sort_by_key(|e| e.sequence_number);
+        Ok(HistData {
+            branches,
+            events,
+            standing,
+            checkpoints: timeline.list_checkpoints(),
+        })
     }
 }
 
@@ -140,7 +179,7 @@ pub struct RosExportOptions {
     pub signing_key: Option<[u8; 32]>,
 
     /// Encrypt chunks with the given password. `Some(_)` enables
-    /// AES-256-GCM with PBKDF2 key derivation; `None` writes plain.
+    /// AES-256-GCM with Argon2id key derivation; `None` writes plain.
     pub password: Option<String>,
 
     /// Author/creator name (META).
@@ -313,8 +352,17 @@ pub enum RosReplayStatus {
 pub struct RosImport {
     pub timeline: Vec<TimelineEvent>,
     pub branches: Vec<BranchManifest>,
+    /// Which steps each branch holds and how far it was undone; empty in a
+    /// file written before that was.
+    pub standing: Vec<BranchStanding>,
+    /// The named design states; empty as above.
+    pub checkpoints: Vec<Checkpoint>,
     pub aipr: ProvChunk,
-    pub snapshot: Option<BRepSnapshot>,
+    pub snapshot: Option<RosGeometry>,
+    /// Why the model in this file is not all here: a chunk this reader does
+    /// not know, or geometry the file says it has and has not. The rest of
+    /// the file reads; [`Self::into_model`] refuses.
+    pub incomplete: Option<String>,
     /// Signature verdict, computed against the raw on-disk bytes before
     /// any chunk is decrypted or parsed.
     pub signature: RosSignatureVerdict,
@@ -331,11 +379,20 @@ impl RosImport {
     /// events. The single materialisation path shared by
     /// [`import_ros_to_brep`] and the api-server import route.
     pub fn into_model(self) -> Result<BRepModel, shared_types::ExportError> {
+        self.into_model_by(Reading::NOW)
+    }
+
+    /// [`Self::into_model`], by the rules an import was first read by.
+    pub fn into_model_by(self, by: Reading) -> Result<BRepModel, shared_types::ExportError> {
+        if let (Some(why), Reading::Whole) = (self.incomplete, by) {
+            return Err(ExportError::ExportFailed { reason: why });
+        }
         if let Some(snapshot) = self.snapshot {
-            return Ok(snapshot.to_model());
+            return snapshot.to_model(by);
         }
         let mut model = BRepModel::new();
-        let outcome = timeline_engine::rebuild_model_from_events(&mut model, &self.timeline);
+        let applied = branch_standing::applied_on_main(&self.timeline, &self.standing);
+        let outcome = timeline_engine::rebuild_model_from_events(&mut model, &applied);
         if outcome.events_skipped > 0 {
             return Err(ExportError::ExportFailed {
                 reason: format!(
@@ -373,6 +430,8 @@ pub struct RosWriteSummary {
     /// The replay-status verdict written into META — the writer's own
     /// report of what the file now states about itself.
     pub replay_status: RosReplayStatus,
+    /// The size of the file, in bytes.
+    pub file_size: u64,
 }
 
 /// Export a B-Rep model + timeline + provenance to .ros v3.1.
@@ -384,12 +443,6 @@ pub async fn export_brep_to_ros(
     path: &Path,
     options: RosExportOptions,
 ) -> Result<RosWriteSummary, shared_types::ExportError> {
-    let mut file = File::create(path)
-        .await
-        .map_err(|_e| ExportError::FileWriteError {
-            path: path.to_string_lossy().to_string(),
-        })?;
-
     // Header -----------------------------------------------------------
     // Built BEFORE the key set, and that order is load-bearing:
     // `FileHeader::new` is what mints `file_uuid`, and the file key is
@@ -476,9 +529,19 @@ pub async fn export_brep_to_ros(
     // HIST payload (built before META: the replay-verification pass and
     // META's `replay_status` field both need the final event list) -----
     let hist_chunk = match payload.history {
-        Some(data) => HistChunk::new(data.branches, data.events),
+        Some(data) => HistChunk {
+            standing: data.standing,
+            checkpoints: data.checkpoints,
+            ..HistChunk::new(data.branches, data.events)
+        },
         None => HistChunk::empty(),
     };
+    branch_standing::check(
+        &hist_chunk.standing,
+        &hist_chunk.branches,
+        &hist_chunk.events,
+    )
+    .map_err(|reason| ExportError::ExportFailed { reason })?;
     let hist_event_count = hist_chunk.events.len();
     let hist_branch_count = hist_chunk.branches.len();
 
@@ -490,7 +553,8 @@ pub async fn export_brep_to_ros(
     // is never absent and never defaults to a pass.
     let replay_status = if options.verify_replay {
         let mut replica = BRepModel::new();
-        let outcome = timeline_engine::rebuild_model_from_events(&mut replica, &hist_chunk.events);
+        let applied = branch_standing::applied_on_main(&hist_chunk.events, &hist_chunk.standing);
+        let outcome = timeline_engine::rebuild_model_from_events(&mut replica, &applied);
         if outcome.events_skipped == 0 {
             RosReplayStatus::Verified {
                 events_applied: outcome.events_applied,
@@ -576,13 +640,10 @@ pub async fn export_brep_to_ros(
 
     // GEOM chunk (optional cache) -------------------------------------
     if options.include_snapshot {
-        let snapshot = BRepSnapshot::from_model(payload.model)?;
-        let geom_bytes =
-            rmp_serde::to_vec_named(&snapshot).map_err(|e| ExportError::ExportFailed {
-                reason: format!("Failed to serialize geometry: {}", e),
-            })?;
+        let mut geometry = Chunk::new(ChunkType::GEOM, RosGeometry::encode(payload.model)?);
+        geometry.index.version = GEOMETRY_VERSION;
         chunks.push(encrypt_if_enabled(
-            Chunk::new(ChunkType::GEOM, geom_bytes),
+            geometry,
             key_set.as_ref(),
             file_iv,
             chunks.len(),
@@ -693,40 +754,10 @@ pub async fn export_brep_to_ros(
         buffer.extend_from_slice(&index_buf);
     }
 
-    file.write_all(&buffer)
-        .await
-        .map_err(|_e| ExportError::FileWriteError {
-            path: path.to_string_lossy().to_string(),
-        })?;
-
-    // Flush AND fsync before reporting success. `tokio::fs::File` buffers,
-    // and dropping it does not guarantee the bytes reach the disk — the
-    // drop-time flush is best-effort and its result is discarded. Without
-    // this, `export_brep_to_ros` returns `Ok` on a file that may still be
-    // partially written, so a caller that immediately reads it back (an
-    // agent verifying its own export, a user copying the artifact) can get
-    // a truncated file while having been told the export succeeded.
-    //
-    // Observed, not theorised: `ros_sign_chunk::tampered_hist_byte_flips_
-    // verdict_to_invalid` failed once under parallel load because the
-    // marker it plants inside HIST was absent from the file it read back
-    // immediately after export — the same binary passing 7 subsequent runs.
-    //
-    // `sync_all` rather than `flush` alone: this file is the durable
-    // artifact an IP claim rests on, and a signature over bytes that never
-    // reached the platter is not evidence of anything. One fsync per export
-    // is a trivial cost against silently truncating the thing we just told
-    // the caller we wrote.
-    file.flush()
-        .await
-        .map_err(|_e| ExportError::FileWriteError {
-            path: path.to_string_lossy().to_string(),
-        })?;
-    file.sync_all()
-        .await
-        .map_err(|_e| ExportError::FileWriteError {
-            path: path.to_string_lossy().to_string(),
-        })?;
+    // Nothing touches `path` before every byte is made and every refusal
+    // above is past: a refused export leaves the file that was there.
+    let file_size = buffer.len() as u64;
+    crate::formats::whole_file::write(path, buffer).await?;
 
     Ok(RosWriteSummary {
         hist_event_count,
@@ -735,6 +766,7 @@ pub async fn export_brep_to_ros(
         prov_session_id,
         signature,
         replay_status,
+        file_size,
     })
 }
 
@@ -1114,26 +1146,51 @@ pub fn import_ros_bytes(
         }
     }
 
-    let snapshot = if chunk_table.find_by_type(ChunkType::GEOM).is_some() {
-        Some(read_chunk_payload::<BRepSnapshot>(
-            &mut cursor,
-            &chunk_table,
-            ChunkType::GEOM,
-            key_set.as_ref(),
-            header.file_iv,
-            &kdf_authenticity,
-        )?)
-    } else {
-        None
+    if hist_chunk.schema_version > HistChunk::SCHEMA_VERSION {
+        return Err(ExportError::ExportFailed {
+            reason: format!(
+                "the history is of version {}; this program reads up to {}",
+                hist_chunk.schema_version,
+                HistChunk::SCHEMA_VERSION
+            ),
+        });
+    }
+
+    branch_standing::check(
+        &hist_chunk.standing,
+        &hist_chunk.branches,
+        &hist_chunk.events,
+    )
+    .map_err(|reason| ExportError::ExportFailed { reason })?;
+
+    let snapshot = match chunk_table.find_by_type(ChunkType::GEOM) {
+        Some(entry) => {
+            let version = entry.version;
+            let bytes = read_chunk_bytes(
+                &mut cursor,
+                &chunk_table,
+                ChunkType::GEOM,
+                key_set.as_ref(),
+                header.file_iv,
+                &kdf_authenticity,
+            )?;
+            Some(RosGeometry::decode(version, &bytes)?)
+        }
+        None => None,
     };
 
-    let replay_status = read_meta_replay_status(&cursor, &chunk_table)?;
+    let meta = read_meta(&cursor, &chunk_table)?;
+    let replay_status = meta_replay_status(&meta)?;
+    let incomplete = why_incomplete(&meta, &chunk_table);
 
     Ok(RosImport {
         timeline: hist_chunk.events,
         branches: hist_chunk.branches,
+        standing: hist_chunk.standing,
+        checkpoints: hist_chunk.checkpoints,
         aipr: prov_chunk,
         snapshot,
+        incomplete,
         signature,
         replay_status,
     })
@@ -1481,7 +1538,17 @@ fn derive_key_set(
     password: Option<&str>,
 ) -> Result<Option<ros_format::KeySet>, ExportError> {
     if !header.feature_flags.encrypted() {
-        return Ok(None);
+        // Who gives a password expects a file only its holders could have
+        // written. Anyone can write a plain file and put it in its place.
+        return match password {
+            None => Ok(None),
+            Some(_) => Err(ExportError::ExportFailed {
+                reason: "REFUSED: a password was given, but this .ros file is not encrypted: \
+                         anyone could have written it. If a plain file is what you expect, \
+                         open it without a password."
+                    .to_string(),
+            }),
+        };
     }
 
     // The KDF-chain gate, BEFORE the password is even looked at and
@@ -1637,6 +1704,7 @@ fn audit_ros_bytes(buffer: Vec<u8>) -> Result<RosAudited, ExportError> {
         .map_err(|e| ExportError::ExportFailed {
             reason: format!("Chunk table failed v3.1 validation: {}", e),
         })?;
+    check_encryption_is_whole(&header, &chunk_table)?;
 
     // Compression refusal — pins the ONE-RULE invariant below.
     //
@@ -1792,20 +1860,55 @@ fn audit_ros_bytes(buffer: Vec<u8>) -> Result<RosAudited, ExportError> {
 /// valid JSON, or a `replay_status` that does not parse, is a typed
 /// refusal: a mandatory chunk that cannot be read is a broken file, not
 /// a warning.
-fn read_meta_replay_status(
+fn read_meta(
     cursor: &Cursor<Vec<u8>>,
     table: &ros_format::chunk::ChunkTable,
-) -> Result<RosReplayStatus, ExportError> {
+) -> Result<serde_json::Value, ExportError> {
     let entry = table
         .find_by_type(ChunkType::META)
         .ok_or_else(|| ExportError::ExportFailed {
             reason: "Missing chunk: META".to_string(),
         })?;
+    check_chunk_version(entry)?;
     let meta_bytes = raw_chunk_bytes(cursor.get_ref(), entry)?;
-    let meta: serde_json::Value =
-        serde_json::from_slice(meta_bytes).map_err(|e| ExportError::ExportFailed {
-            reason: format!("META chunk is not valid JSON: {}", e),
-        })?;
+    serde_json::from_slice(meta_bytes).map_err(|e| ExportError::ExportFailed {
+        reason: format!("META chunk is not valid JSON: {}", e),
+    })
+}
+
+/// What a reader that went on regardless would leave out of the model without
+/// a word: a chunk it does not know, or geometry META says was written and
+/// which is not there.
+fn why_incomplete(
+    meta: &serde_json::Value,
+    table: &ros_format::chunk::ChunkTable,
+) -> Option<String> {
+    let known = [
+        ChunkType::META,
+        ChunkType::HIST,
+        ChunkType::PROV,
+        ChunkType::GEOM,
+        ChunkType::SIGN,
+    ];
+    let strange = table
+        .iter()
+        .map(|e| ChunkType::from_fourcc(e.chunk_type))
+        .find(|t| !known.contains(t));
+    if let Some(strange) = strange {
+        return Some(format!(
+            "the file has a {} chunk, which this program does not know: opening it \
+             would leave out what that holds",
+            strange.as_str()
+        ));
+    }
+    let said = meta.get("include_snapshot").and_then(|v| v.as_bool()) == Some(true);
+    (said && table.find_by_type(ChunkType::GEOM).is_none()).then(|| {
+        "the file says it was written with geometry and has none: it was taken out".to_string()
+    })
+}
+
+/// The replay claim in META; none (an older file) is no claim.
+fn meta_replay_status(meta: &serde_json::Value) -> Result<RosReplayStatus, ExportError> {
     match meta.get("replay_status") {
         None => Ok(RosReplayStatus::NotAttempted),
         Some(value) => {
@@ -1854,6 +1957,7 @@ fn signature_verdict(
         // remembered to claim it — the chunk is the substantive fact.
         (_, Some(entry)) => entry,
     };
+    check_chunk_version(entry)?;
 
     // Scheme gate. A file signed before the v3.2 integrity change was
     // signed over its chunk payloads ONLY. Re-checking it under the v3.2
@@ -2004,6 +2108,55 @@ pub async fn import_ros_to_brep(
     import_ros(path, password).await?.into_model()
 }
 
+/// The chunk is of a version this reader knows, asked where it is about to be
+/// read: a later one may mean something else by the same bytes. GEOM has its
+/// own versions, see [`RosGeometry::decode`].
+fn check_chunk_version(entry: &ros_format::ChunkIndexEntry) -> Result<(), ExportError> {
+    let kind = ChunkType::from_fourcc(entry.chunk_type);
+    if entry.version == 1 || kind == ChunkType::GEOM {
+        return Ok(());
+    }
+    Err(ExportError::ExportFailed {
+        reason: format!(
+            "the {} chunk is of version {}; this program reads version 1",
+            kind.as_str(),
+            entry.version
+        ),
+    })
+}
+
+/// In a file whose header says it is encrypted, every chunk that holds the
+/// design is, and by the header's algorithm. Otherwise someone without the
+/// password could put a chunk of their own in the file, marked as not
+/// encrypted, and the reader would take it for the owner's: only a chunk that
+/// was made with the password passes the cipher's own check.
+fn check_encryption_is_whole(
+    header: &ros_format::FileHeader,
+    table: &ros_format::chunk::ChunkTable,
+) -> Result<(), ExportError> {
+    let on = header.feature_flags.encrypted();
+    for entry in table.iter() {
+        let kind = ChunkType::from_fourcc(entry.chunk_type);
+        let expected = on && kind.should_encrypt();
+        let algo = if expected { header.encryption_algo } else { 0 };
+        if entry.encrypted == expected && entry.enc_algo == algo && (!expected || algo != 0) {
+            continue;
+        }
+        return Err(ExportError::ExportFailed {
+            reason: format!(
+                "REFUSED: the header says the file is {}encrypted, but its {} chunk is \
+                 marked otherwise (encrypted: {}, algorithm {}; expected {expected}, \
+                 {algo}): the chunk was not written with the rest of the file",
+                if on { "" } else { "not " },
+                kind.as_str(),
+                entry.encrypted,
+                entry.enc_algo
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Read + decrypt + deserialize a single chunk payload.
 fn read_chunk_payload<T: serde::de::DeserializeOwned>(
     cursor: &mut Cursor<Vec<u8>>,
@@ -2013,11 +2166,34 @@ fn read_chunk_payload<T: serde::de::DeserializeOwned>(
     file_iv: [u8; 8],
     kdf_authenticity: &KdfInputAuthenticity,
 ) -> Result<T, ExportError> {
+    let data = read_chunk_bytes(
+        cursor,
+        table,
+        chunk_type,
+        key_set,
+        file_iv,
+        kdf_authenticity,
+    )?;
+    rmp_serde::from_slice(&data).map_err(|e| ExportError::ExportFailed {
+        reason: format!("Failed to deserialize {} chunk: {}", chunk_type.as_str(), e),
+    })
+}
+
+/// Read + decrypt a single chunk's payload.
+fn read_chunk_bytes(
+    cursor: &mut Cursor<Vec<u8>>,
+    table: &ros_format::chunk::ChunkTable,
+    chunk_type: ChunkType,
+    key_set: Option<&ros_format::KeySet>,
+    file_iv: [u8; 8],
+    kdf_authenticity: &KdfInputAuthenticity,
+) -> Result<Vec<u8>, ExportError> {
     let entry = table
         .find_by_type(chunk_type)
         .ok_or_else(|| ExportError::ExportFailed {
             reason: format!("Missing chunk: {}", chunk_type.as_str()),
         })?;
+    check_chunk_version(entry)?;
 
     std::io::Seek::seek(cursor, std::io::SeekFrom::Start(entry.offset)).map_err(|e| {
         ExportError::ExportFailed {
@@ -2079,9 +2255,7 @@ fn read_chunk_payload<T: serde::de::DeserializeOwned>(
         });
     }
 
-    rmp_serde::from_slice(&data).map_err(|e| ExportError::ExportFailed {
-        reason: format!("Failed to deserialize {} chunk: {}", chunk_type.as_str(), e),
-    })
+    Ok(data)
 }
 
 /// The write-site invariants, exercised on BOTH branches.

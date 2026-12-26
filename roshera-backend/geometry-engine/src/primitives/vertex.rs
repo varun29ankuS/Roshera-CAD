@@ -244,6 +244,33 @@ impl VertexStore {
         self.next_id.fetch_max(to, Ordering::AcqRel);
     }
 
+    /// Whether a new vertex placed on this one becomes it: whether it is in
+    /// the table [`Self::add_or_find_with_dedup`] looks in.
+    pub fn is_findable(&self, id: VertexId) -> bool {
+        self.get_position(id).is_some_and(|[x, y, z]| {
+            let key = SpatialHashKey::from_position(x, y, z, self.grid_size);
+            self.spatial_hash
+                .get(&key)
+                .is_some_and(|there| there.contains(&id))
+        })
+    }
+
+    /// Put `v` back under its own id, number for number, as a stored model
+    /// gives it. The ids passed over on the way are dead slots.
+    pub fn restore_stored(&mut self, v: &Vertex, findable: bool) {
+        self.raise_allocation_next_id(v.id);
+        let [x, y, z] = v.position;
+        let id = self.add_unchecked_with_tolerance(x, y, z, v.tolerance);
+        let at = id as usize;
+        self.u_params[at] = v.params[0];
+        self.v_params[at] = v.params[1];
+        self.flags[at] = v.flags;
+        if findable {
+            let key = SpatialHashKey::from_position(x, y, z, self.grid_size);
+            self.spatial_hash.entry(key).or_default().push(id);
+        }
+    }
+
     /// Create with capacity and tolerance for deduplication
     pub fn with_capacity_and_tolerance(capacity: usize, tolerance: f64) -> Self {
         Self {

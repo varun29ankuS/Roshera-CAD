@@ -15,6 +15,8 @@
 //! solids in splice (persistent-id) order, so the caller can register UUIDs / broadcast
 //! them.
 
+use super::merge_state;
+use crate::formats::Reading;
 use std::collections::HashMap;
 
 use geometry_engine::primitives::{
@@ -31,13 +33,39 @@ use geometry_engine::primitives::{
 
 /// Per-merge id translation tables (source id → target id).
 #[derive(Default)]
-struct Remap {
-    vertices: HashMap<VertexId, VertexId>,
+pub(super) struct Remap {
+    pub(super) vertices: HashMap<VertexId, VertexId>,
     surfaces: HashMap<SurfaceId, SurfaceId>,
-    edges: HashMap<EdgeId, EdgeId>,
+    pub(super) edges: HashMap<EdgeId, EdgeId>,
     loops: HashMap<LoopId, LoopId>,
-    faces: HashMap<FaceId, FaceId>,
+    pub(super) faces: HashMap<FaceId, FaceId>,
     shells: HashMap<ShellId, ShellId>,
+}
+
+impl Remap {
+    /// The entries for the faces, edges and vertices solid `sid` is made of.
+    fn of_solid(&self, src: &BRepModel, sid: SolidId) -> Remap {
+        let mut own = Remap::default();
+        let keep = |all: &HashMap<u32, u32>, own: &mut HashMap<u32, u32>, id: u32| {
+            if let Some(&new) = all.get(&id) {
+                own.insert(id, new);
+            }
+        };
+        for f in solid_faces(src, sid) {
+            keep(&self.faces, &mut own.faces, f);
+            let loops = src.faces.get(f).map(Face::all_loops).unwrap_or_default();
+            for l in loops.into_iter().filter_map(|l| src.loops.get(l)) {
+                for &e in &l.edges {
+                    keep(&self.edges, &mut own.edges, e);
+                    if let Some(edge) = src.edges.get(e) {
+                        keep(&self.vertices, &mut own.vertices, edge.start_vertex);
+                        keep(&self.vertices, &mut own.vertices, edge.end_vertex);
+                    }
+                }
+            }
+        }
+        own
+    }
 }
 
 /// Merge every solid of `src` into `dst`, returning the new (target)
@@ -53,6 +81,11 @@ struct Remap {
 /// index free for the solid AND every one of its faces — so no two live
 /// faces ever share a PID and every PID resolves to exactly its own face.
 pub fn merge_solids_into(dst: &mut BRepModel, src: &BRepModel) -> Vec<SolidId> {
+    merge_solids_by(dst, src, Reading::NOW)
+}
+
+/// [`merge_solids_into`], by the rules the import was first read by.
+pub fn merge_solids_by(dst: &mut BRepModel, src: &BRepModel, by: Reading) -> Vec<SolidId> {
     let mut remap = Remap::default();
     let mut out = Vec::new();
     let mut solid_ids: Vec<SolidId> = src.solids.iter().map(|(id, _)| id).collect();
@@ -69,7 +102,15 @@ pub fn merge_solids_into(dst: &mut BRepModel, src: &BRepModel) -> Vec<SolidId> {
     });
     for sid in solid_ids {
         if let Some(new_sid) = merge_one_solid(dst, src, sid, &mut remap, None) {
-            carry_identity(dst, src, sid, new_sid, &remap.faces);
+            let mut own = remap.of_solid(src, sid);
+            match by {
+                Reading::First => {
+                    own.edges.clear();
+                    own.vertices.clear();
+                }
+                Reading::Whole => merge_state::carry(dst, src, sid, new_sid, &own),
+            }
+            carry_identity(dst, src, sid, new_sid, &own);
             out.push(new_sid);
         }
     }
@@ -117,7 +158,7 @@ fn carry_identity(
     src: &BRepModel,
     src_sid: SolidId,
     dst_sid: SolidId,
-    face_map: &HashMap<FaceId, FaceId>,
+    remap: &Remap,
 ) {
     if let Some(prov) = src.solid_provenance(src_sid) {
         let created_by = prov.created_by.clone();
@@ -132,17 +173,37 @@ fn carry_identity(
     let solid_pid = src.solid_pid(src_sid);
     let faces: Vec<(FaceId, PersistentId)> = solid_faces(src, src_sid)
         .into_iter()
-        .filter_map(|f| Some((*face_map.get(&f)?, src.face_pid(f)?)))
+        .filter_map(|f| Some((*remap.faces.get(&f)?, src.face_pid(f)?)))
         .collect();
-    if solid_pid.is_none() && faces.is_empty() {
+    let mut edges: Vec<(EdgeId, PersistentId)> = remap
+        .edges
+        .iter()
+        .filter(|(_, new)| dst.edge_pid(**new).is_none())
+        .filter_map(|(&old, &new)| Some((new, src.edge_pid(old)?)))
+        .collect();
+    edges.sort_unstable_by_key(|(id, _)| *id);
+    let mut vertices: Vec<(VertexId, PersistentId)> = remap
+        .vertices
+        .iter()
+        .filter(|(_, new)| !dst.vertex_pids.contains_key(new))
+        .filter_map(|(&old, &new)| Some((new, src.vertex_pids.get(&old).copied()?)))
+        .collect();
+    vertices.sort_unstable_by_key(|(id, _)| *id);
+    if solid_pid.is_none() && faces.is_empty() && edges.is_empty() && vertices.is_empty() {
         return;
     }
-    let k = first_free_copy_index(dst, solid_pid, &faces);
+    let k = first_free_copy_index(dst, solid_pid, &faces, &edges, &vertices);
     if let Some(pid) = solid_pid {
         dst.set_solid_pid(dst_sid, copy_pid(pid, k));
     }
     for (face, pid) in faces {
         dst.set_face_pid(face, copy_pid(pid, k));
+    }
+    for (edge, pid) in edges {
+        dst.set_edge_pid(edge, copy_pid(pid, k));
+    }
+    for (vertex, pid) in vertices {
+        dst.set_vertex_pid(vertex, copy_pid(pid, k));
     }
 }
 
@@ -161,13 +222,15 @@ fn copy_pid(pid: PersistentId, k: u32) -> PersistentId {
     )
 }
 
-/// Smallest `k` for which the solid PID and every face PID are unused by a
-/// LIVE entity of `dst` (a stale inverse-map entry for a deleted face does
+/// Smallest `k` for which the solid PID and every face, edge and vertex PID
+/// are unused by a LIVE entity of `dst` (a stale inverse-map entry for a deleted face does
 /// not count as taken).
 fn first_free_copy_index(
     dst: &BRepModel,
     solid_pid: Option<PersistentId>,
     faces: &[(FaceId, PersistentId)],
+    edges: &[(EdgeId, PersistentId)],
+    vertices: &[(VertexId, PersistentId)],
 ) -> u32 {
     let face_taken = |p: PersistentId| {
         dst.face_by_pid(p)
@@ -177,10 +240,21 @@ fn first_free_copy_index(
         dst.solid_by_pid(p)
             .is_some_and(|s| dst.solids.get(s).is_some())
     };
+    let edge_taken = |p: PersistentId| {
+        dst.edge_by_pid(p)
+            .is_some_and(|e| dst.edges.get(e).is_some())
+    };
+    let vertex_taken = |p: PersistentId| {
+        dst.pid_to_vertex
+            .get(&p)
+            .is_some_and(|&v| dst.vertices.get(v).is_some())
+    };
     let mut k = 0u32;
     loop {
         let clash = solid_pid.is_some_and(|p| solid_taken(copy_pid(p, k)))
-            || faces.iter().any(|(_, p)| face_taken(copy_pid(*p, k)));
+            || faces.iter().any(|(_, p)| face_taken(copy_pid(*p, k)))
+            || edges.iter().any(|(_, p)| edge_taken(copy_pid(*p, k)))
+            || vertices.iter().any(|(_, p)| vertex_taken(copy_pid(*p, k)));
         if !clash || k == u32::MAX {
             return k;
         }

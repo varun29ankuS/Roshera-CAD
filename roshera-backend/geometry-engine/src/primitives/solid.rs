@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod stored;
+pub use stored::StoredBlends;
+
 /// Solid ID type
 pub type SolidId = u32;
 

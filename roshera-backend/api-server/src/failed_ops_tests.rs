@@ -850,6 +850,7 @@ fn direct_mutations(file: &str, source: &str) -> Vec<String> {
         "boolean_operation(",
         "build_loop_edges(",
         "merge_solids_into(",
+        "merge_solids_by(",
         "solids.remove(",
         "delete_solid(",
     ];

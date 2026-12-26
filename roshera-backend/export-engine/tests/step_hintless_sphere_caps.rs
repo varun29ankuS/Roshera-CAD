@@ -406,7 +406,8 @@ async fn misplaced(dent: bool, via_ros: bool) -> Vec<String> {
             .expect(".ros import")
             .snapshot
             .expect("GEOM snapshot")
-            .to_model();
+            .to_model(export_engine::formats::Reading::NOW)
+            .expect("whole");
         assert!(
             reloaded.cap_apex_hint.is_empty(),
             "a snapshot keeps no interior point"

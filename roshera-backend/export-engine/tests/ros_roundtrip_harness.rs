@@ -10,19 +10,9 @@
 //! The pre-existing `ros_format_tests.rs` only ever asserts vertex *counts*
 //! (`imported.vertices.len() == model.vertices.len()`). A format that drops
 //! every geometric coordinate, every curve parameter, every semantic sidecar
-//! would pass those tests so long as the entity *count* survived. Two prior
-//! audits established the real gaps:
-//!
-//!   1. The live export (`ExportEngine::export_ros` → `engine.rs`) writes an
-//!      EMPTY timeline + EMPTY provenance (`history: None, aipr: None`).
-//!   2. The GEOM snapshot (`BRepSnapshot`) drops every semantic sidecar:
-//!      persistent ids, labels, datums, GD&T, solid provenance, construction
-//!      geometry, sketch planes, materials, assemblies.
-//!   3. Edge `param_range`s are reconstructed as `ParameterRange::unit()`
-//!      (closed: the snapshot stores them, and where a circle starts).
-//!   4. Pcurves are dropped.
-//!   5. Surfaces/curves the analytic downcasts don't recognise are refit to
-//!      degree-1 polyline B-splines (lossy).
+//! would pass those tests so long as the entity *count* survived. Until the
+//! GEOM chunk's version 2 (`formats/ros_geometry`) it did drop most of that;
+//! `ros_whole_model.rs` now compares every field of every kind.
 //!
 //! This harness builds REAL artifacts — a box, a cylinder, a box−cylinder
 //! bore (boolean), and a NURBS loft — round-trips each through
@@ -111,7 +101,8 @@ async fn roundtrip_geometry(model: &BRepModel) -> BRepModel {
     imported
         .snapshot
         .expect("GEOM snapshot must be present (include_snapshot default = true)")
-        .to_model()
+        .to_model(export_engine::formats::Reading::NOW)
+        .expect("whole")
 }
 
 /// Sort a slice of `[f64;3]` lexicographically so two unordered vertex sets can
@@ -748,7 +739,8 @@ fn a_file_without_edge_ranges_still_reads() {
     );
     let rebuilt = serde_json::from_value::<BRepSnapshot>(old)
         .expect("an older file reads")
-        .to_model();
+        .to_model(export_engine::formats::Reading::NOW)
+        .unwrap();
     assert_eq!(rebuilt.edges.len(), model.edges.len());
     for (_, e) in rebuilt.edges.iter() {
         let whole = rebuilt
@@ -1071,13 +1063,10 @@ async fn ai_provenance_commands_survive() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// SEMANTIC SIDECARS (KNOWN GAPS — the snapshot drops every sidecar)
+// SEMANTIC SIDECARS
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-#[ignore = "GAP: BRepSnapshot has no field for `labels`; the LabelSidecar is \
-            dropped on export (ros_snapshot.rs BRepSnapshot struct). Slice: add \
-            a LABELS sub-chunk (or snapshot field) carrying LabelSidecar."]
 async fn labels_survive() {
     use geometry_engine::labels::{Fingerprint, Label, LabelAssertion, LabelKind, LabelTarget};
     use geometry_engine::primitives::persistent_id::PersistentId;
@@ -1119,9 +1108,6 @@ async fn labels_survive() {
 }
 
 #[tokio::test]
-#[ignore = "GAP: BRepSnapshot drops solid_provenance; export never serializes \
-            the SolidProvenance sidecar. Slice: carry provenance in GEOM (or a \
-            PROV-adjacent sub-chunk) keyed by solid."]
 async fn solid_provenance_survives() {
     use geometry_engine::primitives::provenance::{OperationKind, SolidProvenance};
 
@@ -1144,9 +1130,6 @@ async fn solid_provenance_survives() {
 }
 
 #[tokio::test]
-#[ignore = "GAP: BRepSnapshot drops the datum store; the seeded canonical datums \
-            and any user datums are not serialized. Slice: serialize DatumStore \
-            into GEOM (or a DATM sub-chunk)."]
 async fn datums_survive() {
     // A fresh model is seeded with the canonical seven datums. They must
     // survive a round trip (today the rebuilt model re-seeds its own, so a

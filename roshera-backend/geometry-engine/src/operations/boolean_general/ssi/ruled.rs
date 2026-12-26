@@ -69,7 +69,8 @@ const SIGNS: usize = 128;
 const ALPHA_MIN: f64 = 1e-6;
 
 /// A ruled surface's rulings: a cylinder's generators or a cone's rays.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Rulings {
     /// Through `origin + radius·(e1 cos θ + e2 sin θ)` along `axis`.
     Cylinder {
@@ -159,7 +160,8 @@ impl Rulings {
 
 /// A quadric `xᵀMx + k = 0` about `origin` (the linear part is zero for the
 /// three kinds here).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Quadric {
     origin: Point3,
     m: [[f64; 3]; 3],
@@ -251,7 +253,8 @@ impl Quadric {
 }
 
 /// A ruled surface's rulings against a quadric.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Ruling {
     rulings: Rulings,
     quadric: Quadric,
@@ -284,7 +287,8 @@ impl Ruling {
 }
 
 /// A cylinder's generators along a torus's axis.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GeneratorsTorus {
     origin: Point3,
     axis: Vector3,

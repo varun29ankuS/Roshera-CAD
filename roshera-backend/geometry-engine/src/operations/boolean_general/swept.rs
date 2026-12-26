@@ -64,7 +64,8 @@ pub const NEAR_TURN: f64 = 1e-3;
 pub const EXACT: f64 = 1e-3 * super::tol::LINEAR;
 
 /// How a branch's parameter maps to the family's angle.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Chart {
     /// A whole turn of the family, one sign: `θ = s`, `s` in `[0, 2π)`.
     Whole,
@@ -118,7 +119,8 @@ fn positive_root(q: Jet) -> Option<Jet> {
 }
 
 /// One branch of a swept family's intersection, evaluated exactly.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SweptBranch {
     family: Swept,
     chart: Chart,
@@ -253,6 +255,30 @@ impl SweptBranch {
     /// Whether the branch is the intersection itself to rounding.
     pub fn is_exact(&self) -> bool {
         self.bend <= EXACT
+    }
+
+    /// The branch as it was read from a file, once it is one: its points over
+    /// the whole of its range lie on both its surfaces, as near as a branch the
+    /// kernel built does. `None` where they do not, so that nothing in a file
+    /// is taken at its word.
+    pub fn read_back(self) -> Option<SweptBranch> {
+        const AT: u32 = 64;
+        let (lo, hi) = self.range;
+        let turn = 2.0 * PI;
+        let bent = (0.0..=super::tol::BAND).contains(&self.bend);
+        let within = match self.chart {
+            Chart::Arc { .. } => (-1e-9..=1.0 + 1e-9).contains(&lo) && hi <= 1.0 + 1e-9,
+            Chart::Whole | Chart::Loop { .. } => hi - lo <= turn * (1.0 + 1e-9),
+        };
+        if !(bent && within && lo < hi && self.sheet.abs() == 1.0) {
+            return None;
+        }
+        let near = super::tol::LINEAR + self.bend;
+        let on = (0..=AT).all(|i| {
+            let p = self.position(lo + (hi - lo) * f64::from(i) / f64::from(AT));
+            p.is_finite() && self.surfaces.iter().all(|s| s.distance(p).abs() <= near)
+        });
+        on.then_some(self)
     }
 
     /// The two surfaces the branch lies on.

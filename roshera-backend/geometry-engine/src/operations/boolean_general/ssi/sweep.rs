@@ -68,7 +68,8 @@ trait Family {
 }
 
 /// Every family whose chord is a closed form of its angle, owned.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Swept {
     GenCyl(GeneratorsCylinder),
     GenSph(GeneratorsSphere),
@@ -511,7 +512,8 @@ pub(super) fn radial_t<T: Num>(e1: Vector3, e2: Vector3, (s, c): (T, T)) -> V<T>
 
 /// A torus's meridian circles, `centre(θ) = origin + major·ρ(θ)`,
 /// `ρ(θ) = cos θ·e1 + sin θ·e2`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Meridians {
     frame: Frame,
     major: f64,
@@ -579,7 +581,8 @@ impl Meridians {
 
 /// A cylinder's generators against a cylinder whose axis is not parallel to
 /// them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GeneratorsCylinder {
     origin: Point3,
     axis: Vector3,
@@ -657,7 +660,8 @@ impl Family for GeneratorsCylinder {
 }
 
 /// A cylinder's generators against a sphere whose centre is off the axis.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GeneratorsSphere {
     origin: Point3,
     axis: Vector3,
@@ -716,7 +720,8 @@ impl Family for GeneratorsSphere {
 
 /// A torus's meridians against a plane neither square to the axis nor
 /// holding it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MeridiansPlane {
     m: Meridians,
     /// The normal's parts along `e1` and along the axis.
@@ -778,7 +783,8 @@ impl Family for MeridiansPlane {
 /// A torus's parallels, the circles about its axis at tube angle `v`, of
 /// radius `ρ = major + minor·cos v` at height `minor·sin v`, against a plane
 /// along the axis at offset `e`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ParallelsPlane {
     frame: Frame,
     major: f64,
@@ -840,7 +846,8 @@ impl Family for ParallelsPlane {
 }
 
 /// A torus's meridians against a sphere whose centre is off the axis.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MeridiansSphere {
     m: Meridians,
     /// The centre's distance from the axis (along `e1`) and height along it.

@@ -15,7 +15,6 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use export_engine::formats::ros::HistData;
-use export_engine::formats::timeline_chunk::BranchManifest;
 use geometry_engine::primitives::provenance::SoundnessReading;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use geometry_engine::tessellation::{tessellate_solid, TessellationParams};
@@ -296,40 +295,16 @@ pub async fn export_mesh(
         // sort by sequence number (DashMap iteration is unordered).
         let _ = state.timeline_recorder.settle().await;
         let timeline = state.timeline.read().await;
-        let branches: Vec<BranchManifest> = timeline
-            .get_all_branches()
-            .iter()
-            .map(BranchManifest::from_branch)
-            .collect();
-        let mut events = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for branch in &branches {
-            let branch_events =
-                timeline
-                    .get_branch_events(&branch.id, None, None)
-                    .map_err(|e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!(
-                                "ROS export: failed to read timeline events for branch {}: {e}",
-                                branch.id
-                            ),
-                        )
-                            .into_response()
-                    })?;
-            for event in branch_events {
-                // A branch's event window can include events inherited
-                // from its parent; dedup on event id so HIST carries
-                // each event exactly once.
-                if seen.insert(event.id.0) {
-                    events.push(event);
-                }
-            }
-        }
-        // Global sort preserves per-branch ascending order — readers
-        // group by `metadata.branch_id` (`HistChunk::events_by_branch`).
-        events.sort_by_key(|e| e.sequence_number);
-        Some(HistData::new(branches, events))
+        // Every event once, in order, with where each branch stands: a step
+        // that was undone is in the file as undone.
+        let history = HistData::of(&timeline).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ROS export: failed to read the timeline: {e}"),
+            )
+                .into_response()
+        })?;
+        Some(history)
     } else {
         None
     };
@@ -484,6 +459,7 @@ pub async fn export_mesh(
     // agent or human — can diagnose the exact failing surface/topology instead
     // of a blank status code. (Dogfood finding F2.)
     let mut ros_contents: Option<RosFileContents> = None;
+    let mut ros_file_size = 0;
     let filename = match request.format {
         ExportFormat::STL => state
             .export_engine
@@ -532,11 +508,13 @@ pub async fn export_mesh(
                 .await
                 .map_err(|e| {
                     tracing::error!("ROS export failed: {:?}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("ROS export failed: {e}"),
-                    )
-                        .into_response()
+                    // Something in the model the file cannot hold is the
+                    // model's matter, said in words; a disk is the server's.
+                    let status = match e {
+                        ExportError::ExportFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    };
+                    (status, format!("ROS export failed: {e}")).into_response()
                 })?;
             ros_contents = Some(RosFileContents {
                 hist_event_count: summary.hist_event_count,
@@ -550,6 +528,7 @@ pub async fn export_mesh(
                         .to_string()
                 }),
             });
+            ros_file_size = summary.file_size;
             filename
         }
         ExportFormat::STEP => state
@@ -584,11 +563,8 @@ pub async fn export_mesh(
             // Rough estimate: ~50 bytes per vertex + ~20 bytes per face
             (final_mesh.vertex_count() * 50 + final_mesh.triangle_count() * 20) as u64
         }
-        ExportFormat::ROS => {
-            // ROS format: header + metadata + geometry + optional encryption/AI tracking
-            // Base estimate: 1KB header + compressed B-Rep data
-            1024 + (final_mesh.vertex_count() * 100 + final_mesh.triangle_count() * 40) as u64
-        }
+        // The file itself says.
+        ExportFormat::ROS => ros_file_size,
         ExportFormat::STEP => {
             // STEP format: ASCII text with verbose entity definitions
             // Rough estimate: ~200 bytes per vertex + ~100 bytes per face + overhead

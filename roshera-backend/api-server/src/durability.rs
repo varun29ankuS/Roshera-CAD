@@ -28,6 +28,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use export_engine::formats::branch_standing::{merged_steps, BranchStanding};
+use export_engine::formats::timeline_chunk::BranchManifest;
 use serde::Serialize;
 use session_manager::{BranchRecord, DatabasePersistence, TimelineEventData};
 use timeline_engine::{
@@ -640,6 +642,102 @@ pub struct DurableHead {
     pub tail_end: u64,
 }
 
+/// The `durable_branches` row a branch read from a native file is written as,
+/// so that opening the document restores it as the file has it: its state, the
+/// steps its history holds, what a merge put into another branch, and how far
+/// it was undone. `None` for `main` where the file says nothing a new `main`
+/// does not have.
+///
+/// A file written before it said where its branches stand gives the row such
+/// files always gave: who made the branch and where it forked.
+pub(crate) fn imported_branch_row(
+    document_id: &str,
+    manifest: &BranchManifest,
+    events: &[TimelineEvent],
+    standing: &[BranchStanding],
+) -> Result<Option<BranchRecord>, DurabilityError> {
+    let to_value = |value: serde_json::Result<serde_json::Value>| {
+        value.map_err(|source| DurabilityError::Serialize {
+            record: "branch",
+            source,
+        })
+    };
+    let main = manifest.id == BranchId::main();
+    let mut data = serde_json::Map::new();
+    if let Some(at) = standing.iter().find(|s| s.branch == manifest.id) {
+        let own: HashSet<u64> = events
+            .iter()
+            .filter(|e| e.metadata.branch_id == manifest.id)
+            .map(|e| e.sequence_number)
+            .collect();
+        let inherited: Vec<u64> = at
+            .history
+            .iter()
+            .copied()
+            .filter(|s| !own.contains(s))
+            .collect();
+        // An empty list says a fork gave nothing; no list says to work it out.
+        if !main || !inherited.is_empty() {
+            data.insert(DATA_INHERITED.to_string(), serde_json::json!(inherited));
+        }
+        let dropped = at.dropped(events);
+        if !dropped.is_empty() {
+            data.insert(DATA_DISCARDED.to_string(), serde_json::json!(dropped));
+        }
+        if let (Some(undone), Some(end)) = (at.undone, at.history.last()) {
+            data.insert(
+                DATA_APPLIED_HEAD.to_string(),
+                serde_json::json!({
+                    APPLIED_HEAD_LAST: undone.last_applied,
+                    APPLIED_HEAD_TAIL_END: end,
+                }),
+            );
+        }
+        if !matches!(manifest.state, BranchState::Active) {
+            data.insert(
+                DATA_STATE.to_string(),
+                to_value(serde_json::to_value(&manifest.state))?,
+            );
+        }
+        if let Some(merged) = merged_steps(manifest, events, standing) {
+            data.insert(DATA_MERGED.to_string(), serde_json::json!(merged));
+        }
+    }
+    if main && data.is_empty() {
+        return Ok(None);
+    }
+    data.insert(
+        DATA_CREATED_BY.to_string(),
+        to_value(serde_json::to_value(&manifest.metadata.created_by))?,
+    );
+    Ok(Some(BranchRecord {
+        session_id: document_id.to_string(),
+        branch_id: manifest.id.to_string(),
+        parent_branch_id: manifest.parent.map(|p| p.to_string()),
+        fork_sequence: manifest.fork_point.event_index as i64,
+        name: manifest.name.clone(),
+        data: serde_json::Value::Object(data),
+    }))
+}
+
+/// The row a named design state is stored as.
+pub(crate) fn checkpoint_row(
+    document_id: &str,
+    checkpoint: &timeline_engine::Checkpoint,
+) -> Result<session_manager::CheckpointRecord, DurabilityError> {
+    let data = serde_json::to_value(checkpoint).map_err(|source| DurabilityError::Serialize {
+        record: "checkpoint",
+        source,
+    })?;
+    Ok(session_manager::CheckpointRecord {
+        session_id: document_id.to_string(),
+        checkpoint_id: checkpoint.id.to_string(),
+        branch_id: checkpoint.branch_id.to_string(),
+        created_at: checkpoint.timestamp.timestamp_millis(),
+        data,
+    })
+}
+
 async fn save_branch_record(
     state: &AppState,
     record: &BranchRecord,
@@ -830,28 +928,14 @@ pub async fn persist_checkpoint(
         return Ok(());
     }
     let document_id = write_document(state).await;
-    let data = match serde_json::to_value(checkpoint) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(
-                target: "durability",
-                checkpoint = %checkpoint.id,
-                error = %e,
-                "durability: checkpoint could not be serialized — it will NOT survive a restart"
-            );
-            return Err(DurabilityError::Serialize {
-                record: "checkpoint",
-                source: e,
-            });
-        }
-    };
-    let record = session_manager::CheckpointRecord {
-        session_id: document_id,
-        checkpoint_id: checkpoint.id.to_string(),
-        branch_id: checkpoint.branch_id.to_string(),
-        created_at: checkpoint.timestamp.timestamp_millis(),
-        data,
-    };
+    let record = checkpoint_row(&document_id, checkpoint).inspect_err(|e| {
+        tracing::error!(
+            target: "durability",
+            checkpoint = %checkpoint.id,
+            error = %e,
+            "durability: checkpoint could not be serialized — it will NOT survive a restart"
+        );
+    })?;
     state.database.save_checkpoint(&record).await.map_err(|e| {
         tracing::error!(
             target: "durability",

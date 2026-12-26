@@ -16,9 +16,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use timeline_engine::{
-    BranchId, BranchMetadata, BranchState, EventIndex, ForkPoint, TimelineEvent,
+    BranchId, BranchMetadata, BranchState, Checkpoint, EventIndex, ForkPoint, TimelineEvent,
 };
 
+use super::branch_standing::BranchStanding;
 use ros_format::{Result, RosFileError};
 
 /// Compact branch manifest — everything the on-disk format needs to
@@ -79,6 +80,14 @@ pub struct HistChunk {
     /// Flat event list. Per-branch grouping is derived from
     /// `event.metadata.branch_id`.
     pub events: Vec<TimelineEvent>,
+    /// Which steps each branch holds and how far it was undone. Empty in a
+    /// file written before this was; a reader that does not know it passes
+    /// over it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standing: Vec<BranchStanding>,
+    /// The named design states. Empty as above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 impl HistChunk {
@@ -96,6 +105,8 @@ impl HistChunk {
             written_at: Utc::now(),
             branches: Vec::new(),
             events: Vec::new(),
+            standing: Vec::new(),
+            checkpoints: Vec::new(),
         }
     }
 
@@ -106,6 +117,8 @@ impl HistChunk {
             written_at: Utc::now(),
             branches,
             events,
+            standing: Vec::new(),
+            checkpoints: Vec::new(),
         }
     }
 

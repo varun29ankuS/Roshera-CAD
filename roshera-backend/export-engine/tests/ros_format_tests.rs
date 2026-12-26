@@ -393,6 +393,8 @@ async fn test_ros_v31_snapshot_round_trip_via_payload() {
 
     let imported = import_ros(&path, None).await.expect("import");
     let snapshot = imported.snapshot.expect("snapshot present");
-    let rebuilt = snapshot.to_model();
+    let rebuilt = snapshot
+        .to_model(export_engine::formats::Reading::NOW)
+        .expect("whole");
     assert_eq!(rebuilt.vertices.len(), model.vertices.len());
 }

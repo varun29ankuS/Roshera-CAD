@@ -257,7 +257,9 @@ async fn there_and_back(solid: Turned, made: Made) {
                 .unwrap_or_else(|e| panic!("{name}: STEP read: {e:?}"))
                 .0
         }
-        _ => native.to_model(),
+        _ => native
+            .to_model(export_engine::formats::Reading::NOW)
+            .expect("whole"),
     };
 
     for form in ["STEP", "native"] {

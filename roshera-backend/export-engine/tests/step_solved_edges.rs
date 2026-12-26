@@ -121,7 +121,8 @@ async fn a_solved_edge_goes_out_within_the_files_uncertainty() {
             let bytes = serde_json::to_vec(&BRepSnapshot::from_model(&m).unwrap()).unwrap();
             let mut own = serde_json::from_slice::<BRepSnapshot>(&bytes)
                 .unwrap()
-                .to_model();
+                .to_model(export_engine::formats::Reading::NOW)
+                .unwrap();
             let kept = own
                 .curves
                 .iter()
@@ -141,7 +142,9 @@ async fn a_solved_edge_goes_out_within_the_files_uncertainty() {
                     stations[1][0] += 1e-6;
                 }
             }
-            let moved = moved.to_model();
+            let moved = moved
+                .to_model(export_engine::formats::Reading::NOW)
+                .unwrap();
             assert!(moved
                 .curves
                 .iter()
@@ -180,7 +183,8 @@ async fn a_solved_edge_goes_out_within_the_files_uncertainty() {
             let halves = [BooleanOp::Difference, BooleanOp::Intersection].map(|cut| {
                 let mut own = serde_json::from_slice::<BRepSnapshot>(&bytes)
                     .unwrap()
-                    .to_model();
+                    .to_model(export_engine::formats::Reading::NOW)
+                    .unwrap();
                 let saw = solid(
                     TopologyBuilder::new(&mut own)
                         .create_cylinder_3d(Point3::new(27.0, 0.4, -20.0), Vector3::Z, 20.3, 40.0)

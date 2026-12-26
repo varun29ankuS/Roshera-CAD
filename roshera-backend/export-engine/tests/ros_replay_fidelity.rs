@@ -438,7 +438,8 @@ async fn geom_snapshot_of_same_document_roundtrips() {
     let mut rebuilt = imported
         .snapshot
         .expect("GEOM snapshot must be present when include_snapshot is on")
-        .to_model();
+        .to_model(export_engine::formats::Reading::NOW)
+        .expect("whole");
 
     assert_fidelity("GEOM snapshot", &mut model, result_solid, &mut rebuilt);
 }

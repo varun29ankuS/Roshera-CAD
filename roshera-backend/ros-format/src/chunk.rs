@@ -531,6 +531,20 @@ impl ChunkTable {
             })?;
         }
 
+        // One chunk of each kind: of two, a reader would take one and say
+        // nothing of the other.
+        let mut kinds = std::collections::HashSet::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            if !kinds.insert(entry.chunk_type) {
+                return Err(FormatError::InvalidChunk {
+                    chunk_type: ChunkType::from_fourcc(entry.chunk_type).to_string(),
+                    offset: entry.offset,
+                    reason: "A second chunk of the same kind".to_string(),
+                }
+                .into());
+            }
+        }
+
         // Check for offset overlaps
         let mut sorted_entries = self.entries.clone();
         sorted_entries.sort_by_key(|e| e.offset);
@@ -539,7 +553,14 @@ impl ChunkTable {
             let prev = &sorted_entries[i - 1];
             let curr = &sorted_entries[i];
 
-            let prev_end = prev.offset + prev.size_on_disk();
+            let prev_end = prev
+                .offset
+                .checked_add(prev.size_on_disk())
+                .ok_or_else(|| FormatError::InvalidChunk {
+                    chunk_type: ChunkType::from_fourcc(prev.chunk_type).to_string(),
+                    offset: prev.offset,
+                    reason: "Ends past the largest offset there is".to_string(),
+                })?;
             if prev_end > curr.offset {
                 return Err(FormatError::InvalidChunk {
                     chunk_type: ChunkType::from_fourcc(curr.chunk_type).to_string(),

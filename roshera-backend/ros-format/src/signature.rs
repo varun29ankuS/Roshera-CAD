@@ -9,7 +9,7 @@
 
 use crate::util::{current_time_ms, sha256, to_hex};
 use crate::{Result, SignatureError};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 /// Supported signature algorithms.
@@ -158,7 +158,9 @@ impl SignatureVerifier {
 
         // Verify against hash
         let data_hash = sha256(file_data);
-        Ok(verifying_key.verify(&data_hash, &signature).is_ok())
+        // Strictly: a key of low order, under which one signature passes for
+        // any file, is refused.
+        Ok(verifying_key.verify_strict(&data_hash, &signature).is_ok())
     }
 
     /// Verify the single Ed25519 signature carried by a SIGN chunk.

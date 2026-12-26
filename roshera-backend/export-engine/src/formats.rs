@@ -1,14 +1,52 @@
 //! File format modules
 
+pub mod branch_standing;
 pub mod obj;
 pub mod ros;
+pub mod ros_geometry;
 pub mod ros_provenance;
 pub mod ros_snapshot;
 pub mod step;
 pub mod stl;
 pub mod timeline_chunk;
+mod whole_file;
 
 use shared_types::{ExportError, Mesh};
+
+/// The rules a file is read and spliced by. A document's history imports its
+/// files again each time it is rebuilt, and the steps after an import name
+/// what it made; so an import is always read by the rules it was first read
+/// by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// Before 2026-12-26: a `.ros` file of version 1 without the further
+    /// bodies of a solid and without what could not be built; a splice
+    /// without tolerances, attributes and the lasting ids of edges and
+    /// vertices.
+    First,
+    /// Everything the file holds, or a refusal.
+    Whole,
+}
+
+impl Reading {
+    /// The rules an import made now is read by.
+    pub const NOW: Self = Self::Whole;
+
+    /// The number a document's history keeps them under.
+    pub fn number(self) -> u32 {
+        match self {
+            Self::First => 0,
+            Self::Whole => 1,
+        }
+    }
+
+    /// The rules kept under `number`, where this program knows them.
+    pub fn numbered(number: u32) -> Option<Self> {
+        [Self::First, Self::Whole]
+            .into_iter()
+            .find(|r| r.number() == number)
+    }
+}
 
 /// Hard cap on vertex count for STL/OBJ export.
 ///

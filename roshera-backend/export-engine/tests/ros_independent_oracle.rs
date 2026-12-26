@@ -1692,7 +1692,9 @@ async fn independent_oracle_verifies_a_real_signed_ros_file() {
         );
         assert_eq!(e.compression, 0, "{}: compression algorithm none", e.name());
         assert!(!e.encrypted, "{}: unencrypted export", e.name());
-        assert_eq!(e.version, 1, "{}: chunk entry version", e.name());
+        // The geometry chunk is in its second version; the others in their first.
+        let version = if e.name() == "GEOM" { 2 } else { 1 };
+        assert_eq!(e.version, version, "{}: chunk entry version", e.name());
         assert!(
             e.reserved.iter().all(|&b| b == 0) && e.reserved_comp.iter().all(|&b| b == 0),
             "{}: reserved bytes must be zero",

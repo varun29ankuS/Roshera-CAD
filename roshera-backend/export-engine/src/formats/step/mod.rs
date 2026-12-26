@@ -39,12 +39,13 @@ pub mod diagnostics;
 pub mod dispatch;
 pub mod handlers;
 pub mod merge;
+mod merge_state;
 pub mod parser;
 pub mod pcurve;
 pub mod registry;
 pub mod writer;
 
-pub use merge::merge_solids_into;
+pub use merge::{merge_solids_by, merge_solids_into};
 
 // Re-export the writer's full public surface so existing callers
 // (`crate::engine::ExportEngine`, `roshera-backend/api-server`)

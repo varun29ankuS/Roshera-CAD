@@ -15,6 +15,8 @@
 //! **Derivatives.** `x_s = T/(T·D)`, and differentiating `f(x(s)) = 0` twice,
 //! `∇f·x_ss = −x_s·∇²f·x_s`, the same for `g`, `x_ss·D = 0`.
 
+mod kept;
+
 use std::sync::Arc;
 
 use super::carrier::Carrier;
@@ -29,6 +31,8 @@ use crate::primitives::curve::{
     Continuity, Curve, CurveIntersection, CurvePoint, NurbsCurve, ParameterRange,
 };
 use crate::primitives::surface::{Plane, Surface};
+
+pub use kept::KeptBranch;
 
 /// The stations of a branch, proved to be joined by it.
 #[derive(Clone, Debug)]

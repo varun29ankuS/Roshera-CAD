@@ -26,7 +26,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::response::Json;
 use serde::{Deserialize, Serialize};
-use session_manager::{BranchRecord, DatabasePersistence, DocumentRecord};
+use session_manager::{DatabasePersistence, DocumentRecord};
 use timeline_engine::{Author, BranchId, Timeline, TimelineConfig};
 use uuid::Uuid;
 
@@ -333,6 +333,12 @@ pub async fn import_ros_document(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ros = crate::read_ros_import_request(&state, &payload).await?;
+    if let Some(why) = &ros.incomplete {
+        return Err(ApiError::new(
+            ErrorCode::InvalidParameter,
+            format!(".ros import refused: {why}"),
+        ));
+    }
 
     // Pre-flight the HIST payload BEFORE anything is registered, so a
     // corrupt file leaves no half-imported document behind.
@@ -401,22 +407,34 @@ pub async fn import_ros_document(
     // timeline is born with it (`rehydrate_branch` skips it by design).
     let persist_result: Result<(), ApiError> = async {
         for manifest in &ros.branches {
-            if manifest.id == BranchId::main() {
+            let row = durability::imported_branch_row(&record.id, manifest, &events, &ros.standing)
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!("failed to serialize imported branch: {e}"),
+                    )
+                })?;
+            let Some(branch_record) = row else {
                 continue;
-            }
-            let branch_record = BranchRecord {
-                session_id: record.id.clone(),
-                branch_id: manifest.id.to_string(),
-                parent_branch_id: manifest.parent.map(|p| p.to_string()),
-                fork_sequence: manifest.fork_point.event_index as i64,
-                name: manifest.name.clone(),
-                data: serde_json::json!({ "created_by": manifest.metadata.created_by }),
             };
             state
                 .database
                 .save_branch(&branch_record)
                 .await
                 .map_err(|e| internal_db_error("persist imported branch", e))?;
+        }
+        for checkpoint in &ros.checkpoints {
+            let row = durability::checkpoint_row(&record.id, checkpoint).map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to serialize imported checkpoint: {e}"),
+                )
+            })?;
+            state
+                .database
+                .save_checkpoint(&row)
+                .await
+                .map_err(|e| internal_db_error("persist imported checkpoint", e))?;
         }
         for event in &events {
             let data = durability::to_event_data(event, &record.id).map_err(|e| {

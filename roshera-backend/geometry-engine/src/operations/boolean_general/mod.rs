@@ -96,7 +96,7 @@ pub use domain::{OnBoundary, Where};
 pub use error::{CsiError, DomainError, GeneralBooleanError, GeneralSsiError};
 pub use many::{difference_all, union_all};
 pub use pool::VertexPool;
-pub use solved::{SolvedBranch, StoredBranch};
+pub use solved::{KeptBranch, SolvedBranch, StoredBranch};
 pub use ssi::{
     intersect, intersect_surfaces, BranchCurve, IntersectionBranch, SurfaceIntersection,
 };

@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::FRAC_PI_2;
 use thiserror::Error;
 
+mod stored;
+pub use stored::{StoredDatumGraph, StoredDatums};
+
 /// Errors raised by `DatumStore` mutation methods.
 ///
 /// `Create*` paths can return `EmptyName`. Mutation paths

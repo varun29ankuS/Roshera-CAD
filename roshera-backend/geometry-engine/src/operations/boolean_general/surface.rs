@@ -17,7 +17,8 @@ use crate::math::{Point3, Vector3};
 use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 
 /// A right-handed orthonormal frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Frame {
     /// The frame's origin.
     pub origin: Point3,
@@ -64,7 +65,8 @@ impl Frame {
 
 /// A plane, cylinder, cone, sphere or torus, or a turned conic or spindle,
 /// unbounded.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AnalyticSurface {
     /// The plane through `frame.origin` square to `frame.z`.
     Plane {

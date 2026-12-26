@@ -23,6 +23,7 @@
 use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
+use export_engine::formats::Reading;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use timeline_engine::import_replay::{
@@ -73,6 +74,7 @@ pub(crate) fn import_bytes(
     format: ImportFormat,
     bytes: &[u8],
     source_label: &str,
+    by: Reading,
 ) -> Result<BRepModel, String> {
     match format {
         ImportFormat::Step => {
@@ -82,7 +84,7 @@ pub(crate) fn import_bytes(
                 .map_err(|e| format!("{e:?}"))
         }
         ImportFormat::Ros => export_engine::formats::ros::import_ros_bytes(bytes.to_vec(), None)
-            .and_then(|ros| ros.into_model())
+            .and_then(|ros| ros.into_model_by(by))
             .map_err(|e| e.to_string()),
     }
 }
@@ -144,6 +146,7 @@ pub(crate) async fn store(
             source_label: source_label.to_string(),
             name: name.map(str::to_string),
             solid_pids: Vec::new(),
+            reading: Reading::NOW.number(),
         },
     })
 }
@@ -291,7 +294,13 @@ impl ImportReplayer for StoredImportReplayer {
         if actual != record.sha256 {
             return Err(ImportReplayError::BlobCorrupt { actual });
         }
-        let imported = import_bytes(format, &bytes, &record.source_label)
+        let by = Reading::numbered(record.reading).ok_or_else(|| {
+            ImportReplayError::ImportFailed(format!(
+                "it was read by rules {} of a later program",
+                record.reading
+            ))
+        })?;
+        let imported = import_bytes(format, &bytes, &record.source_label, by)
             .map_err(ImportReplayError::ImportFailed)?;
         if imported.solids.len() != recorded_parts {
             return Err(ImportReplayError::PartCountChanged {
@@ -299,8 +308,50 @@ impl ImportReplayer for StoredImportReplayer {
                 recorded: recorded_parts,
             });
         }
-        Ok(export_engine::formats::step::merge_solids_into(
-            model, &imported,
+        Ok(export_engine::formats::step::merge_solids_by(
+            model, &imported, by,
         ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A document that imported a file before imports it again by the rules
+    /// of that time -- the same ids for the steps after it -- and one that
+    /// imports it now gets all of it.
+    #[test]
+    fn an_import_is_replayed_by_the_rules_it_was_read_by() {
+        let bytes =
+            include_bytes!("../../export-engine/tests/fixtures/ros_v1/two_bodies.ros").to_vec();
+        let sha256 = digest(&bytes);
+        let params = serde_json::json!({
+            "format": "ros",
+            "sha256": sha256,
+            "byte_len": bytes.len(),
+            "source_label": "two_bodies.ros",
+        });
+        BLOBS.insert(sha256.clone(), Arc::new(bytes));
+        let replayed = |reading: Option<u32>| {
+            let mut params = params.clone();
+            if let Some(n) = reading {
+                params["reading"] = n.into();
+            }
+            let record = ImportRecord::from_params(&params).unwrap();
+            let mut model = BRepModel::new();
+            StoredImportReplayer
+                .replay_import(&mut model, &record, 1)
+                .map(|_| model.shells.len())
+        };
+        // Recorded before there was a number.
+        assert_eq!(replayed(None), Ok(1), "the first body alone, as then");
+        assert_eq!(replayed(Some(Reading::NOW.number())), Ok(2), "both");
+        assert!(matches!(
+            replayed(Some(99)),
+            Err(ImportReplayError::ImportFailed(_))
+        ));
+        BLOBS.remove(&sha256);
     }
 }

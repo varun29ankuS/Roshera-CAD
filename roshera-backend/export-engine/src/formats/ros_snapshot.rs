@@ -3,6 +3,7 @@
 //! Since BRepModel uses DashMap for concurrent access, we need a
 //! serializable representation for export/import
 
+use super::Reading;
 use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::boolean_general::{SolvedBranch, StoredBranch};
 use geometry_engine::primitives::{
@@ -485,12 +486,13 @@ impl BRepSnapshot {
     /// the topology in dependency order
     /// (vertices → curves → surfaces → edges → loops → faces → shells →
     /// solids), translating each reference through the maps. References
-    /// that fail to resolve (a malformed or partial snapshot) cause that
-    /// entity to be skipped rather than panicking — import is best-effort
-    /// and the [`Default`]-derived empty grids degrade gracefully.
-    pub fn to_model(&self) -> BRepModel {
+    /// that fail to resolve are an operation's leavings, which belong to no
+    /// solid, and are left out; a solid any part of which cannot be built is
+    /// refused, never built without it -- unless it is read by the
+    /// [`Reading::First`] rules, which left out both that and further bodies.
+    pub fn to_model(&self, by: Reading) -> Result<BRepModel, ExportError> {
         use geometry_engine::primitives::r#loop::LoopType;
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
 
         let mut model = BRepModel::new();
 
@@ -546,6 +548,11 @@ impl BRepSnapshot {
                 Some(c) => c,
                 None => continue,
             };
+            // No edge runs from its last parameter back to its first, and one
+            // that is not there is missed by the solid it belongs to.
+            if e.range.is_some_and(|[a, b]| !(a <= b)) {
+                continue;
+            }
             let orientation = if e.orientation {
                 EdgeOrientation::Forward
             } else {
@@ -564,6 +571,10 @@ impl BRepSnapshot {
             emap.insert(*uuid, id);
         }
 
+        // What was built without a part of it: harmless while no solid is
+        // made of it.
+        let mut partial: HashSet<(&str, Uuid)> = HashSet::new();
+
         // ── Loops ── (depend on edges)
         let mut lmap: HashMap<Uuid, u32> = HashMap::new();
         for (uuid, l) in &self.loops {
@@ -578,6 +589,9 @@ impl BRepSnapshot {
                     let fwd = l.orientations.get(i).copied().unwrap_or(true);
                     lp.add_edge(eid, fwd);
                 }
+            }
+            if lp.edges.len() != l.edges.len() || l.orientations.len() != l.edges.len() {
+                partial.insert(("loop", *uuid));
             }
             let id = model.loops.add(lp);
             lmap.insert(*uuid, id);
@@ -605,6 +619,10 @@ impl BRepSnapshot {
                     face.add_inner_loop(lid);
                 }
             }
+            let mut loops = f.outer_loop.iter().chain(&f.inner_loops);
+            if loops.any(|l| !lmap.contains_key(l) || partial.contains(&("loop", *l))) {
+                partial.insert(("face", *uuid));
+            }
             let id = model.faces.add(face);
             if let Some([x, y, z]) = f.interior {
                 model.cap_apex_hint.insert(id, Point3::new(x, y, z));
@@ -626,25 +644,58 @@ impl BRepSnapshot {
                     shell.add_face(fid);
                 }
             }
+            let mut faces = sh.faces.iter();
+            if faces.any(|f| !fmap.contains_key(f) || partial.contains(&("face", *f))) {
+                partial.insert(("shell", *uuid));
+            }
             let id = model.shells.add(shell);
             shmap.insert(*uuid, id);
         }
 
         // ── Solids ── (depend on shells; shells[0] is the outer shell)
-        for (_uuid, sd) in &self.solids {
-            let mut shell_ids = sd.shells.iter().filter_map(|u| shmap.get(u).copied());
-            let Some(outer) = shell_ids.next() else {
+        for (at, (_uuid, sd)) in self.solids.iter().enumerate() {
+            if by == Reading::First {
+                let mut found = sd.shells.iter().filter_map(|u| shmap.get(u).copied());
+                if let Some(outer) = found.next() {
+                    let mut solid = Solid::new(0, outer);
+                    found.for_each(|inner| solid.add_inner_shell(inner));
+                    solid.name = sd.feature_type.clone();
+                    model.solids.add(solid);
+                }
                 continue;
+            }
+            let whole = |shells: &[Uuid]| {
+                shells
+                    .iter()
+                    .map(|u| {
+                        shmap
+                            .get(u)
+                            .copied()
+                            .filter(|_| !partial.contains(&("shell", *u)))
+                    })
+                    .collect::<Option<Vec<u32>>>()
+            };
+            let built = whole(&sd.shells).zip(whole(&sd.peer_shells));
+            let Some((&[outer, ref hollows @ ..], peers)) =
+                built.as_ref().map(|(s, p)| (s.as_slice(), p))
+            else {
+                return Err(ExportError::ExportFailed {
+                    reason: format!(
+                        "solid {at} of the file cannot be built whole: a shell, face, edge, \
+                         curve or surface it is made of is missing or is not one"
+                    ),
+                });
             };
             let mut solid = Solid::new(0, outer);
-            for inner in shell_ids {
+            for &inner in hollows {
                 solid.add_inner_shell(inner);
             }
+            solid.peer_shells = peers.clone();
             solid.name = sd.feature_type.clone();
             model.solids.add(solid);
         }
 
-        model
+        Ok(model)
     }
 }
 
@@ -908,6 +959,7 @@ pub(crate) fn build_curve_from_data(c: &CurveData) -> Option<Box<dyn Curve>> {
             let y = vc(*normal).cross(&x);
             geometry_engine::primitives::curve::Ellipse::new(pt(*center), x, y, *major, *minor)
                 .ok()
+                .filter(|_| range.is_none_or(|[a, b]| a <= b))
                 .map(|mut e| {
                     if let Some([start, end]) = *range {
                         e.range = ParameterRange { start, end };
@@ -1728,6 +1780,20 @@ mod surface_of_revolution_export_tests {
         assert_eq!(face.interior, None);
     }
 
+    /// The kernel holds a parameter between the ends of its range, which stops
+    /// the program where the last comes first.
+    #[test]
+    fn an_ellipse_whose_range_runs_back_is_none() {
+        let read = |range: &str| {
+            let e = format!(
+                r#"{{"Ellipse":{{"center":[0,0,1],"normal":[0,0,1],"major_dir":[1,0,0],"major":2,"minor":1,"range":{range}}}}}"#
+            );
+            build_curve_from_data(&serde_json::from_str(&e).unwrap())
+        };
+        assert!(read("[0.5,2.5]").is_some());
+        assert!(read("[2.5,0.5]").is_none());
+    }
+
     /// An arc that runs against its normal, one measured from a direction of
     /// its own (as any moved arc is), and a circle that starts elsewhere than
     /// the kernel would start it come back point for point.
@@ -1964,7 +2030,9 @@ mod fallback_refusal_tests {
             "sanity: first export should be tagged Approximated"
         );
 
-        let model2 = snapshot1.to_model();
+        let model2 = snapshot1
+            .to_model(crate::formats::Reading::NOW)
+            .expect("the model the snapshot holds");
         let snapshot2 = BRepSnapshot::from_model(&model2).expect("second export succeeds");
 
         match &snapshot2.surfaces[0].1 {

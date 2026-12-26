@@ -115,6 +115,8 @@ mod recorded_step_tests;
 mod refusal_token_tests;
 mod request_values;
 #[cfg(test)]
+mod ros_document_tests;
+#[cfg(test)]
 mod router_integration_tests;
 #[cfg(test)]
 mod rules_audit_tests;
