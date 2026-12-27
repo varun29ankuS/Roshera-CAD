@@ -84,7 +84,7 @@ fn hlr_visible_plus_hidden_covers_the_wireframe() {
         "iso box has hidden edges (the far corner)"
     );
     // The iso view direction is now the standard-engineering-iso camera shared
-    // with the shaded raster: w = dir = (−1,−1,−1)/√3, camera on the (1,1,1)
+    // with the shaded raster: w = dir = (−1,1,−1)/√3, camera on the (1,−1,1)
     // octant (drawing-iso-mismatch fix — the arm previously hand-rolled
     // w=(1,1,−1)/√3, an OPPOSITE octant that disagreed with the shaded raster).
     // So the +X face is now NEAR (visible) and the −X face is FAR (hidden) —
@@ -97,7 +97,7 @@ fn hlr_visible_plus_hidden_covers_the_wireframe() {
             Point3::new(12.0, 6.0, 6.0)
         )
         .expect("planes are solved"),
-        "the near (+X) face is visible in the standard iso (camera at (1,1,1))"
+        "the near (+X) face is visible in the standard iso (camera at (1,-1,1))"
     );
     assert!(
         is_point_hidden(
@@ -107,7 +107,7 @@ fn hlr_visible_plus_hidden_covers_the_wireframe() {
             Point3::new(-12.0, -6.0, -6.0)
         )
         .expect("planes are solved"),
-        "the far (−X) face is hidden in the standard iso (camera at (1,1,1))"
+        "the far (−X) face is hidden in the standard iso (camera at (1,-1,1))"
     );
 }
 
@@ -317,8 +317,8 @@ fn edges_seen_along_their_own_face_plane_are_visible() {
     )
     .expect("bore");
 
-    // Front: camera on +Y, so the near half of each rim has y > 0.
-    let near = |r: f64, x: f64, z: f64| Point3::new(x, (r * r - x * x).sqrt(), z);
+    // Front: camera on -Y, so the near half of each rim has y < 0.
+    let near = |r: f64, x: f64, z: f64| Point3::new(x, -(r * r - x * x).sqrt(), z);
     for (what, p) in [
         ("flange top rim, left of the hub", near(40.0, -31.0, 12.0)),
         ("flange top rim, right of the hub", near(40.0, 33.0, 12.0)),
@@ -332,7 +332,7 @@ fn edges_seen_along_their_own_face_plane_are_visible() {
         );
     }
     // And the far half of the flange rim is behind the part.
-    let far = Point3::new(-31.0, -(40.0f64 * 40.0 - 31.0 * 31.0).sqrt(), 12.0);
+    let far = Point3::new(-31.0, (40.0f64 * 40.0 - 31.0 * 31.0).sqrt(), 12.0);
     assert!(is_point_hidden(&m, part, ProjectionType::Front, far).expect("decided"));
 
     // What the sheet draws: a visible line along the flange top (view y = 12)

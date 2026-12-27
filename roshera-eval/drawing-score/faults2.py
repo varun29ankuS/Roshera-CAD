@@ -29,6 +29,56 @@ def ring(path):
     cq.exporters.export(b, path)
 
 
+def sided(path):
+    """100 x 60 x 10 plate, one O6 blind 5 deep from the top at (30, 20), one O8 through at (75, 42)."""
+    import cadquery as cq
+    b = cq.Workplane("XY").box(100, 60, 10, centered=False)
+    b = b.cut(cq.Workplane("XY", origin=(30, 20, 5)).circle(3).extrude(20))
+    b = b.cut(cq.Workplane("XY", origin=(75, 42, -1)).circle(4).extrude(20))
+    cq.exporters.export(b, path)
+
+
+def channel(path):
+    """60 x 60 x 40 channel, walls and floor 5 thick, one O8 drill through both walls at x 25, z 28."""
+    import cadquery as cq
+    b = cq.Workplane("XY").box(60, 60, 40, centered=False)
+    b = b.cut(cq.Workplane("XY", origin=(-1, 5, 5)).box(62, 50, 40, centered=False))
+    b = b.cut(cq.Workplane("XZ", origin=(25, 61, 28)).circle(4).extrude(62))
+    cq.exporters.export(b, path)
+
+
+def channel_sheet(count):
+    p = Pen()
+    fx, fy = 80, 215
+    p.view("Front", fx, fy, [[(0, 0), (60, 0), (60, 40), (0, 40), (0, 0)]], [(25, 28, 4)])
+    p.leader(fx + 27.83, fy - 30.83, 205, 120, count + "Ø8 THRU")
+    p.horiz(fx, fx + 25, fy - 28, 240, "25"), p.horiz(fx, fx + 60, fy, 250, "60")
+    p.vert(fy - 28, fy, fx + 25, 60, "28"), p.vert(fy - 40, fy, fx, 50, "40")
+    return p.done()
+
+
+def bushed(path):
+    """60 x 40 x 20 block with one O10 through at (25, 18), chamfered 1 x 45 deg at BOTH ends."""
+    import cadquery as cq
+    b = cq.Workplane("XY").box(60, 40, 20, centered=False)
+    b = b.cut(cq.Workplane("XY", origin=(25, 18, -1)).circle(5).extrude(30))
+    for z, r0, r1 in ((0, 6, 5), (19, 5, 6)):
+        b = b.cut(cq.Workplane("XY", origin=(25, 18, z)).circle(r0).workplane(offset=1).circle(r1).loft(ruled=True))
+    cq.exporters.export(b, path)
+
+
+def bushed_sheet(count):
+    p = Pen()
+    tx, ty, fx, fy = 80, 130, 80, 215
+    p.view("Top", tx, ty, [[(0, 0), (60, 0), (60, 40), (0, 40), (0, 0)]], [(25, 18, 5), (25, 18, 6)])
+    p.view("Front", fx, fy, [[(0, 0), (60, 0), (60, 20), (0, 20), (0, 0)]])
+    p.leader(tx + 25 + 3.54, ty - 18 - 3.54, 205, 60, "Ø10 THRU")
+    p.leader(fx + 30.5, fy - 19.5, 205, 175, count + "1 × 45°")
+    p.horiz(tx, tx + 25, ty - 18, 145, "25"), p.vert(ty - 18, ty, tx + 25, 60, "18"), p.vert(ty - 40, ty, tx, 45, "40")
+    p.horiz(fx, fx + 60, fy, 230, "60"), p.vert(fy - 20, fy, fx, 60, "20")
+    return p.done()
+
+
 class Pen:
     def __init__(self):
         self.o = ['<rect class="frame" x="20" y="10" width="390" height="277" />']
@@ -38,7 +88,7 @@ class Pen:
         for ln in lines:
             self.o.append('<polyline points="%s" />' % " ".join("%g,%g" % p for p in ln))
         for c in circles:
-            self.o.append('<circle cx="%g" cy="%g" r="%g" />' % c)
+            self.o.append('<circle %scx="%g" cy="%g" r="%g" />' % ('class="hidden" ' if len(c) > 3 else "", *c[:3]))
         for m in marks:
             self.o.append('<line class="centerline" x1="%g" y1="%g" x2="%g" y2="%g" />' % m)
         self.o.append("</g>")
@@ -93,7 +143,8 @@ def bracket_sheet(fault=None):
     p.text(X(-16), Y(25) + 2, "A", "cutting-plane-label"), p.text(X(116), Y(25) + 2, "A", "cutting-plane-label")
     p.vert(170, 174, 250 + 44, 240, {"wrong section depth": "4.3"}.get(fault, "4"))
     if fault != "chamfer left out":
-        p.leader(X(97.5), Y(57.5), 205, 40, "4× ∠ 45°" if fault == "chamfer without a size" else "4× 5 × 45°")
+        p.leader(X(97.5), Y(57.5), 205, 40, "4× ∠ 45°" if fault == "chamfer without a size" else
+                 "6× 5 × 45°" if fault == "too many chamfers" else "4× 5 × 45°")
     p.leader(X(50 + 2.12), Y(25 + 2.12), 205, 60, "Ø6 THRU")
     p.leader(X(50 + 4.24), Y(25 + 4.24), 205, 50, "Ø12")
     p.vert(Y(60), Y(0), X(0), 38, "60"), p.vert(Y(25), Y(0), X(50), 50, "25")
@@ -127,6 +178,22 @@ def ring_sheet(fault=None):
     return p.done()
 
 
-OWNER = {"chamfer left out": "G4", "chamfer without a size": "G4", "wrong table position": "G2",
+def sided_sheet(fault=None):
+    """Every value is true on the faulty sheets too: only the side the top view shows is wrong."""
+    p = Pen()
+    m = (lambda x: 100 - x) if fault == "mirrored view" else (lambda x: x)
+    tx, ty, fx, fy = 80, 130, 80, 215
+    X, Y = (lambda v: tx + m(v)), (lambda v: ty - v)
+    blind = (m(30), 20, 3) + ((True,) if fault == "drawn from behind" else ())
+    p.view("Top", tx, ty, [[(0, 0), (100, 0), (100, 60), (0, 60), (0, 0)]], [blind, (m(75), 42, 4)])
+    p.view("Front", fx, fy, [[(0, 0), (100, 0), (100, 10), (0, 10), (0, 0)]])
+    p.leader(X(30) + 2.12, Y(22.12), 205, 60, "Ø6 ↧ 5"), p.leader(X(75) + 2.83, Y(44.83), 205, 45, "Ø8 THRU")
+    p.horiz(*sorted((X(0), X(30))), Y(20), 145, "30"), p.horiz(*sorted((X(0), X(75))), Y(42), 155, "75")
+    p.vert(Y(20), Y(0), X(30), 60, "20"), p.vert(Y(42), Y(0), X(75), 50, "42"), p.vert(Y(60), Y(0), tx, 38, "60")
+    p.horiz(fx, fx + 100, fy, 230, "100"), p.vert(fy - 10, fy, fx, 70, "10")
+    return p.done()
+
+
+OWNER = {"too many chamfers": "G2", "chamfer left out": "G4", "chamfer without a size": "G4", "wrong table position": "G2",
          "wrong ordinate": "G2", "wrong section depth": "G2"}
 RING = {"bolt circle left out": "G4", "wrong bolt circle": "G2"}

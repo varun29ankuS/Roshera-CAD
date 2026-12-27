@@ -1383,6 +1383,8 @@ fn hole_tag_forced_onto_dimension_text_fires_collision() {
         face_entities: vec![99],
         datum: None,
         tolerance: None,
+        axis: None,
+        diameter_id: String::new(),
     }];
 
     let report = verify_drawing(&d);
@@ -2192,6 +2194,8 @@ fn hole_table_on_dimension_text_fires_collision() {
         face_entities: vec![7],
         datum: None,
         tolerance: None,
+        axis: None,
+        diameter_id: String::new(),
     }];
 
     let report = verify_drawing(&d);
@@ -3868,6 +3872,8 @@ fn table_row(tag: &str) -> geometry_engine::drawing::HoleSite {
         face_entities: vec![99],
         datum: None,
         tolerance: None,
+        axis: None,
+        diameter_id: String::new(),
     }
 }
 

@@ -24,7 +24,7 @@ use crate::queries::raycast::ray_hit_face_t;
 use crate::queries::raycast::{FaceTrimCache, RayUndecided};
 use crate::queries::raycast_solid;
 
-use super::projection::{view_matrix_for_projection, ProjectionError};
+use super::projection::{looking_along, view_matrix_for_projection, ProjectionError};
 use super::types::{Polyline2d, ProjectionType};
 
 /// Test-only instrument: total ray↔trimmed-face tests [`OcclusionGrid::occluded`]
@@ -694,17 +694,9 @@ struct ViewEllipse {
 /// doc comment for why this is a distinct shape, not just "a thin ellipse".
 const MIN_ELLIPSE_MINOR_FRACTION: f64 = 0.02;
 
-/// Into-scene view direction (unit) for a projection: the third row of the
-/// world→view matrix, recovered as `(Tx.z, Ty.z, Tz.z)` where `T` transforms a
-/// world vector to view space (`row_w · e_i = w_i`).
+/// Into-scene view direction (unit) for a projection.
 fn view_direction(projection: ProjectionType) -> Vector3 {
-    let vm = view_matrix_for_projection(projection);
-    let w = Vector3::new(
-        vm.transform_vector(&Vector3::X).z,
-        vm.transform_vector(&Vector3::Y).z,
-        vm.transform_vector(&Vector3::Z).z,
-    );
-    w.normalize().unwrap_or(Vector3::Z)
+    looking_along(projection).normalize().unwrap_or(Vector3::Z)
 }
 
 /// World AABB diagonal of a solid, from its face-loop vertices. Used to place
@@ -2547,7 +2539,7 @@ mod tests {
 
     #[test]
     fn circle_to_view_ellipse_facing_camera_is_a_circle() {
-        // Front view looks down −Y; a circle in the XZ plane (normal = Y)
+        // Front view looks along +Y; a circle in the XZ plane (normal = Y)
         // faces the camera exactly, so its projection must be rx == ry == r,
         // matching the existing true-circle path's own answer.
         let vm = view_matrix_for_projection(ProjectionType::Front);
@@ -2675,7 +2667,7 @@ mod tests {
         // whose minor axis has collapsed — this is what the caller's
         // MIN_ELLIPSE_MINOR_FRACTION gate exists to catch and fall back to
         // sampling on.
-        let vm = view_matrix_for_projection(ProjectionType::Front); // looks down -Y
+        let vm = view_matrix_for_projection(ProjectionType::Front); // looks along +Y
                                                                     // Normal = Z is perpendicular to the Front view direction (Y).
         let ell = circle_to_view_ellipse(&vm, Point3::ORIGIN, Vector3::Z, 1.0)
             .expect("edge-on circle still projects to SOME conic");
@@ -2731,22 +2723,22 @@ mod tests {
 
     #[test]
     fn box_far_face_hidden_near_face_visible() {
-        // Box 20³ centred at origin. Front view (camera +Y). The +Y face centre
-        // (0,10,0) is the near face → visible; the −Y face centre (0,−10,0) sits
+        // Box 20³ centred at origin. Front view (camera −Y). The −Y face centre
+        // (0,−10,0) is the near face → visible; the +Y face centre (0,10,0) sits
         // behind it → hidden.
         let mut m = BRepModel::new();
         let b = sid(TopologyBuilder::new(&mut m)
             .create_box_3d(20.0, 20.0, 20.0)
             .expect("box"));
         assert!(
-            !is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0))
+            !is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, -10.0, 0.0))
                 .expect("decided"),
-            "near (+Y) face is visible"
+            "near (−Y) face is visible"
         );
         assert!(
-            is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, -10.0, 0.0))
+            is_point_hidden(&m, b, ProjectionType::Front, Point3::new(0.0, 10.0, 0.0))
                 .expect("decided"),
-            "far (−Y) face is hidden"
+            "far (+Y) face is hidden"
         );
     }
 
@@ -2831,7 +2823,7 @@ mod tests {
                 &m,
                 part,
                 ProjectionType::Front,
-                Point3::new(20.0, 25.0, 0.0)
+                Point3::new(20.0, -25.0, 0.0)
             )
             .expect("decided"),
             "plate front face is visible"

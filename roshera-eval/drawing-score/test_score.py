@@ -168,7 +168,7 @@ def failed2(r):
     return [k for k in failed(r) if k != "S5"]
 
 
-@pytest.mark.parametrize("fault", [None, "chamfer left out", "chamfer without a size", "wrong table position",
+@pytest.mark.parametrize("fault", [None, "chamfer left out", "too many chamfers", "chamfer without a size", "wrong table position",
                                    "table row left out", "wrong ordinate", "wrong section depth"])
 def test_chamfer_table_ordinate_section(more, tmp_path, fault):
     import faults2
@@ -187,6 +187,32 @@ def test_bolt_circle(more, tmp_path, fault):
     assert failed2(r) == ([faults2.RING[fault]] if fault else []), score.show(r)
     if not fault:
         assert r["rows"]["G2"]["status"] == r["rows"]["G4"]["status"] == "pass", score.show(r)
+
+
+@pytest.mark.parametrize("fault", [None, "mirrored view", "drawn from behind"])
+def test_a_view_of_the_wrong_side_is_a_wrong_value(tmp_path, fault):
+    """Every sheet we made was a mirror image in FRONT and RIGHT, and the scorer tried both ways round and took the one
+    that fitted (12-27): the values are all true here, and a part made to the sheet is the other hand."""
+    import faults2
+    faults2.sided(str(tmp_path / "s.step"))
+    r = run(truth.read(str(tmp_path / "s.step")), tmp_path, text=faults2.sided_sheet(fault))
+    assert ("G2" in failed(r)) == bool(fault), score.show(r)
+
+
+@pytest.mark.parametrize("count,wrong", [("", False), ("2× ", False), ("3× ", True)])
+def test_a_drill_through_two_walls_is_one_hole_or_two(tmp_path, count, wrong):
+    import faults2
+    faults2.channel(str(tmp_path / "c.step"))
+    r = run(truth.read(str(tmp_path / "c.step")), tmp_path, text=faults2.channel_sheet(count))
+    assert ("G2" in failed(r)) == wrong, score.show(r)
+
+
+@pytest.mark.parametrize("count,wrong", [("2× ", False), ("3× ", True)])
+def test_a_hole_chamfered_at_both_ends_has_two(tmp_path, count, wrong):
+    import faults2
+    faults2.bushed(str(tmp_path / "h.step"))
+    r = run(truth.read(str(tmp_path / "h.step")), tmp_path, text=faults2.bushed_sheet(count))
+    assert ("G2" in failed(r)) == wrong, score.show(r)
 
 
 def test_a_callout_that_cannot_be_tied_is_not_called_missing(plate, tmp_path):

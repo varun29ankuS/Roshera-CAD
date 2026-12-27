@@ -1505,19 +1505,38 @@ pub(crate) fn stated_bore_faces(drawing: &Drawing) -> std::collections::HashSet<
     if let Some(hf) = &drawing.hole_features {
         callout.extend(hf.callout_faces());
     }
-    let mut tabled: HashSet<u32> = drawing
-        .hole_sites
-        .iter()
-        .filter(|h| !h.face_entities.iter().any(|f| callout.contains(f)))
-        .flat_map(|h| h.face_entities.iter().copied())
-        .collect();
-    let inked_by_dimension: HashSet<u32> = drawing
-        .views
-        .iter()
-        .flat_map(|v| v.dimensions.iter())
-        .filter(|d| matches!(d.kind.as_str(), "diameter" | "hole_callout"))
+    let mut tabled = super::layout::tabled_face_ids(drawing);
+    // A bore that is not round in the table's view has no row either: only
+    // its own dimension states it.
+    callout.extend(
+        drawing
+            .hole_sites
+            .iter()
+            .flat_map(|h| h.face_entities.iter().copied())
+            .filter(|f| !tabled.contains(f)),
+    );
+    let callouts = || {
+        drawing
+            .views
+            .iter()
+            .flat_map(|v| v.dimensions.iter())
+            .filter(|d| matches!(d.kind.as_str(), "diameter" | "hole_callout"))
+    };
+    let mut inked_by_dimension: HashSet<u32> = callouts()
         .flat_map(|d| d.entities.iter().copied())
         .collect();
+    // A counted callout states every hole it counts, not only the one it
+    // points at.
+    let counted: HashSet<&str> = callouts()
+        .flat_map(|d| d.members.iter().map(String::as_str))
+        .collect();
+    inked_by_dimension.extend(
+        drawing
+            .hole_sites
+            .iter()
+            .filter(|h| counted.contains(h.diameter_id.as_str()))
+            .flat_map(|h| h.face_entities.iter().copied()),
+    );
     tabled.extend(
         callout
             .iter()
@@ -3777,6 +3796,8 @@ mod tests {
             face_entities,
             datum: None,
             tolerance: None,
+            axis: None,
+            diameter_id: String::new(),
         }
     }
 

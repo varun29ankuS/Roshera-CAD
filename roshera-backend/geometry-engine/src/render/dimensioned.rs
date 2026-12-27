@@ -875,9 +875,7 @@ fn fit_view(
     cell: (usize, usize, usize, usize),
 ) -> Option<ViewProjection> {
     let dir = view.direction();
-    let up_hint = view.up_hint();
-    let right = up_hint.cross(&dir).normalize().ok()?;
-    let up = dir.cross(&right).normalize().ok()?;
+    let (right, up) = view.camera_basis()?;
 
     let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);

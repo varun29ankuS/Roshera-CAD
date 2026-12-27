@@ -168,7 +168,41 @@ pub struct HoleSite {
     /// serialized drawings parsing.
     #[serde(default)]
     pub tolerance: Option<crate::drawing::types::ToleranceRef>,
+    /// The bore's axis, from its diameter record. `None` on a sheet stored
+    /// before 2026-12-27: its bore is a row of the table, as it was printed.
+    #[serde(default)]
+    pub axis: Option<[f64; 3]>,
+    /// The identity of the bore's diameter record: the name a counted callout
+    /// ("2× Ø5 ↧ 12") lists it by among its members.
+    #[serde(default)]
+    pub diameter_id: String,
 }
+
+impl HoleSite {
+    /// Whether the bore is known to run along world axis `k`: it then has no
+    /// place along `k`, only the face it was drilled from.
+    pub(crate) fn runs_along(&self, k: usize) -> bool {
+        self.axis.is_some() && self.is_round_along(k)
+    }
+
+    /// Whether the bore is round in a view that looks along world axis
+    /// `along`. The table's X and Y are measured from the 0,0 mark in one
+    /// view: only a bore that is round there has them.
+    pub(crate) fn is_round_along(&self, along: usize) -> bool {
+        self.axis.is_none_or(|a| {
+            let across = (0..3)
+                .filter(|&k| k != along)
+                .map(|k| a[k] * a[k])
+                .sum::<f64>()
+                .sqrt();
+            across <= SQUARE_TO_VIEW * a[along].abs()
+        })
+    }
+}
+
+/// The slope against a view's line of sight at which a bore is still square
+/// to it: a thousandth of a millimetre over a metre.
+const SQUARE_TO_VIEW: f64 = 1e-6;
 
 // ── Group key ─────────────────────────────────────────────────────────────────
 
@@ -260,6 +294,8 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         depth_label: String,
         face_entities: Vec<u32>,
         datum: Option<DatumDescriptor>,
+        axis: [f64; 3],
+        diameter_id: String,
     }
 
     let mut raw: Vec<RawSite> = Vec::new();
@@ -382,6 +418,8 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
             depth_label,
             face_entities,
             datum,
+            axis,
+            diameter_id: super::dimensioning::record_identity(dia_rec),
         });
     }
 
@@ -448,6 +486,8 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
             datum: s.datum.clone(),
             // Bound GD&T dimensional tolerance joined later by `attach_tolerances`.
             tolerance: None,
+            axis: Some(s.axis),
+            diameter_id: s.diameter_id.clone(),
         });
     }
 

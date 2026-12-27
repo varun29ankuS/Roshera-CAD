@@ -915,7 +915,10 @@ fn face_axial_extent(
 }
 
 /// The faces bordering each edge of `solid_id`.
-fn edge_faces_of(model: &BRepModel, solid_id: SolidId) -> std::collections::HashMap<u32, Vec<u32>> {
+pub(super) fn edge_faces_of(
+    model: &BRepModel,
+    solid_id: SolidId,
+) -> std::collections::HashMap<u32, Vec<u32>> {
     let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let Some(solid) = model.solids.get(solid_id) else {
         return map;
@@ -987,7 +990,7 @@ fn cone_end_is_a_cylinders(
 }
 
 /// The edges of `face`'s loops (each once).
-fn face_edges(model: &BRepModel, face: &Face) -> Vec<u32> {
+pub(super) fn face_edges(model: &BRepModel, face: &Face) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
         if let Some(lp) = model.loops.get(lid) {
@@ -1539,7 +1542,11 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
     // ── Blends: a fillet's radius, a chamfer's size ───────────────────────────
     // After every per-face record so a blended part's earlier ids keep their
     // numbers.
-    for b in blend_records(model, solid_id) {
+    // Flat chamfers after the round ones, for the same reason.
+    let blends = blend_records(model, solid_id)
+        .into_iter()
+        .chain(super::flat_chamfers::flat_chamfers(model, solid_id));
+    for b in blends {
         let (kind, label) = match b.kind {
             BlendKind::Fillet => ("fillet", format!("R{}", unit.format_len_bare(b.value))),
             BlendKind::Chamfer => (
@@ -1576,14 +1583,15 @@ pub fn extract_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<Dimension
 /// with the faces it joins), in model millimetres. A rim that misses its
 /// surface by more than this is not the blend this module describes, and the
 /// face gets no callout rather than an approximate one.
-const BLEND_GEOM_TOL: f64 = 1e-6;
+pub(super) const BLEND_GEOM_TOL: f64 = 1e-6;
 
 /// Which blend a face is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlendKind {
+pub(super) enum BlendKind {
     /// A torus band: its tube radius is the fillet radius.
     Fillet,
-    /// A cone between a coaxial cylinder and a plane square to the axis, with
+    /// A cone between a coaxial cylinder and a plane square to the axis, or a
+    /// plane across the corner of two others ([`super::flat_chamfers`]), with
     /// equal legs: the leg is the chamfer size.
     Chamfer,
 }
@@ -1591,23 +1599,24 @@ enum BlendKind {
 /// One blend callout: every face of one fillet (or chamfer), its size, and a
 /// world point on its profile where a drawing's leader touches it.
 #[derive(Debug, Clone)]
-struct BlendCallout {
-    kind: BlendKind,
+pub(super) struct BlendCallout {
+    pub(super) kind: BlendKind,
     /// Fillet radius, or the chamfer's (equal) leg.
-    value: f64,
+    pub(super) value: f64,
     /// Every face of the blend, sorted.
-    faces: Vec<u32>,
+    pub(super) faces: Vec<u32>,
     /// A point ON the blend's profile, at an azimuth the blend covers, picked
     /// so the profile reads in a standard view: the profile plane holds the
     /// axis and the first of world X, Z, Y that is most square to it.
-    anchor: [f64; 3],
+    pub(super) anchor: [f64; 3],
     /// Unit direction in that profile plane: from the fillet's tube centre to
     /// the anchor, or square to the chamfer's line, away from the material
     /// edge. A view reads the profile when this and the axis are both square
     /// to its viewing direction.
-    direction: [f64; 3],
-    /// The blend's (unit) axis of revolution.
-    axis: [f64; 3],
+    pub(super) direction: [f64; 3],
+    /// The blend's (unit) axis of revolution; for a flat chamfer the normal of
+    /// one of its two sides.
+    pub(super) axis: [f64; 3],
 }
 
 /// A blend face's profile about its axis of revolution: the two rims as

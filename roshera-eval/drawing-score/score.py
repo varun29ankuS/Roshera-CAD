@@ -17,7 +17,7 @@ import sys
 
 import guard
 import truth
-from bind import Binder, make_views, orient, _vec
+from bind import Binder, make_views, orient, wrong_side, _vec
 from model import Model, OTHER, AX, dependent
 from sheet import parse_text
 
@@ -49,7 +49,7 @@ def analyse(t, sheet):
         why = sheet.get("review", {}).get((d["view"], d["text"]))
         if why and r["status"] == "contradicted":
             r.update(status="unresolved", why="reviewed: " + why)
-    return dict(model=m, views=views, bound=bound, binder=b, oriented=True, rot=rot, reach=reach, axes=axes)
+    return dict(model=m, views=views, bound=bound, binder=b, oriented=True, rot=rot, reach=reach, axes=axes, flips=flips)
 
 
 def explicit_rows(sheet, an):
@@ -218,8 +218,20 @@ def score(t, sheet, human=None, seconds=None, files=None):
                              c["true"] if not isinstance(c["true"], float) else round(c["true"], 3)))
         if d.get("n") and d["kind"] == "dia" and r.get("hole"):
             same = same_holes(m, r, d)
-            if d["n"] > len(same) + r.get("extra", 0):
-                wrong.append("%dx %s in %s: the part has %d" % (d["n"], d["text"], d["view"], len(same)))
+            most = sum(walls(m, f["hole"], r["true"] / 2) for f in same)
+            if d["n"] > most + r.get("extra", 0):
+                wrong.append("%dx %s in %s: the part has %d" % (d["n"], d["text"], d["view"], most))
+    # chamfers of one size may be counted view by view: together no more than the part has
+    counted = {}
+    for d, r in zip(dims, bound):
+        if d["kind"] == "chamfer" and d.get("n") and r.get("alike"):
+            counted.setdefault(round(r["true"], 3), [d, r["alike"], 0])[2] += d["n"]
+    for d, has, said in counted.values():
+        if said > has:
+            wrong.append("%s counted %d times: the part has %d" % (d["text"], said, has))
+    side = wrong_side(sheet, m, an["views"], an["flips"]) if an["oriented"] else []
+    n_values += len(side)
+    wrong += side
     open_ += ["unreadable: " + u for u in sheet["unreadable"]]
     good = n_values - len(wrong) - len(open_)
     R["G2"] = row("fail" if wrong else "not measured" if open_ or not dims else "pass",
@@ -359,6 +371,13 @@ def score(t, sheet, human=None, seconds=None, files=None):
                 worst=[worst, ran.get(worst)], dims=len(dims),
                 bound=[dict(text=d["text"], view=d["view"], kind=d["kind"], status=r["status"],
                             true=r.get("true"), what=r.get("what", r.get("why"))) for d, r in zip(dims, bound)])
+
+
+def walls(m, hole, radius):
+    """Walls a hole of this size goes through: a drill through both walls of a channel is written O4.2 or 2x O4.2."""
+    h = next(q for q in m.t["holes"] if q["id"] == hole)
+    spans = sorted(s["z"] for s in h["steps"] if abs(s.get("r", 0) - radius) < 0.05)
+    return max(1, sum(i == 0 or z[0] > spans[i - 1][1] + 1e-6 for i, z in enumerate(spans)))
 
 
 def same_holes(m, r, d):

@@ -370,24 +370,28 @@ fn blends_and_slivers_are_never_unseen() {
 fn coverage_report_is_unchanged() {
     let (m, s) = block_with_bottom_pocket();
     let r = coverage_report(&m, s, &TessellationParams::default()).expect("report");
+    let outward = |id: u32| {
+        let f = m.faces.get(id).expect("face");
+        m.surfaces
+            .get(f.surface_id)
+            .and_then(|s| {
+                s.as_any()
+                    .downcast_ref::<geometry_engine::primitives::surface::Plane>()
+                    .map(|p| p.normal * f.orientation.sign())
+            })
+            .expect("a planar face")
+    };
     // Face 20 is the block's -X side: no standard view faces it, the top and
-    // front views see it edge-on.
-    let f20 = m.faces.get(20).expect("face 20");
-    let outward = m
-        .surfaces
-        .get(f20.surface_id)
-        .and_then(|s| {
-            s.as_any()
-                .downcast_ref::<geometry_engine::primitives::surface::Plane>()
-                .map(|p| p.normal * f20.orientation.sign())
-        })
-        .expect("face 20 is planar");
-    assert!(outward.x < -0.999, "face 20 faces -X: {outward:?}");
+    // front views see it edge-on. Face 18 is its front (-Y), which FRONT looks
+    // at, and face 19 its back, which FRONT looked at until 2026-12-27.
+    assert!(outward(20).x < -0.999, "face 20: {:?}", outward(20));
+    assert!(outward(18).y < -0.999, "face 18: {:?}", outward(18));
+    assert!(outward(19).y > 0.999, "face 19: {:?}", outward(19));
     assert_eq!(r.total_faces, 11, "{r:?}");
-    assert_eq!(r.seen_faces, vec![17, 19, 21], "{r:?}");
+    assert_eq!(r.seen_faces, vec![17, 18, 21], "{r:?}");
     assert_eq!(
         r.unseen_faces,
-        vec![12, 13, 14, 15, 16, 18, 20, 22],
+        vec![12, 13, 14, 15, 16, 19, 20, 22],
         "{r:?}"
     );
     assert!(r.single_view_faces.is_empty(), "{r:?}");

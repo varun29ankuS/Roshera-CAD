@@ -151,6 +151,13 @@ impl HoleStack {
         }
     }
 
+    /// Is this hole worked from the side a viewer looking along `looking`
+    /// does not see? Only a hole that differs from one side to the other can
+    /// be: a plain through hole is the same from both.
+    pub(crate) fn is_worked_from_behind(&self, looking: [f64; 3]) -> bool {
+        (!self.through || !self.entry_label.is_empty()) && dot(self.axis, looking) < -PARALLEL
+    }
+
     /// Every face of the stack.
     pub fn faces(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self
@@ -1361,7 +1368,8 @@ pub fn hole_pattern_live_check(
 
 /// Restate hole-table rows from their stacks: a row whose bore is a stack's
 /// drilled wall reads the stack's size (`Ø6.60 ⌴ Ø11.00 ↧ 6.80`) and its
-/// THRU / blind depth as recognised from topology, then every row is re-tagged
+/// THRU / blind depth as recognised from topology (`looking` is the way the
+/// table's view looks, for the holes worked from behind it), then every row is re-tagged
 /// so a group letter still names ONE feature (a counterbored Ø6.60 and a plain
 /// Ø6.60 are different holes). Rows the sheet states by a callout instead
 /// (`called_out` faces) are tagged after the tabled ones, so the visible
@@ -1370,6 +1378,7 @@ pub(crate) fn restate_hole_sites(
     sites: &mut [super::hole_table::HoleSite],
     hf: &HoleFeatures,
     called_out: &HashSet<u32>,
+    looking: Option<[f64; 3]>,
 ) {
     for site in sites.iter_mut() {
         let Some(stack) = site
@@ -1382,7 +1391,18 @@ pub(crate) fn restate_hole_sites(
         site.dia_label = stack.table_size_label();
         site.depth_label = stack.depth_label.clone();
         site.is_through = stack.through;
+        // The table is read beside one view: a hole worked from the side that
+        // view does not show says so in its row, and is a group of its own.
+        let behind = looking.is_some_and(|l| stack.is_worked_from_behind(l));
+        if behind && !called_out.iter().any(|f| stack.drill_faces.contains(f)) {
+            if stack.through {
+                site.dia_label.push_str(" FAR SIDE");
+            } else {
+                site.depth_label.push_str(" FAR SIDE");
+            }
+        }
     }
+    let from_behind = |s: &super::hole_table::HoleSite| s.depth_label.ends_with(" FAR SIDE");
     // Re-tag: tabled rows first, then by drill size, THRU before blind, the
     // stated size, and position — the order `build_hole_table` uses, with the
     // size label joining the group key.
@@ -1404,6 +1424,7 @@ pub(crate) fn restate_hole_sites(
             )
             .then(class(a).cmp(&class(b)))
             .then(a.dia_label.cmp(&b.dia_label))
+            .then(from_behind(a).cmp(&from_behind(b)))
             .then(
                 a.x_mm
                     .partial_cmp(&b.x_mm)
@@ -1415,7 +1436,7 @@ pub(crate) fn restate_hole_sites(
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
     });
-    let mut groups: Vec<(bool, i64, u8, String)> = Vec::new();
+    let mut groups: Vec<(bool, i64, u8, String, bool)> = Vec::new();
     let mut counters: Vec<usize> = Vec::new();
     for s in sites.iter_mut() {
         let key = (
@@ -1423,6 +1444,7 @@ pub(crate) fn restate_hole_sites(
             (s.diameter_mm * 100.0).round() as i64,
             class(s),
             s.dia_label.clone(),
+            from_behind(s),
         );
         let gi = match groups.iter().position(|g| *g == key) {
             Some(i) => i,

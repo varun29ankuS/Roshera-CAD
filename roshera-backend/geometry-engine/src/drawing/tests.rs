@@ -55,11 +55,11 @@ fn top_projection_drops_z() {
     assert!((p[1] - 7.0).abs() < 1e-12);
 }
 
-/// Right view: looking from +X, page X = -Y, page Y = Z.
+/// Right view: looking from +X, page X = Y (the front at the left hand), page Y = Z.
 #[test]
 fn right_projection_drops_x() {
     let p = project_point(ProjectionType::Right, Point3::new(99.0, 4.0, 5.0));
-    assert!((p[0] - (-4.0)).abs() < 1e-12);
+    assert!((p[0] - 4.0).abs() < 1e-12);
     assert!((p[1] - 5.0).abs() < 1e-12);
 }
 
@@ -255,13 +255,13 @@ fn bottom_projection_flips_y_relative_to_top() {
 #[test]
 fn left_projection_flips_y_relative_to_right() {
     let p = project_point(ProjectionType::Left, Point3::new(99.0, 4.0, 5.0));
-    assert!((p[0] - 4.0).abs() < 1e-12);
+    assert!((p[0] - (-4.0)).abs() < 1e-12);
     assert!((p[1] - 5.0).abs() < 1e-12);
 }
 
 /// Isometric projection maps origin to origin and behaves symmetrically
 /// for axis-aligned points. Concrete numbers come from the standard
-/// (1,1,1)/√3 camera convention.
+/// (1,-1,1)/√3 camera convention.
 #[test]
 fn isometric_origin_is_origin() {
     let p = project_point(ProjectionType::Isometric, Point3::new(0.0, 0.0, 0.0));
@@ -272,11 +272,11 @@ fn isometric_origin_is_origin() {
 fn isometric_maps_x_and_y_symmetrically_on_page() {
     let px = project_point(ProjectionType::Isometric, Point3::new(1.0, 0.0, 0.0));
     let py = project_point(ProjectionType::Isometric, Point3::new(0.0, 1.0, 0.0));
-    // X-only and Y-only world axes both contribute equally to page Y
-    // in the iso preset; their page-Y components must match.
+    // The camera stands between the front and the right side: +X runs to the
+    // right and towards it (down the page), +Y to the right and away (up).
     assert!(
-        (px[1] - py[1]).abs() < 1e-12,
-        "iso: page-Y for +X and +Y should match; got {px:?} vs {py:?}"
+        (px[0] - py[0]).abs() < 1e-12 && (px[1] + py[1]).abs() < 1e-12 && px[1] < 0.0,
+        "iso: +X and +Y mirror each other about the page's horizontal; got {px:?} vs {py:?}"
     );
 }
 

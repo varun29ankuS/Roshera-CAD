@@ -586,11 +586,7 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
     // Build the tabled-face-id set from the drawing's hole sites (same set
     // that `place_dimensions` uses to suppress rendering). Position dims for
     // tabled bores are excluded from the cross-view duplicate check.
-    let tabled_face_ids: std::collections::HashSet<u32> = drawing
-        .hole_sites
-        .iter()
-        .flat_map(|s| s.face_entities.iter().copied())
-        .collect();
+    let tabled_face_ids = super::layout::tabled_face_ids(drawing);
 
     // ── Cross-view entity check ──────────────────────────────────────────
     // Key: (sorted entity ids, kind) → Vec<view_name>. Only for non-empty
@@ -2091,9 +2087,8 @@ mod iso_orientation_tests {
     }
 
     /// RED / mutation proof (self-contained): feed the invariant the LEGACY
-    /// wireframe basis and it must fire — the disagreement is on the VERTICAL
-    /// axis (a +X marker projects UP in the legacy wireframe but DOWN in the
-    /// shaded raster). This is the exact doubled/rotated-iso defect.
+    /// wireframe basis and it must fire: a marker lands on opposite sides of
+    /// the picture in the two. This is the exact doubled/rotated-iso defect.
     #[test]
     fn legacy_iso_basis_is_caught() {
         let (right, up) = crate::render::CanonicalView::Isometric
@@ -2101,11 +2096,10 @@ mod iso_orientation_tests {
             .expect("canonical iso basis exists");
         let disagreement = iso_marker_disagreement(&legacy_wireframe_matrix(), right, up)
             .expect("legacy iso basis MUST be caught as a mismatch");
-        let (_marker, wire, shaded, axis) = disagreement;
-        assert_eq!(axis, 1, "the legacy defect is a vertical (screen-Y) flip");
+        let (_marker, wire, shaded, _axis) = disagreement;
         assert!(
             wire.signum() != shaded.signum(),
-            "the marker lands on opposite vertical sides ({wire:+.3} vs {shaded:+.3})"
+            "the marker lands on opposite sides ({wire:+.3} vs {shaded:+.3})"
         );
     }
 

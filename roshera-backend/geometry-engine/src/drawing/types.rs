@@ -49,18 +49,18 @@ impl Default for ProjectedViewId {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ProjectionType {
-    /// Standard engineering "front" view: camera at +Y, looking down −Y.
+    /// Standard engineering "front" view: camera at −Y, looking along +Y.
     /// X axis points right on the page, Z axis points up.
     Front,
-    /// Top view: camera at +Z, looking down −Z. X right, Y down.
+    /// Top view: camera at +Z, looking down −Z. X right, Y up.
     Top,
-    /// Right view: camera at +X, looking down −X. −Y right, Z up.
+    /// Right view: camera at +X, looking along −X. Y right, Z up.
     Right,
-    /// Bottom view: camera at −Z, looking up +Z. X right, Y up.
+    /// Bottom view: camera at −Z, looking up +Z. X right, −Y up.
     Bottom,
-    /// Left view: camera at −X, looking +X. Y right, Z up.
+    /// Left view: camera at −X, looking along +X. −Y right, Z up.
     Left,
-    /// Standard 30°/30° isometric view (camera at (+1, +1, +1) octant).
+    /// Standard 30°/30° isometric view (camera in the (+1, −1, +1) octant).
     Isometric,
     /// Explicit world-to-view rotation. Row-major 3×3 packed into 9
     /// `f64`s. The renderer drops the third (view-space Z) component.

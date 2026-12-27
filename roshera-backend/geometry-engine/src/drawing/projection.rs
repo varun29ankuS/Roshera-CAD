@@ -113,6 +113,23 @@ pub enum ProjectionError {
 /// 100mm circle look round on an A3 sheet without flooding the output.
 pub const DEFAULT_CURVE_SAMPLES: usize = 96;
 
+/// The way a viewer looks whose right hand is along `right` and whose head is
+/// along `up`: from the viewer into the part.
+fn into_part(right: Vector3, up: Vector3) -> Vector3 {
+    up.cross(&right)
+}
+
+/// The unit direction a projection looks along, from the viewer into the
+/// part. Read off the page's own right and up, for a `Custom` view too: its
+/// third row is where a caller put its normal (a section's points AT the
+/// viewer) and says nothing the first two do not.
+pub(crate) fn looking_along(projection: ProjectionType) -> Vector3 {
+    let m = view_matrix_for_projection(projection);
+    let page = |p: &Vector3| m.transform_vector(p);
+    let (x, y, z) = (page(&Vector3::X), page(&Vector3::Y), page(&Vector3::Z));
+    into_part(Vector3::new(x.x, y.x, z.x), Vector3::new(x.y, y.y, z.y))
+}
+
 /// Construct the world→view rotation matrix for a given projection.
 ///
 /// The matrix is a pure 3×3 rotation embedded in a 4×4: rows of the
@@ -121,62 +138,34 @@ pub const DEFAULT_CURVE_SAMPLES: usize = 96;
 /// resulting 2D polylines on the sheet via
 /// [`ProjectedView::position_mm`](super::types::ProjectedView::position_mm).
 pub fn view_matrix_for_projection(projection: ProjectionType) -> Matrix4 {
-    // For each projection we define:
-    //   u (view-space X) = first row of the rotation
-    //   v (view-space Y) = second row
-    //   w (view-space Z, looking at the model from this direction) = third row
-    //
-    // Sign convention matches standard engineering drawings (Y up on
-    // the page for Front/Right/Left, Z down for Top).
-    let (u, v, w) = match projection {
-        ProjectionType::Front => (
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, 0.0, 1.0),
-            Vector3::new(0.0, -1.0, 0.0),
-        ),
-        ProjectionType::Top => (
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, 1.0, 0.0),
-            Vector3::new(0.0, 0.0, -1.0),
-        ),
-        ProjectionType::Right => (
-            Vector3::new(0.0, -1.0, 0.0),
-            Vector3::new(0.0, 0.0, 1.0),
-            Vector3::new(-1.0, 0.0, 0.0),
-        ),
-        ProjectionType::Bottom => (
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, -1.0, 0.0),
-            Vector3::new(0.0, 0.0, 1.0),
-        ),
-        ProjectionType::Left => (
-            Vector3::new(0.0, 1.0, 0.0),
-            Vector3::new(0.0, 0.0, 1.0),
-            Vector3::new(1.0, 0.0, 0.0),
-        ),
+    // For each projection the page axes, as the viewer has them:
+    //   u (view-space X, the viewer's right) = first row of the rotation
+    //   v (view-space Y, the viewer's up)    = second row
+    // The front of a part faces -Y, its right side +X, its top +Z. The third
+    // row (view-space Z, into the part) is never written by hand: it is
+    // `v x u` ([`into_part`]), so a view cannot be laid out from one side and
+    // have its hidden lines found from the other. FRONT was, and RIGHT and
+    // LEFT had their right hand on the left, until 2026-12-27.
+    let (u, v) = match projection {
+        ProjectionType::Front => (Vector3::X, Vector3::Z),
+        ProjectionType::Top => (Vector3::X, Vector3::Y),
+        ProjectionType::Right => (Vector3::Y, Vector3::Z),
+        ProjectionType::Bottom => (Vector3::X, -Vector3::Y),
+        ProjectionType::Left => (-Vector3::Y, Vector3::Z),
         ProjectionType::Isometric => {
-            // SINGLE SOURCE OF TRUTH for the isometric camera: derive the page
-            // axes from the SAME basis the shaded-solid pictorial raster renders
-            // through (`render::CanonicalView::Isometric` via `render::
-            // camera_basis`). Standard engineering isometric — camera at (1,1,1)
-            // (azimuth +45°, elevation +35.264° = asin(1/√3)), world-Z up,
-            // looking along (−1,−1,−1)/√3 toward the origin. This yields
-            //   u (page-X, screen right) = right = ( 1,−1, 0)/√2
-            //   v (page-Y, screen up)    = up    = (−1,−1, 2)/√6
-            //   w (view depth, dropped)  = dir   = (−1,−1,−1)/√3.
-            // Historically this arm hand-rolled a DIFFERENT basis
-            // (v = (1,1,2)/√6, w = (1,1,−1)/√3 — camera on the (−1,−1,1) octant),
-            // so the HLR wireframe overlay and the shaded raster disagreed by an
-            // iso octant (the bore landed in a different corner). Deriving both
-            // from `render::camera_basis` makes that mismatch unrepresentable.
+            // SINGLE SOURCE OF TRUTH for the isometric camera: the page axes
+            // are the basis the shaded pictorial raster renders through
+            // (`render::camera_basis`), so the wireframe and the raster of the
+            // isometric cell share one pose. The camera stands at (1,-1,1):
+            // the front, the right side and the top are in sight, the three
+            // faces the other views are named after.
+            //   u = ( 1, 1, 0)/√2,  v = (-1, 1, 2)/√6
             let iso = crate::render::CanonicalView::Isometric;
-            let dir = iso.direction();
-            // Invariant: the iso view direction (−1,−1,−1)/√3 is never parallel
-            // to its up-hint (0,0,1), so `camera_basis` is always `Some`.
+            // Invariant: the iso direction (-1,1,-1)/√3 is never parallel to
+            // its up-hint (0,0,1), so `camera_basis` is always `Some`.
             #[allow(clippy::expect_used)]
-            let (u, v) = crate::render::camera_basis(dir, iso.up_hint())
-                .expect("iso camera basis: (−1,−1,−1) is not parallel to (0,0,1)");
-            (u, v, dir)
+            crate::render::camera_basis(iso.direction(), iso.up_hint())
+                .expect("iso camera basis: (-1,1,-1) is not parallel to (0,0,1)")
         }
         ProjectionType::Custom { rotation } => {
             return Matrix4::new(
@@ -199,6 +188,7 @@ pub fn view_matrix_for_projection(projection: ProjectionType) -> Matrix4 {
             );
         }
     };
+    let w = into_part(u, v);
     // Pack (u, v, w) as the three rows of the 4×4 rotation. The
     // resulting `transform_point` performs world→view directly.
     Matrix4::new(

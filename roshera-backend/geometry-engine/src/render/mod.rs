@@ -41,9 +41,10 @@ pub mod sketch;
 /// Canonical orthographic camera directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalView {
-    /// Classic engineering isometric: looking along (−1, −1, −1).
+    /// Classic engineering isometric: looking along (−1, 1, −1), so the front,
+    /// the right side and the top are in sight.
     Isometric,
-    /// Looking along −Y (sees the XZ plane).
+    /// Looking along +Y at the front (sees the XZ plane).
     Front,
     /// Looking along −Z (sees the XY plane).
     Top,
@@ -57,9 +58,9 @@ impl CanonicalView {
         match self {
             CanonicalView::Isometric => {
                 let inv = 1.0 / 3.0_f64.sqrt();
-                Vector3::new(-inv, -inv, -inv)
+                Vector3::new(-inv, inv, -inv)
             }
-            CanonicalView::Front => Vector3::new(0.0, -1.0, 0.0),
+            CanonicalView::Front => Vector3::new(0.0, 1.0, 0.0),
             CanonicalView::Top => Vector3::new(0.0, 0.0, -1.0),
             CanonicalView::Right => Vector3::new(-1.0, 0.0, 0.0),
         }
@@ -94,11 +95,15 @@ impl CanonicalView {
 /// what keeps the isometric cell's shaded-solid raster and its HLR wireframe
 /// overlay in ONE pose: they can no longer disagree on iso orientation because
 /// there is only one iso camera. Standard engineering isometric is the
-/// `CanonicalView::Isometric` case — camera at (1,1,1) (az +45°, el +35.264°),
-/// world-Z up — giving `right = (1,−1,0)/√2`, `up = (−1,−1,2)/√6`.
+/// `CanonicalView::Isometric` case — camera at (1,−1,1) (az −45°, el +35.264°),
+/// world-Z up — giving `right = (1,1,0)/√2`, `up = (−1,1,2)/√6`.
+///
+/// `right x up` points back at the camera, as it does for anyone looking at
+/// anything. It was `up_hint x dir` until 2026-12-27: the camera's LEFT, so
+/// every picture was a mirror image.
 pub(crate) fn camera_basis(dir: Vector3, up_hint: Vector3) -> Option<(Vector3, Vector3)> {
-    let right = up_hint.cross(&dir).normalize().ok()?;
-    let up = dir.cross(&right).normalize().ok()?;
+    let right = dir.cross(&up_hint).normalize().ok()?;
+    let up = right.cross(&dir).normalize().ok()?;
     Some((right, up))
 }
 

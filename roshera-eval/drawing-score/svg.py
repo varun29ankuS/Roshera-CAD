@@ -96,8 +96,11 @@ def read(path):
         if t == "g" and "view" in cls:
             m = re.search(r"translate\((-?[\d.]+)[ ,]+(-?[\d.]+)\)\s*scale\((-?[\d.]+)[ ,]+(-?[\d.]+)\)", e.get("transform"))
             tx, ty, sx, sy = map(float, m.groups())
-            segs = []
+            segs, rims = [], []
             for q in e:
+                if _tag(q) == "circle":         # every drawn rim, and whether it is in plain sight
+                    rims.append((tx + sx * float(q.get("cx")), ty + sy * float(q.get("cy")),
+                                 abs(sx) * float(q.get("r")), "hidden" not in (q.get("class") or "")))
                 if "hidden" in (q.get("class") or "") or "hatch" in (q.get("class") or ""):
                     continue
                 if _tag(q) == "polyline":
@@ -114,7 +117,7 @@ def read(path):
             pts = [p for g in segs for p in g]
             box = [min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)] \
                 if pts else None
-            views.append(dict(proj=e.get("data-projection"), box=box, k=abs(sx)))
+            views.append(dict(proj=e.get("data-projection"), box=box, k=abs(sx), rims=rims))
             if e.get("data-projection") != "Isometric":
                 outlines += segs
                 strokes.append(abs(sx))
@@ -168,7 +171,7 @@ def read(path):
         if v["proj"] in AXES and v["box"]:
             names[i] = v["proj"].upper()
             r, u = AXES[v["proj"]]
-            s["views"][names[i]] = {"kind": "ortho", "box": v["box"], "r": r, "u": u}
+            s["views"][names[i]] = {"kind": "ortho", "box": v["box"], "r": r, "u": u, "rims": v["rims"], "named": True}
         elif v["proj"] == "Isometric":
             s["views"]["ISO"] = {"kind": "iso"}
 

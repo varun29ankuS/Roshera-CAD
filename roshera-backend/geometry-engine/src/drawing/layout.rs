@@ -1714,8 +1714,15 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
     }
 }
 
-/// The hole sites that get a hole-table ROW: every site except the ones a
-/// round-part or hole-pattern callout states instead.
+/// The world axis the hole table's view looks along; `None` without one.
+pub(crate) fn table_line_of_sight(drawing: &Drawing) -> Option<usize> {
+    let view = drawing.views.get(drawing.axial_view_idx?)?;
+    super::dimensioning::line_of_sight(&view.projection)
+}
+
+/// The hole sites that get a hole-table ROW: every site that is round in the
+/// table's view, except the ones a round-part or hole-pattern callout states
+/// instead.
 fn tabled_hole_sites(drawing: &Drawing) -> Vec<&HoleSite> {
     let mut callout_faces = drawing
         .round_part
@@ -1725,10 +1732,12 @@ fn tabled_hole_sites(drawing: &Drawing) -> Vec<&HoleSite> {
     if let Some(hf) = &drawing.hole_features {
         callout_faces.extend(hf.callout_faces());
     }
+    let along = table_line_of_sight(drawing);
     drawing
         .hole_sites
         .iter()
         .filter(|s| !s.face_entities.iter().any(|f| callout_faces.contains(f)))
+        .filter(|s| along.is_none_or(|k| s.is_round_along(k)))
         .collect()
 }
 
@@ -2961,7 +2970,7 @@ pub(crate) const DATUM_MARKER_HALF_MM: f64 = 3.0;
 /// circle + a small "0,0" label — so a machinist reading the table can see
 /// where X=0, Y=0 sits. The datum corner in AXIAL-VIEW space is the view
 /// extent corner corresponding to (perp₀ min, perp₁ min); view-x sign flips
-/// per projection (Right/Left/Bottom mirror one axis).
+/// per projection (Left and Bottom run one axis backwards).
 ///
 /// Returns `None` when the drawing has no axial view.
 pub(crate) fn place_datum_marker(drawing: &Drawing, sheet_h: f64) -> Option<SheetItem> {
@@ -2970,14 +2979,14 @@ pub(crate) fn place_datum_marker(drawing: &Drawing, sheet_h: f64) -> Option<Shee
     let ext = &view.extent;
     // View-space datum corner: the projection of the world AABB min corner
     // on the two perpendicular axes. Where the projection negates an axis
-    // (Right: view_x = −world_y; Bottom: view_y = −world_y; Left: none of
-    // the handled axes), the world MIN maps to the view MAX.
+    // (Left: view_x = −world_y; Bottom: view_y = −world_y), the world MIN
+    // maps to the view MAX.
     let (vx, vy) = match view.projection {
         super::types::ProjectionType::Top => (ext.min_x, ext.min_y),
         super::types::ProjectionType::Front => (ext.min_x, ext.min_y),
-        super::types::ProjectionType::Right => (ext.max_x, ext.min_y),
+        super::types::ProjectionType::Right => (ext.min_x, ext.min_y),
         super::types::ProjectionType::Bottom => (ext.min_x, ext.max_y),
-        super::types::ProjectionType::Left => (ext.min_x, ext.min_y),
+        super::types::ProjectionType::Left => (ext.max_x, ext.min_y),
         _ => (ext.min_x, ext.min_y),
     };
     let sx = view.position_mm[0] + vx * view.scale;
@@ -6335,6 +6344,8 @@ mod tests {
             face_entities: Vec::new(),
             datum: None,
             tolerance: None,
+            axis: None,
+            diameter_id: String::new(),
         }
     }
 

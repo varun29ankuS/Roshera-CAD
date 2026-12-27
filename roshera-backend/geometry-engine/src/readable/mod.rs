@@ -36,6 +36,7 @@ pub mod adjacency;
 pub mod claim;
 pub mod dimensions;
 pub mod features;
+mod flat_chamfers;
 pub mod part;
 pub mod query;
 

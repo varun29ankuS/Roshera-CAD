@@ -594,7 +594,7 @@ pub(crate) fn count_prefix(n: usize) -> String {
 /// State equal features ONCE, with their count (ISO 129-1: "4× R5").
 ///
 /// In each view, the dimensions of one counted kind ([`is_counted_kind`])
-/// whose values print the same (equal to 0.005) become one callout on the
+/// whose values and labels are the same (equal to 0.005) become one callout on the
 /// first of them: its label takes the count and its
 /// [`Dimension2d::members`] names every feature it speaks for. The others
 /// leave the view; they are not omitted -- the certificate reads the members
@@ -610,8 +610,9 @@ pub(crate) fn count_equal_features(drawing: &mut super::types::Drawing) {
     use std::collections::HashMap;
     let tabled = super::layout::tabled_face_ids(drawing);
     for view in &mut drawing.views {
-        // (kind, value in hundredths) -> index of the callout that counts it.
-        let mut head: HashMap<(String, i64), usize> = HashMap::new();
+        // (kind, value in hundredths, label) -> index of the callout that
+        // counts it. Two holes of one size and two depths read differently.
+        let mut head: HashMap<(String, i64, String), usize> = HashMap::new();
         let mut kept: Vec<Dimension2d> = Vec::with_capacity(view.dimensions.len());
         for d in std::mem::take(&mut view.dimensions) {
             let countable = is_counted_kind(&d.kind)
@@ -622,7 +623,11 @@ pub(crate) fn count_equal_features(drawing: &mut super::types::Drawing) {
                 kept.push(d);
                 continue;
             }
-            let key = (d.kind.clone(), (d.value * 100.0).round() as i64);
+            let key = (
+                d.kind.clone(),
+                (d.value * 100.0).round() as i64,
+                d.label.clone(),
+            );
             match head.get(&key) {
                 Some(&i) => {
                     // Where a leader's arrow may reach each member: a point
@@ -655,6 +660,7 @@ pub(crate) fn count_equal_features(drawing: &mut super::types::Drawing) {
                 }
             }
         }
+        pair_both_sides(&mut kept);
         for d in &mut kept {
             if d.members.len() > 1 {
                 d.label = format!("{}{}", count_prefix(d.members.len()), d.label);
@@ -942,12 +948,11 @@ const END_ON_COS: f64 = 0.99;
 /// to decide which view is "axial" for a diameter callout.
 pub(crate) fn view_dir(p: &ProjectionType) -> Option<[f64; 3]> {
     match p {
-        ProjectionType::Front => Some([0.0, -1.0, 0.0]),
-        ProjectionType::Top => Some([0.0, 0.0, -1.0]),
-        ProjectionType::Right => Some([-1.0, 0.0, 0.0]),
-        ProjectionType::Bottom => Some([0.0, 0.0, 1.0]),
-        ProjectionType::Left => Some([1.0, 0.0, 0.0]),
-        _ => None,
+        ProjectionType::Isometric | ProjectionType::Custom { .. } => None,
+        _ => {
+            let w = super::projection::looking_along(*p);
+            Some([w.x, w.y, w.z])
+        }
     }
 }
 
@@ -990,6 +995,21 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// spans are zero, so the lowest view index keeps it), and one with no faces
 /// is exempt.
 pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
+    // Two holes on one line -- blind ones drilled towards each other from
+    // opposite faces, or one through each of two walls -- print on one circle
+    // and are two holes: dropped as one stated twice, the far one was called
+    // out by nothing (scorecard parts L3_D3_C2_000030 and L2_D1_C2_000066).
+    let holes = drawing.hole_features.as_ref();
+    let two_holes = |a: &Dimension2d, b: &Dimension2d| {
+        let stack = |d: &Dimension2d| {
+            let hf = holes?;
+            d.entities.iter().find_map(|&f| hf.stack_of_drill_face(f))
+        };
+        match (stack(a), stack(b)) {
+            (Some(p), Some(q)) => p.drill_faces.iter().all(|f| !q.drill_faces.contains(f)),
+            _ => false,
+        }
+    };
     // ── Pass A: same-view same-interval dedup ────────────────────────────────
     for view in &mut drawing.views {
         let vdir = view_dir(&view.projection);
@@ -1098,14 +1118,17 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
                     _ => false,
                 };
                 let both_round_here = (vi.axis3.is_none() && vj.axis3.is_none())
-                    || (vi.kind == "diameter" && end_on(vi) && end_on(vj));
+                    || (matches!(vi.kind.as_str(), "diameter" | "hole_callout")
+                        && end_on(vi)
+                        && end_on(vj));
+                let in_line = two_holes(vi, vj);
                 let distinct_features = vi.kind == vj.kind
-                    && is_counted_kind(&vi.kind)
+                    && (is_counted_kind(&vi.kind) || (in_line && vi.kind == "hole_callout"))
                     && both_round_here
                     && !vi.entities.is_empty()
                     && !vj.entities.is_empty()
                     && vi.entities.iter().all(|e| !vj.entities.contains(e))
-                    && (lins[i].across - lins[j].across).abs() >= tol_int;
+                    && ((lins[i].across - lins[j].across).abs() >= tol_int || in_line);
                 if distinct_features {
                     continue;
                 }
@@ -1893,6 +1916,13 @@ pub fn standard_drawing_hlr_with_projection(
             model, solid_id, source, proj, name, pos, scale, min_span, None, None,
         )?);
     }
+    // The part's holes first: the dedup asks them whether two diameters that
+    // print on one circle are two holes.
+    let dims = super::arcs::drafting_dimensions(model, solid_id);
+    let bore_faces = super::arcs::closed_bore_faces(model, solid_id);
+    drawing.round_part = super::round_part::detect_round_part(model, solid_id, &dims);
+    drawing.hole_features =
+        super::hole_features::detect_hole_features(model, solid_id, drawing.round_part.as_ref());
     dedup_dimensions_global(&mut drawing);
 
     // ── Hole table (Task 17, fix round 1) ─────────────────────────────────────
@@ -1910,11 +1940,6 @@ pub fn standard_drawing_hlr_with_projection(
     // walk) those bores read `omitted` and the sheet refuses at export, which is
     // the certificate telling the truth about a sheet that was always
     // incomplete. The fix is to table the bores, not to lower the bar.
-    let dims = super::arcs::drafting_dimensions(model, solid_id);
-    let bore_faces = super::arcs::closed_bore_faces(model, solid_id);
-    drawing.round_part = super::round_part::detect_round_part(model, solid_id, &dims);
-    drawing.hole_features =
-        super::hole_features::detect_hole_features(model, solid_id, drawing.round_part.as_ref());
     attach_hole_table_from_dims(&dims, &bore_faces, &mut drawing);
     // A freeform outline (an aerofoil) is stated by its ordinate table.
     super::profile_table::attach_profile_table(model, solid_id, &mut drawing);
@@ -2174,11 +2199,11 @@ fn raster_tessellation(
 /// shop reader sees a recognizable solid, not see-through HLR edges.
 ///
 /// The camera is the render module's canonical isometric — the SAME
-/// (−1,−1,−1)/√3 direction and right/up basis the wireframe [`ProjectionType::
+/// (−1,1,−1)/√3 direction and right/up basis the wireframe [`ProjectionType::
 /// Isometric`] projection uses. Both are now derived from the one shared
 /// definition `render::camera_basis(CanonicalView::Isometric)`, so they share
-/// the octant camera and the page axes `right = (1,−1,0)/√2`,
-/// `up = (−1,−1,2)/√6` exactly — the shaded solid lands in the same pose the
+/// the octant camera and the page axes `right = (1,1,0)/√2`,
+/// `up = (−1,1,2)/√6` exactly — the shaded solid lands in the same pose the
 /// wireframe occupies (drawing-iso-mismatch fix: the arms previously used
 /// independent iso bases and disagreed by an octant).
 ///
@@ -4260,6 +4285,11 @@ fn build_sheet(
         }
         t_step = std::time::Instant::now();
     };
+    // The part's features, found once by the plan for every sheet of the
+    // search. Its holes are set first: the dedup asks them whether two
+    // diameters that print on one circle are two holes.
+    drawing.round_part = plan.features.round.clone();
+    drawing.hole_features = plan.features.holes.clone();
     dedup_dimensions_global(&mut drawing);
     step("dedup_dimensions_global");
 
@@ -4269,12 +4299,8 @@ fn build_sheet(
     // material-side qualifier (bore = concave cylindrical face) keeps the
     // part's own OD / boss faces out of the table.
     let t_tail = std::time::Instant::now();
-    // The part's features, found once by the plan for every sheet of the
-    // search.
     let dims = &plan.features.drafting;
     let bore_faces = &plan.features.bore_faces;
-    drawing.round_part = plan.features.round.clone();
-    drawing.hole_features = plan.features.holes.clone();
     attach_hole_table_from_dims(dims, bore_faces, &mut drawing);
     step("attach_hole_table_from_dims");
     // A freeform outline (an aerofoil) is stated by its ordinate table.
@@ -5273,6 +5299,16 @@ fn whole_part_extents(dims: &[crate::readable::DimensionRecord]) -> [f64; 3] {
     ]
 }
 
+/// The world axis a principal view looks along; `None` for any other view.
+pub(crate) fn line_of_sight(projection: &ProjectionType) -> Option<usize> {
+    match projection {
+        ProjectionType::Front => Some(1),
+        ProjectionType::Top | ProjectionType::Bottom => Some(2),
+        ProjectionType::Right | ProjectionType::Left => Some(0),
+        _ => None,
+    }
+}
+
 /// Populate `drawing.hole_sites` and `drawing.axial_view_idx` from
 /// pre-computed dimension records.  Called from `standard_drawing_auto`
 /// which extracts `dims` once and shares them with the section builder.
@@ -5321,14 +5357,6 @@ fn attach_hole_table_from_dims(
     let part_extents = whole_part_extents(&dims);
 
     let mut sites = build_hole_table(&dims, part_extents);
-    if let Some(hf) = &drawing.hole_features {
-        // The row states the whole stack, THRU/blind read from topology.
-        let mut called_out = hf.callout_faces();
-        if let Some(rp) = &drawing.round_part {
-            called_out.extend(rp.callout_faces());
-        }
-        super::hole_features::restate_hole_sites(&mut sites, hf, &called_out);
-    }
     if sites.is_empty() {
         // No cylindrical bores — no hole table.
         return;
@@ -5360,27 +5388,32 @@ fn attach_hole_table_from_dims(
         .map(|(i, _)| i)
         .unwrap_or(2); // default Z
 
-    // Find the view that is axial for the dominant bore axis: the camera
-    // must look nearly along that axis.
-    // view_dir returns the direction the camera looks INTO the scene:
-    //   Front → [0,-1,0], Top → [0,0,-1], Right → [-1,0,0]
-    let axial_view_idx = drawing.views.iter().enumerate().find_map(|(i, v)| {
-        let vd = match v.projection {
-            ProjectionType::Front => [0.0_f64, -1.0, 0.0],
-            ProjectionType::Top => [0.0, 0.0, -1.0],
-            ProjectionType::Right => [-1.0, 0.0, 0.0],
-            ProjectionType::Bottom => [0.0, 0.0, 1.0],
-            ProjectionType::Left => [1.0, 0.0, 0.0],
-            _ => return None,
-        };
-        // The camera is axial when |vd[dominant]| ≈ 1.
-        if vd[dominant_bore_axis].abs() > 0.9 {
-            Some(i)
-        } else {
-            None
-        }
-    });
+    // The table's view: the first that looks along the most common bore axis.
+    let axial_view_idx = drawing
+        .views
+        .iter()
+        .position(|v| line_of_sight(&v.projection) == Some(dominant_bore_axis));
     drawing.axial_view_idx = axial_view_idx;
+
+    if let Some(hf) = &drawing.hole_features {
+        // The row states the whole stack, THRU/blind read from topology.
+        let mut called_out = hf.callout_faces();
+        if let Some(rp) = &drawing.round_part {
+            called_out.extend(rp.callout_faces());
+        }
+        if let Some(along) = super::layout::table_line_of_sight(drawing) {
+            called_out.extend(
+                sites
+                    .iter()
+                    .filter(|s| !s.is_round_along(along))
+                    .flat_map(|s| s.face_entities.iter().copied()),
+            );
+        }
+        let looking = axial_view_idx
+            .and_then(|i| drawing.views.get(i))
+            .and_then(|v| view_dir(&v.projection));
+        super::hole_features::restate_hole_sites(&mut sites, hf, &called_out, looking);
+    }
 
     // Attach axial-view 2D centres to each site.
     //
@@ -5552,6 +5585,124 @@ fn attach_hole_table_from_dims(
         }
     }
     drawing.hole_sites = sites;
+    call_out_untabled_holes(drawing);
+    say_far_side(drawing);
+}
+
+/// A hole with no row in the table is stated by its diameter's callout, where
+/// it is round, so that callout says what the row would have: size, depth and
+/// entry (`Ø5 ↧ 12`). A bare `Ø5` leaves how deep to drill to be guessed.
+fn call_out_untabled_holes(drawing: &mut super::types::Drawing) {
+    let Some(along) = super::layout::table_line_of_sight(drawing) else {
+        return;
+    };
+    let unit = drawing.document_unit;
+    let stated: Vec<(Vec<u32>, String)> = drawing
+        .hole_sites
+        .iter()
+        .filter(|s| !s.is_round_along(along))
+        .filter_map(|s| {
+            let stack = drawing.hole_features.as_ref().and_then(|hf| {
+                s.face_entities
+                    .iter()
+                    .find_map(|&f| hf.stack_of_drill_face(f))
+            });
+            let label = match stack {
+                Some(stack) => stack.label(),
+                None if s.depth_mm.is_some() => format!("{} {}", s.dia_label, s.depth_label),
+                None => return None,
+            };
+            Some((s.face_entities.clone(), drafting_number_text(&label, unit)))
+        })
+        .collect();
+    for d in drawing.views.iter_mut().flat_map(|v| &mut v.dimensions) {
+        if d.kind != "diameter" {
+            continue;
+        }
+        let hole = stated
+            .iter()
+            .find(|(faces, _)| d.entities.iter().any(|e| faces.contains(e)));
+        if let Some((_, label)) = hole {
+            d.label.clone_from(label);
+        }
+    }
+}
+
+/// What a callout ends with when its hole is drilled, or counterbored, from
+/// the side the view does not show.
+const FAR_SIDE: &str = " FAR SIDE";
+
+/// A callout stands in the view its hole is round in, which shows one side of
+/// the part. A hole that is worked from the other side says so: without it a
+/// machinist drills the face they are looking at.
+fn say_far_side(drawing: &mut super::types::Drawing) {
+    let Some(hf) = &drawing.hole_features else {
+        return;
+    };
+    for view in &mut drawing.views {
+        let Some(looking) = view_dir(&view.projection) else {
+            continue;
+        };
+        for d in &mut view.dimensions {
+            // A bare diameter says nothing of a depth or a counterbore.
+            let full = d.kind == "hole_callout"
+                || (d.kind == "diameter" && d.label.contains(['\u{21A7}', '\u{2334}', '\u{2335}']));
+            let far = full
+                && d.entities
+                    .iter()
+                    .find_map(|&f| hf.stack_of_drill_face(f))
+                    .is_some_and(|s| s.is_worked_from_behind(looking));
+            if far {
+                d.label.push_str(FAR_SIDE);
+            }
+        }
+    }
+}
+
+/// Equal holes drilled from both faces at the same places: one callout, "8×
+/// Ø3.3 ↧ 10.1, 4 EACH SIDE", in place of two whose leaders end on the same
+/// circles. `kept` holds a view's callouts with their members counted and
+/// their counts not yet written. Any far hole without its near one leaves
+/// both callouts as they are.
+fn pair_both_sides(kept: &mut Vec<Dimension2d>) {
+    let centre = |d: &Dimension2d| [0.5 * (d.a[0] + d.b[0]), 0.5 * (d.a[1] + d.b[1])];
+    let places = |d: &Dimension2d| {
+        if d.member_points.is_empty() {
+            vec![centre(d)]
+        } else {
+            d.member_points.clone()
+        }
+    };
+    let mut far = 0;
+    while far < kept.len() {
+        let near = kept[far].label.strip_suffix(FAR_SIDE).and_then(|base| {
+            kept.iter().position(|n| {
+                n.kind == "diameter" && n.kind == kept[far].kind && n.label == base && {
+                    let (p, q) = (places(n), places(&kept[far]));
+                    let on =
+                        |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < PATTERN_TOL;
+                    p.len() == q.len() && q.iter().all(|a| p.iter().any(|b| on(a, b)))
+                }
+            })
+        });
+        let Some(near) = near else {
+            far += 1;
+            continue;
+        };
+        let other = kept.remove(far);
+        let n = &mut kept[if near > far { near - 1 } else { near }];
+        let mut members = |d: &Dimension2d| {
+            if d.members.is_empty() {
+                vec![dimension_identity(d)]
+            } else {
+                d.members.clone()
+            }
+        };
+        let (own, theirs) = (members(n), members(&other));
+        n.label = format!("{}, {} EACH SIDE", n.label, own.len());
+        n.member_points = places(n);
+        n.members = own.into_iter().chain(theirs).collect();
+    }
 }
 
 // ── Section view (Task 9) ──────────────────────────────────────────────────────
@@ -6140,12 +6291,18 @@ fn choose_section_plane(
     };
 
     // Attempt to find a meaningful plane origin from hole sites.
-    if !drawing.hole_sites.is_empty() {
-        let first_group = &drawing.hole_sites[0].group;
-        let group_sites: Vec<&super::hole_table::HoleSite> = drawing
-            .hole_sites
+    // Only the bores that run along the view's axis have the two offsets read
+    // here: a side hole's are measured in another view.
+    let round_sites: Vec<&super::hole_table::HoleSite> = drawing
+        .hole_sites
+        .iter()
+        .filter(|s| s.is_round_along(dom_ax))
+        .collect();
+    if let Some(first) = round_sites.first() {
+        let group_sites: Vec<&super::hole_table::HoleSite> = round_sites
             .iter()
-            .filter(|s| &s.group == first_group)
+            .copied()
+            .filter(|s| s.group == first.group)
             .collect();
 
         // Average the group's X/Y position offsets to get a centroid.
@@ -6225,8 +6382,7 @@ fn choose_section_plane(
         };
         let plane_hits = |axis: usize| -> usize {
             let plane_coord = origin[axis] - datum_origin[axis];
-            drawing
-                .hole_sites
+            round_sites
                 .iter()
                 .filter(|s| {
                     site_offset(s, axis)
@@ -6254,17 +6410,24 @@ fn choose_section_plane(
         // what it cuts, not by how many holes it crosses -- two Ø6.6 bolt
         // holes outnumber a Ø30 bore with a boss under it, but the section a
         // drafter draws goes through the bore.
-        let centres: Vec<([f64; 3], f64)> = drawing
-            .hole_sites
-            .iter()
-            .filter_map(|s| s.world_centre.map(|c| (c, s.diameter_mm)))
-            .collect();
+        //
+        // A bore has no coordinate along its own axis, only the face it was
+        // drilled from: counted there, two side holes drew the section onto
+        // the end of the part, where it cut nothing.
+        let centres_across = |axis: usize| -> Vec<([f64; 3], f64)> {
+            drawing
+                .hole_sites
+                .iter()
+                .filter(|s| !s.runs_along(axis))
+                .filter_map(|s| s.world_centre.map(|c| (c, s.diameter_mm)))
+                .collect()
+        };
         // A ROUND part keeps the section through its axis -- the one that
         // shows the bore and the raised face / hub profile. On a rotated
         // bolt circle the row search moved it onto two bolt holes instead.
         if let Some(rp) = &drawing.round_part {
             origin[chosen_axis] = rp.centre[chosen_axis];
-        } else if !centres.is_empty() {
+        } else {
             // Pass THROUGH holes: the centroid of a group lands between its
             // members whenever they are not symmetric about one of them (a
             // 2×2 grid's centroid is the gap in the middle, and SECTION A-A
@@ -6273,14 +6436,15 @@ fn choose_section_plane(
             // the centroid), and move the plane there only when it cuts more
             // than the plane already chosen.
             let score_at = |axis: usize, coord: f64| -> f64 {
-                centres
+                centres_across(axis)
                     .iter()
                     .filter(|(o, _)| (o[axis] - coord).abs() < 0.5)
                     .map(|(_, d)| *d)
                     .sum()
             };
             let best_row = |axis: usize| -> (f64, f64) {
-                let n_c = centres.len() as f64;
+                let centres = centres_across(axis);
+                let n_c = centres.len().max(1) as f64;
                 let centroid = centres.iter().map(|(c, _)| c[axis]).sum::<f64>() / n_c;
                 let mut best = (0.0_f64, origin[axis]);
                 let mut best_dist = f64::INFINITY;

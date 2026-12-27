@@ -514,7 +514,8 @@ class Binder:
         if good:
             rows = [r for q in legs if fits(q) for r in q[1]]
             return dict(status="confirmed", true=min(good[0][0], key=lambda l: abs(l - d["value"])),
-                        what="chamfer " + good[0][2], row=good[0][1][0], rows=rows, feat=good[0][2])
+                        what="chamfer " + good[0][2], row=good[0][1][0], rows=rows, feat=good[0][2],
+                        alike=sum(1 for q in legs if fits(q)))
         if here:
             return dict(status="contradicted", true=here[0][0][0], what="chamfer " + here[0][2], row=here[0][1][0],
                         rows=[r for r in here[0][1]], feat=here[0][2])
@@ -745,12 +746,47 @@ class Binder:
         return best or dict(status="unresolved", why="no slot of that width there")
 
 
+def wrong_side(sheet, model, views, flips):
+    """Views that show another side than the one they are named after. A view printed by our own program carries its
+    name, so it has no freedom left: laid out left for right it is a mirror image. And a blind hole seen from the
+    side it opens on has its rim in plain sight; from behind the rim is hidden."""
+    out = []
+    for n, v in views.items():
+        s = sheet["views"][n]
+        if not s.get("named"):
+            continue
+        if flips.get(n):
+            out.append("view %s is a mirror image: it is laid out from the opposite side" % n)
+            continue
+        i, j = OTHER[v.w].index(v.ax["h"][0]), OTHER[v.w].index(v.ax["v"][0])
+        blind = [h for h in model.t["holes"] if h["w"] == v.w and not h["thru"] and len(h["open"]) == 1]
+
+        def rim(h, seen):
+            r = max([q["r"] for q in h["steps"] if "r" in q] or [0])
+            for x, y, q, shown in s["rims"]:
+                p = (v.at("h", x), v.at("v", y))
+                if shown == seen and abs(q * v.scale["h"] - r) < .02 and math.dist(p, (h["c"][i], h["c"][j])) < .05:
+                    return True
+            return False
+        for h in blind:
+            facing = v.toward == h["open"][0]
+            twin = any(g is not h and math.dist(g["c"], h["c"]) < .05 and g["open"] != h["open"] for g in blind)
+            if not twin and rim(h, not facing) and not rim(h, facing):
+                out.append("view %s draws hole %s %s, it opens on the %s side" % (
+                    n, h["id"], "hidden" if facing else "in plain sight", "near" if facing else "far"))
+    return out
+
+
 def orient(sheet, model, reach):
     """The way the part was laid on the sheet: the turn (of 24) and, for each side view, which side it shows, that
     fit the drawn outlines and let most printed dimensions touch something. It never looks at our own report."""
     bbox = model.t["bbox"]
     size = [b - a for a, b in zip(*bbox)]
     best = None
+    # Views that carry their names say which side they show. What a reader would infer from the callouts facing them
+    # is not needed there, and is wrong where a callout says FAR SIDE; of two readings that fit the printed values
+    # equally, the one that finds the views drawn as they are named is taken.
+    named = any(v.get("named") for v in sheet["views"].values())
     boxed = {n: v for n, v in sheet["views"].items() if v["kind"] in ("ortho", "section") and not v.get("partial")}
     for rot in rotations():
         ratios = []
@@ -795,15 +831,18 @@ def orient(sheet, model, reach):
                                   for q in h["steps"]]
                             lo_r = min(rr, key=lambda q: q[0][0])[1]
                             hi_r = max(rr, key=lambda q: q[0][1])[1]
-                            if not h["thru"] and tw in h["open"] or h["thru"] and (hi_r - lo_r) * tw > 1e-3:
+                            if named:
+                                pass
+                            elif not h["thru"] and tw in h["open"] or h["thru"] and (hi_r - lo_r) * tw > 1e-3:
                                 c += .1     # a called-out hole is seen from the side it opens, or is widest, on
-                        if len(b.get("rows", [])) == 2 and d["kind"] == "linear":
+                        if len(b.get("rows", [])) == 2 and d["kind"] == "linear" and not named:
                             c += .1         # and a pocket with its depth printed from the side it is cut from
                 got.append((c, not fl, fl))
             top = max(got)
             flips[n] = top[2]
             score += top[0]
-        key = (score, -err)
+        side = len(wrong_side(sheet, model, make_views(sheet, rot, bbox, flips), flips)) if named else 0
+        key = (round(score, 6), -side, -err)
         if best is None or key > best[0]:
             best = (key, rot, flips)
     if best is None:
