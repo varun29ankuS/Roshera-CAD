@@ -32,8 +32,8 @@ struct Strip {
     old: [VertexId; 2],
 }
 
-struct Work<'m> {
-    model: &'m mut BRepModel,
+pub(super) struct Work<'m> {
+    pub(super) model: &'m mut BRepModel,
     at: Vector3,
     same: f64,
     points: Vec<(Point3, VertexId)>,
@@ -51,16 +51,29 @@ fn key(s: Support) -> SupportKey {
     }
 }
 
-fn broken(what: impl Into<String>) -> OperationError {
+pub(super) fn broken(what: impl Into<String>) -> OperationError {
     OperationError::InternalError(format!("mixed corner: {}", what.into()))
 }
 
-fn numeric(e: crate::math::MathError) -> OperationError {
+pub(super) fn numeric(e: crate::math::MathError) -> OperationError {
     OperationError::NumericalError(format!("mixed corner: {e}"))
 }
 
+impl<'m> Work<'m> {
+    /// A corner round `at`; points within `same` are one vertex.
+    pub(super) fn new(model: &'m mut BRepModel, at: Vector3, same: f64) -> Self {
+        Self {
+            model,
+            at,
+            same,
+            points: Vec::new(),
+            touched: HashMap::new(),
+        }
+    }
+}
+
 impl Work<'_> {
-    fn vertex(&mut self, p: Vector3) -> VertexId {
+    pub(super) fn vertex(&mut self, p: Vector3) -> VertexId {
         let p = p + self.at;
         if let Some(&(_, v)) = self
             .points
@@ -74,7 +87,7 @@ impl Work<'_> {
         v
     }
 
-    fn edge(&mut self, curve: Box<dyn Curve>, from: Vector3, to: Vector3) -> EdgeId {
+    pub(super) fn edge(&mut self, curve: Box<dyn Curve>, from: Vector3, to: Vector3) -> EdgeId {
         let (a, b) = (self.vertex(from), self.vertex(to));
         let curve = self.model.curves.add(curve);
         self.model.edges.add(Edge::new(
@@ -88,7 +101,12 @@ impl Work<'_> {
     }
 
     /// The arc of the ball centred at `c` between two of its contacts.
-    fn arc(&mut self, c: Vector3, from: Vector3, to: Vector3) -> OperationResult<EdgeId> {
+    pub(super) fn arc(
+        &mut self,
+        c: Vector3,
+        from: Vector3,
+        to: Vector3,
+    ) -> OperationResult<EdgeId> {
         let (a, b) = (from - c, to - c);
         let turn = a.cross(&b);
         let arc = Arc::with_x_axis(
@@ -118,7 +136,12 @@ impl Work<'_> {
 
     /// Fills the gap in `lp` just before position `at` with `pieces`, in
     /// whatever order joins the two sides.
-    fn bridge(&mut self, lp: LoopId, at: usize, mut pieces: Vec<EdgeId>) -> OperationResult<()> {
+    pub(super) fn bridge(
+        &mut self,
+        lp: LoopId,
+        at: usize,
+        mut pieces: Vec<EdgeId>,
+    ) -> OperationResult<()> {
         let (before, after) = {
             let l = self
                 .model
@@ -166,7 +189,7 @@ impl Work<'_> {
         Ok(())
     }
 
-    fn face(
+    pub(super) fn face(
         &mut self,
         surface: Box<dyn Surface>,
         boundary: Vec<(EdgeId, bool)>,
@@ -191,12 +214,55 @@ impl Work<'_> {
 
 /// The boundary round a patch, its corners' order given, turned so that the
 /// patch lies on its left seen from outside.
-fn wound(boundary: Vec<(EdgeId, bool)>, left: bool) -> Vec<(EdgeId, bool)> {
+pub(super) fn wound(boundary: Vec<(EdgeId, bool)>, left: bool) -> Vec<(EdgeId, bool)> {
     if left {
         boundary
     } else {
         boundary.into_iter().rev().map(|(e, f)| (e, !f)).collect()
     }
+}
+
+/// Puts the corner's new faces into the shell the `touched` ones are in,
+/// measures those again, and drops the `old` vertices nothing ends on now.
+pub(super) fn finish(
+    model: &mut BRepModel,
+    solid: SolidId,
+    faces: &[FaceId],
+    touched: impl IntoIterator<Item = FaceId>,
+    mut old: Vec<VertexId>,
+) -> OperationResult<()> {
+    let touched: Vec<FaceId> = touched.into_iter().collect();
+    let shells = model.solids.get(solid).map(|s| {
+        let inner = s.inner_shells.iter().chain(&s.peer_shells);
+        std::iter::once(&s.outer_shell)
+            .chain(inner)
+            .copied()
+            .collect::<Vec<_>>()
+    });
+    let home = shells.into_iter().flatten().find(|&s| {
+        model
+            .shells
+            .get(s)
+            .is_some_and(|s| touched.iter().any(|f| s.faces.contains(f)))
+    });
+    let shell = home
+        .and_then(|s| model.shells.get_mut(s))
+        .ok_or_else(|| broken("the corner's faces are in no shell"))?;
+    for &f in faces {
+        shell.add_face(f);
+    }
+    for f in touched {
+        crate::tessellation::surface::measure_and_set_face_uv_bounds(model, f);
+    }
+    old.sort_unstable();
+    old.dedup();
+    for (_, e) in model.edges.iter() {
+        old.retain(|&v| v != e.start_vertex && v != e.end_vertex);
+    }
+    for v in old {
+        model.vertices.remove(v);
+    }
+    Ok(())
 }
 
 impl CornerPlan {
@@ -214,13 +280,7 @@ impl CornerPlan {
         for i in 0..n {
             strips.push(self.strip(i, surgeries, fillet_of)?);
         }
-        let mut w = Work {
-            at: self.ring.at,
-            same: super::roll::JOIN * ball,
-            points: Vec::new(),
-            touched: HashMap::new(),
-            model,
-        };
+        let mut w = Work::new(model, self.ring.at, super::roll::JOIN * ball);
 
         // End the ordinary fillets where the ball leaves them.
         for (i, strip) in strips.iter().enumerate() {
@@ -297,14 +357,11 @@ impl CornerPlan {
 
         // Close every face round the corner.
         for (i, strip) in strips.iter().enumerate() {
-            let lp = w.boundary_of(strip.face)?;
-            let at = w.take_out(lp, strip.cap)?;
             let pieces = match caps.get(&i) {
                 Some(&cap) => vec![cap],
                 None => w.touched.remove(&(false, i)).unwrap_or_default(),
             };
-            w.bridge(lp, at, pieces)?;
-            w.model.edges.remove(strip.cap);
+            w.close_strip(strip.face, strip.cap, pieces)?;
         }
         for f in 0..n {
             let (one, two) = (strips[f].long[1], strips[self.rig.after(f)].long[0]);
@@ -316,33 +373,10 @@ impl CornerPlan {
             return Err(broken("a curve of the corner lies on no face"));
         }
 
-        let model = w.model;
-        let shell = model
-            .solids
-            .get(solid)
-            .map(|s| s.outer_shell)
-            .and_then(|s| model.shells.get_mut(s))
-            .ok_or_else(|| broken("the solid has no shell"))?;
-        for &f in &faces {
-            shell.add_face(f);
-        }
-        for f in strips
-            .iter()
-            .map(|s| s.face)
-            .chain(self.ring.faces.iter().copied())
-        {
-            crate::tessellation::surface::measure_and_set_face_uv_bounds(model, f);
-        }
-        let mut gone: Vec<VertexId> = strips.iter().flat_map(|s| s.old).collect();
-        gone.push(self.vertex);
-        gone.sort_unstable();
-        gone.dedup();
-        for (_, e) in model.edges.iter() {
-            gone.retain(|&v| v != e.start_vertex && v != e.end_vertex);
-        }
-        for v in gone {
-            model.vertices.remove(v);
-        }
+        let touched = strips.iter().map(|s| s.face);
+        let touched = touched.chain(self.ring.faces.iter().copied());
+        let old = strips.iter().flat_map(|s| s.old).chain([self.vertex]);
+        finish(w.model, solid, &faces, touched, old.collect())?;
         Ok(faces)
     }
 
@@ -438,7 +472,7 @@ impl CornerPlan {
 
 impl Work<'_> {
     /// Moves one end of a straight edge to `p`.
-    fn restart(
+    pub(super) fn restart(
         &mut self,
         edge: EdgeId,
         old: VertexId,
@@ -505,6 +539,34 @@ impl Work<'_> {
         Ok(())
     }
 
+    /// Where `edge` starts and ends, going away from `here`, from the corner.
+    pub(super) fn span(&self, edge: EdgeId, here: VertexId) -> OperationResult<(Vector3, Vector3)> {
+        let (a, b) = self.ends(edge, true)?;
+        let far = if a == here { b } else { a };
+        let at = |v: VertexId| {
+            self.model
+                .vertices
+                .get(v)
+                .map(|v| Vector3::new(v.position[0], v.position[1], v.position[2]) - self.at)
+                .ok_or_else(|| broken("an edge has no end"))
+        };
+        Ok((at(here)?, at(far)?))
+    }
+
+    /// Ends a strip with `pieces` in place of its `cap`.
+    pub(super) fn close_strip(
+        &mut self,
+        face: FaceId,
+        cap: EdgeId,
+        pieces: Vec<EdgeId>,
+    ) -> OperationResult<()> {
+        let lp = self.boundary_of(face)?;
+        let at = self.take_out(lp, cap)?;
+        self.bridge(lp, at, pieces)?;
+        self.model.edges.remove(cap);
+        Ok(())
+    }
+
     fn boundary_of(&self, face: FaceId) -> OperationResult<LoopId> {
         self.model
             .faces
@@ -529,7 +591,12 @@ impl Work<'_> {
 
     /// The boundary of `face` in which `one` and `two` follow each other, and
     /// the position of the later one.
-    fn between(&self, face: FaceId, one: EdgeId, two: EdgeId) -> OperationResult<(LoopId, usize)> {
+    pub(super) fn between(
+        &self,
+        face: FaceId,
+        one: EdgeId,
+        two: EdgeId,
+    ) -> OperationResult<(LoopId, usize)> {
         let loops = self
             .model
             .faces

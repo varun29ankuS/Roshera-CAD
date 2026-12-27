@@ -2149,10 +2149,17 @@ fn dispatch_generic(
                     })
                 }
             };
+            // An event from before two chamfers could meet beside a sharp edge
+            // was refused (or dropped the edges) there, and still is.
+            let join_corners = inner
+                .get("join_corners")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let options = ChamferOptions {
                 chamfer_type,
                 propagation,
                 first_faces,
+                join_corners,
                 ..ChamferOptions::default()
             };
             let _faces =

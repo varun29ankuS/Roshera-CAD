@@ -18,9 +18,13 @@
 //! they are in. A corner outside what is proved is refused with the reason.
 
 mod close;
+mod pair;
 mod patch;
 mod rig;
 mod roll;
+
+pub(crate) use pair::Blend;
+pub(super) use patch::{ArcBasis, Trig};
 
 use super::blend_graph::{BlendGraph, BlendVertexKind};
 use super::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
@@ -173,11 +177,12 @@ impl CornerPlan {
     }
 }
 
-/// Every corner of the selection where convex and concave edges meet: how it
-/// will be made, or why it cannot be.
+/// Every corner of the selection where convex and concave edges meet, or where
+/// two blended edges meet a sharp one: how it will be made, or why it cannot be.
 #[derive(Default)]
 pub(crate) struct Corners {
     pub(crate) plans: Vec<CornerPlan>,
+    pub(crate) pairs: Vec<pair::PairPlan>,
     pub(crate) unmade: BTreeMap<VertexId, Unmade>,
 }
 
@@ -210,6 +215,7 @@ impl Corners {
                 met.entry(v).or_default().insert(e, r.unwrap_or(0.0));
             }
         }
+        let round = |e: EdgeId| radius_of(e).map(Blend::Round);
         for (vertex, chosen) in met {
             if chosen.len() < 2 || left_open.contains(&vertex) {
                 continue;
@@ -219,6 +225,12 @@ impl Corners {
                 // Not a corner this module knows; the ordinary checks speak.
                 Err(_) => continue,
             };
+            if chosen.values().any(|&r| r < 0.0) {
+                continue;
+            }
+            if out.add_pair(model, &ring, &round, &|e| chosen.contains_key(&e)) {
+                continue;
+            }
             let kinds: HashSet<bool> = (0..ring.len())
                 .filter(|&i| chosen.contains_key(&ring.edges[i]))
                 .map(|i| ring.convex[i])
@@ -249,7 +261,63 @@ impl Corners {
                 }
             }
         }
+        out.give_up_crowded_pairs(model);
         out
+    }
+
+    /// The corners of `edges`, all bevelled, where two of them meet a sharp one.
+    pub(crate) fn of_pairs(
+        model: &BRepModel,
+        solid: SolidId,
+        edges: &[EdgeId],
+        blend: &dyn Fn(EdgeId) -> Option<Blend>,
+        left_open: &[VertexId],
+    ) -> Self {
+        let mut out = Self::default();
+        let mut met: BTreeMap<VertexId, usize> = BTreeMap::new();
+        for e in edges.iter().filter_map(|&e| model.edges.get(e)) {
+            for v in [e.start_vertex, e.end_vertex] {
+                *met.entry(v).or_default() += 1;
+            }
+        }
+        for (vertex, count) in met {
+            if count != 2 || left_open.contains(&vertex) {
+                continue;
+            }
+            if let Ok(ring) = rig::read(model, solid, vertex) {
+                out.add_pair(model, &ring, blend, &|e| edges.contains(&e));
+            }
+        }
+        out.give_up_crowded_pairs(model);
+        out
+    }
+
+    /// Whether the corner is one of two blended edges and a sharp one, now
+    /// planned or known to be unmade.
+    fn add_pair(
+        &mut self,
+        model: &BRepModel,
+        ring: &rig::Ring,
+        blend: &dyn Fn(EdgeId) -> Option<Blend>,
+        chosen: &dyn Fn(EdgeId) -> bool,
+    ) -> bool {
+        match pair::PairPlan::of(ring, blend, chosen).map(|p| p.and_then(|p| p.checked(model))) {
+            None => return false,
+            Some(Ok(p)) => self.pairs.push(p),
+            Some(Err(why)) => drop(self.unmade.insert(ring.vertex, why)),
+        }
+        true
+    }
+
+    fn give_up_crowded_pairs(&mut self, model: &BRepModel) {
+        let crowded: Vec<(VertexId, Unmade)> = self
+            .pairs
+            .iter()
+            .filter_map(|p| Some((p.vertex(), p.crowded(model, &self.pairs)?)))
+            .collect();
+        self.pairs
+            .retain(|p| !crowded.iter().any(|(v, _)| *v == p.vertex()));
+        self.unmade.extend(crowded);
     }
 
     /// Gives up the corners with an edge that the corners at its two ends, of any
@@ -289,7 +357,8 @@ impl Corners {
     }
 
     pub(crate) fn vertices(&self) -> impl Iterator<Item = VertexId> + '_ {
-        self.plans.iter().map(|p| p.vertex)
+        let pairs = self.pairs.iter().map(|p| p.vertex());
+        self.plans.iter().map(|p| p.vertex).chain(pairs)
     }
 
     pub(crate) fn has(&self, vertex: VertexId) -> bool {

@@ -721,7 +721,7 @@ pub fn solve_spine_for_edge_with_schedule(
 /// dispatch arm, which routes to marching (if
 /// [`SpineOptions::enable_marching`]) or returns `Ok(None)` so the
 /// legacy bisector path picks the case up.
-fn effective_plane(surface: &dyn Surface, tolerance: &Tolerance) -> Option<Plane> {
+pub(super) fn effective_plane(surface: &dyn Surface, tolerance: &Tolerance) -> Option<Plane> {
     if let Some(p) = surface.as_any().downcast_ref::<Plane>() {
         return Some(p.clone());
     }

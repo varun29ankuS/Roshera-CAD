@@ -12,10 +12,13 @@ use super::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
 use super::edge_blend_topology::{
     coalesce_smooth_cocurve_chains, resolve_coalesced, splice_blend_edge, BlendEdgeSurgery,
 };
-use super::fillet::get_face_oriented_normal;
+use super::fillet::{bore_rim_room, face_axial_extent, get_face_oriented_normal, runs_round};
 use super::lifecycle::{self, OpSpec};
+use super::mixed_corner::{Blend, Corners};
 use super::mixed_kind_corner_cap::SeamContinuity;
-use super::orientation::orient_face_for_outward;
+use super::orientation::{orient_face_for_outward, orient_face_for_outward_at};
+use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_bevel_to_end_faces};
+use super::wedge::{drop_voids, hidden_under, Wedge};
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::{
@@ -23,12 +26,13 @@ use crate::primitives::{
     edge::{Edge, EdgeId, EdgeOrientation, ManifoldKind},
     face::{Face, FaceId, FaceOrientation},
     r#loop::{Loop, LoopType},
+    shell::ShellId,
     solid::{BlendKind, SolidId},
     surface::Surface,
     topology_builder::BRepModel,
     vertex::VertexId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Options for chamfer operations
 #[derive(Debug, Clone)]
@@ -75,6 +79,11 @@ pub struct ChamferOptions {
     /// The face an edge's first distance (and its angle) is measured on. An
     /// edge not named here takes the first of its faces in the shell's order.
     pub first_faces: HashMap<EdgeId, FaceId>,
+
+    /// Two chamfers that meet where a third edge stays sharp run on and are cut
+    /// against each other. `false` refuses such a corner, as every chamfer
+    /// recorded before this existed did.
+    pub join_corners: bool,
 }
 
 impl Default for ChamferOptions {
@@ -90,6 +99,7 @@ impl Default for ChamferOptions {
             partial_corner_vertices: Vec::new(),
             seam_continuity: SeamContinuity::default(),
             first_faces: HashMap::new(),
+            join_corners: true,
         }
     }
 }
@@ -202,6 +212,12 @@ fn chamfer_edges_unguarded(
     // `validate_no_shared_corners` blanket reject). Atomic — the
     // model is untouched if pre-flight fails.
     if options.common.validate_before {
+        let pairs = pair_corners(model, solid_id, &edges, &options);
+        if let Some(refusal) = pairs.refusal() {
+            return Err(refusal);
+        }
+        let mut cleared = options.partial_corner_vertices.clone();
+        cleared.extend(pairs.vertices());
         // D-1 — the request's largest setback distance, driving the
         // same-kind blend-scar proximity gate inside
         // `validate_can_apply`. Conservative upper bound across the
@@ -218,7 +234,7 @@ fn chamfer_edges_unguarded(
             OpSpec::ChamferEdges {
                 solid_id,
                 edges: &edges,
-                partial_corner_vertices: &options.partial_corner_vertices,
+                partial_corner_vertices: &cleared,
                 setback: max_setback,
             },
         )?;
@@ -229,21 +245,6 @@ fn chamfer_edges_unguarded(
     lifecycle::with_rollback(model, move |model| {
         // Validate inputs
         validate_chamfer_inputs(model, solid_id, &edges, &options)?;
-
-        // Capture input edges before the Vec is consumed by propagation.
-        let input_edges_for_record: Vec<u32> = edges.clone();
-        // Capture each referenced edge's persistent-id (if any), aligned 1:1 with
-        // `input_edges_for_record`. #27: replay binds the chamfer to its edge by
-        // this durable PID so a topology-changing upstream mould that renumbers /
-        // consumes the named edge is caught as a typed DanglingReference rather
-        // than chamfering a wrong edge. `null` when the edge carries no PID.
-        let input_edge_pids_for_record: Vec<serde_json::Value> = input_edges_for_record
-            .iter()
-            .map(|&e| match model.edge_pid(e) {
-                Some(p) => serde_json::Value::String(p.as_u128().to_string()),
-                None => serde_json::Value::Null,
-            })
-            .collect();
 
         // CF-α: snapshot endpoint vertex IDs of every requested edge
         // *before* `splice_blend_edge` destroys the edge. After
@@ -320,7 +321,7 @@ fn chamfer_edges_unguarded(
         // edge — it steers the post-flight validation failure onto a TYPED
         // refusal (see the `validate_result` gate below) so the -all path never
         // leaks a raw open-geometry `InvalidBRep`.
-        let (selected_edges, dropped_unsupported_corners) = {
+        let (selected_edges, dropped_unsupported_corners, pairs) = {
             // Ensure edge convexity / dihedral attributes are cached before the
             // classifier reads them (mirrors `blend_graph::build`, which
             // classifies every blend edge up front). Non-destructive — stamps
@@ -331,6 +332,7 @@ fn chamfer_edges_unguarded(
             for &eid in &selected_edges {
                 let _ = super::edge_classification::classify_and_cache(model, eid);
             }
+            let pairs = pair_corners(model, solid_id, &selected_edges, &options);
             let exempt_vertices: HashSet<VertexId> = {
                 let mut ex: HashSet<VertexId> =
                     options.partial_corner_vertices.iter().copied().collect();
@@ -349,6 +351,7 @@ fn chamfer_edges_unguarded(
                         }
                     }
                 }
+                ex.extend(pairs.vertices());
                 ex
             };
             let chamferable: HashSet<EdgeId> = selected_edges
@@ -374,6 +377,9 @@ fn chamfer_edges_unguarded(
             );
             if retained.len() < chamferable.len() {
                 if retained.is_empty() {
+                    if let Some(refusal) = pairs.refusal() {
+                        return Err(refusal);
+                    }
                     // Every chamferable edge is incident to an unsupported
                     // corner — nothing can be bevelled. Refuse cleanly
                     // (transactional via the enclosing `with_rollback`) with a
@@ -409,9 +415,14 @@ fn chamfer_edges_unguarded(
                     .into_iter()
                     .filter(|e| keep_chamferable.contains(e) || !chamferable.contains(e))
                     .collect();
-                (reduced, true)
+                // A corner that lost an edge is not the corner planned.
+                let left = pair_corners(model, solid_id, &reduced, &options);
+                if let Some(refusal) = left.refusal() {
+                    return Err(refusal);
+                }
+                (reduced, true, left)
             } else {
-                (selected_edges, false)
+                (selected_edges, false, pairs)
             }
         };
 
@@ -457,8 +468,17 @@ fn chamfer_edges_unguarded(
             Some(&miter_map)
         };
 
+        // #27: the event names the edges bevelled (propagation adds some, a
+        // corner that cannot be made drops some), each with its persistent id if
+        // it has one, so that replay binds to the edge itself and a changed part
+        // is caught as a dangling reference.
+        let edge_pids: Vec<serde_json::Value> = selected_edges
+            .iter()
+            .map(|&e| serde_json::json!(model.edge_pid(e).map(|p| p.as_u128().to_string())))
+            .collect();
+
         // Where the two sides differ, the event has to say which face takes the
-        // first distance, for every edge chamfered (propagation adds some).
+        // first distance, for every edge.
         let sided: Option<SidedEdges> = match options.chamfer_type {
             ChamferType::EqualDistance(_) => None,
             _ => Some(sided_edges(model, solid_id, &selected_edges, &options)?),
@@ -480,14 +500,26 @@ fn chamfer_edges_unguarded(
             map
         };
 
+        let mut voids: Vec<ShellId> = Vec::new();
+        for &e in &selected_edges {
+            let under = voids_under(model, solid_id, e, &selected_edges, &options);
+            voids.extend(under.map_err(OperationError::InvalidGeometry)?);
+        }
+
         // Create chamfer faces for each edge. Closed-edge (rim) chamfers
         // perform their topology surgery inline and return `None`; open
         // edges return `Some(surgery)` for the 4-face splice below.
         let mut chamfer_faces = Vec::new();
         let mut surgeries: Vec<BlendEdgeSurgery> = Vec::new();
         for &edge_id in &selected_edges {
-            let (face_id, surgery) =
-                create_edge_chamfer(model, solid_id, edge_id, &options, miter_overrides)?;
+            let (face_id, surgery) = create_edge_chamfer(
+                model,
+                solid_id,
+                edge_id,
+                &selected_edges,
+                &options,
+                miter_overrides,
+            )?;
             chamfer_faces.push(face_id);
             if let Some(mut s) = surgery {
                 // Chamfer-α — stamp corner-shared flags. With the flag
@@ -503,10 +535,12 @@ fn chamfer_edges_unguarded(
                 // in fillet.rs::create_fillet_chain.
                 let v0_partial_opt_in = options.partial_corner_vertices.contains(&s.original_v0);
                 let v1_partial_opt_in = options.partial_corner_vertices.contains(&s.original_v1);
-                s.original_v0_corner_shared =
-                    corner_set.is_corner(s.original_v0) || v0_partial_opt_in;
-                s.original_v1_corner_shared =
-                    corner_set.is_corner(s.original_v1) || v1_partial_opt_in;
+                s.original_v0_corner_shared = corner_set.is_corner(s.original_v0)
+                    || v0_partial_opt_in
+                    || pairs.has(s.original_v0);
+                s.original_v1_corner_shared = corner_set.is_corner(s.original_v1)
+                    || v1_partial_opt_in
+                    || pairs.has(s.original_v1);
                 surgeries.push(s);
             }
         }
@@ -524,10 +558,10 @@ fn chamfer_edges_unguarded(
         // `find_blend_cap_edges_at_vertex` is O(1) per corner.
         if let Some(solid) = model.solids.get_mut(solid_id) {
             for s in &surgeries {
-                if s.original_v0_corner_shared {
+                if s.original_v0_corner_shared && !pairs.has(s.original_v0) {
                     solid.record_corner_cap_edge(s.original_v0, s.cap_v0_edge, BlendKind::Chamfer);
                 }
-                if s.original_v1_corner_shared {
+                if s.original_v1_corner_shared && !pairs.has(s.original_v1) {
                     solid.record_corner_cap_edge(s.original_v1, s.cap_v1_edge, BlendKind::Chamfer);
                 }
             }
@@ -550,6 +584,17 @@ fn chamfer_edges_unguarded(
             )?;
             chamfer_faces.extend(cap_faces);
         }
+        if !pairs.pairs.is_empty() {
+            let bevel_of: HashMap<EdgeId, FaceId> = selected_edges
+                .iter()
+                .copied()
+                .zip(chamfer_faces.iter().copied())
+                .collect();
+            for pair in &pairs.pairs {
+                pair.build(model, solid_id, &surgeries, &bevel_of)?;
+            }
+        }
+        drop_voids(model, solid_id, &voids);
 
         // Persistent-id lineage (#11, slice 40-E): the first `selected_edges`
         // faces in `chamfer_faces` are the per-edge bevels (one pushed per edge,
@@ -654,6 +699,9 @@ fn chamfer_edges_unguarded(
             }
         }
 
+        ends_on_flat_faces(model, solid_id, &chamfer_faces)?;
+        leaves_no_sliver(model, solid_id, &chamfer_faces)?;
+
         // Validate result if requested.
         if options.common.validate_result {
             if let Err(e) = validate_chamfered_solid(model, solid_id) {
@@ -700,7 +748,7 @@ fn chamfer_edges_unguarded(
                 .collect()
         };
         if let Some(solid) = model.solids.get_mut(solid_id) {
-            for &eid in &input_edges_for_record {
+            for &eid in &selected_edges {
                 solid.record_blended_edge(eid, BlendKind::Chamfer);
             }
             for vid in surviving_endpoints {
@@ -769,19 +817,9 @@ fn chamfer_edges_unguarded(
             ChamferType::DistanceAngle(d, a) => (Some(d), None, Some(a)),
             ChamferType::Angle(a) => (None, None, Some(a)),
         };
-        let (recorded_edges, recorded_pids, first_faces, first_face_pids) = match sided {
-            None => (
-                input_edges_for_record,
-                input_edge_pids_for_record,
-                None,
-                None,
-            ),
-            Some(s) => (
-                selected_edges,
-                s.edge_pids,
-                Some(s.first_faces),
-                Some(s.first_face_pids),
-            ),
+        let (first_faces, first_face_pids) = match sided {
+            None => (None, None),
+            Some(s) => (Some(s.first_faces), Some(s.first_face_pids)),
         };
         model.record_operation(
             crate::operations::recorder::RecordedOperation::new("chamfer_edges")
@@ -798,10 +836,11 @@ fn chamfer_edges_unguarded(
                     "preserve_edges": options.preserve_edges,
                     "pending_mixed_kind_corners": pending_after_call,
                     "partial_corner_vertices": partial_corner_vertices_payload,
-                    "edge_pids": recorded_pids,
+                    "join_corners": options.join_corners,
+                    "edge_pids": edge_pids,
                 }))
                 .with_input_solids([solid_id as u64])
-                .with_input_edges(recorded_edges.iter().map(|&e| e as u64))
+                .with_input_edges(selected_edges.iter().map(|&e| e as u64))
                 .with_output_solids([solid_id as u64])
                 .with_output_faces(chamfer_faces.iter().map(|&f| f as u64)),
         );
@@ -817,10 +856,62 @@ fn chamfer_edges_unguarded(
     })
 }
 
-/// The edges of a chamfer whose two sides differ, as its event names them: per
-/// edge its persistent id, and the face its first distance is measured on.
+/// The corners where two of `edges` meet an edge that stays sharp, planned.
+fn pair_corners(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edges: &[EdgeId],
+    options: &ChamferOptions,
+) -> Corners {
+    if !options.join_corners {
+        return Corners::default();
+    }
+    let bevel = |e: EdgeId| {
+        let (first, other) = first_and_second_face(model, solid_id, e, options).ok()?;
+        let (on_first, on_other) = setbacks(model, e, first, other, &options.chamfer_type).ok()?;
+        Some(Blend::Bevel {
+            first,
+            on_first,
+            on_other,
+        })
+    };
+    let left_open = &options.partial_corner_vertices;
+    Corners::of_pairs(model, solid_id, edges, &bevel, left_open)
+}
+
+/// The voids the bevel of `edge_id`, one of `edges`, takes with it, or why what
+/// is hidden there is in its way.
+fn voids_under(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edge_id: EdgeId,
+    edges: &[EdgeId],
+    options: &ChamferOptions,
+) -> Result<Vec<ShellId>, String> {
+    let Ok((first, other)) = first_and_second_face(model, solid_id, edge_id, options) else {
+        return Ok(Vec::new());
+    };
+    let Ok((d1, d2)) = setbacks(model, edge_id, first, other, &options.chamfer_type) else {
+        return Ok(Vec::new());
+    };
+    let wedge = Wedge {
+        edge: edge_id,
+        sides: [(first, d1), (other, d2)],
+        radius: None,
+    };
+    let ends_at = |v: VertexId| {
+        let touch = |e: &&EdgeId| {
+            let e = model.edges.get(**e);
+            e.is_some_and(|e| e.start_vertex == v || e.end_vertex == v)
+        };
+        edges.iter().filter(touch).count() == 1
+    };
+    hidden_under(model, solid_id, &wedge, &ends_at)
+}
+
+/// The faces an event names for a chamfer whose two sides differ: per edge, the
+/// one its first distance is measured on.
 struct SidedEdges {
-    edge_pids: Vec<serde_json::Value>,
     first_faces: Vec<FaceId>,
     first_face_pids: Vec<serde_json::Value>,
 }
@@ -839,7 +930,6 @@ fn sided_edges(
         .map(|&e| first_and_second_face(model, solid_id, e, options).map(|(first, _)| first))
         .collect::<OperationResult<Vec<FaceId>>>()?;
     Ok(SidedEdges {
-        edge_pids: edges.iter().map(|&e| pid(model.edge_pid(e))).collect(),
         first_face_pids: first_faces
             .iter()
             .map(|&f| pid(model.face_pid(f)))
@@ -860,6 +950,7 @@ fn create_edge_chamfer(
     model: &mut BRepModel,
     solid_id: SolidId,
     edge_id: EdgeId,
+    bevelled: &[EdgeId],
     options: &ChamferOptions,
     miter_overrides: Option<&MiterOverrideMap>,
 ) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
@@ -903,82 +994,75 @@ fn create_edge_chamfer(
         );
     }
 
-    // Create chamfer based on type. Open-edge creators return a
-    // non-optional surgery; wrap in `Some` to match the unified return
-    // shape that closed-edge dispatch above uses.
-    match &options.chamfer_type {
-        ChamferType::EqualDistance(dist) => create_equal_distance_chamfer(
-            model,
-            solid_id,
-            edge_id,
-            face1_id,
-            face2_id,
-            *dist,
-            miter_overrides,
-            &options.partial_corner_vertices,
-        )
-        .map(|(f, s)| (f, Some(s))),
-        ChamferType::TwoDistances(dist1, dist2) => create_two_distance_chamfer(
-            model,
-            solid_id,
-            edge_id,
-            face1_id,
-            face2_id,
-            *dist1,
-            *dist2,
-            miter_overrides,
-            &options.partial_corner_vertices,
-        )
-        .map(|(f, s)| (f, Some(s))),
-        ChamferType::DistanceAngle(dist, angle) => create_distance_angle_chamfer(
-            model,
-            solid_id,
-            edge_id,
-            face1_id,
-            face2_id,
-            *dist,
-            *angle,
-            miter_overrides,
-            &options.partial_corner_vertices,
-        )
-        .map(|(f, s)| (f, Some(s))),
-        ChamferType::Angle(angle) => create_angle_chamfer(
-            model,
-            solid_id,
-            edge_id,
-            face1_id,
-            face2_id,
-            *angle,
-            miter_overrides,
-            &options.partial_corner_vertices,
-        )
-        .map(|(f, s)| (f, Some(s))),
-    }
-}
-
-/// Create equal distance chamfer
-#[allow(clippy::too_many_arguments)]
-fn create_equal_distance_chamfer(
-    model: &mut BRepModel,
-    solid_id: SolidId,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    distance: f64,
-    miter_overrides: Option<&MiterOverrideMap>,
-    partial_corner_vertices: &[VertexId],
-) -> OperationResult<(FaceId, BlendEdgeSurgery)> {
+    let (first, other) = setbacks(model, edge_id, face1_id, face2_id, &options.chamfer_type)?;
     create_two_distance_chamfer(
         model,
         solid_id,
         edge_id,
         face1_id,
         face2_id,
-        distance,
-        distance,
+        first,
+        other,
+        bevelled,
         miter_overrides,
-        partial_corner_vertices,
+        &options.partial_corner_vertices,
     )
+    .map(|(f, s)| (f, Some(s)))
+}
+
+/// How far in a chamfer starts on the first and on the second face of an open
+/// edge.
+fn setbacks(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    face1_id: FaceId,
+    face2_id: FaceId,
+    chamfer_type: &ChamferType,
+) -> OperationResult<(f64, f64)> {
+    match *chamfer_type {
+        ChamferType::EqualDistance(d) => Ok((d, d)),
+        ChamferType::TwoDistances(d1, d2) => Ok((d1, d2)),
+        ChamferType::DistanceAngle(distance, angle) => {
+            let face_angle = compute_face_angle(model, edge_id, face1_id, face2_id)?;
+            Ok((
+                distance,
+                distance * (angle.sin() / (face_angle - angle).sin()),
+            ))
+        }
+        ChamferType::Angle(angle) => {
+            let face_angle = compute_face_angle(model, edge_id, face1_id, face2_id)?;
+            if angle <= 0.0 || angle >= face_angle {
+                return Err(OperationError::InvalidGeometry(format!(
+                    "Chamfer angle {} rad must be in (0, {}) rad (dihedral)",
+                    angle, face_angle
+                )));
+            }
+
+            // Derive face1 width from the edge's arc length so the chamfer
+            // scales with the feature instead of being a hardcoded constant.
+            // 1/10 of edge length is a conservative default that keeps the
+            // chamfer well within the adjacent faces for typical geometry.
+            let mut edge = model
+                .edges
+                .get(edge_id)
+                .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
+                .clone();
+            let edge_length = edge
+                .length(&model.curves, Tolerance::default())
+                .map_err(|e| OperationError::NumericalError(format!("Edge length: {:?}", e)))?;
+            if !edge_length.is_finite() || edge_length <= 0.0 {
+                return Err(OperationError::FeatureTooSmall);
+            }
+            let distance1 = (edge_length * 0.1).max(Tolerance::default().distance() * 10.0);
+            let denom = (face_angle - angle).sin();
+            if denom.abs() < 1e-12 {
+                return Err(OperationError::NumericalError(
+                    "Degenerate chamfer triangle (face_angle − angle ≈ 0)".to_string(),
+                ));
+            }
+            Ok((distance1, distance1 * angle.sin() / denom))
+        }
+    }
 }
 
 /// Create two-distance chamfer — the shared open-edge pipeline every
@@ -1000,6 +1084,7 @@ fn create_two_distance_chamfer(
     face2_id: FaceId,
     distance1: f64,
     distance2: f64,
+    bevelled: &[EdgeId],
     miter_overrides: Option<&MiterOverrideMap>,
     partial_corner_vertices: &[VertexId],
 ) -> OperationResult<(FaceId, BlendEdgeSurgery)> {
@@ -1037,6 +1122,17 @@ fn create_two_distance_chamfer(
         &mut chamfer_data.offset_points2,
         partial_corner_vertices,
     )?;
+    run_bevel_to_end_faces(
+        model,
+        edge_id,
+        [face1_id, face2_id],
+        [distance1, distance2],
+        bevelled,
+        [
+            &mut chamfer_data.offset_points1,
+            &mut chamfer_data.offset_points2,
+        ],
+    )?;
 
     let chamfer_surface = create_ruled_chamfer_surface(model, &chamfer_data)?;
     let surface_id = model.surfaces.add(chamfer_surface);
@@ -1058,103 +1154,6 @@ fn create_two_distance_chamfer(
     Ok((face_id, surgery))
 }
 
-/// Create distance-angle chamfer
-#[allow(clippy::too_many_arguments)]
-fn create_distance_angle_chamfer(
-    model: &mut BRepModel,
-    solid_id: SolidId,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    distance: f64,
-    angle: f64,
-    miter_overrides: Option<&MiterOverrideMap>,
-    partial_corner_vertices: &[VertexId],
-) -> OperationResult<(FaceId, BlendEdgeSurgery)> {
-    // Compute second distance from angle
-    let face_angle = compute_face_angle(model, edge_id, face1_id, face2_id)?;
-    let distance2 = distance * (angle.sin() / (face_angle - angle).sin());
-
-    create_two_distance_chamfer(
-        model,
-        solid_id,
-        edge_id,
-        face1_id,
-        face2_id,
-        distance,
-        distance2,
-        miter_overrides,
-        partial_corner_vertices,
-    )
-}
-
-/// Create angle-based chamfer.
-///
-/// `angle` is the chamfer plane's angle (in radians) measured from
-/// `face1` toward `face2`. The chamfer width on `face1` defaults to a
-/// fraction of the underlying edge's arc length; the width on `face2`
-/// follows from the law of sines in the chamfer triangle:
-///
-/// `d2 = d1 · sin(angle) / sin(face_angle − angle)`
-///
-/// where `face_angle` is the dihedral angle between the two adjacent
-/// faces.
-#[allow(clippy::too_many_arguments)]
-fn create_angle_chamfer(
-    model: &mut BRepModel,
-    solid_id: SolidId,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    angle: f64,
-    miter_overrides: Option<&MiterOverrideMap>,
-    partial_corner_vertices: &[VertexId],
-) -> OperationResult<(FaceId, BlendEdgeSurgery)> {
-    let face_angle = compute_face_angle(model, edge_id, face1_id, face2_id)?;
-    if angle <= 0.0 || angle >= face_angle {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Chamfer angle {} rad must be in (0, {}) rad (dihedral)",
-            angle, face_angle
-        )));
-    }
-
-    // Derive face1 width from the edge's arc length so the chamfer
-    // scales with the feature instead of being a hardcoded constant.
-    // 1/10 of edge length is a conservative default that keeps the
-    // chamfer well within the adjacent faces for typical geometry.
-    let mut edge = model
-        .edges
-        .get(edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
-        .clone();
-    let edge_length = edge
-        .length(&model.curves, Tolerance::default())
-        .map_err(|e| OperationError::NumericalError(format!("Edge length: {:?}", e)))?;
-    if !edge_length.is_finite() || edge_length <= 0.0 {
-        return Err(OperationError::FeatureTooSmall);
-    }
-    let distance1 = (edge_length * 0.1).max(Tolerance::default().distance() * 10.0);
-    let denom = (face_angle - angle).sin();
-    if denom.abs() < 1e-12 {
-        return Err(OperationError::NumericalError(
-            "Degenerate chamfer triangle (face_angle − angle ≈ 0)".to_string(),
-        ));
-    }
-    let distance2 = distance1 * angle.sin() / denom;
-
-    create_two_distance_chamfer(
-        model,
-        solid_id,
-        edge_id,
-        face1_id,
-        face2_id,
-        distance1,
-        distance2,
-        miter_overrides,
-        partial_corner_vertices,
-    )
-}
-
 /// Resolve `(d_lat, d_cap)` distances for a closed-rim chamfer, where
 /// `d_lat` is the axial pullback along the cylinder and `d_cap` is the
 /// radial pullback on the cap face. Cylinder rims always have a π/2
@@ -1170,9 +1169,9 @@ fn create_angle_chamfer(
 ///   * `DistanceAngle(d, a)` — by law of sines in the chamfer triangle
 ///     with a π/2 dihedral, the second distance is `d · tan(a)`. The
 ///     base distance `d` is on `face1` (same orientation convention as
-///     [`create_distance_angle_chamfer`]).
+///     [`setbacks`]).
 ///   * `Angle(a)` — the base distance defaults to one-tenth of the
-///     edge arc-length (matching [`create_angle_chamfer`]); the second
+///     edge arc-length (matching [`setbacks`]); the second
 ///     follows by `tan(a)` as above. For a closed rim
 ///     `edge_length = 2π·R`, so `Angle` typically requires a small
 ///     cylinder radius to keep `d_cap < R`.
@@ -1262,7 +1261,7 @@ fn chamfer_distances_for_closed_edge(
                      cylinder-rim chamfer (dihedral = π/2)"
                 )));
             }
-            // Match `create_angle_chamfer`'s default: distance1 = 1/10
+            // Match `setbacks`' default: distance1 = 1/10
             // of the underlying edge's arc-length. For a closed rim
             // that's 2π·R / 10. We cannot reach `length()` without a
             // mutable handle to curves here, so derive it from the
@@ -1366,10 +1365,7 @@ fn create_closed_edge_chamfer(
     let plane2 = surf2.as_any().downcast_ref::<Plane>();
     let cyl2 = surf2.as_any().downcast_ref::<Cylinder>();
 
-    // `_plane` is bound for the destructure but no longer read: the rim
-    // top/bottom sign is now derived from the rim's axial position (step 0b),
-    // not the cap plane's (unreliable) stored normal.
-    let (cap_face_id, lat_face_id, _plane, cylinder) = if let (Some(p), Some(c)) = (plane1, cyl2) {
+    let (cap_face_id, lat_face_id, plane, cylinder) = if let (Some(p), Some(c)) = (plane1, cyl2) {
         (face1_id, face2_id, *p, *c)
     } else if let (Some(c), Some(p)) = (cyl1, plane2) {
         (face2_id, face1_id, *p, *c)
@@ -1399,13 +1395,11 @@ fn create_closed_edge_chamfer(
             (r - axis * r.dot(&axis)).normalize().ok()
         })
         .unwrap_or(cylinder.ref_dir);
-    let height_limits = cylinder.height_limits.ok_or_else(|| {
-        OperationError::InvalidGeometry(
-            "Closed-edge chamfer requires a finite cylinder (height_limits set)".to_string(),
-        )
+    // The wall is as tall as its face, not as its surface says: a boolean leaves
+    // the uncut tool's limits on it.
+    let (h_low, h_high) = face_axial_extent(model, lat_face_id, origin, axis).ok_or_else(|| {
+        OperationError::InvalidGeometry("Lateral face has no vertices".to_string())
     })?;
-    let h_low = height_limits[0];
-    let h_high = height_limits[1];
     let height = h_high - h_low;
 
     // ---------- step 0b: rim sign. ----------
@@ -1495,6 +1489,15 @@ fn create_closed_edge_chamfer(
             return Err(OperationError::InvalidGeometry(format!(
                 "Chamfer cap distance {d_cap} too large for bore rim: the chamfered \
                  bore (R+d_cap = {cap_r}) would reach the cap's outer edge ({cap_outer_r})."
+            )));
+        }
+        if let Some(room) =
+            bore_rim_room(model, rim_edge_id, &|_| 0.0).filter(|&r| d_cap >= r - margin)
+        {
+            return Err(OperationError::InvalidGeometry(format!(
+                "Chamfer cap distance {d_cap} too large for bore rim: the widened circle \
+                 (R+d_cap = {cap_r}) would run over the cap's edge or another hole in it; the \
+                 largest size that fits is just under {room}."
             )));
         }
     } else if d_cap >= big_r - margin {
@@ -1616,6 +1619,7 @@ fn create_closed_edge_chamfer(
         )
     };
 
+    let rim_runs_round = runs_round(model, rim_edge_id, axis, ref_dir)?;
     let seam_edge = model
         .edges
         .get(seam_edge_id)
@@ -1641,13 +1645,15 @@ fn create_closed_edge_chamfer(
         .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, tol);
 
     // ---------- step 5: build the new curves. ----------
-    // Cap and lateral trim circles share the cylinder's parametric
-    // direction so loop orientation flags carry the same convention as
-    // the fillet implementation (see step 7).
-    let cap_trim_circle = Arc::circle(origin + axis * cap_h, axis, cap_r)
+    // Cap and lateral trim circles run round the cylinder's axis, whichever way
+    // the rim did: `rim_runs_round` puts that right in the loops' flags.
+    // Each starts at the seam vertex, wherever the part is turned to.
+    let mut cap_trim_circle = Arc::circle(origin + axis * cap_h, axis, cap_r)
         .map_err(|e| OperationError::NumericalError(format!("cap trim circle: {e}")))?;
-    let lat_trim_circle = Arc::circle(origin + axis * lat_seam_h, axis, big_r)
+    cap_trim_circle.x_axis = ref_dir;
+    let mut lat_trim_circle = Arc::circle(origin + axis * lat_seam_h, axis, big_r)
         .map_err(|e| OperationError::NumericalError(format!("lat trim circle: {e}")))?;
+    lat_trim_circle.x_axis = ref_dir;
 
     // Chamfer cross-section is a straight slant — a Line from the
     // lateral seam vertex to the cap seam vertex. (Fillet uses an Arc
@@ -1721,9 +1727,7 @@ fn create_closed_edge_chamfer(
     ));
 
     // ---------- step 7: replace the rim slot in the cap loop. ----------
-    // The cap loop is a single closed circle; preserve its original
-    // orientation flag (forward for top, backward for bottom — see
-    // `create_cylinder_topology`).
+    // The cap loop is a single closed circle: it keeps its direction.
     let cap_orientation = {
         let cap_loop = model
             .loops
@@ -1748,7 +1752,7 @@ fn create_closed_edge_chamfer(
         for (i, edge) in cap_loop.edges.iter_mut().enumerate() {
             if *edge == rim_edge_id {
                 *edge = cap_trim_edge_id;
-                cap_loop.orientations[i] = cap_orientation;
+                cap_loop.orientations[i] = cap_orientation == rim_runs_round;
                 break;
             }
         }
@@ -1759,7 +1763,7 @@ fn create_closed_edge_chamfer(
         let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
             OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
         })?;
-        let rim_orient = lat_loop.orientations[rim_idx_in_lat];
+        let rim_orient = lat_loop.orientations[rim_idx_in_lat] == rim_runs_round;
         let s1 = lat_loop.orientations[seam_idx_first];
         let s2 = lat_loop.orientations[seam_idx_second];
         lat_loop.edges[rim_idx_in_lat] = lat_trim_edge_id;
@@ -1770,14 +1774,8 @@ fn create_closed_edge_chamfer(
         lat_loop.orientations[seam_idx_second] = s2;
     }
 
-    // ---------- step 9: shorten the lateral cylinder in-place. ----------
-    let lat_surface_id = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.surface_id)
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral face missing for surface swap".to_string())
-        })?;
+    // ---------- step 9: shorten the lateral cylinder. ----------
+    // On a surface of its own: other faces may lie on the old one.
     let new_height = new_height_limits[1] - new_height_limits[0];
     let new_origin = origin + axis * new_height_limits[0];
     let mut new_cylinder = Cylinder::new_finite(new_origin, axis, big_r, new_height)
@@ -1797,15 +1795,14 @@ fn create_closed_edge_chamfer(
     // the cylinder ("edge lies off Cylinder surface"). Carrying ref_dir
     // forward keeps every chamfer's angular frame consistent.
     new_cylinder.ref_dir = ref_dir;
-    if model
-        .surfaces
-        .replace(lat_surface_id, Box::new(new_cylinder))
-        .is_none()
-    {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Failed to replace lateral surface {lat_surface_id}"
-        )));
-    }
+    let new_lat_surface = model.surfaces.add(Box::new(new_cylinder));
+    model
+        .faces
+        .get_mut(lat_face_id)
+        .ok_or_else(|| {
+            OperationError::InvalidGeometry("Lateral face missing for surface swap".to_string())
+        })?
+        .surface_id = new_lat_surface;
 
     // ---------- step 10: build the cone surface + blend face. ----------
     // height_limits expects ascending [bottom, top]; for a bore rim the
@@ -1817,21 +1814,20 @@ fn create_closed_edge_chamfer(
     };
     let mut cone = Cone::truncated(cone_apex, cone_axis, cone_half_angle, v_lo, v_hi)
         .map_err(|e| OperationError::NumericalError(format!("Cone blend: {e}")))?;
-    // Cone's intrinsic normal at its parametric midpoint (u=π,
-    // v=midpoint) points in the direction (cos π · ref_dir + sin π ·
-    // ortho)·cos(half_angle) + cone_axis·sin(half_angle), which is
-    // approximately the corner-outward diagonal `cone_axis − ref_dir`.
-    // Since `cone_axis = axis * (-sign)` and the chamfer surface
-    // bridges the cap-pulled-back circle to the lateral-shortened
-    // circle, the geometric outward direction at the blend midpoint
-    // is `axis·sign − ref_dir` — the same diagonal that the fillet
-    // torus uses (away from the cylinder material at u=π).
-    let chamfer_outward_target = axis * sign - ref_dir * radial_out;
-    let blend_orientation = orient_face_for_outward(&cone, chamfer_outward_target)?;
     // Anchor u=0 to the cylinder's ref_dir so the cone's seam aligns
     // with the new lateral seam edge.
     cone.ref_dir = ref_dir;
     cone.angle_limits = Some([0.0, std::f64::consts::TAU]);
+    // Outward is between the two faces' own outward directions at the seam,
+    // whether the rim is raised (a boss's top, a hole's mouth) or hollow (a
+    // boss's foot, a blind hole's floor).
+    let (cap, wall) = if cap_face_id == face1_id {
+        (&face1, &face2)
+    } else {
+        (&face2, &face1)
+    };
+    let outward = plane.normal * cap.orientation.sign() + ref_dir * wall.orientation.sign();
+    let blend_orientation = orient_face_for_outward_at(&cone, outward, 0.0, 0.5 * (v_lo + v_hi))?;
     let cone_surface_id = model.surfaces.add(Box::new(cone));
 
     // Loop sequence — same convention as `cylinder_rim_fillet`:
@@ -3255,7 +3251,7 @@ fn identify_chamfer_corners(
     let cap_synthesis_enabled = chamfer_offsets_uniform(options);
 
     // Vertex → indices into `selected_edges` of incident chamfered edges.
-    let mut vertex_incidence: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut vertex_incidence: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
     for (idx, &edge_id) in selected_edges.iter().enumerate() {
         let edge = model.edges.get(edge_id).ok_or_else(|| {
             OperationError::InvalidGeometry(format!(
@@ -3337,7 +3333,7 @@ fn identify_chamfer_corners(
             // faces (subset of the full corner umbrella; for a convex
             // manifold corner the subset normals point consistently
             // outward).
-            let mut adjacent_set: HashSet<FaceId> = HashSet::new();
+            let mut adjacent_set: BTreeSet<FaceId> = BTreeSet::new();
             for &eidx in edge_indices {
                 let (f1, f2) = get_adjacent_faces(model, solid_id, selected_edges[eidx])?;
                 adjacent_set.insert(f1);
@@ -3374,7 +3370,7 @@ fn identify_chamfer_corners(
         // indicates a non-manifold neighbourhood (e.g. two of the
         // chamfered edges share both their adjacent faces — a
         // degenerate fold) — defer.
-        let mut adjacent_set: HashSet<FaceId> = HashSet::new();
+        let mut adjacent_set: BTreeSet<FaceId> = BTreeSet::new();
         for &eidx in edge_indices {
             let (f1, f2) = get_adjacent_faces(model, solid_id, selected_edges[eidx])?;
             adjacent_set.insert(f1);
@@ -4299,7 +4295,10 @@ fn propagate_by_continuity(
         }
     }
 
-    Ok(selected.into_iter().collect())
+    // In id order, so that one call gives one result.
+    let mut selected: Vec<EdgeId> = selected.into_iter().collect();
+    selected.sort_unstable();
+    Ok(selected)
 }
 
 /// Curve tangent of `edge` at vertex `v`, oriented along the edge's own walk
@@ -6229,6 +6228,7 @@ mod tests {
                 partial_corner_vertices: Vec::new(),
                 seam_continuity: SeamContinuity::C0,
                 first_faces: HashMap::new(),
+                join_corners: true,
             };
 
             let result = chamfer_edges(&mut model, solid_id, vec![*edge_id], opts);

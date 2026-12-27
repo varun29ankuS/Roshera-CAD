@@ -810,6 +810,7 @@ impl OperationsRegistry {
             partial_corner_vertices: Vec::new(),
             seam_continuity: crate::operations::mixed_kind_corner_cap::SeamContinuity::C0,
             first_faces: std::collections::HashMap::new(),
+            join_corners: true,
         };
 
         // Get the solid_id from the first edge's parent face

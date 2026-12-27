@@ -5344,10 +5344,35 @@ async fn dogfood_sequential_adjacent_fillet_refused_typed_over_http() {
     );
 }
 
-/// Two same-kind corner edges in one call WITHOUT the opt-in: the
-/// Task-#82 refusal must now name the supported path — the
-/// `partial_corner_vertices` field and the concrete corner vertex id —
-/// and must not advise the corrupting separate-call sequence.
+/// Two rounds that meet beside a sharp edge are cut against each other: the
+/// block is built, sound, at its exact volume.
+#[tokio::test]
+async fn two_rounds_beside_a_sharp_edge_are_built_over_http() {
+    let state = make_test_state().await;
+    let (uuid, _solid_id, edges) = seed_box(&state, 30.0).await;
+    let (_corner, top_pair, _vertical) = {
+        let guard = state.model.read().await;
+        classify_corner_edges(&guard, &edges, 30.0)
+    };
+    let request = fillet_post(json!({
+        "object": uuid.to_string(),
+        "edges":  [top_pair[0], top_pair[1]],
+        "radius": 4.0,
+    }));
+    let (status, body) = dispatch(&state, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["perception"]["cert"]["sound"], true, "{body}");
+    // The level `h` under the top is inset by `i` on two sides, which takes
+    // `60 i - i^2` off it, integrated over the round.
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let cut = 60.0 * 16.0 * (1.0 - quarter) - 64.0 * (5.0 / 3.0 - 2.0 * quarter);
+    let volume = body["perception"]["volume"].as_f64().expect("volume");
+    assert!((volume - (27000.0 - cut)).abs() < 1e-6, "volume {volume}");
+}
+
+/// Where the caller wants no corner made, the refusal names the supported
+/// path: the `partial_corner_vertices` field and the corner vertex id. It must
+/// not advise the corrupting separate-call sequence.
 #[tokio::test]
 async fn shared_corner_refusal_over_http_names_opt_in_and_vertex() {
     let state = make_test_state().await;
@@ -5362,12 +5387,13 @@ async fn shared_corner_refusal_over_http_names_opt_in_and_vertex() {
         "object": uuid.to_string(),
         "edges":  [top_pair[0], top_pair[1]],
         "radius": 4.0,
+        "mixed_corner": "refuse",
     }));
     let (status, body) = dispatch(&state, request).await;
 
     assert!(
         !status.is_success(),
-        "two same-kind shared-corner edges without opt-in must refuse; body = {body}"
+        "two shared-corner edges must refuse when no corner is wanted; body = {body}"
     );
     assert_eq!(body["success"], false);
     let error_str = body["error"].as_str().unwrap_or("");

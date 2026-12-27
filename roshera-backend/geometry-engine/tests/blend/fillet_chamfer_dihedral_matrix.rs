@@ -32,9 +32,8 @@
 //!   expected volume of a quarter-torus.
 //! * **Tangent propagation** — `PropagationMode::Tangent` across
 //!   non-π/2 dihedrals must not silently fail.
-//! * **Vertex blends** — calls that select two edges sharing a
-//!   vertex must return `OperationError::NotImplemented`-class
-//!   error until Task #82 lands, never produce malformed B-Rep.
+//! * **Vertex blends** — two edges sharing a vertex are cut against
+//!   each other, to a closed form.
 //!
 //! Numerical tolerance: 5 % relative on volume measurements (matches
 //! the rest of the regression suite), 1e-9 absolute on topology
@@ -45,7 +44,7 @@ use geometry_engine::operations::{
     chamfer::{ChamferOptions, ChamferType, PropagationMode as ChamferProp},
     chamfer_edges,
     fillet::{FilletOptions, FilletQuality, FilletType, PropagationMode as FilletProp},
-    fillet_edges, OperationError,
+    fillet_edges,
 };
 use geometry_engine::primitives::curve::Line;
 use geometry_engine::primitives::edge::{Edge, EdgeId, EdgeOrientation};
@@ -104,7 +103,7 @@ fn build_polygon_profile(model: &mut BRepModel, ring: &[(f64, f64)]) -> Vec<Edge
 }
 
 /// Extrude a closed CCW polygon profile along +Z by `height`.
-fn extrude_polygon(model: &mut BRepModel, ring: &[(f64, f64)], height: f64) -> SolidId {
+pub(super) fn extrude_polygon(model: &mut BRepModel, ring: &[(f64, f64)], height: f64) -> SolidId {
     use geometry_engine::operations::extrude::{extrude_profile, ExtrudeOptions};
     let edges = build_polygon_profile(model, ring);
     let opts = ExtrudeOptions {
@@ -863,151 +862,80 @@ fn tangent_propagation_on_polygonal_base_stops_at_sharp_corner() {
 }
 
 // ---------------------------------------------------------------------
-// 7. Vertex-blend rejection. Until Task #82 (corner-sphere blends)
-//    lands, calls that pass two edges meeting at a vertex must
-//    return a typed `NotImplemented` (or equivalent) error, NOT
-//    silently produce broken topology.
+// 7. Two edges of a box that meet at a vertex, the third left sharp: each
+//    blend runs on and is cut by the other. The corner's closed form: a
+//    level `i` in from both edges loses `2 L i - i^2`, integrated over the
+//    depth of the blend.
 // ---------------------------------------------------------------------
 
-#[test]
-fn fillet_rejects_corner_meeting_edges_until_task_82() {
-    // Triangular prism: pick two vertical edges that share the same
-    // top vertex. We approximate "shared corner" by selecting two
-    // distinct vertical edges; they will share top/bottom faces but
-    // not a vertex on a triangular base. Use the box for true shared
-    // corner: two vertical edges of a box meet at a top-face vertex.
-    let mut model = BRepModel::new();
-    let solid = make_box(&mut model, 4.0, 4.0, 4.0);
-
-    // Get two edges of the top face that share a vertex.
-    // Strategy: collect axis-Z edges; for any pair, check if they
-    // share an endpoint.
-    let vertical = edges_along_axis(&model, Vector3::Z);
-    let mut sharing_pair: Option<(EdgeId, EdgeId)> = None;
-    'outer: for i in 0..vertical.len() {
-        for j in (i + 1)..vertical.len() {
-            let a = model.edges.get(vertical[i]).expect("edge a");
-            let b = model.edges.get(vertical[j]).expect("edge b");
-            if a.start_vertex == b.start_vertex
-                || a.start_vertex == b.end_vertex
-                || a.end_vertex == b.start_vertex
-                || a.end_vertex == b.end_vertex
+fn edges_that_meet(model: &BRepModel) -> Vec<EdgeId> {
+    let mut all: Vec<_> = model.edges.iter().collect();
+    all.sort_unstable_by_key(|(id, _)| *id);
+    for (i, (a, ea)) in all.iter().enumerate() {
+        for (b, eb) in &all[i + 1..] {
+            if [ea.start_vertex, ea.end_vertex]
+                .iter()
+                .any(|v| [eb.start_vertex, eb.end_vertex].contains(v))
             {
-                sharing_pair = Some((vertical[i], vertical[j]));
-                break 'outer;
+                return vec![*a, *b];
             }
         }
     }
-    // Vertical box edges don't share endpoints — they're parallel.
-    // Instead, find two perpendicular edges meeting at a top-face
-    // corner: one vertical edge and one top-face edge that share a
-    // vertex at z = top.
-    let pair = match sharing_pair {
-        Some(p) => p,
-        None => {
-            // Find any two edges sharing a vertex.
-            let mut found: Option<(EdgeId, EdgeId)> = None;
-            'outer2: for (id_a, ea) in model.edges.iter() {
-                for (id_b, eb) in model.edges.iter() {
-                    if id_a >= id_b {
-                        continue;
-                    }
-                    if ea.start_vertex == eb.start_vertex
-                        || ea.start_vertex == eb.end_vertex
-                        || ea.end_vertex == eb.start_vertex
-                        || ea.end_vertex == eb.end_vertex
-                    {
-                        found = Some((id_a, id_b));
-                        break 'outer2;
-                    }
-                }
-            }
-            found.expect("box must have at least one pair of edges sharing a vertex")
-        }
-    };
+    panic!("a box has edges that meet")
+}
 
-    let result = fillet_edges(
+#[test]
+fn fillets_of_two_edges_that_meet() {
+    let mut model = BRepModel::new();
+    let solid = make_box(&mut model, 4.0, 4.0, 4.0);
+    let pair = edges_that_meet(&model);
+    let r: f64 = 0.2;
+    fillet_edges(
         &mut model,
         solid,
-        vec![pair.0, pair.1],
+        pair,
         FilletOptions {
-            fillet_type: FilletType::Constant(0.2),
-            radius: 0.2,
+            fillet_type: FilletType::Constant(r),
+            radius: r,
             propagation: FilletProp::None,
             preserve_edges: true,
             quality: FilletQuality::Standard,
             ..Default::default()
         },
-    );
-    match result {
-        Err(OperationError::NotImplemented(_)) => {} // expected
-        Err(OperationError::InvalidGeometry(msg))
-            if msg.to_lowercase().contains("corner")
-                || msg.to_lowercase().contains("vertex")
-                || msg.to_lowercase().contains("blend") => {}
-        Err(other) => panic!(
-            "fillet on corner-meeting edges should return NotImplemented \
-             or a corner/vertex/blend-related InvalidGeometry; got {:?}",
-            other
-        ),
-        Ok(_) => panic!(
-            "fillet on corner-meeting edges succeeded silently — \
-             must be rejected until Task #82 lands"
-        ),
-    }
+    )
+    .expect("two fillets that meet");
+    let pi = std::f64::consts::PI;
+    let cut = 8.0 * r * r * (1.0 - pi / 4.0) - r.powi(3) * (5.0 / 3.0 - pi / 2.0);
+    let v = model.calculate_solid_volume(solid).expect("volume");
+    assert!((v - (64.0 - cut)).abs() < 1e-9, "{v}, not {}", 64.0 - cut);
+    assert!(model.certify_solid(solid).is_sound());
 }
 
 #[test]
-fn chamfer_rejects_corner_meeting_edges_until_task_82() {
+fn chamfers_of_two_edges_that_meet() {
     let mut model = BRepModel::new();
     let solid = make_box(&mut model, 4.0, 4.0, 4.0);
-    let mut found: Option<(EdgeId, EdgeId)> = None;
-    'outer: for (id_a, ea) in model.edges.iter() {
-        for (id_b, eb) in model.edges.iter() {
-            if id_a >= id_b {
-                continue;
-            }
-            if ea.start_vertex == eb.start_vertex
-                || ea.start_vertex == eb.end_vertex
-                || ea.end_vertex == eb.start_vertex
-                || ea.end_vertex == eb.end_vertex
-            {
-                found = Some((id_a, id_b));
-                break 'outer;
-            }
-        }
-    }
-    let pair = found.expect("box has shared-vertex edge pair");
-    let result = chamfer_edges(
+    let pair = edges_that_meet(&model);
+    let d: f64 = 0.2;
+    chamfer_edges(
         &mut model,
         solid,
-        vec![pair.0, pair.1],
+        pair,
         ChamferOptions {
-            chamfer_type: ChamferType::EqualDistance(0.2),
-            distance1: 0.2,
-            distance2: 0.2,
+            chamfer_type: ChamferType::EqualDistance(d),
+            distance1: d,
+            distance2: d,
             symmetric: true,
             propagation: ChamferProp::None,
             preserve_edges: false,
             ..Default::default()
         },
-    );
-    match result {
-        Err(OperationError::NotImplemented(_)) => {}
-        Err(OperationError::InvalidGeometry(msg))
-            if msg.to_lowercase().contains("corner")
-                || msg.to_lowercase().contains("vertex")
-                || msg.to_lowercase().contains("blend") => {}
-        Err(other) => panic!(
-            "chamfer on corner-meeting edges should return NotImplemented \
-             or a corner/vertex/blend-related InvalidGeometry; got {:?}",
-            other
-        ),
-        Ok(_) => panic!(
-            "chamfer on corner-meeting edges succeeded silently — \
-             must be rejected until Task #82 lands"
-        ),
-    }
+    )
+    .expect("two chamfers that meet");
+    let cut = 4.0 * d * d - d.powi(3) / 3.0;
+    let v = model.calculate_solid_volume(solid).expect("volume");
+    assert!((v - (64.0 - cut)).abs() < 1e-9, "{v}, not {}", 64.0 - cut);
+    assert!(model.certify_solid(solid).is_sound());
 }
 
 // ---------------------------------------------------------------------

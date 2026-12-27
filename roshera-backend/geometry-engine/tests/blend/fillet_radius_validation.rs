@@ -227,20 +227,10 @@ fn multi_edge_call_rejected_if_any_edge_violates_bound() {
 }
 
 #[test]
-fn multi_edge_sharing_corner_rejected_with_task_82_message() {
-    // Filleting two edges that meet at a corner requires a vertex
-    // (corner-sphere) blend (Task #82 slice 2), which is not yet
-    // implemented. The fundamental fix shipped alongside Task #89
-    // is to detect this case at the top of `fillet_edges` and
-    // reject the entire call atomically — *before* any topology
-    // surgery runs — rather than crash deep in
-    // `find_third_face_at_vertex` after partial mutation.
-    //
-    // This pins both halves of that contract:
-    //   1. The call returns `NotImplemented` with a message that
-    //      names Task #82, so a human or AI orchestrator can tell
-    //      what the right next step is.
-    //   2. The model is unmodified — face count unchanged.
+fn an_unmade_corner_is_refused_before_anything_changes() {
+    // Two edges that meet at a corner, with the corner left unmade as in an
+    // event from before it could be: the whole call is refused at the top of
+    // `fillet_edges`, naming the corner, and the model is as it was.
     let mut model = BRepModel::new();
     let solid = make_box(&mut model, 4.0, 4.0, 4.0);
 
@@ -279,6 +269,7 @@ fn multi_edge_sharing_corner_rejected_with_task_82_message() {
         fillet_type: FilletType::Constant(0.5),
         radius: 0.5,
         propagation: PropagationMode::None,
+        mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape::Refuse,
         ..Default::default()
     };
     let err = fillet_edges(&mut model, solid, vec![e1, e2], opts)

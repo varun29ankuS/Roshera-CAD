@@ -282,7 +282,12 @@ fn shared_corner_refusal_names_partial_corner_vertices_opt_in() {
     let solid = make_box(&mut model);
     let (e1, e2, corner) = adjacent_top_pair(&model);
 
-    let err = fillet_edges(&mut model, solid, vec![e1, e2], fillet_opts(R, Vec::new()))
+    // As an event from before the two rounds could be cut against each other.
+    let options = FilletOptions {
+        mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape::Refuse,
+        ..fillet_opts(R, Vec::new())
+    };
+    let err = fillet_edges(&mut model, solid, vec![e1, e2], options)
         .expect_err("two same-kind edges sharing a corner without opt-in must refuse");
     let msg = format!("{err:?}");
 

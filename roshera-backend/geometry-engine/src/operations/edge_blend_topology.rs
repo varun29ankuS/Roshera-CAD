@@ -55,7 +55,7 @@ use crate::primitives::{
     topology_builder::BRepModel,
     vertex::VertexId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Data captured at blend-face construction time, consumed by
 /// `splice_blend_edge` to re-stitch the surrounding topology.
@@ -975,7 +975,8 @@ pub(crate) fn coalesce_smooth_cocurve_chains(
     let mut merged: HashMap<EdgeId, EdgeId> = HashMap::new();
     loop {
         // In-solid edges = referenced by some face loop of `solid_id`.
-        let mut in_solid: HashSet<EdgeId> = HashSet::new();
+        // Both sorted: which piece of a split rim is kept must not vary.
+        let mut in_solid: BTreeSet<EdgeId> = BTreeSet::new();
         if let Some(sol) = model.solids.get(solid_id) {
             let mut shells = vec![sol.outer_shell];
             shells.extend_from_slice(&sol.inner_shells);
@@ -998,7 +999,7 @@ pub(crate) fn coalesce_smooth_cocurve_chains(
                 }
             }
         }
-        let mut ve: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
+        let mut ve: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
         for &e in &in_solid {
             if let Some(ed) = model.edges.get(e) {
                 ve.entry(ed.start_vertex).or_default().push(e);

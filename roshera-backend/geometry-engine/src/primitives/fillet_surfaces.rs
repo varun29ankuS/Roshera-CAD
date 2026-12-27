@@ -422,27 +422,20 @@ impl CylindricalFillet {
         self.angle_span[idx]
     }
 
-    /// EXACT chart inversion for STRAIGHT-spine fillets (#70). A straight
-    /// spine carries a constant frame, so the cylindrical chart
-    /// (`u` = axial fraction along the spine, `v` = angular fraction across
-    /// the blend arc) inverts in closed form — the classical cylinder
-    /// inverse mapping (axial projection + `atan2` in the frame plane),
-    /// clamped to the `[0,1]²` domain. `None` for curved spines or
-    /// degenerate inputs (callers fall back to the trait's iterative
-    /// `closest_point`).
-    ///
-    /// Deliberately a SEPARATE method from the `Surface::closest_point`
-    /// trait impl: the orientation validator's edge-midpoint normal probe
-    /// (`primitives::validation::outward_walk_is_forward`) is calibrated
-    /// against the iterative projection's interior-biased convergence at
-    /// tangent contact rails — feeding it the exact boundary parameter
-    /// makes its sidedness test degenerate exactly at G1 seams (verified
-    /// live: the square-prism single-edge fillet false-positives
-    /// "same orientation" when the trait method is made exact). The exact
-    /// chart is consumed where exactness is REQUIRED and boundary-safe:
-    /// the curved-CDT trim-loop projection for crossing-notched fillet
-    /// faces and the #70 crossing planner's live-patch branch check.
+    /// EXACT chart inversion for STRAIGHT-spine fillets (#70), clamped to the
+    /// `[0,1]²` domain: see [`Self::chart`]. `None` for curved spines or
+    /// degenerate inputs.
     pub fn closest_point_analytic(&self, point: &Point3) -> Option<(f64, f64)> {
+        let (u, v) = self.chart(point)?;
+        Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+    }
+
+    /// `(u, v)` of the foot of `point` on the whole cylinder a straight-spine
+    /// fillet lies on. A straight spine carries a constant frame, so the
+    /// cylindrical chart (`u` = axial fraction along the spine, `v` = angular
+    /// fraction across the blend arc) inverts in closed form: axial projection
+    /// and `atan2` in the frame plane, on the turn nearest the arc.
+    fn chart(&self, point: &Point3) -> Option<(f64, f64)> {
         let line = self
             .spine
             .as_any()
@@ -452,7 +445,7 @@ impl CylindricalFillet {
         if len2 <= 1e-20 {
             return None;
         }
-        let u = ((*point - line.start).dot(&dir) / len2).clamp(0.0, 1.0);
+        let u = (*point - line.start).dot(&dir) / len2;
         let spine_point = line.start + dir * u;
         let z = self.axis_at(u).ok()?.normalize().ok()?;
         let x = self.frame_x_at(u);
@@ -465,8 +458,7 @@ impl CylindricalFillet {
             return None;
         }
         let angle = radial.dot(&y).atan2(radial.dot(&x));
-        let v = ((angle - a0) / span).clamp(0.0, 1.0);
-        Some((u, v))
+        Some((u, (nearest_turn(angle, 0.5 * (a0 + a1)) - a0) / span))
     }
 }
 
@@ -493,7 +485,10 @@ impl Surface for CylindricalFillet {
         // points, which is the only way the cross-derivative comes out
         // right when axis_field varies with u.
         let position_at = |u: f64, v: f64| -> MathResult<(Point3, Vector3, Vector3)> {
-            let spine_point = self.spine.evaluate(u)?.position;
+            // Past its ends the spine runs on straight.
+            let on = u.clamp(0.0, 1.0);
+            let end = self.spine.evaluate(on)?;
+            let spine_point = end.position + end.derivative1 * (u - on);
             let z_axis = self.axis_at(u)?.normalize()?;
             let x_axis = self.frame_x_at(u);
             let y_axis = self.frame_y_at(u);
@@ -515,18 +510,18 @@ impl Surface for CylindricalFillet {
         let (start_angle, end_angle) = self.angles_at(u);
 
         // Central finite differences for du, with one-sided fallback at
-        // the parameter boundary. Step size 1e-5 trades round-off (∝ ε/h)
+        // the parameter boundary (or at (u, v), if that is past it). Step size 1e-5 trades round-off (∝ ε/h)
         // against truncation (∝ h²) for f64 in the normal scale band.
         let h = 1.0e-5_f64;
-        let u_plus = (u + h).min(1.0);
-        let u_minus = (u - h).max(0.0);
+        let u_plus = (u + h).min(u.max(1.0));
+        let u_minus = (u - h).max(u.min(0.0));
         let span_u = (u_plus - u_minus).max(1e-12);
         let (p_up, _, _) = position_at(u_plus, v)?;
         let (p_um, _, _) = position_at(u_minus, v)?;
         let du = (p_up - p_um) / span_u;
 
-        let v_plus = (v + h).min(1.0);
-        let v_minus = (v - h).max(0.0);
+        let v_plus = (v + h).min(v.max(1.0));
+        let v_minus = (v - h).max(v.min(0.0));
         let span_v = (v_plus - v_minus).max(1e-12);
         // Analytical dv (exact for the cylinder cross-section at fixed u).
         let dv = {
@@ -637,6 +632,9 @@ impl Surface for CylindricalFillet {
     }
 
     fn closest_point(&self, point: &Point3, tolerance: Tolerance) -> MathResult<(f64, f64)> {
+        if let Some(uv) = self.closest_point_analytic(point) {
+            return Ok(uv);
+        }
         // Newton-Raphson iteration to find closest (u, v) parameter
         let mut u = 0.5;
         let mut v = 0.5;
@@ -666,6 +664,13 @@ impl Surface for CylindricalFillet {
         Ok((u, v))
     }
 
+    fn exact_uv(&self, point: &Point3) -> MathResult<(f64, f64)> {
+        match self.chart(point) {
+            Some(uv) => Ok(uv),
+            None => self.closest_point(point, Tolerance::default()),
+        }
+    }
+
     fn intersect(
         &self,
         other: &dyn Surface,
@@ -691,6 +696,12 @@ impl Surface for CylindricalFillet {
             dir2: eval.dir2,
         })
     }
+}
+
+/// `angle` moved by whole turns to within half a turn of `middle`.
+fn nearest_turn(angle: f64, middle: f64) -> f64 {
+    use std::f64::consts::TAU;
+    angle - TAU * ((angle - middle) / TAU).round()
 }
 
 /// Toroidal fillet surface - constant radius along curved edge
@@ -1228,6 +1239,11 @@ impl Surface for SphericalFillet {
     }
 
     fn closest_point(&self, point: &Point3, _tolerance: Tolerance) -> MathResult<(f64, f64)> {
+        let (u, v) = self.exact_uv(point)?;
+        Ok((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+    }
+
+    fn exact_uv(&self, point: &Point3) -> MathResult<(f64, f64)> {
         // Project point onto sphere surface and map to parameter space
         let to_point = *point - self.center;
         let dist = to_point.magnitude();
@@ -1243,17 +1259,15 @@ impl Surface for SphericalFillet {
         // Polar angle as atan2(hypot(x, y), z): acos(z) loses half its
         // digits near the pole (1e-6 rad came back 1.8e-10 off).
         let theta = dir.x.hypot(dir.y).atan2(dir.z);
-        let phi = dir.y.atan2(dir.x); // azimuthal angle
-        let phi = if phi < 0.0 {
-            phi + std::f64::consts::TAU
-        } else {
-            phi
-        };
+        // The azimuth, on the turn nearest the patch.
+        let middle = 0.5 * (self.v_bounds.0 + self.v_bounds.1);
+        let phi = nearest_turn(dir.y.atan2(dir.x), middle);
 
-        // Map to [0, 1] parameter space
-        let u = ((theta - self.u_bounds.0) / theta_range).clamp(0.0, 1.0);
-        let v = ((phi - self.v_bounds.0) / phi_range).clamp(0.0, 1.0);
-        Ok((u, v))
+        // The patch is [0, 1] by [0, 1].
+        Ok((
+            (theta - self.u_bounds.0) / theta_range,
+            (phi - self.v_bounds.0) / phi_range,
+        ))
     }
 
     fn intersect(

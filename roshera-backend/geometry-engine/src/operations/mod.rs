@@ -35,8 +35,10 @@ pub mod pattern;
 pub mod profile_check;
 pub(crate) mod result_names;
 pub mod revolve;
+mod slanted_end;
 pub mod sweep;
 pub mod transform;
+mod wedge;
 
 // Utility modules
 pub mod imprint;

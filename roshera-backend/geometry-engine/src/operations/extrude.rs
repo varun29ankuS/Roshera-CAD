@@ -94,7 +94,11 @@ fn build_extrusion_loop_topology(
     // 2. One vertical edge per unique bottom vertex — both adjacent
     //    side faces reference this same edge.
     let mut vertical_edge: HashMap<VertexId, EdgeId> = HashMap::new();
-    for &bv in top_vertex.keys().copied().collect::<Vec<_>>().iter() {
+    // In id order: the edges are numbered as they are made, and one profile has
+    // to give the same numbers every time.
+    let mut bottom: Vec<VertexId> = top_vertex.keys().copied().collect();
+    bottom.sort_unstable();
+    for bv in bottom {
         let tv = *top_vertex
             .get(&bv)
             .ok_or_else(|| OperationError::InvalidGeometry("Top vertex map miss".to_string()))?;

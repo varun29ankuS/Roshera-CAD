@@ -98,8 +98,8 @@ fn a_corner_beside_an_ordinary_one_is_skipped_not_fatal() {
             "hole {hole}: built {:?}, skipped {:?}",
             r.built_edges, r.skipped_edges
         );
-        // The one edge the kernel rounds here with mixed corners left out.
-        assert_eq!(r.built_edges.len(), 1, "hole {hole}: {r:?}");
+        // All but the five edges at the two corners at the step's foot.
+        assert_eq!(r.built_edges.len(), 13, "hole {hole}: {r:?}");
         assert_eq!(r.built_edges.len() + r.skipped_edges.len(), n);
         let c = m.certify_solid(s);
         assert!(c.is_sound(), "hole {hole}: {c:?}");

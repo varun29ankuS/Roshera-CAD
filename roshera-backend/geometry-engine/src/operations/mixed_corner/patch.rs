@@ -35,10 +35,10 @@ pub(super) struct Patch {
 
 /// `mid + x cos t + y sin t`.
 #[derive(Clone, Copy)]
-struct Trig {
-    mid: Vector3,
-    x: Vector3,
-    y: Vector3,
+pub(in crate::operations) struct Trig {
+    pub mid: Vector3,
+    pub x: Vector3,
+    pub y: Vector3,
 }
 
 impl Trig {
@@ -47,7 +47,7 @@ impl Trig {
         [0, 1, 2].map(|i| self.mid * arc.w[i] + self.x * arc.c[i] + self.y * arc.s[i])
     }
 
-    fn curve(
+    pub(in crate::operations) fn curve(
         &self,
         arc: &ArcBasis,
         from: f64,
@@ -79,14 +79,14 @@ impl Trig {
 
 /// `cos`, `sin` and the denominator of an arc of less than half a turn, as
 /// homogeneous quadratics.
-struct ArcBasis {
+pub(in crate::operations) struct ArcBasis {
     c: [f64; 3],
     s: [f64; 3],
     w: [f64; 3],
 }
 
 impl ArcBasis {
-    fn new(from: f64, to: f64) -> Self {
+    pub(in crate::operations) fn new(from: f64, to: f64) -> Self {
         let mid = 0.5 * (from + to);
         Self {
             c: [from.cos(), mid.cos(), to.cos()],
@@ -102,7 +102,11 @@ fn knots(degree: usize) -> Vec<f64> {
     k
 }
 
-fn spline(degree: usize, points: Vec<Point3>, weights: Vec<f64>) -> Result<Box<dyn Curve>, Unmade> {
+pub(super) fn spline(
+    degree: usize,
+    points: Vec<Point3>,
+    weights: Vec<f64>,
+) -> Result<Box<dyn Curve>, Unmade> {
     NurbsCurve::new(degree, points, weights, knots(degree))
         .map(|c| Box::new(c) as Box<dyn Curve>)
         .map_err(|e| Unmade::new(format!("contact curve: {e}")))

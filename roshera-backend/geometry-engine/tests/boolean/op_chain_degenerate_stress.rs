@@ -108,7 +108,7 @@ thread_local! {
 /// cannot be skipped by any exit path.
 struct CaseGate {
     test: &'static str,
-    /// The DID-NOT-BUILD count measured on 2026-09-06. Pinning it makes the
+    /// The DID-NOT-BUILD count measured on 2026-09-06, or since. Pinning it makes the
     /// kernel's refusal envelope a two-way ratchet: a case that starts building
     /// goes red (re-pin once the oracles have judged it), and a case that
     /// regresses from BUILT to refusing goes red too.
@@ -143,6 +143,23 @@ impl Drop for CaseGate {
             self.test, self.refused_pin
         );
     }
+}
+
+/// What rounding the four top edges of an `a` by `b` block by `r` takes off:
+/// the level `h` under the top is inset by `i`, and `2 (a + b) i - 4 i^2` is
+/// integrated over the round.
+fn rounded_off(a: f64, b: f64, r: f64) -> f64 {
+    2.0 * (a + b) * r * r * (1.0 - PI / 4.0) - 4.0 * r.powi(3) * (5.0 / 3.0 - PI / 2.0)
+}
+
+/// The same for a bevel of `d` on four edges.
+fn bevelled_off(a: f64, b: f64, d: f64) -> f64 {
+    (a + b) * d * d - 4.0 * d.powi(3) / 3.0
+}
+
+fn assert_volume(m: &mut BRepModel, solid: SolidId, want: f64) {
+    let v = m.calculate_solid_volume(solid).expect("volume");
+    assert!((v - want).abs() < 1e-8 * want, "volume {v}, not {want}");
 }
 
 // chord 0.5, weld 1e-6 — matches the harness convention for ~1..40-unit solids.
@@ -462,7 +479,7 @@ fn plus_z_face(m: &BRepModel, solid: SolidId) -> Option<FaceId> {
 
 #[test]
 fn chain_box_fillet_chamfer() {
-    let _gate = CaseGate::open("chain_box_fillet_chamfer", 2);
+    let _gate = CaseGate::open("chain_box_fillet_chamfer", 0);
     // box → fillet (top 4 edges, r=1.0) → chamfer (bottom 4 edges, d=1.0).
     // Distinct top/bottom edge sets so the two blends do not interact directly;
     // any corruption is from a step planting topology the next op mis-reads.
@@ -489,6 +506,8 @@ fn chain_box_fillet_chamfer() {
         }
         Err(e) => report_err("chain[3/3] box→fillet→chamfer(bot4 d=1.0) FINAL", &e),
     }
+    let cut = rounded_off(10.0, 10.0, 1.0) + bevelled_off(10.0, 10.0, 1.0);
+    assert_volume(&mut m, solid, 1000.0 - cut);
 }
 
 #[test]
@@ -562,7 +581,7 @@ fn chain_box_difference_shell() {
 
 #[test]
 fn chain_box_boolean_fillet() {
-    let _gate = CaseGate::open("chain_box_boolean_fillet", 1);
+    let _gate = CaseGate::open("chain_box_boolean_fillet", 0);
     // box ∖ cylinder (through-hole) → fillet the top OUTER rim (4 straight edges).
     let mut m = BRepModel::new();
     let a = box_solid(&mut m, 12.0, 12.0, 12.0);
@@ -595,11 +614,13 @@ fn chain_box_boolean_fillet() {
         ),
         Err(e) => report_err("chain[2/2] (box∖cyl)→fillet top rim FINAL", &e),
     };
+    let cut = 9.0 * PI * 12.0 + rounded_off(12.0, 12.0, 1.0);
+    assert_volume(&mut m, d, 1728.0 - cut);
 }
 
 #[test]
 fn chain_extrude_fillet_boolean() {
-    let _gate = CaseGate::open("chain_extrude_fillet_boolean", 1);
+    let _gate = CaseGate::open("chain_extrude_fillet_boolean", 0);
     // extrude rect → fillet 4 top edges → union with a boss cylinder.
     let mut m = BRepModel::new();
     let outer = outer_rect_loop(&mut m, 0.0, 0.0, 20.0, 20.0);
@@ -629,7 +650,12 @@ fn chain_extrude_fillet_boolean() {
         BooleanOp::Union,
         BooleanOptions::default(),
     ) {
-        Ok(u) => report(&mut m, u, "chain[3/3] (extrude→fillet)∪boss-cyl FINAL"),
+        Ok(u) => {
+            report(&mut m, u, "chain[3/3] (extrude→fillet)∪boss-cyl FINAL");
+            // The boss stands 4 above the top.
+            let want = 3200.0 - rounded_off(20.0, 20.0, 1.5) + 36.0 * PI;
+            assert_volume(&mut m, u, want);
+        }
         Err(e) => report_err("chain[3/3] (extrude→fillet)∪boss-cyl FINAL", &e),
     };
 }
@@ -756,7 +782,7 @@ fn chain_loft_shell() {
 
 #[test]
 fn chain_plate_with_holes_fillet() {
-    let _gate = CaseGate::open("chain_plate_with_holes_fillet", 1);
+    let _gate = CaseGate::open("chain_plate_with_holes_fillet", 0);
     // plate (20×12) with two square holes, extruded → fillet the 4 top OUTER
     // edges. Multi-loop topology survives a blend?
     let mut m = BRepModel::new();
@@ -805,6 +831,7 @@ fn chain_plate_with_holes_fillet() {
         ),
         Err(e) => report_err("chain[2/2] plate-holes→fillet outer-top FINAL", &e),
     };
+    assert_volume(&mut m, plate, 816.0 - rounded_off(20.0, 12.0, 0.8));
 }
 
 // ===========================================================================
@@ -841,7 +868,7 @@ fn degen_near_coincident_faces_union() {
 
 #[test]
 fn degen_near_tangent_fillet() {
-    let _gate = CaseGate::open("degen_near_tangent_fillet", 1);
+    let _gate = CaseGate::open("degen_near_tangent_fillet", 0);
     // Two fillets on adjacent top edges with r just below the half-face ceiling,
     // so the two round-overs become near-tangent along the shared top face.
     // Box 10×10×10: top face is 10×10; r=4.9 ⇒ opposite round-overs separated by
@@ -860,6 +887,7 @@ fn degen_near_tangent_fillet() {
         ),
         Err(e) => report_err("degen near-tangent fillet (r=4.9)", &e),
     };
+    assert_volume(&mut m, solid, 1000.0 - rounded_off(10.0, 10.0, 4.9));
 }
 
 #[test]

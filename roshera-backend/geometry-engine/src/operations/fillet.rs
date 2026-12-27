@@ -34,6 +34,7 @@ use crate::primitives::{
     face::{Face, FaceId},
     fillet_surfaces::{CylindricalFillet, ToroidalFillet, VariableRadiusFillet},
     r#loop::{Loop, LoopId, LoopType},
+    shell::ShellId,
     solid::{BlendKind, SolidId},
     surface::{Cylinder, Sphere, Surface},
     topology_builder::BRepModel,
@@ -45,6 +46,9 @@ use std::collections::{HashMap, HashSet};
 use super::fillet_clearance::{hole_under, into_face};
 use super::fillet_robust::*;
 use super::mixed_corner::{Corners, MixedCornerShape};
+use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_to_end_faces};
+use super::wedge::{drop_voids, hidden_under, Wedge};
+use crate::queries::point::edge_candidates;
 
 /// Options for fillet operations
 #[derive(Debug, Clone)]
@@ -1103,6 +1107,12 @@ fn fillet_edges_unguarded(
             })
             .collect();
 
+        let mut voids: Vec<ShellId> = Vec::new();
+        for &e in &selected_edges {
+            let under = voids_under(model, solid_id, e, &selected_edges, &options, &chord_radii);
+            voids.extend(under.map_err(OperationError::InvalidGeometry)?);
+        }
+
         // Resolve every selected edge's two adjacent faces ONCE, up front,
         // against the ORIGINAL topology. Two things are handled here:
         //   * Edges that resolve to NO face on this solid are DROPPED, not
@@ -1264,6 +1274,10 @@ fn fillet_edges_unguarded(
         for plan in &mixed.plans {
             fillet_faces.extend(plan.build(model, solid_id, &surgeries, &edge_to_face)?);
         }
+        for pair in &mixed.pairs {
+            pair.build(model, solid_id, &surgeries, &edge_to_face)?;
+        }
+        drop_voids(model, solid_id, &voids);
 
         // Persistent-id lineage (#11, slice 40-E): each roll face derives from
         // its source edge (via the two faces it bordered), corner patches from
@@ -1289,6 +1303,9 @@ fn fillet_edges_unguarded(
         // validation of this solid. Sweep the corpses before the
         // validate gate runs.
         let _ = super::mixed_kind_corner_cap::sweep_dead_pending_corners(model, solid_id);
+
+        ends_on_flat_faces(model, solid_id, &fillet_faces)?;
+        leaves_no_sliver(model, solid_id, &fillet_faces)?;
 
         // Validate result if requested
         if options.common.validate_result {
@@ -1989,6 +2006,10 @@ fn roundable(
                 let detail =
                     format!("a fillet of radius {radius} would run over a hole in face {face}");
                 blocked.push((e, BlendEdgeSkipReason::Refused { detail }));
+            } else if let Err(detail) =
+                voids_under(model, solid_id, e, &edges, options, chord_radii)
+            {
+                blocked.push((e, BlendEdgeSkipReason::Refused { detail }));
             } else if let Some((reason, _)) = radius_refusal(model, e, options, chord_radii) {
                 blocked.push((e, reason));
             }
@@ -2214,17 +2235,20 @@ fn without_overrun_rims(
     chord_radii: &HashMap<EdgeId, f64>,
     skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
 ) -> OperationResult<Vec<EdgeId>> {
-    let overrun: Vec<EdgeId> = edges
-        .iter()
-        .copied()
-        .filter(|&e| {
-            plane_cap_bore_rim_fillet_overruns(
-                model,
-                e,
-                edge_representative_radius(options, chord_radii, e),
-            )
-        })
-        .collect();
+    // One at a time: a rim left sharp leaves its neighbours the more room.
+    let mut overrun: Vec<EdgeId> = Vec::new();
+    for &e in &edges {
+        let radius = |e| edge_representative_radius(options, chord_radii, e);
+        let moves_in = |other: EdgeId| {
+            if !edges.contains(&other) || overrun.contains(&other) {
+                return 0.0;
+            }
+            flat_reach(model, other, radius(other)).map_or(radius(other), |(_, _, reach)| reach)
+        };
+        if plane_cap_bore_rim_fillet_overruns(model, e, radius(e), &moves_in) {
+            overrun.push(e);
+        }
+    }
     if !overrun.is_empty() {
         let kept = edges.len() - overrun.len();
         if kept == 0 {
@@ -3122,7 +3146,7 @@ fn create_constant_radius_fillet(
     // (`compute_rolling_ball_positions` + `adaptive_rolling_ball_sampling`)
     // is deleted in this slice.
     let spine_options = super::spine_solver::SpineOptions::default();
-    let spine_rail =
+    let mut spine_rail =
         super::spine_solver::solve_spine_for_chain(model, &[edge_id], blend_graph, &spine_options)?
             .ok_or_else(|| {
                 OperationError::InternalError(format!(
@@ -3130,6 +3154,8 @@ fn create_constant_radius_fillet(
                     edge_id
                 ))
             })?;
+    let sides = [face1_id, face2_id];
+    let caps = run_to_end_faces(model, edge_id, sides, blend_graph, &mut spine_rail)?;
     let rolling_ball_data = rolling_ball_data_from_spine_rail(&spine_rail, tol);
 
     // F4-α: route through the typed BlendSurfaceCarrier derived from
@@ -3183,7 +3209,8 @@ fn create_constant_radius_fillet(
     // Create fillet face with proper trimming. Constant-radius rolling
     // balls trace cylindrical or toroidal surfaces whose natural u=const
     // cross-section is exactly a planar circular arc of the constant
-    // radius — so the default `Arc` cap is correct and `None` keeps it.
+    // radius — so the default `Arc` cap is correct and `None` keeps it,
+    // unless the round ends on a face that is not square to the edge.
     create_trimmed_fillet_face(
         model,
         surface_id,
@@ -3196,7 +3223,7 @@ fn create_constant_radius_fillet(
         cap_v1_center,
         cap_v0_radius,
         cap_v1_radius,
-        None,
+        caps,
     )
 }
 
@@ -3463,7 +3490,7 @@ fn face_outer_loop_max_radius(
 /// height from its own geometry, so a stale / inverted stored `height_limits`
 /// (from a boolean re-trim or a prior shared-wall rim surgery) cannot mislead
 /// the rim-fillet collapse guard.
-fn face_axial_extent(
+pub(super) fn face_axial_extent(
     model: &BRepModel,
     face_id: FaceId,
     origin: Point3,
@@ -3570,73 +3597,6 @@ fn loop_contains_edge(model: &BRepModel, loop_id: LoopId, edge_id: EdgeId) -> bo
         .is_some_and(|l| l.edges.contains(&edge_id))
 }
 
-/// Sample a loop into a closed 3D polyline (last point repeats the first) by
-/// walking its edges and sampling each edge's curve at a handful of stations —
-/// enough that a straight wall is exact at its endpoints and a curved boundary
-/// (an adjacent bore hole) is captured to sub-radius accuracy for a clearance
-/// query. Empty when the loop is missing or every edge is unfetchable.
-fn loop_sampled_polyline(model: &BRepModel, loop_id: LoopId) -> Vec<Point3> {
-    const STATIONS: usize = 12;
-    let mut out: Vec<Point3> = Vec::new();
-    let Some(lp) = model.loops.get(loop_id) else {
-        return out;
-    };
-    for &edge_id in &lp.edges {
-        let Some(edge) = model.edges.get(edge_id) else {
-            continue;
-        };
-        let Some(curve) = model.curves.get(edge.curve_id) else {
-            continue;
-        };
-        let (t0, t1) = (edge.param_range.start, edge.param_range.end);
-        for j in 0..STATIONS {
-            let t = t0 + (j as f64) * (t1 - t0) / (STATIONS as f64);
-            if let Ok(p) = curve.point_at(t) {
-                out.push(p);
-            }
-        }
-    }
-    if out.len() >= 2 {
-        // Close the polyline so the final segment (last vertex → first) is
-        // measured too.
-        out.push(out[0]);
-    }
-    out
-}
-
-/// Centroid of a (closed) edge's curve, sampled — a robust circle centre for a
-/// bore rim regardless of the stored surface parameterisation. `None` if the
-/// edge / curve is unfetchable or evaluates to no points.
-fn edge_curve_centroid(model: &BRepModel, edge_id: EdgeId) -> Option<Point3> {
-    const STATIONS: usize = 24;
-    let edge = model.edges.get(edge_id)?;
-    let curve = model.curves.get(edge.curve_id)?;
-    let (t0, t1) = (edge.param_range.start, edge.param_range.end);
-    let (mut sx, mut sy, mut sz, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
-    for j in 0..STATIONS {
-        let t = t0 + (j as f64) * (t1 - t0) / (STATIONS as f64);
-        if let Ok(p) = curve.point_at(t) {
-            sx += p.x;
-            sy += p.y;
-            sz += p.z;
-            n += 1;
-        }
-    }
-    (n > 0).then(|| Point3::new(sx / n as f64, sy / n as f64, sz / n as f64))
-}
-
-/// Distance from point `p` to the segment `[a, b]`.
-fn point_to_segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
-    let ab = b - a;
-    let len2 = ab.dot(&ab);
-    if len2 <= f64::EPSILON {
-        return p.distance(&a);
-    }
-    let t = ((p - a).dot(&ab) / len2).clamp(0.0, 1.0);
-    let proj = a + ab * t;
-    p.distance(&proj)
-}
-
 /// A CLOSED bore-rim edge — a cylinder wall meeting a PLANAR cap where the rim
 /// is a HOLE in the cap — whose CONCAVE fillet would grow the cap's opening from
 /// the bore radius `R` to `R + radius` and OVERRUN the cap face's other boundary
@@ -3654,47 +3614,50 @@ fn point_to_segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
 /// `true` means the rim cannot be filleted at `radius` without colliding; the
 /// ALL-edges "round what it can" pre-filter DROPs it and rounds the rest.
 ///
-/// Geometry-derived (samples the live loops), independent of stored surface
-/// parameters. Conservative — returns `false` (defer to the normal pipeline)
-/// whenever the edge is not a plane-cap bore rim, the rim is the cap's OUTER
-/// loop (filleting SHRINKS a disk — R − r, never overruns), or the clearance
-/// cannot be measured.
-fn plane_cap_bore_rim_fillet_overruns(model: &BRepModel, edge_id: EdgeId, radius: f64) -> bool {
+/// `false` (left to the normal pipeline) whenever the edge is not a plane-cap
+/// bore rim, or the rim is the cap's OUTER loop (filleting SHRINKS a disk —
+/// R − r, never overruns). `moves_in` is how far the round of another edge of
+/// the cap moves the cap's boundary towards the rim.
+fn plane_cap_bore_rim_fillet_overruns(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    radius: f64,
+    moves_in: &dyn Fn(EdgeId) -> f64,
+) -> bool {
+    // The margin keeps a rim that only just fits on the side that is rounded.
+    let margin = model.tolerance.distance();
+    radius > 0.0
+        && bore_rim_room(model, edge_id, moves_in).is_some_and(|room| radius >= room - margin)
+}
+
+/// How far the rim of a bore can widen on its flat cap before it meets the
+/// cap's edge or another hole in it, each of whose edges comes nearer by
+/// `moves_in`; `None` where `edge_id` is not such a rim.
+pub(super) fn bore_rim_room(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    moves_in: &dyn Fn(EdgeId) -> f64,
+) -> Option<f64> {
     use crate::primitives::surface::{Cylinder, Plane};
-    if radius <= 0.0 {
-        return false;
-    }
-    let Some(edge) = model.edges.get(edge_id) else {
-        return false;
-    };
+    let edge = model.edges.get(edge_id)?;
     if !edge.is_loop() {
-        return false;
+        return None;
     }
-    let Ok((f1, f2)) = get_adjacent_faces_safe(model, edge_id) else {
-        return false;
-    };
+    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
     // Identify the cylinder wall (bore radius R) and the planar cap face.
-    let mut bore_radius: Option<f64> = None;
+    let mut bore: Option<(Point3, Vector3, f64)> = None;
     let mut cap_face: Option<FaceId> = None;
     for fid in [f1, f2] {
-        let Some(face) = model.faces.get(fid) else {
-            return false;
-        };
-        let Some(surf) = model.surfaces.get(face.surface_id) else {
-            return false;
-        };
+        let face = model.faces.get(fid)?;
+        let surf = model.surfaces.get(face.surface_id)?;
         if let Some(c) = surf.as_any().downcast_ref::<Cylinder>() {
-            bore_radius = Some(c.radius);
+            bore = Some((c.origin, c.axis, c.radius));
         } else if surf.as_any().downcast_ref::<Plane>().is_some() {
             cap_face = Some(fid);
         }
     }
-    let (Some(big_r), Some(cap_fid)) = (bore_radius, cap_face) else {
-        return false;
-    };
-    let Some(cap) = model.faces.get(cap_fid) else {
-        return false;
-    };
+    let ((origin, axis, big_r), cap_fid) = (bore?, cap_face?);
+    let cap = model.faces.get(cap_fid)?;
     // The fillet GROWS the cap opening only when the rim is a HOLE (an inner
     // loop) of the cap. On the cap's OUTER loop the fillet shrinks the disk
     // (R − r), which cannot overrun — leave those to the pipeline.
@@ -3703,38 +3666,74 @@ fn plane_cap_bore_rim_fillet_overruns(model: &BRepModel, edge_id: EdgeId, radius
         .iter()
         .any(|&lid| loop_contains_edge(model, lid, edge_id));
     if !rim_is_hole {
-        return false;
+        return None;
     }
-    // Rim circle centre (sampled — robust to the stored parameterisation).
-    let Some(centre) = edge_curve_centroid(model, edge_id) else {
-        return false;
-    };
-    // Minimum clearance from the rim centre to every OTHER boundary loop of the
-    // cap face (its outer loop + any other hole), measured to the loop
-    // polylines' SEGMENTS so a straight wall sampled only at its endpoints still
-    // yields the true nearest distance.
+    // The rim's centre: where the bore's axis passes the rim's own vertex.
+    let on_rim = Point3::from(model.vertices.get_position(edge.start_vertex)?);
+    let centre = origin + axis * (on_rim - origin).dot(&axis);
     let mut min_clear = f64::INFINITY;
     for lid in std::iter::once(cap.outer_loop).chain(cap.inner_loops.iter().copied()) {
         if loop_contains_edge(model, lid, edge_id) {
             continue; // the rim's own loop
         }
-        let poly = loop_sampled_polyline(model, lid);
-        for seg in poly.windows(2) {
-            let d = point_to_segment_distance(centre, seg[0], seg[1]);
-            if d < min_clear {
-                min_clear = d;
-            }
+        for &other in &model.loops.get(lid)?.edges {
+            let e = model.edges.get(other)?;
+            let curve = model.curves.get(e.curve_id)?;
+            let (a, b) = (e.param_range.start, e.param_range.end);
+            let (at, n) = edge_candidates(curve, centre, a.min(b), a.max(b), model.tolerance);
+            let near = at[..n]
+                .iter()
+                .filter_map(|&t| curve.point_at(t).ok())
+                .map(|p| p.distance(&centre))
+                .fold(f64::INFINITY, f64::min);
+            min_clear = min_clear.min(near - moves_in(other));
         }
     }
-    if !min_clear.is_finite() {
-        return false;
+    min_clear.is_finite().then_some(min_clear - big_r)
+}
+
+/// The two flat faces beside an edge, and how far in a round of `radius` starts
+/// on each.
+fn flat_reach(model: &BRepModel, edge_id: EdgeId, radius: f64) -> Option<(FaceId, FaceId, f64)> {
+    use crate::primitives::surface::Plane;
+    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
+    let flat = |f: FaceId| -> Option<Vector3> {
+        let face = model.faces.get(f)?;
+        let plane = model.surfaces.get(face.surface_id)?;
+        let plane = plane.as_any().downcast_ref::<Plane>()?;
+        Some(plane.normal * face.orientation.sign())
+    };
+    let turn = flat(f1)?.dot(&flat(f2)?).clamp(-1.0, 1.0).acos();
+    Some((f1, f2, radius * (0.5 * turn).tan()))
+}
+
+/// The voids a round of `edge_id`, one of `edges`, takes with it, or why what is
+/// hidden there is in its way.
+fn voids_under(
+    model: &BRepModel,
+    solid_id: SolidId,
+    edge_id: EdgeId,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Result<Vec<ShellId>, String> {
+    let radius = edge_representative_radius(options, chord_radii, edge_id);
+    let Some((f1, f2, reach)) = flat_reach(model, edge_id, radius) else {
+        return Ok(Vec::new());
+    };
+    let wedge = Wedge {
+        edge: edge_id,
+        sides: [(f1, reach), (f2, reach)],
+        radius: Some(radius),
+    };
+    let ends_at = |v: VertexId| edges.iter().filter(|&&e| touches(model, e, &[v])).count() == 1;
+    let voids = hidden_under(model, solid_id, &wedge, &ends_at)?;
+    if !voids.is_empty() && constant_radius(&options.fillet_type, edge_id, chord_radii).is_none() {
+        return Err(format!(
+            "a fillet of changing radius on edge {edge_id} would cut into a void inside the solid"
+        ));
     }
-    // The rounded opening reaches radius `R + radius`; if that meets or exceeds
-    // the nearest OTHER boundary, the cap face's trimmed region self-overlaps.
-    // The tolerance margin keeps a rim that only just fits (the small-radius
-    // case that still tessellates) on the ROUND side.
-    let margin = model.tolerance.distance();
-    big_r + radius >= min_clear - margin
+    Ok(voids)
 }
 
 /// A flat face beside the straight edge `edge_id` with another of its boundaries
@@ -3746,21 +3745,12 @@ fn hole_in_the_way(
     radius: f64,
     mixed: &Corners,
 ) -> Option<FaceId> {
-    use crate::primitives::surface::Plane;
     let edge = model.edges.get(edge_id)?;
     let curve = model.curves.get(edge.curve_id)?;
     if edge.is_loop() || !curve.is_linear(model.tolerance) {
         return None;
     }
-    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
-    let flat = |f: FaceId| -> Option<Vector3> {
-        let face = model.faces.get(f)?;
-        let plane = model.surfaces.get(face.surface_id)?;
-        let plane = plane.as_any().downcast_ref::<Plane>()?;
-        Some(plane.normal * face.orientation.sign())
-    };
-    let turn = flat(f1)?.dot(&flat(f2)?).clamp(-1.0, 1.0).acos();
-    let reach = radius * (0.5 * turn).tan();
+    let (f1, f2, reach) = flat_reach(model, edge_id, radius)?;
     let a = edge.evaluate(0.0, &model.curves).ok()?;
     let b = edge.evaluate(1.0, &model.curves).ok()?;
     let along = (b - a).normalize().ok()?;
@@ -4076,6 +4066,8 @@ fn cylinder_rim_fillet(
         .ok_or_else(|| OperationError::InvalidGeometry("Seam edge not found".to_string()))?
         .clone();
 
+    let rim_runs_round = runs_round(model, rim_edge_id, axis, ref_dir)?;
+
     // ---- step 1: mutate v_lat to its new shortened-rim position. ----
     // Every edge that referenced v_lat (rim, seam) is being rewritten
     // in this same pass, so the move is safe.
@@ -4095,9 +4087,8 @@ fn cylinder_rim_fillet(
         .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, tol);
 
     // ---- step 3: build the new curves. ----
-    // Cap and lateral trim circles share the cylinder's parametric
-    // direction so loop orientation flags carry over from the original
-    // top/bottom edges unchanged (see step 5).
+    // Cap and lateral trim circles run round the cylinder's axis, whichever way
+    // the rim did: `rim_runs_round` puts that right in the loops' flags.
     //
     // Each circle's t = 0 is anchored to `ref_dir`, where its seam vertex
     // (v_cap, v_lat) sits, as the cone path below anchors to `u_rad`.
@@ -4213,9 +4204,7 @@ fn cylinder_rim_fillet(
     ));
 
     // ---- step 5: replace the rim slot in the cap loop. ----
-    // The cap loop is a single closed circle; preserve its original
-    // orientation flag (forward for top, backward for bottom — see
-    // `create_cylinder_topology` for why).
+    // The cap loop is a single closed circle: it keeps its direction.
     let cap_orientation = {
         let cap_loop = model
             .loops
@@ -4240,7 +4229,7 @@ fn cylinder_rim_fillet(
         for (i, edge) in cap_loop.edges.iter_mut().enumerate() {
             if *edge == rim_edge_id {
                 *edge = cap_trim_edge_id;
-                cap_loop.orientations[i] = cap_orientation;
+                cap_loop.orientations[i] = cap_orientation == rim_runs_round;
                 break;
             }
         }
@@ -4251,7 +4240,7 @@ fn cylinder_rim_fillet(
         let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
             OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
         })?;
-        let rim_orient = lat_loop.orientations[rim_idx_in_lat];
+        let rim_orient = lat_loop.orientations[rim_idx_in_lat] == rim_runs_round;
         let s1 = lat_loop.orientations[seam_idx_first];
         let s2 = lat_loop.orientations[seam_idx_second];
         lat_loop.edges[rim_idx_in_lat] = lat_trim_edge_id;
@@ -4382,6 +4371,24 @@ fn cylinder_rim_fillet(
     model.edges.remove(seam_edge_id);
 
     Ok((blend_face_id, None))
+}
+
+/// Whether a closed rim runs round `axis`, seen from its own vertex in the
+/// direction `out`. A boolean leaves the rims of a hole running either way.
+pub(super) fn runs_round(
+    model: &BRepModel,
+    rim: EdgeId,
+    axis: Vector3,
+    out: Vector3,
+) -> OperationResult<bool> {
+    let edge = model
+        .edges
+        .get(rim)
+        .ok_or_else(|| OperationError::InvalidGeometry("Rim edge not found".to_string()))?;
+    let tangent = edge
+        .tangent_at(0.0, &model.curves)
+        .map_err(|e| OperationError::NumericalError(format!("rim tangent: {e}")))?;
+    Ok(tangent.dot(&axis.cross(&out)) > 0.0)
 }
 
 /// Build the torus blend that replaces a plane–cone rim (task #89).
@@ -4522,27 +4529,16 @@ fn cone_rim_fillet(
     let (v0, v1) = (v_cone.min(v_end), v_cone.max(v_end));
 
     // ---- resolve the cap loop carrying the rim (outer vs bore). ----
-    let (cap_loop_id, radial_out) = {
-        let cap_face = model
-            .faces
-            .get(cap_face_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap face missing".to_string()))?;
-        let has_rim = |lid| -> bool {
-            model
-                .loops
-                .get(lid)
-                .is_some_and(|l| l.edges.contains(&rim_edge_id))
-        };
-        if has_rim(cap_face.outer_loop) {
-            (cap_face.outer_loop, 1.0_f64)
-        } else if let Some(&inner) = cap_face.inner_loops.iter().find(|&&lid| has_rim(lid)) {
-            (inner, -1.0_f64)
-        } else {
-            return Err(OperationError::InvalidGeometry(
-                "Rim edge not found in cap loop".to_string(),
-            ));
-        }
-    };
+    let cap_loop_id = model
+        .faces
+        .get(cap_face_id)
+        .ok_or_else(|| OperationError::InvalidGeometry("Cap face missing".to_string()))?
+        .all_loops()
+        .into_iter()
+        .find(|&l| loop_contains_edge(model, l, rim_edge_id))
+        .ok_or_else(|| {
+            OperationError::InvalidGeometry("Rim edge not found in cap loop".to_string())
+        })?;
 
     // New seam vertex positions.
     let lat_seam_pos = contact_cone; // v_lat moves onto the cone contact circle
@@ -4621,33 +4617,30 @@ fn cone_rim_fillet(
             .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, vtol);
 
     // ---- step 3: build the new curves. ----
-    // Anchor each trim circle's t=0 to the seam direction `u_rad` (= the cone's
-    // ref_dir and the torus's ref_dir), so the rim edge's param starts at its
-    // seam vertex. `Arc::circle` would otherwise force a canonical +X t=0 that
-    // misaligns with the cone seam (cone-rim-seam-alignment), making the cone's
-    // curved-CDT contour cross itself (CrossingFixedEdge).
-    let mut cap_trim_circle = Arc::circle(
-        apex + axis * axial_of(contact_cap),
-        axis,
-        radial_vec(contact_cap).magnitude(),
-    )
-    .map_err(|e| OperationError::NumericalError(format!("cap trim circle: {e}")))?;
-    cap_trim_circle.x_axis = u_rad;
-    // The lateral trim circle is swept in the −u direction (sweep = −TAU) so the
-    // cone's outer loop traverses its bottom rim OPPOSITE its top rim — the clean
-    // rectangle the cone's curved-CDT unwrap needs. A +TAU circle makes both rims
-    // run the same way, doubling the UV contour over itself (CrossingFixedEdge).
-    // The torus reads this edge through the shared sample cache, so the direction
-    // does not affect the blend weld.
-    let mut lat_trim_circle = Arc::new(
-        apex + axis * axial_of(contact_cone),
-        axis,
-        radial_vec(contact_cone).magnitude(),
-        0.0,
-        -std::f64::consts::TAU,
-    )
-    .map_err(|e| OperationError::NumericalError(format!("lat trim circle: {e}")))?;
-    lat_trim_circle.x_axis = u_rad;
+    // Each trim circle starts at the seam and runs the way the rim did, so it
+    // takes the rim's place in its loop as it stood. Run the other way, the
+    // cone's two rims go round alike and its boundary goes round twice.
+    let rim_turn = rim_edge
+        .tangent_at(0.0, &model.curves)
+        .map_err(|e| OperationError::NumericalError(format!("cone rim tangent: {e}")))?
+        .dot(&axis.cross(&u_rad))
+        .signum();
+    let trim_circle = |contact: Point3| {
+        Arc::new(
+            apex + axis * axial_of(contact),
+            axis,
+            radial_vec(contact).magnitude(),
+            0.0,
+            rim_turn * TAU,
+        )
+        .map(|mut circle| {
+            circle.x_axis = u_rad;
+            circle
+        })
+        .map_err(|e| OperationError::NumericalError(format!("cone rim trim circle: {e}")))
+    };
+    let cap_trim_circle = trim_circle(contact_cap)?;
+    let lat_trim_circle = trim_circle(contact_cone)?;
     // Meridian seam arc from v_lat (cone contact) to v_cap (cap contact),
     // centred on the ball centre, in the (u_rad, axis) plane.
     let normal_arc = u_rad.cross(&axis);
@@ -4764,7 +4757,7 @@ fn cone_rim_fillet(
     }
 
     // ---- step 6: replace rim + both seam slots in the lateral loop. ----
-    {
+    let rim_orient = {
         let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
             OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
         })?;
@@ -4777,16 +4770,11 @@ fn cone_rim_fillet(
         lat_loop.orientations[seam_idx_first] = s1;
         lat_loop.edges[seam_idx_second] = new_seam_edge_id;
         lat_loop.orientations[seam_idx_second] = s2;
-    }
+        rim_orient
+    };
 
-    // ---- step 7: re-trim the cone surface in-place (shorten on the rim side). ----
-    let lat_surface_id = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.surface_id)
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral face missing for surface swap".to_string())
-        })?;
+    // ---- step 7: re-trim the cone (shorten on the rim side), on a surface of
+    // its own: other faces may lie on the old one. ----
     {
         let [v_bot, v_top] = cone.height_limits.ok_or_else(|| {
             OperationError::InvalidGeometry(
@@ -4803,15 +4791,12 @@ fn cone_rim_fillet(
         };
         let mut new_cone = cone.clone();
         new_cone.height_limits = Some(new_limits);
-        if model
-            .surfaces
-            .replace(lat_surface_id, Box::new(new_cone))
-            .is_none()
-        {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Failed to replace lateral cone surface {lat_surface_id}"
-            )));
-        }
+        let surface = model.surfaces.add(Box::new(new_cone));
+        model
+            .faces
+            .get_mut(lat_face_id)
+            .ok_or_else(|| OperationError::InvalidGeometry("Lateral face missing".to_string()))?
+            .surface_id = surface;
     }
 
     // ---- step 8: build the torus surface + blend face. ----
@@ -4838,12 +4823,12 @@ fn cone_rim_fillet(
     let torus_surface_id = model.surfaces.add(Box::new(torus));
 
     let mut blend_loop = Loop::new(0, LoopType::Outer);
-    blend_loop.add_edge(lat_trim_edge_id, true);
+    // Each circle is run here against the way the face beside it runs it.
+    blend_loop.add_edge(lat_trim_edge_id, !rim_orient);
     blend_loop.add_edge(torus_seam_edge_id, true);
-    blend_loop.add_edge(cap_trim_edge_id, false);
+    blend_loop.add_edge(cap_trim_edge_id, rim_orient);
     blend_loop.add_edge(torus_seam_edge_id, false);
     let blend_loop_id = model.loops.add(blend_loop);
-    let _ = radial_out;
 
     let mut blend_face = Face::new(0, torus_surface_id, blend_loop_id, blend_orientation);
     blend_face.outer_loop = blend_loop_id;
@@ -5674,6 +5659,42 @@ pub(crate) fn verify_cap_arcs_form_closed_triangle(
     Ok(([a, b, c], forwards))
 }
 
+/// The three arcs round a corner's patch in the order they are walked, with
+/// the patch on the left seen from outside. The arcs join up either way round;
+/// walked the other way they bound the rest of the ball and not the corner.
+fn corner_ring(
+    model: &BRepModel,
+    arcs: &[EdgeId; 3],
+    corners: [VertexId; 3],
+    outward: Vector3,
+) -> OperationResult<[(EdgeId, bool); 3]> {
+    let broken = |detail: String| {
+        OperationError::BlendFailed(Box::new(BlendFailure::TopologyViolation { detail }))
+    };
+    let at = |v: VertexId| {
+        let p = model.vertices.get_position(v);
+        p.map(Point3::from)
+            .ok_or_else(|| broken(format!("corner vertex {v} is missing")))
+    };
+    let [a, b, c] = corners;
+    let (pa, pb, pc) = (at(a)?, at(b)?, at(c)?);
+    let left = (pb - pa).cross(&(pc - pa)).dot(&outward) > 0.0;
+    let [a, b, c] = if left { [a, b, c] } else { [a, c, b] };
+    let run = |from: VertexId, to: VertexId| {
+        arcs.iter()
+            .find_map(|&id| {
+                let e = model.edges.get(id)?;
+                match (e.start_vertex, e.end_vertex) {
+                    ends if ends == (from, to) => Some((id, true)),
+                    ends if ends == (to, from) => Some((id, false)),
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| broken(format!("no arc joins corner vertices {from} and {to}")))
+    };
+    Ok([run(a, b)?, run(b, c)?, run(c, a)?])
+}
+
 /// Solve for the point closest to every axis line `(q_i, u_i)`.
 ///
 /// Each filleted incident contributes an axis line `L_i = { q_i + t·u_i }`.
@@ -5878,40 +5899,10 @@ fn apply_apex_sphere_corner(
     let orientation = orient_face_for_outward_at(&sphere, vertex_outward, u_oct, v_oct)?;
     let surface_id = model.surfaces.add(Box::new(sphere));
 
-    // Build the loop in TRAVERSAL (cycle) order recovered by
-    // `verify_cap_arcs_form_closed_triangle` (`corner_vertices`), NOT in the
-    // arbitrary `cap_arc_edges` input order — the input order is not the
-    // boundary walk, so adding edges by index yields a B-Rep loop that is not a
-    // single closed cycle (the spherical-polygon tessellator's azimuthal rim
-    // sort masked it, but the B-Rep was malformed). Reconstruct each loop edge
-    // from the consecutive corner-vertex pair it joins.
+    // The order the arcs were found in is not the order they are walked in.
     let mut blend_loop = Loop::new(0, LoopType::Outer);
-    for k in 0..3 {
-        let va = corner_vertices[k];
-        let vb = corner_vertices[(k + 1) % 3];
-        let joined = cap_arc_edges.iter().copied().find_map(|ce| {
-            let e = model.edges.get(ce)?;
-            if e.start_vertex == va && e.end_vertex == vb {
-                Some((ce, true))
-            } else if e.start_vertex == vb && e.end_vertex == va {
-                Some((ce, false))
-            } else {
-                None
-            }
-        });
-        match joined {
-            Some((ce, fwd)) => blend_loop.add_edge(ce, fwd),
-            None => {
-                return Err(OperationError::BlendFailed(Box::new(
-                    BlendFailure::TopologyViolation {
-                        detail: format!(
-                            "corner sphere loop: no cap arc joins consecutive corner \
-                             vertices {va} -> {vb}"
-                        ),
-                    },
-                )))
-            }
-        }
+    for (edge, forward) in corner_ring(model, &cap_arc_edges, corner_vertices, vertex_outward)? {
+        blend_loop.add_edge(edge, forward);
     }
     let loop_id = model.loops.add(blend_loop);
 
@@ -6280,14 +6271,14 @@ fn apply_triangular_nurbs_corner(
     )
     .unwrap_or(FaceOrientation::Forward);
 
-    let (_corner_vertices, loop_forwards) =
-        verify_cap_arcs_form_closed_triangle(model, &cap_arc_edges)
-            .map_err(|e| OperationError::BlendFailed(Box::new(e)))?;
+    let (corners, _) = verify_cap_arcs_form_closed_triangle(model, &cap_arc_edges)
+        .map_err(|e| OperationError::BlendFailed(Box::new(e)))?;
+    let ring = corner_ring(model, &cap_arc_edges, corners, vertex_outward)?;
 
     let surface_id = model.surfaces.add(Box::new(corner_surface));
     let mut blend_loop = Loop::new(0, LoopType::Outer);
-    for i in 0..3 {
-        blend_loop.add_edge(cap_arc_edges[i], loop_forwards[i]);
+    for (edge, forward) in ring {
+        blend_loop.add_edge(edge, forward);
     }
     let loop_id = model.loops.add(blend_loop);
 
@@ -10377,6 +10368,14 @@ fn assign_fillet_pids(
     }
 }
 
+/// By id: the order edges are blended in numbers the new faces, and a replay has
+/// to number them the same.
+fn in_order(edges: HashSet<EdgeId>) -> Vec<EdgeId> {
+    let mut edges: Vec<EdgeId> = edges.into_iter().collect();
+    edges.sort_unstable();
+    edges
+}
+
 /// Propagate edge selection based on mode
 fn propagate_edge_selection(
     model: &BRepModel,
@@ -10429,7 +10428,7 @@ fn propagate_tangent_edges(
         }
     }
 
-    Ok(result.into_iter().collect())
+    Ok(in_order(result))
 }
 
 /// Check if two edges are tangent at their common vertex
@@ -10527,11 +10526,11 @@ fn propagate_smooth_edges(
         }
     }
 
-    Ok(result.into_iter().collect())
+    Ok(in_order(result))
 }
 
 /// Get adjacent faces (safe version that doesn't error on boundary edges)
-fn get_adjacent_faces_safe(
+pub(super) fn get_adjacent_faces_safe(
     model: &BRepModel,
     edge_id: EdgeId,
 ) -> OperationResult<(FaceId, FaceId)> {
@@ -10672,7 +10671,7 @@ fn propagate_all_edges(
         }
     }
 
-    Ok(result.into_iter().collect())
+    Ok(in_order(result))
 }
 
 /// Group edges into continuous chains by shared vertices.
@@ -10743,13 +10742,18 @@ fn group_edges_into_chains(
         }
     }
 
-    // Bucket edge indices by their root, then materialize.
-    let mut buckets: HashMap<usize, Vec<EdgeId>> = HashMap::new();
+    // Bucket edge indices by their root, in the order the chains first occur.
+    let mut place: HashMap<usize, usize> = HashMap::new();
+    let mut chains: Vec<Vec<EdgeId>> = Vec::new();
     for (idx, &edge_id) in edges.iter().enumerate() {
         let root = find(&mut parent, idx);
-        buckets.entry(root).or_default().push(edge_id);
+        let at = *place.entry(root).or_insert(chains.len());
+        match chains.get_mut(at) {
+            Some(chain) => chain.push(edge_id),
+            None => chains.push(vec![edge_id]),
+        }
     }
-    Ok(buckets.into_values().collect())
+    Ok(chains)
 }
 
 /// Get faces adjacent to an edge in a solid
