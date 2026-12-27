@@ -527,16 +527,20 @@ class Binder:
 
     def _angle(self, d, v):
         m = self.m
-        x, y = v.point(*d["p"])
+        pts = [v.point(*q) for q in (d["p"], d.get("p2")) if q]
+
+        def off(p):
+            t = m.x[p["vars"][0]]
+            return min(abs(math.cos(t) * x + math.sin(t) * y - p["d"]) for x, y in pts)
         cand = []
         for p in self.t["inclined"]:
             if p["w"] != v.w:
                 continue
             th = m.x[p["vars"][0]]
-            g = abs(math.cos(th) * x + math.sin(th) * y - p["d"])
+            g = off(p)
             for q in self.t["inclined"]:
                 if q["w"] == v.w and q["vars"][0] != p["vars"][0]:
-                    g2 = abs(math.cos(m.x[q["vars"][0]]) * x + math.sin(m.x[q["vars"][0]]) * y - q["d"])
+                    g2 = off(q)
                     a = math.degrees(abs(th - m.x[q["vars"][0]])) % 180
                     for val in (a, 180 - a, 180 + a, 360 - a):
                         cand.append((min(g, g2), val, m.grad(lambda X, i=p["vars"][0], j=q["vars"][0]: X[i] - X[j]),
@@ -562,8 +566,17 @@ class Binder:
         for want in ("confirmed", "rounded"):
             ok = [c for c in cand if c[0] <= tol and judge(d, c[1], True) == want]
             if ok:
-                return dict(status=want, true=ok[0][1], what="angle of slanted face %s" % ok[0][3], row=ok[0][2],
-                            feat=ok[0][3])
+                out = dict(status=want, true=ok[0][1], what="angle of slanted face %s" % ok[0][3], row=ok[0][2],
+                           feat=ok[0][3])
+                if d.get("n") and any(p["id"] == ok[0][3] for p in self.t["inclined"]):
+                    # "4x 8 deg" speaks for every face of this view that leans as much; views count their own
+                    def lean(p):
+                        a = math.degrees(m.x[p["vars"][0]]) % 90
+                        return min(a, 90 - a)
+                    said = min(ok[0][1] % 90, 90 - ok[0][1] % 90)
+                    like = [p for p in self.t["inclined"] if abs(lean(p) - said) < 1e-3]
+                    out.update(rows=[{p["vars"][0]: 1.0} for p in like if p["w"] == v.w], alike=len(like))
+                return out
         here = [c for c in cand if c[0] <= tol and c[0] < 1e5]
         if here:
             c = min(here, key=lambda c: abs(c[1] - d["value"]))

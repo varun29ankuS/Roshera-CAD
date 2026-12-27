@@ -49,6 +49,7 @@ pub mod round_part;
 pub mod section_comprehension;
 pub mod section_view;
 pub mod sheet_certificate;
+pub mod slants;
 pub mod spaces;
 pub mod station_graph;
 pub mod svg;

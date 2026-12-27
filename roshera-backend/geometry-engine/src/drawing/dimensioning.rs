@@ -327,6 +327,13 @@ pub(crate) fn project_records(
                 anchor - dir * (d.value * 0.5),
                 anchor + dir * (d.value * 0.5),
             ),
+            // A slant's: from its end along it, as far as it goes.
+            "angle" if is_slant_angle(d.datum.as_ref()) => {
+                let reach = d.datum.as_ref().map_or(0.0, |r| {
+                    (anchor - Point3::new(r.origin[0], r.origin[1], r.origin[2])).magnitude()
+                });
+                (anchor, anchor + dir * reach)
+            }
             "angle" => {
                 let p = cone_generator_point(model, &d, anchor, projection).unwrap_or(anchor);
                 // A bevel's angle is measured from its end face: `a` is the
@@ -376,6 +383,11 @@ pub(crate) fn project_records(
         });
     }
     out
+}
+
+/// Is this the reference of a slanted face's angle ([`super::slants`])?
+fn is_slant_angle(datum: Option<&DatumDescriptor>) -> bool {
+    datum.is_some_and(|d| d.kind == super::slants::SLANT_REFERENCE)
 }
 
 /// Where a cone's angle is pointed at in a view: the generator the view sees
@@ -873,7 +885,16 @@ fn shows_arc_best(d: &Dimension2d, projection: &ProjectionType) -> bool {
 /// on the paper: the callout was printed at the axis, the middle of the view,
 /// on top of the bore tags there, owed to nothing a reader could see. A view
 /// with no principal direction (the isometric) keeps it, as before.
+///
+/// A slant's angle ([`super::slants`]) reads only where the slant is a line:
+/// in the views along it.
 fn shows_cone_angle(d: &Dimension2d, projection: &ProjectionType) -> bool {
+    if is_slant_angle(d.datum.as_ref()) {
+        return match (view_dir(projection), d.axis3) {
+            (Some(vd), Some(along)) => dot3(along, vd).abs() >= 1.0 - 1e-6,
+            _ => false,
+        };
+    }
     let (Some(vd), Some(axis)) = (view_dir(projection), d.dir3) else {
         return true;
     };
@@ -3326,8 +3347,8 @@ struct SheetShape {
     /// from ([`super::layout::table_papers`]). Tables are lettering: the same
     /// paper on every sheet and at every scale.
     tables: Vec<(super::layout::TablePaper, Option<String>)>,
-    /// The widest general-note line ([`super::layout::notes_width`]).
-    notes_w: f64,
+    /// The general notes ([`super::layout::note_texts`]).
+    notes: [String; 3],
     /// Depth of the left lanes of FRONT, TOP and RIGHT, paper mm: how far
     /// the build moves the views right ([`room_for_left_lanes`]).
     left_bands: Vec<f64>,
@@ -3403,7 +3424,7 @@ impl SheetShape {
             busy: plan.vgap > VGAP || plan.hgap > HGAP,
             max_dim: plan.max_dim,
             tables,
-            notes_w: super::layout::notes_width(seed),
+            notes: super::layout::note_texts(seed),
             left_bands: plan.left_bands.clone(),
             orientations,
         }
@@ -3550,7 +3571,7 @@ impl SheetShape {
                 (*paper, under)
             })
             .collect();
-        super::layout::tables_find_paper(sheet, self.notes_w, &tables, &obstacles)
+        super::layout::tables_find_paper(sheet, &self.notes, &tables, &obstacles)
     }
 
     /// The views fit `sheet` at exactly `scale`, the pictorial at
@@ -7230,7 +7251,7 @@ mod tests {
             } else {
                 Vec::new()
             },
-            notes_w: 100.0,
+            notes: ["N".repeat(45), String::new(), String::new()],
             left_bands: Vec::new(),
             orientations: vec![super::super::types::SheetOrientation::Landscape],
         }
@@ -8779,8 +8800,8 @@ mod tests {
             "sheet document_unit mirrors the model"
         );
         assert!(
-            drawing.general_tolerance.linear_mm > 0.0,
-            "structured general tolerance populated"
+            drawing.stated_tolerance().is_none(),
+            "no general tolerance until a person states one"
         );
     }
 

@@ -1372,26 +1372,64 @@ const NURBS_RAY_MAX_DEPTH: usize = 60;
 /// refuses.
 const NURBS_RAY_PATCH_BUDGET: usize = 20_000;
 
+/// Is the surface a curve extruded along the ray? `across` gives a point's two
+/// coordinates across it: every control point of one row (or of one column)
+/// has the same pair, and the weights are a product of a row's and a column's,
+/// so a whole iso-curve of the surface is one line along the ray. The ray then
+/// misses the surface or lies in it, and like a ray along a plane or down a
+/// cylinder's wall it crosses it nowhere: the faces the wall ends on are what
+/// it meets.
+fn extruded_along_ray(
+    nurbs: &crate::math::nurbs::NurbsSurface,
+    slack: f64,
+    across: impl Fn(&Point3) -> (f64, f64),
+) -> bool {
+    let (net, w) = (&nurbs.control_points, &nurbs.weights);
+    let (Some(p0), Some(w0)) = (net.first(), w.first()) else {
+        return false;
+    };
+    let (Some(_), Some(&w00)) = (p0.first(), w0.first()) else {
+        return false;
+    };
+    let same = |a: &Point3, b: &Point3| {
+        let ((ax, ay), (bx, by)) = (across(a), across(b));
+        (ax - bx).abs() <= slack && (ay - by).abs() <= slack
+    };
+    let separable = w.iter().all(|row| {
+        row.iter().zip(w0).all(|(&wij, &w0j)| {
+            let (a, b) = (wij * w00, row[0] * w0j);
+            (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
+        })
+    });
+    separable
+        && (net.iter().all(|row| row.iter().all(|p| same(p, &row[0])))
+            || net
+                .iter()
+                .all(|row| row.iter().zip(p0).all(|(p, q)| same(p, q))))
+}
+
 /// Every crossing `(t, (u, v))` of the ray `o + t·d` (`d` unit) with a NURBS
-/// surface, `t` any sign.
+/// surface, `t` any sign. None for a surface extruded along the ray
+/// ([`extruded_along_ray`]).
 ///
 /// Isolation is by the convex hull of each Bézier patch's control net
 /// (positive weights: every patch point is a convex combination of its
 /// control points): the ray is the intersection of two planes through it,
 /// and a patch whose control points all lie strictly on one side of either
-/// plane holds no crossing and is dropped; nothing else is. The rest are
+/// plane, or of one laid along the patch, holds no crossing and is dropped;
+/// nothing else is. The rest are
 /// halved (de Casteljau, in homogeneous coordinates) until a patch is
 /// nearly flat (the normal cone of its control net -- the cone of the
 /// control net's tangent crosses, which bounds the normals exactly for a
 /// polynomial patch and is read the same way for a rational one -- under 30
-/// degrees) and the ray is nowhere tangent to it (3 degrees clear of the
-/// cone). There the ray crosses the patch at most once, and Newton's method on
+/// degrees) and the ray is nowhere tangent to it (clear of the cone by as
+/// much again as the cone is wide). There the ray crosses the patch at most once, and Newton's method on
 /// the two plane equations, from the patch's centre and corners, finds that
 /// crossing to full precision; where Newton finds none the patch is halved
 /// on (only the hull test ever declares a miss). A patch that halving cannot
 /// settle (a ray
-/// grazing the surface) is reported as a single tangent crossing once its
-/// control net lies within 1e-9 of the ray, else the solve refuses: never a
+/// grazing the surface) is reported as a single tangent crossing once it is
+/// 1e-9 of the scene long and its control net is as near the ray, else the solve refuses: never a
 /// guess.
 fn nurbs_ray_roots(
     nurbs: &crate::math::nurbs::NurbsSurface,
@@ -1434,6 +1472,36 @@ fn nurbs_ray_roots(
         if x0 > slack || x1 < -slack || y0 > slack || y1 < -slack {
             return None;
         }
+        // Any plane through the ray with the whole net on one side proves the
+        // miss, not only those two. Seen along a ray that skims it, a flat
+        // patch is a sliver lying across both: the planes along the sliver
+        // part it from the ray where the two fixed ones never do.
+        let seen = |p: &Point3| {
+            let w = *p - o;
+            (w.dot(&n1), w.dot(&n2))
+        };
+        let net = &patch.control_points;
+        let (first, last) = (net.first()?, net.last()?);
+        let (p00, p01) = (seen(first.first()?), seen(first.last()?));
+        for q in [seen(last.first()?), p01] {
+            let (ex, ey) = (q.0 - p00.0, q.1 - p00.1);
+            let long = ex.hypot(ey);
+            if long <= slack {
+                continue;
+            }
+            let (mx, my) = (-ey / long, ex / long);
+            let (lo, hi) = net
+                .iter()
+                .flatten()
+                .map(|p| {
+                    let (x, y) = seen(p);
+                    x * mx + y * my
+                })
+                .fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s), hi.max(s)));
+            if lo > slack || hi < -slack {
+                return None;
+            }
+        }
         Some((x1 - x0, y1 - y0, (x1 - x0).max(y1 - y0)))
     };
     // The whole net encloses the whole surface: a ray it does not straddle
@@ -1451,6 +1519,12 @@ fn nurbs_ray_roots(
         if x0 > slack || x1 < -slack || y0 > slack || y1 < -slack {
             return Ok(Vec::new());
         }
+    }
+    if extruded_along_ray(nurbs, slack, |p| {
+        let w = *p - o;
+        (w.dot(&n1), w.dot(&n2))
+    }) {
+        return Ok(Vec::new());
     }
     let mut roots: Vec<(f64, (f64, f64))> = Vec::new();
     let mut stack: Vec<(BezierPatch, usize)> = match patches {
@@ -1471,11 +1545,14 @@ fn nurbs_ray_roots(
             continue;
         };
         // No normal of the patch's control-net cone is perpendicular to the
-        // ray (with 3 degrees to spare): the ray is nowhere tangent to it.
+        // ray, with as much again as the cone to spare (3 degrees at most, a
+        // millionth of a radian at least, for the rounding in a tiny patch's
+        // normals): the ray is nowhere tangent to it.
         let settled = patch.normal_cone_half_angle().is_some_and(|half| {
             half < 30f64.to_radians() && {
                 let axis = patch_normal_axis(&patch);
-                axis.is_some_and(|a| d.dot(&a).abs() > (half + 3f64.to_radians()).sin())
+                let spare = half.clamp(1e-6, 3f64.to_radians());
+                axis.is_some_and(|a| d.dot(&a).abs() > (half + spare).sin())
             }
         });
         if settled {
@@ -1486,7 +1563,12 @@ fn nurbs_ray_roots(
             // No crossing found, but the hull still straddles the ray: a miss
             // is only ever declared by the hull test, so halve on.
         }
-        if depth >= NURBS_RAY_MAX_DEPTH {
+        // A patch the ray is tangent to, all of it within the solve's own
+        // tolerance: that is the contact. Cut on, the stretch of a wall a ray
+        // touches where it turns stays in reach for thousands of pieces.
+        let (long_u, long_v) = net_lengths(&patch);
+        let contact = !settled && long_u.max(long_v) <= 1e-9 * scale;
+        if contact || depth >= NURBS_RAY_MAX_DEPTH {
             if extent <= 1e-9 * scale {
                 let (u, v) = (
                     0.5 * (patch.domain_u.0 + patch.domain_u.1),
@@ -1498,9 +1580,11 @@ fn nurbs_ray_roots(
             }
             return Err("the NURBS ray solve did not settle (a ray grazing the surface)");
         }
-        let span_u = patch.domain_u.1 - patch.domain_u.0;
-        let span_v = patch.domain_v.1 - patch.domain_v.0;
-        let (a, b) = if span_u >= span_v {
+        // Halve the side that is longer in space. A parameter's length says
+        // nothing of it: a 0.1 mm strip ran 0 to 1 across and 0 to 0.00085
+        // along its metre of rail, and halving the longer parameter cut it
+        // across until the budget was gone.
+        let (a, b) = if long_u >= long_v {
             patch.split_u(0.5)
         } else {
             patch.split_v(0.5)
@@ -1509,20 +1593,54 @@ fn nurbs_ray_roots(
         stack.push((b, depth + 1));
     }
     // Neighbouring patches share their edges: a crossing on one is found by
-    // both.
+    // both. A tangent contact is a run of such patches, each within reach of
+    // the last: one contact, at the first. And a crossing is only placed to
+    // the solve's slack ACROSS the ray, which along a ray meeting the wall at
+    // a shallow angle is that much longer: two crossings closer than that
+    // either side of a turn go no deeper than the slack, and are its contact.
+    let reach = |&(_, (u, v)): &(f64, (f64, f64))| {
+        let e = nurbs.evaluate_derivatives(u, v, 1, 1);
+        let steep = e.normal.map_or(1.0, |n| n.dot(&d).abs());
+        (slack / steep.max(1e-6)).max(1e-9 * scale)
+    };
     roots.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, (f64, f64))> = Vec::with_capacity(roots.len());
+    let mut before: Option<(f64, f64)> = None;
     for r in roots {
-        let dup = out.last().is_some_and(|q| {
-            let pq = o + d * q.0;
-            let pr = o + d * r.0;
-            (pr - pq).magnitude() <= 1e-9 * scale
-        });
+        let far = reach(&r);
+        let dup = before.is_some_and(|(t, f)| r.0 - t <= f.max(far));
+        before = Some((r.0, far));
         if !dup {
             out.push(r);
         }
     }
     Ok(out)
+}
+
+/// How long a patch is along `u` and along `v`: its control net's longest
+/// polygon each way, which no iso-curve is longer than when its weights are
+/// equal.
+fn net_lengths(patch: &crate::math::bezier_patch::BezierPatch) -> (f64, f64) {
+    let net = &patch.control_points;
+    let along_v = net
+        .iter()
+        .map(|row| {
+            row.iter()
+                .zip(row.iter().skip(1))
+                .map(|(p, q)| (*q - *p).magnitude())
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max);
+    let columns = net.first().map_or(0, Vec::len);
+    let along_u = (0..columns)
+        .map(|j| {
+            net.iter()
+                .zip(net.iter().skip(1))
+                .filter_map(|(p, q)| Some((*q.get(j)? - *p.get(j)?).magnitude()))
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max);
+    (along_u, along_v)
 }
 
 /// The mean direction of a patch's control-net normal cone (as
@@ -3336,6 +3454,241 @@ mod tests {
                 root_uv(surface.as_ref(), across, &carrier).is_none(),
                 "{pose_name}: the torus point across the profile circle is off the patch"
             );
+        }
+    }
+
+    /// A ray along a spline wall (a curve extruded straight, seen end-on)
+    /// crosses it nowhere, as along a plane or down a cylinder: on it, beside
+    /// it, unrotated and turned. A ray leaning across the wall still crosses
+    /// it once. STRESS_D3_C3_000034 was refused its whole drawing for one
+    /// 0.4 mm lip: halving a patch the ray lies in never ends.
+    ///
+    /// Mutation: `extruded_along_ray` returns false -> "did not settle" -> RED.
+    #[test]
+    fn a_ray_along_an_extruded_spline_wall_crosses_nothing() {
+        let rail = [(0.0, 0.0), (1.0, 2.0), (3.0, -1.0), (4.0, 1.0)];
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            let points: Vec<Vec<Point3>> = rail
+                .iter()
+                .map(|&(x, z)| {
+                    [0.0, 0.4]
+                        .map(|y| pose.transform_point(&Point3::new(x, y, z)))
+                        .to_vec()
+                })
+                .collect();
+            let wall = crate::math::nurbs::NurbsSurface::new(
+                points,
+                vec![vec![1.0, 1.0]; 4],
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                3,
+                1,
+            )
+            .expect("wall");
+            let along = pose.transform_vector(&Vector3::new(0.0, 1.0, 0.0));
+            let on = wall.evaluate(0.37, 0.5).point;
+            let beside = on + pose.transform_vector(&Vector3::new(0.0, 0.0, 0.05));
+            for (what, p) in [("on the wall", on), ("beside it", beside)] {
+                let roots = nurbs_ray_roots(&wall, None, p - along * 7.0, along);
+                assert_eq!(roots, Ok(Vec::new()), "{pose_name}, {what}");
+            }
+            let across = pose
+                .transform_vector(&Vector3::new(0.0, 0.3, 1.0))
+                .normalize()
+                .expect("unit");
+            let roots = nurbs_ray_roots(&wall, None, on - across * 7.0, across).expect("decided");
+            assert_eq!(roots.len(), 1, "{pose_name}, across it: {roots:?}");
+        }
+    }
+
+    /// A ray just off the edge of a narrow strip misses it, and one just
+    /// inside crosses it once, however unlike the strip's two parameters are:
+    /// 0 to 1 over its 0.1 mm width, 0 to 0.00085 along a 40 mm rail
+    /// (STRESS_D3_C3_000034's chamfer strips, whose rays pass 5e-8 mm off).
+    ///
+    /// Mutation: halve the longer PARAMETER -> the budget runs out -> RED.
+    #[test]
+    fn a_ray_just_off_a_narrow_strip_is_decided_whatever_its_parameters() {
+        let rail = [(0.0, 0.0), (9.0, 14.0), (21.0, 17.0), (31.0, 29.0)];
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            let row = |dx: f64, y: f64, dz: f64| -> Vec<Point3> {
+                rail.iter()
+                    .map(|&(x, z)| pose.transform_point(&Point3::new(x + dx, y, z + dz)))
+                    .collect()
+            };
+            let end = 0.00085;
+            let strip = crate::math::nurbs::NurbsSurface::new(
+                vec![row(0.0, 0.0, 0.0), row(-0.07, 0.1, 0.07)],
+                vec![vec![1.0; 4]; 2],
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 0.0, end, end, end, end],
+                1,
+                3,
+            )
+            .expect("strip");
+            let d = pose.transform_vector(&Vector3::new(0.0, 1.0, 0.0));
+            for v in [0.21, 0.5, 0.83] {
+                let (a, b) = (
+                    strip.evaluate(0.0, v * end).point,
+                    strip.evaluate(1.0, v * end).point,
+                );
+                for (what, off, crossings) in [("off", 5e-8, 0), ("inside", -5e-8, 1)] {
+                    let o = b + (b - a) * (off / 0.1) - d * 78.0;
+                    let roots = nurbs_ray_roots(&strip, None, o, d).expect("decided");
+                    assert_eq!(roots.len(), crossings, "{pose_name}, {what} at {v}");
+                }
+            }
+        }
+    }
+
+    /// A ray that skims a nearly flat strip at a few hundredths of a degree
+    /// is decided: it crosses where it crosses, and misses 1e-6 mm past the
+    /// edge. In the ray's view the strip is a sliver lying diagonally.
+    ///
+    /// Mutation: test only the two fixed planes and ask 3 degrees of the
+    /// cone -> the budget runs out -> RED.
+    #[test]
+    fn a_ray_skimming_a_nearly_flat_strip_is_decided() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            // The rail leaves the Z axis by about 0.03 degrees, bending a little.
+            let row = |dx: f64, y: f64| -> Vec<Point3> {
+                [(0.0, 0.0), (0.0005, 1.0), (0.0011, 2.0), (0.0018, 3.0)]
+                    .iter()
+                    .map(|&(x, z)| pose.transform_point(&Point3::new(x + dx, y, z)))
+                    .collect()
+            };
+            let strip = crate::math::nurbs::NurbsSurface::new(
+                vec![row(0.0, 0.0), row(0.1, 0.1)],
+                vec![vec![1.0; 4]; 2],
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                1,
+                3,
+            )
+            .expect("strip");
+            let d = pose.transform_vector(&Vector3::new(0.0, 0.0, -1.0));
+            for (u, v) in [(0.5, 0.31), (0.13, 0.5), (0.97, 0.77)] {
+                let on = strip.evaluate(u, v).point;
+                let roots = nurbs_ray_roots(&strip, None, on - d * 78.0, d).expect("decided");
+                assert_eq!(roots.len(), 1, "{pose_name} at ({u}, {v}): {roots:?}");
+                assert!((roots[0].0 - 78.0).abs() < 1e-6, "{pose_name}: {roots:?}");
+            }
+            let past = strip.evaluate(1.0, 0.4).point
+                + pose.transform_vector(&Vector3::new(1e-6, 1e-6, 0.0));
+            assert_eq!(
+                nurbs_ray_roots(&strip, None, past - d * 78.0, d),
+                Ok(Vec::new()),
+                "{pose_name}: past the edge"
+            );
+        }
+    }
+
+    /// A ray that touches a wall where the wall turns has one contact there:
+    /// the wall is a curve bent across the ray, extruded square to it.
+    ///
+    /// Mutation: halve a tangent patch down to the depth limit -> thousands
+    /// of pieces stay in reach -> the budget runs out -> RED.
+    #[test]
+    fn a_ray_touching_a_wall_where_it_turns_has_one_contact() {
+        for (pose_name, pose) in [
+            ("unrotated", crate::math::Matrix4::IDENTITY),
+            ("turned", turned()),
+        ] {
+            let points: Vec<Vec<Point3>> = [(1.0, 0.0), (0.0, 1.0), (0.0, 2.0), (1.0, 3.0)]
+                .iter()
+                .map(|&(x, z)| {
+                    [0.0, 0.4]
+                        .map(|y| pose.transform_point(&Point3::new(x, y, z)))
+                        .to_vec()
+                })
+                .collect();
+            let wall = crate::math::nurbs::NurbsSurface::new(
+                points,
+                vec![vec![1.0, 1.0]; 4],
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                3,
+                1,
+            )
+            .expect("wall");
+            let d = pose.transform_vector(&Vector3::new(0.0, 0.0, -1.0));
+            let turn = wall.evaluate(0.5, 0.37).point;
+            let roots = nurbs_ray_roots(&wall, None, turn - d * 78.0, d).expect("decided");
+            assert_eq!(roots.len(), 1, "{pose_name}: {} contacts", roots.len());
+            assert!((roots[0].0 - 78.0).abs() < 1e-3, "{pose_name}: {roots:?}");
+        }
+    }
+
+    /// Rays close to tangent, against the closed form: a line lifted `off`
+    /// above a tangent of the bowl `z = x² + y²` meets it `√off` either side
+    /// of the tangent point, and lowered by as much meets it nowhere. Both the
+    /// bowl and its picture under a projection, a rational patch whose weights
+    /// are no product of a row's and a column's (lines stay lines, so the
+    /// crossings are the pictures of the bowl's); down to 1e-8 of tangent.
+    ///
+    /// Mutation: `spare` 0 with the cone read as half as wide, or `reach` a
+    /// thousand times as far -> a crossing of a pair is lost -> RED.
+    #[test]
+    fn rays_near_tangent_to_a_bowl_and_its_projection_keep_both_crossings() {
+        let (x, q) = ([-1.0, 0.0, 1.0], [1.0, -1.0, 1.0]);
+        for (tilt_x, tilt_y) in [(0.0, 0.0), (0.45, 0.3)] {
+            let w = |x: f64, y: f64| 1.0 + tilt_x * x + tilt_y * y;
+            let seen = |p: Point3| {
+                let k = 1.0 / w(p.x, p.y);
+                Point3::new(p.x * k, p.y * k, p.z * k)
+            };
+            let row = |f: &dyn Fn(usize, usize) -> Point3, i: usize| -> Vec<Point3> {
+                (0..3).map(|j| f(i, j)).collect()
+            };
+            let at = |i: usize, j: usize| {
+                let k = 1.0 / w(x[i], x[j]);
+                Point3::new(x[i] * k, x[j] * k, (q[i] + q[j]) * k)
+            };
+            let bowl = crate::math::nurbs::NurbsSurface::new(
+                (0..3).map(|i| row(&at, i)).collect(),
+                (0..3)
+                    .map(|i| (0..3).map(|j| w(x[i], x[j])).collect())
+                    .collect(),
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                2,
+                2,
+            )
+            .expect("bowl");
+            for (x0, y0) in [(0.0, 0.0), (0.31, -0.42), (-0.57, 0.23)] {
+                for turn in [0.0, 0.7, 1.9, 2.8] {
+                    let (c, s) = (f64::cos(turn), f64::sin(turn));
+                    let along = Vector3::new(c, s, 2.0 * (x0 * c + y0 * s));
+                    for off in [1e-2, 1e-4, 1e-6, 1e-8] {
+                        for side in [1.0, -1.0] {
+                            let on = Point3::new(x0, y0, x0 * x0 + y0 * y0 + side * off);
+                            let half = off.sqrt();
+                            let (a, b) = (seen(on - along * half), seen(on + along * half));
+                            let d = (b - a).normalize().expect("unit");
+                            let roots =
+                                nurbs_ray_roots(&bowl, None, a - d * 5.0, d).expect("decided");
+                            let case = format!("tilt {tilt_x}, ({x0}, {y0}), {turn}, {off:e}");
+                            if side < 0.0 {
+                                assert!(roots.is_empty(), "{case}: below, {roots:?}");
+                                continue;
+                            }
+                            assert_eq!(roots.len(), 2, "{case}: {roots:?}");
+                            let far = 5.0 + (b - a).magnitude();
+                            assert!((roots[0].0 - 5.0).abs() < 1e-6, "{case}: {roots:?}");
+                            assert!((roots[1].0 - far).abs() < 1e-6, "{case}: {roots:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 

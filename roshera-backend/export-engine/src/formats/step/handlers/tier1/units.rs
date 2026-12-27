@@ -704,19 +704,35 @@ fn record_si_length_name(instance: u64, mm_per_source: f64, ctx: &mut ImportCont
 
 /// The `context_of_items` of every representation (`*_REPRESENTATION(name,
 /// items, context)`, simple or a complex's constituent) whose items include
-/// a solid: a `MANIFOLD_SOLID_BREP` or a `BREP_WITH_VOIDS`.
+/// a solid: a `MANIFOLD_SOLID_BREP`, a `BREP_WITH_VOIDS`, or a surface model
+/// with a closed shell.
 fn solid_contexts(registry: &EntityRegistry) -> std::collections::HashSet<u64> {
     use ruststep::ast::Name;
     let entity_ref = |p: &Parameter| match p {
         Parameter::Ref(Name::Entity(id)) => Some(*id),
         _ => None,
     };
+    // A surface model with a closed shell is read as the solid it encloses.
+    let closed_skin = |e: &crate::formats::step::registry::IndexedEntity| {
+        let EntityKind::Simple(rec) = &e.kind else {
+            return false;
+        };
+        let Parameter::List(fields) = &rec.parameter else {
+            return false;
+        };
+        rec.name == "SHELL_BASED_SURFACE_MODEL"
+            && matches!(fields.get(1), Some(Parameter::List(shells)) if shells.iter().any(|s| {
+                entity_ref(s)
+                    .and_then(|id| registry.get(id))
+                    .is_some_and(|s| s.kind.primary_name() == "CLOSED_SHELL")
+            }))
+    };
     let is_solid = |id: u64| {
         registry.get(id).is_some_and(|e| {
             matches!(
                 e.kind.primary_name(),
                 "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS"
-            )
+            ) || closed_skin(e)
         })
     };
     let mut out = std::collections::HashSet::new();

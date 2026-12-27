@@ -65,6 +65,10 @@ pub enum OmissionReason {
     /// "5.5" spanned 2.75 mm); an aligned dimension or an auxiliary view
     /// would state it.
     NotTrueLengthInAnyView,
+    /// A slanted flat face with no sharp corner to dimension to, or leaning to
+    /// all three axes ([`super::slants::unstated_slants`]): no rule places it,
+    /// so a person or an agent has to say how.
+    SlantNotPlaced,
 }
 
 impl OmissionReason {
@@ -80,6 +84,9 @@ impl OmissionReason {
             OmissionReason::NotOnSheet => "on no view of the sheet",
             OmissionReason::NotTrueLengthInAnyView => {
                 "no principal view draws it at true length (needs an aligned dimension or an auxiliary view)"
+            }
+            OmissionReason::SlantNotPlaced => {
+                "a slanted face with no sharp corner to measure it from (add the dimension that places it)"
             }
         }
     }
@@ -409,7 +416,70 @@ pub fn dimension_omissions(model: &BRepModel, drawing: &Drawing) -> Vec<Dimensio
             waiver,
         });
     }
+    out.extend(slants_not_placed(
+        model, solid_id, drawing, &records, &inked,
+    ));
     out
+}
+
+/// The slanted faces nothing on the sheet places: owed by name, or the sheet
+/// would read complete while a wall of the part has no angle and no place. An
+/// angle added by hand that names the face states it.
+fn slants_not_placed(
+    model: &BRepModel,
+    solid_id: crate::primitives::solid::SolidId,
+    drawing: &Drawing,
+    records: &[crate::readable::DimensionRecord],
+    inked: &[Vec<&Dimension2d>],
+) -> Vec<DimensionOmission> {
+    let chamfered: HashSet<u32> = records
+        .iter()
+        .filter(|d| d.kind == "chamfer")
+        .flat_map(|d| d.entities.iter().copied())
+        .collect();
+    let angled: HashSet<u32> = inked
+        .iter()
+        .flatten()
+        .filter(|d| d.kind == "angle")
+        .flat_map(|d| d.entities.iter().copied())
+        .collect();
+    let aag = crate::readable::adjacency::attributed_adjacency_graph(model, solid_id);
+    super::slants::unstated_slants(model, &aag, &|f| {
+        chamfered.contains(&f) || angled.contains(&f)
+    })
+    .into_iter()
+    .map(|s| {
+        // The view along the slant shows it as a line.
+        let view = match s.along {
+            Some(0) => "RIGHT",
+            Some(1) => "FRONT",
+            Some(_) => "TOP",
+            None => "no principal view",
+        };
+        let waiver = s
+            .pid
+            .as_ref()
+            .and_then(|k| drawing.dimension_edits.get(k))
+            .and_then(|e| e.suppressed.clone());
+        DimensionOmission {
+            view: view.to_string(),
+            owner_view: drawing.views.iter().position(|v| v.name == view),
+            key: s.pid.clone(),
+            kind: "angle".to_string(),
+            label: format!("{:.2}\u{00B0}", s.degrees),
+            value: s.degrees,
+            unit: "deg".to_string(),
+            entities: vec![s.face],
+            pid: s.pid,
+            reason: if waiver.is_some() {
+                OmissionReason::Suppressed
+            } else {
+                OmissionReason::SlantNotPlaced
+            },
+            waiver,
+        }
+    })
+    .collect()
 }
 
 /// The lengths, locations and extents of `records` that read in some

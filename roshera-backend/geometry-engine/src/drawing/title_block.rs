@@ -235,24 +235,10 @@ pub fn mass_label(drawing: &Drawing) -> String {
 }
 
 fn tolerance_label(drawing: &Drawing) -> String {
-    let t = &drawing.general_tolerance;
-    if !t.standard.trim().is_empty() {
-        return t.standard.trim().to_string();
+    match drawing.stated_tolerance() {
+        Some((_, text)) => text,
+        None => "TO BE CONFIRMED".to_string(),
     }
-    let unit = drawing.document_unit;
-    format!(
-        "\u{00B1}{} {}, \u{00B1}{}\u{00B0}",
-        trimmed(t.linear_mm / unit.per_mm().max(1e-12)),
-        unit.suffix(),
-        trimmed(t.angular_deg)
-    )
-}
-
-/// A number with trailing zeros dropped: 0.004, 0.5, 2.
-fn trimmed(v: f64) -> String {
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    s.to_string()
 }
 
 /// Lay out the title block of `drawing` at its place on the sheet: the

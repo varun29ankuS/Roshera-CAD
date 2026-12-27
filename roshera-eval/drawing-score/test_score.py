@@ -215,7 +215,46 @@ def test_a_hole_chamfered_at_both_ends_has_two(tmp_path, count, wrong):
     assert ("G2" in failed(r)) == wrong, score.show(r)
 
 
+@pytest.mark.parametrize("count,wrong,free", [("2× ", False, 0), ("3× ", True, 0), ("", False, 1)])
+def test_a_counted_angle_speaks_for_each_wall_and_no_more(tmp_path, count, wrong, free):
+    import faults2
+    faults2.tapered(str(tmp_path / "h.step"))
+    r = run(truth.read(str(tmp_path / "h.step")), tmp_path, text=faults2.tapered_sheet(count))
+    assert ("G2" in failed(r)) == wrong, score.show(r)
+    assert sum("slant angle" in f for f in r["rows"]["G4"]["findings"]) == free, score.show(r)
+
+
+def test_an_arc_angle_is_tied_by_the_arrow_on_the_wall(tmp_path):
+    import faults2
+    faults2.tapered(str(tmp_path / "h.step"))
+    r = run(truth.read(str(tmp_path / "h.step")), tmp_path, text=faults2.tapered_sheet("2× ", arc=True))
+    assert not r["rows"]["G2"]["unresolved"] and "G2" not in failed(r), score.show(r)
+
+
 def test_a_callout_that_cannot_be_tied_is_not_called_missing(plate, tmp_path):
     t = HUMAN.replace("d V1 6 600 400 thru", "d V1 6 640 520 thru")
     r = score.score(plate, human(tmp_path, t))
     assert r["rows"]["G3"]["status"] == "not measured", score.show(r)
+
+
+@pytest.mark.parametrize("lines,invented", [
+    (["THIRD-ANGLE PROJECTION.", "GENERAL TOLERANCES: TO BE", "CONFIRMED."], []),
+    (["ALL DIMENSIONS IN MILLIMETRES", "UNLESS OTHERWISE STATED.", "GENERAL", "TOLERANCES: ISO 2768-m."],
+     ["note: GENERAL TOLERANCES: ISO 2768-m."])])
+def test_a_note_broken_over_lines_is_read_whole(tmp_path, lines, invented):
+    import faults2, svg
+    t = "".join('<text class="notes-strip" x="25" y="%d">%s</text>' % (270 + 5 * i, w) for i, w in enumerate(lines))
+    (tmp_path / "n.svg").write_text(faults2.tapered_sheet("").replace("</svg>", t + "</svg>"), encoding="utf-8")
+    assert svg.read(str(tmp_path / "n.svg"))["invented"] == invented
+
+
+@pytest.mark.parametrize("scale,own,good", [("1", "", True), ("5", "", False), ("5", ' stroke-width="0.1"', True),
+                                            ("1", ' stroke-width="0.1"', False)])
+def test_line_widths_are_judged_as_printed(tmp_path, scale, own, good):
+    import re, faults2, svg
+    t, n = re.subn(r"scale\(1 -1\)( ?)\"", lambda m: "scale(%s -%s)%s\"%s" % (scale, scale, m.group(1), own),
+                   faults2.tapered_sheet(""))
+    assert n
+    (tmp_path / "w.svg").write_text(t, encoding="utf-8")
+    checks = svg.read(str(tmp_path / "w.svg"))["checks"]
+    assert [v for k, v in checks.items() if k.startswith("outlines")] == [good]

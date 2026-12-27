@@ -5862,11 +5862,25 @@ async fn a_drawing_and_its_edits_survive_restart() {
             &state,
             patch(
                 &format!("/api/drawings/{drawing_id}/title-block"),
-                json!({ "material": "S275", "approved_by": "V. Sharma" }),
+                json!({
+                    "material": "S275",
+                    "approved_by": "V. Sharma",
+                    "general_tolerance": "iso 2768 m",
+                }),
             ),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "title block: {b}");
+        // Text that is no general tolerance is refused and changes nothing.
+        let (s, b) = dispatch(
+            &state,
+            patch(
+                &format!("/api/drawings/{drawing_id}/title-block"),
+                json!({ "general_tolerance": "0.1", "material": "wood" }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a size with no unit: {b}");
         let (_, sheet) = dispatch(&state, get(&format!("/api/drawings/{drawing_id}"))).await;
         let front = sheet["views"]
             .as_array()
@@ -5900,6 +5914,7 @@ async fn a_drawing_and_its_edits_survive_restart() {
         sheet["title_block"]
     );
     assert_eq!(sheet["title_block"]["approved_by"], "test-person");
+    assert_eq!(sheet["title_block"]["general_tolerance"], "ISO 2768-m");
     assert!(
         sheet["views"]
             .as_array()

@@ -654,7 +654,9 @@ export function DimensionPanel(p: DimensionPanelProps) {
                 </div>
               ) : (
                 <div className="text-[11px] text-muted-foreground">
-                  The sheet's general tolerance applies ({drawing.tolerance_note ?? 'see the notes'}).
+                  {drawing.title_block?.general_tolerance
+                    ? `The sheet's general tolerance applies (${drawing.title_block.general_tolerance}).`
+                    : 'No tolerance: the sheet\'s general tolerance is still to be confirmed, in the title block.'}
                 </div>
               ))}
           </div>

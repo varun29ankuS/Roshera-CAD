@@ -221,11 +221,11 @@ def score(t, sheet, human=None, seconds=None, files=None):
             most = sum(walls(m, f["hole"], r["true"] / 2) for f in same)
             if d["n"] > most + r.get("extra", 0):
                 wrong.append("%dx %s in %s: the part has %d" % (d["n"], d["text"], d["view"], most))
-    # chamfers of one size may be counted view by view: together no more than the part has
+    # chamfers of one size, or faces of one angle, may be counted view by view: together no more than the part has
     counted = {}
     for d, r in zip(dims, bound):
-        if d["kind"] == "chamfer" and d.get("n") and r.get("alike"):
-            counted.setdefault(round(r["true"], 3), [d, r["alike"], 0])[2] += d["n"]
+        if d.get("n") and r.get("alike"):
+            counted.setdefault((d["kind"], round(r["true"], 3)), [d, r["alike"], 0])[2] += d["n"]
     for d, has, said in counted.values():
         if said > has:
             wrong.append("%s counted %d times: the part has %d" % (d["text"], said, has))

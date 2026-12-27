@@ -86,7 +86,7 @@ def read(path):
     s["size"] = [W, H]
     s["paper"] = PAPER.get((round(min(W, H)), round(max(W, H))))
     views, outlines, texts, circles, marks, strokes = [], [], [], [], [], []
-    s["invented"], fields = [], []
+    s["invented"], fields, notes = [], [], []
     has = {"frame": False, "title block": False, "projection symbol": False}
     pend_l, pend_a = [], []         # the lines and arrows drawn before a dimension's text belong to it
     raw_dims, plates, labels, tags, table, tag_leaders, details = [], [], [], [], [], [], []
@@ -120,7 +120,9 @@ def read(path):
             views.append(dict(proj=e.get("data-projection"), box=box, k=abs(sx), rims=rims))
             if e.get("data-projection") != "Isometric":
                 outlines += segs
-                strokes.append(abs(sx))
+                # printed widths: the view's own, else the stylesheet's, times its scale
+                hid = next((q.get("stroke-width") for q in e if "hidden" in (q.get("class") or "")), None)
+                strokes.append((abs(sx), e.get("stroke-width"), hid))
         elif t == "g" and "title-block" in cls:
             has["title block"] = True
             for q in e:
@@ -152,8 +154,8 @@ def read(path):
                 table.append((float(e.get("x")), float(e.get("y")), x.s))
             elif "cutting-plane-label" in cls:
                 plates.append((x.s, x.c))
-            elif "notes-strip" in cls and re.search(r"TOLERANCE", x.s.upper()) and "CONFIRM" not in x.s.upper():
-                s["invented"].append("note: " + x.s)
+            elif "notes-strip" in cls:
+                notes.append(x.s.strip())
         elif t == "line" and "cutting-plane" in cls:
             plates += [(None, (float(e.get("x1")), float(e.get("y1")))), (None, (float(e.get("x2")), float(e.get("y2"))))]
         elif t == "line" and "datum-marker" in cls:
@@ -164,6 +166,11 @@ def read(path):
             tag_leaders.append(p)
         elif t == "rect" and "frame" in cls:
             has["frame"] = [float(e.get(k)) for k in ("x", "y", "width", "height")]
+
+    # a note may be broken over lines: it ends at its full stop
+    for note in re.split(r"(?<=\.)\s+", " ".join(notes)):
+        if "TOLERANCE" in note.upper() and "CONFIRM" not in note.upper():
+            s["invented"].append("note: " + note)
 
     # ── views, named by their printed labels ─────────────────────────────
     names = {}
@@ -364,7 +371,8 @@ def _dimension(s, view, txt, x, starts, arrows, **extra):
     elif re.match(r"^C%s" % NUM, txt):
         add(s, "chamfer", view, val, p=at, raw=txt, **k)
     elif re.match(r"^∠?\s*%s°" % NUM, txt):
-        add(s, "angle", view, val, p=at, raw=txt, **k)
+        # an arc has an arrow on each of its two lines; either may be the slanted face
+        add(s, "angle", view, val, p=at, raw=txt, **(dict(k, p2=list(arrows[1])) if len(arrows) == 2 else k))
     elif re.match(r"^M%s" % NUM, txt):
         add(s, "dia", view, txt.split()[0], p=at, raw=txt, **k)
     elif re.match(r"^%s\s*\(=\s*(%s)\)$" % (NUM, NUM), txt) and k.get("n"):
@@ -436,6 +444,8 @@ def _checks(s, has, css, fields, views, strokes, dims):
         m = re.search(re.escape(sel) + r"\s*\{[^}]*stroke-width:\s*([\d.]+)", css)
         return float(m.group(1)) if m else None
     vis, hid = width(".view polyline"), width(".view polyline.hidden")
+    wide = [(float(a) if a else vis or 0) * k for k, a, _ in strokes]
+    pairs = [(float(a or 0) or vis or 0, float(b or 0) or hid or 0) for _, a, b in strokes if (b or hid)]
     lab = " ".join(f.s.upper() for f in fields if "field-label" in f.cls)
     by = {v["proj"]: v["box"] for v in views if v["box"]}
     c = {
@@ -444,10 +454,11 @@ def _checks(s, has, css, fields, views, strokes, dims):
         "title block names the ISO 7200 fields (title, number, date, created, approved)": all(
             w in lab for w in ("TITLE", "DRAWING NO", "DATE", "CREATED", "APPROVED")),
         "projection symbol drawn": bool(has["projection symbol"]),
-        "wide and narrow lines 2:1 (ISO 128)": bool(vis and hid) and abs(vis / hid - 2) < .1,
-        # the line is drawn inside the scaled view, so a 2:1 view prints it twice as thick
-        "outlines 0.35 to 0.7 mm wide on paper at every view scale (ISO 128)": bool(vis) and (
-            "non-scaling-stroke" in css or all(0.35 <= vis * k <= 0.71 for k in strokes)),
+        "wide and narrow lines 2:1 (ISO 128)": bool(pairs) and all(
+            b and abs(a / b - 2) < .1 for a, b in pairs),
+        # a line drawn inside a scaled view prints that much thicker, unless its width allows for it
+        "outlines 0.35 to 0.7 mm wide on paper at every view scale (ISO 128)": bool(wide) and (
+            "non-scaling-stroke" in css or all(0.35 <= w <= 0.71 for w in wide)),
         "no trailing zeros": not any(re.search(r"\.\d*0(?!\d)", x.s) for x, _, _ in dims),
     }
     f = by.get("Front")

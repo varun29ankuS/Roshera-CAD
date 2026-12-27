@@ -49,6 +49,8 @@ use super::resolver::ensure_resolved;
 mod names {
     pub const SHAPE_REPRESENTATION: &str = "SHAPE_REPRESENTATION";
     pub const ADVANCED_BREP_SHAPE_REPRESENTATION: &str = "ADVANCED_BREP_SHAPE_REPRESENTATION";
+    pub const MANIFOLD_SURFACE_SHAPE_REPRESENTATION: &str = "MANIFOLD_SURFACE_SHAPE_REPRESENTATION";
+    pub const SHELL_BASED_SURFACE_MODEL: &str = "SHELL_BASED_SURFACE_MODEL";
     pub const MANIFOLD_SOLID_BREP: &str = "MANIFOLD_SOLID_BREP";
     pub const BREP_WITH_VOIDS: &str = "BREP_WITH_VOIDS";
     pub const MAPPED_ITEM: &str = "MAPPED_ITEM";
@@ -60,9 +62,10 @@ mod names {
 // =========================================================================
 
 /// `SHAPE_REPRESENTATION('label', (#i1, #i2, …), #context)` and the
-/// AP242 specialisation `ADVANCED_BREP_SHAPE_REPRESENTATION` of the
-/// same shape. Both populate `ctx.caches.roots[instance]` with the
-/// kernel solid ids of every `MANIFOLD_SOLID_BREP` item.
+/// specialisations `ADVANCED_BREP_SHAPE_REPRESENTATION` and
+/// `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` of the same shape. All populate `ctx.caches.roots[instance]` with the
+/// kernel solid ids of every `MANIFOLD_SOLID_BREP` item, and of every
+/// closed shell of a `SHELL_BASED_SURFACE_MODEL` item.
 pub struct ShapeRepresentationHandler;
 /// Static binding consumed by [`register`].
 pub static SHAPE_REPRESENTATION_HANDLER: ShapeRepresentationHandler = ShapeRepresentationHandler;
@@ -72,6 +75,7 @@ impl EntityHandler for ShapeRepresentationHandler {
         &[
             names::SHAPE_REPRESENTATION,
             names::ADVANCED_BREP_SHAPE_REPRESENTATION,
+            names::MANIFOLD_SURFACE_SHAPE_REPRESENTATION,
         ]
     }
     fn phase(&self) -> Phase {
@@ -188,6 +192,10 @@ fn collect_root_item(
         root_solids.extend(mapped.iter().copied());
         return;
     }
+    if let Some(skins) = ctx.caches.surface_model_solids.get(&item_ref) {
+        root_solids.extend(skins.iter().copied());
+        return;
+    }
     if ctx.caches.placements.contains_key(&item_ref) {
         return; // origin placement — no kernel side-effect
     }
@@ -202,6 +210,7 @@ fn collect_root_item(
             names::MANIFOLD_SOLID_BREP,
             names::BREP_WITH_VOIDS,
             names::MAPPED_ITEM,
+            names::SHELL_BASED_SURFACE_MODEL,
             names::AXIS2_PLACEMENT_3D,
         ],
         registry,
@@ -216,6 +225,10 @@ fn collect_root_item(
     }
     if let Some(mapped) = ctx.caches.mapped_solids.get(&item_ref) {
         root_solids.extend(mapped.iter().copied());
+        return;
+    }
+    if let Some(skins) = ctx.caches.surface_model_solids.get(&item_ref) {
+        root_solids.extend(skins.iter().copied());
         return;
     }
     if ctx.caches.placements.contains_key(&item_ref) {

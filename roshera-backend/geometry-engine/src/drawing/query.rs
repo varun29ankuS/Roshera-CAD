@@ -90,8 +90,9 @@ pub struct TolerancedDiameterAnswer {
     pub label: String,
     pub value: f64,
     pub unit: String,
-    /// `feature` (a bound GD&T tolerance) | `general` (the sheet's general
-    /// tolerance, applied explicitly).
+    /// `feature` (a bound GD&T tolerance) | `general` (the general tolerance
+    /// stated on the sheet, applied explicitly) | `none` (nobody has stated
+    /// one yet).
     pub tolerance_source: String,
     /// Resolved absolute `[lower, upper]` limits, when available. `None` for an
     /// unresolved ISO 286 fit class — never fabricated.
@@ -100,7 +101,7 @@ pub struct TolerancedDiameterAnswer {
     pub designation: Option<String>,
     /// The general linear tolerance (± mm) when `tolerance_source == general`.
     pub general_pm_mm: Option<f64>,
-    /// The general-tolerance standard (e.g. `"ISO 2768-m"`) for the fallback.
+    /// The general tolerance as stated (e.g. `"ISO 2768-m"`).
     pub general_standard: Option<String>,
     pub feature_pid: Option<String>,
     pub face_ids: Vec<u32>,
@@ -237,15 +238,18 @@ pub fn answer_query(
                     None,
                     None,
                 ),
-                None => (
-                    "general".to_string(),
-                    None,
-                    None,
+                None => match drawing.stated_tolerance() {
                     // Under an ISO 2768 class the value depends on the
                     // feature's size; `None` where the standard assigns none.
-                    drawing.general_tolerance.linear_for(value),
-                    Some(drawing.general_tolerance.standard.clone()),
-                ),
+                    Some((t, text)) => (
+                        "general".to_string(),
+                        None,
+                        None,
+                        t.linear_for(value),
+                        Some(text),
+                    ),
+                    None => ("none".to_string(), None, None, None, None),
+                },
             };
             DrawingAnswer::TolerancedDiameter(TolerancedDiameterAnswer {
                 label: fact.label.clone(),

@@ -59,6 +59,10 @@
 //! certificate re-measures each one on the live model (`remeasure_owed`). A
 //! length owed to a rim names the rim's two faces, then the datum's face.
 //!
+//! A slanted face's ends ([`super::slants`]) are stations on the two axes it
+//! is seen in, and a length owed to one names the slant, the flat face it
+//! ends at, then the datum's face.
+//!
 //! The verdict still does not change `complete` (that is step 3b).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -276,6 +280,9 @@ struct Station {
     /// The circles at this station where two coaxial turned faces meet (a
     /// hub's taper and its weld end), each by its two faces, ascending.
     rims: BTreeSet<(u32, u32)>,
+    /// The edges at this station where a slanted face ends, each by the slant
+    /// and the flat face it meets.
+    slant_ends: BTreeSet<(u32, u32)>,
     box_end: Option<BoxEnd>,
     /// No face is at this station: a box end alone.
     synthetic: bool,
@@ -304,6 +311,8 @@ enum At {
     /// The plane of a circle where this face meets the coaxial turned face
     /// named.
     Rim(u32),
+    /// The edge a slanted face ends at, on the flat face named.
+    End(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +405,7 @@ impl AxisStations {
                     planes: BTreeSet::new(),
                     centres: BTreeSet::new(),
                     rims: BTreeSet::new(),
+                    slant_ends: BTreeSet::new(),
                     box_end: None,
                     synthetic: false,
                 });
@@ -413,6 +423,10 @@ impl AxisStations {
                         last.faces.insert(other);
                         last.rims.insert((face.min(other), face.max(other)));
                     }
+                    At::End(other) => {
+                        last.faces.insert(other);
+                        last.slant_ends.insert((face, other));
+                    }
                     At::Tangent => {}
                 }
             }
@@ -426,6 +440,7 @@ impl AxisStations {
                     planes: BTreeSet::new(),
                     centres: BTreeSet::new(),
                     rims: BTreeSet::new(),
+                    slant_ends: BTreeSet::new(),
                     box_end: Some(which),
                     synthetic: true,
                 }),
@@ -798,6 +813,8 @@ struct Stations {
     ties: Vec<Tie>,
     /// The principal axis each cylinder face's own axis lies along.
     cylinder_axis: HashMap<u32, usize>,
+    /// Where each slant's stated end is: the slant, the flat face it meets.
+    slant_ends: HashMap<(u32, u32), [f64; 3]>,
     cones: Vec<ConeFrustum>,
 }
 
@@ -1116,6 +1133,19 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
         role.insert(f, r);
     }
 
+    // A slanted face's stated ends ([`super::slants`]): each a station on the
+    // two axes the slant is seen in.
+    let mut slant_ends: HashMap<(u32, u32), [f64; 3]> = HashMap::new();
+    for s in super::slants::slants_of(model, &aag, &|f| chamfered.contains(&f)) {
+        role.insert(s.face, FaceRole::Station);
+        for end in &s.ends {
+            for k in (0..3).filter(|&k| k != s.along) {
+                raw[k].push((end.at[k], s.face, At::End(end.other)));
+            }
+            slant_ends.insert((s.face, end.other), end.at);
+        }
+    }
+
     // A turned profile's own stations: the rims where coaxial turned faces
     // meet, and the two end circles of every turned cone.
     let skip = |f: u32| chamfered.contains(&f) || named.hole_faces.contains(&f);
@@ -1198,6 +1228,7 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
         role,
         ties,
         cylinder_axis,
+        slant_ends,
         cones,
     })
 }
@@ -1953,18 +1984,27 @@ pub(crate) fn owed_dimensions(
             let Some(target) = nearest(&|s| !s.planes.is_empty())
                 .or_else(|| nearest(&|s| !s.centres.is_empty()))
                 .or_else(|| nearest(&|s| !s.rims.is_empty()))
+                .or_else(|| nearest(&|s| !s.slant_ends.is_empty()))
             else {
                 continue;
             };
             // The face the length runs to: a plane or a feature axis; else the
-            // rim's two faces, the second standing for the circle they share.
-            let named_faces: Vec<u32> = match st.st[target].named_face() {
+            // rim's two faces, the second standing for the circle they share;
+            // else a slant and the flat face it ends at.
+            let at = &st.st[target];
+            let slant_end = at.slant_ends.iter().next().filter(|_| at.rims.is_empty());
+            let named_faces: Vec<u32> = match at.named_face() {
                 Some(f) => vec![f],
-                None => match st.st[target].rims.iter().next() {
+                None => match at.rims.iter().next().or(slant_end) {
                     Some(&(a, b)) => vec![a, b],
                     None => continue,
                 },
             };
+            let corner = at
+                .named_face()
+                .is_none()
+                .then(|| slant_end.and_then(|e| stations.slant_ends.get(e)))
+                .flatten();
             let face = named_faces[0];
             let target_at = st.st[target].offset;
             let value = (target_at - datum_at).abs();
@@ -1981,6 +2021,10 @@ pub(crate) fn owed_dimensions(
                 0.5 * (lo[1] + hi[1]),
                 0.5 * (lo[2] + hi[2]),
             ];
+            // ... or at the corner itself.
+            if let Some(corner) = corner {
+                anchor = *corner;
+            }
             anchor[k] = 0.5 * (target_at + datum_at);
             let mut direction = [0.0; 3];
             direction[k] = if target_at >= datum_at { 1.0 } else { -1.0 };
@@ -1993,7 +2037,20 @@ pub(crate) fn owed_dimensions(
                 value,
                 unit: unit_suffix.to_string(),
                 label: format!("L {}", unit.format_len_bare(value)),
-                pid: crate::readable::dimensions::feature_dim_pid(model, &entities, STATION_DATUM),
+                // A corner is owed up to two lengths, on two axes, that may
+                // name the same faces.
+                pid: match corner {
+                    Some(_) => crate::readable::dimensions::feature_dim_pid(
+                        model,
+                        &entities,
+                        &format!("{STATION_DATUM}_{}", AXES[k].to_lowercase()),
+                    ),
+                    None => crate::readable::dimensions::feature_dim_pid(
+                        model,
+                        &entities,
+                        STATION_DATUM,
+                    ),
+                },
                 entities,
                 anchor,
                 direction,
@@ -2150,12 +2207,44 @@ pub(crate) enum StationRemeasure {
     Moved(String),
 }
 
+/// Where on axis `k` the slanted face `first` ends at the flat face `partner`.
+/// `None` when `first` is no slant.
+fn slant_end_station(
+    model: &BRepModel,
+    aag: &AttributedAdjacencyGraph,
+    first: u32,
+    partner: Option<u32>,
+    k: usize,
+) -> Result<Option<f64>, StationRemeasure> {
+    let Some(FaceGeometry::Plane { normal, .. }) = aag.node(first).map(|n| &n.geometry) else {
+        return Ok(None);
+    };
+    let Some(w) = super::slants::runs_along(*normal) else {
+        return Ok(None);
+    };
+    let partner = partner.filter(|&f| aag.node(f).is_some()).ok_or_else(|| {
+        StationRemeasure::Dangling(format!("the face slant {first} ends at is gone"))
+    })?;
+    aag.arcs_between(first, partner)
+        .iter()
+        .find_map(|arc| super::slants::end_edge(model, arc.edge, w))
+        .filter(|_| w != k)
+        .map(|at| Some(at[k]))
+        .ok_or_else(|| {
+            StationRemeasure::Moved(format!(
+                "faces {first} and {partner} no longer meet along {}",
+                AXES[w]
+            ))
+        })
+}
+
 /// Re-measure, on the live model, a dimension [`owed_dimensions`] made: the
 /// distance along its axis between its first face's station and its datum --
 /// its second face's station, or the part's box minimum when it names one
 /// face. When its first face is a cylinder or cone along that axis, the
 /// length runs to a rim: the circle where that face meets its second face,
-/// and the datum is its third face (or the box minimum).
+/// and the datum is its third face (or the box minimum). When its first face
+/// is a slant, the length runs to the edge where that meets its second face.
 pub(crate) fn remeasure_owed(
     model: &BRepModel,
     solid: SolidId,
@@ -2217,7 +2306,10 @@ pub(crate) fn remeasure_owed(
                 })?;
             (line.0[k] + rim.station * line.1[k], entities.get(2))
         }
-        _ => (station(first)?, entities.get(1)),
+        _ => match slant_end_station(model, &aag, first, entities.get(1).copied(), k)? {
+            Some(at) => (at, entities.get(2)),
+            None => (station(first)?, entities.get(1)),
+        },
     };
     let from = match rest {
         Some(&f) => station(f)?,
@@ -2407,6 +2499,7 @@ mod tests {
             },
             role: BTreeMap::new(),
             ties,
+            slant_ends: HashMap::new(),
             cylinder_axis: HashMap::new(),
             cones: vec![ConeFrustum {
                 axis: 2,

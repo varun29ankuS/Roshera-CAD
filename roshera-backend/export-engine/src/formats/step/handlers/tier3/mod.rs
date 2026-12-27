@@ -7,7 +7,7 @@
 //! |-------------------------------|------------------------------------------------------------------------|
 //! | `OPEN_SHELL`                  | Allocates a kernel `Shell` (`ShellType::Open`) — non-volume-bounding.  |
 //! | `BREP_WITH_VOIDS`             | A solid with internal cavities: outer closed shell + void shells.      |
-//! | `MANIFOLD_SURFACE_SHELL_..`   | Surface model: each shell materialised; no solid (open bodies).        |
+//! | `SHELL_BASED_SURFACE_MODEL`   | Surface model: each closed shell a solid; open shells reported.         |
 //! | `MAPPED_ITEM`                 | Assembly instance: the mapped representation's solids, re-placed.      |
 //!
 //! ## BREP_WITH_VOIDS
@@ -37,11 +37,13 @@ pub mod assembly;
 pub mod product;
 pub mod shells;
 pub mod solid;
+pub mod surface_model;
 
 /// Register every tier-3 entity handler into `dispatch`.
 pub fn register(dispatch: &mut EntityDispatch) {
     shells::register(dispatch);
     solid::register(dispatch);
+    surface_model::register(dispatch);
     assembly::register(dispatch);
     product::register(dispatch);
 }

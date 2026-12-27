@@ -50,7 +50,7 @@ fn hlr_drawing_has_dashed_hidden_edges_wireframe_does_not() {
     // Pinned to c489a85 (Task 8 ISO 128 weight hierarchy); the new values are
     // standard drafting practice and correct per the 2:1 visible/hidden/thin hierarchy.
     assert!(
-        svg.contains("stroke-dasharray: 4 2"),
+        svg.contains("stroke-width=\"0.25000\" stroke-dasharray=\"4.00000 2.00000\""),
         "hidden lines use ISO 128 type 02.1 dashed narrow pattern (4 2 at 0.25 mm)"
     );
 
@@ -361,5 +361,44 @@ fn edges_seen_along_their_own_face_plane_are_visible() {
         ("hub top, middle", 32.0, 2.0),
     ] {
         assert!(covered(y, x), "{what}: no visible line at view ({x}, {y})");
+    }
+}
+
+/// A line is as wide on paper at every view scale: 0.5 mm outlines, 0.25 mm
+/// hidden edges dashed 4 on 2 off. A 5:1 view printed its outlines 2.5 mm
+/// wide, and the detail between them went black.
+///
+/// Mutation: `ViewInk::at_scale(1.0)` for every view -> 0.25 and 2.5 mm -> RED.
+#[test]
+fn lines_are_as_wide_on_paper_at_every_view_scale() {
+    let mut m = BRepModel::new();
+    let b = sid(TopologyBuilder::new(&mut m)
+        .create_box_3d(20.0, 30.0, 10.0)
+        .expect("box"));
+    let number = |text: &str, key: &str| -> f64 {
+        let at = text.find(key).expect(key) + key.len();
+        let end = text[at..].find(['"', ' ']).expect("end");
+        text[at..at + end].parse().expect("number")
+    };
+    for scale in [0.5, 1.0, 5.0] {
+        let d = standard_drawing_hlr(&m, b, uuid::Uuid::nil(), SheetSize::A1, scale).expect("hlr");
+        let svg = render_drawing_svg(&d);
+        let group = &svg[svg.find("<g class=\"view\"").expect("a view")..];
+        let k = number(group, "scale(");
+        assert!((k - scale).abs() < 1e-9);
+        let near = |got: f64, want: f64| (got - want).abs() < 1e-3;
+        assert!(
+            near(number(group, "stroke-width=\"") * k, 0.5),
+            "outline at {scale}"
+        );
+        let hidden = &svg[svg.find("class=\"hidden\"").expect("a hidden edge")..];
+        assert!(
+            near(number(hidden, "stroke-width=\"") * k, 0.25),
+            "hidden at {scale}"
+        );
+        assert!(
+            near(number(hidden, "stroke-dasharray=\"") * k, 4.0),
+            "dash at {scale}"
+        );
     }
 }

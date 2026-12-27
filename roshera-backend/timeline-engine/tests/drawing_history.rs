@@ -173,6 +173,7 @@ fn sheet_edits_survive_a_rebuild_and_a_dimension_change() {
     let tb = TitleBlock {
         material: "S275".into(),
         approved_by: "V. Sharma".into(),
+        general_tolerance: "ISO 2768-f".into(),
         ..TitleBlock::default()
     };
     let mut events = plate();
@@ -191,6 +192,11 @@ fn sheet_edits_survive_a_rebuild_and_a_dimension_change() {
     assert_eq!(d.name, "Bored plate");
     assert_eq!(d.title_block.material, "S275");
     assert_eq!(d.title_block.approved_by, "V. Sharma");
+    assert_eq!(
+        d.tolerance_note(),
+        "GENERAL TOLERANCES: ISO 2768-f.",
+        "the reopened sheet prints the tolerance the person stated"
+    );
     assert!(
         d.views.iter().any(|v| v.id.0 == left && v.name == "LEFT"),
         "the added view keeps its identity"

@@ -188,7 +188,7 @@ function answerLine(a: any): string {
           ? `general ±${a.general_pm_mm}${std}`
           : `general${std}: the standard assigns no value at this size`;
       } else {
-        tol = "no tolerance";
+        tol = "no tolerance stated (the sheet's general tolerance is to be confirmed by a person)";
       }
       const meas = a.measured != null ? `, measured ${a.measured.toFixed?.(3) ?? a.measured}` : "";
       return `${a.label}: nominal ${v} ${a.unit}, ${tol} [${a.verdict}${meas}] (source: ${a.tolerance_source})`;
@@ -763,6 +763,10 @@ export function registerDrawingTools(server: ToolHost): void {
       drawn_by: z.string().optional().describe("creator"),
       document_type: z.string().optional().describe("e.g. 'PART DRAWING'"),
       revision: z.string().max(2).optional().describe("revision index, <= 2 chars; never I or O"),
+      general_tolerance: z.string().optional().describe(
+        "ONLY what the person stated, never your own choice: 'ISO 2768-m' or '±0.1 mm, ±0.5°'. " +
+          "Until then the sheet prints TO BE CONFIRMED; ask them",
+      ),
     },
     async ({ drawing_id, title, ...fields }) => {
       try {

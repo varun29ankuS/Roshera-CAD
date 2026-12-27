@@ -520,6 +520,11 @@ pub struct UpdateTitleBlockRequest {
     /// it -- approval is a person's act.
     #[serde(default)]
     pub approved_by: Option<String>,
+    /// The general tolerance the person stated: `ISO 2768-m`, or
+    /// `±0.1 mm, ±0.5°`. Empty puts the sheet back to "to be confirmed".
+    /// Text that is neither is refused.
+    #[serde(default)]
+    pub general_tolerance: Option<String>,
     #[serde(default)]
     pub sheet_index: Option<u32>,
     #[serde(default)]
@@ -885,6 +890,16 @@ pub async fn update_title_block(
         }
     }
 
+    let general_tolerance = match req.general_tolerance.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(text) => Some(
+            geometry_engine::drawing::types::GeneralTolerance::parse(text)
+                .map(|(_, stated)| stated)
+                .map_err(|why| ApiError::new(ErrorCode::InvalidParameter, why))?,
+        ),
+    };
+
     let handle = state.drawings.get(&id).ok_or_else(|| not_found(id))?;
     let (updated, decision, before, after) = {
         let mut guard = handle.write().await;
@@ -913,6 +928,9 @@ pub async fn update_title_block(
         }
         if let Some(v) = req.document_type {
             tb.document_type = v;
+        }
+        if let Some(v) = general_tolerance {
+            tb.general_tolerance = v;
         }
         // The approver is the person logged in, never the text sent (rules
         // audit B5): `approved_by` asks to approve (any text) or to withdraw

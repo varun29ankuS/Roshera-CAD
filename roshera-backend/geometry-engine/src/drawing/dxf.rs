@@ -1003,46 +1003,22 @@ fn emit_title_block(dxf: &mut DxfDrawing, drawing: &Drawing) {
 
 fn emit_notes_strip(dxf: &mut DxfDrawing, drawing: &Drawing) {
     let sheet = &drawing.sheet_size;
-    let (ml, _mr, _mt, mb) = frame_margins(sheet);
-    // Engineering notes drift up from the bottom-left of the frame.
-    // The same baselines and capital height as the SVG notes strip.
-    let x = ml + 2.5;
-    let y0 = mb + NOTES_BOTTOM_BASELINE_MM;
-    let y1 = y0 + NOTES_LINE_PITCH_MM;
-    let y2 = y1 + NOTES_LINE_PITCH_MM;
-    let cap = NOTES_FONT_MM * CAP_HEIGHT_OF_EM;
-    add_text(
-        dxf,
-        LAYER_NOTES,
-        x,
-        y0,
-        cap,
-        0.0,
-        // Unit-aware notes stored on the Drawing at build time (same source
-        // the SVG renders) - DXF and SVG can never disagree.
-        &drawing.tolerance_note,
-        HorizontalTextJustification::Left,
-    );
-    add_text(
-        dxf,
-        LAYER_NOTES,
-        x,
-        y1,
-        cap,
-        0.0,
-        &drawing.unit_note,
-        HorizontalTextJustification::Left,
-    );
-    add_text(
-        dxf,
-        LAYER_NOTES,
-        x,
-        y2,
-        cap,
-        0.0,
-        drawing.projection.note(),
-        HorizontalTextJustification::Left,
-    );
+    let (ml, mr, _mt, mb) = frame_margins(sheet);
+    // Bottom-left of the frame, on the SVG notes strip's lines and baselines.
+    let frame_w = drawing.sheet().width() - ml - mr;
+    let lines = super::layout::notes_lines(sheet, frame_w, &super::layout::note_texts(drawing));
+    for (i, line) in lines.iter().rev().enumerate() {
+        add_text(
+            dxf,
+            LAYER_NOTES,
+            ml + super::layout::NOTES_INSET_MM,
+            mb + NOTES_BOTTOM_BASELINE_MM + i as f64 * NOTES_LINE_PITCH_MM,
+            NOTES_FONT_MM * CAP_HEIGHT_OF_EM,
+            0.0,
+            line,
+            HorizontalTextJustification::Left,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------

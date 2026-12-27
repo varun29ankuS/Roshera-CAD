@@ -51,11 +51,13 @@ pub const NOTES_LINE_PITCH_MM: f64 = 5.0;
 /// Baseline of the lowest notes line above the frame bottom, mm.
 pub const NOTES_BOTTOM_BASELINE_MM: f64 = 3.0;
 
-/// Height of the band the notes strip occupies above the frame bottom, mm:
-/// the lowest baseline, two line pitches, the top line's font and 1.4 mm of
-/// air. Anything placed in the bottom-left corner sits above it.
-pub const NOTES_BAND_MM: f64 =
-    NOTES_BOTTOM_BASELINE_MM + 2.0 * NOTES_LINE_PITCH_MM + NOTES_FONT_MM + 1.4;
+/// Height of the band `lines` notes lines occupy above the frame bottom, mm:
+/// the lowest baseline, the pitches between them, the top line's font and
+/// 1.4 mm of air. Anything placed in the bottom-left corner sits above it.
+pub(crate) fn notes_band(lines: usize) -> f64 {
+    let pitches = lines.saturating_sub(1) as f64;
+    NOTES_BOTTOM_BASELINE_MM + pitches * NOTES_LINE_PITCH_MM + NOTES_FONT_MM + 1.4
+}
 
 /// CSS font size for hole-table header/data cells (px == mm), for the
 /// hole-tag callouts in the axial view and for the datum-origin label:
@@ -509,6 +511,8 @@ pub struct DimArc {
 pub(crate) const ANGLE_ARC_RADIUS_MM: f64 = 10.0;
 /// Chords an angular dimension's arc is inked with.
 const ANGLE_ARC_CHORDS: usize = 24;
+/// The arc's radii tried in turn, as multiples of [`ANGLE_ARC_RADIUS_MM`].
+const ANGLE_ARC_WIDER: [f64; 3] = [1.0, 1.8, 2.6];
 /// How far (degrees) the angle a bevel's lines make on the sheet may differ
 /// from the number it states before the arc is refused: the arc must show
 /// the angle it is labelled with.
@@ -1861,7 +1865,7 @@ fn zone_letter(j: usize) -> char {
 
 // ── Notes-strip placement ─────────────────────────────────────────────────────
 
-/// Place the three general-note lines as `NoteText` layout items.
+/// Place the general notes ([`notes_lines`]) as `NoteText` layout items.
 ///
 /// The notes are anchored to the bottom-left of the frame (at `frame_bottom`
 /// in SVG y-down coordinates). Routing them through the layout model means
@@ -1871,29 +1875,24 @@ pub(crate) fn place_note_items(
     drawing: &super::types::Drawing,
     frame_bottom: f64,
 ) -> Vec<SheetItem> {
-    let (ml, _mr, _mt, _mb) = frame_margins(&drawing.sheet_size);
-    let x = ml + 2.5;
-    let font = NOTES_FONT_MM;
-
-    // Three lines, NOTES_LINE_PITCH_MM apart, reading upward from the frame
-    // bottom. y_proj is the topmost (farthest from bottom), y_bot the closest.
-    let y_bot = frame_bottom - NOTES_BOTTOM_BASELINE_MM; // tolerance note
-    let y_top = y_bot - NOTES_LINE_PITCH_MM; // unit note
-    let y_proj = y_top - NOTES_LINE_PITCH_MM; // the projection note
-
-    let notes = [
-        (drawing.projection.note(), y_proj),
-        (drawing.unit_note.as_str(), y_top),
-        (drawing.tolerance_note.as_str(), y_bot),
-    ];
-
-    notes
-        .iter()
-        .map(|&(text, baseline_y)| SheetItem {
-            kind: SheetItemKind::NoteText,
-            bbox: text_bbox(text, font, x, baseline_y),
-            owner_view: None,
-            text: Some(text.to_string()),
+    let (ml, mr, _mt, _mb) = frame_margins(&drawing.sheet_size);
+    let x = ml + NOTES_INSET_MM;
+    let frame_w = drawing.sheet().width() - ml - mr;
+    // Reading upward from the frame bottom, NOTES_LINE_PITCH_MM apart.
+    let lines = notes_lines(&drawing.sheet_size, frame_w, &note_texts(drawing));
+    let last = lines.len().saturating_sub(1);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let up = (last - i) as f64 * NOTES_LINE_PITCH_MM;
+            let baseline = frame_bottom - NOTES_BOTTOM_BASELINE_MM - up;
+            SheetItem {
+                kind: SheetItemKind::NoteText,
+                bbox: text_bbox(&text, NOTES_FONT_MM, x, baseline),
+                owner_view: None,
+                text: Some(text),
+            }
         })
         .collect()
 }
@@ -2121,23 +2120,58 @@ pub(crate) fn table_papers(drawing: &Drawing) -> Vec<(TablePaper, Option<usize>)
     out
 }
 
-/// The width of the widest general-note line, mm: the notes strip the hole
-/// table keeps clear of.
-pub(crate) fn notes_width(drawing: &Drawing) -> f64 {
+/// From the frame's left line to the notes, mm.
+pub(crate) const NOTES_INSET_MM: f64 = 2.5;
+
+/// The general notes, top to bottom: projection, units, tolerance.
+pub(crate) fn note_texts(drawing: &Drawing) -> [String; 3] {
     [
-        drawing.projection.note(),
-        drawing.unit_note.as_str(),
-        drawing.tolerance_note.as_str(),
+        drawing.projection.note().to_string(),
+        drawing.unit_note.clone(),
+        drawing.tolerance_note(),
     ]
-    .iter()
-    .map(|t| t.chars().count() as f64 * GLYPH_ADVANCE_EM * NOTES_FONT_MM)
-    .fold(0.0_f64, f64::max)
+}
+
+/// The lines the notes print on, top to bottom: each note on one line where
+/// it fits left of the title block, else broken between words. An A4 has
+/// 100 mm there and an upright A3 82 mm; the units note is longer, and ran
+/// across the title block's STATUS cell.
+pub(crate) fn notes_lines(
+    size: &super::types::SheetSize,
+    frame_w: f64,
+    notes: &[String],
+) -> Vec<String> {
+    let room = frame_w - title_block_size(size).0 - NOTES_INSET_MM - 1.0;
+    let mut lines: Vec<String> = Vec::new();
+    for note in notes {
+        let mut line = String::new();
+        for word in note.split_whitespace() {
+            let longer = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if !line.is_empty() && note_width(&longer) > room {
+                lines.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = longer;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+fn note_width(line: &str) -> f64 {
+    line.chars().count() as f64 * GLYPH_ADVANCE_EM * NOTES_FONT_MM
 }
 
 /// Where a table goes on `sheet`: the first of its kind's named slots, then
 /// the first free place of a 5 mm scan of the frame, that is inside the
-/// frame, clear of the title block and the notes strip (`notes_w` wide, the
-/// hole table's measure of it), and `clear` of the rest of the sheet's ink.
+/// frame, clear of the title block and the notes strip (the `notes` as this
+/// sheet breaks them), and `clear` of the rest of the sheet's ink.
 /// `anchor` is the geometry rect of the view the table may hang under.
 /// `Err` carries the slot above the title block, where a table with no free
 /// paper is printed (and the layout check reports it).
@@ -2149,7 +2183,7 @@ pub(crate) fn notes_width(drawing: &Drawing) -> f64 {
 /// the bottom of the frame up.
 pub(crate) fn table_spot(
     sheet: &super::types::Sheet,
-    notes_w: f64,
+    notes: &[String],
     paper: TablePaper,
     anchor: Option<Rect2>,
     clear: impl Fn(&Rect2) -> bool,
@@ -2172,11 +2206,15 @@ pub(crate) fn table_spot(
         x1: frame.x1,
         y1: frame.y1,
     };
+    let lines = notes_lines(&sheet.size, frame_w, notes);
+    let band = notes_band(lines.len());
     let notes = Rect2 {
         x0: ml,
-        y0: frame.y1 - NOTES_BAND_MM,
+        y0: frame.y1 - band,
         x1: match paper.kind {
-            TableKind::Hole => ml + 2.5 + notes_w,
+            TableKind::Hole => {
+                ml + NOTES_INSET_MM + lines.iter().map(|l| note_width(l)).fold(0.0, f64::max)
+            }
             TableKind::Profile => ml + frame_w * 0.5,
         },
         y1: frame.y1,
@@ -2188,7 +2226,7 @@ pub(crate) fn table_spot(
         x1: x0 + tw,
         y1: y0 + th,
     };
-    let bottom_left = at(ml + 2.0, frame.y1 - NOTES_BAND_MM - 1.5 - th);
+    let bottom_left = at(ml + 2.0, frame.y1 - band - 1.5 - th);
     let (fallback, named) = match paper.kind {
         TableKind::Hole => {
             let x1 = tb_x0 - TABLE_MARGIN;
@@ -2259,14 +2297,14 @@ pub(crate) fn table_spot(
 /// a (sheet, scale) before building it.
 pub(crate) fn tables_find_paper(
     sheet: &super::types::Sheet,
-    notes_w: f64,
+    notes: &[String],
     tables: &[(TablePaper, Option<Rect2>)],
     obstacles: &[Rect2],
 ) -> bool {
     let mut taken: Vec<Rect2> = Vec::new();
     for (paper, anchor) in tables {
         let gap = -paper.kind.clearance();
-        let spot = table_spot(sheet, notes_w, *paper, *anchor, |r| {
+        let spot = table_spot(sheet, notes, *paper, *anchor, |r| {
             !obstacles
                 .iter()
                 .chain(taken.iter())
@@ -2383,7 +2421,7 @@ fn place_profile_table(
             .map(|g| g.bbox)
     });
     // Nowhere free: above the title block; the layout check reports it.
-    let chosen = match table_spot(&drawing.sheet(), notes_width(drawing), paper, anchor, clear) {
+    let chosen = match table_spot(&drawing.sheet(), &note_texts(drawing), paper, anchor, clear) {
         Ok(r) | Err(r) => r,
     };
 
@@ -2503,7 +2541,7 @@ fn place_hole_table(
     // residual overlap. (The table used to fall straight back to it before
     // the scan, and on a sheet whose views filled the right it was printed
     // across one.)
-    let chosen = match table_spot(&drawing.sheet(), notes_width(drawing), paper, anchor, clear) {
+    let chosen = match table_spot(&drawing.sheet(), &note_texts(drawing), paper, anchor, clear) {
         Ok(r) | Err(r) => r,
     };
 
@@ -3635,6 +3673,11 @@ impl InkIndex {
         Some(InkIndex { segs, buckets })
     }
 
+    /// Every indexed segment (sheet mm).
+    fn segments(&self) -> impl Iterator<Item = [[f64; 2]; 2]> + '_ {
+        self.segs.iter().map(|&(p, q, _)| [p, q])
+    }
+
     /// Where the VISIBLE ink of `faces` meets the extension line at `along`
     /// (sheet mm): for a `horizontal` dimension the line `x = along`, else
     /// `y = along`; the result is the across coordinates (y, else x) of every
@@ -3717,12 +3760,18 @@ impl InkIndex {
 /// One extension line continues the end face's line past the corner, the
 /// other the bevel's side line; the arc about the corner runs between them
 /// with its arrowheads on them, and the number stands beyond the end face's
-/// line, clear of the part.
+/// line, clear of the part. A slanted face's angle ([`super::slants`]) is
+/// drawn the same way, from the principal direction through its end.
 ///
 /// `None` -- the angle takes a leader -- for any other angle, a view that
 /// does not show the end face edge-on, or one in which the two lines do not
 /// make the stated angle: the arc is never drawn sweeping another angle than
 /// its number.
+///
+/// The arc is drawn at [`ANGLE_ARC_RADIUS_MM`] with its number beyond the
+/// first line; where that is `blocked` (a title, a drawn line or the frame in
+/// its way) it is drawn wider, then with its number beyond the second line.
+/// All blocked: `None`, and it is led out on a leader like any callout.
 fn angular_dimension(
     view: &ProjectedView,
     sheet_h: f64,
@@ -3730,15 +3779,40 @@ fn angular_dimension(
     a: [f64; 2],
     b: [f64; 2],
     owner: usize,
+    blocked: &dyn Fn(&PlacedDimension) -> bool,
+) -> Option<PlacedDimension> {
+    for beyond_second in [false, true] {
+        for widen in ANGLE_ARC_WIDER {
+            let r = ANGLE_ARC_RADIUS_MM * widen;
+            let pd = angular_dimension_at(view, sheet_h, d, a, b, owner, r, beyond_second)?;
+            if !blocked(&pd) {
+                return Some(pd);
+            }
+        }
+    }
+    None
+}
+
+/// [`angular_dimension`] with its arc at radius `r` and its number beyond the
+/// second line instead of the first when `beyond_second`.
+#[allow(clippy::too_many_arguments)]
+fn angular_dimension_at(
+    view: &ProjectedView,
+    sheet_h: f64,
+    d: &crate::drawing::dimensioning::Dimension2d,
+    a: [f64; 2],
+    b: [f64; 2],
+    owner: usize,
+    r: f64,
+    beyond_second: bool,
 ) -> Option<PlacedDimension> {
     use crate::math::Point3;
     if d.kind != "angle" {
         return None;
     }
-    let reference = d
-        .datum
-        .as_ref()
-        .filter(|r| r.kind == super::cone_angles::END_FACE_REFERENCE)?;
+    let reference = d.datum.as_ref().filter(|r| {
+        r.kind == super::cone_angles::END_FACE_REFERENCE || r.kind == super::slants::SLANT_REFERENCE
+    })?;
     let unit = |v: [f64; 2]| -> Option<[f64; 2]> {
         let n = v[0].hypot(v[1]);
         (n > 1e-9).then(|| [v[0] / n, v[1] / n])
@@ -3764,7 +3838,6 @@ fn angular_dimension(
     } else {
         -1.0
     };
-    let r = ANGLE_ARC_RADIUS_MM;
     let start = u[1].atan2(u[0]);
     let at = |t: f64, rad: f64| [a[0] + rad * t.cos(), a[1] + rad * t.sin()];
     let points: Vec<[f64; 2]> = (0..=ANGLE_ARC_CHORDS)
@@ -3795,13 +3868,17 @@ fn angular_dimension(
     // arc's first end: the end face is the part's end, so beyond its line
     // there is no part (inside the angle the number would sit over the
     // view, among the flange or hub behind the bevel).
-    let away = [u[1] * turn, -u[0] * turn];
+    let (line, away) = if beyond_second {
+        (g, [-g[1] * turn, g[0] * turn])
+    } else {
+        (u, [u[1] * turn, -u[0] * turn])
+    };
     let text_w = d.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
     let half_across = 0.5 * (away[0].abs() * text_w + away[1].abs() * DIM_TEXT_FONT_MM);
     let off = TGAP + half_across;
     let text_centre = [
-        a[0] + u[0] * r + away[0] * off,
-        a[1] + u[1] * r + away[1] * off,
+        a[0] + line[0] * r + away[0] * off,
+        a[1] + line[1] * r + away[1] * off,
     ];
     Some(PlacedDimension {
         line: [a, a],
@@ -4262,6 +4339,7 @@ fn place_dimensions_led(
             dim_to_sheet(view, sheet_h, d.a),
             dim_to_sheet(view, sheet_h, d.b),
             owner,
+            &|_| false,
         )
         .is_some()
     };
@@ -4318,7 +4396,25 @@ fn place_dimensions_led(
             };
         // A bevel's angle, measured from its end face: an angular dimension
         // (ISO 129-1), its arc between the end face's line and the bevel's.
-        if let Some(pd) = angular_dimension(view, sheet_h, d, a, b, owner) {
+        let angle_blocked = |pd: &PlacedDimension| {
+            let text = placed_text_box(pd);
+            let off_frame = frame.is_some_and(|f| {
+                text.x0 < f[0] || text.y0 < f[1] || text.x1 > f[2] || text.y1 > f[3]
+            });
+            let own = placed_line_segments(pd);
+            let texts: Vec<Rect2> = result.iter().map(placed_text_box).collect();
+            off_frame
+                || obstacles.iter().chain(&texts).any(|o| {
+                    o.intersects(&text, 0.0) || own.iter().any(|s| segment_crosses_rect(s, o))
+                })
+                || ink_lines
+                    .iter()
+                    .copied()
+                    .chain(result.iter().flat_map(placed_line_segments))
+                    .chain(ink_index.iter().flat_map(|ix| ix.segments()))
+                    .any(|l| segment_crosses_rect(&l, &text))
+        };
+        if let Some(pd) = angular_dimension(view, sheet_h, d, a, b, owner, &angle_blocked) {
             result.push(pd);
             continue;
         }
@@ -4919,6 +5015,12 @@ fn place_dimensions_led(
             .chain(own_text.iter())
             .any(|o| o.intersects(b, 0.0))
     };
+    // Off every OTHER view and its text: the paper between a dimension's
+    // extension lines. This view's own text may stand there, between the part
+    // and the longer dimension laid outside it, so long as no line meets it
+    // (`clear` on each extension line). Refused for it, a 6 mm wide lever's
+    // height found no lane on any sheet once one angle was written beside it.
+    let clear_of_others = |b: &Rect2| -> bool { !obstacles.iter().any(|o| o.intersects(b, 0.0)) };
     // A lane's occupied intervals along the dimension direction.
     let lane_is_free = |lane: Option<&Vec<(f64, f64)>>, occ: (f64, f64)| -> bool {
         lane.map_or(true, |l| {
@@ -5283,7 +5385,11 @@ fn place_dimensions_led(
                             // may cross another view or its title.
                             if !lane_is_free(lanes[si].get(lane), (a0, a1))
                                 || !clear(&rect(a0, a1, near, far))
-                                || !clear(&rect(d.lo, d.hi, edge + out * GAP, level))
+                                || !clear_of_others(&rect(d.lo, d.hi, edge + out * GAP, level))
+                                || [d.lo, d.hi].iter().any(|&e| {
+                                    let half = LINE_HALF;
+                                    !clear(&rect(e - half, e + half, edge + out * GAP, level))
+                                })
                             {
                                 continue;
                             }
@@ -7845,6 +7951,45 @@ mod tests {
                 .any(|l| segment_crosses_rect(l, &t)),
             "the leader runs through the number {t:?}"
         );
+    }
+
+    /// A callout beside the part, between a longer dimension's two extension
+    /// lines, is not in that dimension's way: the dimension goes outside it.
+    /// (STRESS_D2_C3_000003: with an angle written beside its 6 mm wide end,
+    /// the part's height was left off every sheet size.)
+    ///
+    /// Mutation: refuse the paper between the extension lines for the view's
+    /// own text again (`clear_of_others` = `clear`) -> the height is not
+    /// placed -> RED.
+    #[test]
+    fn a_dimension_is_laid_outside_a_callout_it_spans() {
+        let mut view = simple_view("FRONT", ProjectionType::Front, [150.0, 150.0]);
+        // One callout each side of the 20 mm view, at half its height.
+        let callout = |label: &str, x: f64| {
+            let mut c = pos_dim(label, [x, 0.0], [x, 0.0]);
+            c.kind = "note".to_string();
+            c
+        };
+        view.dimensions = vec![
+            callout("18.4", -16.0),
+            callout("30.0", 16.0),
+            len_dim("20", [-10.0, -10.0], [-10.0, 10.0]),
+        ];
+        let placed = place_alone(&view);
+        let height = placed
+            .iter()
+            .find(|p| p.label == "20")
+            .expect("the height is placed");
+        for text in placed.iter().filter(|p| p.label != "20") {
+            let t = placed_text_box(text);
+            assert!(
+                !placed_line_segments(height)
+                    .iter()
+                    .any(|l| segment_crosses_rect(l, &t)),
+                "the height runs through '{}'",
+                text.label
+            );
+        }
     }
 
     /// A number whose place in its span is crossed by a leader leg slides

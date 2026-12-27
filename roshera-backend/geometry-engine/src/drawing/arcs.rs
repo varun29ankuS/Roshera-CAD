@@ -328,8 +328,9 @@ pub(crate) fn closed_bore_faces(model: &BRepModel, solid_id: SolidId) -> HashSet
 }
 
 /// The solid's dimension table as a drawing owes it: `extract_dimensions`
-/// with every arc stated the way this module's docs describe and every cone
-/// angle by its drawing convention ([`super::cone_angles`]). The sheet is
+/// with every arc stated the way this module's docs describe, every cone
+/// angle by its drawing convention ([`super::cone_angles`]) and the angle of
+/// every slanted face that is stated by one ([`super::slants`]). The sheet is
 /// built from it and the certificate re-measures against it.
 pub(crate) fn drafting_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<DimensionRecord> {
     #[cfg(test)]
@@ -337,7 +338,17 @@ pub(crate) fn drafting_dimensions(model: &BRepModel, solid_id: SolidId) -> Vec<D
     let records = extract_dimensions(model, solid_id);
     let walls = cylinder_walls(model, solid_id);
     let records = apply_arc_conventions(model, records, &walls);
-    super::cone_angles::apply_cone_angle_conventions(model, solid_id, records)
+    let mut records = super::cone_angles::apply_cone_angle_conventions(model, solid_id, records);
+    let chamfered: std::collections::HashSet<u32> = records
+        .iter()
+        .filter(|d| d.kind == "chamfer")
+        .flat_map(|d| d.entities.iter().copied())
+        .collect();
+    let aag = crate::readable::adjacency::attributed_adjacency_graph(model, solid_id);
+    records.extend(super::slants::slant_angle_records(model, &aag, &|f| {
+        chamfered.contains(&f)
+    }));
+    records
 }
 
 /// Rewrite the records of every open cylinder wall (see the module docs).

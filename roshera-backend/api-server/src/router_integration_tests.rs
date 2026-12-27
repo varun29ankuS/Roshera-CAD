@@ -4285,10 +4285,17 @@ fn drawing_title_block_note_in_inches() {
         .expect("standard_drawing_auto must succeed");
     let svg = render_drawing_svg(&drawing);
 
+    // The notes as read: a long one is broken over lines beside the title block.
+    let notes = svg
+        .split("<text class=\"notes-strip\"")
+        .skip(1)
+        .filter_map(|t| t.split_once('>')?.1.split_once('<'))
+        .map(|(line, _)| line)
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        svg.contains("ALL DIMENSIONS IN INCHES UNLESS OTHERWISE STATED."),
-        "SVG must contain the INCHES unit note; first 2000 chars:\n{}",
-        &svg[..svg.len().min(2000)]
+        notes.contains("ALL DIMENSIONS IN INCHES UNLESS OTHERWISE STATED."),
+        "SVG must contain the INCHES unit note: {notes}"
     );
 }
 

@@ -98,7 +98,9 @@ fn bored_plate_drawing_carries_recoverable_centerlines() {
     // Pinned to c489a85 (Task 8 ISO 128 weight hierarchy); the new values are
     // standard drafting practice and correct per the 2:1 visible/hidden/thin hierarchy.
     assert!(
-        svg.contains("stroke-dasharray: 8 1 1 1"),
+        svg.contains(
+            "stroke-width=\"0.18000\" stroke-dasharray=\"8.00000 1.00000 1.00000 1.00000\""
+        ),
         "centerline uses ISO 128 type 04.1 long-dashed dotted pattern (8 1 1 1 at 0.18 mm)"
     );
 }

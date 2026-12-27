@@ -183,34 +183,16 @@ fn write_stylesheet(out: &mut String) {
     // Title-block outer border — heavy (0.50 mm); inner separators thin (0.25 mm).
     out.push_str("    .titleblock { fill: none; stroke: #111; stroke-width: 0.50; }\n");
     out.push_str("    .titleblock-inner { fill: none; stroke: #111; stroke-width: 0.25; }\n");
-    // Visible edges — ISO 128 heavy visible line, 0.50 mm.
+    // A view's lines take their widths and dashes from the view itself
+    // ([`ViewInk`]): they are drawn inside its scaled group.
     out.push_str(
-        "    .view polyline { fill: none; stroke: #111; stroke-width: 0.50; \
+        "    .view polyline { fill: none; stroke: #111; \
          stroke-linejoin: round; stroke-linecap: round; }\n",
     );
-    // Hidden line — ISO 128 type 02.1 "dashed narrow", 0.25 mm, dash 4 mm / gap 2 mm.
-    out.push_str(
-        "    .view polyline.hidden { fill: none; stroke: #111; stroke-width: 0.25; \
-         stroke-dasharray: 4 2; stroke-linejoin: round; stroke-linecap: butt; }\n",
-    );
-    // Analytic circles — same visible/hidden weighting as polylines.
-    out.push_str("    .view circle { fill: none; stroke: #111; stroke-width: 0.50; }\n");
-    out.push_str(
-        "    .view circle.hidden { fill: none; stroke: #111; stroke-width: 0.25; \
-         stroke-dasharray: 4 2; }\n",
-    );
-    // Analytic ellipses (Fix 2) — oblique circles, same weighting.
-    out.push_str("    .view ellipse { fill: none; stroke: #111; stroke-width: 0.50; }\n");
-    out.push_str(
-        "    .view ellipse.hidden { fill: none; stroke: #111; stroke-width: 0.25; \
-         stroke-dasharray: 4 2; }\n",
-    );
-    // Centerline — ISO 128 chain line (long-short-long), 0.18 mm thin tier.
-    // Dash pattern: 8 mm dash, 1 mm gap, 1 mm dot, 1 mm gap (long-short-long).
-    out.push_str(
-        "    .centerline { stroke: #111; stroke-width: 0.18; fill: none; \
-         stroke-dasharray: 8 1 1 1; stroke-linecap: round; }\n",
-    );
+    out.push_str("    .view polyline.hidden { stroke-linecap: butt; }\n");
+    out.push_str("    .view circle { fill: none; stroke: #111; }\n");
+    out.push_str("    .view ellipse { fill: none; stroke: #111; }\n");
+    out.push_str("    .centerline { stroke: #111; fill: none; stroke-linecap: round; }\n");
     // View labels — 3.6 mm, slightly muted so they don't compete with the part.
     out.push_str("    .label { font: 3.6px sans-serif; fill: #444; }\n");
     // ISO 129 dimensions — thin tier 0.18 mm + filled arrowheads + text at
@@ -452,14 +434,16 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
     }
 
     let sx = view.scale;
+    let ink = ViewInk::at_scale(sx);
     let tx = view.position_mm[0];
     let ty = sheet_height_mm - view.position_mm[1];
     let _ = write!(
         out,
         "  <g class=\"view\" data-view-id=\"{}\" data-projection=\"{}\" \
-         transform=\"translate({tx:.3} {ty:.3}) scale({sx} {neg}) \">\n",
+         transform=\"translate({tx:.3} {ty:.3}) scale({sx} {neg}) \" {}>\n",
         view.id.0,
         view.projection.label(),
+        ink.visible,
         neg = -sx
     );
     // Labels are NOT drawn here. They are placed in sheet space by
@@ -483,14 +467,13 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
 
     // Section HATCH (campaign #55 Slice 1): the 45° material texture, now kept
     // in a vec separate from the cut outline. Rendered with the same stroke it
-    // had when it lived in `polylines`; the `hatch` class is attached for
-    // optional thinner styling and falls back to the default polyline stroke
-    // when no CSS rule matches, so the rendered output is unchanged.
+    // had when it lived in `polylines`, at the narrow width ISO 128-50 gives
+    // hatching: the cut outline round it reads as the heavier line.
     for pl in &view.hatch_polylines {
         if pl.points.len() < 2 {
             continue;
         }
-        out.push_str("    <polyline class=\"hatch\" points=\"");
+        let _ = write!(out, "    <polyline class=\"hatch\" {} points=\"", ink.hatch);
         for (i, p) in pl.points.iter().enumerate() {
             if i > 0 {
                 out.push(' ');
@@ -513,8 +496,8 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
     for c in hidden_if_shown(view, &view.hidden_circles) {
         let _ = write!(
             out,
-            "    <circle class=\"hidden\" cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" />\n",
-            c.cx, c.cy, c.r
+            "    <circle class=\"hidden\" {} cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" />\n",
+            ink.hidden, c.cx, c.cy, c.r
         );
     }
 
@@ -536,9 +519,9 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
         let deg = e.rotation.to_degrees();
         let _ = write!(
             out,
-            "    <ellipse class=\"hidden\" cx=\"{:.4}\" cy=\"{:.4}\" rx=\"{:.4}\" ry=\"{:.4}\" \
+            "    <ellipse class=\"hidden\" {} cx=\"{:.4}\" cy=\"{:.4}\" rx=\"{:.4}\" ry=\"{:.4}\" \
              transform=\"rotate({:.4} {:.4} {:.4})\" />\n",
-            e.cx, e.cy, e.rx, e.ry, deg, e.cx, e.cy
+            ink.hidden, e.cx, e.cy, e.rx, e.ry, deg, e.cx, e.cy
         );
     }
 
@@ -548,7 +531,11 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
         if pl.points.len() < 2 {
             continue;
         }
-        out.push_str("    <polyline class=\"hidden\" points=\"");
+        let _ = write!(
+            out,
+            "    <polyline class=\"hidden\" {} points=\"",
+            ink.hidden
+        );
         for (i, p) in pl.points.iter().enumerate() {
             if i > 0 {
                 out.push(' ');
@@ -566,8 +553,8 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
             for s in &cl.segments {
                 let _ = write!(
                     out,
-                    "    <circle class=\"centerline\" cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" />\n",
-                    s[0], s[1], s[2]
+                    "    <circle class=\"centerline\" {} cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" />\n",
+                    ink.centre, s[0], s[1], s[2]
                 );
             }
             continue;
@@ -575,9 +562,9 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
         for s in &cl.segments {
             let _ = write!(
                 out,
-                "    <line class=\"centerline\" x1=\"{:.4}\" y1=\"{:.4}\" \
+                "    <line class=\"centerline\" {} x1=\"{:.4}\" y1=\"{:.4}\" \
                  x2=\"{:.4}\" y2=\"{:.4}\" />\n",
-                s[0], s[1], s[2], s[3]
+                ink.centre, s[0], s[1], s[2], s[3]
             );
         }
     }
@@ -590,6 +577,46 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
     // the geometry.
 
     out.push_str("  </g>\n");
+}
+
+/// The widths and dashes of a view's lines, as SVG attributes in the view's
+/// own units: paper millimetres (ISO 128) over the view's scale, so a 5:1 view
+/// prints a 0.5 mm outline and not a 2.5 mm one. Attributes rather than
+/// styles: the preview's screen styles must still win, and `svg2pdf` knows no
+/// `non-scaling-stroke`.
+struct ViewInk {
+    /// Outlines, 0.50 mm.
+    visible: String,
+    /// Hidden edges, 0.25 mm, dashed 4 mm on and 2 mm off (type 02.1).
+    hidden: String,
+    /// Section hatching, 0.25 mm (ISO 128-50: a narrow line).
+    hatch: String,
+    /// Centre and pitch lines, 0.18 mm chain: 8 mm, a gap, a 1 mm dot, a gap.
+    centre: String,
+}
+
+impl ViewInk {
+    fn at_scale(scale: f64) -> Self {
+        let k = if scale.is_finite() && scale > 0.0 {
+            1.0 / scale
+        } else {
+            1.0
+        };
+        let line = |width: f64, dashes: &[f64]| {
+            let mut s = format!("stroke-width=\"{:.5}\"", width * k);
+            if !dashes.is_empty() {
+                let d: Vec<String> = dashes.iter().map(|d| format!("{:.5}", d * k)).collect();
+                let _ = write!(s, " stroke-dasharray=\"{}\"", d.join(" "));
+            }
+            s
+        };
+        Self {
+            visible: line(0.50, &[]),
+            hidden: line(0.25, &[4.0, 2.0]),
+            hatch: line(0.25, &[]),
+            centre: line(0.18, &[8.0, 1.0, 1.0, 1.0]),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------

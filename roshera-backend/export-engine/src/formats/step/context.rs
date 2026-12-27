@@ -228,6 +228,9 @@ pub struct ResolutionCaches {
     /// consumed by the root handler when walking a representation's
     /// items list.
     pub mapped_solids: HashMap<u64, Vec<SolidId>>,
+    /// Source `#N` of a `SHELL_BASED_SURFACE_MODEL` → the solids its closed
+    /// shells enclose (empty when every shell is open).
+    pub surface_model_solids: HashMap<u64, Vec<SolidId>>,
     /// Kernel surface -> the `SURFACE_OF_LINEAR_EXTRUSION` it was built from:
     /// its profile and extrusion vector. STEP's extrusion is unbounded along
     /// the vector, the kernel's `RuledSurface` a finite strip between the

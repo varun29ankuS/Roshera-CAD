@@ -1599,7 +1599,8 @@ fn half_unit_of(label: &str, scale: f64) -> Option<f64> {
 /// or `deg` for an angle): how far the live re-measurement may lie from the
 /// stored value before the fact is stale. The smaller of a tenth of the
 /// printed band -- the tolerance inked beside it, else the sheet's general
-/// tolerance at that size (ISO 2768 by class) -- and half a unit in the
+/// tolerance at that size, or [`Drawing::checking_band`]'s own while nobody
+/// has stated one -- and half a unit in the
 /// last place the label prints. A basic dimension has no band: only its
 /// printed places bound it. Replaces the flat 0.1 mm, which was coarser
 /// than an Ø10 H7's whole 0.015 mm band.
@@ -1617,10 +1618,10 @@ fn value_oracle(
     };
     let general = || {
         if angle {
-            Some(2.0 * drawing.general_tolerance.angular_deg.abs())
+            Some(2.0 * drawing.checking_band().angular_deg.abs())
         } else {
             drawing
-                .general_tolerance
+                .checking_band()
                 .linear_for(dim.value)
                 .map(|t| 2.0 * t.abs())
         }
@@ -1639,7 +1640,7 @@ fn value_oracle(
 fn depth_oracle(site: &HoleSite, drawing: &Drawing) -> f64 {
     let band = site
         .depth_mm
-        .and_then(|d| drawing.general_tolerance.linear_for(d))
+        .and_then(|d| drawing.checking_band().linear_for(d))
         .map(|t| 2.0 * t.abs());
     oracle_of(
         band,
@@ -2514,23 +2515,20 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     // ── Structured note: document unit + general tolerance ────────────────────
     {
         let unit_matches = drawing.document_unit == model.document_unit();
+        let stated = drawing.stated_tolerance();
         facts.push(SheetFact {
             kind: SheetFactKind::Note,
             owner_view: None,
-            // A class is stated as the class: its values depend on size, so
-            // the fact carries no single number. Without a class, the flat
-            // value is the claim.
-            label: match drawing.general_tolerance.iso_2768_class() {
-                Some(_) => format!("general tolerance {}", drawing.general_tolerance.standard),
-                None => format!(
-                    "general tolerance \u{00B1}{:.3} mm (no ISO class)",
-                    drawing.general_tolerance.linear_mm
-                ),
+            // The general tolerance as stated: under a class its values depend
+            // on size, so only a flat one is a single number.
+            label: match &stated {
+                Some((_, text)) => format!("general tolerance {text}"),
+                None => "general tolerance to be confirmed".to_string(),
             },
-            value: match drawing.general_tolerance.iso_2768_class() {
-                Some(_) => None,
-                None => Some(drawing.general_tolerance.linear_mm),
-            },
+            value: stated
+                .as_ref()
+                .filter(|(t, _)| t.iso_2768_class().is_none())
+                .map(|(t, _)| t.linear_mm),
             unit: "mm".to_string(),
             pid: None,
             face_ids: Vec::new(),

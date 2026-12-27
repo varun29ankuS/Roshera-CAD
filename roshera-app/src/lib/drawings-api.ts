@@ -173,6 +173,9 @@ export interface TitleBlock {
   approved_by?: string
   /** ISO 7200 document type, e.g. PART DRAWING. */
   document_type?: string
+  /** The general tolerance a person stated, as the sheet prints it. Empty =
+   *  TO BE CONFIRMED. */
+  general_tolerance?: string
 }
 
 export interface Drawing {
@@ -189,8 +192,6 @@ export interface Drawing {
   /** First- or third-angle arrangement. Absent on sheets from a server
    *  that pre-dates the choice — those are third-angle. */
   projection?: ProjectionAngle
-  /** The general-tolerance note inked on the sheet. */
-  tolerance_note?: string
 }
 
 /** First-angle (ISO; India, Europe) or third-angle (ASME) projection. */
@@ -211,6 +212,7 @@ export function defaultTitleBlock(): TitleBlock {
     supplementary_title: '',
     approved_by: '',
     document_type: 'PART DRAWING',
+    general_tolerance: '',
   }
 }
 
@@ -233,6 +235,7 @@ export interface TitleBlockPatch {
   supplementary_title?: string
   approved_by?: string
   document_type?: string
+  general_tolerance?: string
 }
 
 // ── REST helpers ─────────────────────────────────────────────────────

@@ -1356,7 +1356,8 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "material": {"type": "string", "description": "named material, e.g. 'S275', 'Aluminium 6061-T6'"},
                     "drawn_by": {"type": "string", "description": "creator"},
                     "document_type": {"type": "string", "description": "e.g. 'PART DRAWING'"},
-                    "revision": {"type": "string", "maxLength": 2, "description": "revision index, <= 2 chars; never I or O"}
+                    "revision": {"type": "string", "maxLength": 2, "description": "revision index, <= 2 chars; never I or O"},
+                    "general_tolerance": {"type": "string", "description": "ONLY what the person stated: 'ISO 2768-m' or '±0.1 mm, ±0.5°'; until then the sheet prints TO BE CONFIRMED"}
                 },
                 "required": ["drawing_id"]
             }),

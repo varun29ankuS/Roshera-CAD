@@ -38,6 +38,7 @@ mod drawing_sheet_gdt_parts;
 mod drawing_sheet_orientation;
 mod drawing_sheet_resize;
 mod drawing_sheet_search;
+mod drawing_slants;
 mod drawing_station_graph;
 mod drawing_text_height;
 mod drawing_title_block;

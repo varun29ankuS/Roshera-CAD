@@ -79,6 +79,29 @@ def bushed_sheet(count):
     return p.done()
 
 
+def tapered(path):
+    """60 long prism, 20 high: 60 wide at the foot, both walls leaning 10 deg in."""
+    import cadquery as cq
+    t = 20 * math.tan(math.radians(10))
+    b = cq.Workplane("XZ").polyline([(0, 0), (60, 0), (60 - t, 20), (t, 20)]).close().extrude(-40)
+    cq.exporters.export(b, path)
+
+
+def tapered_sheet(count, arc=False):
+    p = Pen()
+    fx, fy, t = 80, 215, 20 * math.tan(math.radians(10))
+    p.view("Front", fx, fy, [[(0, 0), (60, 0), (60 - t, 20), (t, 20), (0, 0)]])
+    p.view("Top", fx, 130, [[(0, 0), (60, 0), (60, 40), (0, 40), (0, 0)]])
+    if arc:                                       # from the upright through the foot corner to the right-hand wall
+        lean = math.radians(10)
+        p.ln(fx + 60, fy, fx + 60, fy - 14), p.arrow(fx + 60, fy - 12, .7, 0)
+        p.arrow(fx + 60 - 12 * math.sin(lean), fy - 12 * math.cos(lean), -.7, 0), p.text(fx + 72, fy - 12, count + "10°")
+    else:
+        p.leader(fx + 60 - t / 2, fy - 10, 205, 175, count + "10°")
+    p.horiz(fx, fx + 60, fy, 230, "60"), p.vert(fy - 20, fy, fx, 60, "20"), p.vert(90, 130, fx, 45, "40")
+    return p.done()
+
+
 class Pen:
     def __init__(self):
         self.o = ['<rect class="frame" x="20" y="10" width="390" height="277" />']

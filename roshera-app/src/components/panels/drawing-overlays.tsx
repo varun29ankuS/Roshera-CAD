@@ -591,6 +591,7 @@ export function ViewMenu({
 const FIELDS: { key: keyof TitleBlock; label: string; placeholder: string; wide?: boolean }[] = [
   { key: 'supplementary_title', label: 'Supplementary title', placeholder: 'detail that does not fit the title', wide: true },
   { key: 'material', label: 'Material', placeholder: 'e.g. S275, 6061-T6 (gives the mass)' },
+  { key: 'general_tolerance', label: 'General tolerance', placeholder: 'to be confirmed: ISO 2768-m, or ±0.1 mm, ±0.5°', wide: true },
   { key: 'drawn_by', label: 'Created by', placeholder: '—' },
   { key: 'approved_by', label: 'Approved by', placeholder: 'a person; sets status APPROVED' },
   { key: 'date', label: 'Date of issue', placeholder: 'YYYY-MM-DD' },
@@ -710,7 +711,7 @@ export function TitleBlockCard({
         </button>
       </form>
       <p className="mt-2 text-muted-foreground">
-        Mass, units, the verification stamp and the tolerance class are filled in by the kernel.
+        Mass, units and the verification stamp are filled in by the kernel.
       </p>
     </div>
   )

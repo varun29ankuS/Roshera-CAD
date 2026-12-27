@@ -750,6 +750,10 @@ pub struct TitleBlock {
     /// ISO 7200 document type, e.g. `PART DRAWING`, `ASSEMBLY DRAWING`.
     #[serde(default = "TitleBlock::default_document_type")]
     pub document_type: String,
+    /// The general tolerance a person stated, in the words the sheet prints
+    /// ([`GeneralTolerance::parse`]). Empty = to be confirmed.
+    #[serde(default)]
+    pub general_tolerance: String,
 }
 
 impl TitleBlock {
@@ -771,6 +775,7 @@ impl Default for TitleBlock {
             supplementary_title: String::new(),
             approved_by: String::new(),
             document_type: Self::default_document_type(),
+            general_tolerance: String::new(),
         }
     }
 }
@@ -972,13 +977,14 @@ pub struct DetailSemantics {
     pub radius: f64,
 }
 
-/// Structured general-tolerance record (campaign #55 Slice 1).
+/// A general tolerance: what a dimension with none of its own may vary by.
 ///
-/// The prose `tolerance_note` remains the render source; THIS record is the
-/// readback source — a structured tolerance a semantic query can APPLY to an
-/// otherwise-untoleranced dimension, explicitly labelled as *general* (never as
-/// a feature-specific tolerance). Linear tolerance is always carried in kernel
-/// millimetres regardless of the document unit.
+/// What a sheet STATES is [`TitleBlock::general_tolerance`], written by a
+/// person and read by [`Drawing::stated_tolerance`]. Until then the sheet says
+/// it is to be confirmed: the part does not carry one, and a value nobody
+/// chose would be made to (every sheet used to print ISO 2768-m).
+/// [`GeneralTolerance::for_unit`] is the band the certificate checks against
+/// meanwhile, never printed. Linear values are kernel millimetres.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneralTolerance {
     /// Flat general linear tolerance in millimetres (± this value). Used only
@@ -1003,6 +1009,81 @@ impl Default for GeneralTolerance {
 }
 
 impl GeneralTolerance {
+    /// Read a general tolerance as a person writes it: `ISO 2768-m` (or
+    /// `-mK`, with the geometric class), or `±0.1 mm` with an optional
+    /// `, ±0.5°`. Answers the tolerance and its text as the sheet prints it.
+    /// A size without its unit is refused, not guessed.
+    pub fn parse(text: &str) -> Result<(Self, String), String> {
+        let refuse = || {
+            format!(
+                "'{}' is not a general tolerance: write ISO 2768-f, -m, -c or -v \
+                 (-mK with a geometric class), or a size with its unit such as \
+                 '\u{00B1}0.1 mm, \u{00B1}0.5\u{00B0}'",
+                text.trim()
+            )
+        };
+        let compact: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if let Some(rest) = compact.strip_prefix("ISO2768") {
+            let rest = rest.strip_prefix("-1").unwrap_or(rest);
+            let classes: Vec<char> = rest.trim_start_matches('-').chars().collect();
+            let named = match classes[..] {
+                [c @ ('F' | 'M' | 'C' | 'V')] => c.to_ascii_lowercase().to_string(),
+                [c @ ('F' | 'M' | 'C' | 'V'), g @ ('H' | 'K' | 'L')] => {
+                    format!("{}{g}", c.to_ascii_lowercase())
+                }
+                _ => return Err(refuse()),
+            };
+            let standard = format!("ISO 2768-{named}");
+            let tolerance = Self {
+                standard: standard.clone(),
+                ..Self::for_unit(LengthUnit::Millimetre)
+            };
+            return Ok((tolerance, standard));
+        }
+        let mut parts = compact.split(',');
+        let size = |part: Option<&str>, ends: &[&str]| -> Option<f64> {
+            let part = part?;
+            let digits = ends.iter().find_map(|e| part.strip_suffix(e))?;
+            let digits = digits
+                .strip_prefix('\u{00B1}')
+                .or_else(|| digits.strip_prefix("+/-"))
+                .unwrap_or(digits);
+            digits
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        let first = parts.next();
+        let (linear, unit) = match (size(first, &["MM"]), size(first, &["IN", "\""])) {
+            (Some(v), _) => (v, LengthUnit::Millimetre),
+            (None, Some(v)) => (v, LengthUnit::Inch),
+            (None, None) => return Err(refuse()),
+        };
+        let angle = match parts.next() {
+            Some(p) => Some(size(Some(p), &["\u{00B0}", "DEG"]).ok_or_else(refuse)?),
+            None => None,
+        };
+        if parts.next().is_some() {
+            return Err(refuse());
+        }
+        let mut stated = format!("\u{00B1}{linear} {}", unit.suffix());
+        if let Some(a) = angle {
+            stated.push_str(&format!(", \u{00B1}{a}\u{00B0}"));
+        }
+        Ok((
+            Self {
+                linear_mm: linear * unit.per_mm(),
+                angular_deg: angle.unwrap_or(Self::default().angular_deg),
+                standard: String::new(),
+            },
+            stated,
+        ))
+    }
+
     /// The ± linear general tolerance for a feature of `nominal_mm`.
     ///
     /// Under an ISO 2768-1 class (`standard` = `"ISO 2768-f|m|c|v"`) the
@@ -1051,10 +1132,10 @@ impl GeneralTolerance {
         matches!(c, 'f' | 'm' | 'c' | 'v').then_some(c)
     }
 
-    /// The general tolerance matching the prose built by [`Drawing::set_unit_notes`]
-    /// for a given document unit. Metric units carry the ISO 2768-m class
-    /// (±0.1 mm linear); imperial units carry ±0.004 in (≈0.1016 mm) with no
-    /// ISO 2768 class.
+    /// The band the certificate checks a sheet against while nobody has stated
+    /// a general tolerance: ISO 2768-m for metric units, ±0.004 in for
+    /// imperial ones. A measure of how far a printed value may be off, not a
+    /// claim about the part: never printed and never answered.
     pub fn for_unit(unit: LengthUnit) -> Self {
         match unit {
             LengthUnit::Millimetre | LengthUnit::Centimetre | LengthUnit::Metre => Self {
@@ -1176,12 +1257,6 @@ pub struct Drawing {
     /// and defaults to the millimetre phrasing.
     #[serde(default = "Drawing::default_unit_note")]
     pub unit_note: String,
-    /// General-tolerance line rendered below the unit note, e.g.
-    /// "GENERAL TOLERANCES: ISO 2768-m." -- the class alone: its values depend
-    /// on size, so a flat ± beside it would be a second, contradicting claim.
-    /// Adjusted to the document unit at build time.
-    #[serde(default = "Drawing::default_tolerance_note")]
-    pub tolerance_note: String,
     /// Pre-computed hole table for drawings of bored parts.
     ///
     /// Populated by `standard_drawing_auto` when the part has cylindrical bores.
@@ -1250,12 +1325,6 @@ pub struct Drawing {
     /// millimetres for pre-#55 sheets.
     #[serde(default)]
     pub document_unit: LengthUnit,
-    /// Structured general tolerance (campaign #55 Slice 1). The prose
-    /// `tolerance_note` remains the render source; this record is what a
-    /// semantic readback applies to untoleranced dimensions, explicitly as a
-    /// *general* tolerance. Defaults to ISO 2768-m (±0.1 mm) for pre-#55 sheets.
-    #[serde(default)]
-    pub general_tolerance: GeneralTolerance,
     /// Round-part drafting callouts (outside diameter, coaxial bores, bolt
     /// circles) when the part is round; `None` otherwise. Bores these callouts
     /// state are inked by them instead of hole-table rows and tags, and the
@@ -1333,10 +1402,6 @@ impl Drawing {
         "ALL DIMENSIONS IN MILLIMETRES UNLESS OTHERWISE STATED.".to_string()
     }
 
-    fn default_tolerance_note() -> String {
-        "GENERAL TOLERANCES: ISO 2768-m.".to_string()
-    }
-
     /// An empty drawing on `sheet`: a [`Sheet`], or a bare [`SheetSize`]
     /// (laid landscape).
     pub fn new(name: impl Into<String>, sheet: impl Into<Sheet>) -> Self {
@@ -1350,7 +1415,6 @@ impl Drawing {
             projection: ProjectionAngle::default(),
             title_block: TitleBlock::default(),
             unit_note: Self::default_unit_note(),
-            tolerance_note: Self::default_tolerance_note(),
             hole_sites: Vec::new(),
             axial_view_idx: None,
             cutting_plane_line: None,
@@ -1360,7 +1424,6 @@ impl Drawing {
             section_refusal: None,
             details: Vec::new(),
             document_unit: LengthUnit::default(),
-            general_tolerance: GeneralTolerance::default(),
             round_part: None,
             hole_features: None,
             dimension_edits: super::dimension_edit::DimensionEdits::new(),
@@ -1707,23 +1770,40 @@ impl Drawing {
         Ok(())
     }
 
-    /// Populate [`Self::unit_note`] and [`Self::tolerance_note`] from a
+    /// The general tolerance stated on this sheet, with its text. `None`
+    /// while nobody has stated one.
+    pub fn stated_tolerance(&self) -> Option<(GeneralTolerance, String)> {
+        GeneralTolerance::parse(&self.title_block.general_tolerance).ok()
+    }
+
+    /// The band an untoleranced value is CHECKED against: the stated general
+    /// tolerance, else [`GeneralTolerance::for_unit`]. Never printed: what the
+    /// sheet claims is [`Self::stated_tolerance`].
+    pub(crate) fn checking_band(&self) -> GeneralTolerance {
+        self.stated_tolerance()
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| GeneralTolerance::for_unit(self.document_unit))
+    }
+
+    /// The general-tolerance line of the notes strip.
+    pub fn tolerance_note(&self) -> String {
+        match self.stated_tolerance() {
+            Some((_, text)) => format!("GENERAL TOLERANCES: {text}."),
+            None => "GENERAL TOLERANCES: TO BE CONFIRMED.".to_string(),
+        }
+    }
+
+    /// Populate [`Self::unit_note`] from a
     /// [`crate::units::LengthUnit`]. Called at drawing-build time so the notes
     /// are stored on the [`Drawing`] and `render_drawing_svg` stays a pure
     /// `&Drawing → String` function (no extra parameters).
     ///
     /// Unit-name spelling follows engineering convention:
     /// MILLIMETRES / CENTIMETRES / METRES / INCHES / FEET.
-    ///
-    /// General-tolerance values:
-    /// - Metric (mm/cm/m): ISO 2768-m, stated as the class alone (its values
-    ///   depend on size; see [`GeneralTolerance::linear_for`]).
-    /// - Imperial (in/ft): ±0.004 IN (LINEAR), ±0.5°
     pub fn set_unit_notes(&mut self, unit: crate::units::LengthUnit) {
         // Structured readback sources (campaign #55 Slice 1) kept in lock-step
         // with the prose notes below.
         self.document_unit = unit;
-        self.general_tolerance = GeneralTolerance::for_unit(unit);
         let unit_name = match unit {
             LengthUnit::Millimetre => "MILLIMETRES",
             LengthUnit::Centimetre => "CENTIMETRES",
@@ -1732,19 +1812,6 @@ impl Drawing {
             LengthUnit::Foot => "FEET",
         };
         self.unit_note = format!("ALL DIMENSIONS IN {unit_name} UNLESS OTHERWISE STATED.");
-        self.tolerance_note = match unit {
-            LengthUnit::Millimetre => "GENERAL TOLERANCES: ISO 2768-m.".to_string(),
-            LengthUnit::Centimetre => "GENERAL TOLERANCES: ISO 2768-m.".to_string(),
-            LengthUnit::Metre => "GENERAL TOLERANCES: ISO 2768-m.".to_string(),
-            LengthUnit::Inch => {
-                "GENERAL TOLERANCES: LINEAR \u{00B1}0.004 IN, ANGULAR \u{00B1}0.5\u{00B0}."
-                    .to_string()
-            }
-            LengthUnit::Foot => {
-                "GENERAL TOLERANCES: LINEAR \u{00B1}0.004 IN, ANGULAR \u{00B1}0.5\u{00B0}."
-                    .to_string()
-            }
-        };
     }
 }
 
@@ -1759,8 +1826,7 @@ mod tests {
         let d = Drawing::new("t", SheetSize::A3);
         assert!(d.section.is_none());
         assert_eq!(d.document_unit, LengthUnit::Millimetre);
-        assert_eq!(d.general_tolerance, GeneralTolerance::default());
-        assert!((d.general_tolerance.linear_mm - 0.1).abs() < 1e-12);
+        assert!(d.stated_tolerance().is_none(), "nobody has stated one");
     }
 
     /// A sheet serialized before orientation existed has no `orientation`
@@ -1803,7 +1869,7 @@ mod tests {
 
     /// ADDITIVE SERDE GATE (campaign #55 Slice 1): a pre-#55 serialized drawing
     /// — a wire payload with NONE of the new keys (`section`, `document_unit`,
-    /// `general_tolerance` on the drawing; `hatch_polylines` on the view; `pid`
+    /// `general_tolerance` on the title block; `hatch_polylines` on the view; `pid`
     /// / `datum` on the dimension) — must still deserialize, with every new
     /// field defaulted. Old sheets must keep loading. The payload is hand-written
     /// to exactly the pre-#55 shape rather than round-tripped, so it genuinely
@@ -1838,10 +1904,9 @@ mod tests {
             LengthUnit::Millimetre,
             "document_unit defaults to mm"
         );
-        assert_eq!(
-            back.general_tolerance,
-            GeneralTolerance::default(),
-            "general_tolerance defaults to ISO 2768-m"
+        assert!(
+            back.stated_tolerance().is_none(),
+            "an older sheet's ISO 2768-m was printed by the program, stated by nobody"
         );
         assert_eq!(back.views.len(), 1);
         assert!(

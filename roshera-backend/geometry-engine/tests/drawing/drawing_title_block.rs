@@ -197,8 +197,8 @@ fn the_iso_7200_fields_are_on_the_sheet_and_in_the_dxf() {
         assert!(dxf.contains(label), "dxf title block lacks '{label}'");
     }
     assert!(
-        inks(&svg, "ISO 2768-m"),
-        "the tolerance band states the class"
+        inks(&svg, "TO BE CONFIRMED") && !svg.contains("2768"),
+        "nobody has stated a general tolerance"
     );
     assert!(inks(&svg, "mm"), "units cell states mm");
     assert!(

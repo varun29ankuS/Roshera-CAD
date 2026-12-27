@@ -2389,19 +2389,7 @@ fn six_hole_plate_sheet_has_zone_refs_notes_and_projection_symbol() {
     // if zone refs ARE present (A4 has none by spec). Check the sheet size.
     let layout = compute_layout(&dwg);
 
-    // NoteText items: always present (three note lines on any sheet).
-    let note_count = layout
-        .items
-        .iter()
-        .filter(|it| it.kind == SheetItemKind::NoteText)
-        .count();
-    assert_eq!(
-        note_count, 3,
-        "every sheet must carry exactly 3 NoteText items (unit, tolerance, projection note); \
-         got {note_count}"
-    );
-
-    // Check that the three note texts contain expected content.
+    // The three notes, whole and in order, on as many lines as they need.
     let note_texts: Vec<&str> = layout
         .items
         .iter()
@@ -2412,6 +2400,36 @@ fn six_hole_plate_sheet_has_zone_refs_notes_and_projection_symbol() {
         note_texts.iter().any(|t| t.contains("THIRD-ANGLE")),
         "notes must include the projection note; got {note_texts:?}"
     );
+    assert_eq!(
+        note_texts.join(" "),
+        format!(
+            "{} {} {}",
+            dwg.projection.note(),
+            dwg.unit_note,
+            dwg.tolerance_note()
+        )
+    );
+    // Beside the title block, never across it (an A4's units note ran over
+    // the STATUS cell).
+    //
+    // Mutation: print each note on one line -> it reaches the block -> RED.
+    let block = layout
+        .items
+        .iter()
+        .find(|it| it.kind == SheetItemKind::TitleBlock)
+        .expect("title block")
+        .bbox;
+    for it in layout
+        .items
+        .iter()
+        .filter(|it| it.kind == SheetItemKind::NoteText)
+    {
+        assert!(
+            it.bbox.x1 <= block.x0,
+            "{:?} runs into the title block",
+            it.text
+        );
+    }
 
     // ProjectionSymbol: always present (one symbol per sheet).
     let sym_count = layout
