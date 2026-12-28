@@ -1254,6 +1254,187 @@ async fn an_agents_datum_is_proposed_until_a_person_confirms() {
     assert_eq!(b["review"], json!("confirmed"), "{b}");
 }
 
+/// A 40 x 40 x 20 block with a Ø6.8 through hole, as `person`: its solid id.
+async fn drilled_block(state: &AppState, person: &str) -> u64 {
+    let make = |uri: &'static str, body: Value| async move {
+        let auth = [("Authorization", person)];
+        let (s, b) = call(state, Method::POST, uri, &auth, Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {b}");
+        b
+    };
+    let block = make(
+        "/api/geometry/box",
+        json!({ "width": 40.0, "depth": 40.0, "height": 20.0 }),
+    )
+    .await;
+    let drill = make(
+        "/api/geometry/cylinder",
+        json!({ "center": [5.0, 5.0, -50.0], "axis": [0.0, 0.0, 1.0], "radius": 3.4, "height": 100.0 }),
+    )
+    .await;
+    let cut = make(
+        "/api/geometry/boolean",
+        json!({ "operation": "difference", "object_a": block["object"]["id"], "object_b": drill["object"]["id"] }),
+    )
+    .await;
+    cut["solid_id"].as_u64().expect("solid id")
+}
+
+/// An agent reads which threads a hole could carry and proposes one; the hole
+/// is not tapped until a person confirms, an agent cannot, and undo takes the
+/// confirmation back. RED before: there was no way to state a thread at all.
+#[tokio::test]
+async fn an_agents_thread_is_a_proposal_until_a_person_confirms() {
+    let state = login_state().await;
+    let person = bearer(&state, "user_varun");
+    let by_person = [("Authorization", person.as_str())];
+    let by_agent = [
+        ("Authorization", person.as_str()),
+        ("X-Roshera-Agent", AGENT_NAME),
+    ];
+    let part = drilled_block(&state, &person).await;
+    let threads = format!("/api/agent/parts/{part}/threads");
+    let confirm = format!("/api/agent/parts/{part}/gdt/confirm");
+    let hole = |b: &Value| b["holes"][0].clone();
+
+    let (s, asked) = call(&state, Method::GET, &threads, &by_agent, None).await;
+    assert_eq!(s, StatusCode::OK, "{asked}");
+    assert_eq!(asked["open_questions"], json!(1), "{asked}");
+    assert_eq!(
+        hole(&asked)["could_be"][0]["thread"],
+        json!("M8"),
+        "{asked}"
+    );
+    let wall = hole(&asked)["face_id"].clone();
+
+    let state_it = |designation: &str| json!({ "face_ids": [wall], "designation": designation });
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &threads,
+        &by_agent,
+        Some(state_it("M10")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"], json!("invalid_thread"), "{b}");
+
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &threads,
+        &by_agent,
+        Some(state_it("M8")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["review"], json!("proposed"), "{b}");
+    let annotation = b["holes"][0]["annotation_id"].clone();
+    let (_, proposed) = call(&state, Method::GET, &threads, &by_agent, None).await;
+    assert_eq!(
+        hole(&proposed)["thread"]["review"],
+        json!("proposed"),
+        "{proposed}"
+    );
+    assert_eq!(
+        hole(&proposed)["hole"],
+        hole(&asked)["hole"],
+        "not the hole's thread yet"
+    );
+    assert_eq!(proposed["open_questions"], json!(1), "{proposed}");
+
+    let this = json!({ "annotation_id": annotation });
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &confirm,
+        &by_agent,
+        Some(this.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (_, still) = call(&state, Method::GET, &threads, &by_agent, None).await;
+    assert_eq!(still, proposed, "a refused confirmation changes nothing");
+
+    let (s, b) = call(&state, Method::POST, &confirm, &by_person, Some(this)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, now) = call(&state, Method::GET, &threads, &by_agent, None).await;
+    assert_eq!(hole(&now)["thread"]["review"], json!("confirmed"), "{now}");
+    assert!(
+        hole(&now)["hole"]
+            .as_str()
+            .is_some_and(|h| h.ends_with("M8 - 6H")),
+        "{now}"
+    );
+    assert_eq!(now["open_questions"], json!(0), "{now}");
+
+    let _ = state.timeline_recorder.settle().await;
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    let back = json!({ "session_id": session.to_string() });
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        "/api/timeline/undo",
+        &by_person,
+        Some(back),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, undone) = call(&state, Method::GET, &threads, &by_agent, None).await;
+    assert_eq!(
+        hole(&undone)["thread"]["review"],
+        json!("proposed"),
+        "{undone}"
+    );
+}
+
+/// A person's own thread needs no second step, reaches every hole named or
+/// none, and is taken back by its id.
+#[tokio::test]
+async fn a_persons_thread_is_stated_as_made() {
+    let state = login_state().await;
+    let person = bearer(&state, "user_varun");
+    let by_person = [("Authorization", person.as_str())];
+    let part = drilled_block(&state, &person).await;
+    let threads = format!("/api/agent/parts/{part}/threads");
+    let (_, asked) = call(&state, Method::GET, &threads, &by_person, None).await;
+    let wall = asked["holes"][0]["face_id"].clone();
+
+    let with_a_wrong_face = json!({ "face_ids": [wall, 999_999], "designation": "M8" });
+    let (s, b) = call(
+        &state,
+        Method::POST,
+        &threads,
+        &by_person,
+        Some(with_a_wrong_face),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    let (_, after) = call(&state, Method::GET, &threads, &by_person, None).await;
+    assert_eq!(after, asked, "all of the holes or none");
+
+    let good = json!({ "face_ids": [wall, wall], "designation": "m8", "class": "6G" });
+    let (s, b) = call(&state, Method::POST, &threads, &by_person, Some(good)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["review"], json!("confirmed"), "{b}");
+    assert_eq!(b["thread"], json!("M8 - 6G"), "{b}");
+    assert_eq!(
+        b["holes"].as_array().map(Vec::len),
+        Some(1),
+        "one hole, named twice"
+    );
+
+    let id = b["holes"][0]["annotation_id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let one = format!("{threads}/{id}");
+    let (s, b) = call(&state, Method::DELETE, &one, &by_person, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, gone) = call(&state, Method::GET, &threads, &by_person, None).await;
+    assert_eq!(gone, asked);
+}
+
 /// A refused GD&T edit does not re-label the item it was refused on: a
 /// person's confirmed datum stays confirmed when an agent's attempt to
 /// designate the same letter is refused. RED when the review was recorded

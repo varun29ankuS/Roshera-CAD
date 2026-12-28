@@ -60,6 +60,8 @@
 //! LIVE model and re-measure each member — sizes, depths, cone angle, axis,
 //! entry position, pitch — turning the sheet stale on any mismatch.
 
+use crate::gdt::model::Annotation;
+use crate::gdt::thread::ThreadClaim;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use crate::readable::adjacency::{
@@ -128,12 +130,28 @@ pub struct HoleStack {
     pub depth_label: String,
     /// The entry part: `⌴ Ø11.00 ↧ 6.80`, `⌵ Ø18.00 × 90°`, or empty.
     pub entry_label: String,
+    /// The thread the hole is tapped with, when somebody has said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<HoleThread>,
+}
+
+/// The thread of a tapped hole and how the callout writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoleThread {
+    pub claim: ThreadClaim,
+    /// `M8 - 6H ↧ 16.00`.
+    pub label: String,
 }
 
 impl HoleStack {
-    /// The whole callout: `Ø6.60 THRU ⌴ Ø11.00 ↧ 6.80`.
+    /// The whole callout: `Ø6.60 THRU ⌴ Ø11.00 ↧ 6.80`; a tapped hole's
+    /// thread follows the hole it is cut in, `Ø6.80 ↧ 20.00 M8 - 6H ↧ 16.00`.
     pub fn label(&self) -> String {
         let mut s = format!("{} {}", self.drill_label, self.depth_label);
+        if let Some(t) = &self.thread {
+            s.push(' ');
+            s.push_str(&t.label);
+        }
         if !self.entry_label.is_empty() {
             s.push(' ');
             s.push_str(&self.entry_label);
@@ -144,11 +162,15 @@ impl HoleStack {
     /// The size cell of a hole-table row (the depth has its own column):
     /// `Ø6.60 ⌴ Ø11.00 ↧ 6.80`.
     pub fn table_size_label(&self) -> String {
-        if self.entry_label.is_empty() {
-            self.drill_label.clone()
-        } else {
-            format!("{} {}", self.drill_label, self.entry_label)
+        let mut s = self.drill_label.clone();
+        let thread = self.thread.as_ref().map_or("", |t| t.label.as_str());
+        for part in [thread, self.entry_label.as_str()] {
+            if !part.is_empty() {
+                s.push(' ');
+                s.push_str(part);
+            }
         }
+        s
     }
 
     /// Is this hole worked from the side a viewer looking along `looking`
@@ -156,6 +178,24 @@ impl HoleStack {
     /// be: a plain through hole is the same from both.
     pub(crate) fn is_worked_from_behind(&self, looking: [f64; 3]) -> bool {
         (!self.through || !self.entry_label.is_empty()) && dot(self.axis, looking) < -PARALLEL
+    }
+
+    /// Why the claimed thread cannot be cut in this hole as it is now: the part
+    /// was changed after the thread was stated. `None` for a hole that is not
+    /// tapped, or whose thread still fits it.
+    pub fn uncuttable(&self) -> Option<String> {
+        let claim = &self.thread.as_ref()?.claim;
+        claim
+            .misfit(self.diameter)
+            .or_else(|| match (claim.depth, self.depth) {
+                (Some(t), Some(h)) if t > h + tol_for(self.diameter) => Some(format!(
+                    "the full thread runs {t:.3} mm deep, the hole only {h:.3}"
+                )),
+                (None, Some(h)) => Some(format!(
+                    "the thread is stated through, the hole is blind, {h:.3} mm deep"
+                )),
+                _ => None,
+            })
     }
 
     /// Every face of the stack.
@@ -200,6 +240,17 @@ impl HoleStack {
         }
         if let Some(m) = len("the drill \u{00D8}", self.diameter, other.diameter) {
             return Some(m);
+        }
+        match (&self.thread, &other.thread) {
+            (Some(a), Some(b)) if a.claim != b.claim => {
+                return Some(format!(
+                    "the hole is tapped {}, the sheet says {}",
+                    b.label, a.label
+                ))
+            }
+            (Some(a), None) => return Some(format!("the hole is no longer tapped {}", a.label)),
+            (None, Some(b)) => return Some(format!("the hole is now tapped {}", b.label)),
+            _ => {}
         }
         match (self.depth, other.depth) {
             (Some(a), Some(b)) => {
@@ -971,6 +1022,7 @@ pub fn recognize_hole_stacks(model: &BRepModel, solid_id: SolidId) -> Vec<HoleSt
                 drill_label,
                 depth_label,
                 entry_label,
+                thread: None,
             });
             break;
         }
@@ -979,7 +1031,25 @@ pub fn recognize_hole_stacks(model: &BRepModel, solid_id: SolidId) -> Vec<HoleSt
         }
     }
     stacks.sort_by_key(|s| s.drill_faces.first().copied().unwrap_or(u32::MAX));
+    for s in &mut stacks {
+        s.thread = thread_of(model, &s.drill_faces).map(|claim| HoleThread {
+            label: claim.label(unit),
+            claim,
+        });
+    }
     stacks
+}
+
+/// The confirmed thread of the hole whose drilled wall is `faces`. A proposal
+/// is not the hole's thread: [`super::tapped_holes`] lists it as a question.
+fn thread_of(model: &BRepModel, faces: &[u32]) -> Option<ThreadClaim> {
+    faces.iter().find_map(|&f| {
+        let on_face = model.gdt.annotations(model.face_pid(f)?);
+        on_face.iter().find_map(|a| match a {
+            Annotation::Thread(claim) if claim.confirmed => Some(claim.clone()),
+            _ => None,
+        })
+    })
 }
 
 /// Index of the world axis `a` lies along, or `None` when it is oblique.
@@ -1305,7 +1375,7 @@ fn check_against(live: &[HoleStack], stack: &HoleStack, tol_mm: f64) -> Option<S
             stack.label()
         ));
     };
-    if let Some(m) = stack.spec_mismatch(l, tol_mm) {
+    if let Some(m) = stack.spec_mismatch(l, tol_mm).or_else(|| l.uncuttable()) {
         return Some(m);
     }
     let moved = norm(sub(l.entry_point, stack.entry_point));
@@ -1333,7 +1403,7 @@ pub fn hole_pattern_live_check(
         let Some(l) = live_counterpart(&live, sheet) else {
             return Some(format!("pattern member {} no longer exists", n + 1));
         };
-        if let Some(m) = sheet.spec_mismatch(l, tol_mm) {
+        if let Some(m) = sheet.spec_mismatch(l, tol_mm).or_else(|| l.uncuttable()) {
             return Some(format!("pattern member {}: {m}", n + 1));
         }
         live_members.push(l);

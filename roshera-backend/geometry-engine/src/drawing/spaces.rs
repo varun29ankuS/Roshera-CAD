@@ -59,11 +59,11 @@ use serde::{Deserialize, Serialize};
 
 use super::layout::{
     placed_line_segments, placed_text_box, segment_crosses_rect, table_papers, PlacedDimension,
-    Rect2, SheetItem, SheetItemKind, SheetLayout, TableKind, CAP_HEIGHT_OF_EM, DIM_TEXT_FONT_MM,
-    GDT_FONT_MM, HOLE_TAG_FONT_MM, NOTES_FONT_MM, TABLE_MARGIN, TABLE_TEXT_FONT_MM,
-    TEXT_LINE_CLEAR, VIEW_LABEL_FONT_MM, ZONE_FONT_MM,
+    Rect2, SheetItem, SheetItemKind, SheetLayout, TableKind, CAP_HEIGHT_OF_EM, TABLE_MARGIN,
+    TEXT_LINE_CLEAR,
 };
-use super::types::{Drawing, ProjectionType, SheetSize};
+use super::lettering::Lettering;
+use super::types::{Drawing, ProjectionType};
 use super::verify::{
     find_lines_through_text, find_tag_leaders_through_text, find_text_collisions, frame_rect,
     is_text_item, on_projection_line, projection_line_offset, utilization_of, Severity,
@@ -92,22 +92,6 @@ pub(crate) const ALIGN_ROW_ERROR_MM: f64 = 1.0;
 /// more than this are one lane (a mis-set row stays one lane and trips
 /// `ALIGN-ROW`; it does not become a second lane 1 mm away).
 pub(crate) const LANE_MERGE_MM: f64 = 2.5;
-
-/// `LANE-PITCH`: the first dimension line about 10 mm from the outline.
-/// ISO 129-1 states only that dimension lines be spaced clearly and evenly;
-/// 10 mm, then 7 to 8 mm between lanes, is drafting practice (the spacing the
-/// standard textbooks give and NIST's reference sheets show), not a number
-/// the standard prints. Accepted: 8 to 12 mm.
-pub(crate) const FIRST_LANE_MIN_MM: f64 = 8.0;
-/// See [`FIRST_LANE_MIN_MM`].
-pub(crate) const FIRST_LANE_MAX_MM: f64 = 12.0;
-/// `LANE-PITCH`: 7 to 8 mm between lanes, with 0.5 mm of slack each way.
-pub(crate) const LANE_PITCH_MIN_MM: f64 = 6.5;
-/// See [`LANE_PITCH_MIN_MM`].
-pub(crate) const LANE_PITCH_MAX_MM: f64 = 8.5;
-/// `LANE-PITCH` error: closer than this, a lane's number (a 3.6 mm em box set
-/// 1.4 mm off its line) reaches the next lane's line.
-pub(crate) const LANE_PITCH_ERROR_MM: f64 = 5.0;
 
 /// `TEXT-CLEAR`: two separate texts closer than one word space (ISO 3098-1,
 /// type B lettering: word spacing e = 0.6 h) read as one phrase. The
@@ -148,17 +132,13 @@ pub(crate) const LEADER_ANGLE_MIN_DEG: f64 = 30.0;
 /// See [`LEADER_ANGLE_MIN_DEG`].
 pub(crate) const LEADER_ANGLE_MAX_DEG: f64 = 60.0;
 
-/// `TEXT-HEIGHT`: capital height at least 2.5 mm. ISO 3098-0 sets the
-/// lettering heights as the series 1.8, 2.5, 3.5, 5, 7, 10, 14, 20 mm; 2.5 mm
-/// is the smallest this kernel accepts for any text on a sheet (the layout's
-/// own `DIM_TEXT_FONT_MM` doc takes the same minimum). Capital height is
-/// measured as font size x `CAP_HEIGHT_OF_EM`, as the bench's SVG check
+/// `TEXT-HEIGHT`: no text on any sheet under 2.5 mm capitals. ISO 3098-0 sets
+/// the lettering heights as the series 1.8, 2.5, 3.5, 5, 7, 10, 14, 20 mm.
+/// What a sheet asks above that is its lettering's
+/// ([`Lettering`]'s `cap_required`: 3.5 mm on A2 and larger). Capital height
+/// is measured as font size x `CAP_HEIGHT_OF_EM`, as the bench's SVG check
 /// measures it.
 pub(crate) const TEXT_HEIGHT_MIN_MM: f64 = 2.5;
-/// `TEXT-HEIGHT`: 3.5 mm capitals on A2 and larger. Practice tables (BS
-/// 8888's, after ISO 3098) put the 3.5 mm step at A2; A3 and A4 take the
-/// 2.5 mm minimum (founder's rule, 2026-11-26).
-pub(crate) const TEXT_HEIGHT_LARGE_SHEET_MM: f64 = 3.5;
 
 /// Free rectangles: the occupancy grid's cell (paper mm).
 pub(crate) const FREE_GRID_MM: f64 = 2.5;
@@ -283,14 +263,14 @@ impl Rule {
     pub fn basis(self) -> &'static str {
         match self {
             Rule::AlignRow => "dimension lines of one lane collinear within 0.1 mm (ISO 129-1 alignment; figure is house practice)",
-            Rule::LanePitch => "first lane 8-12 mm from the outline, then 6.5-8.5 mm between lanes (drafting practice of about 10 mm then 7-8 mm; ISO 129-1 asks only for clear, even spacing)",
+            Rule::LanePitch => "lanes set out for the sheet's lettering: with 2.5 mm capitals the first 8-12 mm from the outline and 6.5-8.5 mm between lanes, with 3.5 mm capitals 9.5-13.5 mm and 8.5-10.5 mm (drafting practice; ISO 129-1 asks only for clear, even spacing)",
             Rule::TextClear => "no text overlapping text or struck by a line (verify_drawing's collision checks); separate texts at least one word space (0.6 h, ISO 3098-1) apart; lines kept the layout's 0.3 mm off a number",
             Rule::Crowding => "text boxes cover at most 35 % of a view cell or band (house tolerance; ISO 129-1 asks for legible, uncrowded dimensioning)",
             Rule::Empty => "cells, zones and tables cover at least 50 % of the frame (house tolerance; ISO 5457 sizes the sheet to the drawing); views under verify's 10 % utilization is an error",
             Rule::TableAnchor => "table edges on the frame / title-block grid within 3.5 mm (ISO 7200, ISO 5457)",
             Rule::ViewAlign => "projected views on FRONT's axis within 0.1 mm, 2 mm an error (ISO 128-3 / ISO 5456-2); gutters round FRONT equal within 5 mm",
             Rule::LeaderAngle => "leader leg at 30-60 degrees to its shoulder and crossing no other line (ISO 128-22 practice); a feature control frame's leader at least 30 degrees off the frame edge it leaves and crossing no dimension line or other leader",
-            Rule::TextHeight => "capital height at least 2.5 mm (ISO 3098), 3.5 mm on A3 and larger (design spec)",
+            Rule::TextHeight => "capital height at least 2.5 mm (ISO 3098), 3.5 mm on A2 and larger; the title block's field names 2.5 mm on every sheet (ISO 7200 sets them smaller than what is written in the field)",
             Rule::TrailingZero => "no trailing zeros in a value (ISO 129-1); stacked deviations and limits exempt",
             Rule::DatumAttach => "a datum feature symbol stands on its feature's frame when the feature has one, else on the feature's outline or an extension line, never on a dimension line (ISO 5459); its triangle's apex within 0.5 mm",
         }
@@ -419,7 +399,8 @@ pub struct SpaceMap {
     #[serde(default)]
     pub min_text_height_mm: Option<f64>,
     /// The capital height `TEXT-HEIGHT` asks of every text on this sheet:
-    /// 3.5 mm on A2 and larger, else 2.5 mm.
+    /// 3.5 mm on A2 and larger, else 2.5 mm (the title block's field names
+    /// need 2.5 mm on every sheet).
     #[serde(default)]
     pub text_height_required_mm: f64,
 }
@@ -701,22 +682,23 @@ fn distance_out(coord: f64, side: BandSide, geo: &Rect2) -> f64 {
     }
 }
 
-/// Capital height (mm) of a layout text item, from the font the layout sets
-/// it at.
-fn cap_height_of(kind: SheetItemKind) -> Option<f64> {
-    let font = match kind {
-        SheetItemKind::DimensionText => DIM_TEXT_FONT_MM,
-        SheetItemKind::HoleTableText => TABLE_TEXT_FONT_MM,
-        SheetItemKind::HoleTag => HOLE_TAG_FONT_MM,
-        SheetItemKind::NoteText => NOTES_FONT_MM,
-        SheetItemKind::ViewLabel
-        | SheetItemKind::CuttingPlaneLabel
-        | SheetItemKind::DetailLabel => VIEW_LABEL_FONT_MM,
-        SheetItemKind::ZoneRef => ZONE_FONT_MM,
-        SheetItemKind::DatumSymbol | SheetItemKind::FcfBlock => GDT_FONT_MM,
-        _ => return None,
-    };
-    Some(font * CAP_HEIGHT_OF_EM)
+/// Capital height (mm) of a layout text item: everything lettered on the
+/// drawing area is set in the sheet's one text size.
+fn cap_height_of(kind: SheetItemKind, letters: Lettering) -> Option<f64> {
+    matches!(
+        kind,
+        SheetItemKind::DimensionText
+            | SheetItemKind::HoleTableText
+            | SheetItemKind::HoleTag
+            | SheetItemKind::NoteText
+            | SheetItemKind::ViewLabel
+            | SheetItemKind::CuttingPlaneLabel
+            | SheetItemKind::DetailLabel
+            | SheetItemKind::ZoneRef
+            | SheetItemKind::DatumSymbol
+            | SheetItemKind::FcfBlock
+    )
+    .then_some(letters.text * CAP_HEIGHT_OF_EM)
 }
 
 /// How many numbers in `text` carry a trailing zero after the decimal point
@@ -790,14 +772,6 @@ pub(crate) fn view_keys(drawing: &Drawing) -> Vec<String> {
         keys.push(key);
     }
     keys
-}
-
-fn large_sheet(size: &SheetSize) -> bool {
-    match size {
-        SheetSize::A4 | SheetSize::A3 => false,
-        SheetSize::A2 | SheetSize::A1 | SheetSize::A0 => true,
-        SheetSize::Custom { width, height } => width.min(*height) >= 420.0 - 1e-6,
-    }
 }
 
 // ── Occupancy grid (free rectangles, coverage) ────────────────────────────
@@ -1061,7 +1035,7 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
             outer.push(*r);
         }
     }
-    let papers = table_papers(drawing);
+    let papers = table_papers(drawing, drawing.lettering());
     let mut used = vec![false; papers.len()];
     let mut tables: Vec<(String, Rect2)> = Vec::new();
     for (n, r) in outer.iter().enumerate() {
@@ -1323,8 +1297,8 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
     let item_space = item_spaces(layout, &holder, &tables, &cells, &keys);
 
     // ── Rules ───────────────────────────────────────────────────────────
-    rule_align_and_pitch(&mut b, layout, &bands_built);
-    rule_text_clear(&mut b, layout, &item_space, &holder);
+    rule_align_and_pitch(&mut b, drawing.lettering(), layout, &bands_built);
+    rule_text_clear(&mut b, drawing.lettering(), layout, &item_space, &holder);
     rule_crowding(&mut b, layout, &item_space);
     let cover = frame_cover(
         &frame,
@@ -1360,17 +1334,8 @@ pub fn space_map(drawing: &Drawing, layout: &SheetLayout) -> SpaceMap {
     let mut map = finish(b.spaces);
     map.cover = cover;
     map.min_text_height_mm = min_text_height_mm;
-    map.text_height_required_mm = text_height_required(&drawing.sheet_size);
+    map.text_height_required_mm = drawing.lettering().cap_required;
     map
-}
-
-/// The capital height `TEXT-HEIGHT` asks of every text on a sheet of `size`.
-fn text_height_required(size: &SheetSize) -> f64 {
-    if large_sheet(size) {
-        TEXT_HEIGHT_LARGE_SHEET_MM
-    } else {
-        TEXT_HEIGHT_MIN_MM
-    }
 }
 
 /// The share of `frame` the boxes `rects` cover, on the occupancy grid: what
@@ -1450,6 +1415,7 @@ fn item_spaces(
 /// `ALIGN-ROW` per lane and `LANE-PITCH` per band.
 fn rule_align_and_pitch(
     b: &mut Builder,
+    letters: Lettering,
     layout: &SheetLayout,
     bands: &[(String, BandSide, Rect2, Vec<(String, LaneWork)>)],
 ) {
@@ -1490,8 +1456,9 @@ fn rule_align_and_pitch(
             .map(|(id, l)| (l.members[0].2, id, l))
             .collect();
         if let Some(&(d1, _, first)) = dists.first() {
-            if !(FIRST_LANE_MIN_MM..=FIRST_LANE_MAX_MM).contains(&d1) {
-                let sev = if d1 < LANE_PITCH_ERROR_MM {
+            let (lo, hi) = letters.first_lane_window();
+            if !(lo..=hi).contains(&d1) {
+                let sev = if d1 < letters.lane_reach() {
                     Severity::Error
                 } else {
                     Severity::Warning
@@ -1502,9 +1469,9 @@ fn rule_align_and_pitch(
                     sev,
                     d1,
                     "mm",
-                    Tolerance::between(FIRST_LANE_MIN_MM, FIRST_LANE_MAX_MM),
+                    Tolerance::between(lo, hi),
                     format!(
-                        "the first dimension line is {d1:.2} mm from the outline (about 10 mm)"
+                        "the first dimension line is {d1:.2} mm from the outline ({lo} to {hi} mm)"
                     ),
                     first.members.iter().map(|m| name(m.0)).collect(),
                 );
@@ -1512,8 +1479,9 @@ fn rule_align_and_pitch(
         }
         for w in dists.windows(2) {
             let pitch = w[1].0 - w[0].0;
-            if !(LANE_PITCH_MIN_MM..=LANE_PITCH_MAX_MM).contains(&pitch) {
-                let sev = if pitch < LANE_PITCH_ERROR_MM {
+            let (lo, hi) = letters.lane_pitch_window();
+            if !(lo..=hi).contains(&pitch) {
+                let sev = if pitch < letters.lane_reach() {
                     Severity::Error
                 } else {
                     Severity::Warning
@@ -1524,9 +1492,9 @@ fn rule_align_and_pitch(
                     sev,
                     pitch,
                     "mm",
-                    Tolerance::between(LANE_PITCH_MIN_MM, LANE_PITCH_MAX_MM),
+                    Tolerance::between(lo, hi),
                     format!(
-                        "{} and {} are {pitch:.2} mm apart (7 to 8 mm between lanes)",
+                        "{} and {} are {pitch:.2} mm apart ({lo} to {hi} mm between lanes)",
                         w[0].1, w[1].1
                     ),
                     w[1].2.members.iter().map(|m| name(m.0)).collect(),
@@ -1544,6 +1512,7 @@ fn text_of(it: &SheetItem) -> String {
 /// between separate texts, and lines kept off a number.
 fn rule_text_clear(
     b: &mut Builder,
+    letters: Lettering,
     layout: &SheetLayout,
     item_space: &[Option<String>],
     holder: &[String],
@@ -1638,7 +1607,7 @@ fn rule_text_clear(
         .iter()
         .enumerate()
         .filter(|(_, it)| is_text_item(it.kind) && it.kind != SheetItemKind::ZoneRef)
-        .filter_map(|(i, it)| cap_height_of(it.kind).map(|h| (i, it, h)))
+        .filter_map(|(i, it)| cap_height_of(it.kind, letters).map(|h| (i, it, h)))
         .collect();
     for x in 0..texts.len() {
         for y in (x + 1)..texts.len() {
@@ -2220,47 +2189,59 @@ fn rule_text_height(
     item_space: &[Option<String>],
     has_title_block: bool,
 ) -> Option<f64> {
-    let large = large_sheet(&drawing.sheet_size);
-    // (space, capital height in 0.01 mm) -> texts
-    let mut runs: BTreeMap<(String, i64), Vec<String>> = BTreeMap::new();
-    for (it, sp) in layout.items.iter().zip(item_space) {
-        let (Some(h), Some(sp)) = (cap_height_of(it.kind), sp) else {
-            continue;
-        };
-        runs.entry((sp.clone(), (h * 100.0).round() as i64))
+    let letters = drawing.lettering();
+    // (space, needed and measured capital height in 0.01 mm) -> texts
+    let mut runs: BTreeMap<(String, i64, i64), Vec<String>> = BTreeMap::new();
+    let mut add = |space: &str, need: f64, h: f64, text: String| {
+        let hundredths = |mm: f64| (mm * 100.0).round() as i64;
+        runs.entry((space.to_string(), hundredths(need), hundredths(h)))
             .or_default()
-            .push(text_of(it));
+            .push(text);
+    };
+    // A dimension's number is measured at the size it was laid out in, which
+    // is also the size it is inked in.
+    let mut numbers = layout.dimensions.iter();
+    for (it, sp) in layout.items.iter().zip(item_space) {
+        let set_in = match it.kind {
+            SheetItemKind::DimensionText => numbers.next().map_or(letters, |pd| pd.lettering),
+            _ => letters,
+        };
+        if let (Some(h), Some(sp)) = (cap_height_of(it.kind, set_in), sp) {
+            add(sp, letters.cap_required, h, text_of(it));
+        }
     }
     if has_title_block {
         let tb = super::title_block::title_block_layout(drawing);
-        let mut add = |text: &str, font: f64| {
+        let mut add = |need: f64, text: &str, font: f64| {
             if !text.trim().is_empty() {
-                runs.entry((
-                    "title-block".to_string(),
-                    (font * CAP_HEIGHT_OF_EM * 100.0).round() as i64,
-                ))
-                .or_default()
-                .push(text.to_string());
+                add(
+                    "title-block",
+                    need,
+                    font * CAP_HEIGHT_OF_EM,
+                    text.to_string(),
+                );
             }
         };
         for c in &tb.cells {
-            add(c.label, super::title_block::LABEL_FONT_MM);
-            add(&c.value, c.value_font_mm);
+            // A field's name is the sheet's small print (ISO 7200): the least
+            // height on every sheet. What is written in it takes the sheet's.
+            add(TEXT_HEIGHT_MIN_MM, c.label, c.label_font_mm);
+            add(letters.cap_required, &c.value, c.value_font_mm);
             if let Some(sub) = &c.sub {
-                add(&sub.text, sub.font_mm);
+                add(letters.cap_required, &sub.text, sub.font_mm);
             }
         }
     }
     let smallest = runs
         .keys()
-        .map(|(_, h100)| *h100 as f64 / 100.0)
+        .map(|(_, _, h100)| *h100 as f64 / 100.0)
         .reduce(f64::min);
-    for ((space, h100), texts) in runs {
-        let h = h100 as f64 / 100.0;
+    for ((space, need100, h100), texts) in runs {
+        let (h, need) = (h100 as f64 / 100.0, need100 as f64 / 100.0);
         let (sev, need) = if h < TEXT_HEIGHT_MIN_MM - 1e-9 {
             (Severity::Error, TEXT_HEIGHT_MIN_MM)
-        } else if large && h < TEXT_HEIGHT_LARGE_SHEET_MM - 1e-9 {
-            (Severity::Warning, TEXT_HEIGHT_LARGE_SHEET_MM)
+        } else if h < need - 1e-9 {
+            (Severity::Warning, need)
         } else {
             continue;
         };

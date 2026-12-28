@@ -364,6 +364,7 @@ fn endpoints() -> Value {
             "fcf":              "POST /api/agent/parts/{id}/fcf",
             "fcf_edit":         "PATCH /api/agent/parts/{id}/fcf/{annotation_id}, DELETE /api/agent/parts/{id}/fcf/{annotation_id}",
             "size_tolerance":   "POST /api/agent/parts/{id}/size-tolerance, DELETE /api/agent/parts/{id}/size-tolerance/{annotation_id}",
+            "threads":          "GET /api/agent/parts/{id}/threads, POST /api/agent/parts/{id}/threads, DELETE /api/agent/parts/{id}/threads/{annotation_id}",
             "all":              "GET /api/agent/parts/{id}/gdt",
             "persistence":      "timeline: every edit is a recorded event (undo/redo, restart, sheet rebuild)"
         },

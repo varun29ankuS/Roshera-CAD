@@ -671,6 +671,83 @@ export function registerGdtTools(server: ToolHost): void {
     },
   );
 
+  // ── gdt_thread ─────────────────────────────────────────────────────────
+
+  server.tool(
+    "gdt_thread",
+    "Which holes are TAPPED: screw threads (M8, M8x1, 1/4-20 UNC). A solid holds a plain " +
+      "hole where a thread goes, so a sheet cannot know. op 'list': every hole, " +
+      "its thread, or the threads its size suits with the evidence; ASK the " +
+      "person which. op 'state': put a thread on holes; from an agent it is a " +
+      "PROPOSAL, not printed until a person confirms it. op 'remove': by " +
+      "annotation_id. Recorded on the timeline (undoable).",
+    {
+      part_id: z.number().int().describe(PART_ID_DOC),
+      op: z.enum(["list", "state", "remove"]),
+      face_ids: z
+        .array(z.number().int())
+        .optional()
+        .describe("state: a wall face of each hole (list gives face_id)"),
+      designation: z
+        .string()
+        .optional()
+        .describe("state: the thread, e.g. 'M8', 'M8x1', '1/4-20 UNC'"),
+      class: z
+        .string()
+        .optional()
+        .describe("state: tolerance class; default 6H (metric) or 2B (unified)"),
+      depth: z
+        .number()
+        .positive()
+        .optional()
+        .describe("state: depth of full thread, mm; required for a blind hole"),
+      annotation_id: z.string().optional().describe("remove: the thread's id"),
+    },
+    async ({ part_id, op, face_ids, designation, class: cls, depth, annotation_id }) => {
+      const base = `/api/agent/parts/${part_id}/threads`;
+      const missing = (what: string) =>
+        fail(new Error(`gdt_thread op '${op}' needs ${what}`));
+      try {
+        if (op === "list") return withStructured(ok(await api("GET", base)));
+        if (op === "remove") {
+          if (!annotation_id) return missing("annotation_id (op 'list')");
+          const r: any = await api(
+            "DELETE",
+            `${base}/${encodeURIComponent(annotation_id)}`,
+          );
+          return withStructured(
+            ok({
+              part_id,
+              annotation_id,
+              deleted: r?.success === true,
+              ...undoDisclosure(r?.persistence),
+            }),
+          );
+        }
+        if (!face_ids?.length || !designation) {
+          return missing("face_ids and designation");
+        }
+        const r: any = await api("POST", base, {
+          face_ids,
+          designation,
+          ...(cls !== undefined ? { class: cls } : {}),
+          ...(depth !== undefined ? { depth } : {}),
+        });
+        return withStructured(
+          ok({
+            part_id,
+            thread: r?.thread,
+            holes: r?.holes,
+            review: r?.review,
+            ...undoDisclosure(r?.persistence),
+          }),
+        );
+      } catch (e) {
+        return gdtEditRefusal(e);
+      }
+    },
+  );
+
   server.tool(
     "gdt_dimensional_delete",
     "DELETE / REMOVE a size tolerance (±, limits or fit on a feature) by " +

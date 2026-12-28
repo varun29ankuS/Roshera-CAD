@@ -45,7 +45,7 @@ use super::layout::{
     compute_layout, datum_host, fcf_frame_size, gdt_leader_origin, hosted_datum_box,
     placed_line_segments, placed_text_box, segment_crosses_rect, segment_runs_across_circle,
     view_geometry_rect, view_ink, PlacedDimension, Rect2, SheetItemKind, SheetLayout, CHAIN_EPS,
-    DIM_TEXT_FONT_MM, MAX_LANES, STACK, STANDOFF, TEXT_LINE_CLEAR, TGAP,
+    MAX_LANES, TEXT_LINE_CLEAR, TGAP,
 };
 use super::sheet_certificate::{SheetReadbackCertificate, SheetVerdict};
 use super::spaces::{
@@ -368,7 +368,10 @@ fn band_and_lane(pd: &PlacedDimension, horizontal: bool, geo: &Rect2) -> (BandSi
             (BandSide::Right, x - geo.x1)
         }
     };
-    let lane = ((dist - STANDOFF) / STACK).round().max(0.0) as u32 + 1;
+    let lane = ((dist - pd.lettering.standoff) / pd.lettering.lane_pitch)
+        .round()
+        .max(0.0) as u32
+        + 1;
     (side, lane)
 }
 
@@ -1197,7 +1200,7 @@ fn reattach_dimension_leader(
         .iter()
         .any(|p| p.dim_id == format!("{id}-note"));
     let below = if has_note {
-        TGAP + DIM_TEXT_FONT_MM
+        TGAP + pd.lettering.text
     } else {
         0.5
     };
@@ -1220,7 +1223,7 @@ fn reattach_dimension_leader(
                     let end = [elbow[0] + sd * text_w, elbow[1]];
                     let text = Rect2 {
                         x0: elbow[0].min(end[0]),
-                        y0: elbow[1] - TGAP - DIM_TEXT_FONT_MM,
+                        y0: elbow[1] - TGAP - pd.lettering.text,
                         x1: elbow[0].max(end[0]),
                         y1: elbow[1] + below,
                     };
@@ -1330,7 +1333,7 @@ fn reattach_frame(
         )
     })?;
     let layout = compute_layout(d);
-    let (w, h) = fcf_frame_size(fcf);
+    let (w, h) = fcf_frame_size(fcf, d.lettering());
     let placed = d.gdt_placements.get(&key).copied();
     let aim = placed
         .and_then(|p| p.leader_to)
@@ -1440,7 +1443,7 @@ fn reattach_frame(
                     // top edge: its box must be clear too, and the frame's
                     // own leader must not run through it.
                     let datum_ok = !carries_datum || {
-                        let db = hosted_datum_box(&frame);
+                        let db = hosted_datum_box(&frame, d.lettering());
                         let stand = Rect2 { y1: frame.y0, ..db };
                         obs.frame_box_clear(&stand) && !segment_crosses_rect(&leader, &stand)
                     };

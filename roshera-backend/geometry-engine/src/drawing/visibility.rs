@@ -1465,7 +1465,7 @@ fn synth_sphere_silhouette(
     w: Vector3,
     samples_per_curve: usize,
     ctx: &ViewOcclusionCtx,
-    circle_groups: &mut std::collections::HashMap<(i64, i64, i64, i64), CircleGroup>,
+    circle_groups: &mut std::collections::BTreeMap<(i64, i64, i64, i64), CircleGroup>,
 ) {
     let Ok(n) = w.normalize() else {
         return;
@@ -1750,7 +1750,7 @@ fn synthesize_silhouettes(
     samples_per_curve: usize,
     ctx: &ViewOcclusionCtx,
     out: &mut ViewEdges,
-    circle_groups: &mut std::collections::HashMap<(i64, i64, i64, i64), CircleGroup>,
+    circle_groups: &mut std::collections::BTreeMap<(i64, i64, i64, i64), CircleGroup>,
 ) {
     // A sphere's great circle joins the shared rim groups, so spheres go in
     // order on this thread. Every other face only appends its own lines: those
@@ -1787,7 +1787,7 @@ fn synthesize_silhouettes(
             .map(|face_id| {
                 tracked(|| {
                     let mut local = ViewEdges::empty();
-                    let mut no_rims = std::collections::HashMap::new();
+                    let mut no_rims = std::collections::BTreeMap::new();
                     synthesize_face_silhouette(
                         model,
                         face_id,
@@ -1819,7 +1819,7 @@ fn synthesize_face_silhouette(
     samples_per_curve: usize,
     ctx: &ViewOcclusionCtx,
     out: &mut ViewEdges,
-    circle_groups: &mut std::collections::HashMap<(i64, i64, i64, i64), CircleGroup>,
+    circle_groups: &mut std::collections::BTreeMap<(i64, i64, i64, i64), CircleGroup>,
 ) {
     let Some(face) = model.faces.get(*face_id) else {
         return;
@@ -2108,12 +2108,12 @@ pub(crate) fn project_solid_edges_visibility_mode(
     };
     // Co-circular arc-edges of each camera-facing rim, keyed by quantised
     // (centre, radius), regrouped after the edge walk into one drawn circle.
-    let mut circle_groups: std::collections::HashMap<(i64, i64, i64, i64), CircleGroup> =
-        std::collections::HashMap::new();
+    let mut circle_groups: std::collections::BTreeMap<(i64, i64, i64, i64), CircleGroup> =
+        std::collections::BTreeMap::new();
     // As `circle_groups`, for rims viewed obliquely (Fix 2) — regrouped into
     // one drawn ellipse per rim.
-    let mut ellipse_groups: std::collections::HashMap<(i64, i64, i64, i64), EllipseGroup> =
-        std::collections::HashMap::new();
+    let mut ellipse_groups: std::collections::BTreeMap<(i64, i64, i64, i64), EllipseGroup> =
+        std::collections::BTreeMap::new();
 
     // All shells (outer + inner), so a bore's own walls are classified too.
     let mut shell_ids = vec![solid.outer_shell];
@@ -2444,7 +2444,8 @@ pub(crate) fn project_solid_edges_visibility_mode(
             }
         }
     }
-    // Flush the accumulated rims: a whole, uniformly-visible (or -hidden) rim
+    // Flush the accumulated rims, in the order of their keys so that the same
+    // part draws the same sheet on every run: a whole, uniformly-visible (or -hidden) rim
     // draws as ONE true circle; a genuinely mixed rim falls back to its arcs.
     for g in circle_groups.into_values() {
         let circ = super::types::ProjectedCircle {
@@ -2536,6 +2537,46 @@ mod tests {
     }
 
     // ===== Fix 2 (exact-curves brief): circle_to_view_ellipse =====
+
+    /// Rims come out in the same order on every run: what the sheet keeps of
+    /// two rims too close to part is the first one it meets.
+    #[test]
+    fn rims_are_written_in_the_same_order_every_time() {
+        let mut m = BRepModel::new();
+        let mut plate = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(100.0, 60.0, 10.0)
+            .expect("plate"));
+        for i in 0..4 {
+            let r = 2.0 + 0.5 * i as f64;
+            let at = Point3::new(-36.0 + 24.0 * i as f64, 0.0, -10.0);
+            let drill = sid(TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(at, Vector3::Z, r, 20.0)
+                .expect("drill"));
+            plate = boolean_operation(
+                &mut m,
+                plate,
+                drill,
+                BooleanOp::Difference,
+                BooleanOptions::default(),
+            )
+            .expect("drilled");
+        }
+        let rims = |p: ProjectionType| {
+            let e = project_solid_edges_visibility(&m, plate, p, 48).expect("project");
+            let c = e.circles.iter().chain(&e.hidden_circles);
+            let l = e.ellipses.iter().chain(&e.hidden_ellipses);
+            c.map(|c| [c.cx, c.cy, c.r])
+                .chain(l.map(|l| [l.cx, l.cy, l.rx]))
+                .collect::<Vec<_>>()
+        };
+        for view in [ProjectionType::Top, ProjectionType::Isometric] {
+            let first = rims(view);
+            assert!(first.len() >= 4, "{view:?}: {first:?}");
+            for _ in 0..12 {
+                assert_eq!(rims(view), first, "{view:?}");
+            }
+        }
+    }
 
     #[test]
     fn circle_to_view_ellipse_facing_camera_is_a_circle() {

@@ -15,38 +15,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::hole_table::HoleSite;
+use super::lettering::Lettering;
+pub use super::lettering::{CAP_HEIGHT_OF_EM, GLYPH_ADVANCE_EM};
 use super::svg::{format_scale, frame_margins, title_block_size};
+use super::thread_marks::ThreadShape;
 use super::types::{Drawing, ProjectedView};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
-
-/// Constant CSS font size of the `.label` class (px == mm in viewBox units).
-/// Labels are placed in sheet space at this fixed size — never inside a
-/// view's `scale(sx, -sx)` group, so the font is invariant to view scale.
-pub const VIEW_LABEL_FONT_MM: f64 = 3.6;
-
-/// Capital height of a sans-serif face as a fraction of its font size (em):
-/// about 0.70 (DejaVu Sans 0.73, Arial 0.716, Liberation Sans 0.73).
-pub const CAP_HEIGHT_OF_EM: f64 = 0.70;
-
-/// CSS font size of the `.dim-text` class (px == mm). Dimension text is
-/// emitted in sheet space so this is the actual em size on paper.
-///
-/// ISO 3098: capital height at least 2.5 mm. A font size is the em box, and
-/// a capital is about 0.70 of it, so 2.5 mm capitals need a 3.6 mm font. The
-/// first value, 3.1, printed 2.17 mm capitals: below the minimum on every
-/// sheet, and unreadable when an A2 is printed on A3.
-pub const DIM_TEXT_FONT_MM: f64 = 3.6;
-
-/// CSS font size of the `.notes-strip` class (px == mm).
-/// General notes (unit note, tolerance note, projection note) printed near
-/// the bottom-left of the frame. The same ISO 3098 minimum as dimensions
-/// (it was 2.4: 1.7 mm capitals).
-pub const NOTES_FONT_MM: f64 = 3.6;
-
-/// Baseline-to-baseline pitch of the notes strip, mm: 1.4 times the font
-/// size, the ISO 3098 line spacing, rounded up.
-pub const NOTES_LINE_PITCH_MM: f64 = 5.0;
 
 /// Baseline of the lowest notes line above the frame bottom, mm.
 pub const NOTES_BOTTOM_BASELINE_MM: f64 = 3.0;
@@ -54,26 +29,10 @@ pub const NOTES_BOTTOM_BASELINE_MM: f64 = 3.0;
 /// Height of the band `lines` notes lines occupy above the frame bottom, mm:
 /// the lowest baseline, the pitches between them, the top line's font and
 /// 1.4 mm of air. Anything placed in the bottom-left corner sits above it.
-pub(crate) fn notes_band(lines: usize) -> f64 {
+pub(crate) fn notes_band(lines: usize, letters: Lettering) -> f64 {
     let pitches = lines.saturating_sub(1) as f64;
-    NOTES_BOTTOM_BASELINE_MM + pitches * NOTES_LINE_PITCH_MM + NOTES_FONT_MM + 1.4
+    NOTES_BOTTOM_BASELINE_MM + pitches * letters.notes_pitch + letters.text + 1.4
 }
-
-/// CSS font size for hole-table header/data cells (px == mm), for the
-/// hole-tag callouts in the axial view and for the datum-origin label:
-/// 2.5 mm capitals, the ISO 3098 minimum (it was 2.6 px, 1.8 mm capitals).
-pub const TABLE_TEXT_FONT_MM: f64 = 3.6;
-
-/// CSS font size of the large drawing title text in the title block (px == mm).
-/// ISO 7200 §8.4 calls for the title to be the largest lettering on the block;
-/// 7 mm is the nominal height for A3/A2 sheets.
-pub const TITLE_FONT_MM: f64 = 7.0;
-
-/// Mean glyph advance as a fraction of font size (conservative / wide).
-/// Digits and uppercase in common sans faces advance ≈ 0.56–0.62 em.
-/// Using 0.62 means bboxes are over-estimated (collisions over-detected,
-/// never under-detected).
-pub const GLYPH_ADVANCE_EM: f64 = 0.62;
 
 /// Gap between a view's geometry rect edge and its label baseline (mm).
 pub(crate) const LABEL_GAP: f64 = 2.0;
@@ -125,21 +84,18 @@ impl Rect2 {
 /// The sheet box of a placed dimension's text as it is drawn: the one box its
 /// `DimensionText` layout item carries, and the one the quality check reads.
 pub(crate) fn placed_text_box(pd: &PlacedDimension) -> Rect2 {
-    let font = DIM_TEXT_FONT_MM;
+    let letters = pd.lettering;
+    let font = letters.text;
     // A stacked tolerance is drawn narrower than its one-line label and
     // taller: its upper line rises above the value, its lower line hangs
     // below the baseline. Two stacked limits of size are two full-height
     // lines.
     let (text_w, rise, drop) = match &pd.stack {
-        Some(stack) if stack.full_size => (
-            stack.width_mm(),
-            super::dimension_edit::LIMIT_LINE_PITCH_MM,
-            0.0,
-        ),
+        Some(stack) if stack.full_size => (stack.width_mm(letters), letters.limits_pitch, 0.0),
         Some(stack) => (
-            stack.width_mm(),
-            super::dimension_edit::TOL_UPPER_RISE_MM,
-            super::dimension_edit::TOL_LOWER_DROP_MM,
+            stack.width_mm(letters),
+            letters.upper_rise,
+            letters.lower_drop,
         ),
         None => (
             pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * font,
@@ -344,10 +300,6 @@ pub struct SheetItem {
 
 // ── Dimension placement ────────────────────────────────────────────────────────
 
-/// Constants for dimension stacking (ISO 129 drafting practice).
-/// Moved here from `svg.rs::render_dimensions` so placement lives once.
-pub(crate) const STANDOFF: f64 = 11.0; // first dim line, clear of the silhouette
-pub(crate) const STACK: f64 = 8.0; // gap between successive parallel dim lines
 pub(crate) const GAP: f64 = 1.5; // extension-line gap from the part
 pub(crate) const EXT: f64 = 1.5; // extension-line overshoot past the dim line
 pub(crate) const AR_L: f64 = 2.6; // arrowhead length
@@ -464,6 +416,11 @@ pub struct PlacedDimension {
     /// `#[serde(default)]` keeps stored layouts parsing.
     #[serde(default)]
     pub inspection: bool,
+    /// The lettering its number is drawn in: its sheet's
+    /// ([`Lettering::for_sheet`]). Not part of the stored or sent layout: a
+    /// layout is computed from its sheet, which says it.
+    #[serde(skip)]
+    pub lettering: Lettering,
 }
 
 /// Is this an ALIGNED dimension (ISO 129-1): a straight dimension whose line
@@ -603,15 +560,17 @@ pub(crate) fn gdt_leader_origin(frame: &Rect2, to: [f64; 2]) -> [f64; 2] {
 
 /// Height of a datum feature symbol's filled triangle below its letter box
 /// (mm): the apex is where the symbol touches what it stands on. The SVG
-/// inks it at exactly this height.
-pub(crate) const GDT_DATUM_TRI_H: f64 = GDT_BOX_HALF * 0.85;
+/// inks it at exactly this height. `box_half` is half the letter box's side.
+pub(crate) fn datum_triangle_height(box_half: f64) -> f64 {
+    box_half * 0.85
+}
 
 /// Where a datum feature symbol touches what it stands on: the apex of its
 /// triangle, below the centre of its letter box.
 pub(crate) fn datum_tip(symbol_box: &Rect2) -> [f64; 2] {
     [
         0.5 * (symbol_box.x0 + symbol_box.x1),
-        symbol_box.y1 + GDT_DATUM_TRI_H,
+        symbol_box.y1 + datum_triangle_height(0.5 * symbol_box.height()),
     ]
 }
 
@@ -630,14 +589,15 @@ pub(crate) fn datum_host(drawing: &Drawing, datum: usize) -> Option<usize> {
 
 /// The letter box of a datum symbol standing on a frame at `frame`: above
 /// its left end, the triangle's apex on the frame's top edge.
-pub(crate) fn hosted_datum_box(frame: &Rect2) -> Rect2 {
-    let cx = frame.x0 + GDT_BOX_HALF;
-    let cy = frame.y0 - GDT_DATUM_TRI_H - GDT_BOX_HALF;
+pub(crate) fn hosted_datum_box(frame: &Rect2, letters: Lettering) -> Rect2 {
+    let half = letters.gdt_box_half;
+    let cx = frame.x0 + half;
+    let cy = frame.y0 - datum_triangle_height(half) - half;
     Rect2 {
-        x0: cx - GDT_BOX_HALF,
-        y0: cy - GDT_BOX_HALF,
-        x1: cx + GDT_BOX_HALF,
-        y1: cy + GDT_BOX_HALF,
+        x0: cx - half,
+        y0: cy - half,
+        x1: cx + half,
+        y1: cy + half,
     }
 }
 
@@ -693,6 +653,18 @@ pub(crate) fn view_ink(drawing: &Drawing, layout: &SheetLayout) -> ViewInk {
                 } else {
                     ink.segments
                         .push((vi, [at([s[0], s[1]]), at([s[2], s[3]])]));
+                }
+            }
+        }
+        for line in v.thread_lines() {
+            match line.shape {
+                ThreadShape::Path(points) => {
+                    for w in points.windows(2) {
+                        ink.segments.push((vi, [at(w[0]), at(w[1])]));
+                    }
+                }
+                ThreadShape::Arc { centre, radius, .. } => {
+                    ink.outlines.push((at(centre), radius * v.scale, vi));
                 }
             }
         }
@@ -1241,7 +1213,7 @@ pub(crate) fn check_moved_views(
     let title_block = title_block_rect(&drawing.sheet());
     let footprint = |i: usize| -> Option<Rect2> {
         let v = drawing.views.get(i)?;
-        view_geometry_rect(v, sheet_h).map(|g| view_footprint(v, g))
+        view_geometry_rect(v, sheet_h).map(|g| view_footprint(v, g, drawing.lettering()))
     };
     for &i in moved {
         let Some(fp) = footprint(i) else { continue };
@@ -1346,11 +1318,12 @@ pub fn view_geometry_rect(view: &ProjectedView, sheet_h: f64) -> Option<Rect2> {
 /// `ViewGeometry` item AND the title block, with `LABEL_TOL` tolerance.
 pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetItem> {
     let h = drawing.sheet().height();
+    let letters = drawing.lettering();
     let mut result: Vec<SheetItem> = Vec::new();
 
     for (idx, view) in drawing.views.iter().enumerate() {
         let label_text = format!("{} ({})", view.name, format_scale(view.scale));
-        let font = VIEW_LABEL_FONT_MM;
+        let font = letters.text;
 
         let gr = view_geometry_rect(view, h);
 
@@ -1465,10 +1438,10 @@ pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetIt
 ///
 /// - `ViewGeometry` items: exact sheet bbox of each view's polylines.
 /// - `ViewLabel` items: sheet-space placement via `place_view_labels` —
-///   constant `VIEW_LABEL_FONT_MM` font, anchored to the view's OWN geometry
+///   constant `Lettering::text` font, anchored to the view's OWN geometry
 ///   rect, collision-resolved. The renderer inks these same items, so a
 ///   collision the renderer draws is structurally visible to the verifier.
-/// - `DimensionText` items: the Lin-sort stacking logic (STANDOFF/STACK/TGAP)
+/// - `DimensionText` items: the Lin-sort stacking logic (Lettering::standoff/Lettering::lane_pitch/TGAP)
 ///   lives here, in `place_dimensions` — not in `svg.rs`. Each label's anchor
 ///   is computed once here; both the renderer and the verifier consume it.
 /// - `TitleBlock` item from `svg::{frame_margins, title_block_size}`.
@@ -1607,6 +1580,7 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
         let pds = place_dimensions_among(
             view,
             h,
+            drawing.lettering(),
             idx,
             &tabled_face_ids,
             Some(frame),
@@ -1659,7 +1633,7 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
     // renderer reads these items instead of re-computing positions.
     // frame top-left in sheet coords: (ml, mt).
     if let Some(target) = super::svg::zone_target_width(&drawing.sheet_size) {
-        let zone_items = place_zone_refs(ml, mt, frame_w, frame_h, target);
+        let zone_items = place_zone_refs(ml, mt, frame_w, frame_h, target, drawing.lettering());
         items.extend(zone_items);
     }
 
@@ -1769,10 +1743,6 @@ pub(crate) fn tabled_face_ids(drawing: &Drawing) -> std::collections::HashSet<u3
 
 // ── Zone-ref placement ────────────────────────────────────────────────────────
 
-/// Pitch constant used when computing zone cells: keeps layout and renderer in
-/// sync without a separate file-level const in svg.rs.
-pub(crate) const ZONE_FONT_MM: f64 = 3.6;
-
 /// Place zone-grid reference marks in the frame margin.
 ///
 /// Letters (A, B, C…, skipping I and O) run along the vertical edges;
@@ -1782,14 +1752,21 @@ pub(crate) const ZONE_FONT_MM: f64 = 3.6;
 ///
 /// The bboxes are placed OUTSIDE the inner frame (in the margin strip)
 /// so they never collide with view geometry or dimension text.
-pub(crate) fn place_zone_refs(fx: f64, fy: f64, fw: f64, fh: f64, target: f64) -> Vec<SheetItem> {
+pub(crate) fn place_zone_refs(
+    fx: f64,
+    fy: f64,
+    fw: f64,
+    fh: f64,
+    target: f64,
+    letters: Lettering,
+) -> Vec<SheetItem> {
     let nx = (fw / target).round().max(2.0) as usize;
     let ny = (fh / target).round().max(2.0) as usize;
     let dx = fw / nx as f64;
     let dy = fh / ny as f64;
 
     let mut items: Vec<SheetItem> = Vec::new();
-    let font = ZONE_FONT_MM;
+    let font = letters.text;
 
     // Horizontal zone numbers — top and bottom margins.
     for i in 0..nx {
@@ -1876,20 +1853,21 @@ pub(crate) fn place_note_items(
     frame_bottom: f64,
 ) -> Vec<SheetItem> {
     let (ml, mr, _mt, _mb) = frame_margins(&drawing.sheet_size);
+    let letters = drawing.lettering();
     let x = ml + NOTES_INSET_MM;
     let frame_w = drawing.sheet().width() - ml - mr;
-    // Reading upward from the frame bottom, NOTES_LINE_PITCH_MM apart.
+    // Reading upward from the frame bottom, Lettering::notes_pitch apart.
     let lines = notes_lines(&drawing.sheet_size, frame_w, &note_texts(drawing));
     let last = lines.len().saturating_sub(1);
     lines
         .into_iter()
         .enumerate()
         .map(|(i, text)| {
-            let up = (last - i) as f64 * NOTES_LINE_PITCH_MM;
+            let up = (last - i) as f64 * letters.notes_pitch;
             let baseline = frame_bottom - NOTES_BOTTOM_BASELINE_MM - up;
             SheetItem {
                 kind: SheetItemKind::NoteText,
-                bbox: text_bbox(&text, NOTES_FONT_MM, x, baseline),
+                bbox: text_bbox(&text, letters.text, x, baseline),
                 owner_view: None,
                 text: Some(text),
             }
@@ -1916,13 +1894,8 @@ pub(crate) fn place_projection_symbol(drawing: &Drawing) -> SheetItem {
 
 // ── Hole table placement ───────────────────────────────────────────────────────
 
-/// Font size for hole-tag callouts in the axial view (mm).
-/// Matches TABLE_TEXT_FONT_MM — both are the 2.6 mm table-text tier.
-pub(crate) const HOLE_TAG_FONT_MM: f64 = TABLE_TEXT_FONT_MM;
 /// Cell padding (mm) around text inside table cells.
 const TABLE_CELL_PAD: f64 = 1.0;
-/// Row height (mm) for the table.
-const TABLE_ROW_H: f64 = 6.5;
 /// Gap between the table right edge and the frame / title-block left edge.
 pub(crate) const TABLE_MARGIN: f64 = 3.0;
 
@@ -1989,13 +1962,13 @@ pub(crate) fn sans_text_width_mm(text: &str, font_mm: f64) -> f64 {
 
 /// The hole table's column widths: the widest of each column's header and
 /// cells, never under 6 mm. Columns: TAG · X · Y · Ø · DEPTH.
-fn hole_table_columns(sites: &[HoleSite]) -> Vec<f64> {
+fn hole_table_columns(sites: &[HoleSite], letters: Lettering) -> Vec<f64> {
     const HEADERS: [&str; 5] = ["TAG", "X", "Y", "\u{00D8}", "DEPTH"];
     // A cell holds its text as the sans face draws it: capitals are wider
     // than the mean advance (the DEPTH header ran out of its cell).
     let width = |t: &str| {
-        (t.chars().count() as f64 * GLYPH_ADVANCE_EM * TABLE_TEXT_FONT_MM)
-            .max(sans_text_width_mm(t, TABLE_TEXT_FONT_MM))
+        (t.chars().count() as f64 * GLYPH_ADVANCE_EM * letters.text)
+            .max(sans_text_width_mm(t, letters.text))
     };
     (0..5)
         .map(|col| {
@@ -2029,8 +2002,8 @@ struct ProfileTableText {
 
 impl ProfileTableText {
     /// Title + summary + header + one row per station.
-    fn height(&self) -> f64 {
-        (3 + self.rows.len()) as f64 * TABLE_ROW_H
+    fn height(&self, letters: Lettering) -> f64 {
+        (3 + self.rows.len()) as f64 * letters.table_row
     }
 
     fn width(&self) -> f64 {
@@ -2042,7 +2015,10 @@ impl ProfileTableText {
 /// trailing-edge thickness), then `% CHORD | X | UPPER | LOWER`, one row per
 /// station; the last column widened when the title or summary line is wider
 /// than the columns.
-fn profile_table_text(table: &super::profile_table::ProfileTable) -> ProfileTableText {
+fn profile_table_text(
+    table: &super::profile_table::ProfileTable,
+    letters: Lettering,
+) -> ProfileTableText {
     let headers = ["% CHORD", "X", "UPPER", "LOWER"];
     let rows: Vec<[String; 4]> = table
         .stations
@@ -2064,7 +2040,7 @@ fn profile_table_text(table: &super::profile_table::ProfileTable) -> ProfileTabl
         table.max_thickness_at_percent,
         ordinate_label(table.te_thickness_mm)
     );
-    let width_of = |t: &str| t.chars().count() as f64 * GLYPH_ADVANCE_EM * TABLE_TEXT_FONT_MM;
+    let width_of = |t: &str| letters.width(t);
     let mut col_widths: Vec<f64> = (0..4)
         .map(|c| {
             rows.iter()
@@ -2092,27 +2068,31 @@ fn profile_table_text(table: &super::profile_table::ProfileTable) -> ProfileTabl
 
 /// The tables `drawing` prints, in the order [`compute_layout`] places them
 /// (the hole table, then the ordinate table), with the index of the view each
-/// one's "under the view" slot hangs from.
-pub(crate) fn table_papers(drawing: &Drawing) -> Vec<(TablePaper, Option<usize>)> {
+/// one's "under the view" slot hangs from, in `letters` (the sheet's own, or
+/// that of a sheet the search is considering).
+pub(crate) fn table_papers(
+    drawing: &Drawing,
+    letters: Lettering,
+) -> Vec<(TablePaper, Option<usize>)> {
     let mut out = Vec::new();
     let rows = hole_table_rows(drawing);
     if !rows.is_empty() {
         out.push((
             TablePaper {
                 kind: TableKind::Hole,
-                w: hole_table_columns(&rows).iter().sum(),
-                h: (1 + rows.len()) as f64 * TABLE_ROW_H,
+                w: hole_table_columns(&rows, letters).iter().sum(),
+                h: (1 + rows.len()) as f64 * letters.table_row,
             },
             drawing.axial_view_idx,
         ));
     }
     if let Some(table) = &drawing.profile_table {
-        let text = profile_table_text(table);
+        let text = profile_table_text(table, letters);
         out.push((
             TablePaper {
                 kind: TableKind::Profile,
                 w: text.width(),
-                h: text.height(),
+                h: text.height(letters),
             },
             table.owner_view,
         ));
@@ -2142,6 +2122,7 @@ pub(crate) fn notes_lines(
     notes: &[String],
 ) -> Vec<String> {
     let room = frame_w - title_block_size(size).0 - NOTES_INSET_MM - 1.0;
+    let letters = Lettering::for_sheet(size);
     let mut lines: Vec<String> = Vec::new();
     for note in notes {
         let mut line = String::new();
@@ -2151,7 +2132,7 @@ pub(crate) fn notes_lines(
             } else {
                 format!("{line} {word}")
             };
-            if !line.is_empty() && note_width(&longer) > room {
+            if !line.is_empty() && letters.width(&longer) > room {
                 lines.push(std::mem::replace(&mut line, word.to_string()));
             } else {
                 line = longer;
@@ -2162,10 +2143,6 @@ pub(crate) fn notes_lines(
         }
     }
     lines
-}
-
-fn note_width(line: &str) -> f64 {
-    line.chars().count() as f64 * GLYPH_ADVANCE_EM * NOTES_FONT_MM
 }
 
 /// Where a table goes on `sheet`: the first of its kind's named slots, then
@@ -2207,13 +2184,14 @@ pub(crate) fn table_spot(
         y1: frame.y1,
     };
     let lines = notes_lines(&sheet.size, frame_w, notes);
-    let band = notes_band(lines.len());
+    let letters = sheet.lettering();
+    let band = notes_band(lines.len(), letters);
     let notes = Rect2 {
         x0: ml,
         y0: frame.y1 - band,
         x1: match paper.kind {
             TableKind::Hole => {
-                ml + NOTES_INSET_MM + lines.iter().map(|l| note_width(l)).fold(0.0, f64::max)
+                ml + NOTES_INSET_MM + lines.iter().map(|l| letters.width(l)).fold(0.0, f64::max)
             }
             TableKind::Profile => ml + frame_w * 0.5,
         },
@@ -2373,17 +2351,18 @@ fn place_profile_table(
     existing: &[SheetItem],
     dimensions: &[PlacedDimension],
 ) -> Vec<SheetItem> {
+    let letters = drawing.lettering();
     let ProfileTableText {
         headers,
         rows,
         title,
         summary,
         col_widths,
-    } = profile_table_text(table);
+    } = profile_table_text(table, letters);
     let paper = TablePaper {
         kind: TableKind::Profile,
         w: col_widths.iter().sum(),
-        h: (3 + rows.len()) as f64 * TABLE_ROW_H,
+        h: (3 + rows.len()) as f64 * letters.table_row,
     };
     // Clear of every view, label, dimension and table already on the sheet,
     // and of every dimension's lines.
@@ -2434,14 +2413,14 @@ fn place_profile_table(
     };
     let text = |s: &str, x: f64, y: f64| SheetItem {
         kind: SheetItemKind::HoleTableText,
-        bbox: text_bbox(s, TABLE_TEXT_FONT_MM, x, y),
+        bbox: text_bbox(s, letters.text, x, y),
         owner_view: None,
         text: Some(s.to_string()),
     };
     // Outer border, then the rule under the summary and under the header.
     out.push(border(chosen.x0, chosen.y0, chosen.x1, chosen.y1));
-    let header_top = chosen.y0 + 2.0 * TABLE_ROW_H;
-    let header_bottom = header_top + TABLE_ROW_H;
+    let header_top = chosen.y0 + 2.0 * letters.table_row;
+    let header_bottom = header_top + letters.table_row;
     out.push(border(
         chosen.x0,
         header_top - 0.1,
@@ -2462,11 +2441,15 @@ fn place_profile_table(
     }
     // Title and summary lines.
     let pad = TABLE_CELL_PAD;
-    out.push(text(&title, chosen.x0 + pad, chosen.y0 + TABLE_ROW_H - pad));
+    out.push(text(
+        &title,
+        chosen.x0 + pad,
+        chosen.y0 + letters.table_row - pad,
+    ));
     out.push(text(
         &summary,
         chosen.x0 + pad,
-        chosen.y0 + 2.0 * TABLE_ROW_H - pad,
+        chosen.y0 + 2.0 * letters.table_row - pad,
     ));
     // Header and rows.
     let mut x = chosen.x0;
@@ -2475,7 +2458,7 @@ fn place_profile_table(
         x += col_widths[c];
     }
     for (r, row) in rows.iter().enumerate() {
-        let y = header_bottom + (r + 1) as f64 * TABLE_ROW_H - pad;
+        let y = header_bottom + (r + 1) as f64 * letters.table_row - pad;
         let mut x = chosen.x0;
         for (c, cell) in row.iter().enumerate() {
             out.push(text(cell, x + pad, y));
@@ -2493,12 +2476,13 @@ fn place_hole_table(
     dimensions: &[PlacedDimension],
 ) -> (Vec<PlacedHoleTag>, Vec<SheetItem>) {
     let headers = ["TAG", "X", "Y", "\u{00D8}", "DEPTH"];
-    let col_widths = hole_table_columns(sites);
+    let letters = drawing.lettering();
+    let col_widths = hole_table_columns(sites, letters);
     let paper = TablePaper {
         kind: TableKind::Hole,
         w: col_widths.iter().sum(),
         // One header row + one row per site.
-        h: (1 + sites.len()) as f64 * TABLE_ROW_H,
+        h: (1 + sites.len()) as f64 * letters.table_row,
     };
     // Clear of every view, label, dimension text and hole tag (1 mm of air:
     // strictly tighter than the verifier's 0.2 mm collision threshold, so a
@@ -2581,7 +2565,7 @@ fn place_hole_table(
     }
 
     // ── Header row separator (horizontal line after header) ─────────────────
-    let header_bottom = table_y0 + TABLE_ROW_H;
+    let header_bottom = table_y0 + letters.table_row;
     new_items.push(SheetItem {
         kind: SheetItemKind::HoleTableBorder,
         bbox: Rect2 {
@@ -2601,10 +2585,10 @@ fn place_hole_table(
             let cell_x0 = x;
             let cell_w = col_widths[ci];
             let text_x = cell_x0 + TABLE_CELL_PAD;
-            let text_y = table_y0 + TABLE_ROW_H - TABLE_CELL_PAD;
+            let text_y = table_y0 + letters.table_row - TABLE_CELL_PAD;
             new_items.push(SheetItem {
                 kind: SheetItemKind::HoleTableText,
-                bbox: text_bbox(header, TABLE_TEXT_FONT_MM, text_x, text_y),
+                bbox: text_bbox(header, letters.text, text_x, text_y),
                 owner_view: None,
                 text: Some(header.to_string()),
             });
@@ -2614,7 +2598,7 @@ fn place_hole_table(
 
     // ── Data rows ────────────────────────────────────────────────────────────
     for (row, site) in sites.iter().enumerate() {
-        let row_y0 = header_bottom + row as f64 * TABLE_ROW_H;
+        let row_y0 = header_bottom + row as f64 * letters.table_row;
         let cells: [&str; 5] = [
             site.tag.as_str(),
             site.x_label.as_str(),
@@ -2625,10 +2609,10 @@ fn place_hole_table(
         let mut x = table_x0;
         for (ci, &cell_text) in cells.iter().enumerate() {
             let text_x = x + TABLE_CELL_PAD;
-            let text_y = row_y0 + TABLE_ROW_H - TABLE_CELL_PAD;
+            let text_y = row_y0 + letters.table_row - TABLE_CELL_PAD;
             new_items.push(SheetItem {
                 kind: SheetItemKind::HoleTableText,
-                bbox: text_bbox(cell_text, TABLE_TEXT_FONT_MM, text_x, text_y),
+                bbox: text_bbox(cell_text, letters.text, text_x, text_y),
                 owner_view: None,
                 text: Some(cell_text.to_string()),
             });
@@ -2636,7 +2620,7 @@ fn place_hole_table(
         }
         // Row separator (except after the last row — the outer border closes it).
         if row + 1 < sites.len() {
-            let row_bottom = row_y0 + TABLE_ROW_H;
+            let row_bottom = row_y0 + letters.table_row;
             new_items.push(SheetItem {
                 kind: SheetItemKind::HoleTableBorder,
                 bbox: Rect2 {
@@ -2684,6 +2668,7 @@ fn place_hole_table(
         axial_idx,
         sites,
         sheet_h,
+        letters,
         frame,
         obstacles,
         &callout_lines,
@@ -2697,11 +2682,14 @@ fn place_hole_table(
 }
 
 /// Paper between a hole's edge and a tag drawn on a leader, and between one
-/// ring of candidate places and the next, mm.
+/// ring of candidate places and the next, mm in the small lettering
+/// ([`Lettering::run`]).
 const HOLE_TAG_LEADER_STEP_MM: f64 = 3.0;
 
 /// Rings of leader places tried round a hole before the tag is left on it.
-const HOLE_TAG_LEADER_RINGS: usize = 5;
+/// (Five left "A1, C1, D1" of a benchmark bracket on its hole with six
+/// dimension lines through it: every place within 15 mm was crossed.)
+const HOLE_TAG_LEADER_RINGS: usize = 10;
 
 /// Bores whose axial-view centres agree to this (view mm) are on one axis
 /// and share one tag.
@@ -2742,14 +2730,48 @@ fn hole_tag_centre(axial_view: &ProjectedView, centre: [f64; 2], sheet_h: f64) -
 }
 
 /// Half the width and height of a hole tag's text box.
-fn hole_tag_half_extent(tag: &str) -> [f64; 2] {
-    [
-        tag.chars().count() as f64 * GLYPH_ADVANCE_EM * HOLE_TAG_FONT_MM * 0.5,
-        HOLE_TAG_FONT_MM * 0.5,
-    ]
+fn hole_tag_half_extent(tag: &str, letters: Lettering) -> [f64; 2] {
+    [letters.width(tag) * 0.5, letters.text * 0.5]
 }
 
-/// Each tag's first place -- on its hole, centred -- reserved before the
+/// A tag's first place: on its hole, centred, or as near centred as keeps it
+/// inside the view's outline. A tag for several bores on one axis is wider
+/// than the paper beside a hole near the part's edge ("A1, B1" on a hole
+/// 6 mm from it); centred, it stood out past the outline on that side, and
+/// no extension line of a dimension there could pass it: sixteen locations
+/// of a benchmark block's FRONT found no lane on A2, A1 or A0. The hole is
+/// inside the outline, so the tag still covers its centre.
+fn hole_tag_on_hole(
+    view: &ProjectedView,
+    centre: [f64; 2],
+    tag: &str,
+    letters: Lettering,
+    sheet_h: f64,
+) -> Rect2 {
+    let [cx, cy] = hole_tag_centre(view, centre, sheet_h);
+    let [hw, hh] = hole_tag_half_extent(tag, letters);
+    // Left as it is where the outline is narrower than the tag, or the hole
+    // is not in it.
+    let inside = |c: f64, half: f64, lo: f64, hi: f64| {
+        if hi - lo >= 2.0 * half && (lo..=hi).contains(&c) {
+            c.clamp(lo + half, hi - half)
+        } else {
+            c
+        }
+    };
+    let (cx, cy) = match view_geometry_rect(view, sheet_h) {
+        Some(g) => (inside(cx, hw, g.x0, g.x1), inside(cy, hh, g.y0, g.y1)),
+        None => (cx, cy),
+    };
+    Rect2 {
+        x0: cx - hw,
+        y0: cy - hh,
+        x1: cx + hw,
+        y1: cy + hh,
+    }
+}
+
+/// Each tag's first place ([`hole_tag_on_hole`]) reserved before the
 /// dimensions are routed, so their leaders go round it: a tag is tied to its
 /// hole, a callout's leader can take another row. Placed after the leaders,
 /// the tags of part 115 found every place on and round their holes crossed by
@@ -2759,18 +2781,10 @@ fn hole_tag_reservations(drawing: &Drawing, sites: &[HoleSite], sheet_h: f64) ->
     let Some(view) = drawing.axial_view_idx.and_then(|i| drawing.views.get(i)) else {
         return Vec::new();
     };
+    let letters = drawing.lettering();
     hole_tag_groups(sites)
         .into_iter()
-        .map(|(centre, tag, _)| {
-            let [cx, cy] = hole_tag_centre(view, centre, sheet_h);
-            let [hw, hh] = hole_tag_half_extent(&tag);
-            Rect2 {
-                x0: cx - hw,
-                y0: cy - hh,
-                x1: cx + hw,
-                y1: cy + hh,
-            }
-        })
+        .map(|(centre, tag, _)| hole_tag_on_hole(view, centre, &tag, letters, sheet_h))
         .collect()
 }
 
@@ -2781,17 +2795,18 @@ fn hole_tag_reservations(drawing: &Drawing, sites: &[HoleSite], sheet_h: f64) ->
 /// On the hole first -- its centre, then four places 4 mm off it, read with
 /// the hole they sit on. When the paper there is taken (small holes close
 /// together, drawn reduced: holes 14 mm apart are 7 mm apart at 1:2), the tag
-/// moves out on a LEADER from the hole's edge: rings of places 3 mm apart,
+/// moves out on a LEADER from the hole's edge: rings of places 3 mm apart (in the small lettering),
 /// eight directions each, the first whose tag is clear and inside the frame
 /// and whose leader crosses no text. The tag fell back onto the hole
 /// regardless, over its neighbour's tag or the view's title, and the sheet
 /// reported the overlap; that is now only what is left when no place within
-/// five rings is free, and the overlap is still reported.
+/// ten rings is free, and the overlap is still reported.
 pub(crate) fn place_hole_tags(
     axial_view: &ProjectedView,
     axial_idx: usize,
     sites: &[HoleSite],
     sheet_h: f64,
+    letters: Lettering,
     frame: Rect2,
     mut obstacles: Vec<Rect2>,
     callout_lines: &[[[f64; 2]; 2]],
@@ -2802,16 +2817,7 @@ pub(crate) fn place_hole_tags(
     // out onto the place of 'A7, A8', which then found none).
     let hole_places: Vec<Rect2> = groups
         .iter()
-        .map(|(centre, tag, _)| {
-            let [cx, cy] = hole_tag_centre(axial_view, *centre, sheet_h);
-            let [hw, hh] = hole_tag_half_extent(tag);
-            Rect2 {
-                x0: cx - hw,
-                y0: cy - hh,
-                x1: cx + hw,
-                y1: cy + hh,
-            }
-        })
+        .map(|(centre, tag, _)| hole_tag_on_hole(axial_view, *centre, tag, letters, sheet_h))
         .collect();
     let mut out = Vec::new();
     // The leaders of the tags placed so far: a later tag must not sit on one
@@ -2820,7 +2826,7 @@ pub(crate) fn place_hole_tags(
     for (gi, (centre, tag, diameter_mm)) in groups.into_iter().enumerate() {
         let later_places = hole_places.get(gi + 1..).unwrap_or_default();
         let [sx, sy] = hole_tag_centre(axial_view, centre, sheet_h);
-        let [half_w, half_h] = hole_tag_half_extent(&tag);
+        let [half_w, half_h] = hole_tag_half_extent(&tag, letters);
         let rect_at = |cx: f64, cy: f64| Rect2 {
             x0: cx - half_w,
             y0: cy - half_h,
@@ -2840,14 +2846,18 @@ pub(crate) fn place_hole_tags(
                 // Nor on a later tag's place on its hole.
                 && !later_places.iter().any(|o| r.intersects(o, 0.2))
         };
-        // On the hole: its centre, then four places 4 mm off it.
-        const OFFSET: f64 = 4.0;
+        // On the hole: its place there, its centre, then four places 4 mm
+        // off it (in the small lettering).
+        let offset = letters.run(4.0);
+        let ring_step = letters.run(HOLE_TAG_LEADER_STEP_MM);
+        let first = hole_tag_on_hole(axial_view, centre, &tag, letters, sheet_h);
         let on_hole = [
+            [0.5 * (first.x0 + first.x1), 0.5 * (first.y0 + first.y1)],
             [sx, sy],
-            [sx, sy - OFFSET],
-            [sx + OFFSET, sy],
-            [sx, sy + OFFSET],
-            [sx - OFFSET, sy],
+            [sx, sy - offset],
+            [sx + offset, sy],
+            [sx, sy + offset],
+            [sx - offset, sy],
         ];
         let mut chosen: Option<([f64; 2], Option<[[f64; 2]; 2]>)> = on_hole
             .iter()
@@ -2856,38 +2866,63 @@ pub(crate) fn place_hole_tags(
         // Out on a leader from the hole's edge.
         if chosen.is_none() {
             let r_hole = 0.5 * diameter_mm * axial_view.scale;
-            'rings: for ring in 1..=HOLE_TAG_LEADER_RINGS {
-                let reach = r_hole + ring as f64 * HOLE_TAG_LEADER_STEP_MM;
-                for k in 0..8 {
-                    let a = k as f64 * std::f64::consts::FRAC_PI_4;
-                    let (ux, uy) = (a.cos(), a.sin());
+            // A tag centred here on a leader ending `reach` from the hole.
+            let on_leader = |[ux, uy]: [f64; 2], reach: f64, c: [f64; 2]| {
+                let r = rect_at(c[0], c[1]);
+                let leader = [
+                    [sx + ux * r_hole, sy + uy * r_hole],
+                    [sx + ux * reach, sy + uy * reach],
+                ];
+                let leader_clear = !obstacles.iter().chain(later_places).any(|o| {
+                    let inner = Rect2 {
+                        x0: o.x0 + 0.2,
+                        y0: o.y0 + 0.2,
+                        x1: o.x1 - 0.2,
+                        y1: o.y1 - 0.2,
+                    };
+                    inner.x1 > inner.x0
+                        && inner.y1 > inner.y0
+                        && segment_crosses_rect(&leader, &inner)
+                });
+                (free(&r, &obstacles, &tag_leaders) && leader_clear).then_some((c, Some(leader)))
+            };
+            let rings = || (1..=HOLE_TAG_LEADER_RINGS).map(|ring| r_hole + ring as f64 * ring_step);
+            let round = |n: u32| {
+                (0..n).map(move |k| {
+                    let a = f64::from(k) * std::f64::consts::TAU / f64::from(n);
+                    [a.cos(), a.sin()]
+                })
+            };
+            chosen = rings().find_map(|reach| {
+                round(8).find_map(|[ux, uy]| {
                     // The tag's centre sits beyond `reach` by its own
                     // half-extent along the direction, so the leader ends on
                     // the tag's edge.
-                    let along = (half_w * ux.abs()).max(half_h * uy.abs());
-                    let (cx, cy) = (sx + ux * (reach + along), sy + uy * (reach + along));
-                    let r = rect_at(cx, cy);
-                    let leader = [
-                        [sx + ux * r_hole, sy + uy * r_hole],
-                        [sx + ux * reach, sy + uy * reach],
-                    ];
-                    let leader_clear = !obstacles.iter().chain(later_places).any(|o| {
-                        let inner = Rect2 {
-                            x0: o.x0 + 0.2,
-                            y0: o.y0 + 0.2,
-                            x1: o.x1 - 0.2,
-                            y1: o.y1 - 0.2,
-                        };
-                        inner.x1 > inner.x0
-                            && inner.y1 > inner.y0
-                            && segment_crosses_rect(&leader, &inner)
-                    });
-                    if free(&r, &obstacles, &tag_leaders) && leader_clear {
-                        chosen = Some(([cx, cy], Some(leader)));
-                        break 'rings;
-                    }
-                }
-            }
+                    let out = reach + (half_w * ux.abs()).max(half_h * uy.abs());
+                    on_leader([ux, uy], reach, [sx + ux * out, sy + uy * out])
+                })
+            });
+            // Failing those eight ways, every 15 degrees, with the leader
+            // ending on the tag's side, or under or over its middle or an
+            // end: a tag naming three bores is 31 mm wide in 3.5 mm letters
+            // and steps over the paper it would fit.
+            chosen = chosen.or_else(|| {
+                rings().find_map(|reach| {
+                    round(24).find_map(|[ux, uy]| {
+                        let end = [sx + ux * reach, sy + uy * reach];
+                        let beside =
+                            (ux.abs() > 0.1).then(|| [end[0] + half_w.copysign(ux), end[1]]);
+                        let over = (uy.abs() > 0.1).then(|| {
+                            [0.0, -0.8, 0.8]
+                                .map(|t| [end[0] + t * half_w, end[1] + half_h.copysign(uy)])
+                        });
+                        beside
+                            .into_iter()
+                            .chain(over.into_iter().flatten())
+                            .find_map(|c| on_leader([ux, uy], reach, c))
+                    })
+                })
+            });
         }
         // No place is free: on the hole, and the sheet reports the overlap.
         if chosen.is_none() && super::dimensioning::draw_profile_enabled() {
@@ -2901,7 +2936,7 @@ pub(crate) fn place_hole_tags(
             let r_hole = 0.5 * diameter_mm * axial_view.scale;
             let mut places: Vec<[f64; 2]> = on_hole.to_vec();
             for ring in 1..=HOLE_TAG_LEADER_RINGS {
-                let reach = r_hole + ring as f64 * HOLE_TAG_LEADER_STEP_MM;
+                let reach = r_hole + ring as f64 * ring_step;
                 for k in 0..8 {
                     let a = k as f64 * std::f64::consts::FRAC_PI_4;
                     let (ux, uy) = (a.cos(), a.sin());
@@ -2952,7 +2987,7 @@ pub(crate) fn place_hole_tags(
 
 /// Does the segment pass through the open interior of `r`? Exact
 /// (Liang-Barsky clipping); a zero-length segment is one point. It sampled 65
-/// points along the segment, which steps over a 3.6 mm text box on a leader
+/// points along the segment, which steps over a 3.6 mm or 5 mm text box on a leader
 /// leg longer than about 230 mm.
 pub(crate) fn segment_crosses_rect(seg: &[[f64; 2]; 2], r: &Rect2) -> bool {
     if r.x1 <= r.x0 || r.y1 <= r.y0 {
@@ -3042,6 +3077,23 @@ pub(crate) fn place_datum_marker(drawing: &Drawing, sheet_h: f64) -> Option<Shee
     })
 }
 
+/// Where the "0,0" of a `DatumMarker` item is written (left end of its
+/// baseline), and the paper it takes: down and left of the corner, outside
+/// the part. The one place the renderers and the letters placed near it ask.
+pub(crate) fn datum_marker_label(item: &SheetItem, letters: Lettering) -> ([f64; 2], Rect2) {
+    let [left, down] = letters.datum_label;
+    let x = 0.5 * (item.bbox.x0 + item.bbox.x1) - left;
+    let y = 0.5 * (item.bbox.y0 + item.bbox.y1) + down;
+    let text = item.text.as_deref().unwrap_or_default();
+    let paper = Rect2 {
+        x0: x,
+        y0: y - letters.text,
+        x1: x + letters.width(text),
+        y1: y,
+    };
+    ([x, y], paper)
+}
+
 // ── Cutting-plane label placement (Task 9) ────────────────────────────────────
 
 /// Place the two "A" letters at the ends of the cutting-plane line in the axial
@@ -3050,8 +3102,8 @@ pub(crate) fn place_datum_marker(drawing: &Drawing, sheet_h: f64) -> Option<Shee
 /// Each label prefers the spot 4 mm beyond the line endpoint (clear of the
 /// thick end cap and arrowhead); when that bbox would land on existing ink
 /// (`existing` items) it falls through the deterministic candidate list
-/// documented at `place_end`.  The font is the same 3.6 mm as the view label
-/// font (`VIEW_LABEL_FONT_MM`) — ISO practice for section letters.
+/// documented at `place_end`.  The font is the sheet's text size, as the view label's
+/// font (`Lettering::text`) — ISO practice for section letters.
 ///
 /// Both items are collision-policed through the layout like all other text items.
 /// The letter of each DETAIL beside its circle on the parent view
@@ -3067,7 +3119,7 @@ pub(crate) fn place_detail_labels(
     existing: &[SheetItem],
     dimensions: &[PlacedDimension],
 ) -> Vec<SheetItem> {
-    let font = VIEW_LABEL_FONT_MM;
+    let font = drawing.lettering().text;
     let lines: Vec<[[f64; 2]; 2]> = dimensions.iter().flat_map(placed_line_segments).collect();
     let mut placed: Vec<SheetItem> = Vec::new();
     for d in &drawing.details {
@@ -3138,7 +3190,8 @@ pub(crate) fn place_cutting_plane_labels(
         return Vec::new();
     };
 
-    let font = VIEW_LABEL_FONT_MM;
+    let letters = drawing.lettering();
+    let font = letters.text;
     // Convert view-space endpoints to sheet space.
     let to_sheet = |p: [f64; 2]| -> [f64; 2] {
         [
@@ -3193,6 +3246,11 @@ pub(crate) fn place_cutting_plane_labels(
                 SheetItemKind::ViewGeometry | SheetItemKind::HoleTableBorder => {
                     r.intersects(&it.bbox, -0.5)
                 }
+                // Its item is the crosshair; the "0,0" stands beside it.
+                SheetItemKind::DatumMarker => {
+                    r.intersects(&it.bbox, -0.5)
+                        || r.intersects(&datum_marker_label(it, letters).1, -LETTER_TEXT_CLEAR_MM)
+                }
                 _ => false,
             })
     };
@@ -3200,7 +3258,8 @@ pub(crate) fn place_cutting_plane_labels(
     // the line (4 / 8 / 12 / 16 mm beyond the tip — far enough to clear a
     // full dimension-text lane, which is ~10 mm wide), then perpendicular
     // nudges (±4 mm at 4 mm out, ±4 mm at 12 mm out). First non-colliding
-    // candidate wins; if all collide the legacy 4 mm anchor is used and the
+    // candidate wins, then the nearest sideways place in half millimetres; if
+    // all collide the legacy 4 mm anchor is used and the
     // verifier reports the overlap.
     let place_end = |tip: [f64; 2], out_dx: f64, out_dy: f64| -> SheetItem {
         let at = |out: f64, perp: f64| -> [f64; 2] {
@@ -3209,25 +3268,35 @@ pub(crate) fn place_cutting_plane_labels(
                 tip[1] + out * out_dy + perp * pdy,
             ]
         };
+        // The steps are the small lettering's: a taller lane needs longer ones.
         let candidates = [
-            at(4.0, 0.0),
-            at(8.0, 0.0),
-            at(12.0, 0.0),
-            at(16.0, 0.0),
-            at(4.0, 4.0),
-            at(4.0, -4.0),
-            at(12.0, 4.0),
-            at(12.0, -4.0),
+            [4.0, 0.0],
+            [8.0, 0.0],
+            [12.0, 0.0],
+            [16.0, 0.0],
+            [4.0, 4.0],
+            [4.0, -4.0],
+            [12.0, 4.0],
+            [12.0, -4.0],
             // Wider side-steps: a round part stacks several centred
             // diameter labels right where the line ends (Ø bore, PCD, OD),
             // and a ±4 mm nudge stays inside an 11 mm label.
-            at(4.0, 8.0),
-            at(4.0, -8.0),
-            at(4.0, 12.0),
-            at(4.0, -12.0),
-        ];
+            [4.0, 8.0],
+            [4.0, -8.0],
+            [4.0, 12.0],
+            [4.0, -12.0],
+        ]
+        .map(|[out, perp]: [f64; 2]| at(letters.run(out), letters.run(perp)));
+        // Failing those, sideways in half millimetres: a ladder of locations
+        // beside the line's end leaves gaps between its extension lines
+        // that the steps above can all miss.
+        let sideways = (0..=24)
+            .map(|i| 4.0 + 0.5 * f64::from(i))
+            .flat_map(|perp| [perp, -perp])
+            .map(|perp| at(letters.run(4.0), letters.run(perp)));
         let chosen = candidates
             .into_iter()
+            .chain(sideways)
             .find(|c| !collides(&bbox_at(c[0], c[1])))
             .unwrap_or(candidates[0]);
         SheetItem {
@@ -3248,28 +3317,15 @@ pub(crate) fn place_cutting_plane_labels(
 
 // ── GD&T annotation placement (Task 6) ────────────────────────────────────────
 
-/// Font size for GD&T annotation text (datum box label and FCF cells), mm.
-/// Matches `TABLE_TEXT_FONT_MM` (2.6 mm) — the same tier as hole-table text.
-pub(crate) const GDT_FONT_MM: f64 = 3.6;
-
-/// Half-size of the datum-symbol box (the boxed letter), mm.
-/// The box is `2 × GDT_BOX_HALF` square. Chosen to comfortably frame a
-/// single capital letter at 2.6 mm font with 1 mm padding on each side.
-pub(crate) const GDT_BOX_HALF: f64 = 2.8;
-
-/// Height of a GD&T FCF block row, mm.  Must accommodate GDT_FONT_MM with
-/// 1 mm padding above and below: `GDT_FONT_MM + 2 × 1.0 = 5.6`.
-pub(crate) const GDT_BLOCK_H: f64 = 5.6;
-
 /// Internal horizontal padding inside each FCF cell, mm.
-const GDT_CELL_PAD: f64 = 1.0;
+pub(crate) const GDT_CELL_PAD_MM: f64 = 1.0;
 
 /// A feature control frame's size on the paper `(width, height)`, mm: one
 /// cell per token, one row.
-pub(crate) fn fcf_frame_size(fcf: &super::types::PlacedFcfBlock) -> (f64, f64) {
-    let w = fcf.full_text().chars().count() as f64 * GLYPH_ADVANCE_EM * GDT_FONT_MM
-        + 2.0 * GDT_CELL_PAD * (1 + fcf.datum_labels.len().max(1)) as f64;
-    (w, GDT_BLOCK_H)
+pub(crate) fn fcf_frame_size(fcf: &super::types::PlacedFcfBlock, letters: Lettering) -> (f64, f64) {
+    let w = letters.width(&fcf.full_text())
+        + 2.0 * GDT_CELL_PAD_MM * (1 + fcf.datum_labels.len().max(1)) as f64;
+    (w, letters.gdt_frame)
 }
 
 /// Place GD&T datum symbols and FCF blocks from `drawing.datum_symbols` and
@@ -3299,6 +3355,7 @@ pub(crate) fn fcf_frame_size(fcf: &super::types::PlacedFcfBlock) -> (f64, f64) {
 /// from the lists).  A fresh `Drawing::new()` with empty lists produces no
 /// GDT items — this is correct and by design.
 pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -> Vec<SheetItem> {
+    let letters = drawing.lettering();
     let mut result: Vec<SheetItem> = Vec::new();
 
     // Collision check against existing items + newly-placed GDT items.
@@ -3339,9 +3396,9 @@ pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -
         }
         // The stored anchor is the sheet-space centre of the boxed letter.
         // Candidate positions: stored anchor (primary), then four cardinal
-        // offsets of `GDT_BOX_HALF * 3` mm for collision fallback.
+        // offsets of `Lettering::gdt_box_half * 3` mm for collision fallback.
         let [ax, ay] = sym.anchor;
-        let half = GDT_BOX_HALF;
+        let half = letters.gdt_box_half;
         let step = half * 3.0;
         let bbox_at = |cx: f64, cy: f64| -> Rect2 {
             Rect2 {
@@ -3405,7 +3462,7 @@ pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -
     // ── FCF blocks ───────────────────────────────────────────────────────
     for (fi, fcf) in drawing.fcf_blocks.iter().enumerate() {
         let full = fcf.full_text();
-        let (text_w, block_h) = fcf_frame_size(fcf);
+        let (text_w, block_h) = fcf_frame_size(fcf, letters);
         // A frame that carries a datum symbol needs room for it on top.
         let carries_datum = hosts.contains(&Some(fi));
 
@@ -3425,7 +3482,7 @@ pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -
         let bbox_at = |x0: f64, y0: f64| -> Rect2 {
             let f = frame_at(x0, y0);
             if carries_datum {
-                let d = hosted_datum_box(&f);
+                let d = hosted_datum_box(&f, letters);
                 Rect2 { y0: d.y0, ..f }
             } else {
                 f
@@ -3547,8 +3604,8 @@ pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -
         else {
             continue;
         };
-        let left = hosted_datum_box(&frame);
-        let shift = (frame.x1 - frame.x0) - 2.0 * GDT_BOX_HALF;
+        let left = hosted_datum_box(&frame, letters);
+        let shift = (frame.x1 - frame.x0) - 2.0 * letters.gdt_box_half;
         let right = Rect2 {
             x0: left.x0 + shift,
             x1: left.x1 + shift,
@@ -3775,6 +3832,7 @@ impl InkIndex {
 fn angular_dimension(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     d: &crate::drawing::dimensioning::Dimension2d,
     a: [f64; 2],
     b: [f64; 2],
@@ -3784,7 +3842,8 @@ fn angular_dimension(
     for beyond_second in [false, true] {
         for widen in ANGLE_ARC_WIDER {
             let r = ANGLE_ARC_RADIUS_MM * widen;
-            let pd = angular_dimension_at(view, sheet_h, d, a, b, owner, r, beyond_second)?;
+            let pd =
+                angular_dimension_at(view, sheet_h, letters, d, a, b, owner, r, beyond_second)?;
             if !blocked(&pd) {
                 return Some(pd);
             }
@@ -3799,6 +3858,7 @@ fn angular_dimension(
 fn angular_dimension_at(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     d: &crate::drawing::dimensioning::Dimension2d,
     a: [f64; 2],
     b: [f64; 2],
@@ -3873,8 +3933,8 @@ fn angular_dimension_at(
     } else {
         (u, [u[1] * turn, -u[0] * turn])
     };
-    let text_w = d.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
-    let half_across = 0.5 * (away[0].abs() * text_w + away[1].abs() * DIM_TEXT_FONT_MM);
+    let text_w = letters.width(&d.label);
+    let half_across = 0.5 * (away[0].abs() * text_w + away[1].abs() * letters.text);
     let off = TGAP + half_across;
     let text_centre = [
         a[0] + line[0] * r + away[0] * off,
@@ -3893,7 +3953,7 @@ fn angular_dimension_at(
                 dir: [-t1[0], -t1[1]],
             },
         ],
-        text_anchor: [text_centre[0], text_centre[1] + 0.5 * DIM_TEXT_FONT_MM],
+        text_anchor: [text_centre[0], text_centre[1] + 0.5 * letters.text],
         text_rot_deg: 0.0,
         label: d.label.clone(),
         dim_id: d.id.clone(),
@@ -3903,6 +3963,7 @@ fn angular_dimension_at(
         ext_breaks: Default::default(),
         ordinate: false,
         inspection: false,
+        lettering: letters,
         arc: Some(DimArc {
             centre: a,
             radius: r,
@@ -3914,7 +3975,7 @@ fn angular_dimension_at(
 /// Place all dimension callouts for one view in sheet space.
 ///
 /// This is the **single implementation** of the Lin-sort stacking logic
-/// (STANDOFF / STACK / TGAP). Both the SVG renderer (`svg.rs`) and the
+/// (Lettering::standoff / Lettering::lane_pitch / TGAP). Both the SVG renderer (`svg.rs`) and the
 /// quality verifier (`verify.rs`) consume `PlacedDimension` produced here
 /// — neither re-computes placement.
 ///
@@ -3964,10 +4025,11 @@ fn angular_dimension_at(
 pub(crate) fn place_dimensions(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     owner: usize,
     tabled_face_ids: &std::collections::HashSet<u32>,
 ) -> Vec<PlacedDimension> {
-    place_dimensions_in_frame(view, sheet_h, owner, tabled_face_ids, None)
+    place_dimensions_in_frame(view, sheet_h, letters, owner, tabled_face_ids, None)
 }
 
 /// [`place_dimensions`], knowing the drawing frame `[x0, y0, x1, y1]` (sheet
@@ -3979,6 +4041,7 @@ pub(crate) fn place_dimensions(
 pub(crate) fn place_dimensions_in_frame(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     owner: usize,
     tabled_face_ids: &std::collections::HashSet<u32>,
     frame: Option<[f64; 4]>,
@@ -3986,6 +4049,7 @@ pub(crate) fn place_dimensions_in_frame(
     place_dimensions_routed(
         view,
         sheet_h,
+        letters,
         owner,
         tabled_face_ids,
         frame,
@@ -4017,6 +4081,7 @@ pub(crate) fn place_dimensions_in_frame(
 pub(crate) fn place_dimensions_routed(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     owner: usize,
     tabled_face_ids: &std::collections::HashSet<u32>,
     frame: Option<[f64; 4]>,
@@ -4028,6 +4093,7 @@ pub(crate) fn place_dimensions_routed(
     place_dimensions_among(
         view,
         sheet_h,
+        letters,
         owner,
         tabled_face_ids,
         frame,
@@ -4050,6 +4116,7 @@ pub(crate) fn place_dimensions_routed(
 pub(crate) fn place_dimensions_among(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     owner: usize,
     tabled_face_ids: &std::collections::HashSet<u32>,
     frame: Option<[f64; 4]>,
@@ -4063,6 +4130,7 @@ pub(crate) fn place_dimensions_among(
         place_dimensions_led(
             view,
             sheet_h,
+            letters,
             owner,
             tabled_face_ids,
             frame,
@@ -4121,6 +4189,7 @@ pub(crate) fn place_dimensions_among(
 fn place_dimensions_led(
     view: &ProjectedView,
     sheet_h: f64,
+    letters: Lettering,
     owner: usize,
     tabled_face_ids: &std::collections::HashSet<u32>,
     frame: Option<[f64; 4]>,
@@ -4271,10 +4340,8 @@ fn place_dimensions_led(
     let mut leader_rows: Vec<(f64, f64)> = Vec::new();
     // Width of a dimension's text as the sheet draws it.
     let drawn_width = |d: &crate::drawing::dimensioning::Dimension2d| -> f64 {
-        inks.get(&d.id).map_or_else(
-            || d.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM,
-            |(ink, _)| ink.width_mm(),
-        )
+        inks.get(&d.id)
+            .map_or_else(|| letters.width(&d.label), |(ink, _)| ink.width_mm(letters))
     };
 
     // Which bands this view's stacked dimensions will use: level ones are
@@ -4335,6 +4402,7 @@ fn place_dimensions_led(
         angular_dimension(
             view,
             sheet_h,
+            letters,
             d,
             dim_to_sheet(view, sheet_h, d.a),
             dim_to_sheet(view, sheet_h, d.b),
@@ -4414,7 +4482,8 @@ fn place_dimensions_led(
                     .chain(ink_index.iter().flat_map(|ix| ix.segments()))
                     .any(|l| segment_crosses_rect(&l, &text))
         };
-        if let Some(pd) = angular_dimension(view, sheet_h, d, a, b, owner, &angle_blocked) {
+        if let Some(pd) = angular_dimension(view, sheet_h, letters, d, a, b, owner, &angle_blocked)
+        {
             result.push(pd);
             continue;
         }
@@ -4474,7 +4543,7 @@ fn place_dimensions_led(
                 }
                 _ => (d.label.clone(), None),
             };
-            let width_of = |t: &str| t.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
+            let width_of = |t: &str| letters.width(t);
             let text_w = note
                 .as_deref()
                 .map(width_of)
@@ -4488,11 +4557,11 @@ fn place_dimensions_led(
                 });
             // Ink below the shoulder: the second line, when there is one.
             let below = if note.is_some() {
-                TGAP + DIM_TEXT_FONT_MM
+                TGAP + letters.text
             } else {
                 0.5
             };
-            let need = STANDOFF + text_w + 2.0;
+            let need = letters.standoff + text_w + 2.0;
             let fits = |sd: f64| match frame {
                 Some([x0, _, x1, _]) => {
                     if sd > 0.0 {
@@ -4544,16 +4613,16 @@ fn place_dimensions_led(
                 }
                 for out in [0.0, 12.0, 24.0] {
                     let x = if sd > 0.0 {
-                        bbox[2] + STANDOFF + out
+                        bbox[2] + letters.standoff + out
                     } else {
-                        bbox[0] - STANDOFF - out
+                        bbox[0] - letters.standoff - out
                     };
                     shoulders.push((sd, x));
                 }
             }
-            let row = 2.0 * DIM_TEXT_FONT_MM;
+            let row = 2.0 * letters.text;
             let top = frame
-                .map(|f| f[1] + DIM_TEXT_FONT_MM + TGAP + 1.0)
+                .map(|f| f[1] + letters.text + TGAP + 1.0)
                 .unwrap_or(f64::NEG_INFINITY);
             let bottom = frame.map(|f| f[3] - 1.0).unwrap_or(f64::INFINITY);
             // Every clear way out of the view is tried -- from each member,
@@ -4584,9 +4653,9 @@ fn place_dimensions_led(
                     {
                         for out in [0.0, 12.0] {
                             let y = if up {
-                                edge_y - STANDOFF - out
+                                edge_y - letters.standoff - out
                             } else {
-                                edge_y + STANDOFF + out + DIM_TEXT_FONT_MM + TGAP
+                                edge_y + letters.standoff + out + letters.text + TGAP
                             };
                             let rise_y = (y - centre[1]).abs();
                             let run = if point_leader {
@@ -4611,7 +4680,7 @@ fn place_dimensions_led(
                         };
                         Rect2 {
                             x0,
-                            y0: y - TGAP - DIM_TEXT_FONT_MM,
+                            y0: y - TGAP - letters.text,
                             x1,
                             y1: y + below,
                         }
@@ -4665,7 +4734,7 @@ fn place_dimensions_led(
                         let cx = 0.5 * (x0 + x1);
                         let text = Rect2 {
                             x0: cx - 0.5 * text_w,
-                            y0: y - TGAP - DIM_TEXT_FONT_MM,
+                            y0: y - TGAP - letters.text,
                             x1: cx + 0.5 * text_w,
                             y1: y - TGAP,
                         };
@@ -4763,7 +4832,7 @@ fn place_dimensions_led(
                     let (side, elbow_x) = shoulders
                         .first()
                         .copied()
-                        .unwrap_or((preferred, bbox[2] + STANDOFF));
+                        .unwrap_or((preferred, bbox[2] + letters.standoff));
                     let mut ey = (centre[1] - rise(centre, elbow_x)).max(top);
                     while leader_rows
                         .iter()
@@ -4821,6 +4890,7 @@ fn place_dimensions_led(
                 ext_breaks: Default::default(),
                 ordinate: false,
                 inspection: false,
+                lettering: letters,
                 arc: None,
             });
             if let Some(note) = note {
@@ -4828,7 +4898,7 @@ fn place_dimensions_led(
                 // callout), just below the shoulder.
                 let at = [
                     0.5 * (l.elbow[0] + l.shoulder_end[0]),
-                    l.elbow[1] + TGAP + DIM_TEXT_FONT_MM,
+                    l.elbow[1] + TGAP + letters.text,
                 ];
                 result.push(PlacedDimension {
                     line: [at, at],
@@ -4853,6 +4923,7 @@ fn place_dimensions_led(
                     ext_breaks: Default::default(),
                     ordinate: false,
                     inspection: false,
+                    lettering: letters,
                     arc: None,
                 });
             }
@@ -4889,6 +4960,7 @@ fn place_dimensions_led(
                 ext_breaks: Default::default(),
                 ordinate: false,
                 inspection: false,
+                lettering: letters,
                 arc: None,
             });
             continue;
@@ -4998,10 +5070,10 @@ fn place_dimensions_led(
     let own_text: Vec<Rect2> = result
         .iter()
         .map(|pd| {
-            let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
+            let w = letters.width(&pd.label);
             Rect2 {
                 x0: pd.text_anchor[0] - 0.5 * w,
-                y0: pd.text_anchor[1] - DIM_TEXT_FONT_MM,
+                y0: pd.text_anchor[1] - letters.text,
                 x1: pd.text_anchor[0] + 0.5 * w,
                 y1: pd.text_anchor[1],
             }
@@ -5106,7 +5178,7 @@ fn place_dimensions_led(
                         feature: datum,
                         label: "0".to_string(),
                         dim_id: format!("{}{ORIGIN_SUFFIX}", members[0].dim_id),
-                        text_w: GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM,
+                        text_w: letters.width("0"),
                     })
                     .chain(members.iter().map(|d| OrdinateValue {
                         feature: if (d.lo - datum).abs() <= CHAIN_EPS {
@@ -5138,6 +5210,7 @@ fn place_dimensions_led(
                         horizontal,
                         &sides,
                         owner,
+                        letters,
                         &text_blocked,
                         &region_blocked,
                     ) {
@@ -5187,8 +5260,10 @@ fn place_dimensions_led(
         // starts past its deepest value.
         if let Some((si, depth)) = *band {
             for lane in 0..MAX_LANES {
-                let nearest_ink =
-                    STANDOFF + lane as f64 * STACK - TGAP - DIM_TEXT_FONT_MM - OUTSIDE_TEXT_AIR;
+                let nearest_ink = letters.standoff + lane as f64 * letters.lane_pitch
+                    - TGAP
+                    - letters.text
+                    - OUTSIDE_TEXT_AIR;
                 if nearest_ink > depth + GAP {
                     break;
                 }
@@ -5343,11 +5418,12 @@ fn place_dimensions_led(
                         if only_lane.is_some_and(|l| lane > l) {
                             break;
                         }
-                        let level = edge + out * (STANDOFF + lane as f64 * STACK);
+                        let level =
+                            edge + out * (letters.standoff + lane as f64 * letters.lane_pitch);
                         // The text is always above a horizontal line and to
                         // the left of a vertical one, whichever side the
                         // lane is on.
-                        let text_far = level - TGAP - DIM_TEXT_FONT_MM;
+                        let text_far = level - TGAP - letters.text;
                         let (near, far) = if out > 0.0 {
                             (text_far - air, level + EXT)
                         } else {
@@ -5513,6 +5589,7 @@ fn place_dimensions_led(
                 ext_breaks: Default::default(),
                 ordinate: false,
                 inspection: false,
+                lettering: letters,
                 arc: None,
             });
         }
@@ -5527,7 +5604,7 @@ fn place_dimensions_led(
     // the certificate.
     if !aligned.is_empty() {
         let centre = [0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])];
-        let reach = (bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]) + STANDOFF;
+        let reach = (bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]) + letters.standoff;
         let mut texts: Vec<Rect2> = result.iter().map(placed_text_box).collect();
         let mut lines: Vec<[[f64; 2]; 2]> = result
             .iter()
@@ -5569,8 +5646,16 @@ fn place_dimensions_led(
                     })
                     .sum::<usize>()
             };
-            if let Some(pd) = place_aligned(d, owner, centre, reach, Some(gr), &blocked, &crossings)
-            {
+            if let Some(pd) = place_aligned(
+                d,
+                owner,
+                letters,
+                centre,
+                reach,
+                Some(gr),
+                &blocked,
+                &crossings,
+            ) {
                 texts.push(placed_text_box(&pd));
                 lines.extend(placed_line_segments(&pd));
                 result.push(pd);
@@ -5698,7 +5783,7 @@ struct AlignedLin {
 
 /// Place one ALIGNED dimension (ISO 129-1): its dimension line parallel to
 /// the feature's direction, offset from it along the normal by a lane
-/// distance (`STANDOFF + i * STACK`, out to `reach`), the side pointing away
+/// distance (`Lettering::standoff + i * Lettering::lane_pitch`, out to `reach`), the side pointing away
 /// from the view's `centre` first; extension lines square to it from `GAP`
 /// off the feature to `EXT` past the line; the number turned with the line,
 /// read from the bottom or the right (angle in [-90, 90)), `TGAP` off it on
@@ -5719,6 +5804,7 @@ struct AlignedLin {
 fn place_aligned(
     d: &AlignedLin,
     owner: usize,
+    letters: Lettering,
     centre: [f64; 2],
     reach: f64,
     keep_out: Option<Rect2>,
@@ -5756,7 +5842,7 @@ fn place_aligned(
     // The clear lane crossing the fewest lines so far, nearest first.
     let mut best: Option<(usize, PlacedDimension)> = None;
     for n in sides {
-        let mut k = STANDOFF;
+        let mut k = letters.standoff;
         while k <= reach {
             let (l0, l1) = (at(a, n, k), at(b, n, k));
             let ext = [
@@ -5795,7 +5881,7 @@ fn place_aligned(
             if keep_out.is_some_and(|r| {
                 anchor[0] > r.x0 && anchor[0] < r.x1 && anchor[1] > r.y0 && anchor[1] < r.y1
             }) {
-                k += STACK;
+                k += letters.lane_pitch;
                 continue;
             }
             let pd = PlacedDimension {
@@ -5813,6 +5899,7 @@ fn place_aligned(
                 arc: None,
                 ordinate: false,
                 inspection: false,
+                lettering: letters,
             };
             if !blocked(&pd) {
                 let n_cross = crossings(&pd);
@@ -5823,7 +5910,7 @@ fn place_aligned(
                     best = Some((n_cross, pd));
                 }
             }
-            k += STACK;
+            k += letters.lane_pitch;
         }
     }
     best.map(|(_, pd)| pd)
@@ -5837,8 +5924,9 @@ const ORDINATE_JOG_MM: f64 = 3.0;
 /// space map's TEXT-CLEAR) and a little more, so neighbouring values never
 /// read as one phrase. At 1.0 mm every pair in CADGenBench 118's band of 20
 /// was under a word space.
-const ORDINATE_VALUE_GAP_MM: f64 =
-    super::spaces::TEXT_WORD_SPACE_OF_H * CAP_HEIGHT_OF_EM * DIM_TEXT_FONT_MM + 0.3;
+fn ordinate_value_gap(letters: Lettering) -> f64 {
+    super::spaces::TEXT_WORD_SPACE_OF_H * CAP_HEIGHT_OF_EM * letters.text + 0.3
+}
 
 /// One value of an ordinate band: the feature's coordinate along the band
 /// (sheet mm), its text and its id.
@@ -5855,7 +5943,7 @@ struct OrdinateValue {
 /// its lines' region is clear (`region_blocked` false). Each value is
 /// written at the end of its extension line, read along it: turned -90 deg
 /// on a horizontal ladder (lines vertical), level on a vertical one; values
-/// closer than a text height plus [`ORDINATE_VALUE_GAP_MM`] are spread in
+/// closer than a text height plus [`ordinate_value_gap`] are spread in
 /// order ([`super::ordinate::spread`]) and their lines jogged from the
 /// band's knee. Returns the side taken, the band's depth from the part's
 /// edge (paper mm) and the placed values; `None` when neither side has room.
@@ -5864,14 +5952,15 @@ fn place_ordinate_band(
     horizontal: bool,
     sides: &[(f64, f64); 2],
     owner: usize,
+    letters: Lettering,
     text_blocked: &dyn Fn(&Rect2) -> bool,
     region_blocked: &dyn Fn(&Rect2) -> bool,
 ) -> Option<(usize, f64, Vec<PlacedDimension>)> {
-    let font = DIM_TEXT_FONT_MM;
+    let font = letters.text;
     let features: Vec<f64> = values.iter().map(|v| v.feature).collect();
-    let text_at = super::ordinate::spread(&features, font + ORDINATE_VALUE_GAP_MM);
+    let text_at = super::ordinate::spread(&features, font + ordinate_value_gap(letters));
     let max_w = values.iter().map(|v| v.text_w).fold(0.0_f64, f64::max);
-    let depth = STANDOFF + ORDINATE_JOG_MM + TGAP + max_w;
+    let depth = letters.standoff + ORDINATE_JOG_MM + TGAP + max_w;
     // A point at `along` the ladder and `across` it.
     let at = |along: f64, across: f64| -> [f64; 2] {
         if horizontal {
@@ -5888,7 +5977,7 @@ fn place_ordinate_band(
         });
     'side: for (si, &(out, edge)) in sides.iter().enumerate() {
         let from = edge + out * GAP;
-        let knee = edge + out * STANDOFF;
+        let knee = edge + out * letters.standoff;
         let foot = knee + out * ORDINATE_JOG_MM;
         let text_start = foot + out * TGAP;
         let [p, q] = [at(lo, from), at(hi, foot)];
@@ -5932,6 +6021,7 @@ fn place_ordinate_band(
                 arc: None,
                 ordinate: true,
                 inspection: false,
+                lettering: letters,
             };
             if text_blocked(&placed_text_box(&pd)) {
                 continue 'side;
@@ -6189,6 +6279,7 @@ fn clear_text_order(stack: &[(f64, f64, f64, f64)]) -> Vec<usize> {
 pub(crate) fn dimension_band_depths(
     view: &ProjectedView,
     tabled_face_ids: &std::collections::HashSet<u32>,
+    letters: Lettering,
 ) -> (f64, f64) {
     let Some(gr) = view_geometry_rect(view, 0.0) else {
         return (0.0, 0.0);
@@ -6209,7 +6300,7 @@ pub(crate) fn dimension_band_depths(
     // 110 mm deep where the sheet needs a third of it). On the sheet the
     // leaders route round the lanes and a number slides past a leg.
     let leaders: std::collections::HashSet<String> =
-        place_dimensions(view, 0.0, 0, tabled_face_ids)
+        place_dimensions(view, 0.0, letters, 0, tabled_face_ids)
             .iter()
             .filter(|pd| !stacked(pd) && !pd.ordinate)
             .map(|pd| pd.dim_id.clone())
@@ -6217,7 +6308,7 @@ pub(crate) fn dimension_band_depths(
     let mut stacks_only = view.clone();
     stacks_only.dimensions.retain(|d| !leaders.contains(&d.id));
     let (mut below, mut left) = (0.0_f64, 0.0_f64);
-    for pd in place_dimensions(&stacks_only, 0.0, 0, tabled_face_ids) {
+    for pd in place_dimensions(&stacks_only, 0.0, letters, 0, tabled_face_ids) {
         if pd.ordinate {
             // The band reaches as far as its deepest value: below the part
             // for a horizontal ladder (vertical lines), left of it for a
@@ -6239,7 +6330,7 @@ pub(crate) fn dimension_band_depths(
         if pd.text_rot_deg.abs() < 1e-6 {
             below = below.max(pd.line[0][1] + EXT - gr.y1);
         } else {
-            left = left.max(gr.x0 - (pd.line[0][0] - TGAP - DIM_TEXT_FONT_MM));
+            left = left.max(gr.x0 - (pd.line[0][0] - TGAP - letters.text));
         }
     }
     (below, left)
@@ -6420,6 +6511,7 @@ mod tests {
             },
             dimensions: Vec::new(),
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: Vec::new(),
             hidden_circles: Vec::new(),
@@ -6455,6 +6547,61 @@ mod tests {
         }
     }
 
+    /// A tag wider than the paper beside its hole is set inside the outline,
+    /// over the hole, and the extension lines on that side run past it:
+    /// "A1, B1" on a hole 6 mm from the part's left edge took the height of
+    /// the hole on both sides, and a location ending there had no lane at
+    /// any distance.
+    ///
+    /// Mutation: centre the tag on its hole in `hole_tag_on_hole` (drop the
+    /// clamp) -> the reserved place stands 3.3 mm out of the outline and the
+    /// location is not placed -> RED.
+    #[test]
+    fn a_wide_hole_tag_leaves_the_outline_edge_to_the_extension_lines() {
+        let letters = Lettering::for_capitals(3.5);
+        let mut d = Drawing::new("tag", SheetSize::A2);
+        // 20 x 20 mm, holes 5 mm from the left and the right edge: a tag on
+        // each would close both sides.
+        let mut view = simple_view("TOP", ProjectionType::Top, [200.0, 200.0]);
+        view.scale = 2.0;
+        view.dimensions = vec![len_dim("14.5", [-10.0, -10.0], [-10.0, 4.5])];
+        d.add_view(view);
+        d.axial_view_idx = Some(0);
+        let h = d.sheet().height();
+        let outline = view_geometry_rect(&d.views[0], h).expect("outline");
+        let sites = [
+            tag_site("A1, B1", [-7.0, 4.5]),
+            tag_site("A2, B2", [7.0, 4.5]),
+        ];
+        let reserved = hole_tag_reservations(&d, &sites, h);
+        assert_eq!(reserved.len(), 2);
+        for (r, s) in reserved.iter().zip(&sites) {
+            assert!(
+                r.x0 >= outline.x0 - 1e-9 && r.x1 <= outline.x1 + 1e-9,
+                "{r:?} out of {outline:?}"
+            );
+            let c = hole_tag_centre(&d.views[0], s.axial_centre.expect("centre"), h);
+            assert!(
+                r.x0 < c[0] && c[0] < r.x1 && r.y0 < c[1] && c[1] < r.y1,
+                "{r:?} is on its hole at {c:?}"
+            );
+        }
+        let placed = place_dimensions_among(
+            &d.views[0],
+            h,
+            letters,
+            0,
+            &std::collections::HashSet::new(),
+            Some([10.0, 10.0, 584.0, 410.0]),
+            &reserved,
+            &[],
+            &Default::default(),
+            crate::units::LengthUnit::default(),
+            &[],
+        );
+        assert_eq!(placed.len(), 1, "the location beside the tags is drawn");
+    }
+
     /// A hole tag whose bore is crowded -- small holes close together, drawn
     /// reduced (part 107 on A3 at 1:2: holes 14 mm apart are 7 mm apart, and
     /// "A1" was printed over "A2") -- moves out on a leader from the bore's
@@ -6487,7 +6634,16 @@ mod tests {
             x1: 410.0,
             y1: 287.0,
         };
-        let placed = place_hole_tags(&view, 0, &sites, sheet_h, frame, obstacles.clone(), &[]);
+        let placed = place_hole_tags(
+            &view,
+            0,
+            &sites,
+            sheet_h,
+            Lettering::for_capitals(2.5),
+            frame,
+            obstacles.clone(),
+            &[],
+        );
         assert_eq!(placed.len(), 2);
         let (a1, a1_item) = &placed[0];
         let leader = a1
@@ -6508,6 +6664,108 @@ mod tests {
         for o in &obstacles {
             assert!(!placed[1].1.bbox.intersects(o, 0.2), "A2 on text {o:?}");
         }
+    }
+
+    /// A tag whose hole stands in a field of dimension lines goes out past
+    /// them, however far a dense stack reaches: here 18 mm on every side.
+    /// Its leader may cross the lines; the tag itself is struck by none.
+    ///
+    /// Mutation: five rings of places again -> the tag is left on its hole
+    /// with lines through it -> RED.
+    #[test]
+    fn a_hole_tag_goes_out_past_a_field_of_dimension_lines() {
+        let mut view = simple_view("TOP", ProjectionType::Top, [100.0, 100.0]);
+        view.scale = 0.5;
+        // The bore at sheet (100, 197).
+        let lines: Vec<[[f64; 2]; 2]> = (0..19)
+            .map(|i| 82.0 + 2.0 * f64::from(i))
+            .map(|x| [[x, 179.0], [x, 215.0]])
+            .collect();
+        let frame = Rect2 {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 410.0,
+            y1: 287.0,
+        };
+        let placed = place_hole_tags(
+            &view,
+            0,
+            &[tag_site("A1", [0.0, 0.0])],
+            297.0,
+            Lettering::for_capitals(2.5),
+            frame,
+            Vec::new(),
+            &lines,
+        );
+        let (tag, item) = &placed[0];
+        assert!(tag.leader.is_some(), "drawn on a leader: {tag:?}");
+        assert!(
+            !lines.iter().any(|s| segment_crosses_rect(s, &item.bbox)),
+            "a line runs through the tag at {:?}",
+            item.bbox
+        );
+    }
+
+    /// A wide tag among dimension lines takes a pocket none of the eight ways
+    /// out reaches: here one is free up and to the right of the hole, just
+    /// wide enough for "A1, C1, D1", between lines and text everywhere else.
+    /// A benchmark bracket's tag was left on its hole with six lines through
+    /// it beside such a pocket.
+    ///
+    /// Mutation: drop the second pass (every 15 degrees) from
+    /// `place_hole_tags` -> the tag is left on its hole -> RED.
+    #[test]
+    fn a_wide_hole_tag_finds_a_pocket_off_the_eight_ways() {
+        let mut view = simple_view("TOP", ProjectionType::Top, [200.0, 200.0]);
+        view.scale = 0.5;
+        let letters = Lettering::for_capitals(3.5);
+        // The bore at sheet (200, 220) of an A2.
+        let pocket = Rect2 {
+            x0: 223.0,
+            y0: 209.0,
+            x1: 256.0,
+            y1: 217.0,
+        };
+        // Lines every 3 mm across the paper round it, open at the pocket.
+        let lines: Vec<[[f64; 2]; 2]> = (0..67)
+            .map(|i| 121.0 + 3.0 * f64::from(i))
+            .flat_map(|y| {
+                if y > pocket.y0 && y < pocket.y1 {
+                    vec![[[100.0, y], [pocket.x0, y]], [[pocket.x1, y], [320.0, y]]]
+                } else {
+                    vec![[[100.0, y], [320.0, y]]]
+                }
+            })
+            .collect();
+        let frame = Rect2 {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 584.0,
+            y1: 410.0,
+        };
+        let placed = place_hole_tags(
+            &view,
+            0,
+            &[tag_site("A1, C1, D1", [0.0, 0.0])],
+            420.0,
+            letters,
+            frame,
+            Vec::new(),
+            &lines,
+        );
+        let (tag, item) = &placed[0];
+        let leader = tag.leader.expect("drawn on a leader");
+        assert!(
+            !lines.iter().any(|s| segment_crosses_rect(s, &item.bbox)),
+            "a line runs through the tag at {:?}",
+            item.bbox
+        );
+        let [x, y] = leader[1];
+        let b = &item.bbox;
+        assert!(
+            x >= b.x0 - 1e-6 && x <= b.x1 + 1e-6 && y >= b.y0 - 1e-6 && y <= b.y1 + 1e-6,
+            "the leader ends on the tag: {leader:?}, {b:?}"
+        );
     }
 
     /// A tag is not put on another tag's leader: on part 107 drawn 1:5, A4
@@ -6539,7 +6797,16 @@ mod tests {
             x1: 410.0,
             y1: 287.0,
         };
-        let placed = place_hole_tags(&view, 0, &sites, 297.0, frame, obstacles, &[]);
+        let placed = place_hole_tags(
+            &view,
+            0,
+            &sites,
+            297.0,
+            Lettering::for_capitals(2.5),
+            frame,
+            obstacles,
+            &[],
+        );
         let leaders: Vec<[[f64; 2]; 2]> = placed.iter().filter_map(|(t, _)| t.leader).collect();
         assert!(!leaders.is_empty(), "fixture: a tag goes out on a leader");
         for (t, item) in &placed {
@@ -6680,7 +6947,16 @@ mod tests {
             x1: 410.0,
             y1: 287.0,
         };
-        let placed = place_hole_tags(&view, 0, &sites, 297.0, frame, obstacles.clone(), &[]);
+        let placed = place_hole_tags(
+            &view,
+            0,
+            &sites,
+            297.0,
+            Lettering::for_capitals(2.5),
+            frame,
+            obstacles.clone(),
+            &[],
+        );
         assert_eq!(placed.len(), 2);
         let (a2, a2_item) = &placed[1];
         assert!(
@@ -6733,6 +7009,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 400.0, 287.0]),
@@ -6779,6 +7056,7 @@ mod tests {
         place_dimensions_routed(
             view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 410.0, 287.0]),
@@ -6915,6 +7193,7 @@ mod tests {
         let placed = place_dimensions_among(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 410.0, 287.0]),
@@ -6965,12 +7244,17 @@ mod tests {
             x0: 100.0,
             y0: top_edge - 80.0,
             x1: 300.0,
-            y1: top_edge - STANDOFF - DIM_TEXT_FONT_MM - TGAP - 1.0,
+            y1: top_edge
+                - Lettering::for_capitals(2.5).standoff
+                - Lettering::for_capitals(2.5).text
+                - TGAP
+                - 1.0,
         };
         let lay = |edge_exits: bool| {
             place_dimensions_led(
                 &view,
                 297.0,
+                Lettering::for_capitals(2.5),
                 0,
                 &std::collections::HashSet::new(),
                 Some([10.0, 10.0, 410.0, 287.0]),
@@ -6990,6 +7274,7 @@ mod tests {
         let placed = place_dimensions_among(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 410.0, 287.0]),
@@ -7045,6 +7330,7 @@ mod tests {
             ext_breaks: [Vec::new(), Vec::new()],
             ordinate: false,
             inspection: false,
+            lettering: Lettering::for_capitals(2.5),
             arc: None,
         };
         let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &[], std::slice::from_ref(&pd));
@@ -7079,15 +7365,98 @@ mod tests {
             'G' | '\u{00D8}' => 0.778,
             _ => 0.722,
         };
-        let cols = hole_table_columns(&[]);
+        let cols = hole_table_columns(&[], Lettering::for_capitals(2.5));
         for (c, header) in ["TAG", "X", "Y", "\u{00D8}", "DEPTH"].iter().enumerate() {
-            let need =
-                header.chars().map(afm).sum::<f64>() * TABLE_TEXT_FONT_MM + 2.0 * TABLE_CELL_PAD;
+            let need = header.chars().map(afm).sum::<f64>() * Lettering::for_capitals(2.5).text
+                + 2.0 * TABLE_CELL_PAD;
             assert!(
                 cols[c] + 1e-9 >= need,
                 "'{header}' needs {need:.2} mm, its column is {:.2}",
                 cols[c]
             );
+        }
+    }
+
+    /// A section letter at the foot of a ladder finds the one gap in it: text
+    /// above and below the line's end leaves 7.8 mm free, between the places
+    /// 4 and 8 mm aside. With 3.5 mm letters a benchmark block's "A" had two
+    /// extension lines through it beside such a gap.
+    ///
+    /// Mutation: drop the half-millimetre places from
+    /// `place_cutting_plane_labels` -> the letter is left at its first place,
+    /// on the text -> RED.
+    #[test]
+    fn a_section_letter_finds_a_gap_between_the_steps() {
+        let mut d = Drawing::new("letters", SheetSize::A3);
+        d.add_view(simple_view("TOP", ProjectionType::Top, [100.0, 100.0]));
+        let cpl = crate::drawing::dimensioning::CuttingPlaneLine {
+            ax_view_idx: 0,
+            p0: [-10.0, 0.0],
+            p1: [10.0, 0.0],
+            arrow_dir: [0.0, 1.0],
+        };
+        // The p1 end is at sheet (110, 197).
+        let block = |y0: f64, y1: f64| SheetItem {
+            kind: SheetItemKind::DimensionText,
+            bbox: Rect2 {
+                x0: 111.0,
+                y0,
+                x1: 140.0,
+                y1,
+            },
+            owner_view: Some(0),
+            text: Some("ladder".to_string()),
+        };
+        let existing = vec![block(150.0, 197.3), block(205.1, 250.0)];
+        let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &existing, &[]);
+        let end = letters
+            .iter()
+            .find(|l| l.bbox.x0 > 110.0)
+            .expect("the letter at the p1 end");
+        for b in &existing {
+            assert!(
+                !end.bbox.intersects(&b.bbox, -LETTER_TEXT_CLEAR_MM + 1e-9),
+                "the letter at {:?} beside text at {:?}",
+                end.bbox,
+                b.bbox
+            );
+        }
+    }
+
+    /// A section letter keeps off the "0,0" of the hole table's origin mark:
+    /// the mark's item is its crosshair only, and a benchmark plate's "A" was
+    /// printed over the "0,0" beside it.
+    ///
+    /// Mutation: drop the `DatumMarker` arm from `place_cutting_plane_labels`
+    /// -> the letter is on the "0,0" -> RED.
+    #[test]
+    fn a_section_letter_keeps_off_the_origin_mark() {
+        for size in [SheetSize::A3, SheetSize::A2] {
+            let mut d = Drawing::new("letters", size);
+            d.add_view(simple_view("TOP", ProjectionType::Top, [100.0, 100.0]));
+            d.axial_view_idx = Some(0);
+            let (h, letters) = (d.sheet().height(), d.lettering());
+            let mark = place_datum_marker(&d, h).expect("the origin mark");
+            let paper = datum_marker_label(&mark, letters).1;
+            // The plane's foot stands so that its letter's first place, 4 mm
+            // under it, is on the "0,0".
+            let foot = [0.5 * (paper.x0 + paper.x1), paper.y1 - letters.run(4.0)];
+            let x = foot[0] - 100.0;
+            let y = h - 100.0 - foot[1];
+            let cpl = crate::drawing::dimensioning::CuttingPlaneLine {
+                ax_view_idx: 0,
+                p0: [x, y + 30.0],
+                p1: [x, y],
+                arrow_dir: [1.0, 0.0],
+            };
+            let placed = place_cutting_plane_labels(&d, &cpl, h, &[mark], &[]);
+            for l in &placed {
+                assert!(
+                    !l.bbox.intersects(&paper, -LETTER_TEXT_CLEAR_MM + 1e-9),
+                    "{size:?}: the letter at {:?} on '0,0' at {paper:?}",
+                    l.bbox
+                );
+            }
         }
     }
 
@@ -7363,7 +7732,13 @@ mod tests {
             pos_dim("8", [-10.0, -8.0], [-2.0, -8.0]),
             pos_dim("14", [-10.0, -4.0], [4.0, -4.0]),
         ];
-        let placed = place_dimensions(&view, 297.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         let labels: Vec<&str> = placed.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(labels, ["8", "14"], "both offsets are drawn");
     }
@@ -7395,7 +7770,13 @@ mod tests {
     #[test]
     fn a_ladder_of_ten_locations_is_drawn_as_ordinate() {
         let view = ladder_view(10, 2.0);
-        let placed = place_dimensions(&view, 297.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         let ord: Vec<&PlacedDimension> = placed.iter().filter(|p| p.ordinate).collect();
         assert_eq!(ord.len(), 11, "ten values and the datum's 0: {placed:#?}");
         assert_eq!(placed.len(), 11, "nothing else is drawn for the ladder");
@@ -7436,7 +7817,7 @@ mod tests {
                 // TEXT-CLEAR; CADGenBench 118's band failed it 19 times).
                 let word = crate::drawing::spaces::TEXT_WORD_SPACE_OF_H
                     * CAP_HEIGHT_OF_EM
-                    * DIM_TEXT_FONT_MM;
+                    * Lettering::for_capitals(2.5).text;
                 let apart = (c.x0 - b.x1)
                     .max(b.x0 - c.x1)
                     .max(c.y0 - b.y1)
@@ -7513,6 +7894,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some(frame),
@@ -7540,11 +7922,59 @@ mod tests {
         }
     }
 
+    /// The widest gap the view layout opens holds the same lanes in either
+    /// lettering: a thirteen-step stack under TOP has all its lanes between
+    /// the rows on an A2 as on an A4. (Held at the small lettering's 120 mm,
+    /// a benchmark block's FRONT lost sixteen dimensions on A2, A1 and A0
+    /// alike: no larger sheet widened the gap.)
+    ///
+    /// Mutation: make `Lettering::widest_gap` answer 120.0 -> the large
+    /// lettering's stack is deeper than the gap -> RED.
+    #[test]
+    fn the_widest_gap_holds_as_many_lanes_in_either_lettering() {
+        let none = std::collections::HashSet::new();
+        let mut top = simple_view("TOP", ProjectionType::Top, [0.0, 0.0]);
+        top.extent = ViewExtent {
+            min_x: -100.0,
+            min_y: -10.0,
+            max_x: 100.0,
+            max_y: 10.0,
+        };
+        top.dimensions = (0..13)
+            .map(|i| {
+                let x = 40.0 + 4.0 * f64::from(i);
+                len_dim(&format!("{}", 2.0 * x), [-x, -10.0], [x, -10.0])
+            })
+            .collect();
+        for letters in [2.5, 3.5].map(Lettering::for_capitals) {
+            let (below, _) = dimension_band_depths(&top, &none, letters);
+            let lanes = letters.standoff + 12.0 * letters.lane_pitch;
+            assert!(below >= lanes, "fixture: {below} mm holds thirteen lanes");
+            let (vgap, _) = crate::drawing::dimensioning::dimension_band_gaps(
+                std::slice::from_ref(&top),
+                &none,
+                crate::drawing::types::ProjectionAngle::Third,
+                letters,
+            );
+            assert!(
+                vgap >= below,
+                "{} mm capitals: {below} mm of lanes in a gap of {vgap} mm",
+                letters.cap_required
+            );
+        }
+    }
+
     /// Fewer than ten locations from one datum stay a stacked baseline.
     #[test]
     fn nine_locations_stay_stacked() {
         let view = ladder_view(9, 2.0);
-        let placed = place_dimensions(&view, 297.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         assert!(placed.iter().all(|p| !p.ordinate), "{placed:#?}");
     }
 
@@ -7558,15 +7988,28 @@ mod tests {
     #[test]
     fn an_ordinate_band_is_as_deep_as_its_widest_value() {
         let view = ladder_view(10, 2.0);
-        let placed = place_dimensions(&view, 0.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            0.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         let gr = view_geometry_rect(&view, 0.0).expect("view rect");
         let deepest = placed
             .iter()
             .filter(|p| p.ordinate)
             .map(|p| placed_text_box(p).y1 - gr.y1)
             .fold(0.0_f64, f64::max);
-        assert!(deepest > STANDOFF, "fixture: the band lies below the part");
-        let (below, left) = dimension_band_depths(&view, &std::collections::HashSet::new());
+        assert!(
+            deepest > Lettering::for_capitals(2.5).standoff,
+            "fixture: the band lies below the part"
+        );
+        let (below, left) = dimension_band_depths(
+            &view,
+            &std::collections::HashSet::new(),
+            Lettering::for_capitals(2.5),
+        );
         assert!(
             below >= deepest - 1e-9,
             "band depth below {below} must reach the deepest value {deepest}"
@@ -7595,7 +8038,13 @@ mod tests {
             pos_dim("8", [-10.0, -8.0], [-2.0, -8.0]),
             pos_dim("12", [-10.0, -4.0], [2.0, -4.0]),
         ];
-        let placed = place_dimensions(&view, 297.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(placed.len(), 3, "all three positions are drawn");
         for p in &placed {
             assert!(
@@ -7633,7 +8082,13 @@ mod tests {
             len_dim("BBBB", [0.0, 0.0], [10.0, 0.0]),
             len_dim("CCCCC", [-10.0, 0.0], [10.0, 0.0]),
         ];
-        let placed = place_dimensions(&view, 297.0, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(placed.len(), 3);
         let (a, b, c) = (
             level_of(&placed, "AAAA"),
@@ -7645,7 +8100,7 @@ mod tests {
             "the two links share a lane: {a} vs {b}"
         );
         assert!(
-            (c - a - STACK).abs() < 1e-9,
+            (c - a - Lettering::for_capitals(2.5).lane_pitch).abs() < 1e-9,
             "the overall dimension is one lane further out: {c} vs {a}"
         );
     }
@@ -7670,15 +8125,35 @@ mod tests {
 
         // Roomy frame: below, as always.
         let roomy = [10.0, 10.0, 400.0, 287.0];
-        let placed =
-            place_dimensions_routed(&view, 297.0, 0, &none, Some(roomy), &[], &[], &edits, unit);
+        let placed = place_dimensions_routed(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &none,
+            Some(roomy),
+            &[],
+            &[],
+            &edits,
+            unit,
+        );
         assert_eq!(placed.len(), 1);
         assert!(placed[0].line[0][1] > gr.y1, "below the view");
 
         // Frame ends 5 mm under the view: no lane fits below, so above.
         let tight = [10.0, 10.0, 400.0, gr.y1 + 5.0];
-        let placed =
-            place_dimensions_routed(&view, 297.0, 0, &none, Some(tight), &[], &[], &edits, unit);
+        let placed = place_dimensions_routed(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &none,
+            Some(tight),
+            &[],
+            &[],
+            &edits,
+            unit,
+        );
         assert_eq!(placed.len(), 1, "placed on the other side");
         assert!(placed[0].line[0][1] < gr.y0, "above the view");
 
@@ -7692,6 +8167,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &none,
             Some(tight),
@@ -7730,13 +8206,24 @@ mod tests {
         let edits = crate::drawing::dimension_edit::DimensionEdits::new();
         let unit = crate::units::LengthUnit::default();
         let frame = [10.0, 10.0, 400.0, 287.0];
-        let alone =
-            place_dimensions_routed(&view, 297.0, 0, &none, Some(frame), &[], &[], &edits, unit);
+        let alone = place_dimensions_routed(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &none,
+            Some(frame),
+            &[],
+            &[],
+            &edits,
+            unit,
+        );
         assert_eq!(alone.len(), 1);
         let line = strike_through(&placed_text_box(&alone[0]));
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &none,
             Some(frame),
@@ -7841,6 +8328,7 @@ mod tests {
             let placed = place_dimensions_routed(
                 &view,
                 297.0,
+                Lettering::for_capitals(2.5),
                 0,
                 &none,
                 Some(frame),
@@ -7878,13 +8366,24 @@ mod tests {
         let edits = crate::drawing::dimension_edit::DimensionEdits::new();
         let unit = crate::units::LengthUnit::default();
         let frame = [10.0, 10.0, 400.0, 287.0];
-        let alone =
-            place_dimensions_routed(&view, 297.0, 0, &none, Some(frame), &[], &[], &edits, unit);
+        let alone = place_dimensions_routed(
+            &view,
+            297.0,
+            Lettering::for_capitals(2.5),
+            0,
+            &none,
+            Some(frame),
+            &[],
+            &[],
+            &edits,
+            unit,
+        );
         assert_eq!(alone.len(), 1);
         let line = strike_through(&placed_text_box(&alone[0]));
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &none,
             Some(frame),
@@ -7933,6 +8432,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 400.0, 160.0]),
@@ -8015,6 +8515,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 400.0, 160.0]),
@@ -8034,7 +8535,7 @@ mod tests {
         );
         // The first lane above the view's top edge (sheet y 137).
         assert!(
-            (number.line[0][1] - (137.0 - STANDOFF)).abs() < 1e-9,
+            (number.line[0][1] - (137.0 - Lettering::for_capitals(2.5).standoff)).abs() < 1e-9,
             "the number kept the first lane: its line at y {}",
             number.line[0][1]
         );
@@ -8076,8 +8577,8 @@ mod tests {
         let mut stacks = view.clone();
         stacks.dimensions.retain(|d| d.kind != "radius");
         let none = std::collections::HashSet::new();
-        let with = dimension_band_depths(&view, &none);
-        let without = dimension_band_depths(&stacks, &none);
+        let with = dimension_band_depths(&view, &none, Lettering::for_capitals(2.5));
+        let without = dimension_band_depths(&stacks, &none, Lettering::for_capitals(2.5));
         assert!(
             (with.0 - without.0).abs() < 1e-9 && (with.1 - without.1).abs() < 1e-9,
             "depth with leaders {with:?}, stacks alone {without:?}"
@@ -8103,6 +8604,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 112.0, 287.0]),
@@ -8147,6 +8649,7 @@ mod tests {
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 10.0, 112.0, 287.0]),
@@ -8189,7 +8692,7 @@ mod tests {
         boss.entities = vec![31, 124];
         view.dimensions = vec![bore, boss];
         let tabled: std::collections::HashSet<u32> = [124].into_iter().collect();
-        let placed = place_dimensions(&view, 297.0, 0, &tabled);
+        let placed = place_dimensions(&view, 297.0, Lettering::for_capitals(2.5), 0, &tabled);
         let labels: Vec<&str> = placed.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(labels, vec!["BOSS"], "{labels:?}");
     }
@@ -8215,10 +8718,15 @@ mod tests {
             len_dim("CC", c0, c1),
             len_dim("AAAA", a0, a1),
         ];
-        let bottom = 157.0 + STANDOFF + 2.0 * STACK + EXT + 0.5;
+        let bottom = 157.0
+            + Lettering::for_capitals(2.5).standoff
+            + 2.0 * Lettering::for_capitals(2.5).lane_pitch
+            + EXT
+            + 0.5;
         let placed = place_dimensions_routed(
             &view,
             297.0,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             Some([10.0, 136.0, 400.0, bottom]),
@@ -8369,6 +8877,7 @@ pub(crate) mod aligned_tests {
             },
             dimensions: dims,
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: Vec::new(),
             hidden_circles: Vec::new(),
@@ -8385,7 +8894,13 @@ pub(crate) mod aligned_tests {
     pub(crate) fn placed_aligned() -> PlacedDimension {
         let view = aligned_view();
         assert_eq!(view.dimensions.len(), 1, "fixture: TOP offers the length");
-        let placed = place_dimensions(&view, SHEET_H, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            SHEET_H,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(placed.len(), 1, "placed: {placed:?}");
         placed.into_iter().next().unwrap()
     }
@@ -8468,6 +8983,7 @@ pub(crate) mod aligned_tests {
         let placed = place_dimensions_routed(
             &view,
             SHEET_H,
+            Lettering::for_capitals(2.5),
             0,
             &std::collections::HashSet::new(),
             None,
@@ -8507,7 +9023,13 @@ pub(crate) mod aligned_tests {
             ProjectionType::Top,
             0.5,
         );
-        let placed = place_dimensions(&view, SHEET_H, 0, &std::collections::HashSet::new());
+        let placed = place_dimensions(
+            &view,
+            SHEET_H,
+            Lettering::for_capitals(2.5),
+            0,
+            &std::collections::HashSet::new(),
+        );
         assert_eq!(placed.len(), 2, "both placed: {placed:?}");
         assert!(!crate::drawing::verify::on_each_others_lines(
             &placed[0], &placed[1]
@@ -8526,11 +9048,13 @@ pub(crate) mod aligned_tests {
         for deg in [-30.0_f64, -60.0, 45.0, -89.0, 10.0] {
             pd.text_rot_deg = deg;
             let b = placed_text_box(&pd);
-            let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
+            let w = pd.label.chars().count() as f64
+                * GLYPH_ADVANCE_EM
+                * Lettering::for_capitals(2.5).text;
             let (s, c) = deg.to_radians().sin_cos();
             for (x, y) in [
-                (-0.5 * w, -DIM_TEXT_FONT_MM),
-                (0.5 * w, -DIM_TEXT_FONT_MM),
+                (-0.5 * w, -Lettering::for_capitals(2.5).text),
+                (0.5 * w, -Lettering::for_capitals(2.5).text),
                 (0.5 * w, 0.0),
                 (-0.5 * w, 0.0),
             ] {
@@ -8619,12 +9143,13 @@ pub(crate) mod aligned_tests {
             b: [110.392, 94.0],
             label: "12".to_string(),
             dim_id: "w".to_string(),
-            text_w: 2.0 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM,
+            text_w: 2.0 * GLYPH_ADVANCE_EM * Lettering::for_capitals(2.5).text,
         };
         let none = |_: &PlacedDimension| 0_usize;
         assert!(place_aligned(
             &d,
             0,
+            Lettering::for_capitals(2.5),
             [0.0, 0.0],
             200.0,
             None,
@@ -8636,6 +9161,7 @@ pub(crate) mod aligned_tests {
         let first = place_aligned(
             &d,
             0,
+            Lettering::for_capitals(2.5),
             [0.0, 0.0],
             200.0,
             None,
@@ -8647,6 +9173,7 @@ pub(crate) mod aligned_tests {
         let second = place_aligned(
             &d,
             0,
+            Lettering::for_capitals(2.5),
             [0.0, 0.0],
             200.0,
             None,
@@ -8661,18 +9188,23 @@ pub(crate) mod aligned_tests {
             ];
             (m[0] - 105.196).hypot(m[1] - 97.0)
         };
-        assert!((off(&first) - STANDOFF).abs() < 1e-3, "{}", off(&first));
+        assert!(
+            (off(&first) - Lettering::for_capitals(2.5).standoff).abs() < 1e-3,
+            "{}",
+            off(&first)
+        );
         // Every lane crosses a drawn line, the first three of them: the
         // nearest lane crossing the fewest (one) is taken, not the first.
         let fewest = place_aligned(
             &d,
             0,
+            Lettering::for_capitals(2.5),
             [0.0, 0.0],
             200.0,
             None,
             &|_: &PlacedDimension| false,
             &|pd: &PlacedDimension| {
-                if (off(pd) - STANDOFF).abs() < 1e-3 {
+                if (off(pd) - Lettering::for_capitals(2.5).standoff).abs() < 1e-3 {
                     3
                 } else {
                     1
@@ -8681,12 +9213,20 @@ pub(crate) mod aligned_tests {
         )
         .unwrap();
         assert!(
-            (off(&fewest) - (STANDOFF + STACK)).abs() < 1e-3,
+            (off(&fewest)
+                - (Lettering::for_capitals(2.5).standoff
+                    + Lettering::for_capitals(2.5).lane_pitch))
+                .abs()
+                < 1e-3,
             "{}",
             off(&fewest)
         );
         assert!(
-            (off(&second) - (STANDOFF + STACK)).abs() < 1e-3,
+            (off(&second)
+                - (Lettering::for_capitals(2.5).standoff
+                    + Lettering::for_capitals(2.5).lane_pitch))
+                .abs()
+                < 1e-3,
             "{}",
             off(&second)
         );

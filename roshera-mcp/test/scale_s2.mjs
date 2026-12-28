@@ -173,8 +173,9 @@ const table = buildTable();
   // guidance_review, guidance_decide.
   // 165 -> 170 (2026-12-08, part graph): part_target_declare,
   // part_target_amend, part_node_begin, part_node_complete, part_graph.
-  if (table.size === 170) pass("table holds 170 tools (165 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 170`);
+  // 170 -> 171 (2026-12-27): gdt_thread -- which holes are tapped.
+  if (table.size === 171) pass("table holds 171 tools (166 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 171`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count
@@ -221,8 +222,9 @@ const table = buildTable();
   // 151 -> 159 (2026-12-03): the eight dimensioning tools of slice 2.
   // 159 -> 162 (2026-12-04): guidance_status, guidance_review, guidance_decide.
   // 162 -> 167 (2026-12-08): the five part-graph tools.
-  if (full.length === 167) pass("full surface exposes exactly 167 tools (meta excluded)");
-  else fail(`full surface exposes ${full.length}, expected 167`);
+  // 167 -> 168 (2026-12-27): gdt_thread.
+  if (full.length === 168) pass("full surface exposes exactly 168 tools (meta excluded)");
+  else fail(`full surface exposes ${full.length}, expected 168`);
   if (!full.some((n) => META_SURFACE.includes(n)))
     pass("full surface omits the meta-tools (they are the minimal-surface mechanism)");
   else fail("full surface unexpectedly includes meta-tools");

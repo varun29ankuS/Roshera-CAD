@@ -39,6 +39,7 @@ fn view(name: &str, projection: ProjectionType) -> ProjectedView {
         },
         dimensions: Vec::new(),
         centerlines: Vec::new(),
+        thread_marks: Vec::new(),
         hidden_polylines: Vec::new(),
         circles: Vec::new(),
         hidden_circles: Vec::new(),
@@ -81,6 +82,7 @@ fn hdim(id: &str, label: &str, x0: f64, x1: f64, d: f64, geo: &Rect2) -> PlacedD
         ext_breaks: Default::default(),
         ordinate: false,
         inspection: false,
+        lettering: crate::drawing::lettering::Lettering::for_capitals(2.5),
         arc: None,
     }
 }
@@ -111,6 +113,7 @@ fn leader(id: &str, label: &str, tip: [f64; 2], elbow: [f64; 2], w: f64) -> Plac
         ext_breaks: Default::default(),
         ordinate: false,
         inspection: false,
+        lettering: crate::drawing::lettering::Lettering::for_capitals(2.5),
         arc: None,
     }
 }
@@ -266,10 +269,36 @@ fn an_aligned_row_is_clean() {
 
 // ── TEXT-HEIGHT ───────────────────────────────────────────────────────────
 
+/// The title block's field names are the sheet's small print: 2.5 mm
+/// capitals meet the rule on every sheet, an A2 included, where every other
+/// text needs 3.5 mm. An ordinary record trips nothing.
+///
+/// Mutation: ask `cap_required` of the labels too -> the A2 block is found.
 #[test]
-fn title_block_labels_under_2_5_mm_get_text_height() {
-    let d = sheet(SheetSize::A4);
-    let mut l = layout_of(&d, &[GEO], vec![hdim("a", "60", 100.0, 160.0, 10.0, &GEO)]);
+fn title_block_labels_of_2_5_mm_meet_text_height_on_every_sheet() {
+    for size in [SheetSize::A4, SheetSize::A3, SheetSize::A2, SheetSize::A0] {
+        let d = sheet(size);
+        let mut l = layout_of(&d, &[GEO], Vec::new());
+        let tb = crate::drawing::title_block::title_block_layout(&d).outer;
+        l.items
+            .push(item(SheetItemKind::TitleBlock, tb, None, None));
+        let map = space_map(&d, &l);
+        assert!(
+            !has_rule(&map, Rule::TextHeight),
+            "{size:?}: {:#?}",
+            map.findings
+        );
+        assert!((map.min_text_height_mm.expect("text") - 2.52).abs() < 1e-9);
+    }
+}
+
+/// A value too long for its cell is set smaller, and the rule says so: under
+/// the least height it is an error.
+#[test]
+fn a_title_block_value_squeezed_under_2_5_mm_gets_text_height() {
+    let mut d = sheet(SheetSize::A4);
+    d.title_block.material = "Stainless steel 316L, cold rolled, 2B finish".into();
+    let mut l = layout_of(&d, &[GEO], Vec::new());
     let tb = crate::drawing::title_block::title_block_layout(&d).outer;
     l.items
         .push(item(SheetItemKind::TitleBlock, tb, None, None));
@@ -277,24 +306,29 @@ fn title_block_labels_under_2_5_mm_get_text_height() {
     let f = map
         .space("title-block")
         .and_then(|s| s.findings.iter().find(|f| f.rule == Rule::TextHeight))
-        .expect("the 2.4 mm field labels are 1.68 mm capitals");
+        .expect("the material is set smaller");
     assert_eq!(f.severity, Severity::Error);
     assert!(f.measured < TEXT_HEIGHT_MIN_MM);
-    // A4: 2.52 mm dimension capitals meet the minimum.
-    assert!(!rules_in(&map, "view:FRONT/band:top/lane:1").contains(&Rule::TextHeight));
 }
 
+/// 3.5 mm capitals start at A2 (the founder's rule, 2026-11-26): a number
+/// laid out in the small lettering is found there, and one in the sheet's own
+/// is not.
 #[test]
 fn dimension_text_under_3_5_mm_on_a2_gets_text_height() {
     let d = sheet(SheetSize::A2);
-    let l = layout_of(&d, &[GEO], vec![hdim("a", "60", 100.0, 160.0, 10.0, &GEO)]);
-    let map = space_map(&d, &l);
+    let mut dim = hdim("a", "60", 100.0, 160.0, 10.0, &GEO);
+    let map = space_map(&d, &layout_of(&d, &[GEO], vec![dim.clone()]));
     let f = map
         .space("view:FRONT/band:top/lane:1")
         .and_then(|s| s.findings.iter().find(|f| f.rule == Rule::TextHeight))
         .expect("2.52 mm capitals on A2");
     assert_eq!(f.severity, Severity::Warning);
-    assert_eq!(f.tolerance.min, Some(TEXT_HEIGHT_LARGE_SHEET_MM));
+    assert_eq!(f.tolerance.min, Some(3.5));
+    assert_eq!(map.text_height_required_mm, 3.5);
+    dim.lettering = crate::drawing::Lettering::for_capitals(3.5);
+    let map = space_map(&d, &layout_of(&d, &[GEO], vec![dim]));
+    assert!(!has_rule(&map, Rule::TextHeight), "{:#?}", map.findings);
 }
 
 #[test]
@@ -305,6 +339,37 @@ fn dimension_text_of_2_5_mm_on_a3_meets_text_height() {
     let l = layout_of(&d, &[GEO], vec![hdim("a", "60", 100.0, 160.0, 10.0, &GEO)]);
     let map = space_map(&d, &l);
     assert!(!rules_in(&map, "view:FRONT/band:top/lane:1").contains(&Rule::TextHeight));
+    assert_eq!(map.text_height_required_mm, 2.5);
+}
+
+/// `LANE-PITCH` judges a lane by the sheet's own lettering: the pitch the
+/// layout sets is clean on an A2 as on an A4, and an A4's pitch on an A2 --
+/// too tight for its letters -- is found.
+#[test]
+fn lane_pitch_follows_the_lettering() {
+    let rows = |size: SheetSize, letters: crate::drawing::Lettering| {
+        let d = sheet(size);
+        let dims = vec![
+            hdim("a", "60", 100.0, 160.0, letters.standoff, &GEO),
+            hdim(
+                "b",
+                "60",
+                100.0,
+                160.0,
+                letters.standoff + letters.lane_pitch,
+                &GEO,
+            ),
+        ];
+        has_rule(
+            &space_map(&d, &layout_of(&d, &[GEO], dims)),
+            Rule::LanePitch,
+        )
+    };
+    let small = crate::drawing::Lettering::for_capitals(2.5);
+    let large = crate::drawing::Lettering::for_capitals(3.5);
+    assert!(!rows(SheetSize::A4, small));
+    assert!(!rows(SheetSize::A2, large));
+    assert!(rows(SheetSize::A2, small));
 }
 
 // ── TRAILING-ZERO ─────────────────────────────────────────────────────────
@@ -736,7 +801,10 @@ fn a_datum_symbol_stands_on_its_features_frame() {
         Some(0),
         Some("\u{23E5} 0.05"),
     ));
-    let stand = crate::drawing::layout::hosted_datum_box(&FRAME_BOX);
+    let stand = crate::drawing::layout::hosted_datum_box(
+        &FRAME_BOX,
+        crate::drawing::Lettering::for_capitals(2.5),
+    );
     on.items
         .push(item(SheetItemKind::DatumSymbol, stand, Some(0), Some("A")));
     assert!(
@@ -777,7 +845,7 @@ fn an_unhosted_datum_symbol_never_stands_on_a_dimension_line() {
     let d = datum_sheet(false);
     let dim = hdim("d1", "40", 110.0, 150.0, 10.0, &GEO); // line at y 90
     let tip_box = |x: f64, y: f64| {
-        let h = crate::drawing::layout::GDT_DATUM_TRI_H;
+        let h = crate::drawing::layout::datum_triangle_height(2.8);
         Rect2 {
             x0: x - 2.8,
             y0: y - h - 5.6,

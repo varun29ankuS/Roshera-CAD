@@ -357,6 +357,7 @@ pub(crate) fn project_solid_view_shell(
         extent: ViewExtent::empty(),
         dimensions: Vec::new(),
         centerlines: Vec::new(),
+        thread_marks: Vec::new(),
         hidden_polylines: Vec::new(),
         circles: Vec::new(),
         hidden_circles: Vec::new(),

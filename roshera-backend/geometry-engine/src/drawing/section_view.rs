@@ -386,6 +386,14 @@ fn section_view_inner(
     stage("back_of_plane_outline");
     let centerlines = section_centerlines(model, solid_id, plane_origin, n, u, v);
     stage("section_centerlines");
+    let page = super::thread_marks::Page {
+        origin: plane_origin,
+        right: u,
+        up: v,
+        cut: true,
+    };
+    let holes = super::thread_marks::threaded_holes(model, solid_id);
+    let thread_marks = super::thread_marks::thread_marks(model, &holes, &page, &[], &[]);
 
     // The view's DECLARED extent additionally folds in the back-of-plane
     // OUTLINE just added, so nothing the caller places on the sheet is
@@ -468,6 +476,7 @@ fn section_view_inner(
         },
         dimensions: Vec::new(),
         centerlines,
+        thread_marks,
         hidden_polylines: Vec::new(),
         circles: Vec::new(),
         hidden_circles: Vec::new(),

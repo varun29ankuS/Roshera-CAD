@@ -28,27 +28,23 @@
 
 use sha2::{Digest, Sha256};
 
-use super::layout::{Rect2, GLYPH_ADVANCE_EM};
+use super::layout::{sans_text_width_mm, Rect2, GLYPH_ADVANCE_EM};
+use super::lettering::Lettering;
 use super::sheet_certificate::certify_drawing;
 use super::svg::{format_scale, frame_margins, title_block_size};
 use super::types::{Drawing, ProjectionAngle, RenderFacts, SheetStamp, ViewSource};
 use crate::primitives::topology_builder::BRepModel;
 
-/// Label lettering (mm): the small caps tag at a cell's top-left.
-pub const LABEL_FONT_MM: f64 = 2.4;
-/// Field value lettering (mm) and the smallest it may step down to.
-pub const VALUE_FONT_MM: f64 = 3.6;
+/// The smallest a value may step down to before it is clipped (mm).
 pub const VALUE_MIN_FONT_MM: f64 = 1.8;
-/// Title headline lettering (mm) -- ISO 7200 large lettering.
-pub const TITLE_FONT_MM: f64 = 7.0;
-/// Drawing-number headline lettering (mm, monospace).
-pub const DRWG_NO_FONT_MM: f64 = 5.4;
 /// Inner padding (mm) between a cell's border and its text.
 pub const PAD_MM: f64 = 1.6;
-/// Baseline of the label below the cell top (mm).
-const LABEL_BASELINE_MM: f64 = 2.9;
-/// The value may not rise above this (mm below the cell top): clear of the label.
-const VALUE_TOP_CLEAR_MM: f64 = 3.3;
+/// Letter spacing of a label, as the stylesheet sets it (mm).
+const LABEL_SPACING_MM: f64 = 0.08;
+/// Least gap (mm) between a value's baseline and the cell's bottom border.
+const VALUE_BOTTOM_CLEAR_MM: f64 = 0.8;
+/// Least gap (mm) between two lines of one cell.
+const LINE_GAP_MM: f64 = 0.6;
 /// Average advance of a monospace glyph, as a fraction of the font size.
 const MONO_ADVANCE_EM: f64 = 0.6;
 
@@ -72,6 +68,8 @@ pub struct TbCell {
     pub key: &'static str,
     /// The label inked at the top-left, e.g. `"MATERIAL"`.
     pub label: &'static str,
+    /// The size the label is set at (mm).
+    pub label_font_mm: f64,
     /// The value as inked: already fitted (font stepped down, then clipped
     /// with an ellipsis only below [`VALUE_MIN_FONT_MM`]).
     pub value: String,
@@ -111,11 +109,11 @@ impl TbCell {
     /// Box of the label text.
     pub fn label_box(&self) -> Rect2 {
         let x = self.rect.x0 + PAD_MM;
-        let y = self.rect.y0 + LABEL_BASELINE_MM;
-        let w = self.label.chars().count() as f64 * GLYPH_ADVANCE_EM * LABEL_FONT_MM;
+        let y = self.rect.y0 + self.label_font_mm;
+        let w = self.label.chars().count() as f64 * GLYPH_ADVANCE_EM * self.label_font_mm;
         Rect2 {
             x0: x,
-            y0: y - LABEL_FONT_MM,
+            y0: y - self.label_font_mm,
             x1: x + w,
             y1: y,
         }
@@ -255,10 +253,87 @@ pub fn title_block_layout(drawing: &Drawing) -> TitleBlockLayout {
     layout_at(drawing, x, y, w, h)
 }
 
+/// One field of a title block row, before the row's columns are set out.
+struct RowField {
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    style: CellStyle,
+    /// The column's share of the row.
+    weight: f64,
+    /// Width (mm) of anything drawn beside the value.
+    reserve: f64,
+}
+
+impl RowField {
+    fn new(key: &'static str, label: &'static str, value: String, weight: f64) -> Self {
+        Self {
+            key,
+            label,
+            value,
+            style: CellStyle::Field,
+            weight,
+            reserve: 0.0,
+        }
+    }
+}
+
+/// Where a value of font size `font` sits in a cell `h` high at `y0`: at 0.8
+/// of the height, lower when the label's line above it needs the room.
+fn value_baseline(y0: f64, h: f64, label_h: f64, font: f64) -> f64 {
+    y0 + (h * 0.80)
+        .max(label_h + font)
+        .min(h - VALUE_BOTTOM_CLEAR_MM)
+}
+
+/// The column widths of one row `w` wide: by weight, except that a column too
+/// narrow for its label, and then for its value at full height, takes what it
+/// lacks from the columns with room to spare. A value is set smaller only
+/// when its whole row is full.
+fn column_widths(fields: &[RowField], w: f64, letters: Lettering) -> Vec<f64> {
+    let total: f64 = fields.iter().map(|f| f.weight).sum();
+    let mut widths: Vec<f64> = fields.iter().map(|f| w * f.weight / total).collect();
+    let label = |f: &RowField| {
+        let em = letters.field_label;
+        let n = f.label.chars().count() as f64;
+        (n * GLYPH_ADVANCE_EM * em).max(sans_text_width_mm(f.label, em))
+            + n * LABEL_SPACING_MM
+            + 2.0 * PAD_MM
+    };
+    let labels: Vec<f64> = fields.iter().map(label).collect();
+    let whole: Vec<f64> = fields
+        .iter()
+        .zip(&labels)
+        .map(|(f, l)| l.max(letters.width(&f.value) + 2.0 * PAD_MM + f.reserve))
+        .collect();
+    for need in [&labels, &whole] {
+        let lack: f64 = widths.iter().zip(need).map(|(w, n)| (n - w).max(0.0)).sum();
+        let spare: f64 = widths.iter().zip(need).map(|(w, n)| (w - n).max(0.0)).sum();
+        if lack <= 1e-9 {
+            continue;
+        }
+        let moved = lack.min(spare);
+        for (width, n) in widths.iter_mut().zip(need) {
+            let gap = n - *width;
+            *width += if gap > 0.0 {
+                gap * moved / lack
+            } else {
+                gap * moved / spare.max(1e-9)
+            };
+        }
+    }
+    widths
+}
+
 fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLayout {
     let tb = &drawing.title_block;
-    let band_h = h * 0.19;
-    let row1_h = h * 0.31;
+    let letters = drawing.lettering();
+    // The label's line at the top of every cell: its value stays under it.
+    let label_h = letters.field_label;
+    let band_h = h * 0.20;
+    // The title's row holds its label, the title and a supplementary title.
+    let row1_h = (h * 0.31)
+        .max(label_h + letters.title + LINE_GAP_MM + letters.text + VALUE_BOTTOM_CLEAR_MM);
     let row_h = (h - band_h - row1_h) * 0.5;
     let y_band = y;
     let y1 = y_band + band_h;
@@ -266,14 +341,13 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
     let y3 = y2 + row_h;
 
     let mut cells: Vec<TbCell> = Vec::new();
-    // Split [x, x+w] by weights into cell rects on one row.
-    let split = |weights: &[f64], y0: f64, hh: f64| -> Vec<Rect2> {
-        let total: f64 = weights.iter().sum();
+    // One row of field cells across the block. `reserve` is what else a cell
+    // draws beside its value.
+    let row = |fields: &[RowField], y0: f64, hh: f64| -> Vec<Rect2> {
         let mut cx = x;
-        weights
-            .iter()
-            .map(|wt| {
-                let cw = w * wt / total;
+        column_widths(fields, w, letters)
+            .into_iter()
+            .map(|cw| {
                 let r = Rect2 {
                     x0: cx,
                     y0,
@@ -287,29 +361,24 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
     };
 
     // A left-aligned field cell.
-    let field = |key: &'static str,
-                 label: &'static str,
-                 value: String,
-                 rect: Rect2,
-                 style: CellStyle,
-                 reserve_right: f64|
-     -> TbCell {
-        let room = rect.width() - 2.0 * PAD_MM - reserve_right;
-        let baseline = rect.y0 + rect.height() * 0.80;
-        let max_font = VALUE_FONT_MM.min(baseline - rect.y0 - VALUE_TOP_CLEAR_MM);
+    let field = |f: RowField, rect: Rect2| -> TbCell {
+        let room = rect.width() - 2.0 * PAD_MM - f.reserve;
+        let baseline = value_baseline(rect.y0, rect.height(), label_h, letters.text);
+        let max_font = letters.text.min(baseline - rect.y0 - label_h);
         let (value, font) = fit(
-            &value,
+            &f.value,
             room,
             max_font.max(VALUE_MIN_FONT_MM),
             VALUE_MIN_FONT_MM,
             GLYPH_ADVANCE_EM,
         );
         TbCell {
-            key,
-            label,
+            key: f.key,
+            label: f.label,
+            label_font_mm: letters.field_label,
             value,
             rect,
-            style,
+            style: f.style,
             value_font_mm: font,
             value_x: rect.x0 + PAD_MM,
             value_baseline: baseline,
@@ -319,51 +388,41 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
     };
 
     // ── Band: general tolerances | projection | scale ──────────────────────
-    let band = split(&[1.5, 1.3, 0.8], y_band, band_h);
-    cells.push(field(
-        "general_tolerance",
-        "GENERAL TOLERANCES",
-        tolerance_label(drawing),
-        band[0],
-        CellStyle::Field,
-        0.0,
-    ));
     // The symbol sits at the right of its cell, below the label line.
-    let proj_rect = band[1];
-    let sym_h = (band_h - VALUE_TOP_CLEAR_MM - 0.8).clamp(2.5, 6.5);
-    let sym_w = (sym_h * 1.75).min(proj_rect.width() * 0.4);
-    let sym_cy = proj_rect.y0 + VALUE_TOP_CLEAR_MM + 0.5 * (band_h - VALUE_TOP_CLEAR_MM);
+    let sym_h = (band_h - label_h - VALUE_BOTTOM_CLEAR_MM).clamp(2.5, 6.5);
+    let sym_w = sym_h * 1.75;
+    let projection = match drawing.projection {
+        ProjectionAngle::First => "FIRST ANGLE",
+        ProjectionAngle::Third => "THIRD ANGLE",
+    };
+    let scale = drawing
+        .views
+        .first()
+        .map(|v| format_scale(v.scale))
+        .unwrap_or_else(|| "1:1".to_string());
+    let band = vec![
+        RowField::new(
+            "general_tolerance",
+            "GENERAL TOLERANCES",
+            tolerance_label(drawing),
+            1.5,
+        ),
+        RowField {
+            reserve: sym_w + PAD_MM,
+            ..RowField::new("projection", "PROJECTION", projection.to_string(), 1.3)
+        },
+        RowField::new("scale", "SCALE", scale, 0.8),
+    ];
+    let rects = row(&band, y_band, band_h);
+    let proj_rect = rects[1];
+    let sym_cy = proj_rect.y0 + label_h + 0.5 * (band_h - label_h);
     let symbol = Rect2 {
         x0: proj_rect.x1 - PAD_MM - sym_w,
         y0: sym_cy - 0.5 * sym_h,
         x1: proj_rect.x1 - PAD_MM,
         y1: sym_cy + 0.5 * sym_h,
     };
-    let projection = match drawing.projection {
-        ProjectionAngle::First => "FIRST ANGLE",
-        ProjectionAngle::Third => "THIRD ANGLE",
-    };
-    cells.push(field(
-        "projection",
-        "PROJECTION",
-        projection.to_string(),
-        proj_rect,
-        CellStyle::Field,
-        sym_w + PAD_MM,
-    ));
-    let scale = drawing
-        .views
-        .first()
-        .map(|v| format_scale(v.scale))
-        .unwrap_or_else(|| "1:1".to_string());
-    cells.push(field(
-        "scale",
-        "SCALE",
-        scale,
-        band[2],
-        CellStyle::Field,
-        0.0,
-    ));
+    cells.extend(band.into_iter().zip(rects).map(|(f, r)| field(f, r)));
 
     // ── Row 1: logo | title | drawing number ───────────────────────────────
     let logo_w = (w * 0.13).clamp(20.0, 30.0);
@@ -390,13 +449,25 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
         let room = title_rect.width() - 2.0 * PAD_MM;
         let supp = tb.supplementary_title.trim();
         let (baseline, sub) = if supp.is_empty() {
-            (title_rect.y0 + row1_h * 0.80, None)
-        } else {
-            let sub_base = title_rect.y0 + row1_h * 0.90;
-            let sub_font = (row1_h * 0.21).clamp(VALUE_MIN_FONT_MM, 3.2);
-            let (text, font) = fit(supp, room, sub_font, VALUE_MIN_FONT_MM, GLYPH_ADVANCE_EM);
             (
-                title_rect.y0 + row1_h * 0.62,
+                value_baseline(title_rect.y0, row1_h, label_h, letters.title),
+                None,
+            )
+        } else {
+            let (text, font) = fit(
+                supp,
+                room,
+                letters.text,
+                VALUE_MIN_FONT_MM,
+                GLYPH_ADVANCE_EM,
+            );
+            // The two lines centred in what the label leaves of the row.
+            let lines = letters.title + LINE_GAP_MM + letters.text;
+            let spare = (row1_h - label_h - VALUE_BOTTOM_CLEAR_MM - lines).max(0.0);
+            let title_base = title_rect.y0 + label_h + 0.5 * spare + letters.title;
+            let sub_base = title_base + LINE_GAP_MM + letters.text;
+            (
+                title_base,
                 Some(SubLine {
                     text,
                     font_mm: font,
@@ -405,7 +476,7 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
                 }),
             )
         };
-        let max_font = TITLE_FONT_MM.min(baseline - title_rect.y0 - VALUE_TOP_CLEAR_MM);
+        let max_font = letters.title.min(baseline - title_rect.y0 - label_h);
         let (value, font) = fit(
             &dash(&drawing.name),
             room,
@@ -416,6 +487,7 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
         cells.push(TbCell {
             key: "title",
             label: "TITLE",
+            label_font_mm: letters.field_label,
             value,
             rect: title_rect,
             style: CellStyle::Headline,
@@ -428,8 +500,8 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
     }
     {
         let room = no_rect.width() - 2.0 * PAD_MM;
-        let baseline = no_rect.y0 + row1_h * 0.80;
-        let max_font = DRWG_NO_FONT_MM.min(baseline - no_rect.y0 - VALUE_TOP_CLEAR_MM);
+        let baseline = value_baseline(no_rect.y0, row1_h, label_h, letters.drawing_number);
+        let max_font = letters.drawing_number.min(baseline - no_rect.y0 - label_h);
         let (value, font) = fit(
             &drawing_number(drawing),
             room,
@@ -440,6 +512,7 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
         cells.push(TbCell {
             key: "drawing_number",
             label: "DRAWING NO.",
+            label_font_mm: letters.field_label,
             value,
             rect: no_rect,
             style: CellStyle::Mono,
@@ -452,54 +525,41 @@ fn layout_at(drawing: &Drawing, x: f64, y: f64, w: f64, h: f64) -> TitleBlockLay
     }
 
     // ── Row 2: created | approved | date | material | mass | units ─────────
-    let r2 = split(&[1.15, 1.15, 1.0, 1.6, 0.95, 0.65], y2, row_h);
     let unit = drawing.document_unit.suffix().to_string();
-    for (i, (key, label, value)) in [
-        ("drawn_by", "CREATED BY", dash(&tb.drawn_by)),
-        ("approved_by", "APPROVED BY", dash(&tb.approved_by)),
-        ("date", "DATE", dash(&tb.date)),
-        ("material", "MATERIAL", dash(&tb.material)),
-        ("mass", "MASS", mass_label(drawing)),
-        ("units", "UNITS", unit),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        cells.push(field(key, label, value, r2[i], CellStyle::Field, 0.0));
-    }
+    let row2 = vec![
+        RowField::new("drawn_by", "CREATED BY", dash(&tb.drawn_by), 1.15),
+        RowField::new("approved_by", "APPROVED BY", dash(&tb.approved_by), 1.15),
+        RowField::new("date", "DATE", dash(&tb.date), 1.0),
+        RowField::new("material", "MATERIAL", dash(&tb.material), 1.6),
+        RowField::new("mass", "MASS", mass_label(drawing), 0.95),
+        RowField::new("units", "UNITS", unit, 0.65),
+    ];
 
     // ── Row 3: status | document type | verified | sheet | rev | size ──────
-    let r3 = split(&[1.15, 1.45, 1.45, 0.85, 0.55, 0.65], y3, row_h);
     let sheet_label = format!(
         "{} OF {}",
         tb.sheet_index.max(1),
         tb.sheet_count.max(tb.sheet_index.max(1))
     );
-    let row3 = [
-        (
-            "status",
-            "STATUS",
-            status(drawing).to_string(),
-            CellStyle::Strong,
-        ),
-        (
+    let row3 = vec![
+        RowField {
+            style: CellStyle::Strong,
+            ..RowField::new("status", "STATUS", status(drawing).to_string(), 1.15)
+        },
+        RowField::new(
             "document_type",
             "DOCUMENT TYPE",
             dash(&tb.document_type),
-            CellStyle::Field,
+            1.45,
         ),
-        (
-            "verified",
-            "VERIFIED",
-            verification_label(drawing),
-            CellStyle::Field,
-        ),
-        ("sheet", "SHEET", sheet_label, CellStyle::Field),
-        ("revision", "REV", dash(&tb.revision), CellStyle::Field),
-        ("size", "SIZE", drawing.sheet_size.label(), CellStyle::Field),
+        RowField::new("verified", "VERIFIED", verification_label(drawing), 1.45),
+        RowField::new("sheet", "SHEET", sheet_label, 0.85),
+        RowField::new("revision", "REV", dash(&tb.revision), 0.55),
+        RowField::new("size", "SIZE", drawing.sheet_size.label(), 0.65),
     ];
-    for (i, (key, label, value, style)) in row3.into_iter().enumerate() {
-        cells.push(field(key, label, value, r3[i], style, 0.0));
+    for (fields, y0) in [(row2, y2), (row3, y3)] {
+        let rects = row(&fields, y0, row_h);
+        cells.extend(fields.into_iter().zip(rects).map(|(f, r)| field(f, r)));
     }
 
     TitleBlockLayout {

@@ -12062,6 +12062,16 @@ pub(crate) fn build_router(state: AppState) -> Router {
             "/api/agent/parts/{id}/size-tolerance/{annotation_id}",
             delete(handlers::gdt::delete_size_tolerance_handler),
         )
+        // Which holes are tapped: asked, proposed, confirmed.
+        .route(
+            "/api/agent/parts/{id}/threads",
+            get(handlers::threads::list_threads_handler)
+                .post(handlers::threads::state_thread_handler),
+        )
+        .route(
+            "/api/agent/parts/{id}/threads/{annotation_id}",
+            delete(handlers::threads::delete_thread_handler),
+        )
         .route(
             "/api/agent/parts/{id}/gdt",
             get(handlers::gdt::get_gdt_handler),

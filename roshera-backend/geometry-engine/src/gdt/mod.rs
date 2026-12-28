@@ -40,6 +40,7 @@ pub mod fit;
 pub mod iso286;
 pub mod model;
 pub mod sidecar;
+pub mod thread;
 pub mod verify;
 
 pub use drf::{
@@ -52,6 +53,7 @@ pub use model::{
     GeometricCharacteristic, MaterialModifier, ToleranceBound,
 };
 pub use sidecar::{AnnotationHome, GdtSidecar};
+pub use thread::ThreadClaim;
 pub use verify::{
     evaluate, Conformance, ConformanceResult, Conforms, DatumStatus, ResolvedFrame, Verdict,
 };

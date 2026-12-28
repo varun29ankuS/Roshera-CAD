@@ -330,3 +330,81 @@ fn the_iso_7200_check_is_advisory_and_names_each_gap() {
     d.name = "Mounting plate".into();
     assert!(check_iso_7200(&d).is_empty(), "{:?}", check_iso_7200(&d));
 }
+
+/// Every label, and every value of an ordinary record, is at full height in
+/// its cell: a column too narrow for its text by weight takes the room from
+/// its neighbours, and no two texts of a cell overlap.
+///
+/// Mutation: return the weighted widths from `column_widths` unchanged -> the
+/// date's cell on A2 sets "2026-12-27" smaller -> RED.
+#[test]
+fn an_ordinary_record_is_set_at_full_height_on_every_sheet_size() {
+    use geometry_engine::drawing::types::SheetStamp;
+    let mut m = BRepModel::new();
+    let s = bored_plate(&mut m);
+    let mut d = sheet(&m, s);
+    d.title_block.drawn_by = "V. SHARMA".into();
+    d.title_block.date = "2026-12-27".into();
+    d.title_block.material = "S275".into();
+    d.title_block.document_type = "PART DRAWING".into();
+    d.title_block.supplementary_title = "LEFT HAND".into();
+    d.name = "BORED PLATE".into();
+    for (verdict, not_dimensioned) in [("SOUND 1a2b3c4d", 0), ("INCOMPLETE (3)", 3)] {
+        d.render_facts.verification = Some(SheetStamp {
+            sound: true,
+            digest: "1a2b3c4d".into(),
+            not_dimensioned,
+        });
+        for size in [
+            SheetSize::A4,
+            SheetSize::A3,
+            SheetSize::A2,
+            SheetSize::A1,
+            SheetSize::A0,
+        ] {
+            d.sheet_size = size;
+            let letters = d.lettering();
+            let tb = title_block_layout(&d);
+            assert_eq!(tb.cell("verified").expect("verdict").value, verdict);
+            for c in &tb.cells {
+                let full = match c.key {
+                    "title" => letters.title,
+                    "drawing_number" => letters.drawing_number,
+                    _ => letters.text,
+                };
+                assert!(
+                    (c.value_font_mm - full).abs() < 1e-9,
+                    "{size:?}: '{}' = '{}' set at {:.2} of {full} mm",
+                    c.key,
+                    c.value,
+                    c.value_font_mm
+                );
+                let (label, value) = (c.label_box(), c.value_box());
+                assert!(
+                    !label.intersects(&value, 0.0),
+                    "{size:?}: '{}' {label:?} over {value:?}",
+                    c.key
+                );
+                assert!(
+                    label.x1 <= c.rect.x1 && value.x1 <= c.rect.x1 && value.y1 <= c.rect.y1,
+                    "{size:?}: '{}' leaves its cell",
+                    c.key
+                );
+            }
+            // The columns of a row fill the block exactly.
+            for keys in [
+                ["drawn_by", "units"],
+                ["status", "size"],
+                ["general_tolerance", "scale"],
+            ] {
+                let [a, b] = keys.map(|k| tb.cell(k).expect("cell").rect);
+                assert!((a.x0 - tb.outer.x0).abs() < 1e-9 && (b.x1 - tb.outer.x1).abs() < 1e-9);
+            }
+            // The supplementary title is under the title, inside its cell.
+            let t = tb.cell("title").expect("title");
+            let sub = t.sub.as_ref().expect("supplementary title");
+            assert!((sub.font_mm - letters.text).abs() < 1e-9);
+            assert!(sub.baseline - sub.font_mm >= t.value_baseline && sub.baseline < t.rect.y1);
+        }
+    }
+}

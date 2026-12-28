@@ -1432,7 +1432,8 @@ impl BRepModel {
                 ),
                 // A dimensional annotation on an edge is not an edge-form check;
                 // skip it here (it belongs on a face).
-                crate::gdt::model::Annotation::Dimensional(_) => None,
+                crate::gdt::model::Annotation::Dimensional(_)
+                | crate::gdt::model::Annotation::Thread(_) => None,
             })
             .collect()
     }

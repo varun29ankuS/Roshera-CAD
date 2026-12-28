@@ -172,9 +172,6 @@ const DETAIL_MAX_PAPER_MM: f64 = 150.0;
 /// round them to read the geometry they sit in.
 const DETAIL_MIN_RADIUS_MM: f64 = 4.0;
 
-/// Paper kept round a placed detail for its dimensions and its title, mm.
-const DETAIL_PAD_MM: f64 = super::verify::DIM_MARGIN_MM;
-
 /// A location from the datum this module can restate as a chain: a
 /// `"position"` with provenance and a datum, not already a chain.
 fn chainable(d: &super::dimensioning::Dimension2d) -> bool {
@@ -264,6 +261,10 @@ fn clipped_view(
             })
         })
         .collect();
+    for mark in &mut v.thread_marks {
+        mark.within = Some([c[0], c[1], r]);
+    }
+    v.thread_marks.retain(|m| !m.lines(v.scale).is_empty());
     v.dimensions = Vec::new();
     v.shaded_raster = None;
     v.extent = super::types::ViewExtent {
@@ -277,13 +278,14 @@ fn clipped_view(
 
 /// Where a detail of disc `(c, r)` drawn at `k` goes on `drawing`: the view's
 /// position of the first free rect a deterministic scan finds, the detail's
-/// geometry with [`DETAIL_PAD_MM`] of paper round it for its dimensions and
-/// title, clear of every inked item (a dimensioned view with its dimension
+/// geometry with the sheet's dimension margin of paper round it for its dimensions
+/// and title, clear of every inked item (a dimensioned view with its dimension
 /// footprint). `None` when the sheet has no such paper.
 fn free_slot(drawing: &super::types::Drawing, c: [f64; 2], r: f64, k: f64) -> Option<[f64; 2]> {
     let w = drawing.sheet().width();
     let h = drawing.sheet().height();
     let (ml, mr, mt, mb) = super::svg::frame_margins(&drawing.sheet_size);
+    let pad = drawing.lettering().dimension_margin();
     let layout = super::layout::compute_layout(drawing);
     let obstacles: Vec<super::layout::Rect2> = layout
         .items
@@ -296,16 +298,16 @@ fn free_slot(drawing: &super::types::Drawing, c: [f64; 2], r: f64, k: f64) -> Op
                     .and_then(|i| drawing.views.get(i))
                     .is_some_and(|v| !v.dimensions.is_empty());
             if dimensioned {
-                b.x0 -= super::verify::DIM_MARGIN_MM;
-                b.y0 -= super::verify::DIM_MARGIN_MM;
-                b.x1 += super::verify::DIM_MARGIN_MM;
-                b.y1 += super::verify::DIM_MARGIN_MM;
+                b.x0 -= pad;
+                b.y0 -= pad;
+                b.x1 += pad;
+                b.y1 += pad;
             }
             b
         })
         .collect();
     const STEP: f64 = 4.0;
-    let side = 2.0 * r * k + 2.0 * DETAIL_PAD_MM;
+    let side = 2.0 * r * k + 2.0 * pad;
     let (x_lo, x_hi) = (ml + 2.0, w - mr - 2.0 - side);
     let (y_lo, y_hi) = (mt + 2.0, h - mb - 2.0 - side);
     if x_hi <= x_lo || y_hi <= y_lo {
@@ -329,8 +331,8 @@ fn free_slot(drawing: &super::types::Drawing, c: [f64; 2], r: f64, k: f64) -> Op
             // The geometry sits in the middle of the free rect: invert the
             // render transform (sheet_x = pos.x + x * k, sheet_y_top =
             // (h - pos.y) - y * k).
-            let geo_x0 = x0 + DETAIL_PAD_MM;
-            let geo_y_top = y0 + DETAIL_PAD_MM;
+            let geo_x0 = x0 + pad;
+            let geo_y_top = y0 + pad;
             return Some([geo_x0 - (c[0] - r) * k, h - geo_y_top - (c[1] + r) * k]);
         }
     }
@@ -800,6 +802,7 @@ mod build_tests {
             },
             dimensions: Vec::new(),
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: Vec::new(),
             hidden_circles: Vec::new(),

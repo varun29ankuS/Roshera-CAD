@@ -13,6 +13,7 @@ pub mod export;
 pub mod gdt;
 pub mod hierarchy;
 pub mod session;
+pub mod threads;
 pub mod timeline;
 
 // AUDIT-M6: `handlers::cache` and `handlers::scene` removed — both

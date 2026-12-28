@@ -67,11 +67,13 @@
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::drawing::hole_features::recognize_hole_stacks;
 use crate::gdt::drf::{datum_feature_of, solid_face_ids, GdtError};
 use crate::gdt::model::{
     Annotation, Datum, DatumKind, DimensionalTolerance, FeatureControlFrame, ToleranceBound,
 };
 use crate::gdt::sidecar::AnnotationHome;
+use crate::gdt::thread::ThreadClaim;
 use crate::operations::recorder::RecordedOperation;
 use crate::primitives::face::FaceId;
 use crate::primitives::persistent_id::PersistentId;
@@ -126,6 +128,10 @@ pub enum GdtEditError {
     /// A size tolerance whose numbers cannot bound a size.
     #[error("the size tolerance cannot bound a size: {reason}")]
     InvalidSizeTolerance { reason: String },
+
+    /// A thread that does not exist, or that this hole cannot be tapped with.
+    #[error("the hole cannot carry this thread: {reason}")]
+    InvalidThread { reason: String },
 
     /// No annotation carries this id.
     #[error("annotation '{id}' does not exist")]
@@ -340,6 +346,81 @@ fn refuse_own_datum_ref(
     }
 }
 
+/// Refuse a live thread claim the hole at `face` cannot be tapped with: the
+/// face is not the wall of a recognised drilled hole, the hole's size or depth
+/// does not take the thread, or the hole already has one.
+fn refuse_uncuttable_thread(
+    model: &BRepModel,
+    solid: SolidId,
+    id: &str,
+    face: Option<FaceId>,
+    annotation: &Annotation,
+) -> Result<(), GdtEditError> {
+    match annotation {
+        Annotation::Thread(claim) => check_thread(model, solid, Some(id), face, claim),
+        _ => Ok(()),
+    }
+}
+
+/// Can `claim` be stated on the hole whose wall is `face`? What a live create
+/// asks, without making it: for a request that names several holes and must
+/// change all of them or none.
+pub fn validate_thread(
+    model: &BRepModel,
+    solid: SolidId,
+    face: FaceId,
+    claim: &ThreadClaim,
+) -> Result<(), GdtEditError> {
+    check_thread(model, solid, None, Some(face), claim)
+}
+
+fn check_thread(
+    model: &BRepModel,
+    solid: SolidId,
+    id: Option<&str>,
+    face: Option<FaceId>,
+    claim: &ThreadClaim,
+) -> Result<(), GdtEditError> {
+    let refuse = |reason: String| Err(GdtEditError::InvalidThread { reason });
+    let Some(hole) = face.and_then(|f| {
+        recognize_hole_stacks(model, solid)
+            .into_iter()
+            .find(|s| s.drill_faces.contains(&f))
+    }) else {
+        return refuse("the face is not the drilled wall of a hole the kernel recognises".into());
+    };
+    if let Some(reason) = claim.misfit(hole.diameter) {
+        return refuse(reason);
+    }
+    match (hole.depth, claim.depth) {
+        (Some(hole_depth), None) => {
+            return refuse(format!(
+                "the hole is blind, {hole_depth:.3} mm deep; say how deep the full thread runs"
+            ));
+        }
+        (Some(hole_depth), Some(d)) if d > hole_depth => {
+            return refuse(format!(
+                "the full thread runs {d:.3} mm deep, the hole only {hole_depth:.3}"
+            ));
+        }
+        _ => {}
+    }
+    let taken = hole
+        .drill_faces
+        .iter()
+        .filter_map(|&f| model.face_pid(f))
+        .any(|pid| {
+            model.gdt.annotations(pid).iter().enumerate().any(|(i, a)| {
+                matches!(a, Annotation::Thread(_))
+                    && (id.is_none() || model.gdt.annotation_id(pid, i) != id)
+            })
+        });
+    if taken {
+        return refuse("the hole already has a thread; change that one or delete it first".into());
+    }
+    Ok(())
+}
+
 /// Whether an edit is a live request (every rule applies) or the replay of
 /// recorded history (kept as recorded, so nothing saved is lost; the sheet
 /// certificate judges what the history holds).
@@ -358,6 +439,9 @@ pub fn validate_annotation(
     match annotation {
         Annotation::Geometric(fcf) => validate_frame(model, solid, fcf),
         Annotation::Dimensional(dt) => validate_size(dt),
+        Annotation::Thread(claim) => claim
+            .check()
+            .map_err(|reason| GdtEditError::InvalidThread { reason }),
     }
 }
 
@@ -379,10 +463,7 @@ pub fn datum_letter_conflicts(model: &BRepModel, a: SolidId, b: SolidId) -> Vec<
 }
 
 fn annotation_kind(annotation: &Annotation) -> &'static str {
-    match annotation {
-        Annotation::Geometric(_) => "geometric",
-        Annotation::Dimensional(_) => "dimensional",
-    }
+    annotation.kind_label()
 }
 
 fn check_label(label: &str) -> Result<(), GdtError> {
@@ -407,7 +488,7 @@ impl BRepModel {
     pub fn gdt_frames_referencing(&self, solid: SolidId, label: &str) -> Vec<String> {
         let refs = |a: &Annotation| match a {
             Annotation::Geometric(fcf) => fcf.datum_refs.iter().any(|d| d.label == label),
-            Annotation::Dimensional(_) => false,
+            Annotation::Dimensional(_) | Annotation::Thread(_) => false,
         };
         let mut out: Vec<String> = self
             .gdt
@@ -601,7 +682,7 @@ impl BRepModel {
                     Annotation::Geometric(fcf) => {
                         fcf.datum_refs.iter().any(|r| r.label == new_label)
                     }
-                    Annotation::Dimensional(_) => false,
+                    Annotation::Dimensional(_) | Annotation::Thread(_) => false,
                 })
                 .map(|(i, _)| {
                     self.gdt
@@ -719,6 +800,7 @@ impl BRepModel {
         validate_annotation(self, solid, &annotation)?;
         if source == EditSource::Live {
             refuse_own_datum_ref(self, id, feature, &annotation)?;
+            refuse_uncuttable_thread(self, solid, id, face, &annotation)?;
         }
         let recorded = serde_json::to_value(&annotation).unwrap_or(Value::Null);
         if !self.gdt.attach_identified(id, solid, feature, annotation) {
@@ -809,6 +891,7 @@ impl BRepModel {
         validate_annotation(self, solid, &annotation)?;
         if source == EditSource::Live {
             refuse_own_datum_ref(self, id, feature, &annotation)?;
+            refuse_uncuttable_thread(self, solid, id, face, &annotation)?;
         }
         let recorded = serde_json::to_value(&annotation).unwrap_or(Value::Null);
         self.gdt.remove_identified(id);

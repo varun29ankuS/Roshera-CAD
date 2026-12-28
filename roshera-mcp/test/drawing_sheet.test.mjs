@@ -340,6 +340,7 @@ const NOT_A_SHEET_EDIT = {
   gdt_datum_update: "edits GD&T on the PART",
   gdt_datum_delete: "edits GD&T on the PART",
   gdt_dimensional_delete: "edits GD&T on the PART",
+  gdt_thread: "states which of the PART's holes are tapped",
   guidance_decide: "records a stated decision as the reading of the PART (audit log), no sheet route",
 };
 

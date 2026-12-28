@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::dimensioning::Dimension2d;
+use super::lettering::Lettering;
 use super::types::{Drawing, ToleranceRef};
 use crate::gdt::iso286::{self, FitRefusal};
 use crate::primitives::topology_builder::BRepModel;
@@ -267,8 +268,9 @@ pub struct DimPlacement {
     /// goes left or right.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band: Option<super::spaces::BandSide>,
-    /// The lane, 1 = nearest the outline (`STANDOFF` out), each next one
-    /// `STACK` further.
+    /// The lane, 1 = nearest the outline (the sheet's
+    /// [`super::Lettering`] `standoff` out), each next one its `lane_pitch`
+    /// further.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<u32>,
 }
@@ -480,51 +482,29 @@ pub struct DimStack {
     pub full_size: bool,
 }
 
-/// Rise of the upper line of two full-height stacked limits above the
-/// baseline of the lower one.
-pub const LIMIT_LINE_PITCH_MM: f64 = 3.7;
-
-/// Font height of the two stacked tolerance lines: the value's own, so a
-/// deviation prints 2.5 mm capitals like every other number on the sheet
-/// (ISO 3098's minimum; they were 0.7 of the value's, 1.5 mm capitals).
-pub const TOL_FONT_MM: f64 = super::layout::DIM_TEXT_FONT_MM;
-/// A stacked deviation pair straddles the value's mid-height: the upper
-/// line's baseline this far above the value's, the lower line's
-/// [`TOL_LOWER_DROP_MM`] below it.
-pub const TOL_UPPER_RISE_MM: f64 = 2.2;
-/// See [`TOL_UPPER_RISE_MM`].
-pub const TOL_LOWER_DROP_MM: f64 = 1.6;
-/// Gap between the value, the stacked tolerance and any trailing text.
-pub const STACK_GAP_MM: f64 = 0.6;
-
 impl DimStack {
     /// Widths on the sheet of the three runs: the lead, the stacked pair,
     /// and the trailing text with the gap before it (zero when there is no
-    /// trailing text). The same glyph-advance model as every other text box.
-    pub fn run_widths(&self) -> (f64, f64, f64) {
-        use super::layout::{DIM_TEXT_FONT_MM, GLYPH_ADVANCE_EM};
-        let width = |t: &str, font: f64| t.chars().count() as f64 * GLYPH_ADVANCE_EM * font;
+    /// trailing text). The deviations are lettered in the value's own size,
+    /// so they are as legible as every other number (ISO 3098), and the
+    /// widths take the same glyph-advance model as every other text box.
+    pub fn run_widths(&self, letters: Lettering) -> (f64, f64, f64) {
         let trail = self.trail.trim();
-        let font = if self.full_size {
-            DIM_TEXT_FONT_MM
-        } else {
-            TOL_FONT_MM
-        };
         (
-            width(&self.lead, DIM_TEXT_FONT_MM),
-            width(&self.upper, font).max(width(&self.lower, font)),
+            letters.width(&self.lead),
+            letters.width(&self.upper).max(letters.width(&self.lower)),
             if trail.is_empty() {
                 0.0
             } else {
-                STACK_GAP_MM + width(trail, DIM_TEXT_FONT_MM)
+                letters.stack_gap + letters.width(trail)
             },
         )
     }
 
     /// Width of the whole stacked text on the sheet.
-    pub fn width_mm(&self) -> f64 {
-        let (lead, tol, trail) = self.run_widths();
-        lead + STACK_GAP_MM + tol + trail
+    pub fn width_mm(&self, letters: Lettering) -> f64 {
+        let (lead, tol, trail) = self.run_widths(letters);
+        lead + letters.stack_gap + tol + trail
     }
 }
 
@@ -556,11 +536,10 @@ pub struct DimInk {
 impl DimInk {
     /// Width of the text as the sheet draws it: the stacked form when there
     /// is one (it is narrower than the one-line text), else the label.
-    pub fn width_mm(&self) -> f64 {
-        use super::layout::{DIM_TEXT_FONT_MM, GLYPH_ADVANCE_EM};
+    pub fn width_mm(&self, letters: Lettering) -> f64 {
         match &self.stack {
-            Some(stack) => stack.width_mm(),
-            None => self.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM,
+            Some(stack) => stack.width_mm(letters),
+            None => letters.width(&self.label),
         }
     }
 }

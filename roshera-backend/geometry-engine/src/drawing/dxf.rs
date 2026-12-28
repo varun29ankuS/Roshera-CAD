@@ -31,15 +31,17 @@
 
 use std::io::Cursor;
 
-use dxf::entities::{Circle, Ellipse, Entity, EntityCommon, EntityType, Line, LwPolyline, Text};
+use dxf::entities::{
+    Arc, Circle, Ellipse, Entity, EntityCommon, EntityType, Line, LwPolyline, Text,
+};
 use dxf::enums::HorizontalTextJustification;
 use dxf::tables::{Layer, LineType};
 use dxf::{Color, Drawing as DxfDrawing, LwPolylineVertex, Point, Vector};
 use thiserror::Error;
 
 use super::layout::{
-    compute_layout, PlacedDimension, SheetItemKind, CAP_HEIGHT_OF_EM, DIM_TEXT_FONT_MM,
-    GLYPH_ADVANCE_EM, NOTES_BOTTOM_BASELINE_MM, NOTES_FONT_MM, NOTES_LINE_PITCH_MM,
+    compute_layout, PlacedDimension, SheetItemKind, CAP_HEIGHT_OF_EM, GLYPH_ADVANCE_EM,
+    NOTES_BOTTOM_BASELINE_MM,
 };
 use super::types::{Drawing, ProjectedView, Sheet, SheetSize};
 
@@ -195,6 +197,7 @@ pub fn render_drawing_dxf(drawing: &Drawing) -> Result<Vec<u8>, DxfRenderError> 
         if view.show_hidden {
             emit_view_hidden(&mut ink, view, layer);
         }
+        emit_view_threads(&mut ink, view, layer);
         // ELLIPSE stays on the sheet, on the view's layer: FreeCAD's legacy
         // importer reads LINE, LWPOLYLINE, ARC, CIRCLE, SOLID and INSERT
         // inside a block but not ELLIPSE, and dropped every isometric rim
@@ -471,6 +474,52 @@ fn emit_view_hidden(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
     }
 }
 
+/// Emit the threads of a view's tapped holes on the view's layer, dashed where
+/// the SVG dashes them.
+fn emit_view_threads(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
+    use super::thread_marks::ThreadShape;
+    let s = view.scale;
+    let at = |p: [f64; 2]| {
+        [
+            view.position_mm[0] + s * p[0],
+            view.position_mm[1] + s * p[1],
+        ]
+    };
+    for line in view.thread_lines() {
+        let kind = match line.shape {
+            ThreadShape::Path(points) => {
+                let on_sheet: Vec<[f64; 2]> = points.into_iter().map(at).collect();
+                let mut lw = LwPolyline::default();
+                lw.vertices = bulged_vertices(&on_sheet);
+                EntityType::LwPolyline(lw)
+            }
+            ThreadShape::Arc {
+                centre,
+                radius,
+                from_deg,
+                sweep_deg,
+            } => {
+                let c = at(centre);
+                EntityType::Arc(Arc {
+                    center: Point::new(c[0], c[1], 0.0),
+                    radius: s * radius,
+                    start_angle: from_deg,
+                    end_angle: (from_deg + sweep_deg) % 360.0,
+                    normal: Vector::z_axis(),
+                    ..Arc::default()
+                })
+            }
+        };
+        let mut ent = Entity::new(kind);
+        ent.common.layer = layer.to_string();
+        if line.dashed {
+            ent.common.line_type_name = LINE_TYPE_HIDDEN.to_string();
+            ent.common.color = Color::from_index(ACI_HIDDEN);
+        }
+        out.push(ent);
+    }
+}
+
 /// Emit view-label, dimension-text, hole-tag, and hole-table TEXT/LWPOLYLINE
 /// entities from the layout model.
 ///
@@ -498,6 +547,10 @@ fn emit_view_hidden(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
 /// [`PlacedDimension`]: super::layout::PlacedDimension
 /// [`PlacedHoleTag`]: super::layout::PlacedHoleTag
 fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64) {
+    let letters = drawing.lettering();
+    // SVG centres a boxed or framed text on its middle; a DXF TEXT sits on
+    // its baseline, half a capital under that.
+    let half_cap = 0.5 * CAP_HEIGHT_OF_EM * letters.text;
     let layout = compute_layout(drawing);
 
     // ── View labels ─────────────────────────────────────────────────────
@@ -517,7 +570,7 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             LAYER_VIEW_LABELS,
             x,
             y,
-            3.6, // VIEW_LABEL_FONT_MM — matches the SVG stylesheet
+            letters.text,
             0.0, // view labels are always horizontal
             text,
             HorizontalTextJustification::Left,
@@ -559,7 +612,7 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             LAYER_VIEW_LABELS,
             0.5 * (item.bbox.x0 + item.bbox.x1),
             sheet_h - item.bbox.y1,
-            3.6,
+            letters.text,
             0.0,
             text,
             HorizontalTextJustification::Center,
@@ -627,9 +680,8 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
     }
 
     // ── Hole-tag callouts ───────────────────────────────────────────────
-    // One centred TEXT per placed hole tag. The SVG renderer uses the tag
-    // bbox centre; here we use the PlacedHoleTag.text_anchor directly
-    // (same value: the bore's axial-view centre after collision offset).
+    // One centred TEXT per placed hole tag, at its PlacedHoleTag.text_anchor
+    // (the centre of the tag's box, which the SVG reads from the box).
     // y_dxf = sheet_h − y_svg (y-up conversion).
     for ht in &layout.hole_tags {
         // A tag drawn away from its bore: its leader, as the SVG inks it.
@@ -637,13 +689,14 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             add_line(dxf, LAYER_HOLE_TAGS, x0, sheet_h - y0, x1, sheet_h - y1);
         }
         let x = ht.text_anchor[0];
-        let y = sheet_h - ht.text_anchor[1];
+        // On the baseline the SVG sets it on (`svg::render_hole_tags`).
+        let y = sheet_h - ht.text_anchor[1] - 0.5 * letters.text;
         add_text(
             dxf,
             LAYER_HOLE_TAGS,
             x,
             y,
-            2.6, // HOLE_TAG_FONT_MM — matches the SVG stylesheet
+            letters.text,
             0.0,
             &ht.tag,
             HorizontalTextJustification::Center,
@@ -669,7 +722,7 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             LAYER_HOLE_TABLE,
             x,
             y,
-            2.6, // TABLE_TEXT_FONT_MM — matches the SVG stylesheet
+            letters.text,
             0.0,
             text,
             HorizontalTextJustification::Left,
@@ -742,8 +795,8 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             dxf,
             LAYER_GDT_DATUM,
             cx,
-            cy,
-            2.6, // GDT_FONT_MM
+            cy - half_cap,
+            letters.text,
             0.0,
             text,
             HorizontalTextJustification::Center,
@@ -795,8 +848,8 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
             dxf,
             LAYER_GDT_FCF,
             cx,
-            cy,
-            2.6, // GDT_FONT_MM
+            cy - half_cap,
+            letters.text,
             0.0,
             text,
             HorizontalTextJustification::Center,
@@ -862,12 +915,13 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
         add_line(dxf, LAYER_HOLE_TABLE, cx - arm, cy, cx + arm, cy);
         add_line(dxf, LAYER_HOLE_TABLE, cx, cy - arm, cx, cy + arm);
         let text = item.text.as_deref().unwrap_or("0,0");
+        let ([tx, ty], _) = super::layout::datum_marker_label(item, letters);
         add_text(
             dxf,
             LAYER_HOLE_TABLE,
-            cx - 7.0,
-            cy - 4.2,
-            2.6,
+            tx,
+            sheet_h - ty,
+            letters.text,
             0.0,
             text,
             HorizontalTextJustification::Left,
@@ -904,7 +958,7 @@ fn emit_title_block(dxf: &mut DxfDrawing, drawing: &Drawing) {
             LAYER_TITLEBLOCK_TEXT,
             lb.x0,
             fy(lb.y1),
-            super::title_block::LABEL_FONT_MM,
+            c.label_font_mm,
             0.0,
             c.label,
             HorizontalTextJustification::Left,
@@ -1003,6 +1057,7 @@ fn emit_title_block(dxf: &mut DxfDrawing, drawing: &Drawing) {
 
 fn emit_notes_strip(dxf: &mut DxfDrawing, drawing: &Drawing) {
     let sheet = &drawing.sheet_size;
+    let letters = drawing.lettering();
     let (ml, mr, _mt, mb) = frame_margins(sheet);
     // Bottom-left of the frame, on the SVG notes strip's lines and baselines.
     let frame_w = drawing.sheet().width() - ml - mr;
@@ -1012,8 +1067,8 @@ fn emit_notes_strip(dxf: &mut DxfDrawing, drawing: &Drawing) {
             dxf,
             LAYER_NOTES,
             ml + super::layout::NOTES_INSET_MM,
-            mb + NOTES_BOTTOM_BASELINE_MM + i as f64 * NOTES_LINE_PITCH_MM,
-            NOTES_FONT_MM * CAP_HEIGHT_OF_EM,
+            mb + NOTES_BOTTOM_BASELINE_MM + i as f64 * letters.notes_pitch,
+            letters.text,
             0.0,
             line,
             HorizontalTextJustification::Left,
@@ -1045,7 +1100,9 @@ fn add_line(dxf: &mut DxfDrawing, layer: &str, x0: f64, y0: f64, x1: f64, y1: f6
 
 /// Add a TEXT entity. `rotation_deg` is the DXF rotation (group code 50):
 /// degrees, counterclockwise, in DXF's +Y-up model space. Pass 0.0 for
-/// ordinary horizontal text. A vertical dimension label reading
+/// ordinary horizontal text. `em` is the font size, as the SVG states it;
+/// the entity's height is the CAPITAL height, which is what a DXF TEXT's
+/// height means ([`text_entity`] is the one place that converts). A vertical dimension label reading
 /// bottom-to-top is +90 in this frame (the SVG equivalent is
 /// `rotate(-90 …)` because SVG's y-down frame negates angles).
 #[allow(clippy::too_many_arguments)]
@@ -1054,20 +1111,12 @@ fn add_text(
     layer: &str,
     x: f64,
     y: f64,
-    height: f64,
+    em: f64,
     rotation_deg: f64,
     value: &str,
     justify: HorizontalTextJustification,
 ) {
-    dxf.add_entity(text_entity(
-        layer,
-        x,
-        y,
-        height,
-        rotation_deg,
-        value,
-        justify,
-    ));
+    dxf.add_entity(text_entity(layer, x, y, em, rotation_deg, value, justify));
 }
 
 /// A TEXT entity whose `justify` anchor is at (x, y), written LEFT-justified
@@ -1084,12 +1133,11 @@ fn text_entity(
     layer: &str,
     x: f64,
     y: f64,
-    height: f64,
+    em: f64,
     rotation_deg: f64,
     value: &str,
     justify: HorizontalTextJustification,
 ) -> Entity {
-    let em = height / CAP_HEIGHT_OF_EM;
     let width = value.chars().count() as f64 * GLYPH_ADVANCE_EM * em;
     let back = match justify {
         HorizontalTextJustification::Center | HorizontalTextJustification::Middle => 0.5 * width,
@@ -1099,7 +1147,7 @@ fn text_entity(
     let (sin, cos) = rotation_deg.to_radians().sin_cos();
     let mut text = Text::default();
     text.value = value.to_string();
-    text.text_height = height;
+    text.text_height = em * CAP_HEIGHT_OF_EM;
     text.rotation = rotation_deg;
     text.location = Point::new(x - back * cos, y - back * sin, 0.0);
     let mut ent = Entity::new(EntityType::Text(text));
@@ -1154,7 +1202,7 @@ fn emit_roshera_mark(dxf: &mut DxfDrawing, cell: &super::layout::Rect2, sheet_h:
         LAYER_LOGO,
         cx,
         sheet_h - (top + 0.5 * side) - 0.5 * r_cap,
-        r_cap,
+        side * 0.72,
         0.0,
         "R",
         HorizontalTextJustification::Center,
@@ -1167,7 +1215,7 @@ fn emit_roshera_mark(dxf: &mut DxfDrawing, cell: &super::layout::Rect2, sheet_h:
         LAYER_LOGO,
         cx,
         sheet_h - word_y,
-        word_font * CAP_HEIGHT_OF_EM,
+        word_font,
         0.0,
         "ROSHERA",
         HorizontalTextJustification::Center,
@@ -1268,13 +1316,12 @@ fn dimension_ink(pd: &PlacedDimension, sheet_h: f64) -> Vec<Entity> {
     }
     let [x, y] = up(pd.text_anchor);
     let rotation_deg = -pd.text_rot_deg;
-    // DXF TEXT height is the CAPITAL height; the SVG's font size is the em
-    // box. The same ink: capitals 0.70 of DIM_TEXT_FONT_MM.
+    let letters = pd.lettering;
     out.push(text_entity(
         LAYER_DIMENSIONS,
         x,
         y,
-        DIM_TEXT_FONT_MM * CAP_HEIGHT_OF_EM,
+        letters.text,
         rotation_deg,
         &pd.label,
         HorizontalTextJustification::Center,
@@ -1282,8 +1329,8 @@ fn dimension_ink(pd: &PlacedDimension, sheet_h: f64) -> Vec<Entity> {
     // A basic dimension's box: four lines around the text, turned with it
     // (the same box the SVG draws).
     if pd.boxed {
-        let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6;
-        let (lo, hi) = (-0.75, DIM_TEXT_FONT_MM + 0.15);
+        let w = letters.width(&pd.label) + 1.6;
+        let (lo, hi) = (-0.75, letters.text + 0.15);
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
         let at = |u: f64, v: f64| [x + u * cos - v * sin, y + u * sin + v * cos];
         let corners = [
@@ -1303,11 +1350,10 @@ fn dimension_ink(pd: &PlacedDimension, sheet_h: f64) -> Vec<Entity> {
     // An inspection dimension's oval: the two long sides and a half circle
     // at each end, in chords, turned with the text (the SVG's rounded box).
     if pd.inspection {
-        let (lo, hi) = (-0.75, DIM_TEXT_FONT_MM + 0.15);
+        let (lo, hi) = (-0.75, letters.text + 0.15);
         let r = 0.5 * (hi - lo);
         let mid = 0.5 * (hi + lo);
-        let half =
-            0.5 * (pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6);
+        let half = 0.5 * (letters.width(&pd.label) + 1.6);
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
         let at = |u: f64, v: f64| [x + u * cos - v * sin, y + u * sin + v * cos];
         out.push(line_entity(LAYER_DIMENSIONS, at(-half, lo), at(half, lo)));
@@ -1729,6 +1775,7 @@ mod tests {
                 extent: ViewExtent::empty(),
                 dimensions: Vec::new(),
                 centerlines: Vec::new(),
+                thread_marks: Vec::new(),
                 hidden_polylines: Vec::new(),
                 circles: Vec::new(),
                 hidden_circles: Vec::new(),
@@ -1771,6 +1818,7 @@ mod tests {
             extent: ViewExtent::empty(),
             dimensions: Vec::new(),
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: vec![ProjectedCircle {
                 cx: 5.0,
@@ -1857,6 +1905,7 @@ mod tests {
                 },
                 dimensions: Vec::new(),
                 centerlines: Vec::new(),
+                thread_marks: Vec::new(),
                 hidden_polylines: Vec::new(),
                 circles: Vec::new(),
                 hidden_circles: Vec::new(),
@@ -2004,6 +2053,7 @@ mod tests {
                 },
             ],
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: Vec::new(),
             hidden_circles: Vec::new(),
@@ -2040,7 +2090,7 @@ mod tests {
         // anchor as before.
         for pd in &layout.dimensions {
             let rot = (-pd.text_rot_deg).to_radians();
-            let half = 0.5 * pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM;
+            let half = 0.5 * pd.lettering.width(&pd.label);
             let x_expected = pd.text_anchor[0] - half * rot.cos();
             let y_expected = sheet_h - pd.text_anchor[1] - half * rot.sin();
             let rot_expected = -pd.text_rot_deg; // SVG y-down→ DXF y-up negates angles

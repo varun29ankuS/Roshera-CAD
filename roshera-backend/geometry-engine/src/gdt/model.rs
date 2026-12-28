@@ -437,7 +437,8 @@ impl FeatureControlFrame {
 }
 
 /// A single GD&T annotation attached to a feature on the model: either a
-/// dimensional (size) tolerance or a geometric feature control frame. The
+/// dimensional (size) tolerance, a geometric feature control frame, or the
+/// thread a hole is tapped with. The
 /// feature is named by a [`PersistentId`] (face / edge / axis) so the annotation
 /// survives regeneration and parameter edits, mirroring the kernel's persistent
 /// naming.
@@ -447,6 +448,8 @@ pub enum Annotation {
     Dimensional(DimensionalTolerance),
     /// A geometric tolerance (feature control frame).
     Geometric(FeatureControlFrame),
+    /// The thread a drilled hole is tapped with.
+    Thread(super::thread::ThreadClaim),
 }
 
 impl Annotation {
@@ -455,6 +458,7 @@ impl Annotation {
         match self {
             Annotation::Dimensional(_) => "dimensional",
             Annotation::Geometric(_) => "geometric",
+            Annotation::Thread(_) => "thread",
         }
     }
 }

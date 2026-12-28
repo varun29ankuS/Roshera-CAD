@@ -353,6 +353,7 @@ impl ProjectedView {
         by_json(&mut self.ellipses);
         by_json(&mut self.hidden_ellipses);
         by_json(&mut self.centerlines);
+        by_json(&mut self.thread_marks);
     }
 }
 
@@ -386,6 +387,9 @@ pub struct ProjectedView {
     /// mm). Empty unless populated by `dimensioning::standard_drawing`.
     #[serde(default)]
     pub centerlines: Vec<super::centerlines::Centerline>,
+    /// The threads of the view's tapped holes ([`super::thread_marks`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_marks: Vec<super::thread_marks::ThreadMark>,
     /// Occluded edges drawn dashed (view-space mm). Empty unless populated by
     /// `dimensioning::standard_drawing_hlr`; when set, `polylines` holds only
     /// the visible edges. `#[serde(default)]` keeps older drawings parsing.
@@ -580,7 +584,7 @@ pub enum SheetSize {
 impl SheetSize {
     /// `(width, height)` in millimetres of the sheet laid landscape (the long
     /// edge across); a custom sheet's dimensions as given.
-    fn landscape_dims(&self) -> (f64, f64) {
+    pub(crate) fn landscape_dims(&self) -> (f64, f64) {
         match self {
             Self::A4 => (297.0, 210.0),
             Self::A3 => (420.0, 297.0),

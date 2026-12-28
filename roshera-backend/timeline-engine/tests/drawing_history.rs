@@ -1163,3 +1163,81 @@ fn a_part_that_outgrows_its_chosen_paper_is_still_drawn() {
         g.views[0].scale
     );
 }
+
+/// A lane move and a slide recorded on a sheet are kept by their lane number
+/// and their offset, not by a sheet position: the rebuilt sheet puts the
+/// number in the same lane at the distance its own lettering sets, on an A2
+/// (3.5 mm capitals) as on an A4 (2.5 mm).
+///
+/// Mutation: place a lane at the small lettering's pitch whatever the sheet
+/// -> the A2 line is not where the lane is -> RED.
+#[test]
+fn a_recorded_lane_move_lands_in_its_lane_in_either_lettering() {
+    use geometry_engine::drawing::hands::move_dimension;
+    use geometry_engine::drawing::layout::{compute_layout, SheetItemKind};
+    use geometry_engine::drawing::{Drawing, Lettering, LAYOUT_UPDATE_EVENT};
+    // Distance of the dimension's line from its view, and its text's place
+    // along the line.
+    let place = |d: &Drawing, id: &str| -> (f64, f64) {
+        let l = compute_layout(d);
+        let p = l
+            .dimensions
+            .iter()
+            .find(|p| p.dim_id == id)
+            .expect("the dimension is placed");
+        let g = l
+            .items
+            .iter()
+            .find(|i| i.kind == SheetItemKind::ViewGeometry && i.owner_view == Some(p.owner_view))
+            .expect("its view")
+            .bbox;
+        if (p.line[0][1] - p.line[1][1]).abs() < 1e-6 {
+            let y = p.line[0][1];
+            ((y - g.y1).max(g.y0 - y), p.text_anchor[0])
+        } else {
+            let x = p.line[0][0];
+            ((g.x0 - x).max(x - g.x1), p.text_anchor[1])
+        }
+    };
+    for (size, letters) in [
+        ("A2", Lettering::for_capitals(3.5)),
+        ("A4", Lettering::for_capitals(2.5)),
+    ] {
+        let did = Uuid::new_v4();
+        let mut events = plate();
+        events.extend([
+            from_part(3, 3, did),
+            set_sheet(4, did, size, "landscape", 2.0),
+        ]);
+        let live = rebuild_drawings(&events, &FrameCache::new(64));
+        let sheet = live.drawings.get(&did).expect("the sheet");
+        assert_eq!(sheet.lettering(), letters, "{size}");
+        // The first dimension that has room in lane 3, slid 2 mm there.
+        let (id, plan) = compute_layout(sheet)
+            .dimensions
+            .iter()
+            .find_map(|p| {
+                let plan = move_dimension(sheet, &p.dim_id, None, Some(3), Some(2.0)).ok()?;
+                Some((p.dim_id.clone(), plan))
+            })
+            .expect("a dimension moves to lane 3");
+        events.push(generic(
+            LAYOUT_UPDATE_EVENT,
+            5,
+            json!({
+                "params": { "edit": plan.edit },
+                "inputs": [format!("drawing:{did}")],
+                "outputs": [format!("drawing:{did}")]
+            }),
+        ));
+        let rebuilt = rebuild_drawings(&events, &FrameCache::new(64));
+        assert!(rebuilt.issues.is_empty(), "{size}: {:?}", rebuilt.issues);
+        let d = rebuilt.drawings.get(&did).expect("the rebuilt sheet");
+        let (out, along) = place(d, &id);
+        assert!(
+            (out - (letters.standoff + 2.0 * letters.lane_pitch)).abs() < 1e-6,
+            "{size}: lane 3 is {out} mm out"
+        );
+        assert_eq!((out, along), place(&plan.drawing, &id), "{size}: as moved");
+    }
+}

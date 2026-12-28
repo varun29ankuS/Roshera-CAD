@@ -730,6 +730,29 @@ pub fn verify_face_annotation(
     match annotation {
         Annotation::Dimensional(dim) => verify_dimensional(model, face, dim),
         Annotation::Geometric(fcf) => verify_form_on_face(model, face, fcf, measure_tol),
+        Annotation::Thread(claim) => verify_tapped_hole(model, face, claim),
+    }
+}
+
+/// Does the hole at `face` have the size its thread is cut in? Measures the
+/// hole the model holds, the plain cylinder before tapping, against the
+/// thread's limits for it (ISO 965-1 6H, ASME B1.1 2B).
+pub fn verify_tapped_hole(
+    model: &BRepModel,
+    face: FaceId,
+    claim: &super::thread::ThreadClaim,
+) -> ConformanceResult {
+    let Some((lo, hi)) = claim.size().and_then(|s| s.hole_limits()) else {
+        return ConformanceResult::not_verified(
+            "THREAD",
+            0.0,
+            format!("{} has no tabulated hole limits", claim.designation),
+        );
+    };
+    let hole = DimensionalTolerance::limits(0.5 * (lo + hi), lo, hi);
+    ConformanceResult {
+        characteristic: "THREAD".to_string(),
+        ..verify_dimensional(model, face, &hole)
     }
 }
 
@@ -1069,6 +1092,7 @@ pub fn evaluate(
     let (name, tol) = match annotation {
         Annotation::Dimensional(_) => ("DIMENSIONAL", 0.0),
         Annotation::Geometric(fcf) => (fcf.characteristic.mnemonic(), fcf.tolerance_value),
+        Annotation::Thread(_) => ("THREAD", 0.0),
     };
 
     // Spec-A membership discipline: the `solid` parameter is a contract. A
@@ -1093,6 +1117,22 @@ pub fn evaluate(
             )
         }
         Annotation::Geometric(fcf) => evaluate_fcf(model, solid, face, fcf, drf, measure_tol),
+        Annotation::Thread(claim) => {
+            let r = verify_tapped_hole(model, face, claim);
+            Verdict {
+                characteristic: r.characteristic,
+                tolerance_mm: r.tolerance,
+                measured_mm: r.actual,
+                conforms: match r.verdict {
+                    Conformance::InSpec => Conforms::InSpec,
+                    Conformance::OutOfSpec => Conforms::OutOfSpec,
+                    Conformance::NotYetVerified => Conforms::not_evaluable(r.detail),
+                },
+                fit_residual_mm: r.actual.map(|_| 0.0),
+                datum_status: Vec::new(),
+                frame: None,
+            }
+        }
     }
 }
 

@@ -37,6 +37,7 @@ pub mod hands;
 pub mod hole_features;
 pub mod hole_table;
 pub mod layout;
+pub mod lettering;
 pub mod natural_frame;
 pub mod ordinate;
 pub mod part_frame;
@@ -53,6 +54,8 @@ pub mod slants;
 pub mod spaces;
 pub mod station_graph;
 pub mod svg;
+pub mod tapped_holes;
+pub mod thread_marks;
 pub mod title_block;
 pub mod types;
 pub mod verify;
@@ -88,6 +91,7 @@ pub use hands::{
     LAYOUT_UPDATE_EVENT,
 };
 pub use hole_table::{build_hole_table, tag_letter, HoleSite};
+pub use lettering::Lettering;
 pub use natural_frame::{analyse_natural_frame, FrameAnalysis, NoNaturalFrame};
 pub use part_frame::{
     draw_in_part_frame, frame_for_drawing, model_in_drawn_frame, DrawnFrame, PartFrame,

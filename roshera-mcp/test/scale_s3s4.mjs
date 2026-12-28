@@ -107,7 +107,8 @@ console.log("(w1) WORKBENCH status shape");
     // tools (ceiling 68 -> 76).
     // 45 -> 48 (2026-12-04, agent guidance phase 1): guidance_status,
     // guidance_review, guidance_decide (ceiling 76 -> 79).
-    drawing: 48,
+    // 48 -> 49 (2026-12-27): gdt_thread, which holes are tapped (ceiling 79 -> 80).
+    drawing: 49,
     // 14 -> 19 (sim_* landed 2026-11-23) -> 14 (2026-11-24): the five sim_*
     // tools moved to their own 'simulate' bench.
     analysis: 14,

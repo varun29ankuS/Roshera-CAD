@@ -528,6 +528,7 @@ const BENCH_OF: Record<string, Bench> = {
   gdt_datum_update: "drawing",
   gdt_datum_delete: "drawing",
   gdt_dimensional_delete: "drawing",
+  gdt_thread: "drawing",
   // analysis
   point_query: "analysis",
   ray_query: "analysis",

@@ -137,8 +137,12 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * max). Raised by exactly the overshoot, same policy: the agent drafting a
  * sheet is the one that reads where it stands against the rulebook and says
  * why it chose a datum.
+ *
+ * 79 -> 80 (2026-12-27): gdt_thread joined the drawing bench (80, the sole
+ * max). Raised by exactly the overshoot, same policy: a sheet that prints the
+ * drill of a tapped hole and not its thread scraps the part.
  */
-export const LIVE_SURFACE_CEILING = 79;
+export const LIVE_SURFACE_CEILING = 80;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

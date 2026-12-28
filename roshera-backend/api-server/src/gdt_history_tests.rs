@@ -185,6 +185,57 @@ async fn a_datum_and_a_frame_survive_a_restart() {
     assert_eq!(after["persistence"], "timeline", "body = {after}");
 }
 
+/// A thread stated on a hole is rebuilt from the history: same hole, same
+/// words, same id. RED before: there was no way to state one.
+#[tokio::test]
+async fn a_thread_survives_a_restart() {
+    let path = temp_db_path();
+    let threads = |part: u32| format!("/api/agent/parts/{part}/threads");
+    let (part, before) = {
+        let state = build_state(open_db(&path).await, true).await;
+        let (_, block) = make_box(&state, [0.0, 0.0, 0.0], 40.0, 40.0, 20.0).await;
+        let (s, drill) = dispatch(
+            &state,
+            post(
+                "/api/geometry/cylinder",
+                json!({ "center": [5.0, 5.0, -50.0], "axis": [0.0, 0.0, 1.0], "radius": 3.4, "height": 100.0 }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{drill}");
+        let (s, cut) = dispatch(
+            &state,
+            post(
+                "/api/geometry/boolean",
+                json!({ "operation": "difference", "object_a": block, "object_b": drill["object"]["id"] }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{cut}");
+        let part = cut["solid_id"].as_u64().expect("solid id") as u32;
+        let (_, asked) = dispatch(&state, get(&threads(part))).await;
+        let wall = asked["holes"][0]["face_id"].clone();
+        let (s, b) = dispatch(
+            &state,
+            post(
+                &threads(part),
+                json!({ "face_ids": [wall], "designation": "M8" }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (_, before) = dispatch(&state, get(&threads(part))).await;
+        let recorder = &state.timeline_recorder;
+        recorder.flush().await.expect("recorder flush must succeed");
+        (part, before)
+    };
+    assert_eq!(before["holes"][0]["thread"]["label"], "M8 - 6H", "{before}");
+    let again = build_state(open_db(&path).await, true).await;
+    let (s, after) = dispatch(&again, get(&threads(part))).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after, before);
+}
+
 #[tokio::test]
 async fn undo_takes_back_the_last_gdt_edit_and_redo_restores_it() {
     let state = make_test_state().await;

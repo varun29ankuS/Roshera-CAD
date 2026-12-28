@@ -15146,8 +15146,8 @@ async fn a_layout_verb_is_gated_recorded_reported_shown_and_undone() {
     assert!(r["below_bar_before"].is_number() && r["below_bar_after"].is_number());
     assert!(r["issues_created"].is_array() && r["issues_resolved"].is_array());
     assert_eq!(r["certificate"]["sound"], true, "{r}");
-    // It is in the lane asked for: STANDOFF (11 mm) + (lane - 1) STACK (8 mm)
-    // from its view's geometry.
+    // It is in the lane asked for: the lettering's stand-off and (lane - 1)
+    // pitches from its view's geometry.
     {
         let handle = state.drawings.get(&id).expect("drawing");
         let d = handle.read().await.clone();
@@ -15172,7 +15172,8 @@ async fn a_layout_verb_is_gated_recorded_reported_shown_and_undone() {
         } else {
             (g.x0 - p.line[0][0]).max(p.line[0][0] - g.x1)
         };
-        let want = 11.0 + f64::from(target - 1) * 8.0;
+        let letters = d.lettering();
+        let want = letters.standoff + f64::from(target - 1) * letters.lane_pitch;
         assert!(
             (d_out - want).abs() < 1e-6,
             "lane {target}: {d_out} mm out, want {want}"

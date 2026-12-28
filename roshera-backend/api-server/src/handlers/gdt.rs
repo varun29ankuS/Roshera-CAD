@@ -598,7 +598,7 @@ fn datums_to_wire(
 /// design event, replayed by undo / redo / restart / every sheet rebuild.
 pub(crate) const PERSISTENCE: &str = "timeline";
 
-type Refusal = (StatusCode, Json<serde_json::Value>);
+pub(super) type Refusal = (StatusCode, Json<serde_json::Value>);
 
 // ── Who decided it (rules audit B10, 2026-12-08) ────────────────────────────
 //
@@ -618,7 +618,7 @@ pub(crate) const GDT_CONFIRMED_ENTRY: &str = "gdt.confirmed";
 
 /// One GD&T item's key: the part (`X-Roshera-Part-Id`, else the document's
 /// own model), the solid, the kind and its label or annotation id.
-fn gdt_item(headers: &HeaderMap, id: u32, kind: &str, key: &str) -> String {
+pub(super) fn gdt_item(headers: &HeaderMap, id: u32, kind: &str, key: &str) -> String {
     let part = headers
         .get("x-roshera-part-id")
         .and_then(|v| v.to_str().ok())
@@ -640,9 +640,9 @@ fn api_refusal(e: ApiError) -> Refusal {
 /// recorded as, and the item -- recorded by [`GdtGrant::record`] only once
 /// the kernel has made the edit, so a refused edit never re-labels the item
 /// it was refused on.
-struct GdtGrant {
-    decision: PolicyDecision,
-    review: &'static str,
+pub(super) struct GdtGrant {
+    pub(super) decision: PolicyDecision,
+    pub(super) review: &'static str,
     item: String,
 }
 
@@ -652,7 +652,7 @@ impl GdtGrant {
     /// log cannot hold is a typed refusal that says so -- the edit stands,
     /// its review is unrecorded (the item then reads its previous review,
     /// or `unrecorded`).
-    fn record(&self, state: &AppState, principal: &Principal) -> Result<(), Refusal> {
+    pub(super) fn record(&self, state: &AppState, principal: &Principal) -> Result<(), Refusal> {
         record_review(
             state,
             if self.review == "confirmed" {
@@ -680,7 +680,7 @@ impl GdtGrant {
 /// Decide a GD&T edit (`designate_datum`, `author_fcf`, `set_tolerance`) and
 /// what the item will be recorded as: `confirmed` when this principal may
 /// confirm GD&T, `proposed` otherwise.
-fn decide_gdt_edit(
+pub(super) fn decide_gdt_edit(
     state: &AppState,
     principal: &Principal,
     action: DrawingAction,
@@ -769,7 +769,7 @@ pub struct ConfirmGdtRequest {
 }
 
 /// `POST /api/agent/parts/{id}/gdt/confirm` -- a person confirms a datum or
-/// an annotation (a frame, a size tolerance) an agent proposed. Only a
+/// an annotation (a frame, a size tolerance, a thread) an agent proposed. Only a
 /// person at a login session (`gdt.confirmation_is_human`,
 /// `gdt.confirmation_needs_login`). Recorded `gdt.confirmed` in the audit
 /// log.
@@ -836,6 +836,9 @@ pub async fn confirm_gdt_handler(
         },
     )
     .map_err(api_refusal)?;
+    if let Some(annotation_id) = &req.annotation_id {
+        super::threads::confirm_thread(&model_handle, solid, annotation_id).await?;
+    }
     record_review(&state, GDT_CONFIRMED_ENTRY, &item, &principal, &decision)?;
     Ok(Json(serde_json::json!({
         "success": true,
@@ -847,14 +850,14 @@ pub async fn confirm_gdt_handler(
     })))
 }
 
-fn refusal(status: StatusCode, code: &str, message: String) -> Refusal {
+pub(super) fn refusal(status: StatusCode, code: &str, message: String) -> Refusal {
     (
         status,
         Json(serde_json::json!({ "error": code, "message": message })),
     )
 }
 
-fn solid_not_found(id: u32) -> Refusal {
+pub(super) fn solid_not_found(id: u32) -> Refusal {
     refusal(
         StatusCode::NOT_FOUND,
         "solid_not_found",
@@ -972,6 +975,7 @@ pub(crate) fn edit_refusal(err: GdtEditError) -> Refusal {
         GdtEditError::InvalidSizeTolerance { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, "invalid_size_tolerance")
         }
+        GdtEditError::InvalidThread { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_thread"),
         GdtEditError::UnknownAnnotation { .. } => (StatusCode::NOT_FOUND, "annotation_not_found"),
         GdtEditError::DuplicateAnnotationId { .. } => {
             (StatusCode::CONFLICT, "duplicate_annotation_id")
@@ -1095,7 +1099,7 @@ pub async fn designate_datum_handler(
 }
 
 /// A GD&T answer with who decided it (`review`) and the decision.
-fn reviewed(
+pub(super) fn reviewed(
     answer: serde_json::Value,
     review: &str,
     decision: &PolicyDecision,
@@ -1108,7 +1112,10 @@ fn reviewed(
 }
 
 /// A GD&T answer with the decision that let it through (`policy`).
-fn with_decision(mut answer: serde_json::Value, decision: &PolicyDecision) -> serde_json::Value {
+pub(super) fn with_decision(
+    mut answer: serde_json::Value,
+    decision: &PolicyDecision,
+) -> serde_json::Value {
     if let Some(map) = answer.as_object_mut() {
         map.insert("policy".to_string(), decision.facet());
     }
@@ -1117,7 +1124,7 @@ fn with_decision(mut answer: serde_json::Value, decision: &PolicyDecision) -> se
 
 /// Decide a GD&T deletion: the same action as its authoring, nothing to
 /// record about who decided an item that is going.
-fn decide_gdt_delete(
+pub(super) fn decide_gdt_delete(
     state: &AppState,
     principal: &Principal,
     action: DrawingAction,
@@ -1320,7 +1327,9 @@ fn dangling_verdict(
                 statuses,
             )
         }
-        Annotation::Dimensional(_) => (annotation.kind_label().to_string(), 0.0, Vec::new()),
+        Annotation::Dimensional(_) | Annotation::Thread(_) => {
+            (annotation.kind_label().to_string(), 0.0, Vec::new())
+        }
     };
     geometry_engine::gdt::Verdict {
         characteristic,
@@ -1497,7 +1506,7 @@ pub async fn update_fcf_handler(
             }))
         }
         Some((_, Annotation::Geometric(fcf))) => fcf.clone(),
-        Some((_, Annotation::Dimensional(_))) => {
+        Some((_, Annotation::Dimensional(_) | Annotation::Thread(_))) => {
             return Err(edit_refusal(GdtEditError::KindMismatch {
                 id: annotation_id,
                 expected: "geometric",
@@ -1564,7 +1573,7 @@ pub async fn update_fcf_handler(
 }
 
 /// Delete identified annotation `annotation_id` of `kind` from part `id`.
-async fn delete_annotation_of_kind(
+pub(super) async fn delete_annotation_of_kind(
     model_handle: &std::sync::Arc<
         tokio::sync::RwLock<geometry_engine::primitives::topology_builder::BRepModel>,
     >,
@@ -1578,10 +1587,7 @@ async fn delete_annotation_of_kind(
         return Err(solid_not_found(id));
     }
     if let Some((home, annotation)) = model.gdt.identified(&annotation_id) {
-        let found = match annotation {
-            Annotation::Geometric(_) => "geometric",
-            Annotation::Dimensional(_) => "dimensional",
-        };
+        let found = annotation.kind_label();
         if home.solid == solid && found != kind {
             return Err(edit_refusal(GdtEditError::KindMismatch {
                 id: annotation_id,
@@ -1856,7 +1862,7 @@ pub async fn get_gdt_handler(
                 feature_pid: pid_str.clone(),
                 modifier: match ann {
                     Annotation::Geometric(fcf) => Some(modifier_wire(fcf.modifier)),
-                    Annotation::Dimensional(_) => None,
+                    Annotation::Dimensional(_) | Annotation::Thread(_) => None,
                 },
                 verdict: verdict_to_wire(verdict_raw, doc_unit),
                 target_face_id,
@@ -2464,7 +2470,7 @@ mod tests {
                     frame: None,
                 }
             }
-            Annotation::Dimensional(_) => panic!("expected geometric annotation"),
+            other => panic!("expected geometric annotation, got {other:?}"),
         };
 
         // ── Assert: mnemonic, not "geometric" ─────────────────────────────────

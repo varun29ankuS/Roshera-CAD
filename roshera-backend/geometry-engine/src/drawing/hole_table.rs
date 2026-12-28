@@ -230,6 +230,14 @@ impl GroupKey {
     }
 }
 
+/// Whether `record` is the `kind` of measurement that states the wall `wall`
+/// (a diameter record's faces): it names every one of them. It may name more:
+/// a tube's bore and its outside sit on one axis, so they share one position
+/// record, which carries the faces of both.
+pub(crate) fn is_measured_by(wall: &[u32], record: &DimensionRecord, kind: &str) -> bool {
+    record.kind == kind && !wall.is_empty() && wall.iter().all(|f| record.entities.contains(f))
+}
+
 // ── build_hole_table ──────────────────────────────────────────────────────────
 
 /// Derive a complete hole table from a flat dimension record list.
@@ -247,7 +255,8 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
     //   - the length record for the same face entities (bore depth)
     //   - two position records (X and Y offsets from the part corner)
     //
-    // All four records share the same entities list (same face ids).
+    // The length and the positions name the diameter's faces, and may name a
+    // coaxial wall's as well ([`is_measured_by`]).
 
     // Index records by entity set (sorted face ids as a key).
     let entity_key = |d: &DimensionRecord| -> Vec<u32> {
@@ -258,25 +267,13 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
 
     // Build per-entity-set maps for fast lookup.
     let mut dia_by_ent: HashMap<Vec<u32>, &DimensionRecord> = HashMap::new();
-    let mut len_by_ent: HashMap<Vec<u32>, &DimensionRecord> = HashMap::new();
-    let mut pos_by_ent: HashMap<Vec<u32>, Vec<&DimensionRecord>> = HashMap::new();
 
     for d in dims {
         if d.entities.is_empty() {
             continue;
         }
-        let key = entity_key(d);
-        match d.kind.as_str() {
-            "diameter" => {
-                dia_by_ent.entry(key).or_insert(d);
-            }
-            "length" => {
-                len_by_ent.entry(key).or_insert(d);
-            }
-            "position" => {
-                pos_by_ent.entry(key).or_default().push(d);
-            }
-            _ => {}
+        if d.kind == "diameter" {
+            dia_by_ent.entry(entity_key(d)).or_insert(d);
         }
     }
 
@@ -322,7 +319,8 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         // Bore depth from the length record. ABSENT when the model measured
         // none — `extract_dimensions` omits the record for a face whose axial
         // extent it could not establish, and that absence is the answer.
-        let depth_mm: Option<f64> = len_by_ent.get(ents).map(|lr| lr.value);
+        let length = dims.iter().find(|d| is_measured_by(ents, d, "length"));
+        let depth_mm: Option<f64> = length.map(|lr| lr.value);
 
         // THRU: bore length == part extent along dominant axis (±0.01 mm).
         // An unmeasured depth is never through: there is nothing to compare.
@@ -335,10 +333,7 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         } else if depth_mm.is_some_and(|d| d > 1e-9) {
             // Use the length record's label (already unit-formatted) minus the
             // "L " prefix, and prepend the blind-depth glyph.
-            let raw_lbl = len_by_ent
-                .get(ents)
-                .map(|lr| lr.label.as_str())
-                .unwrap_or("");
+            let raw_lbl = length.map(|lr| lr.label.as_str()).unwrap_or("");
             let num_part = raw_lbl.strip_prefix("L ").unwrap_or(raw_lbl);
             format!("\u{21A7} {num_part}")
         } else {
@@ -351,7 +346,10 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         };
 
         // Position labels and raw mm values.
-        let positions = pos_by_ent.get(ents).map(|v| v.as_slice()).unwrap_or(&[]);
+        let positions: Vec<&DimensionRecord> = dims
+            .iter()
+            .filter(|d| is_measured_by(ents, d, "position"))
+            .collect();
 
         // The two perpendicular axes relative to the dominant axis.
         let perps = match dominant {
@@ -590,6 +588,28 @@ mod tests {
             "blind depth has arrow glyph: {}",
             blind.depth_label
         );
+    }
+
+    /// A counterbored hole: its places are measured once for the bore and the
+    /// counterbore, which share an axis, so those records name both walls. The
+    /// table still gives the hole its X and Y.
+    ///
+    /// Mutation: ask for records that name the bore's wall alone -> X and Y
+    /// are blank -> RED.
+    #[test]
+    fn a_place_shared_by_coaxial_walls_is_the_holes() {
+        let both = |mut r: DimensionRecord| {
+            r.entities = vec![1, 2];
+            r
+        };
+        let dims = vec![
+            dia_rec("d0", 6.6, [0.0, 0.0, 1.0], 1),
+            len_rec("d1", 8.0, 1),
+            both(pos_rec("d2", 30.0, 0, 1)),
+            both(pos_rec("d3", 470.0, 1, 1)),
+        ];
+        let table = build_hole_table(&dims, [350.0, 500.0, 10.0]);
+        assert_eq!((table[0].x_mm, table[0].y_mm), (30.0, 470.0));
     }
 
     /// Two different diameters → two groups A and B.

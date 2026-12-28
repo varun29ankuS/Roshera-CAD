@@ -338,7 +338,7 @@ fn an_edit_reports_the_issues_it_added_and_removed_by_id() {
 #[test]
 fn the_score_reads_the_quality_check_and_the_space_map() {
     let (m, s) = plate(120.0, 80.0, 2);
-    let d = standard_drawing_on_sheet(
+    let mut d = standard_drawing_on_sheet(
         &m,
         s,
         uuid::Uuid::nil(),
@@ -347,6 +347,10 @@ fn the_score_reads_the_quality_check_and_the_space_map() {
         1.0,
     )
     .expect("fits A0");
+    // Too long for its cell: set smaller than the sheet's lettering.
+    d.title_block.material = "Stainless steel 316L, cold rolled, 2B finish, EN 10088-2, \
+                                certificate 3.1 to EN 10204"
+        .into();
     let layout = compute_layout(&d);
     let map = space_map(&d, &layout);
     let report = verify_drawing(&d);
@@ -369,7 +373,7 @@ fn the_score_reads_the_quality_check_and_the_space_map() {
         .filter(|f| f.rule == Rule::TextHeight)
         .map(|f| f.measured)
         .reduce(f64::min)
-        .expect("2.5 mm capitals on A0 are under 3.5 mm");
+        .expect("the material is under 3.5 mm on A0");
     assert_eq!(score.min_text_height_mm, Some(smallest_flagged));
     assert_eq!(score.text_height_required_mm, 3.5);
     let names: Vec<&str> = score.metrics().iter().map(|(n, _)| *n).collect();

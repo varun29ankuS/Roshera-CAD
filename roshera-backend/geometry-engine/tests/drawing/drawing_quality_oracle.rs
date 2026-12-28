@@ -53,6 +53,7 @@ fn rect_view(
         },
         dimensions: dims,
         centerlines: Vec::new(),
+        thread_marks: Vec::new(),
         hidden_polylines: Vec::new(),
         circles: Vec::new(),
         hidden_circles: Vec::new(),
@@ -1621,15 +1622,14 @@ fn hole_table_and_tags_emitted_in_dxf() {
     // layout-derived coordinate (within 0.5 mm tolerance).
     // A tag is centred on its anchor; the DXF writes it left-justified at
     // its start (FreeCAD reads a TEXT alignment point as a direction), half
-    // its width before the anchor (2.6 mm capitals, the layout's advance).
+    // its width before the anchor and on the SVG tag's baseline, half the font
+    // size under it (it was written with its BASELINE on the anchor, so the
+    // tag stood half a letter higher than on the PDF, and 2.6 mm high).
     for ht in &layout.hole_tags {
-        let em = 2.6 / geometry_engine::drawing::layout::CAP_HEIGHT_OF_EM;
-        let half = 0.5
-            * ht.tag.chars().count() as f64
-            * geometry_engine::drawing::layout::GLYPH_ADVANCE_EM
-            * em;
+        let letters = dwg.lettering();
+        let half = 0.5 * letters.width(&ht.tag);
         let x_expected = ht.text_anchor[0] - half;
-        let y_expected = sheet_h - ht.text_anchor[1];
+        let y_expected = sheet_h - ht.text_anchor[1] - 0.5 * letters.text;
         let found = text_entities.iter().any(|t| {
             t.value == ht.tag && (t.x - x_expected).abs() < 0.5 && (t.y - y_expected).abs() < 0.5
         });

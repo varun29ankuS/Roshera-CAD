@@ -217,3 +217,50 @@ fn a_rendered_view_is_not_a_mirror_image() {
         );
     }
 }
+
+/// SECTION A-A's line stands on the holes it cuts, and its arrows point the way
+/// the section is seen, in the view from the right as in every other.
+///
+/// The two holes run left to right through the block near its front, so seen
+/// from the right they are at the left hand, page x = -17.
+///
+/// Mutation: place the line at page x = -y and it stands on solid metal, 17 to
+/// the right.
+#[test]
+fn the_cutting_line_stands_on_the_holes_it_cuts() {
+    use geometry_engine::drawing::dimensioning::standard_drawing_auto;
+    let mut m = BRepModel::new();
+    let mut s = solid(
+        TopologyBuilder::new(&mut m)
+            .create_box_3d(80.0, 60.0, 40.0)
+            .unwrap(),
+    );
+    for z in [-9.0, 11.0] {
+        let tool = solid(
+            TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(Point3::new(-50.0, -17.0, z), Vector3::X, 4.0, 100.0)
+                .unwrap(),
+        );
+        s = boolean_operation(
+            &mut m,
+            s,
+            tool,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .unwrap();
+    }
+    let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
+    let line = d.cutting_plane_line.as_ref().expect("a cutting line");
+    assert_eq!(
+        d.views[line.ax_view_idx].projection,
+        ProjectionType::Right,
+        "the holes are round in RIGHT"
+    );
+    assert!((line.p0[0] + 17.0).abs() < 1e-9, "{line:?}");
+    assert!((line.p1[0] + 17.0).abs() < 1e-9, "{line:?}");
+    // The section is seen from behind, looking to the front: page left.
+    let cut = d.section.as_ref().expect("section");
+    assert_eq!(cut.normal, [0.0, 1.0, 0.0]);
+    assert!((line.arrow_dir[0] + 1.0).abs() < 1e-9, "{line:?}");
+}

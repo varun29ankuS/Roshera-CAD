@@ -1671,8 +1671,8 @@ fn reattaching_the_frames_uncrosses_their_leaders() {
     );
 }
 
-/// A dimension moved to another lane is there (its line STANDOFF + 3 STACK
-/// from the outline in lane 4), the band's LANE-PITCH says the move made a
+/// A dimension moved to another lane is there (its line a stand-off and three
+/// pitches from the outline in lane 4), the band's LANE-PITCH says the move made a
 /// gap, and putting it back to lane 1 closes it -- the layout exactly as it
 /// was. A slide moves the text along its line by exactly the offset.
 #[test]
@@ -1699,7 +1699,7 @@ fn moving_a_dimension_changes_its_lane_and_the_scores_follow() {
         .expect("placed")
         .line[0][0];
     assert!(
-        (geo_x0 - x - (11.0 + 3.0 * 8.0)).abs() < 1e-9,
+        (geo_x0 - x - (d.lettering().standoff + 3.0 * d.lettering().lane_pitch)).abs() < 1e-9,
         "lane 4: {}",
         geo_x0 - x
     );
@@ -2188,8 +2188,8 @@ fn the_scripted_leader_fixes_clear_spaces_and_keep_the_grade() {
     );
     assert_eq!(
         end.worst.as_deref(),
-        Some("title-block"),
-        "what is left is the title block's lettering"
+        Some("frame"),
+        "what is left is the paper the sheet does not use"
     );
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hands");
     std::fs::create_dir_all(&dir).expect("dir");

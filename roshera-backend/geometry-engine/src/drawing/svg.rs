@@ -36,6 +36,7 @@ use std::fmt::Write;
 use super::layout::{
     compute_layout, view_geometry_rect, ArrowSpec, SheetItemKind, SheetLayout, AR_L, AR_W,
 };
+use super::lettering::Lettering;
 use super::types::{Drawing, ProjectedView, Sheet, SheetSize};
 
 /// Render a [`Drawing`] to a complete SVG document string.
@@ -62,7 +63,8 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
          width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">\n"
     );
 
-    write_stylesheet(&mut out);
+    let letters = drawing.lettering();
+    write_stylesheet(&mut out, letters);
 
     // Outer sheet trim (faint).
     let _ = write!(
@@ -93,8 +95,8 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
     // Pure ink loop over PlacedDimension — no placement logic here.
     render_dimensions(&mut out, &layout);
 
-    // View labels: inked from the layout model in sheet space at a constant
-    // 3.6 mm font. This pass runs AFTER all view groups so labels sit on top
+    // View labels: inked from the layout model in sheet space at the
+    // sheet's text size. This pass runs AFTER all view groups so labels sit on top
     // of geometry, and the items here are exactly what verify_drawing checks —
     // one representation, so a collision the verifier reports is what renders.
     render_view_labels(&mut out, &layout);
@@ -102,10 +104,10 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
     // Hole table + tag callouts (when the drawing has a pre-computed hole table).
     // Rendered after dimensions and view labels so the table sits on top.
     if !drawing.hole_sites.is_empty() {
-        render_hole_tags(&mut out, &layout);
+        render_hole_tags(&mut out, &layout, letters);
         render_hole_table(&mut out, &layout);
         // Datum-origin marker: where the table's X/Y columns measure from.
-        render_datum_marker(&mut out, &layout);
+        render_datum_marker(&mut out, &layout, letters);
     }
 
     // Cutting-plane indicator (Task 9): ISO 128 style — chain-line body with
@@ -134,7 +136,7 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
     // build time and are absent from the layout.
     // The drawing is passed through to access `fcf_blocks[].leader_to` for
     // leader-line rendering (Task 6 fix wave: concern 2).
-    render_gdt_annotations(&mut out, &layout);
+    render_gdt_annotations(&mut out, &layout, letters);
 
     // FOR REVIEW across the drawing area until a person approves the sheet.
     // Inked LAST: the views paint opaque backgrounds, so a watermark under
@@ -150,7 +152,8 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
 // Stylesheet
 // ---------------------------------------------------------------------
 
-fn write_stylesheet(out: &mut String) {
+fn write_stylesheet(out: &mut String, letters: Lettering) {
+    let text = letters.text;
     // Font sizes and letter-spacing are written in **user units**
     // (no `mm` suffix). The `viewBox` is in millimetres, so 1 user
     // unit = 1 mm at the SVG's natural size, AND those units scale
@@ -170,12 +173,9 @@ fn write_stylesheet(out: &mut String) {
     // ARROWHEAD RATIO (ISO 128): length:width = 3:1
     //   AR_L = 2.6 mm, AR_W = 0.85 mm → ratio ≈ 3.06:1  (within spec)
     //
-    // TEXT HIERARCHY (ISO 7200 / ISO 128):
-    //   dim values    3.1 mm  (.dim-text)
-    //   view labels   3.6 mm  (.label)
-    //   title block   7.0 mm  (.title-value, layout::TITLE_FONT_MM)
-    //   table text    2.6 mm  (.hole-table-text, .hole-tag)
-    //   notes strip   2.4 mm  (.notes-strip)
+    // TEXT: one size for everything lettered on the drawing area
+    // (`Lettering::text`, by the sheet's size), one for the title block's
+    // field labels, one each for its title and drawing number.
     out.push_str("  <style>\n");
     out.push_str("    .sheet { fill: white; stroke: #aaa; stroke-width: 0.2; }\n");
     // Frame outer border — ISO 128 heavy line (0.50 mm).
@@ -193,58 +193,71 @@ fn write_stylesheet(out: &mut String) {
     out.push_str("    .view circle { fill: none; stroke: #111; }\n");
     out.push_str("    .view ellipse { fill: none; stroke: #111; }\n");
     out.push_str("    .centerline { stroke: #111; fill: none; stroke-linecap: round; }\n");
-    // View labels — 3.6 mm, slightly muted so they don't compete with the part.
-    out.push_str("    .label { font: 3.6px sans-serif; fill: #444; }\n");
-    // ISO 129 dimensions — thin tier 0.18 mm + filled arrowheads + text at
-    // DIM_TEXT_FONT_MM (ISO 3098: 2.5 mm capitals).
+    // View labels: slightly muted so they don't compete with the part.
+    let _ = writeln!(
+        out,
+        "    .label {{ font: {text}px sans-serif; fill: #444; }}"
+    );
+    // ISO 129 dimensions — thin tier 0.18 mm + filled arrowheads + text.
     out.push_str("    .dim-line { stroke: #111; stroke-width: 0.18; fill: none; }\n");
     out.push_str("    .dim-arrow { fill: #111; stroke: none; }\n");
     out.push_str(&format!(
         "    .dim-text {{ font: {:.2}px sans-serif; fill: #111; }}\n",
-        super::layout::DIM_TEXT_FONT_MM
+        text
     ));
     out.push_str("    .dim-text-c { text-anchor: middle; dominant-baseline: alphabetic; }\n");
-    // A stacked tolerance (upper over lower deviation) at TOL_FONT_MM, the
-    // size its stack geometry is laid out for, and the box of a basic
-    // dimension.
-    out.push_str(&format!(
-        "    .dim-tol {{ font-size: {:.2}px; }}\n",
-        super::dimension_edit::TOL_FONT_MM
-    ));
+    // A stacked tolerance (upper over lower deviation), in the value's own
+    // size so a deviation is as legible as every other number on the sheet
+    // (ISO 3098), and the box of a basic dimension.
+    out.push_str(&format!("    .dim-tol {{ font-size: {:.2}px; }}\n", text));
     out.push_str("    .dim-box { stroke: #111; stroke-width: 0.18; fill: none; }\n");
     out.push_str("    .dim-inspection { stroke: #111; stroke-width: 0.18; fill: none; }\n");
-    // Zone markers — 3 mm bold, centred in the margin cells.
-    out.push_str(
-        "    .zone { font: 700 3.6px sans-serif; fill: #111; text-anchor: middle; \
-         dominant-baseline: middle; }\n",
+    // Zone markers: bold, centred in the margin cells.
+    let _ = writeln!(
+        out,
+        "    .zone {{ font: 700 {text}px sans-serif; fill: #111; text-anchor: middle; \
+         dominant-baseline: middle; }}"
     );
     // Zone tick marks — 0.18 mm thin (same as dimension tier).
     out.push_str("    .zone-mark { stroke: #111; stroke-width: 0.18; fill: none; }\n");
     // Title-block field labels and values.
-    out.push_str(
-        "    .field-label { font: 700 2.4px sans-serif; fill: #555; \
-         letter-spacing: 0.08px; }\n",
+    let _ = writeln!(
+        out,
+        "    .field-label {{ font: 400 {}px sans-serif; fill: #555; \
+         letter-spacing: 0.08px; }}",
+        letters.field_label
     );
-    out.push_str("    .field-value { font: 500 3.6px sans-serif; fill: #111; }\n");
-    out.push_str("    .field-value-strong { font: 800 3.6px sans-serif; fill: #111; }\n");
+    let _ = writeln!(
+        out,
+        "    .field-value {{ font: 500 {text}px sans-serif; fill: #111; }}"
+    );
+    let _ = writeln!(
+        out,
+        "    .field-value-strong {{ font: 800 {text}px sans-serif; fill: #111; }}"
+    );
     out.push_str("    .title-sub { font: 500 3px sans-serif; fill: #333; text-anchor: middle; }\n");
     // Review watermark: faint, so the drawing reads through it.
     out.push_str(
         "    .watermark { font: 800 40px sans-serif; fill: #000; fill-opacity: 0.05; \
          text-anchor: middle; letter-spacing: 2px; }\n",
     );
-    out.push_str(
-        "    .field-value-mono { font: 700 3.6px 'Consolas', 'Menlo', monospace; \
-         fill: #111; }\n",
+    let _ = writeln!(
+        out,
+        "    .field-value-mono {{ font: 700 {text}px 'Consolas', 'Menlo', monospace; \
+         fill: #111; }}"
     );
-    // Title-value: 7 mm per TITLE_FONT_MM / ISO 7200 §8.4 (large lettering).
-    out.push_str(
-        "    .title-value { font: 700 7px sans-serif; fill: #111; \
-         text-anchor: middle; }\n",
+    // Title-value: ISO 7200 §8.4 (large lettering).
+    let _ = writeln!(
+        out,
+        "    .title-value {{ font: 700 {}px sans-serif; fill: #111; \
+         text-anchor: middle; }}",
+        letters.title
     );
-    out.push_str(
-        "    .drwg-number { font: 700 5.4px 'Consolas', 'Menlo', monospace; fill: #111; \
-         text-anchor: middle; }\n",
+    let _ = writeln!(
+        out,
+        "    .drwg-number {{ font: 700 {}px 'Consolas', 'Menlo', monospace; fill: #111; \
+         text-anchor: middle; }}",
+        letters.drawing_number
     );
     out.push_str(
         "    .logo-wordmark { font: 800 4.6px sans-serif; fill: #111; \
@@ -259,26 +272,30 @@ fn write_stylesheet(out: &mut String) {
          dominant-baseline: middle; }\n",
     );
     out.push_str("    .logo-mark-fill { fill: #111; stroke: #111; stroke-width: 0.2; }\n");
-    // Notes strip — NOTES_FONT_MM tier (ISO 3098: 2.5 mm capitals).
+    // Notes strip.
     out.push_str(&format!(
         "    .notes-strip {{ font: 500 {:.2}px sans-serif; fill: #333; \
          letter-spacing: 0.06px; }}\n",
-        super::layout::NOTES_FONT_MM
+        text
     ));
     // Projection symbol — pure thin lines (0.18 mm) + filled circles.
     out.push_str("    .proj-sym { fill: none; stroke: #111; stroke-width: 0.18; }\n");
     out.push_str("    .proj-sym-fill { fill: #111; stroke: none; }\n");
-    // Hole-table / hole-tag styles (Task 7) — TABLE_TEXT_FONT_MM = 2.6 mm.
-    out.push_str(
-        "    .hole-tag { font: 700 3.6px sans-serif; fill: #111; \
-         text-anchor: middle; dominant-baseline: alphabetic; }\n",
+    // Hole-table / hole-tag styles (Task 7).
+    let _ = writeln!(
+        out,
+        "    .hole-tag {{ font: 700 {text}px sans-serif; fill: #111; \
+         text-anchor: middle; dominant-baseline: alphabetic; }}"
     );
     // A tag drawn away from its bore: a thin leader, as a dimension leader.
     out.push_str("    .hole-tag-leader { fill: none; stroke: #111; stroke-width: 0.18; }\n");
     // Hole-table outer border — 0.25 mm; inner separators handled as thin lines.
     out.push_str("    .hole-table-border { fill: none; stroke: #111; stroke-width: 0.25; }\n");
     out.push_str("    .hole-table-inner { fill: none; stroke: #111; stroke-width: 0.18; }\n");
-    out.push_str("    .hole-table-text { font: 500 3.6px sans-serif; fill: #111; }\n");
+    let _ = writeln!(
+        out,
+        "    .hole-table-text {{ font: 500 {text}px sans-serif; fill: #111; }}"
+    );
     // Drafting symbols (counterbore, countersink, depth): a font stack that
     // carries them and a size that reads, so the rest of the label stays in
     // the sheet's sans-serif.
@@ -289,7 +306,7 @@ fn write_stylesheet(out: &mut String) {
     // Cutting-plane indicator (Task 9, ISO 128):
     //   - Body: chain line 0.18 mm (same as centerline tier).
     //   - Thick ends: 0.50 mm heavy segments at each tip (ISO 128 §7.3).
-    //   - Arrows and "A" labels: 0.18 mm stroke, 3.6 mm font (view-label tier).
+    //   - Arrows and "A" labels: 0.18 mm stroke, the sheet's text size.
     out.push_str(
         "    .cutting-plane { stroke: #111; stroke-width: 0.18; fill: none; \
          stroke-dasharray: 8 1 1 1; stroke-linecap: round; }\n",
@@ -301,34 +318,39 @@ fn write_stylesheet(out: &mut String) {
     out.push_str("    .cutting-plane-arrow { fill: #111; stroke: none; }\n");
     // A DETAIL's circle on its parent view: a continuous narrow line (ISO 128).
     out.push_str("    .detail-circle { fill: none; stroke: #111; stroke-width: 0.25; }\n");
-    out.push_str(
-        "    .cutting-plane-label { font: 700 3.6px sans-serif; fill: #111; \
-         text-anchor: middle; dominant-baseline: alphabetic; }\n",
+    let _ = writeln!(
+        out,
+        "    .cutting-plane-label {{ font: 700 {text}px sans-serif; fill: #111; \
+         text-anchor: middle; dominant-baseline: alphabetic; }}"
     );
     // Datum-origin marker (hole-table X/Y reference corner): thin crosshair
     // + open circle + small "0,0" label.
     out.push_str("    .datum-marker { fill: none; stroke: #111; stroke-width: 0.18; }\n");
-    out.push_str("    .datum-marker-label { font: 500 3.6px sans-serif; fill: #111; }\n");
+    let _ = writeln!(
+        out,
+        "    .datum-marker-label {{ font: 500 {text}px sans-serif; fill: #111; }}"
+    );
     // GD&T datum feature symbol (Task 6): boxed letter + filled triangle on
     // the feature edge.  ISO 1101 / ASME Y14.5 style.
     // Box border: 0.25 mm (same tier as hole-table outer border).
     // Triangle: filled black.
-    // Label text: 2.6 mm bold sans-serif (TABLE_TEXT_FONT_MM tier).
+    // Label text: bold, the sheet's text size.
     out.push_str("    .gdt-datum-box { fill: white; stroke: #111; stroke-width: 0.25; }\n");
     out.push_str("    .gdt-datum-triangle { fill: #111; stroke: none; }\n");
-    out.push_str(
-        "    .gdt-datum-label { font: 700 3.6px sans-serif; fill: #111; \
-         text-anchor: middle; dominant-baseline: middle; }\n",
+    let _ = writeln!(
+        out,
+        "    .gdt-datum-label {{ font: 700 {text}px sans-serif; fill: #111; \
+         text-anchor: middle; dominant-baseline: middle; }}"
     );
     // GD&T Feature Control Frame (Task 6): bordered multi-cell rectangle.
     // Outer border: 0.25 mm.  Inner cell separators: 0.18 mm.
-    // Label text: 2.6 mm (GDT_FONT_MM tier).
     // Leader line: 0.18 mm thin (same as dim-line tier).
     out.push_str("    .gdt-fcf-border { fill: none; stroke: #111; stroke-width: 0.25; }\n");
     out.push_str("    .gdt-fcf-inner { fill: none; stroke: #111; stroke-width: 0.18; }\n");
-    out.push_str(
-        "    .gdt-fcf-text { font: 500 3.6px sans-serif; fill: #111; \
-         dominant-baseline: middle; }\n",
+    let _ = writeln!(
+        out,
+        "    .gdt-fcf-text {{ font: 500 {text}px sans-serif; fill: #111; \
+         dominant-baseline: middle; }}"
     );
     out.push_str("    .gdt-leader { stroke: #111; stroke-width: 0.18; fill: none; }\n");
     out.push_str("  </style>\n");
@@ -473,7 +495,11 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
         if pl.points.len() < 2 {
             continue;
         }
-        let _ = write!(out, "    <polyline class=\"hatch\" {} points=\"", ink.hatch);
+        let _ = write!(
+            out,
+            "    <polyline class=\"hatch\" {} points=\"",
+            ink.narrow
+        );
         for (i, p) in pl.points.iter().enumerate() {
             if i > 0 {
                 out.push(' ');
@@ -545,6 +571,25 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
         out.push_str("\" />\n");
     }
 
+    // The threads of tapped holes (ISO 6410-1), narrow beside the outline.
+    for line in view.thread_lines() {
+        let stroke = match (line.dashed, line.wide) {
+            (true, _) => &ink.hidden,
+            (false, true) => &ink.visible,
+            (false, false) => &ink.narrow,
+        };
+        let class = if line.dashed {
+            "thread hidden"
+        } else {
+            "thread"
+        };
+        let _ = write!(
+            out,
+            "    <path class=\"{class}\" fill=\"none\" stroke=\"#111\" {stroke} d=\"{}\" />\n",
+            thread_path(&line.shape)
+        );
+    }
+
     // Chain-line centerlines for circular features (view-space, same frame as
     // the polylines). Drawn before dimensions so callouts sit on top.
     for cl in &view.centerlines {
@@ -579,6 +624,37 @@ fn render_view(out: &mut String, view: &ProjectedView, sheet_height_mm: f64) {
     out.push_str("  </g>\n");
 }
 
+/// The path data of one thread line in the view's frame. The view's group turns
+/// the page over, so an arc that runs anticlockwise on paper sweeps with
+/// growing angle here.
+fn thread_path(shape: &super::thread_marks::ThreadShape) -> String {
+    use super::thread_marks::ThreadShape;
+    match shape {
+        ThreadShape::Path(points) => points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}{:.4} {:.4}", if i == 0 { "M" } else { " L" }, p[0], p[1]))
+            .collect(),
+        ThreadShape::Arc {
+            centre,
+            radius,
+            from_deg,
+            sweep_deg,
+        } => {
+            let at = |deg: f64| {
+                let (s, c) = deg.to_radians().sin_cos();
+                [centre[0] + radius * c, centre[1] + radius * s]
+            };
+            let (a, b) = (at(*from_deg), at(from_deg + sweep_deg));
+            let large = u8::from(*sweep_deg > 180.0);
+            format!(
+                "M{:.4} {:.4} A{radius:.4} {radius:.4} 0 {large} 1 {:.4} {:.4}",
+                a[0], a[1], b[0], b[1]
+            )
+        }
+    }
+}
+
 /// The widths and dashes of a view's lines, as SVG attributes in the view's
 /// own units: paper millimetres (ISO 128) over the view's scale, so a 5:1 view
 /// prints a 0.5 mm outline and not a 2.5 mm one. Attributes rather than
@@ -589,8 +665,9 @@ struct ViewInk {
     visible: String,
     /// Hidden edges, 0.25 mm, dashed 4 mm on and 2 mm off (type 02.1).
     hidden: String,
-    /// Section hatching, 0.25 mm (ISO 128-50: a narrow line).
-    hatch: String,
+    /// Section hatching and threads, 0.25 mm (ISO 128-50, ISO 6410-1: a
+    /// narrow line).
+    narrow: String,
     /// Centre and pitch lines, 0.18 mm chain: 8 mm, a gap, a 1 mm dot, a gap.
     centre: String,
 }
@@ -613,7 +690,7 @@ impl ViewInk {
         Self {
             visible: line(0.50, &[]),
             hidden: line(0.25, &[4.0, 2.0]),
-            hatch: line(0.25, &[]),
+            narrow: line(0.25, &[]),
             centre: line(0.18, &[8.0, 1.0, 1.0, 1.0]),
         }
     }
@@ -702,9 +779,9 @@ fn render_dimensions(out: &mut String, layout: &SheetLayout) {
 /// Ink an inspection dimension's oval (ASME Y14.5): the box of a basic
 /// dimension with half-circle ends, round the text, turned with it.
 fn dim_oval(out: &mut String, pd: &super::layout::PlacedDimension) {
-    use super::layout::{DIM_TEXT_FONT_MM, GLYPH_ADVANCE_EM};
-    let h = DIM_TEXT_FONT_MM + 0.9;
-    let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6 + h;
+    let letters = pd.lettering;
+    let h = letters.text + 0.9;
+    let w = letters.width(&pd.label) + 1.6 + h;
     let [x, y] = pd.text_anchor;
     let transform = if pd.text_rot_deg.abs() < 1e-6 {
         String::new()
@@ -718,14 +795,14 @@ fn dim_oval(out: &mut String, pd: &super::layout::PlacedDimension) {
         out,
         "  <rect class=\"dim-inspection\" x=\"{:.3}\" y=\"{:.3}\" width=\"{w:.3}\" height=\"{h:.3}\" rx=\"{:.3}\" ry=\"{:.3}\"{transform} />",
         x - 0.5 * w,
-        y - DIM_TEXT_FONT_MM - 0.35,
+        y - letters.text - 0.35,
         0.5 * h,
         0.5 * h,
     );
 }
 
 /// Ink a dimension whose tolerance is two stacked lines: the value, then the
-/// upper deviation over the lower one at 0.7 of the value's height, then any
+/// upper deviation over the lower one, then any
 /// trailing text -- the whole group centred on the dimension's text anchor
 /// (and turned with it for a vertical dimension). Every piece carries the
 /// dimension's `data-dim-id`, so a click on any of them selects it.
@@ -734,13 +811,14 @@ fn dim_text_stacked(
     pd: &super::layout::PlacedDimension,
     stack: &super::dimension_edit::DimStack,
 ) {
-    use super::dimension_edit::STACK_GAP_MM as GAP;
-    let (w_lead, w_tol, _) = stack.run_widths();
+    let letters = pd.lettering;
+    let gap = letters.stack_gap;
+    let (w_lead, w_tol, _) = stack.run_widths(letters);
     let trail = stack.trail.trim();
-    let total = stack.width_mm();
+    let total = stack.width_mm(letters);
     let [x, y] = pd.text_anchor;
     let x_lead_end = x - 0.5 * total + w_lead;
-    let x_tol = x_lead_end + GAP;
+    let x_tol = x_lead_end + gap;
     let id = escape_xml(&pd.dim_id);
     if pd.text_rot_deg.abs() < 1e-6 {
         out.push_str("  <g class=\"dim-toleranced\">\n");
@@ -760,16 +838,12 @@ fn dim_text_stacked(
     // Deviations: two lines straddling the value's mid-height. Limits
     // of size: two full-height lines, the lower on the value's baseline.
     let (class, y_upper, y_lower) = if stack.full_size {
-        (
-            "dim-text",
-            y - super::dimension_edit::LIMIT_LINE_PITCH_MM,
-            y,
-        )
+        ("dim-text", y - letters.limits_pitch, y)
     } else {
         (
             "dim-text dim-tol",
-            y - super::dimension_edit::TOL_UPPER_RISE_MM,
-            y + super::dimension_edit::TOL_LOWER_DROP_MM,
+            y - letters.upper_rise,
+            y + letters.lower_drop,
         )
     };
     for (line_y, text) in [(y_upper, &stack.upper), (y_lower, &stack.lower)] {
@@ -784,7 +858,7 @@ fn dim_text_stacked(
         let _ = writeln!(
             out,
             "    <text class=\"dim-text\" data-dim-id=\"{id}\" x=\"{:.3}\" y=\"{y:.3}\">{}</text>",
-            x_tol + w_tol + GAP,
+            x_tol + w_tol + gap,
             ink_text(trail)
         );
     }
@@ -793,9 +867,9 @@ fn dim_text_stacked(
 
 /// The box of a basic (theoretically exact) dimension, around its text.
 fn dim_box(out: &mut String, pd: &super::layout::PlacedDimension) {
-    use super::layout::{DIM_TEXT_FONT_MM, GLYPH_ADVANCE_EM};
-    let w = pd.label.chars().count() as f64 * GLYPH_ADVANCE_EM * DIM_TEXT_FONT_MM + 1.6;
-    let h = DIM_TEXT_FONT_MM + 0.9;
+    let letters = pd.lettering;
+    let w = letters.width(&pd.label) + 1.6;
+    let h = letters.text + 0.9;
     let [x, y] = pd.text_anchor;
     let transform = if pd.text_rot_deg.abs() < 1e-6 {
         String::new()
@@ -809,7 +883,7 @@ fn dim_box(out: &mut String, pd: &super::layout::PlacedDimension) {
         out,
         "  <rect class=\"dim-box\" x=\"{:.3}\" y=\"{:.3}\" width=\"{w:.3}\" height=\"{h:.3}\"{transform} />",
         x - 0.5 * w,
-        y - DIM_TEXT_FONT_MM - 0.35,
+        y - letters.text - 0.35,
     );
 }
 
@@ -837,8 +911,8 @@ fn ink_arrow(out: &mut String, ar: &ArrowSpec, len: f64, half_w: f64) {
 
 /// Ink the `ViewLabel` items from the pre-computed sheet layout.
 ///
-/// Each label is a `<text class="label">` element at a constant 3.6 px
-/// (= mm) font — never inside a scaled view group, so the font is invariant
+/// Each label is a `<text class="label">` element at the sheet's
+/// text size — never inside a scaled view group, so the font is invariant
 /// to view scale and label positions are the same coordinates the verifier
 /// checks. Accepts the already-computed layout so `render_drawing_svg` does
 /// not call `compute_layout` a second time.
@@ -869,7 +943,7 @@ fn render_view_labels(out: &mut String, layout: &SheetLayout) {
 /// view, or out on a thin leader from the bore's edge
 /// ([`super::layout::place_hole_tags`]). Uses the `hole-tag` CSS class so it
 /// can be styled independently from dimension text.
-fn render_hole_tags(out: &mut String, layout: &SheetLayout) {
+fn render_hole_tags(out: &mut String, layout: &SheetLayout, letters: Lettering) {
     for leader in layout.hole_tags.iter().filter_map(|t| t.leader) {
         let [[x1, y1], [x2, y2]] = leader;
         let _ = writeln!(
@@ -885,7 +959,7 @@ fn render_hole_tags(out: &mut String, layout: &SheetLayout) {
         let text = item.text.as_deref().unwrap_or("");
         // Centre-anchored: x/y is the text centre.
         let cx = 0.5 * (item.bbox.x0 + item.bbox.x1);
-        let cy = 0.5 * (item.bbox.y0 + item.bbox.y1) + super::layout::HOLE_TAG_FONT_MM * 0.5;
+        let cy = 0.5 * (item.bbox.y0 + item.bbox.y1) + letters.text * 0.5;
         let _ = write!(
             out,
             "  <text class=\"hole-tag\" x=\"{cx:.3}\" y=\"{cy:.3}\">{}</text>\n",
@@ -971,7 +1045,7 @@ fn render_hole_table(out: &mut String, layout: &SheetLayout) {
 /// placed diagonally outward (down-left in sheet space — away from the view
 /// interior, which extends up-right from the min corner in every axial
 /// projection this marker supports).
-fn render_datum_marker(out: &mut String, layout: &SheetLayout) {
+fn render_datum_marker(out: &mut String, layout: &SheetLayout, letters: Lettering) {
     for item in layout
         .items
         .iter()
@@ -1001,11 +1075,10 @@ fn render_datum_marker(out: &mut String, layout: &SheetLayout) {
         );
         // "0,0" label, down-left of the corner (outside the part).
         let text = item.text.as_deref().unwrap_or("0,0");
+        let ([x, y], _) = super::layout::datum_marker_label(item, letters);
         let _ = write!(
             out,
-            "  <text class=\"datum-marker-label\" x=\"{:.3}\" y=\"{:.3}\">{}</text>\n",
-            cx - 7.0,
-            cy + 4.2,
+            "  <text class=\"datum-marker-label\" x=\"{x:.3}\" y=\"{y:.3}\">{}</text>\n",
             escape_xml(text)
         );
     }
@@ -1019,7 +1092,7 @@ fn render_datum_marker(out: &mut String, layout: &SheetLayout) {
 /// and `FcfBlock` items.
 ///
 /// **DatumSymbol items** render as an ISO 1101 / ASME Y14.5 datum feature
-/// symbol: a square box (`GDT_BOX_HALF * 2` per side) containing the datum
+/// symbol: a square box (`Lettering::gdt_box_half * 2` per side) containing the datum
 /// letter, centred at `bbox` centre, with a filled equilateral triangle
 /// pointing downward from the box bottom edge.  The triangle base matches the
 /// box width; its height is approximately half the box height (ISO 1101 §4.7).
@@ -1050,9 +1123,7 @@ fn render_datum_marker(out: &mut String, layout: &SheetLayout) {
 /// emits the box + label but not the hatched triangle because the `dxf` crate's
 /// HATCH entity support for R2000 portable output is incomplete.  The SVG is
 /// the authoritative shopfloor output; the DXF is for CAD re-editing.
-fn render_gdt_annotations(out: &mut String, layout: &SheetLayout) {
-    use super::layout::{GDT_BLOCK_H, GDT_BOX_HALF, GDT_FONT_MM};
-
+fn render_gdt_annotations(out: &mut String, layout: &SheetLayout, letters: Lettering) {
     // The frames' leaders as the layout placed them (`SheetLayout::
     // gdt_leaders`, keyed by the frame's index in `drawing.fcf_blocks`): the
     // one source the DXF and the space map's LEADER-ANGLE rule read too.
@@ -1068,7 +1139,7 @@ fn render_gdt_annotations(out: &mut String, layout: &SheetLayout) {
             SheetItemKind::DatumSymbol => {
                 let cx = 0.5 * (item.bbox.x0 + item.bbox.x1);
                 let cy = 0.5 * (item.bbox.y0 + item.bbox.y1);
-                let half = GDT_BOX_HALF;
+                let half = 0.5 * item.bbox.width();
 
                 // Square box.
                 let _ = write!(
@@ -1089,7 +1160,7 @@ fn render_gdt_annotations(out: &mut String, layout: &SheetLayout) {
                 );
                 // Filled equilateral triangle below the box (pointing down toward
                 // the feature edge).  Base at box bottom, apex at half + tri_h below.
-                let tri_h = super::layout::GDT_DATUM_TRI_H;
+                let tri_h = super::layout::datum_triangle_height(half);
                 let tri_bx0 = cx - half;
                 let tri_bx1 = cx + half;
                 let tri_by = cy + half; // box bottom edge
@@ -1117,7 +1188,7 @@ fn render_gdt_annotations(out: &mut String, layout: &SheetLayout) {
                 // Full text centred in the block (single-pass layout).
                 let text = item.text.as_deref().unwrap_or("");
                 let tx = 0.5 * (b.x0 + b.x1);
-                let ty = b.y0 + GDT_BLOCK_H * 0.5;
+                let ty = 0.5 * (b.y0 + b.y1);
                 let _ = write!(
                     out,
                     "  <text class=\"gdt-fcf-text\" \
@@ -1126,9 +1197,9 @@ fn render_gdt_annotations(out: &mut String, layout: &SheetLayout) {
                     escape_xml(text)
                 );
                 // First cell separator: after the characteristic glyph.
-                // Estimate glyph cell width as 3 chars at GDT_FONT_MM (covers
-                // a single Unicode symbol with padding).
-                let glyph_w = 3.0 * super::layout::GLYPH_ADVANCE_EM * GDT_FONT_MM + 2.0 * 1.0; // GDT_CELL_PAD = 1.0
+                // Estimate glyph cell width as 3 characters (covers a single
+                // Unicode symbol) between the cell's own padding.
+                let glyph_w = letters.width("000") + 2.0 * super::layout::GDT_CELL_PAD_MM;
                 let sep1_x = b.x0 + glyph_w;
                 if sep1_x < b.x1 {
                     let _ = write!(
@@ -1631,7 +1702,7 @@ fn escape_xml(input: &str) -> String {
 /// - Thick end segments (`.cutting-plane-end`, 0.50 mm) at each tip.
 /// - Filled arrowheads (`.cutting-plane-arrow`) pointing in the section
 ///   viewing direction.
-/// - "A" letters (`.cutting-plane-label`, 3.6 mm font) at each end,
+/// - "A" letters (`.cutting-plane-label`, the sheet's text size) at each end,
 ///   inked from the `CuttingPlaneLabel` layout items.
 ///
 /// All geometry is in SHEET space (the axial view has already been
@@ -1825,6 +1896,7 @@ pub(crate) mod ordinate_ink_tests {
             arc: None,
             ordinate: true,
             inspection: false,
+            lettering: crate::drawing::lettering::Lettering::for_capitals(2.5),
         }
     }
 

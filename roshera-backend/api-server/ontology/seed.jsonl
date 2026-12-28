@@ -79,6 +79,7 @@
 {"type":"Tool","data":{"name":"gdt_fcf_delete","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"gdt_fcf_update","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"gdt_report","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"gdt_thread","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"get_face","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"get_part","bench":"core","effects":"read"}}
 {"type":"Tool","data":{"name":"get_pointer","bench":"core","effects":"read"}}

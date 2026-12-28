@@ -2143,6 +2143,26 @@ fn raw_tools() -> Vec<ToolSpec> {
             }),
         ),
         t(
+            "gdt_thread",
+            Drawing,
+            Stable,
+            Curated,
+            "Tapped holes: list every hole with its thread or the threads its size suits and the evidence; state a thread on holes (from an agent a proposal, not printed until a person confirms); remove one. Recorded on the timeline (undoable).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
+                    "op": {"type": "string", "enum": ["list", "state", "remove"]},
+                    "face_ids": {"type": "array", "items": {"type": "integer"}, "description": "state: a wall face of each hole (list gives face_id)"},
+                    "designation": {"type": "string", "description": "state: the thread, e.g. 'M8', 'M8x1', '1/4-20 UNC'"},
+                    "class": {"type": "string", "description": "state: tolerance class; default 6H (metric) or 2B (unified)"},
+                    "depth": {"type": "number", "description": "state: depth of full thread, mm; required for a blind hole"},
+                    "annotation_id": {"type": "string", "description": "remove: the thread's id"}
+                },
+                "required": ["part_id", "op"]
+            }),
+        ),
+        t(
             "gdt_dimensional_delete",
             Drawing,
             Stable,
@@ -3078,7 +3098,9 @@ mod tests {
         // /review, POST /api/guidance/decisions).
         // 150 -> 155 (2026-12-08, part graph): part_target_declare,
         // part_target_amend, part_node_begin, part_node_complete, part_graph.
-        assert_eq!(tools.len(), 155, "expected 155 tools, got {}", tools.len());
+        // 155 -> 156 (2026-12-27): gdt_thread -- which holes are tapped, asked,
+        // proposed and removed (/api/agent/parts/{id}/threads).
+        assert_eq!(tools.len(), 156, "expected 156 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3098,7 +3120,7 @@ mod tests {
         // 151 -> 159 (2026-12-03, drawing tools slice 2): 147 table rows.
         // 159 -> 162 (2026-12-04, agent guidance phase 1): 150 table rows.
         // 162 -> 167 (2026-12-08, part graph): 155 table rows.
-        assert_eq!(tools.len(), 167, "155 table rows + 12 assembly definitions");
+        assert_eq!(tools.len(), 168, "156 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

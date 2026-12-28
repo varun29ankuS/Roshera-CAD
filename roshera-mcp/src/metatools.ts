@@ -111,6 +111,7 @@ const SYNONYM_GROUPS: string[][] = [
   // Engineering-shop vocabulary the table simply lacked (each word maps to the
   // canonical term a tool name/purpose actually uses):
   ["watertight", "sealed", "leak", "airtight"],
+  ["thread", "threaded", "tap", "tapped", "tapping"],
   ["color", "colour", "paint", "recolor", "tint"],
   ["ray", "raycast", "beam", "sightline"],
   ["undo", "revert", "rollback", "unwind"],

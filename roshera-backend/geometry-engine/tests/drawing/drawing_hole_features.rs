@@ -687,10 +687,8 @@ fn assert_leaders_inside_frame(d: &Drawing) {
         if dim.kind != "hole_callout" {
             continue;
         }
-        let text_w = pd.label.chars().count() as f64
-            * geometry_engine::drawing::layout::GLYPH_ADVANCE_EM
-            * geometry_engine::drawing::layout::DIM_TEXT_FONT_MM;
-        let font = geometry_engine::drawing::layout::DIM_TEXT_FONT_MM;
+        let text_w = pd.lettering.width(&pd.label);
+        let font = pd.lettering.text;
         let pts = [
             pd.line[0],
             pd.line[1],
@@ -845,9 +843,7 @@ fn a_pattern_leader_stays_inside_the_frame() {
             continue;
         }
         checked += 1;
-        let text_w = pd.label.chars().count() as f64
-            * geometry_engine::drawing::layout::GLYPH_ADVANCE_EM
-            * geometry_engine::drawing::layout::DIM_TEXT_FONT_MM;
+        let text_w = pd.lettering.width(&pd.label);
         let xs = [
             pd.line[0][0],
             pd.line[1][0],

@@ -13,7 +13,9 @@
 export const SCREEN_INK_CSS =
   '.view polyline, .view circle, .view ellipse { vector-effect: non-scaling-stroke; stroke-width: 1.4px; stroke: #15181d; }' +
   ' .view polyline.hidden, .view circle.hidden, .view ellipse.hidden { vector-effect: non-scaling-stroke; stroke-width: 0.8px; stroke: #8b929c; stroke-dasharray: 6 4; }' +
-  ' .view polyline.hatch { vector-effect: non-scaling-stroke; stroke-width: 0.6px; stroke: #6b7280; }'
+  ' .view polyline.hatch { vector-effect: non-scaling-stroke; stroke-width: 0.6px; stroke: #6b7280; }' +
+  ' .view path.thread { vector-effect: non-scaling-stroke; stroke-width: 0.8px; stroke: #15181d; }' +
+  ' .view path.thread.hidden { stroke: #8b929c; stroke-dasharray: 6 4; }'
 
 /** The sheet's SVG with the screen line styles added after its own styles. */
 export function withScreenInk(svg: string): string {

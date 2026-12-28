@@ -97,7 +97,7 @@ const stub = http.createServer((req, res) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
-    const isGdtEdit = /^\/api\/agent\/parts\/\d+\/(fcf|datums|size-tolerance)\//.test(url);
+    const isGdtEdit = /^\/api\/agent\/parts\/\d+\/((fcf|datums|size-tolerance)\/|threads)/.test(url);
     if (isGdtEdit) {
       seen.push({ method: req.method, url, body: raw.length ? JSON.parse(raw) : undefined });
       if (refuseNext) {
@@ -111,6 +111,13 @@ const stub = http.createServer((req, res) => {
       return send(200, { success: true, part_id: 5, annotation_id: FRAME, persistence });
     }
     if (req.method === "DELETE" && url === `/api/agent/parts/5/size-tolerance/${SIZE}`) {
+      return send(200, { success: true, part_id: 5, annotation_id: SIZE, persistence });
+    }
+    if (url === "/api/agent/parts/5/threads") {
+      if (req.method === "GET") return send(200, { part_id: 5, holes: [{ face_id: 7, thread: null, could_be: [{ thread: "M8" }] }], open_questions: 1 });
+      return send(200, { part_id: 5, thread: "M8 - 6H", holes: [{ annotation_id: SIZE, face_id: 7 }], review: "proposed", persistence });
+    }
+    if (req.method === "DELETE" && url === `/api/agent/parts/5/threads/${SIZE}`) {
       return send(200, { success: true, part_id: 5, annotation_id: SIZE, persistence });
     }
     const datum = url.match(/^\/api\/agent\/parts\/5\/datums\/([^/]+)$/);
@@ -235,6 +242,27 @@ await check("(g3b) gdt_dimensional_delete sends DELETE to the size-tolerance rou
   assert.deepEqual(seen, [
     { method: "DELETE", url: `/api/agent/parts/5/size-tolerance/${SIZE}`, body: undefined },
   ]);
+});
+
+await check("(g3b2) gdt_thread asks, proposes and removes on the threads route", async () => {
+  const asked = await call("gdt_thread", { part_id: 5, op: "list" });
+  assert.equal(textJson(asked).holes[0].could_be[0].thread, "M8");
+  seen = [];
+  const r = await call("gdt_thread", { part_id: 5, op: "state", face_ids: [7], designation: "M8", depth: 12 });
+  assert.notEqual(r.isError, true, r.content[0].text);
+  assert.deepEqual(seen, [
+    { method: "POST", url: "/api/agent/parts/5/threads", body: { face_ids: [7], designation: "M8", depth: 12 } },
+  ]);
+  assert.equal(textJson(r).review, "proposed", "the agent is told it is only a proposal");
+  seen = [];
+  await call("gdt_thread", { part_id: 5, op: "remove", annotation_id: SIZE });
+  assert.deepEqual(seen, [{ method: "DELETE", url: `/api/agent/parts/5/threads/${SIZE}`, body: undefined }]);
+  seen = [];
+  for (const args of [{ op: "state", face_ids: [7] }, { op: "state", designation: "M8" }, { op: "remove" }]) {
+    const bad = await call("gdt_thread", { part_id: 5, ...args });
+    assert.equal(bad.isError, true, JSON.stringify(args));
+  }
+  assert.deepEqual(seen, [], "an incomplete request is not sent");
 });
 
 await check("(g3c) gdt_datum_update re-letters / re-targets by the current letter", async () => {
@@ -378,6 +406,8 @@ await check("(g7) find_tool ranks each tool first for an agent's words", async (
     ["re-letter datum A to C", "gdt_datum_update"],
     ["move datum A to another face", "gdt_datum_update"],
     ["delete the size tolerance on the bore", "gdt_dimensional_delete"],
+    ["which holes are tapped", "gdt_thread"],
+    ["this hole has an M8 thread", "gdt_thread"],
   ];
   const misses = [];
   for (const [query, expected] of cases) {

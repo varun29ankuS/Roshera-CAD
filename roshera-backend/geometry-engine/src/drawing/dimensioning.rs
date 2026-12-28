@@ -9,6 +9,7 @@
 //! rasterised drawing — and each callout names the B-Rep face(s) it spans, so
 //! it is recoverable, not decorative.
 
+use super::lettering::PerLettering;
 use super::projection::project_point;
 use super::types::ProjectionType;
 use crate::math::{Point3, Vector3};
@@ -1764,6 +1765,7 @@ pub fn standard_drawing(
         let mut view = project_solid_view(model, source.clone(), proj, name, pos, scale)?;
         view.dimensions = visible_dimensions(model, solid_id, proj, min_span);
         view.centerlines = super::centerlines::centerlines(model, solid_id, proj);
+        view.thread_marks = super::thread_marks::view_thread_marks(model, solid_id, &view);
         drawing.add_view(view);
     }
     dedup_dimensions_global(&mut drawing);
@@ -1905,7 +1907,7 @@ pub fn standard_drawing_hlr_with_projection(
         }
         dedup_dimensions_global(&mut probe);
         count_equal_features(&mut probe);
-        dimension_band_gaps(&probe.views, &bores, angle)
+        dimension_band_gaps(&probe.views, &bores, angle, sheet.lettering())
     };
     let placement = place_four_view(&sheet, fe, te, re, no_iso, scale, angle, vgap, hgap);
     // A finite, positive scale can still be too large to MEASURE against: at
@@ -1976,12 +1978,14 @@ pub fn standard_drawing_hlr_with_projection(
 /// smallest 2 (envelope + throat/bore). Circles at DIFFERENT centres (a bolt
 /// pattern — same radius, scattered) are all kept.
 fn select_circles(
-    circles: Vec<super::types::ProjectedCircle>,
+    mut circles: Vec<super::types::ProjectedCircle>,
 ) -> Vec<super::types::ProjectedCircle> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     let q = |v: f64| (v * 10.0).round() as i64;
     let mut seen: HashSet<(i64, i64, i64)> = HashSet::new();
-    let mut groups: HashMap<(i64, i64), Vec<super::types::ProjectedCircle>> = HashMap::new();
+    let mut groups: BTreeMap<(i64, i64), Vec<super::types::ProjectedCircle>> = BTreeMap::new();
+    // Of two rings too close to part, the smaller is drawn, whichever came first.
+    circles.sort_by(|a, b| a.r.total_cmp(&b.r));
     for c in circles {
         let key = (q(c.cx), q(c.cy), q(c.r));
         if seen.insert(key) {
@@ -2018,12 +2022,13 @@ fn select_circles(
 /// by projected centre, capped to the 3 largest + 2 smallest by semi-major
 /// axis (the ellipse's analogue of radius).
 fn select_ellipses(
-    ellipses: Vec<super::types::ProjectedEllipse>,
+    mut ellipses: Vec<super::types::ProjectedEllipse>,
 ) -> Vec<super::types::ProjectedEllipse> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     let q = |v: f64| (v * 10.0).round() as i64;
     let mut seen: HashSet<(i64, i64, i64, i64)> = HashSet::new();
-    let mut groups: HashMap<(i64, i64), Vec<super::types::ProjectedEllipse>> = HashMap::new();
+    let mut groups: BTreeMap<(i64, i64), Vec<super::types::ProjectedEllipse>> = BTreeMap::new();
+    ellipses.sort_by(|a, b| a.rx.total_cmp(&b.rx).then(a.ry.total_cmp(&b.ry)));
     for e in ellipses {
         let key = (q(e.cx), q(e.cy), q(e.rx), q(e.ry));
         if seen.insert(key) {
@@ -2165,6 +2170,7 @@ fn hlr_view_geometry(
         view.hidden_ellipses = select_ellipses(edges.hidden_ellipses);
     }
     view.centerlines = super::centerlines::centerlines(model, solid_id, proj);
+    view.thread_marks = super::thread_marks::view_thread_marks(model, solid_id, &view);
     Ok(view)
 }
 
@@ -2349,11 +2355,13 @@ fn layout_four_view(
     ie: super::types::ViewExtent,
     angle: super::types::ProjectionAngle,
 ) -> (f64, [[f64; 2]; 4]) {
-    layout_four_view_gap(sheet, fe, te, re, ie, angle, VGAP, HGAP)
+    let letters = sheet.lettering();
+    let (vgap, hgap) = (letters.row_gap(), letters.column_gap());
+    layout_four_view_gap(sheet, fe, te, re, ie, angle, vgap, hgap)
 }
 
 /// [`layout_four_view`] with the gap between the two view rows given: the
-/// automatic route widens it past [`VGAP`] when the upper view's stacked
+/// automatic route widens it past the standard one when the upper view's stacked
 /// dimension band needs more ([`dimension_band_vgap`]).
 fn layout_four_view_gap(
     sheet: &super::types::Sheet,
@@ -2373,12 +2381,12 @@ fn layout_four_view_gap(
 }
 
 /// The gap the two view rows need so the upper view's BELOW dimension band
-/// (its horizontal dimensions, stacked [`super::layout::STACK`] apart from
-/// [`super::layout::STANDOFF`]) and the lower view's title both fit — never
-/// less than [`VGAP`] — and the gap between the view columns, which must hold
+/// (its horizontal dimensions, stacked a lane pitch apart from the
+/// stand-off) and the lower view's title both fit — never
+/// less than the lettering's row gap — and the gap between the view columns, which must hold
 /// a hole callout's leader; returns `(vgap, hgap)`.
 ///
-/// [`VGAP`] holds two stacked dimensions. A hole pattern adds a location and
+/// The least gap was sized for two stacked dimensions. A hole pattern adds a location and
 /// a pitch per direction, a round part an OD, a bore and a PCD; with more than
 /// two the fixed gap put the third dimension on the FRONT view's title and
 /// the fourth inside FRONT's geometry (found by looking at a three-pattern
@@ -2398,10 +2406,11 @@ fn layout_four_view_gap(
 /// its Ø102, Ø74 and PCD Ø125 unplaced on every sheet the search tried, and
 /// the sheet came out on A2 at 1:2 filling 8% of the paper (a demo sheet,
 /// 2026-11-19).
-fn dimension_band_gaps(
+pub(crate) fn dimension_band_gaps(
     views: &[super::types::ProjectedView],
     tabled: &std::collections::HashSet<u32>,
     angle: super::types::ProjectionAngle,
+    letters: super::lettering::Lettering,
 ) -> (f64, f64) {
     // How deep each view's lanes run when it has the room it wants, measured
     // by the layout's own placement (so a chain that shares one lane counts
@@ -2413,7 +2422,7 @@ fn dimension_band_gaps(
             .iter()
             .find(|v| v.projection == proj)
             .map_or((0.0, 0.0), |v| {
-                super::layout::dimension_band_depths(v, tabled)
+                super::layout::dimension_band_depths(v, tabled, letters)
             })
     };
     let (front, top, right) = (
@@ -2423,9 +2432,9 @@ fn dimension_band_gaps(
     );
     // Between the rows: the upper view's lanes, the lower view's title, and
     // whatever of the lower row's own lanes will not fit under it (those go
-    // above their view: `layout::place_dimensions_routed`). [`VGAP`] holds
-    // three lanes: the third line sits STANDOFF + 2 STACK = 27 mm below the
-    // upper view, clear of the lower view's title glyphs.
+    // above their view: `layout::place_dimensions_routed`). The row gap
+    // holds three lanes: the third line sits a stand-off and two pitches
+    // below the upper view, clear of the lower view's title glyphs.
     // (upper row, lower row) lower-lane depths and (right column, left
     // column) left-lane depths, as the angle arranges the views.
     let ((upper, lower), (right_column, left_column)) = match angle {
@@ -2436,20 +2445,23 @@ fn dimension_band_gaps(
             ((front.0.max(right.0), top.0), (front.1.max(top.1), right.1))
         }
     };
-    let spill_below = (lower - LANES_UNDER_BOTTOM_ROW_MM).max(0.0);
-    let vgap = (upper + BAND_TO_TITLE_MM + spill_below).clamp(VGAP, MAX_GAP);
+    let spill_below = (lower - letters.dimension_margin()).max(0.0);
+    let vgap = (upper + letters.band_to_title() + spill_below)
+        .clamp(letters.row_gap(), letters.widest_gap());
     // Between the columns: the right-hand view's lanes on its left, and
     // whatever of the left column's lanes will not fit beside it (those go to
     // the right of their view). The gap is not widened for a hole callout's
     // leader: widening it shrank a flange sheet's scale to 0.75; the leader's
     // shoulder row is routed around the neighbouring views instead.
-    let spill_left = (left_column - PAD_LEFT).max(0.0);
-    let hgap = (right_column + BAND_TO_VIEW_MM + spill_left).clamp(HGAP, MAX_GAP);
+    let spill_left = (left_column - letters.dimension_margin()).max(0.0);
+    let hgap = (right_column + BAND_TO_VIEW_MM + spill_left)
+        .clamp(letters.column_gap(), letters.widest_gap());
     (vgap, hgap)
 }
 
 /// Paper kept free right of the right-hand column when the views are moved
-/// right ([`room_for_left_lanes`]): a leader's shoulder and its callout.
+/// right ([`room_for_left_lanes`]): a leader's shoulder and its callout, in
+/// the small lettering.
 const RIGHT_LEADER_ROOM_MM: f64 = 40.0;
 
 /// Move the four views right, all together (so every projection line is
@@ -2493,7 +2505,7 @@ fn room_for_left_lanes(
         .fold(0.0_f64, f64::max);
     // A little air between the outermost lane's text and the frame.
     let short = need + 1.0 - (left_edge - frame_x0);
-    let spare = frame_x1 - RIGHT_LEADER_ROOM_MM - right_edge;
+    let spare = frame_x1 - sheet.lettering().run(RIGHT_LEADER_ROOM_MM) - right_edge;
     let shift = short.min(spare);
     if shift > 0.0 && shift.is_finite() {
         for p in &mut positions {
@@ -2503,39 +2515,20 @@ fn room_for_left_lanes(
     positions
 }
 
-/// From the outermost ink of the upper view's lanes to the lower view: its
-/// title and a little air. With [`super::layout::STANDOFF`] and
-/// [`super::layout::STACK`] this makes [`VGAP`] hold exactly three lanes.
-const BAND_TO_TITLE_MM: f64 = 3.5;
 /// From the outermost ink of a view's left-hand lanes to the view beside it.
 const BAND_TO_VIEW_MM: f64 = 4.0;
-/// Lane depth that fits under the bottom row: the bottom pad plus the slack
-/// the fill margin leaves above the title block.
-const LANES_UNDER_BOTTOM_ROW_MM: f64 = 22.0;
 /// A part whose dimensions need more than the standard gaps is drawn so its
 /// largest view is at least this long on paper, when a sheet up to two sizes
 /// larger allows it.
 const MIN_BUSY_VIEW_PAPER_MM: f64 = 60.0;
-/// The widest gap the view layout opens for dimensions. Past this a view's
-/// dimensions are placed where there is room and the rest are reported.
-const MAX_GAP: f64 = 120.0;
-
-// Reserve dimension room on the left + bottom + between columns, and
-// the title-block band along the bottom, then center the group.
-const PAD_LEFT: f64 = 22.0;
-const PAD_BOTTOM: f64 = 18.0;
-// VGAP must clear the upper view's BELOW dimension band (~22 mm) plus the
-// lower view's title (~6 mm); HGAP clears the right column's LEFT dims.
-const VGAP: f64 = 32.0;
-const HGAP: f64 = 30.0;
 
 /// How much SHORTER than [`four_view_area`]'s height the view group must be
 /// for the bottom row's dimension band to stay clear of the title block.
 ///
 /// `verify_drawing` expands a dimensioned view's footprint by
-/// [`super::verify::DIM_MARGIN_MM`] BELOW its geometry (the standoff +
+/// [`Lettering::dimension_margin`](super::lettering::Lettering) BELOW its geometry (the standoff +
 /// stacking + text that `svg::render_dimensions` actually draws there), but
-/// the layout's bottom pad only reserves `PAD_BOTTOM` above the title-block
+/// the layout's bottom pad only reserves `pad_bottom` above the title-block
 /// band — a 4 mm shortfall. The group is CENTRED in the area, so exactly HALF
 /// of whatever vertical slack is left lands below it; the group must therefore
 /// clear the area by TWICE the shortfall.
@@ -2547,9 +2540,11 @@ const HGAP: f64 = 30.0;
 /// block while the raw group still "fitted" — `ViewOverlapsTitleBlock`, which
 /// is exactly the class of lie this task exists to stop.
 ///
-/// Left/right need no equivalent because `PAD_LEFT` already EQUALS
-/// `DIM_MARGIN_MM`, so `g_w <= avail_w` is sufficient there.
-const BOTTOM_DIM_SHORTFALL: f64 = 2.0 * (super::verify::DIM_MARGIN_MM - PAD_BOTTOM);
+/// Left/right need no equivalent because the left pad already EQUALS the
+/// dimension margin, so `g_w <= avail_w` is sufficient there.
+fn bottom_dim_shortfall(letters: super::lettering::Lettering) -> f64 {
+    2.0 * (letters.dimension_margin() - letters.pad_bottom())
+}
 
 /// The usable drawing area for the 2×2 arrangement — `(x0, y0, width,
 /// height)` in sheet mm — with the frame margins, the left/bottom dimension
@@ -2565,10 +2560,12 @@ fn four_view_area(sheet: &super::types::Sheet) -> (f64, f64, f64, f64) {
     let (ml, mr, mt, mb) = super::svg::frame_margins(&sheet.size);
     let (_tb_w, tb_h) = super::svg::title_block_size(&sheet.size);
 
-    let avail_x0 = ml + PAD_LEFT;
+    let letters = sheet.lettering();
+
+    let avail_x0 = ml + letters.dimension_margin();
     let avail_x1 = w - mr;
     let avail_y0 = mt;
-    let avail_y1 = h - mb - tb_h - PAD_BOTTOM;
+    let avail_y1 = h - mb - tb_h - letters.pad_bottom();
     (
         avail_x0,
         avail_y0,
@@ -2752,7 +2749,7 @@ fn place_four_view(
             ]
         },
         overflow_x_mm: overrun(g_w, avail_w),
-        overflow_y_mm: overrun(g_h, avail_h - BOTTOM_DIM_SHORTFALL),
+        overflow_y_mm: overrun(g_h, avail_h - bottom_dim_shortfall(sheet.lettering())),
     }
 }
 
@@ -3165,8 +3162,18 @@ fn search_sheets<D, E>(
             try_one(c, built, &mut best)?;
         }
     }
-    if let Some(c) = escape_candidate(shape, &best.3, best.4, &best.1, built) {
+    // The largest scale the next size holds, and when that is no better the one
+    // under it: a part drawn 1:2 on A2 was 2:1 on A1 with five errors, and 1:1
+    // on A1, which had none, was never drawn (part 000012, 2026-12-28).
+    for _ in 0..2 {
+        let before = best.3;
+        let Some(c) = escape_candidate(shape, &best.3, best.4, &best.1, built) else {
+            break;
+        };
         try_one(c, built, &mut best)?;
+        if best.3 != before || best.2 .0 != EMPTY_TIER {
+            break;
+        }
     }
     // Still mostly empty paper: the same sheet at a larger scale.
     if best.2 .0 == EMPTY_TIER {
@@ -3334,24 +3341,19 @@ struct SheetShape {
     angle: super::types::ProjectionAngle,
     /// FRONT, TOP, RIGHT, ISOMETRIC.
     core: [super::types::ViewExtent; 4],
-    /// The four-view gaps ([`dimension_band_gaps`] of the probe views).
-    gaps: (f64, f64),
+    /// The room the probe views' lanes need, in either lettering.
+    lanes: PerLettering<LaneRoom>,
     /// SECTION A-A's extent and the gaps the section re-layout uses, when
     /// the part is sectioned.
-    section: Option<(super::types::ViewExtent, (f64, f64))>,
-    /// The part's dimensions need more than the standard gaps.
-    busy: bool,
+    section: Option<(super::types::ViewExtent, PerLettering<(f64, f64)>)>,
     max_dim: f64,
     /// The hole table and the ordinate table, in the order the layout places
     /// them, each with the name of the view its "under the view" slot hangs
     /// from ([`super::layout::table_papers`]). Tables are lettering: the same
-    /// paper on every sheet and at every scale.
-    tables: Vec<(super::layout::TablePaper, Option<String>)>,
+    /// paper at every scale, and on every sheet of one lettering.
+    tables: PerLettering<Vec<(super::layout::TablePaper, Option<String>)>>,
     /// The general notes ([`super::layout::note_texts`]).
     notes: [String; 3],
-    /// Depth of the left lanes of FRONT, TOP and RIGHT, paper mm: how far
-    /// the build moves the views right ([`room_for_left_lanes`]).
-    left_bands: Vec<f64>,
     /// The ways up the search lays each size, its own first: landscape then
     /// portrait, or only the orientation an engineer or agent asked for.
     orientations: Vec<super::types::SheetOrientation>,
@@ -3369,7 +3371,7 @@ fn views_leave_title_room(
     scale: f64,
 ) -> bool {
     let (_, _, mt, _) = super::svg::frame_margins(&sheet.size);
-    let title = super::layout::LABEL_GAP + super::layout::VIEW_LABEL_FONT_MM;
+    let title = sheet.lettering().title_room();
     extents.iter().zip(positions).all(|(e, p)| {
         // Sheet y (down) of the view's top edge.
         let top = sheet.height() - p[1] - e.max_y * scale;
@@ -3401,31 +3403,32 @@ impl SheetShape {
     ) -> Self {
         let e = |i: usize| plan.extents.get(i).copied().unwrap_or_default();
         let section = seed.section.as_ref().and_then(|s| {
-            seed.views
-                .get(s.section_view_idx)
-                .map(|v| (v.extent, section_layout_gaps(seed)))
-        });
-        let tables = super::layout::table_papers(seed)
-            .into_iter()
-            .map(|(paper, anchor)| {
-                (
-                    paper,
-                    anchor
-                        .and_then(|i| seed.views.get(i))
-                        .map(|v| v.name.clone()),
-                )
+            seed.views.get(s.section_view_idx).map(|v| {
+                let gaps = PerLettering::measure(|l| section_layout_gaps(seed, l));
+                (v.extent, gaps)
             })
-            .collect();
+        });
+        let tables = PerLettering::measure(|letters| {
+            super::layout::table_papers(seed, letters)
+                .into_iter()
+                .map(|(paper, anchor)| {
+                    (
+                        paper,
+                        anchor
+                            .and_then(|i| seed.views.get(i))
+                            .map(|v| v.name.clone()),
+                    )
+                })
+                .collect()
+        });
         Self {
             angle,
             core: [e(0), e(1), e(2), e(3)],
-            gaps: (plan.vgap, plan.hgap),
+            lanes: plan.lanes.clone(),
             section,
-            busy: plan.vgap > VGAP || plan.hgap > HGAP,
             max_dim: plan.max_dim,
             tables,
             notes: super::layout::note_texts(seed),
-            left_bands: plan.left_bands.clone(),
             orientations,
         }
     }
@@ -3470,7 +3473,13 @@ impl SheetShape {
     ) -> Option<Vec<PlacedShapeView>> {
         let [f, t, r, i0] = self.core;
         let i = scaled_extent(i0, pictorial / scale);
-        let (vgap, hgap) = self.gaps;
+        let letters = sheet.lettering();
+        let LaneRoom {
+            vgap,
+            hgap,
+            left_bands,
+        } = self.lanes.on(sheet);
+        let (vgap, hgap) = (*vgap, *hgap);
         let four = place_four_view(sheet, f, t, r, i, scale, self.angle, vgap, hgap);
         if !four.fits() || !views_leave_title_room(sheet, &[f, t, r, i], &four.positions, scale) {
             return None;
@@ -3488,20 +3497,15 @@ impl SheetShape {
                 view("RIGHT", r, p[2], scale),
             ]
         };
-        let Some((s, (svgap, shgap))) = self.section else {
+        let Some((s, section_gaps)) = &self.section else {
             // Moved right for the left lanes as the build moves them (a
             // section re-layout places the views afresh, without the move).
-            let p = room_for_left_lanes(
-                sheet,
-                &[f, t, r, i],
-                scale,
-                four.positions,
-                &self.left_bands,
-            );
+            let p = room_for_left_lanes(sheet, &[f, t, r, i], scale, four.positions, left_bands);
             let mut out = core(&p);
             out.push(view("ISOMETRIC", i, p[3], pictorial));
             return Some(out);
         };
+        let (s, (svgap, shgap)) = (*s, *section_gaps.on(sheet));
         match section_slot_rule(&sheet.size) {
             SectionSlotRule::ReplaceIso => {
                 let p = place_four_view(sheet, f, t, r, s, scale, self.angle, svgap, shgap);
@@ -3537,7 +3541,8 @@ impl SheetShape {
         scale: f64,
         views: &[PlacedShapeView],
     ) -> bool {
-        if self.tables.is_empty() {
+        let papers = self.tables.on(sheet);
+        if papers.is_empty() {
             return true;
         }
         use super::layout::Rect2;
@@ -3554,14 +3559,13 @@ impl SheetShape {
             let title = format!("{} ({})", v.name, super::svg::format_scale(v.own_scale));
             obstacles.push(super::layout::text_bbox(
                 &title,
-                super::layout::VIEW_LABEL_FONT_MM,
+                sheet.lettering().text,
                 r.x0,
                 r.y0 - super::layout::LABEL_GAP,
             ));
             obstacles.push(r);
         }
-        let tables: Vec<(super::layout::TablePaper, Option<Rect2>)> = self
-            .tables
+        let tables: Vec<(super::layout::TablePaper, Option<Rect2>)> = papers
             .iter()
             .map(|(paper, anchor)| {
                 let under = anchor
@@ -3619,7 +3623,8 @@ impl SheetShape {
         let full_size = (scale - 1.0).abs() < 1e-9;
         // A busy part's views must be a legible size on paper, or its
         // extension lines crowd (see [`MIN_BUSY_VIEW_PAPER_MM`]).
-        let legible = !self.busy || self.max_dim * scale >= MIN_BUSY_VIEW_PAPER_MM;
+        let legible = !self.lanes.on(sheet).busy(sheet.lettering())
+            || self.max_dim * scale >= MIN_BUSY_VIEW_PAPER_MM;
         let tier = match (filled && legible, reduced) {
             (false, _) => EMPTY_TIER,
             (true, false) => 0,
@@ -3915,16 +3920,49 @@ enum SheetChoice {
     Exact(super::types::Sheet, f64, f64),
 }
 
+/// The paper the views' dimension lanes need, in one lettering.
+#[derive(Debug, Clone, Default)]
+struct LaneRoom {
+    /// Between the rows and between the columns ([`dimension_band_gaps`]).
+    vgap: f64,
+    hgap: f64,
+    /// Depth of the left lanes of FRONT, TOP and RIGHT: how far the build
+    /// moves the views right ([`room_for_left_lanes`]).
+    left_bands: Vec<f64>,
+}
+
+impl LaneRoom {
+    fn of(
+        views: &[super::types::ProjectedView],
+        tabled: &std::collections::HashSet<u32>,
+        angle: super::types::ProjectionAngle,
+        letters: super::lettering::Lettering,
+    ) -> Self {
+        let (vgap, hgap) = dimension_band_gaps(views, tabled, angle, letters);
+        Self {
+            vgap,
+            hgap,
+            left_bands: views
+                .iter()
+                .map(|v| super::layout::dimension_band_depths(v, tabled, letters).1)
+                .collect(),
+        }
+    }
+
+    /// The dimensions need more than the standard gaps.
+    fn busy(&self, letters: super::lettering::Lettering) -> bool {
+        self.vgap > letters.row_gap() || self.hgap > letters.column_gap()
+    }
+}
+
 /// Pass 1 of an automatic sheet, which does not depend on the paper: every
-/// view's unit-scale extent, the gaps the views' dimension bands need, and
-/// the depth of their left-hand lanes.
+/// view's unit-scale extent and the paper the views' dimension lanes need in
+/// each lettering a sheet can take.
 struct SheetPlan {
     /// `[front, top, right, iso]` at unit scale.
     extents: Vec<super::types::ViewExtent>,
-    vgap: f64,
-    hgap: f64,
-    /// Depth of the left lanes of FRONT, TOP and RIGHT, paper mm.
-    left_bands: Vec<f64>,
+    /// The room the dimension lanes need, in either lettering.
+    lanes: PerLettering<LaneRoom>,
     /// The part's largest orthographic size, mm.
     max_dim: f64,
     /// Each of [`AUTO_VIEWS`]' dimensions as `visible_dimensions` found them
@@ -3946,6 +3984,7 @@ impl SheetPlan {
         scale: f64,
         angle: super::types::ProjectionAngle,
     ) -> FourViewPlacement {
+        let lanes = self.lanes.on(sheet);
         place_four_view(
             sheet,
             self.extents[0],
@@ -3954,8 +3993,8 @@ impl SheetPlan {
             self.extents[3],
             scale,
             angle,
-            self.vgap,
-            self.hgap,
+            lanes.vgap,
+            lanes.hgap,
         )
     }
 }
@@ -4055,7 +4094,7 @@ fn plan_sheet(
         features.round.as_ref(),
         &mut band_probe,
     );
-    let (vgap, hgap, left_bands) = {
+    let lanes = {
         let mut called_out = features
             .round
             .as_ref()
@@ -4070,22 +4109,14 @@ fn plan_sheet(
             .copied()
             .filter(|f| !called_out.contains(f))
             .collect();
-        let (vgap, hgap) = dimension_band_gaps(&band_probe.views, &tabled, angle);
-        // How deep each orthographic view's left-hand lanes run (FRONT,
-        // TOP, RIGHT), paper mm.
-        let left_bands: Vec<f64> = band_probe
-            .views
-            .iter()
-            .map(|v| super::layout::dimension_band_depths(v, &tabled).1)
-            .collect();
-        (vgap, hgap, left_bands)
+        PerLettering::measure(|l| LaneRoom::of(&band_probe.views, &tabled, angle, l))
     };
     if prof {
         eprintln!(
             "[draw-profile] pass1_extents (project-only): {:.1} ms",
             t_p1.elapsed().as_secs_f64() * 1e3
         );
-        eprintln!("[draw-profile] gaps vgap {vgap:.1} hgap {hgap:.1} left bands {left_bands:?}");
+        eprintln!("[draw-profile] lanes {lanes:?}");
     }
     let max_dim = extents
         .iter()
@@ -4095,9 +4126,7 @@ fn plan_sheet(
         .max(1.0);
     Ok(SheetPlan {
         extents,
-        vgap,
-        hgap,
-        left_bands,
+        lanes,
         max_dim,
         dimensions: found,
         features,
@@ -4133,12 +4162,18 @@ fn build_sheet(
     let prof = draw_profile_enabled();
     let t_all = std::time::Instant::now();
     let extents = &plan.extents;
-    let (vgap, hgap, max_dim) = (plan.vgap, plan.hgap, plan.max_dim);
+    let max_dim = plan.max_dim;
+    // The gaps a sheet's own lettering needs between the views.
+    let gaps_on = |sheet: &super::types::Sheet| {
+        let lanes = plan.lanes.on(sheet);
+        (lanes.vgap, lanes.hgap)
+    };
     let mut exact_scale = None;
     let (mut sheet, mut scale, mut positions) = match choice {
         SheetChoice::Exact(sheet, s, pictorial) => {
             exact_scale = Some((s, pictorial));
             let iso = scaled_extent(extents[3], pictorial / s);
+            let (vgap, hgap) = gaps_on(&sheet);
             let p = place_four_view(
                 &sheet, extents[0], extents[1], extents[2], iso, s, angle, vgap, hgap,
             )
@@ -4151,6 +4186,7 @@ fn build_sheet(
                 SheetChoice::Capped(s, _) => s,
                 _ => super::types::Sheet::new(pick_sheet(max_dim), orientation),
             };
+            let (vgap, hgap) = gaps_on(&sheet);
             let (s, p) = layout_four_view_gap(
                 &sheet, extents[0], extents[1], extents[2], extents[3], angle, vgap, hgap,
             );
@@ -4160,6 +4196,7 @@ fn build_sheet(
     if let SheetChoice::Capped(_, cap) = choice {
         if scale > cap {
             scale = cap;
+            let (vgap, hgap) = gaps_on(&sheet);
             positions = place_four_view(
                 &sheet, extents[0], extents[1], extents[2], extents[3], scale, angle, vgap, hgap,
             )
@@ -4179,12 +4216,15 @@ fn build_sheet(
     // 30 mm part with forty dimensions has its extension lines a millimetre
     // apart. Up to two sheet sizes up, while the scale grows, until the main
     // views are a legible size on paper.
-    if free && (vgap > VGAP || hgap > HGAP) && max_dim * scale < MIN_BUSY_VIEW_PAPER_MM {
+    let letters = sheet.lettering();
+    let busy = plan.lanes.on(&sheet).busy(letters);
+    if free && busy && max_dim * scale < MIN_BUSY_VIEW_PAPER_MM {
         let mut candidate = sheet;
         for _ in 0..2 {
             let Some(next) = larger_sheet(&candidate) else {
                 break;
             };
+            let (vgap, hgap) = gaps_on(&next);
             let (s, p) = layout_four_view_gap(
                 &next, extents[0], extents[1], extents[2], extents[3], angle, vgap, hgap,
             );
@@ -4212,8 +4252,13 @@ fn build_sheet(
         extents[2],
         scaled_extent(extents[3], pictorial / scale),
     ];
-    let positions =
-        room_for_left_lanes(&sheet, &placed_extents, scale, positions, &plan.left_bands);
+    let positions = room_for_left_lanes(
+        &sheet,
+        &placed_extents,
+        scale,
+        positions,
+        &plan.lanes.on(&sheet).left_bands,
+    );
 
     // Pass 2 — build the placed, scaled views.
     let t_p2 = std::time::Instant::now();
@@ -4408,7 +4453,7 @@ fn build_sheet(
 ///
 /// Placement is a deterministic free-rect search: every layout item bbox on
 /// the finished sheet is an obstacle (ViewGeometry of dimensioned views is
-/// expanded by [`super::verify::DIM_MARGIN_MM`] left+below — the exact
+/// expanded by the lettering's dimension margin left+below — the exact
 /// footprint `verify_drawing` polices), and candidate positions are scanned on
 /// a fixed 4 mm grid, RIGHTMOST column first, top-to-bottom (the freed band
 /// under the section / right of the orthographic grid). The pictorial rect
@@ -4481,6 +4526,7 @@ fn pictorial_slot(
     let w = drawing.sheet().width();
     let h = drawing.sheet().height();
     let (ml, mr, mt, mb) = super::svg::frame_margins(&drawing.sheet_size);
+    let letters = drawing.lettering();
 
     let ew = iso_unit_extent.width().max(1e-9);
     let eh = iso_unit_extent.height().max(1e-9);
@@ -4498,8 +4544,8 @@ fn pictorial_slot(
                 .map(|v| !v.dimensions.is_empty())
                 .unwrap_or(false);
             if dimensioned {
-                b.x0 -= super::verify::DIM_MARGIN_MM;
-                b.y1 += super::verify::DIM_MARGIN_MM;
+                b.x0 -= letters.dimension_margin();
+                b.y1 += letters.dimension_margin();
             }
         }
         obstacles.push(b);
@@ -4508,7 +4554,7 @@ fn pictorial_slot(
     // Clearance around the pictorial (comfortably above the verifier's 0.5 mm
     // slack) and a reserved band above for the view label.
     const PAD: f64 = 3.0;
-    const LABEL_BAND: f64 = 7.0;
+    let label_band = letters.title_room() + 1.4;
     // Deterministic scan pitch.
     const STEP: f64 = 4.0;
     // Thumbnail caps: compact pictorial, never a competing fifth "view cell".
@@ -4523,11 +4569,12 @@ fn pictorial_slot(
         let pw = ew * s;
         let ph = eh * s;
         // Reserved rect: pictorial + side pads + label band on top. Width also
-        // reserves the label's own run ("ISOMETRIC (1:2)" at 3.6 mm ≈ 36 mm)
+        // reserves the label's own run ("ISOMETRIC (1:2)" ≈ 36 mm in the small
+        // lettering)
         // so the label's preferred above-left slot never pokes into a
         // neighbour.
-        let bw = (pw + 2.0 * PAD).max(40.0);
-        let bh = ph + PAD + LABEL_BAND;
+        let bw = (pw + 2.0 * PAD).max(letters.run(40.0));
+        let bh = ph + PAD + label_band;
 
         let x_lo = ml + 2.0;
         let x_hi = w - mr - 2.0 - bw;
@@ -4557,7 +4604,7 @@ fn pictorial_slot(
                 // `layout_four_view`'s `place`): sheet_x = pos.x + min_x·s,
                 // sheet_y_top = (h − pos.y) − max_y·s.
                 let geo_x0 = x0 + (bw - pw) * 0.5;
-                let geo_y_top = y0 + LABEL_BAND;
+                let geo_y_top = y0 + label_band;
                 let pos = [
                     geo_x0 - iso_unit_extent.min_x * s,
                     h - geo_y_top - iso_unit_extent.max_y * s,
@@ -4617,21 +4664,20 @@ fn best_view_for_plane_normal(
     views: &[super::types::ProjectedView],
 ) -> Option<usize> {
     // Camera look-at direction (pointing INTO the scene), per orthographic
-    // view; Isometric / Custom are skipped for annotation views. Mirrors
-    // `view_dir` in the dedup logic above.
+    // view; Isometric / Custom are skipped for annotation views.
     let cams: Vec<(usize, f64, u8)> = views
         .iter()
         .enumerate()
         .filter_map(|(i, v)| {
-            let (cam, rank): ([f64; 3], u8) = match v.projection {
-                ProjectionType::Front => ([0.0, -1.0, 0.0], 0),
-                ProjectionType::Right => ([-1.0, 0.0, 0.0], 1),
-                ProjectionType::Left => ([1.0, 0.0, 0.0], 2),
-                ProjectionType::Top => ([0.0, 0.0, -1.0], 3),
-                ProjectionType::Bottom => ([0.0, 0.0, 1.0], 4),
+            let rank: u8 = match v.projection {
+                ProjectionType::Front => 0,
+                ProjectionType::Right => 1,
+                ProjectionType::Left => 2,
+                ProjectionType::Top => 3,
+                ProjectionType::Bottom => 4,
                 _ => return None,
             };
-            Some((i, dot3(cam, normal_w), rank))
+            Some((i, dot3(view_dir(&v.projection)?, normal_w), rank))
         })
         .collect();
     if !outward {
@@ -5197,6 +5243,12 @@ pub(crate) fn fcf_ink(
                 datums: Vec::new(),
             }
         }
+        // Stated by the hole's own callout, never by a frame.
+        Annotation::Thread(claim) => FcfInk {
+            glyph: String::new(),
+            tolerance: claim.label(unit),
+            datums: Vec::new(),
+        },
     }
 }
 
@@ -5458,19 +5510,6 @@ fn attach_hole_table_from_dims(
         let mut bore_centres: std::collections::HashMap<Vec<u32>, [f64; 3]> =
             std::collections::HashMap::new();
 
-        // Collect position records grouped by entity set.
-        let mut pos_by_ent: std::collections::HashMap<
-            Vec<u32>,
-            Vec<&crate::readable::DimensionRecord>,
-        > = std::collections::HashMap::new();
-        for d in &dims {
-            if d.kind == "position" && !d.entities.is_empty() {
-                let mut key = d.entities.clone();
-                key.sort_unstable();
-                pos_by_ent.entry(key).or_default().push(d);
-            }
-        }
-
         for d in &dims {
             if d.kind == "diameter" && !d.entities.is_empty() {
                 let mut key = d.entities.clone();
@@ -5496,14 +5535,18 @@ fn attach_hole_table_from_dims(
                     _ => [0, 1],
                 };
 
-                if let Some(pos_recs) = pos_by_ent.get(&key) {
+                let pos_recs: Vec<&crate::readable::DimensionRecord> = dims
+                    .iter()
+                    .filter(|p| super::hole_table::is_measured_by(&key, p, "position"))
+                    .collect();
+                if !pos_recs.is_empty() {
                     // Use the datum origin from the first position record.
                     let datum_origin = pos_recs
                         .iter()
                         .find_map(|r| r.datum.as_ref().map(|dt| dt.origin))
                         .unwrap_or([0.0; 3]);
                     let mut centre = datum_origin;
-                    for pr in pos_recs {
+                    for pr in &pos_recs {
                         // Direction tells us which perpendicular axis this is.
                         let dir = pr.direction;
                         let perp_idx = if dir[perps[0]].abs() > dir[perps[1]].abs() {
@@ -5532,18 +5575,6 @@ fn attach_hole_table_from_dims(
         }
 
         let view = &drawing.views[ax_idx];
-
-        // Project a world 3D point to the axial view's 2D view-space.
-        let project_world = |p: [f64; 3]| -> [f64; 2] {
-            match view.projection {
-                ProjectionType::Top => [p[0], p[1]],
-                ProjectionType::Front => [p[0], p[2]],
-                ProjectionType::Right => [-p[1], p[2]],
-                ProjectionType::Bottom => [p[0], p[1]],
-                ProjectionType::Left => [p[1], p[2]],
-                _ => [p[0], p[1]],
-            }
-        };
 
         // ── Entity-keyed site → circle assignment ──────────────────────────
         //
@@ -5588,7 +5619,7 @@ fn attach_hole_table_from_dims(
             let mut key = site.face_entities.clone();
             key.sort_unstable();
             if let Some(&wc) = bore_centres.get(&key) {
-                site.axial_centre = Some(project_world(wc));
+                site.axial_centre = Some(project_point(view.projection, Point3::from(wc)));
             }
         }
     }
@@ -5840,7 +5871,8 @@ pub fn set_projection(
             scaled_extent(v.extent, v.scale / scale)
         };
         let tabled = super::layout::tabled_face_ids(drawing);
-        let (vgap, hgap) = dimension_band_gaps(&drawing.views, &tabled, angle);
+        let letters = drawing.lettering();
+        let (vgap, hgap) = dimension_band_gaps(&drawing.views, &tabled, angle, letters);
         let fourth_extent = fourth.map(unit).unwrap_or_default();
         let sheet = drawing.sheet();
         let placement = place_four_view(
@@ -5857,7 +5889,9 @@ pub fn set_projection(
         (scale.is_finite() && scale > 0.0 && placement.fits()).then(|| {
             let left_bands: Vec<f64> = [front, top, right]
                 .iter()
-                .map(|&i| super::layout::dimension_band_depths(&drawing.views[i], &tabled).1)
+                .map(|&i| {
+                    super::layout::dimension_band_depths(&drawing.views[i], &tabled, letters).1
+                })
                 .collect();
             let extents = [unit(front), unit(top), unit(right), fourth_extent];
             room_for_left_lanes(&sheet, &extents, scale, placement.positions, &left_bands)
@@ -5984,8 +6018,14 @@ fn layout_five_view(
 /// Is a group `g_w` x `g_h` (paper mm) inside the usable area `avail_w` x
 /// `avail_h`, with the bottom dimension band's shortfall kept clear as
 /// [`place_four_view`] keeps it?
-fn group_fits(g_w: f64, g_h: f64, avail_w: f64, avail_h: f64) -> bool {
-    overrun(g_w, avail_w) <= 0.0 && overrun(g_h, avail_h - BOTTOM_DIM_SHORTFALL) <= 0.0
+fn group_fits(
+    letters: super::lettering::Lettering,
+    g_w: f64,
+    g_h: f64,
+    avail_w: f64,
+    avail_h: f64,
+) -> bool {
+    overrun(g_w, avail_w) <= 0.0 && overrun(g_h, avail_h - bottom_dim_shortfall(letters)) <= 0.0
 }
 
 /// Candidate A: SECTION A-A as a dedicated third column beside the TOP/ISO
@@ -6005,20 +6045,8 @@ fn five_view_column(
     hgap: f64,
     fixed: Option<f64>,
 ) -> (f64, [[f64; 2]; 5], bool) {
-    let w = sheet.width();
     let h = sheet.height();
-    let (ml, mr, mt, mb) = super::svg::frame_margins(&sheet.size);
-    let (_tb_w, tb_h) = super::svg::title_block_size(&sheet.size);
-
-    const PAD_LEFT: f64 = 22.0;
-    const PAD_BOTTOM: f64 = 18.0;
-
-    let avail_x0 = ml + PAD_LEFT;
-    let avail_x1 = w - mr;
-    let avail_y0 = mt;
-    let avail_y1 = h - mb - tb_h - PAD_BOTTOM;
-    let avail_w = (avail_x1 - avail_x0).max(10.0);
-    let avail_h = (avail_y1 - avail_y0).max(10.0);
+    let (avail_x0, avail_y0, avail_w, avail_h) = four_view_area(sheet);
 
     let (fw, fh) = (fe.width(), fe.height());
     let (tw, th) = (te.width(), te.height());
@@ -6078,7 +6106,7 @@ fn five_view_column(
         [xtl - e.min_x * scale, h - ytl - e.max_y * scale]
     };
 
-    let fits = group_fits(g_w, g_h, avail_w, avail_h);
+    let fits = group_fits(sheet.lettering(), g_w, g_h, avail_w, avail_h);
     (
         scale,
         {
@@ -6110,11 +6138,11 @@ fn five_view_column(
 /// The band sits ABOVE the core (not below), and that side is a deliberate
 /// choice, not an arbitrary one: FRONT and RIGHT carry auto-dimensions that
 /// render BELOW them (`svg::render_dimensions`), so the gap under the core
-/// must clear a genuine dimension band (~22 mm, see `VGAP`'s own doc). TOP's
-/// dimensions render below TOP too — INTO the existing core-internal VGAP,
+/// must clear a genuine dimension band (~22 mm in the small lettering). TOP's
+/// dimensions render below TOP too — INTO the existing core-internal row gap,
 /// not upward — so the gap ABOVE the core only ever needs to clear a view
 /// LABEL, not a dimension band; Section itself carries no dimensions
-/// (`section_view` always emits `dimensions: Vec::new()`). `SGAP` is sized
+/// (`section_view` always emits `dimensions: Vec::new()`). `sgap` is sized
 /// for exactly that: two view-label heights (Section's own label below the
 /// band, Top's above the core) plus a small margin — see its definition.
 fn five_view_band(
@@ -6129,26 +6157,14 @@ fn five_view_band(
     hgap: f64,
     fixed: Option<f64>,
 ) -> (f64, [[f64; 2]; 5], bool) {
-    let w = sheet.width();
     let h = sheet.height();
-    let (ml, mr, mt, mb) = super::svg::frame_margins(&sheet.size);
-    let (_tb_w, tb_h) = super::svg::title_block_size(&sheet.size);
-
-    const PAD_LEFT: f64 = 22.0;
-    const PAD_BOTTOM: f64 = 18.0;
+    let (avail_x0, avail_y0, avail_w, avail_h) = four_view_area(sheet);
     // Section-to-core gap: two view-label heights (LABEL_GAP standoff + the
     // label font, doubled for the label above the core and the label below
-    // the band) plus a 2 mm margin — NOT the full `VGAP` dimension-band
+    // the band) plus a 2 mm margin — NOT the full row gap's dimension-band
     // clearance, because neither side of this specific gap carries a
     // dimension band (see the function doc above).
-    const SGAP: f64 = 2.0 * (super::layout::LABEL_GAP + super::layout::VIEW_LABEL_FONT_MM) + 2.0;
-
-    let avail_x0 = ml + PAD_LEFT;
-    let avail_x1 = w - mr;
-    let avail_y0 = mt;
-    let avail_y1 = h - mb - tb_h - PAD_BOTTOM;
-    let avail_w = (avail_x1 - avail_x0).max(10.0);
-    let avail_h = (avail_y1 - avail_y0).max(10.0);
+    let sgap = 2.0 * sheet.lettering().title_room() + 2.0;
 
     let (fw, fh) = (fe.width(), fe.height());
     let (tw, th) = (te.width(), te.height());
@@ -6170,11 +6186,11 @@ fn five_view_band(
 
     let unit_w = core_w.max(sw).max(1e-6);
     let unit_h = (core_h + sh).max(1e-6);
-    // One HGAP between the two core columns; the section band, alone in its
-    // own row, needs no horizontal gap partner. One VGAP (core-internal, top
-    // row / bottom row) and one SGAP (core-to-band, see above).
+    // One column gap between the two core columns; the section band, alone in its
+    // own row, needs no horizontal gap partner. One row gap (core-internal, top
+    // row / bottom row) and one sgap (core-to-band, see above).
     let s_w = (avail_w - hgap) / unit_w;
-    let s_h = (avail_h - vgap - SGAP) / unit_h;
+    let s_h = (avail_h - vgap - sgap) / unit_h;
     let mut scale = 0.9 * s_w.min(s_h);
     if !scale.is_finite() || scale <= 0.0 {
         scale = 1.0;
@@ -6189,7 +6205,7 @@ fn five_view_band(
     let shc = sh * scale;
     let core_block_w = lw + hgap + rwc;
     let g_w = core_block_w.max(swc);
-    let g_h = shc + SGAP + trh + vgap + brh;
+    let g_h = shc + sgap + trh + vgap + brh;
     let gx = avail_x0 + 0.5 * (avail_w - g_w);
     let gy = avail_y0 + 0.5 * (avail_h - g_h);
 
@@ -6201,8 +6217,8 @@ fn five_view_band(
     let right_cx = core_x0 + lw + hgap + 0.5 * rwc;
     let band_cx = gx + 0.5 * g_w;
     let band_cy = gy + 0.5 * shc;
-    let top_cy = gy + shc + SGAP + 0.5 * trh;
-    let bot_cy = gy + shc + SGAP + trh + vgap + 0.5 * brh;
+    let top_cy = gy + shc + sgap + 0.5 * trh;
+    let bot_cy = gy + shc + sgap + trh + vgap + 0.5 * brh;
 
     let place = |cx: f64, cy: f64, e: super::types::ViewExtent| -> [f64; 2] {
         let xtl = cx - 0.5 * e.width() * scale;
@@ -6210,13 +6226,13 @@ fn five_view_band(
         [xtl - e.min_x * scale, h - ytl - e.max_y * scale]
     };
 
-    let fits = group_fits(g_w, g_h, avail_w, avail_h);
+    let fits = group_fits(sheet.lettering(), g_w, g_h, avail_w, avail_h);
     (
         scale,
         {
             // The 2×2 core under the band, reflected through its own centre
             // for first angle; SECTION keeps its band above the core.
-            let core_y0 = gy + shc + SGAP;
+            let core_y0 = gy + shc + sgap;
             let core = (
                 core_x0,
                 core_y0,
@@ -6562,7 +6578,10 @@ fn choose_section_plane(
 /// The gaps the SECTION A-A re-layout keeps between a sheet's views: the
 /// room their own dimension stacks need ([`dimension_band_gaps`] of FRONT,
 /// TOP and RIGHT, with the bores the hole table states left out).
-fn section_layout_gaps(drawing: &super::types::Drawing) -> (f64, f64) {
+fn section_layout_gaps(
+    drawing: &super::types::Drawing,
+    letters: super::lettering::Lettering,
+) -> (f64, f64) {
     let mut called_out = drawing
         .round_part
         .as_ref()
@@ -6578,7 +6597,7 @@ fn section_layout_gaps(drawing: &super::types::Drawing) -> (f64, f64) {
         .filter(|f| !called_out.contains(f))
         .collect();
     let n = drawing.views.len().min(3);
-    dimension_band_gaps(&drawing.views[..n], &tabled, drawing.projection)
+    dimension_band_gaps(&drawing.views[..n], &tabled, drawing.projection, letters)
 }
 
 ///
@@ -6668,7 +6687,7 @@ pub(crate) fn attach_section_view(
 
     let rule = section_slot_rule(&drawing.sheet_size);
     // The re-placement keeps the room the views' own dimension stacks need.
-    let (vgap, hgap) = section_layout_gaps(drawing);
+    let (vgap, hgap) = section_layout_gaps(drawing, drawing.lettering());
     if draw_profile_enabled() {
         let scale = drawing.views.first().map_or(0.0, |v| v.scale);
         eprintln!(
@@ -6822,34 +6841,20 @@ pub(crate) fn attach_section_view(
     if let Some(ax_idx) = drawing.axial_view_idx {
         if let Some(ax_view) = drawing.views.get_mut(ax_idx) {
             let ext = &ax_view.extent;
-            // Project the cut position to the axial view's 2D frame.
-            // The cut position in world space is plane_origin.
-            // In the TOP view: (view_x, view_y) = (world_x, world_y).
-            // In the FRONT view: (view_x, view_y) = (world_x, world_z).
-            // In the RIGHT view: (view_x, view_y) = (-world_y, world_z).
+            // The cut position on the axial view's page, through the one
+            // projection every line of the view is drawn with. A second copy
+            // written out here kept RIGHT, LEFT and BOTTOM mirrored after the
+            // views themselves were put right (2026-12-27).
             let proj = ax_view.projection;
-            let (cut_view_x, cut_view_y) = match proj {
-                super::types::ProjectionType::Top => (plane_origin.x, plane_origin.y),
-                super::types::ProjectionType::Front => (plane_origin.x, plane_origin.z),
-                super::types::ProjectionType::Right => (-plane_origin.y, plane_origin.z),
-                super::types::ProjectionType::Bottom => (plane_origin.x, -plane_origin.y),
-                super::types::ProjectionType::Left => (plane_origin.y, plane_origin.z),
-                _ => (plane_origin.x, plane_origin.y),
-            };
+            let [cut_view_x, cut_view_y] = project_point(proj, plane_origin);
 
             // The cutting-plane line is the section plane's TRACE in the
             // axial view: the plane contains the (projected-to-a-point) bore
             // axis, so it appears as a straight line perpendicular to the
-            // projected cut normal. Project cut_normal into the axial view's
-            // 2D frame with the same map used for positions above.
-            let (cn_view_x, cn_view_y) = match proj {
-                super::types::ProjectionType::Top => (cut_normal.x, cut_normal.y),
-                super::types::ProjectionType::Front => (cut_normal.x, cut_normal.z),
-                super::types::ProjectionType::Right => (-cut_normal.y, cut_normal.z),
-                super::types::ProjectionType::Bottom => (cut_normal.x, -cut_normal.y),
-                super::types::ProjectionType::Left => (cut_normal.y, cut_normal.z),
-                _ => (cut_normal.x, cut_normal.y),
-            };
+            // projected cut normal. A projection is a rotation, so the
+            // normal goes through it as the point at its tip.
+            let [cn_view_x, cn_view_y] =
+                project_point(proj, Point3::new(cut_normal.x, cut_normal.y, cut_normal.z));
             // Line orientation: perpendicular to the projected normal. When
             // the normal projects mostly onto view X (e.g. Z-bore/TOP with
             // cut_normal = +X → projected (1,0)), the trace is VERTICAL
@@ -6948,6 +6953,139 @@ pub struct CuttingPlaneLine {
 mod tests {
     use super::*;
     use crate::primitives::topology_builder::{GeometryId, TopologyBuilder};
+
+    /// A bore of 2.5 with a mouth of 2.525 prints as one circle, and always the
+    /// same one with both faces, whichever edge the view met first.
+    #[test]
+    fn of_two_rings_too_close_to_part_the_same_one_is_kept() {
+        use crate::drawing::types::{ProjectedCircle, ProjectedEllipse};
+        let ring = |r: f64, f: u32| ProjectedCircle {
+            cx: 50.0,
+            cy: -29.0,
+            r,
+            face_ids: vec![f],
+        };
+        let oval = |rx: f64, f: u32| ProjectedEllipse {
+            cx: 50.0,
+            cy: -29.0,
+            rx,
+            ry: 0.5 * rx,
+            rotation: 0.0,
+            face_ids: vec![f],
+        };
+        for flip in [false, true] {
+            let mut rings = vec![ring(2.52, 7), ring(2.5, 3)];
+            let mut ovals = vec![oval(2.52, 7), oval(2.5, 3)];
+            if flip {
+                rings.reverse();
+                ovals.reverse();
+            }
+            let c = select_circles(rings);
+            assert_eq!(c.len(), 1);
+            assert_eq!((c[0].r, c[0].face_ids.clone()), (2.5, vec![3, 7]));
+            let e = select_ellipses(ovals);
+            assert_eq!(e.len(), 1);
+            assert_eq!((e[0].rx, e[0].face_ids.clone()), (2.5, vec![3, 7]));
+        }
+    }
+
+    /// A bore whose rim no view draws whole is tagged where its axis is, and
+    /// its row says where that is, though the tube round it shares its position
+    /// records (scorecard part L3_D3_C3_000031: B1, a \u{d8}36 tube 40 behind the
+    /// middle, pointed at a \u{d8}3.3 hole 40 before it, with no X or Y).
+    ///
+    /// Mutation: page x = -y in RIGHT -> the tag is at -40 -> RED. Match the
+    /// position records' faces exactly -> the X and Y cells are dashes -> RED.
+    #[test]
+    fn a_tag_without_a_drawn_rim_is_on_its_own_bore() {
+        use crate::drawing::types::{Drawing, SheetSize, ViewSource};
+        use crate::readable::DimensionRecord;
+        let rec = |kind: &str, value: f64, faces: &[u32], direction: [f64; 3], label: &str| {
+            DimensionRecord {
+                id: format!("{kind}{value}"),
+                kind: kind.to_string(),
+                value,
+                unit: "mm".to_string(),
+                label: label.to_string(),
+                entities: faces.to_vec(),
+                anchor: [0.0, 40.0, 18.0],
+                direction,
+                axis: Some([1.0, 0.0, 0.0]),
+                pid: None,
+                datum: Some(crate::readable::DatumDescriptor {
+                    kind: "part_corner".to_string(),
+                    name: "part corner".to_string(),
+                    origin: [-60.0, -80.0, -56.0],
+                }),
+            }
+        };
+        let dims = [
+            rec("diameter", 36.0, &[1], [0.0, 0.0, 1.0], "\u{d8}36"),
+            rec("position", 120.0, &[1, 2], [0.0, 1.0, 0.0], "Y 120"),
+            rec("position", 56.0, &[1, 2], [0.0, 0.0, 1.0], "Z 56"),
+        ];
+        for (projection, want) in [
+            (ProjectionType::Right, [40.0, 0.0]),
+            (ProjectionType::Left, [-40.0, 0.0]),
+        ] {
+            let mut d = Drawing::new("tube", SheetSize::A3);
+            d.add_view(super::super::projection::project_solid_view_shell(
+                ViewSource::Part {
+                    part_id: uuid::Uuid::nil(),
+                    solid_id: 0,
+                },
+                projection,
+                "SIDE",
+                [0.0, 0.0],
+                1.0,
+            ));
+            attach_hole_table_from_dims(&dims, &std::iter::once(1).collect(), &mut d);
+            let site = &d.hole_sites[0];
+            let at = site.axial_centre.expect("a place for the tag");
+            assert!(
+                (at[0] - want[0]).hypot(at[1] - want[1]) < 1e-9,
+                "{projection:?}: {at:?}"
+            );
+            assert_eq!(
+                (site.x_label.as_str(), site.y_label.as_str()),
+                ("120", "56")
+            );
+        }
+    }
+
+    /// A toleranced face is pointed at in the view that shows it: the front of a
+    /// part faces -Y.
+    ///
+    /// Mutation: look along -Y in FRONT -> the front face is taken for a hidden
+    /// one, the back face for a visible one -> RED.
+    #[test]
+    fn a_face_is_pointed_at_in_the_view_that_shows_it() {
+        use crate::drawing::types::ViewSource;
+        let view = |p, name: &str| {
+            super::super::projection::project_solid_view_shell(
+                ViewSource::Part {
+                    part_id: uuid::Uuid::nil(),
+                    solid_id: 0,
+                },
+                p,
+                name,
+                [0.0, 0.0],
+                1.0,
+            )
+        };
+        let views = [
+            view(ProjectionType::Top, "TOP"),
+            view(ProjectionType::Right, "RIGHT"),
+            view(ProjectionType::Front, "FRONT"),
+        ];
+        let best =
+            |n: [f64; 3]| best_view_for_plane_normal(n, true, &views).map(|i| views[i].projection);
+        assert_eq!(best([0.0, -1.0, 0.0]), Some(ProjectionType::Front));
+        assert_eq!(best([1.0, 0.0, 0.0]), Some(ProjectionType::Right));
+        assert_eq!(best([0.0, 0.0, 1.0]), Some(ProjectionType::Top));
+        // No view faces the back: it is a line in RIGHT.
+        assert_eq!(best([0.0, 1.0, 0.0]), Some(ProjectionType::Right));
+    }
 
     fn sid(g: GeometryId) -> SolidId {
         match g {
@@ -7225,35 +7363,87 @@ mod tests {
                 e(-23.8, 0.0, 12.7, 6.0),
                 e(-2.0, -122.6, 212.3, 5.6),
             ],
-            gaps: (VGAP, HGAP),
-            section: Some((e(-120.0, 0.0, 180.0, 6.0), (VGAP, HGAP))),
-            busy: false,
+            lanes: PerLettering::measure(|l| LaneRoom {
+                vgap: l.row_gap(),
+                hgap: l.column_gap(),
+                left_bands: Vec::new(),
+            }),
+            section: Some((
+                e(-120.0, 0.0, 180.0, 6.0),
+                PerLettering::measure(|l| (l.row_gap(), l.column_gap())),
+            )),
             max_dim: 300.0,
-            tables: if with_tables {
-                vec![
-                    (
-                        TablePaper {
-                            kind: TableKind::Hole,
-                            w: 52.0,
-                            h: 26.0,
-                        },
-                        Some("TOP".to_string()),
-                    ),
-                    (
-                        TablePaper {
-                            kind: TableKind::Profile,
-                            w: 116.0,
-                            h: 136.5,
-                        },
-                        Some("TOP".to_string()),
-                    ),
-                ]
-            } else {
-                Vec::new()
-            },
+            tables: PerLettering::measure(|_| {
+                if with_tables {
+                    vec![
+                        (
+                            TablePaper {
+                                kind: TableKind::Hole,
+                                w: 52.0,
+                                h: 26.0,
+                            },
+                            Some("TOP".to_string()),
+                        ),
+                        (
+                            TablePaper {
+                                kind: TableKind::Profile,
+                                w: 116.0,
+                                h: 136.5,
+                            },
+                            Some("TOP".to_string()),
+                        ),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }),
             notes: ["N".repeat(45), String::new(), String::new()],
-            left_bands: Vec::new(),
             orientations: vec![super::super::types::SheetOrientation::Landscape],
+        }
+    }
+
+    /// A sheet is fitted with its OWN lettering: the views of a part that
+    /// leave exactly the small lettering's gaps free fit an A4, and an A2 is
+    /// arranged with the wider gaps its larger letters need. The seed's paper
+    /// does not decide it: one shape answers for both.
+    ///
+    /// Mutation: make `PerLettering::on` answer `small` for every sheet -> the
+    /// A2 arrangement keeps the small lettering's gaps -> RED.
+    #[test]
+    fn a_candidate_sheet_is_fitted_with_its_own_lettering() {
+        use super::super::lettering::Lettering;
+        use super::super::types::SheetSize;
+        for (size, letters) in [
+            (SheetSize::A4, Lettering::for_capitals(2.5)),
+            (SheetSize::A2, Lettering::for_capitals(3.5)),
+        ] {
+            let sheet = size.landscape();
+            let (_, _, avail_w, avail_h) = four_view_area(&sheet);
+            let (row, column) = (letters.row_gap(), letters.column_gap());
+            // Two columns that fill the area to 0.2 mm, and two rows that
+            // leave the upper one's title its room.
+            let (w, h) = (
+                0.5 * (avail_w - column) - 0.1,
+                0.5 * (avail_h - bottom_dim_shortfall(letters) - row) - 5.0,
+            );
+            let e = |w: f64, h: f64| super::super::types::ViewExtent {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: w,
+                max_y: h,
+            };
+            let mut shape = rib_shape(false);
+            shape.section = None;
+            shape.core = [e(w, h); 4];
+            let placed = shape
+                .arrangement(&sheet, 1.0, 1.0)
+                .unwrap_or_else(|| panic!("{size:?}: the views and their own gaps fit"));
+            let (front, top) = (&placed[0], &placed[1]);
+            let gap = (front.position[1] - top.position[1]).abs() - h;
+            assert!(
+                (gap - row).abs() < 1e-9,
+                "{size:?}: {gap} mm between the rows, its lettering needs {row}"
+            );
         }
     }
 
@@ -7700,6 +7890,52 @@ mod tests {
         assert_eq!(got, first, "the smaller sheet is kept: {tried:?}");
     }
 
+    /// More paper is tried at the scale under the largest too. Scores as measured
+    /// on part 000012 (2026-12-28): A2 at 1:2, 4 % filled with two dimensions
+    /// left off; the next size at its largest scale, five errors; under that,
+    /// clean.
+    ///
+    /// Mutation: one escape only -> the empty sheet is kept -> RED.
+    #[test]
+    fn more_paper_is_tried_at_the_scale_between() {
+        use super::super::types::SheetSize;
+        let shape = rib_shape(false);
+        let score = |errors, unplaced, utilization| SheetScore {
+            errors,
+            unplaced,
+            table: 0,
+            utilization,
+        };
+        let seed = (SheetSize::A2.landscape(), 0.2);
+        let mut built = vec![(seed.0, seed.1, seed.1)];
+        let largest = shape.roomier(&seed.0, seed.1, &built).expect("more paper");
+        let known = [built[0], (largest.sheet, largest.scale, largest.pictorial)];
+        let under = shape
+            .roomier(&seed.0, seed.1, &known)
+            .expect("a scale between");
+        assert!(
+            under.sheet == largest.sheet && under.scale < largest.scale && under.scale > seed.1,
+            "fixture: {largest:?} then {under:?}"
+        );
+        let pref = shape.preference(&seed.0, seed.1, false, 0.043);
+        let got = search_sheets(
+            &shape,
+            (seed, score(0, 2, 0.043), pref, seed.0, seed.1),
+            &mut built,
+            |c| {
+                let clean = c.sheet == under.sheet && (c.scale - under.scale).abs() < 1e-9;
+                let s = if clean {
+                    score(0, 0, 0.12)
+                } else {
+                    score(5, 3, 0.3)
+                };
+                Ok::<_, ()>(((c.sheet, c.scale), s))
+            },
+        )
+        .expect("search");
+        assert_eq!(got, (under.sheet, under.scale));
+    }
+
     /// The harness's flange: a Ø120 x 14 disc with a Ø50 bore (sectioned).
     fn bored_flange() -> (BRepModel, SolidId) {
         let mut m = BRepModel::new();
@@ -7786,7 +8022,8 @@ mod tests {
         .expect("A3 sheet");
         let shape = SheetShape::of(&sheet, &plan, angle, vec![Default::default()]);
         let [front, top, right, iso] = shape.core;
-        let (section, (vgap, hgap)) = shape.section.expect("the flange is sectioned");
+        let (section, gaps) = shape.section.expect("the flange is sectioned");
+        let (vgap, hgap) = *gaps.on(&SheetSize::A3.landscape());
         let five = layout_five_view(
             &SheetSize::A3.landscape(),
             front,

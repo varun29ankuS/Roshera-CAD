@@ -67,6 +67,7 @@ fn view(
         },
         dimensions: dims,
         centerlines: Vec::new(),
+        thread_marks: Vec::new(),
         hidden_polylines: Vec::new(),
         circles: Vec::new(),
         hidden_circles: Vec::new(),

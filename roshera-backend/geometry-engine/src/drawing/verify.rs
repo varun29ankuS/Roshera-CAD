@@ -156,15 +156,19 @@ pub(crate) fn rect_contains(outer: &Rect2, inner: &Rect2, tol: f64) -> bool {
 /// that would run off the sheet or into a neighbour is part of the view.
 /// The isometric (no dimensions) is its bare silhouette. The one definition
 /// both [`verify_drawing`] and a view drag (`Drawing::edit_view`) police.
-pub(crate) fn view_footprint(view: &super::types::ProjectedView, geo: Rect2) -> Rect2 {
+pub(crate) fn view_footprint(
+    view: &super::types::ProjectedView,
+    geo: Rect2,
+    letters: super::lettering::Lettering,
+) -> Rect2 {
     if view.dimensions.is_empty() {
         geo
     } else {
         Rect2 {
-            x0: geo.x0 - DIM_MARGIN_MM,
+            x0: geo.x0 - letters.dimension_margin(),
             y0: geo.y0,
             x1: geo.x1,
-            y1: geo.y1 + DIM_MARGIN_MM,
+            y1: geo.y1 + letters.dimension_margin(),
         }
     }
 }
@@ -192,12 +196,6 @@ pub fn on_projection_line(offset: f64) -> bool {
 
 /// Slack allowed before two rects count as overlapping / out of bounds.
 pub(crate) const SLACK_MM: f64 = 0.5;
-/// Dimension band reserved to the left of and below a dimensioned view —
-/// matches the standoff + stacking + text in `svg::render_dimensions`.
-/// `pub(crate)`: the pictorial-isometric free-space search
-/// (`dimensioning::attach_pictorial_iso`) expands dimensioned views by this
-/// same margin so it clears dimension ink exactly where this verifier polices.
-pub(crate) const DIM_MARGIN_MM: f64 = 22.0;
 /// Centre-alignment tolerance for the third-angle arrangement.
 const ALIGN_TOL_MM: f64 = 2.0;
 /// Below this fraction of the printable area, the sheet reads as empty.
@@ -298,7 +296,7 @@ pub fn verify_drawing(drawing: &Drawing) -> DrawingQualityReport {
             ink_area += r.area();
             // Dimensions render offset LEFT of and BELOW the view, so the
             // space they occupy is part of the view's footprint.
-            let footprint = view_footprint(v, r);
+            let footprint = view_footprint(v, r, drawing.lettering());
             if !rect_contains(&frame, &footprint, SLACK_MM) {
                 issues.push(error(
                     DrawingIssueKind::ViewOutsideFrame,
@@ -1764,7 +1762,7 @@ pub struct InkOutsideFrame {
 /// Every layout item that extends past `frame` by more than `SLACK_MM`.
 ///
 /// Complements `verify_drawing`'s `ViewOutsideFrame`, which only checks a
-/// VIEW's own footprint (expanded by `DIM_MARGIN_MM` when dimensioned). This
+/// VIEW's own footprint (expanded by its dimension margin when dimensioned). This
 /// is the superset: it walks every item `compute_layout` produced — the hole
 /// table, GD&T callouts, the re-attached pictorial isometric, the
 /// cutting-plane labels placed by an independent free-rect search — any of
@@ -1825,9 +1823,7 @@ pub fn find_span_overflows(layout: &super::layout::SheetLayout) -> Vec<Dimension
         if span < 1e-6 {
             continue;
         }
-        let text_w = pd.label.chars().count() as f64
-            * super::layout::GLYPH_ADVANCE_EM
-            * super::layout::DIM_TEXT_FONT_MM;
+        let text_w = pd.lettering.width(&pd.label);
         // A label placed OUTSIDE the span (beyond an extension line, the
         // ISO 129-1 answer to a span too short for its number) does not
         // overrun its arrows. It counts as outside only when the WHOLE text
@@ -2370,6 +2366,7 @@ mod harness_invariant_tests {
             ext_breaks: Default::default(),
             ordinate: false,
             inspection: false,
+            lettering: crate::drawing::lettering::Lettering::for_capitals(2.5),
             arc: None,
         }
     }
@@ -2414,6 +2411,7 @@ mod harness_invariant_tests {
             ext_breaks: Default::default(),
             ordinate: false,
             inspection: false,
+            lettering: crate::drawing::lettering::Lettering::for_capitals(2.5),
             arc: None,
         }
     }
@@ -2576,6 +2574,7 @@ mod harness_invariant_tests {
             },
             dimensions: Vec::new(),
             centerlines: Vec::new(),
+            thread_marks: Vec::new(),
             hidden_polylines: Vec::new(),
             circles: Vec::new(),
             hidden_circles: Vec::new(),
