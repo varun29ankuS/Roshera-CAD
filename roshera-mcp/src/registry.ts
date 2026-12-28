@@ -64,6 +64,9 @@ export interface RegisteredTool {
    *  so the one handler that needs it never has to fall back to re-deriving
    *  the same fact itself. */
   handler: (args: any, extra?: any, decision?: GateDecision) => any;
+  /** The handler as registered, under no gate and logged by nothing: for
+   *  `drawing_edits`, which reads the call a tool would send and sends none. */
+  raw?: (args: any, extra?: any) => any;
   /** MCP tool annotations (read-only / destructive / idempotent hints). Set
    *  for backend-served tools from their declared effects (served.ts). */
   annotations?: Record<string, unknown>;
@@ -243,7 +246,7 @@ export class ToolTable implements ToolHost {
     };
     // Every tool says what it does to its world (effects.ts); a served tool
     // keeps the annotations its own definition declares.
-    this.tools.set(t.name, { ...t, annotations: t.annotations ?? annotationsOf(t.name), handler: wrapped });
+    this.tools.set(t.name, { ...t, annotations: t.annotations ?? annotationsOf(t.name), raw: rawHandler, handler: wrapped });
   }
 
   get(name: string): RegisteredTool | undefined {
@@ -350,6 +353,8 @@ const EXPERIMENTAL = new Set<string>([
   "drawing_suppressed_dimensions",
   "drawing_restyle_dimensions",
   "drawing_count_dimensions",
+  "drawing_notes",
+  "drawing_edits",
   "guidance_status",
   "guidance_review",
   "guidance_decide",
@@ -504,6 +509,8 @@ const BENCH_OF: Record<string, Bench> = {
   drawing_suppressed_dimensions: "drawing",
   drawing_restyle_dimensions: "drawing",
   drawing_count_dimensions: "drawing",
+  drawing_notes: "drawing",
+  drawing_edits: "drawing",
   // Agent guidance (phase 1): the rulebook's reading and a stated decision
   // (GET /api/guidance/status, /review; POST /api/guidance/decisions).
   guidance_status: "drawing",

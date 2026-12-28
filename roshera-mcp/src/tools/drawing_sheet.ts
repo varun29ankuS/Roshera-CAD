@@ -11,6 +11,7 @@
  *
  * The sheet as a document, over the existing drawing_mgr routes:
  *   drawing_add_view        POST   /api/drawings/{id}/views
+ *                           POST   /api/drawings/{id}/views/chosen
  *   drawing_list            GET    /api/drawings
  *   drawing_get             GET    /api/drawings/{id}
  *   drawing_delete          DELETE /api/drawings/{id}   (confirm: true)
@@ -217,13 +218,62 @@ export function registerDrawingSheetTools(server: ToolHost): void {
       "scale). Omit position_mm and the kernel puts it on its projection line from " +
       "like_view where there is room, else on the nearest free paper (refused when " +
       "there is none). position_mm is the view's ORIGIN, y up from the paper's bottom " +
-      "edge -- not drawing_move_view's geometry centre. Answers the delta and warning.",
+      "edge -- not drawing_move_view's geometry centre. Answers the delta and warning. " +
+      "Or give ONE of section, detail, square_to instead of name and projection: a cut " +
+      "through named faces of like_view, an enlarged region round faces of it, or the part " +
+      "seen square to a slanted flat face. The kernel letters it and marks it on like_view; " +
+      "it follows the part. redraws draws an existing lettered view again.",
     {
       drawing_id: drawingIdArg,
-      name: z.string().min(1).describe("the new view's name, e.g. LEFT"),
+      name: z.string().min(1).optional().describe("the new view's name, e.g. LEFT (with projection)"),
       projection: z
         .enum(["front", "top", "right", "left", "bottom", "isometric"])
+        .optional()
         .describe("the view's direction"),
+      section: z
+        .object({
+          through: z
+            .array(z.number().int())
+            .min(1)
+            .max(2)
+            .describe(
+              "face ids: one hole or boss (its axis), two of them (both axes), one flat face " +
+                "with offset_mm, or two parallel flat faces (midway)",
+            ),
+          along: z
+            .enum(["horizontal", "vertical"])
+            .optional()
+            .describe("the line's direction through ONE round face seen end-on"),
+          offset_mm: z.number().optional().describe("how far into the part from ONE flat face"),
+          then: z
+            .array(
+              z.object({
+                through: z.array(z.number().int()).min(1).max(2),
+                offset_mm: z.number().optional(),
+              }),
+            )
+            .optional()
+            .describe("more parallel cuts for one STEPPED section; the kernel places the steps"),
+          half: z
+            .boolean()
+            .optional()
+            .describe("cut only to the centre of the ONE round face named; the rest seen from outside"),
+          flip: z.boolean().optional().describe("seen from the other side"),
+        })
+        .optional()
+        .describe("cut the part along a line on like_view"),
+      detail: z
+        .object({ around: z.array(z.number().int()).min(1).describe("face ids to enlarge") })
+        .optional()
+        .describe("enlarge a region of like_view"),
+      square_to: z
+        .object({ face: z.number().int().describe("a slanted flat face") })
+        .optional()
+        .describe("see a slanted flat face true to size; like_view carries the arrow"),
+      redraws: z
+        .string()
+        .optional()
+        .describe("a section, detail or arrow view (name or id) to draw again as this"),
       like_view: z.string().describe("a view on the sheet (name or id) whose part and scale the new view takes"),
       position_mm: z
         .array(z.number())
@@ -234,8 +284,68 @@ export function registerDrawingSheetTools(server: ToolHost): void {
         ),
       scale: z.number().positive().optional().describe("ISO 5455 ratio (0.5 = 1:2); omitted = like_view's"),
     },
-    async ({ drawing_id, name, projection, like_view, position_mm, scale }) => {
+    async ({
+      drawing_id,
+      name,
+      projection,
+      section,
+      detail,
+      square_to,
+      redraws,
+      like_view,
+      position_mm,
+      scale,
+    }) => {
       try {
+        const chosen = [section, detail, square_to].filter((v) => v !== undefined).length;
+        const principal = name !== undefined && projection !== undefined;
+        if (chosen > 1 || (chosen === 1) === (name !== undefined || projection !== undefined)) {
+          return fail(
+            new Error("give name and projection, or exactly one of section, detail, square_to"),
+          );
+        }
+        if (chosen === 0 && !principal) {
+          return fail(new Error("a principal view needs both name and projection"));
+        }
+        if (chosen === 0 && redraws !== undefined) {
+          return fail(new Error("redraws goes with section, detail or square_to"));
+        }
+        if (chosen === 1) {
+          const view = section
+            ? {
+                shows: "section",
+                on: like_view,
+                cuts: [
+                  { through: section.through, along: section.along, offset_mm: section.offset_mm },
+                  // A round face seen end-on has no direction of its own: the
+                  // first cut's, for the cuts of one section are parallel.
+                  ...(section.then ?? []).map((c) => ({
+                    ...c,
+                    along: c.through.length === 1 && c.offset_mm === undefined ? section.along : undefined,
+                  })),
+                ],
+                flip: section.flip ?? false,
+                half: section.half,
+              }
+            : detail
+              ? { shows: "detail", on: like_view, around: detail.around }
+              : { shows: "square_to", face: square_to?.face, on: like_view };
+          const r = await api(
+            "POST",
+            `/api/drawings/${drawing_id}/views/chosen`,
+            { view, redraws, position_mm, scale },
+            180_000,
+          );
+          const { warning, delta } = deltaReport(r);
+          return ok({
+            warning,
+            drawing_id,
+            done: r?.done ?? null,
+            view: r?.views?.[0] ?? null,
+            certificate: r?.feedback,
+            delta,
+          });
+        }
         let likeId = like_view;
         if (!UUID_RE.test(like_view)) {
           const s = await api("GET", `/api/drawings/${drawing_id}/layout-summary`);
@@ -341,7 +451,7 @@ export function registerDrawingSheetTools(server: ToolHost): void {
           hole_rows: Array.isArray(d?.hole_sites) ? d.hole_sites.length : 0,
           frames: Array.isArray(d?.fcf_blocks) ? d.fcf_blocks.length : 0,
           datums: Array.isArray(d?.datum_symbols) ? d.datum_symbols.length : 0,
-          section: d?.section ? true : false,
+          sections: Array.isArray(d?.sections) ? d.sections.map((s: any) => s?.letter) : [],
           details: Array.isArray(d?.details) ? d.details.length : 0,
           dimension_edits: d?.dimension_edits ? Object.keys(d.dimension_edits).length : 0,
         });

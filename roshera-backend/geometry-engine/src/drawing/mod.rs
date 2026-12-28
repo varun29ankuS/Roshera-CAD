@@ -25,6 +25,7 @@
 
 pub mod added_dimension;
 pub mod arcs;
+pub mod authored_view;
 pub mod centerlines;
 pub mod completeness;
 pub mod composition;
@@ -33,11 +34,16 @@ pub mod detail_view;
 pub mod dimension_edit;
 pub mod dimensioning;
 pub mod dxf;
+mod fonts;
 pub mod hands;
 pub mod hole_features;
 pub mod hole_table;
 pub mod layout;
 pub mod lettering;
+// Reason: connected to the sheet and the tools in the next step (the recorded
+// scheme); until then only its tests call it.
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub(crate) mod location_scheme;
 pub mod natural_frame;
 pub mod ordinate;
 pub mod part_frame;
@@ -48,8 +54,10 @@ pub mod query;
 pub mod raster;
 pub mod round_part;
 pub mod section_comprehension;
+pub mod section_steps;
 pub mod section_view;
 pub mod sheet_certificate;
+pub mod sheet_notes;
 pub mod slants;
 pub mod spaces;
 pub mod station_graph;
@@ -108,7 +116,7 @@ pub use raster::{
     render_drawing_png, RasterError, SheetCrop, SheetPng, SHEET_PNG_DEFAULT_PX, SHEET_PNG_MAX_PX,
 };
 pub use section_comprehension::{
-    section_cut_through, SectionCut, SectionCutKind, SectionCutThrough,
+    section_cut_through, SectionCut, SectionCutKind, SectionCutThrough, SheetSectionCuts,
 };
 pub use section_view::section_view;
 pub use sheet_certificate::{
@@ -120,8 +128,8 @@ pub use svg::render_drawing_svg;
 pub use types::{
     Drawing, DrawingId, GeneralTolerance, PlacedDatumSymbol, PlacedFcfBlock, Polyline2d,
     PolylineRole, PolylineSource, ProjectedView, ProjectedViewId, ProjectionAngle, ProjectionType,
-    SectionSemantics, ShadedRaster, Sheet, SheetOrientation, SheetSize, TitleBlock, ToleranceRef,
-    ViewExtent, ViewSource,
+    SectionSemantics, ShadedRaster, Sheet, SheetOrientation, SheetSection, SheetSize, TitleBlock,
+    ToleranceRef, ViewArrow, ViewExtent, ViewSource,
 };
 pub use verify::{verify_drawing, DrawingIssue, DrawingIssueKind, DrawingQualityReport, Severity};
 pub use visibility::{is_point_hidden, project_solid_edges_visibility, ViewEdges};

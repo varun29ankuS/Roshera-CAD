@@ -158,7 +158,8 @@ function certificateLine(cert: any): string {
 /** Render a section cut-through list compactly. */
 function sectionLine(ct: any): string {
   const cuts: any[] = ct?.cuts ?? [];
-  if (cuts.length === 0) return "SECTION A-A cuts through: (nothing)";
+  const name = `SECTION ${ct?.letter}-${ct?.letter}`;
+  if (cuts.length === 0) return `${name} cuts through: (nothing)`;
   const items = cuts.map((c) => {
     const tag = c.hole_tag ? ` ${c.hole_tag}` : "";
     const span =
@@ -167,7 +168,7 @@ function sectionLine(ct: any): string {
         : "";
     return `${c.kind}${tag}${span}`;
   });
-  return `SECTION A-A cuts through (in order): ${items.join(" → ")}`;
+  return `${name} cuts through (in order): ${items.join(" → ")}`;
 }
 
 /** Render one typed query answer as a compact, honest line. */
@@ -829,9 +830,9 @@ export function registerDrawingTools(server: ToolHost): void {
           ),
           hole_count: (drawing.hole_sites ?? []).length,
           fcf_count: (drawing.fcf_blocks ?? []).length,
-          has_section: drawing.section != null,
+          sections: (drawing.sections ?? []).map((s: any) => s.letter),
           certificate: certificateLine(cert),
-          section: cert.section_cuts ? sectionLine(cert.section_cuts) : null,
+          section_cuts: (cert.section_cuts ?? []).map(sectionLine),
           unsound_facts: unsound.map(
             (f) => `${f.label} [${f.live.verdict}]`,
           ),
@@ -848,7 +849,7 @@ export function registerDrawingTools(server: ToolHost): void {
     "drawing_query",
     "ASK one typed, scoped question of a sheet, answered CERTIFIED against the " +
       "live model with provenance + a verdict. Kinds: toleranced_diameter, fcf " +
-      "(which datums it references), section_cuts (what SECTION A-A cuts, in " +
+      "(which datums it references), section_cuts (what a section cuts, in " +
       "order), hole, dimension_of, entity_at. Refusals surfaced verbatim.",
     {
       drawing_id: z.string().uuid().describe("drawing_id from make_drawing"),
@@ -862,6 +863,7 @@ export function registerDrawingTools(server: ToolHost): void {
           "entity_at",
         ])
         .describe("the question kind"),
+      section: z.string().optional().describe("section letter, if several (section_cuts)"),
       tag: z.string().optional().describe("hole tag, e.g. 'A1' (toleranced_diameter | hole)"),
       face_id: z.number().int().optional().describe("kernel face id (toleranced_diameter | dimension_of)"),
       pid: z.string().optional().describe("dimension PID (toleranced_diameter | dimension_of)"),

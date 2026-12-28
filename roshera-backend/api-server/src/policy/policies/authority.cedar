@@ -36,7 +36,8 @@ permit (
         Roshera::Action::"delete_dimension",
         Roshera::Action::"restore_dimension",
         Roshera::Action::"restyle_dimensions",
-        Roshera::Action::"count_dimensions"
+        Roshera::Action::"count_dimensions",
+        Roshera::Action::"set_notes"
     ],
     resource
 );
@@ -183,7 +184,8 @@ forbid (
         Roshera::Action::"delete_dimension",
         Roshera::Action::"restore_dimension",
         Roshera::Action::"restyle_dimensions",
-        Roshera::Action::"count_dimensions"
+        Roshera::Action::"count_dimensions",
+        Roshera::Action::"set_notes"
     ],
     resource
 )

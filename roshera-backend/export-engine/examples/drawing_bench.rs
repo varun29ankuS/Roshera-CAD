@@ -366,7 +366,7 @@ fn main() {
             "visible_polylines": v.polylines.len(),
             "hidden_polylines": v.hidden_polylines.len(),
         })).collect::<Vec<_>>(),
-        "has_section": drawing.section.is_some(),
+        "has_section": !drawing.sections.is_empty(),
         "dimension_records_on_model": records,
         "dimensions_carried": carried,
         "dimensions_inked": inked.len(),

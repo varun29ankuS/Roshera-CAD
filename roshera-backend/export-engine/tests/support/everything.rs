@@ -4,7 +4,7 @@
 //! not to survive a renormalisation, a rounding or a sampling.
 
 use geometry_engine::gdt::{
-    Annotation, Datum, DatumKind, DatumReferenceFrame, DimensionalTolerance, ThreadClaim,
+    Annotation, Datum, DatumKind, DatumReferenceFrame, DimensionalTolerance, PlainHole, ThreadClaim,
 };
 use geometry_engine::labels::{
     EdgeSelectorSpec, Label, LabelAssertion, LabelKind, LabelTarget, SectionPlane, SelectorSpec,
@@ -609,6 +609,12 @@ fn set_side_tables(m: &mut BRepModel, one: SolidId, two: SolidId) {
         one,
         pid("wall"),
         Annotation::Thread(thread.with_confirmed(true)),
+    );
+    m.gdt.attach_identified(
+        "g3",
+        one,
+        pid("other wall"),
+        Annotation::PlainHole(PlainHole { confirmed: true }),
     );
     m.gdt.set_datum(Datum::new("A", DatumKind::Plane, pid("f")));
     m.drf.insert(

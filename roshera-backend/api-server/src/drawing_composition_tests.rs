@@ -448,6 +448,10 @@ fn the_agent_tools_call_the_composition_and_sheet_routes() {
             "`/api/drawings/${drawing_id}/certificate`",
         ),
         ("drawing_add_view", "`/api/drawings/${drawing_id}/views`"),
+        (
+            "drawing_add_view",
+            "`/api/drawings/${drawing_id}/views/chosen`",
+        ),
         ("drawing_list", "\"/api/drawings\""),
         ("drawing_get", "`/api/drawings/${drawing_id}`"),
         (

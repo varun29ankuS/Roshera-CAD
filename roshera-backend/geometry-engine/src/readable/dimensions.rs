@@ -2273,7 +2273,7 @@ fn merge_coaxial_walls(
                 p[2] + axis[2] * shift,
             ]
         };
-        rows[dia_i].entities = faces.clone();
+        let own_faces = std::mem::replace(&mut rows[dia_i].entities, faces.clone());
         if let Some(j) = len_i {
             rows[j].anchor = moved(rows[j].anchor);
             // Relabelled from the new value itself, exactly as every length
@@ -2293,18 +2293,36 @@ fn merge_coaxial_walls(
                 drop.insert(j);
             }
         }
-        // Position records of absorbed faces: fold into the survivor's.
-        let absorbed: std::collections::HashSet<u32> = members[1..]
-            .iter()
-            .flat_map(|&w| rows[walls[w].dia].entities.clone())
-            .collect();
-        for (k, r) in rows.iter().enumerate() {
-            if r.kind == "position"
-                && !r.entities.is_empty()
-                && r.entities.iter().all(|e| absorbed.contains(e))
-            {
-                drop.insert(k);
+        // The hole's place, one record in each direction, for the whole wall.
+        // The pieces' records were deduped before, X and Y each on its own,
+        // so the piece that survives here need not be the one either names.
+        // (Dropping every record of the other pieces lost a Y: part 030's
+        // hole A1, crossed by a hole in the side, had a dash in the table.)
+        for along in 0..3 {
+            let places: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.kind == "position"
+                        && r.direction[along].abs() > 0.5
+                        && r.entities.iter().any(|e| faces.contains(e))
+                })
+                .map(|(k, _)| k)
+                .collect();
+            let of_survivor = |k: &&usize| rows[**k].entities.iter().any(|e| own_faces.contains(e));
+            let Some(&kept) = places.iter().find(of_survivor).or(places.first()) else {
+                continue;
+            };
+            for k in places {
+                // One that names another wall as well still states that wall.
+                if k != kept && rows[k].entities.iter().all(|e| faces.contains(e)) {
+                    drop.insert(k);
+                }
             }
+            let place = &mut rows[kept].entities;
+            place.extend(&faces);
+            place.sort_unstable();
+            place.dedup();
         }
     }
     rows.into_iter()

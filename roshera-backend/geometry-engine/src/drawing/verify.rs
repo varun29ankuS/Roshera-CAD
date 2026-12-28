@@ -240,7 +240,7 @@ pub fn verify_drawing(drawing: &Drawing) -> DrawingQualityReport {
     // NOT a layout item (layout items live inside the frame), but it must
     // be consistent with what the renderer draws. `frame_margins` is the
     // single definition shared by svg.rs, layout.rs, and verify.rs.
-    let (ml, mr, mt, mb) = frame_margins(&drawing.sheet_size);
+    let (ml, mr, mt, mb) = frame_margins();
     let frame = Rect2 {
         x0: ml,
         y0: mt,
@@ -1741,7 +1741,7 @@ pub fn find_text_collisions(layout: &super::layout::SheetLayout) -> Vec<TextColl
 /// callers (the harness) can feed [`find_ink_outside_frame`] the exact rect
 /// the renderer draws, without duplicating the margin table.
 pub fn frame_rect(sheet: &super::types::Sheet) -> Rect2 {
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
     Rect2 {
         x0: ml,
         y0: mt,

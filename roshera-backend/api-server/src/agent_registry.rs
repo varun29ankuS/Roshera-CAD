@@ -1473,18 +1473,42 @@ fn raw_tools() -> Vec<ToolSpec> {
             Drawing,
             Experimental,
             Curated,
-            "Add a view of the sheet's part (front, top, right, left, bottom, isometric) like one already on it: on its projection line from that view where there is room, else the nearest free paper; refused when the sheet has none. Answers the delta.",
+            "Add a view of the sheet's part (front, top, right, left, bottom, isometric) like one already on it: on its projection line from that view where there is room, else the nearest free paper; refused when the sheet has none. Or, instead of name and projection, exactly one of section (a cut through named faces), detail (a region round named faces, enlarged), square_to (a slanted flat face seen true to size). Answers the delta.",
             json!({
                 "type": "object",
                 "properties": {
                     "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
-                    "name": {"type": "string", "description": "the new view's name, e.g. LEFT"},
+                    "name": {"type": "string", "description": "the new view's name, e.g. LEFT (with projection)"},
+                    "section": {
+                        "type": "object",
+                        "properties": {
+                            "through": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 2, "description": "face ids: one hole or boss (its axis), two of them (both axes), one flat face with offset_mm, or two parallel flat faces (midway)"},
+                            "along": {"type": "string", "enum": ["horizontal", "vertical"], "description": "the line's direction through ONE round face seen end-on"},
+                            "offset_mm": {"type": "number", "description": "how far into the part from ONE flat face"},
+                            "flip": {"type": "boolean", "description": "seen from the other side"}
+                        },
+                        "required": ["through"],
+                        "description": "cut the part along a line on like_view"
+                    },
+                    "detail": {
+                        "type": "object",
+                        "properties": {"around": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "face ids to enlarge"}},
+                        "required": ["around"],
+                        "description": "enlarge a region of like_view"
+                    },
+                    "square_to": {
+                        "type": "object",
+                        "properties": {"face": {"type": "integer", "description": "a slanted flat face"}},
+                        "required": ["face"],
+                        "description": "see a slanted flat face true to size; like_view carries the arrow"
+                    },
+                    "redraws": {"type": "string", "description": "a section, detail or arrow view (name or id) to draw again as this"},
                     "projection": {"type": "string", "enum": ["front", "top", "right", "left", "bottom", "isometric"], "description": "the view's direction"},
                     "like_view": {"type": "string", "description": "a view on the sheet (name or id) whose part and scale the new view takes"},
                     "position_mm": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "the view's ORIGIN on the paper [x, y] mm, y UP from the bottom edge (not drawing_move_view's geometry centre); omit to let the kernel place it"},
                     "scale": {"type": "number", "exclusiveMinimum": 0, "description": "ISO 5455 ratio (0.5 = 1:2); omitted = like_view's"}
                 },
-                "required": ["drawing_id", "name", "projection", "like_view"]
+                "required": ["drawing_id", "like_view"]
             }),
         ),
         t(
@@ -1663,6 +1687,37 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "along": {"type": "string", "enum": ["x", "y", "z"], "description": "with view: the axis"}
                 },
                 "required": ["drawing_id", "style"]
+            }),
+        ),
+        t(
+            "drawing_edits",
+            Drawing,
+            Experimental,
+            Curated,
+            "Preview or make several sheet edits as one: each a drawing tool and its arguments, planned in order, judged by what they come to, one undo step; preview answers a picture and changes nothing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "edits": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool", "args"]}, "description": "the edits, in order: a tool and its arguments without drawing_id"},
+                    "preview": {"type": "boolean", "description": "true: show them only; false: make them"}
+                },
+                "required": ["drawing_id", "edits", "preview"]
+            }),
+        ),
+        t(
+            "drawing_notes",
+            Drawing,
+            Experimental,
+            Curated,
+            "Write the sheet's numbered notes (edges, finish, treatment, process): the whole list in order, so a note is added, edited, moved or removed by sending the list again; answers the delta.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "notes": {"type": "array", "items": {"type": "string"}, "description": "every note, in order; [] takes them all off"}
+                },
+                "required": ["drawing_id", "notes"]
             }),
         ),
         t(
@@ -1976,6 +2031,7 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "properties": {
                     "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
                     "kind": {"type": "string", "enum": ["toleranced_diameter", "fcf", "section_cuts", "dimension_of", "hole", "entity_at"], "description": "the question kind"},
+                    "section": {"type": "string", "description": "section letter, when the sheet has several (section_cuts)"},
                     "tag": {"type": "string", "description": "hole tag, e.g. 'A1' (toleranced_diameter | hole)"},
                     "face_id": {"type": "integer", "description": "kernel face id (toleranced_diameter | dimension_of)"},
                     "pid": {"type": "string", "description": "dimension PID (toleranced_diameter | dimension_of)"},
@@ -3100,7 +3156,11 @@ mod tests {
         // part_target_amend, part_node_begin, part_node_complete, part_graph.
         // 155 -> 156 (2026-12-27): gdt_thread -- which holes are tapped, asked,
         // proposed and removed (/api/agent/parts/{id}/threads).
-        assert_eq!(tools.len(), 156, "expected 156 tools, got {}", tools.len());
+        // 156 -> 157 (2026-12-28): drawing_notes -- the sheet's written notes
+        // (POST /api/drawings/{id}/notes).
+        // 157 -> 158 (2026-12-28): drawing_edits -- several sheet edits as one
+        // (POST /api/drawings/{id}/edits).
+        assert_eq!(tools.len(), 158, "expected 158 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3120,7 +3180,8 @@ mod tests {
         // 151 -> 159 (2026-12-03, drawing tools slice 2): 147 table rows.
         // 159 -> 162 (2026-12-04, agent guidance phase 1): 150 table rows.
         // 162 -> 167 (2026-12-08, part graph): 155 table rows.
-        assert_eq!(tools.len(), 168, "156 table rows + 12 assembly definitions");
+        // 168 -> 170 (2026-12-28, written notes, several edits at once): 158 table rows.
+        assert_eq!(tools.len(), 170, "158 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

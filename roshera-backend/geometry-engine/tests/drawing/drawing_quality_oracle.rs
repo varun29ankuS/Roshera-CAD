@@ -16,7 +16,8 @@ use geometry_engine::drawing::layout::{compute_layout, SheetItemKind};
 use geometry_engine::drawing::{
     build_hole_table, render_drawing_svg, section_slot_rule, standard_drawing_auto, verify_drawing,
     CuttingPlaneLine, Drawing, DrawingIssue, DrawingIssueKind, Polyline2d, ProjectedView,
-    ProjectedViewId, ProjectionType, SectionSlotRule, SheetSize, ViewExtent, ViewSource,
+    ProjectedViewId, ProjectionType, SectionSemantics, SectionSlotRule, SheetSection, SheetSize,
+    ViewExtent, ViewSource,
 };
 use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
@@ -1952,7 +1953,11 @@ fn ring_plate_section_shows_bore_voids() {
     let dwg = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
 
     // 1 — cutting line + arrows.
-    let cpl = dwg.cutting_plane_line.as_ref().expect("cutting plane");
+    let cpl = dwg
+        .sections
+        .first()
+        .and_then(|s| s.line.as_ref())
+        .expect("cutting plane");
     assert!(
         (cpl.p0[1] - cpl.p1[1]).abs() < 1e-9,
         "cut line must be horizontal (Y-normal cut through the interior bores); \
@@ -2338,8 +2343,9 @@ fn cutting_plane_arrows_point_in_viewing_direction() {
     let (m, part) = six_hole_plate();
     let dwg = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
     let cpl = dwg
-        .cutting_plane_line
-        .as_ref()
+        .sections
+        .first()
+        .and_then(|s| s.line.as_ref())
         .expect("bored sheet must carry a cutting-plane line");
 
     // Unit line direction.
@@ -2840,11 +2846,21 @@ fn cutting_plane_labels_appear_in_layout() {
     // Cutting-plane line through the middle of the view (view-space y = 25),
     // horizontal (p0 left, p1 right), arrows pointing downward (section viewer
     // looks from below = −Y view-space direction).
-    d.cutting_plane_line = Some(CuttingPlaneLine {
-        ax_view_idx: 0,
-        p0: [0.0, 25.0],
-        p1: [80.0, 25.0],
-        arrow_dir: [0.0, -1.0],
+    d.sections.push(SheetSection {
+        letter: "A".to_string(),
+        plane: SectionSemantics {
+            origin: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            section_view_idx: 0,
+        },
+        steps: None,
+        line: Some(CuttingPlaneLine {
+            ax_view_idx: 0,
+            p0: [0.0, 25.0],
+            p1: [80.0, 25.0],
+            corners: Vec::new(),
+            arrow_dir: [0.0, -1.0],
+        }),
     });
 
     let layout = compute_layout(&d);

@@ -115,6 +115,14 @@ impl LayoutVerb {
         }
     }
 
+    /// Whether it takes a stated value off the sheet, and says why.
+    pub fn suppression(&self) -> (bool, bool) {
+        match self {
+            LayoutVerb::RemoveDimension { reason, .. } => (true, !reason.trim().is_empty()),
+            _ => (false, false),
+        }
+    }
+
     /// The kernel's plan of this verb on `d`, a removal signed by
     /// `principal` (a person signed in signs a waiver; anyone else's awaits a
     /// person).
@@ -257,10 +265,7 @@ pub async fn layout_verb(
     let cert_after = certify_off_lock(model, assessed.plan.drawing.clone()).await?;
     let reading_before = crate::policy::sheet::SheetReading::of(&cert_before);
     let reading_after = crate::policy::sheet::SheetReading::of(&cert_after);
-    let (suppresses, reason_given) = match &verb {
-        LayoutVerb::RemoveDimension { reason, .. } => (true, !reason.trim().is_empty()),
-        _ => (false, false),
-    };
+    let (suppresses, reason_given) = verb.suppression();
     let decision = crate::policy::authorize_sheet(
         &state,
         &principal,

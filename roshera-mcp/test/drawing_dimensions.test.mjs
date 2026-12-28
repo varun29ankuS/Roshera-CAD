@@ -79,6 +79,9 @@ const stub = http.createServer((req, res) => {
         error: "the kernel recognises no thread on a part",
         details: { gate: "dimension_tool", reason: "no_thread_data" },
       });
+    if (m === "POST" && url === `${P}/edits`)
+      return json(200, body.preview ? { ...ANSWER, preview: true, would: "x", png_base64: "AAAA" } : ANSWER);
+    if (m === "POST" && url === `${P}/notes`) return json(200, { ...ANSWER, notes: body.notes.map((text) => ({ text, by: "Claude" })) });
     if (m === "POST" && (url === `${P}/added-dimensions` || url === `${P}/restyle` || url === `${P}/count`)) return json(200, ANSWER);
     if (url.startsWith(`${P}/added-dimensions/`) && (m === "PATCH" || m === "DELETE")) return json(200, ANSWER);
     if (m === "POST" && url.startsWith(`${P}/dimensions/`) && url.endsWith("/restore")) return json(200, ANSWER);
@@ -167,6 +170,13 @@ const TOOLS = [
     `/api/drawings/${D}/count`,
     { dimensions: ["d3", "d4"], mode: "count" },
   ],
+  [
+    "drawing_notes",
+    { drawing_id: D, notes: ["BREAK SHARP EDGES 0.2 MAX."] },
+    "POST",
+    `/api/drawings/${D}/notes`,
+    { notes: ["BREAK SHARP EDGES 0.2 MAX."] },
+  ],
 ];
 
 await check("(d1) every tool reaches its route and sends what it reads, never a value", async () => {
@@ -245,6 +255,7 @@ await check("(d5) production table, drawing bench, full surface, annotations, in
     "drawing_restore_dimension",
     "drawing_restyle_dimensions",
     "drawing_count_dimensions",
+    "drawing_notes",
   ]) {
     assert.equal(table.get(name).annotations?.destructiveHint, true, `${name} changes what exists`);
   }
@@ -252,6 +263,46 @@ await check("(d5) production table, drawing bench, full surface, annotations, in
   const r = await table.get("invoke").handler({ name: "drawing_suppressed_dimensions", args: { drawing_id: D } }, {});
   assert.notEqual(r.isError, true, r.content?.[0]?.text);
   assert.deepEqual(seen.map((s) => [s.method, s.url]), [["GET", `/api/drawings/${D}/suppressed-dimensions`]]);
+});
+
+await check("(d7) the notes come back in their order with their writer", async () => {
+  const r = await call("drawing_notes", { drawing_id: D, notes: ["NO PAINT.", "DEBURR ALL HOLES."] });
+  const t = JSON.parse(r.content[r.content.length - 1].text);
+  assert.deepEqual(t.notes, [
+    { text: "NO PAINT.", by: "Claude" },
+    { text: "DEBURR ALL HOLES.", by: "Claude" },
+  ]);
+});
+
+await check("(d8) a batch carries each tool's own call, sends one, and a bad edit sends none", async () => {
+  const edits = [
+    { tool: "drawing_move_view", args: { view: "TOP", to: [140, 90] } },
+    { tool: "drawing_add_view", args: { like_view: "TOP", section: { through: [7] } } },
+    { tool: "drawing_delete_added_dimension", args: { dimension_id: "a3f2c1" } },
+  ];
+  seen = [];
+  const shown = await call("drawing_edits", { drawing_id: D, edits, preview: true });
+  assert.notEqual(shown.isError, true, shown.content?.[0]?.text);
+  assert.equal(shown.content[0].type, "image");
+  const sent = seen.filter((s) => s.method !== "GET");
+  assert.deepEqual(sent.map((s) => [s.method, s.url]), [["POST", `/api/drawings/${D}/edits`]]);
+  assert.equal(sent[0].body.preview, true);
+  assert.deepEqual(
+    sent[0].body.edits.map((e) => [e.method, e.path]),
+    [["POST", "layout"], ["POST", "views/chosen"], ["DELETE", "added-dimensions/a3f2c1"]],
+  );
+  assert.equal(sent[0].body.edits[0].body.verb, "move_view");
+  assert.deepEqual(sent[0].body.edits[1].body.view.cuts[0].through, [7]);
+
+  seen = [];
+  const bad = await call("drawing_edits", {
+    drawing_id: D,
+    edits: [edits[0], { tool: "drawing_add_view", args: { like_view: "TOP" } }],
+    preview: false,
+  });
+  assert.equal(bad.isError, true);
+  assert.match(JSON.stringify(bad), /edit 2/);
+  assert.deepEqual(seen.filter((s) => s.method !== "GET"), [], "nothing sent");
 });
 
 await check("(d6) find_tool finds each tool for an agent's words", async () => {
@@ -271,6 +322,8 @@ await check("(d6) find_tool finds each tool for an agent's words", async () => {
     ["list the suppressed dimensions of the sheet", "drawing_suppressed_dimensions"],
     ["restyle the locations as a chain or ordinate", "drawing_restyle_dimensions"],
     ["count equal radii on one callout", "drawing_count_dimensions"],
+    ["write a note about edge breaks and finish on the sheet", "drawing_notes"],
+    ["preview several sheet edits together before making them", "drawing_edits"],
   ];
   const misses = [];
   for (const [query, want] of cases) {
@@ -281,4 +334,4 @@ await check("(d6) find_tool finds each tool for an agent's words", async () => {
 });
 
 stub.close();
-console.log(`drawing_dimensions: ${passed}/6 passed`);
+console.log(`drawing_dimensions: ${passed}/8 passed`);

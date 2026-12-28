@@ -28,6 +28,7 @@ import { registerDrawingTools } from "./tools/drawing.js";
 import { registerDrawingHandsTools } from "./tools/drawing_hands.js";
 import { registerDrawingSheetTools } from "./tools/drawing_sheet.js";
 import { registerDrawingDimensionTools } from "./tools/drawing_dimensions.js";
+import { registerDrawingEditsTool } from "./tools/drawing_edits.js";
 import { registerGuidanceTools } from "./tools/guidance.js";
 import { registerPartGraphTools } from "./part_graph_tools.js";
 import { registerKbTools } from "./tools/kb.js";
@@ -170,6 +171,7 @@ export function buildTableWithControls(served: ServedRegistry | null = loadCheck
   // group, callout), reattach, delete, restore, restyle, count -- each
   // policy-gated (drawing tools slice 2).
   registerDrawingDimensionTools(table);
+  registerDrawingEditsTool(table, table);
   // Agent guidance (phase 1): the rulebook's reading of a part or sheet, and
   // a stated decision recorded as the reading of the part.
   registerGuidanceTools(table);

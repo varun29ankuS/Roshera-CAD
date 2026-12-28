@@ -6,10 +6,10 @@
 //! * `GET` lists the holes: the thread each is stated to carry, and for the
 //!   rest every standard thread its size suits, with what the part shows in
 //!   its favour. Reading decides nothing.
-//! * `POST` states a thread on one or more holes. From somebody who may
-//!   confirm GD&T it is the hole's thread; from an agent it is a proposal,
-//!   which no sheet prints until a person confirms it
-//!   (`POST /gdt/confirm` with its `annotation_id`).
+//! * `POST` states a thread on one or more holes, or that they are plain
+//!   (`designation: "none"`). From somebody who may confirm GD&T it is the
+//!   answer; from an agent it is a proposal, which no sheet prints until a
+//!   person confirms it (`POST /gdt/confirm` with its `annotation_id`).
 //! * `DELETE` takes it back.
 //!
 //! Each is a recorded GD&T event (`gdt_annotation_*`), so undo, restart, the
@@ -20,8 +20,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use geometry_engine::drawing::hole_features::{recognize_hole_stacks, HoleStack};
 use geometry_engine::drawing::tapped_holes::tapped_hole_questions;
-use geometry_engine::gdt::edit::validate_thread;
-use geometry_engine::gdt::{Annotation, FeatureTarget, ThreadClaim};
+use geometry_engine::gdt::edit::{validate_plain_hole, validate_thread};
+use geometry_engine::gdt::{Annotation, FeatureTarget, PlainHole, ThreadClaim};
+use geometry_engine::primitives::persistent_id::PersistentId;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::BRepModel;
 use serde::Deserialize;
@@ -42,7 +43,7 @@ use crate::AppState;
 pub struct StateThreadRequest {
     /// The wall of each hole that carries this thread.
     pub face_ids: Vec<u32>,
-    /// `M8`, `M8x1`, `1/4-20 UNC`.
+    /// `M8`, `M8x1`, `1/4-20 UNC`; `none` when the holes are plain.
     pub designation: String,
     /// Tolerance class; the series' usual one (6H, 2B) when left out.
     #[serde(default)]
@@ -52,19 +53,71 @@ pub struct StateThreadRequest {
     pub depth: Option<f64>,
 }
 
-/// The thread annotation on `hole`, stated or proposed: its id and claim.
-fn thread_on(model: &BRepModel, hole: &HoleStack) -> Option<(Option<String>, ThreadClaim)> {
-    hole.drill_faces.iter().find_map(|&f| {
-        let pid = model.face_pid(f)?;
-        let on_face = model.gdt.annotations(pid);
-        on_face.iter().enumerate().find_map(|(i, a)| match a {
-            Annotation::Thread(claim) => Some((
-                model.gdt.annotation_id(pid, i).map(str::to_string),
-                claim.clone(),
-            )),
-            _ => None,
-        })
-    })
+/// The words that state a hole as plain.
+const PLAIN: &str = "none";
+
+/// Whether a hole is tapped, as somebody states it.
+#[derive(Debug, Clone, PartialEq)]
+enum Answer {
+    Thread(ThreadClaim),
+    Plain(PlainHole),
+}
+
+impl Answer {
+    /// What the request says, checked for sense but against no hole yet.
+    fn asked(req: &StateThreadRequest) -> Result<Self, String> {
+        if !req.designation.trim().eq_ignore_ascii_case(PLAIN) {
+            return ThreadClaim::new(&req.designation, req.class.as_deref(), req.depth)
+                .map(Self::Thread);
+        }
+        if req.class.is_some() || req.depth.is_some() {
+            return Err("a plain hole has no class and no depth of thread".to_string());
+        }
+        Ok(Self::Plain(PlainHole::default()))
+    }
+
+    fn of(annotation: &Annotation) -> Option<Self> {
+        match annotation {
+            Annotation::Thread(claim) => Some(Self::Thread(claim.clone())),
+            Annotation::PlainHole(plain) => Some(Self::Plain(*plain)),
+            Annotation::Dimensional(_) | Annotation::Geometric(_) => None,
+        }
+    }
+
+    fn confirmed(&self) -> bool {
+        match self {
+            Self::Thread(claim) => claim.confirmed,
+            Self::Plain(plain) => plain.confirmed,
+        }
+    }
+
+    fn label(&self, model: &BRepModel) -> String {
+        match self {
+            Self::Thread(claim) => claim.label(model.document_unit()),
+            Self::Plain(_) => PLAIN.to_string(),
+        }
+    }
+
+    /// The annotation that records it, decided by a person or proposed.
+    fn annotation(self, confirmed: bool) -> Annotation {
+        match self {
+            Self::Thread(claim) => Annotation::Thread(claim.with_confirmed(confirmed)),
+            Self::Plain(_) => Annotation::PlainHole(PlainHole { confirmed }),
+        }
+    }
+}
+
+/// What is stated or proposed about `hole`: the annotation's id and the answer.
+fn answer_on(model: &BRepModel, hole: &HoleStack) -> Option<(Option<String>, Answer)> {
+    let on_face = |pid: PersistentId| {
+        let list = model.gdt.annotations(pid).iter().enumerate();
+        list.filter_map(|(i, a)| Some((i, Answer::of(a)?)))
+            .next()
+            .map(|(i, a)| (model.gdt.annotation_id(pid, i).map(str::to_string), a))
+    };
+    hole.drill_faces
+        .iter()
+        .find_map(|&f| on_face(model.face_pid(f)?))
 }
 
 fn unprocessable(code: &str, message: String) -> Refusal {
@@ -83,14 +136,13 @@ pub async fn list_threads_handler(
     if model.solids.get(solid).is_none() {
         return Err(solid_not_found(id));
     }
-    let unit = model.document_unit();
     let holes = recognize_hole_stacks(&model, solid);
     let questions = tapped_hole_questions(&holes, model.tolerance().distance());
     let rows: Vec<Value> = holes
         .iter()
         .enumerate()
         .map(|(i, hole)| {
-            let stated = thread_on(&model, hole);
+            let stated = answer_on(&model, hole);
             let suits = questions.iter().find(|q| q.stack == i);
             json!({
                 "face_id": hole.drill_faces.first(),
@@ -98,11 +150,14 @@ pub async fn list_threads_handler(
                 "diameter_mm": hole.diameter,
                 "through": hole.through,
                 "depth_mm": hole.depth,
-                "thread": stated.as_ref().map(|(annotation_id, claim)| json!({
+                "thread": stated.as_ref().map(|(annotation_id, answer)| json!({
                     "annotation_id": annotation_id,
-                    "label": claim.label(unit),
-                    "review": if claim.confirmed { "confirmed" } else { "proposed" },
-                    "problem": claim.misfit(hole.diameter),
+                    "label": answer.label(&model),
+                    "review": if answer.confirmed() { "confirmed" } else { "proposed" },
+                    "problem": match answer {
+                        Answer::Thread(claim) => claim.misfit(hole.diameter),
+                        Answer::Plain(_) => None,
+                    },
                 })),
                 "clearance_for": suits.map(|q| q.clears.clone()).unwrap_or_default(),
                 "could_be": suits.map(|q| q.readings.iter().map(|r| json!({
@@ -113,11 +168,15 @@ pub async fn list_threads_handler(
             })
         })
         .collect();
-    // A question is open until a person has confirmed a thread for the hole.
+    // A question is open until a person has confirmed the hole's thread, or
+    // that it has none.
     let open = holes
         .iter()
         .enumerate()
-        .filter(|(i, h)| h.thread.is_none() && questions.iter().any(|q| q.stack == *i))
+        .filter(|(i, h)| {
+            questions.iter().any(|q| q.stack == *i)
+                && !answer_on(&model, h).is_some_and(|(_, a)| a.confirmed())
+        })
         .count();
     Ok(Json(json!({
         "part_id": id,
@@ -127,8 +186,8 @@ pub async fn list_threads_handler(
 }
 
 /// `POST /api/agent/parts/{id}/threads`: state (or, from an agent, propose) one
-/// thread on one or more holes. All of them, or none: every hole is checked
-/// before the first is changed.
+/// thread on one or more holes, or that they are plain. All of them, or none:
+/// every hole is checked before the first is changed.
 ///
 /// - 404: no such part. 422 `invalid_thread`: not a standard thread or class,
 ///   or a hole it cannot be cut in (the message gives the limits). 403: the
@@ -143,8 +202,7 @@ pub async fn state_thread_handler(
 ) -> Result<Json<Value>, Refusal> {
     let principal = Principal::of_request(auth.as_deref(), &headers);
     let solid = id as SolidId;
-    let claim = ThreadClaim::new(&req.designation, req.class.as_deref(), req.depth)
-        .map_err(|why| unprocessable("invalid_thread", why))?;
+    let answer = Answer::asked(&req).map_err(|why| unprocessable("invalid_thread", why))?;
 
     let mut model = model_handle.write().await;
     if model.solids.get(solid).is_none() {
@@ -160,7 +218,11 @@ pub async fn state_thread_handler(
             .and_then(|h| h.drill_faces.first().copied())
             .unwrap_or(face);
         if !walls.contains(&wall) {
-            validate_thread(&model, solid, wall, &claim).map_err(edit_refusal)?;
+            match &answer {
+                Answer::Thread(claim) => validate_thread(&model, solid, wall, claim),
+                Answer::Plain(_) => validate_plain_hole(&model, solid, wall),
+            }
+            .map_err(edit_refusal)?;
             walls.push(wall);
         }
     }
@@ -185,13 +247,12 @@ pub async fn state_thread_handler(
         .collect::<Result<Vec<_>, _>>()?;
     let mut made: Vec<Value> = Vec::with_capacity(walls.len());
     for ((wall, annotation_id), grant) in walls.iter().zip(&ids).zip(&grants) {
-        let claim = claim.clone().with_confirmed(grant.review == "confirmed");
         model
             .gdt_create_annotation(
                 solid,
                 annotation_id,
                 FeatureTarget::Face(*wall),
-                Annotation::Thread(claim),
+                answer.clone().annotation(grant.review == "confirmed"),
             )
             .map_err(edit_refusal)?;
         grant.record(&state, &principal)?;
@@ -200,17 +261,17 @@ pub async fn state_thread_handler(
     let Some(grant) = grants.first() else {
         return Err(unprocessable("no_holes", "no hole was named".to_string()));
     };
-    let answer = json!({
+    let body = json!({
         "part_id": id,
-        "thread": claim.label(model.document_unit()),
+        "thread": answer.label(&model),
         "holes": made,
         "persistence": PERSISTENCE,
     });
-    Ok(Json(reviewed(answer, grant.review, &grant.decision)))
+    Ok(Json(reviewed(body, grant.review, &grant.decision)))
 }
 
 /// `DELETE /api/agent/parts/{id}/threads/{annotation_id}`: the hole is no
-/// longer stated as tapped.
+/// longer stated as tapped, or as plain.
 pub async fn delete_thread_handler(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -225,14 +286,19 @@ pub async fn delete_thread_handler(
         DrawingAction::SetTolerance,
         &gdt_item(&headers, id, "annotation", &annotation_id),
     )?;
-    delete_annotation_of_kind(&model_handle, id, annotation_id, "thread")
+    // The answer names its own kind; any other annotation is refused as no thread.
+    let kind = match model_handle.read().await.gdt.identified(&annotation_id) {
+        Some((_, plain @ Annotation::PlainHole(_))) => plain.kind_label(),
+        _ => "thread",
+    };
+    delete_annotation_of_kind(&model_handle, id, annotation_id, kind)
         .await
         .map(|Json(answer)| Json(with_decision(answer, &decision)))
 }
 
 /// A person confirmed annotation `annotation_id`: when it is a proposed
-/// thread, it becomes the hole's thread, as a recorded edit. Any other
-/// annotation is left as it is.
+/// thread, or a proposal that the hole is plain, it becomes the hole's answer,
+/// as a recorded edit. Any other annotation is left as it is.
 pub(super) async fn confirm_thread(
     model_handle: &std::sync::Arc<tokio::sync::RwLock<BRepModel>>,
     solid: SolidId,
@@ -240,16 +306,14 @@ pub(super) async fn confirm_thread(
 ) -> Result<(), Refusal> {
     let mut model = model_handle.write().await;
     let proposed = match model.gdt.identified(annotation_id) {
-        Some((home, Annotation::Thread(c))) if home.solid == solid && !c.confirmed => c.clone(),
-        _ => return Ok(()),
+        Some((home, a)) if home.solid == solid => Answer::of(a).filter(|a| !a.confirmed()),
+        _ => None,
+    };
+    let Some(proposed) = proposed else {
+        return Ok(());
     };
     model
-        .gdt_update_annotation(
-            solid,
-            annotation_id,
-            None,
-            Annotation::Thread(proposed.with_confirmed(true)),
-        )
+        .gdt_update_annotation(solid, annotation_id, None, proposed.annotation(true))
         .map(|_| ())
         .map_err(edit_refusal)
 }

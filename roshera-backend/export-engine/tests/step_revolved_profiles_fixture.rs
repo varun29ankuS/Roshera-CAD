@@ -106,7 +106,7 @@ fn the_revolved_profile_fixture_draws_with_hidden_lines() {
             "{pose_name}: {} views, {visible} visible and {hidden} hidden polylines, \
              {hidden_rims} hidden circles, section {}",
             d.views.len(),
-            d.section.is_some()
+            !d.sections.is_empty()
         );
         assert!(d.views.len() >= 3, "{pose_name}: the standard views");
         assert!(

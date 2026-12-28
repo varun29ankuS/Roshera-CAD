@@ -106,6 +106,7 @@ mod weld;
 use self::classify::*;
 use self::clip_circle_curved::*;
 use self::clip_curve::*;
+pub(crate) use self::coincident::coincident_surfaces;
 use self::coincident::*;
 use self::coplanar::*;
 use self::coplanar_exact::*;

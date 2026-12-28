@@ -963,6 +963,47 @@ pub struct SectionSemantics {
     pub section_view_idx: usize,
 }
 
+/// One SECTION view of the sheet: SECTION B-B, the plane it was cut on, and
+/// the cutting line that marks it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetSection {
+    /// The section's letter: "A" in "SECTION A-A" and at its line's ends.
+    pub letter: String,
+    /// The world plane the view was cut on, and the view.
+    pub plane: SectionSemantics,
+    /// How it is cut when not in one full plane: stepped, or half. `plane` is
+    /// then its first plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<super::section_steps::SectionSteps>,
+    /// The cutting line on the view the section is marked on. `None` when the
+    /// sheet has no view that sees the plane edge-on.
+    #[serde(default)]
+    pub line: Option<super::dimensioning::CuttingPlaneLine>,
+}
+
+impl SheetSection {
+    /// "SECTION A-A".
+    pub fn name(&self) -> String {
+        format!("SECTION {0}-{0}", self.letter)
+    }
+}
+
+/// The arrow that says where a view out of its projected place is seen from:
+/// letter and arrow on one view, "VIEW B" over the other (ISO 128-3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewArrow {
+    /// "B" of "VIEW B", beside the arrow.
+    pub letter: String,
+    /// Index into [`Drawing::views`] of the view the arrow stands on.
+    pub on_view_idx: usize,
+    /// Index into [`Drawing::views`] of the view it announces.
+    pub view_idx: usize,
+    /// Where it points, in the view's own mm: on the face the view is square to.
+    pub tip: [f64; 2],
+    /// Unit direction of sight on that view's page.
+    pub dir: [f64; 2],
+}
+
 /// A DETAIL view (ISO 128-3): a region of a parent view, circled and
 /// lettered there, drawn again enlarged where features too close together to
 /// read at the sheet's scale are dimensioned ([`super::detail_view`]).
@@ -1234,7 +1275,10 @@ pub struct SectionRefusal {
 
 /// A drawing document — a collection of [`ProjectedView`]s on a single
 /// sheet.
+// `remote = "Self"` makes the derived code inherent functions, so that the
+// trait impls below can fold a sheet saved with one section into the list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Drawing {
     pub id: DrawingId,
     pub name: String,
@@ -1274,16 +1318,6 @@ pub struct Drawing {
     /// part or no suitable axial view.
     #[serde(default)]
     pub axial_view_idx: Option<usize>,
-    /// Optional cutting-plane line for the SECTION A-A view (Task 9).
-    ///
-    /// When present, the renderer draws an ISO 128 cutting-plane indicator in the
-    /// axial view: chain-line body with 0.5 mm thick ends, arrows at both ends
-    /// pointing in the section-viewing direction, and "A" letters at each end.
-    ///
-    /// `None` for parts with no section view.  `serde(default)` keeps older
-    /// serialised drawings (pre-Task-9) parsing cleanly.
-    #[serde(default)]
-    pub cutting_plane_line: Option<super::dimensioning::CuttingPlaneLine>,
     /// GD&T datum feature symbols placed on this sheet (Task 6).
     ///
     /// Populated at drawing build time by iterating the GDT sidecar/DRF for
@@ -1302,12 +1336,18 @@ pub struct Drawing {
     /// SKIPPED (no live feature → no sheet ink).
     #[serde(default)]
     pub fcf_blocks: Vec<PlacedFcfBlock>,
-    /// World cutting-plane semantics for the SECTION view (campaign #55
-    /// Slice 1). `Some` when a SECTION A-A was attached; `None` otherwise (and
-    /// on pre-#55 sheets, which stored only the view-space cutting-plane ink).
-    /// `#[serde(default)]` keeps older serialized drawings parsing.
+    /// The sheet's SECTION views, in letter order: each with its letter, the
+    /// world plane it was cut on and its cutting line on the view it is
+    /// marked on.
     #[serde(default)]
-    pub section: Option<SectionSemantics>,
+    pub sections: Vec<SheetSection>,
+    /// A sheet saved while a drawing held one section, always lettered A, kept
+    /// its plane under `section`. Read, never written ([`Drawing::fold_single_section`]).
+    #[serde(default, skip_serializing, rename = "section")]
+    single_section: Option<SectionSemantics>,
+    /// The cutting line of that one section. Read, never written.
+    #[serde(default, skip_serializing, rename = "cutting_plane_line")]
+    single_cutting_line: Option<super::dimensioning::CuttingPlaneLine>,
     /// The automatic SECTION A-A the sheet should carry (the part has
     /// internal features) but could not draw: the plane cut through the part
     /// failed ([`super::projection::ProjectionError::SectionCut`]) or what
@@ -1323,6 +1363,20 @@ pub struct Drawing {
     /// `#[serde(default)]` keeps older serialized drawings parsing.
     #[serde(default)]
     pub details: Vec<DetailSemantics>,
+    /// Arrows naming the views seen square to a slanted face.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view_arrows: Vec<ViewArrow>,
+    /// The views an agent or a person chose, by view id: what each shows, as
+    /// recorded ([`super::authored_view`]). One whose view is not on the sheet
+    /// lost its face; the certificate reports it dangling.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub authored_views: std::collections::BTreeMap<Uuid, super::authored_view::AuthoredView>,
+    /// Notes written on the sheet, in their order ([`super::sheet_notes`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_notes: Vec<super::sheet_notes::SheetNote>,
+    /// Letters of views taken off the sheet: never given to another view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_letters: Vec<String>,
     /// The document length unit this sheet was built in (campaign #55 Slice 1).
     /// The prose `unit_note` remains the render source; this enum is the
     /// readback source (the note strings do not parse cleanly). Defaults to
@@ -1401,7 +1455,60 @@ pub fn stable_view_id(drawing: Uuid, view_name: &str) -> Uuid {
     Uuid::new_v5(&drawing, view_name.as_bytes())
 }
 
+impl Serialize for Drawing {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Drawing::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Drawing {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut drawing = Drawing::deserialize(deserializer)?;
+        drawing.fold_single_section();
+        Ok(drawing)
+    }
+}
+
 impl Drawing {
+    /// Move the one section of an older saved sheet into [`Self::sections`],
+    /// as SECTION A-A.
+    fn fold_single_section(&mut self) {
+        let line = self.single_cutting_line.take();
+        if let Some(plane) = self.single_section.take() {
+            self.sections.insert(
+                0,
+                SheetSection {
+                    letter: "A".to_string(),
+                    plane,
+                    steps: None,
+                    line,
+                },
+            );
+        }
+    }
+
+    /// The letter of the section, detail or arrow view at `index`.
+    fn letter_of_view(&self, index: usize) -> Option<String> {
+        self.section_in_view(index)
+            .map(|s| &s.letter)
+            .or_else(|| {
+                let d = self.details.iter().find(|d| d.detail_view_idx == index);
+                d.map(|d| &d.letter)
+            })
+            .or_else(|| {
+                let a = self.view_arrows.iter().find(|a| a.view_idx == index);
+                a.map(|a| &a.letter)
+            })
+            .cloned()
+    }
+
+    /// The section drawn in view `index`, when that view is one.
+    pub fn section_in_view(&self, index: usize) -> Option<&SheetSection> {
+        self.sections
+            .iter()
+            .find(|s| s.plane.section_view_idx == index)
+    }
+
     fn default_unit_note() -> String {
         "ALL DIMENSIONS IN MILLIMETRES UNLESS OTHERWISE STATED.".to_string()
     }
@@ -1421,12 +1528,17 @@ impl Drawing {
             unit_note: Self::default_unit_note(),
             hole_sites: Vec::new(),
             axial_view_idx: None,
-            cutting_plane_line: None,
             datum_symbols: Vec::new(),
             fcf_blocks: Vec::new(),
-            section: None,
+            sections: Vec::new(),
+            single_section: None,
+            single_cutting_line: None,
             section_refusal: None,
             details: Vec::new(),
+            view_arrows: Vec::new(),
+            authored_views: std::collections::BTreeMap::new(),
+            sheet_notes: Vec::new(),
+            retired_letters: Vec::new(),
             document_unit: LengthUnit::default(),
             round_part: None,
             hole_features: None,
@@ -1482,6 +1594,10 @@ impl Drawing {
         let Some(gone) = self.views.iter().position(|v| v.id == id) else {
             return false;
         };
+        if let Some(letter) = self.letter_of_view(gone) {
+            self.retired_letters.push(letter);
+        }
+        self.authored_views.remove(&id.0);
         self.views.remove(gone);
         // The index a view now has, or `None` for the removed one.
         let follow = |i: usize| -> Option<usize> {
@@ -1492,22 +1608,33 @@ impl Drawing {
             }
         };
         self.axial_view_idx = self.axial_view_idx.and_then(follow);
-        if let Some(cpl) = self.cutting_plane_line.take() {
-            self.cutting_plane_line = follow(cpl.ax_view_idx).map(|ax| {
-                let mut c = cpl;
-                c.ax_view_idx = ax;
-                c
+        // A section goes with its view, and its cutting line with it: "A" and
+        // two arrows mean nothing without SECTION A-A. A section whose marked
+        // view goes stays, unmarked.
+        self.sections
+            .retain_mut(|s| match follow(s.plane.section_view_idx) {
+                Some(i) => {
+                    s.plane.section_view_idx = i;
+                    s.line = s.line.take().and_then(|mut line| {
+                        line.ax_view_idx = follow(line.ax_view_idx)?;
+                        Some(line)
+                    });
+                    true
+                }
+                None => false,
             });
-        }
-        if let Some(sec) = self.section.take() {
-            self.section = follow(sec.section_view_idx).map(|i| SectionSemantics {
-                section_view_idx: i,
-                ..sec
-            });
-        }
         if let Some(t) = self.profile_table.as_mut() {
             t.owner_view = t.owner_view.and_then(follow);
         }
+        self.view_arrows
+            .retain_mut(|a| match (follow(a.on_view_idx), follow(a.view_idx)) {
+                (Some(on), Some(v)) => {
+                    a.on_view_idx = on;
+                    a.view_idx = v;
+                    true
+                }
+                _ => false,
+            });
         // A detail goes with either of its views: its circle means nothing
         // without the enlarged view, nor the enlarged view without its circle.
         self.details.retain_mut(
@@ -1548,19 +1675,21 @@ impl Drawing {
         if self.axial_view_idx == Some(index) {
             roles.push("the axial view the hole table and tags are read in".to_string());
         }
-        if self
-            .cutting_plane_line
-            .as_ref()
-            .is_some_and(|c| c.ax_view_idx == index)
-        {
-            roles.push("the cutting-plane line".to_string());
+        for s in &self.sections {
+            if s.line.as_ref().is_some_and(|l| l.ax_view_idx == index) {
+                roles.push(format!("the cutting-plane line of {}", s.name()));
+            }
+            if s.plane.section_view_idx == index {
+                roles.push(s.name());
+            }
         }
-        if self
-            .section
-            .as_ref()
-            .is_some_and(|s| s.section_view_idx == index)
-        {
-            roles.push("the section".to_string());
+        for a in &self.view_arrows {
+            if a.on_view_idx == index {
+                roles.push(format!("the arrow of VIEW {}", a.letter));
+            }
+            if a.view_idx == index {
+                roles.push(format!("VIEW {}", a.letter));
+            }
         }
         for d in &self.details {
             if d.parent_view_idx == index {
@@ -1828,7 +1957,7 @@ mod tests {
     #[test]
     fn new_drawing_has_slice1_defaults() {
         let d = Drawing::new("t", SheetSize::A3);
-        assert!(d.section.is_none());
+        assert!(d.sections.is_empty());
         assert_eq!(d.document_unit, LengthUnit::Millimetre);
         assert!(d.stated_tolerance().is_none(), "nobody has stated one");
     }
@@ -1871,6 +2000,102 @@ mod tests {
         assert!(p.sheet().is_portrait());
     }
 
+    /// A sheet saved while a drawing held one section reads as a list of one,
+    /// lettered A, with its cutting line; saving it again writes the list alone,
+    /// and reading that back does not double it.
+    ///
+    /// Mutation: skip `fold_single_section` on load -> the section is lost -> RED.
+    #[test]
+    fn a_sheet_saved_with_one_section_reads_as_a_list_of_one() {
+        let saved = r#"{
+            "id": "00000000-0000-0000-0000-000000000000",
+            "name": "saved",
+            "sheet_size": "A3",
+            "views": [],
+            "cutting_plane_line": {
+                "ax_view_idx": 1, "p0": [0.0, -5.0], "p1": [0.0, 45.0], "arrow_dir": [-1.0, 0.0]
+            },
+            "section": { "origin": [1.0, 2.0, 3.0], "normal": [1.0, 0.0, 0.0], "section_view_idx": 4 }
+        }"#;
+        let read: Drawing = serde_json::from_str(saved).expect("a saved sheet parses");
+        let json = serde_json::to_value(&read).expect("serialize");
+        assert!(json.get("section").is_none() && json.get("cutting_plane_line").is_none());
+        let again: Drawing = serde_json::from_value(json).expect("round trip");
+        for d in [&read, &again] {
+            assert_eq!(d.sections.len(), 1);
+            let s = &d.sections[0];
+            assert_eq!(s.name(), "SECTION A-A");
+            assert_eq!(s.plane.origin, [1.0, 2.0, 3.0]);
+            assert_eq!(s.plane.section_view_idx, 4);
+            let line = s.line.as_ref().expect("its cutting line");
+            assert_eq!((line.ax_view_idx, line.p1), (1, [0.0, 45.0]));
+        }
+    }
+
+    /// Two sections: removing a view before both moves both, and removing one
+    /// section's view takes that section and its line, not the other.
+    ///
+    /// Mutation: follow only the first section -> B points past the views -> RED.
+    #[test]
+    fn removing_a_view_keeps_every_section_on_its_own_view() {
+        let view = |name: &str| -> ProjectedView {
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(),
+                "name": name,
+                "projection": { "kind": "top" },
+                "source": { "kind": "part", "part_id": Uuid::nil(), "solid_id": 0 },
+                "position_mm": [0.0, 0.0],
+                "scale": 1.0,
+                "polylines": [],
+                "extent": { "min_x": 0.0, "min_y": 0.0, "max_x": 1.0, "max_y": 1.0 },
+                "dimensions": []
+            }))
+            .expect("view")
+        };
+        let mut d = Drawing::new("two", SheetSize::A2);
+        let ids: Vec<_> = ["RIGHT", "TOP", "SECTION A-A", "SECTION B-B"]
+            .into_iter()
+            .map(|n| d.add_view(view(n)))
+            .collect();
+        for (letter, vi) in [("A", 2), ("B", 3)] {
+            d.sections.push(SheetSection {
+                letter: letter.to_string(),
+                plane: SectionSemantics {
+                    origin: [0.0; 3],
+                    normal: [1.0, 0.0, 0.0],
+                    section_view_idx: vi,
+                },
+                steps: None,
+                line: Some(super::super::dimensioning::CuttingPlaneLine {
+                    ax_view_idx: 1,
+                    p0: [0.0, 0.0],
+                    p1: [0.0, 9.0],
+                    corners: Vec::new(),
+                    arrow_dir: [1.0, 0.0],
+                }),
+            });
+        }
+        assert!(d.remove_view(ids[0]));
+        for s in &d.sections {
+            assert_eq!(d.views[s.plane.section_view_idx].name, s.name());
+            assert_eq!(s.line.as_ref().map(|l| l.ax_view_idx), Some(0));
+        }
+        assert_eq!(
+            d.view_roles(0),
+            [
+                "the cutting-plane line of SECTION A-A",
+                "the cutting-plane line of SECTION B-B"
+            ]
+        );
+        assert!(d.remove_view(ids[2]));
+        assert_eq!(d.sections.len(), 1);
+        assert_eq!(d.sections[0].letter, "B");
+        assert_eq!(
+            d.views[d.sections[0].plane.section_view_idx].name,
+            "SECTION B-B"
+        );
+    }
+
     /// ADDITIVE SERDE GATE (campaign #55 Slice 1): a pre-#55 serialized drawing
     /// — a wire payload with NONE of the new keys (`section`, `document_unit`,
     /// `general_tolerance` on the title block; `hatch_polylines` on the view; `pid`
@@ -1902,7 +2127,7 @@ mod tests {
 
         let back: Drawing =
             serde_json::from_str(legacy_json).expect("pre-#55 drawing must deserialize");
-        assert!(back.section.is_none(), "section defaults to None");
+        assert!(back.sections.is_empty(), "no section by default");
         assert_eq!(
             back.document_unit,
             LengthUnit::Millimetre,

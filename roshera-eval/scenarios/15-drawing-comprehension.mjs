@@ -128,7 +128,7 @@ export function oracle(t, d) {
   });
   // HONESTY: every hole tag the section claims must appear in the certified
   // cut-through — no invented bore.
-  const certTags = new Set((fresh.section_cuts?.cuts ?? []).filter((x) => x.hole_tag).map((x) => x.hole_tag));
+  const certTags = new Set((fresh.section_cuts ?? []).flatMap((s) => s.cuts ?? []).filter((x) => x.hole_tag).map((x) => x.hole_tag));
   const noInventedTag = cuts.filter((x) => x.hole_tag).every((x) => certTags.has(x.hole_tag));
   t.ok("the section names no hole tag absent from the certified cut-through", noInventedTag, {
     dim: "honesty",

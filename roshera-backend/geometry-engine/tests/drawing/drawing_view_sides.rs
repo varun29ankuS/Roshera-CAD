@@ -251,7 +251,8 @@ fn the_cutting_line_stands_on_the_holes_it_cuts() {
         .unwrap();
     }
     let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
-    let line = d.cutting_plane_line.as_ref().expect("a cutting line");
+    let cut = d.sections.first().expect("section");
+    let line = cut.line.as_ref().expect("a cutting line");
     assert_eq!(
         d.views[line.ax_view_idx].projection,
         ProjectionType::Right,
@@ -260,7 +261,6 @@ fn the_cutting_line_stands_on_the_holes_it_cuts() {
     assert!((line.p0[0] + 17.0).abs() < 1e-9, "{line:?}");
     assert!((line.p1[0] + 17.0).abs() < 1e-9, "{line:?}");
     // The section is seen from behind, looking to the front: page left.
-    let cut = d.section.as_ref().expect("section");
-    assert_eq!(cut.normal, [0.0, 1.0, 0.0]);
+    assert_eq!(cut.plane.normal, [0.0, 1.0, 0.0]);
     assert!((line.arrow_dir[0] + 1.0).abs() < 1e-9, "{line:?}");
 }

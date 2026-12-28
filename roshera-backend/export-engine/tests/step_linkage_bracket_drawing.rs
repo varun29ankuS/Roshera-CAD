@@ -68,7 +68,7 @@ fn the_linkage_bracket_demo_sheet_draws() {
                     "solid {sid}: {} views, {visible} visible and {hidden} hidden polylines, \
                      section {}",
                     d.views.len(),
-                    d.section.is_some()
+                    !d.sections.is_empty()
                 );
                 let length = |lines: &[geometry_engine::drawing::Polyline2d]| -> f64 {
                     lines

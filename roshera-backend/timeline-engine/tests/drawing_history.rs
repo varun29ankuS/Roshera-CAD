@@ -898,6 +898,28 @@ fn dimension_update(seq: u64, did: Uuid, key: &str, edit: serde_json::Value) -> 
     )
 }
 
+/// Notes written on a sheet stay on it when the part changes under it.
+///
+/// Mutation: leave `sheet_notes` out of `apply_layout_edit` -> RED.
+#[test]
+fn written_notes_survive_a_rebuild() {
+    let did = Uuid::new_v4();
+    let mut events = plate();
+    events.push(from_part(3, 3, did));
+    let first = rebuild_drawings(&events, &FrameCache::new(64));
+    let sheet = first.drawings.get(&did).expect("derived");
+    let wanted = ["NO PAINT.".to_string(), "DEBURR ALL HOLES.".to_string()];
+    let plan = geometry_engine::drawing::sheet_notes::plan_notes(sheet, &wanted, "Claude")
+        .expect("two notes");
+    events.push(layout_update(4, did, &plan.edit));
+    events.push(mould(1, "radius", 4.0, 5));
+    let built = rebuild_drawings(&events, &FrameCache::new(64));
+    assert!(built.issues.is_empty(), "{:?}", built.issues);
+    let d = built.drawings.get(&did).expect("rebuilt");
+    assert_eq!(d.sheet_notes, plan.drawing.sheet_notes);
+    assert_eq!(d.sheet_notes.len(), 2);
+}
+
 /// What is authored on a dimension -- a tolerance, text, a move, a signed
 /// suppression -- is history: a rebuild (restart, undo, a dimension edit that
 /// re-derives the sheet) re-applies it to THE SAME dimension, found by its
@@ -1240,4 +1262,143 @@ fn a_recorded_lane_move_lands_in_its_lane_in_either_lettering() {
         );
         assert_eq!((out, along), place(&plan.drawing, &id), "{size}: as moved");
     }
+}
+
+/// One layout edit recorded as the live routes record it.
+fn layout_update(
+    seq: u64,
+    did: Uuid,
+    edit: &geometry_engine::drawing::hands::LayoutEdit,
+) -> TimelineEvent {
+    generic(
+        "drawing.layout.update",
+        seq,
+        json!({
+            "params": { "verb": "test", "edit": edit },
+            "inputs": [format!("drawing:{did}")],
+            "outputs": [format!("drawing:{did}")]
+        }),
+    )
+}
+
+/// A section the agent chose, moved, and given a dimension of its own comes
+/// back whole after a restart; one undo takes the last step back and leaves
+/// the rest; and when the hole it goes through grows, so does its cut.
+///
+/// Mutation: draw chosen views after the whole history instead of at their own
+/// place -> the move finds no view to move -> RED.
+#[test]
+fn a_chosen_section_with_its_move_and_dimension_survives_a_rebuild() {
+    use geometry_engine::drawing::added_dimension::{
+        plan_add, Along, DimensionRequest, FeaturePick,
+    };
+    use geometry_engine::drawing::authored_view::{plan_view, Cut, PageDirection, ViewSpec};
+    use geometry_engine::drawing::types::{Drawing, ProjectedView, ViewEdit};
+    use geometry_engine::readable::adjacency::{attributed_adjacency_graph, FaceGeometry};
+
+    let did = Uuid::new_v4();
+    let frames = FrameCache::new(64);
+    let part = plate();
+    let mut events = part.clone();
+    events.push(from_part(3, 3, did));
+    let rebuilt = |events: &[TimelineEvent]| -> Drawing {
+        // A fresh cache: a restart, not a reuse.
+        let mut built = rebuild_drawings(events, &FrameCache::new(64));
+        assert!(built.issues.is_empty(), "{:?}", built.issues);
+        built.drawings.remove(&did).expect("the sheet")
+    };
+    let (model, _, _) = frames.replay(&part);
+    let sheet = rebuilt(&events);
+    let geometry_engine::drawing::types::ViewSource::Part { solid_id, .. } = sheet.views[0].source;
+    let graph = attributed_adjacency_graph(&model, solid_id);
+    let face = |is: &dyn Fn(&FaceGeometry) -> bool| {
+        graph
+            .nodes
+            .iter()
+            .find(|n| is(&n.geometry))
+            .expect("face")
+            .face
+    };
+    let bore = face(&|g| matches!(g, FaceGeometry::Cylinder { .. }));
+    let side = face(&|g| matches!(g, FaceGeometry::Plane { normal, .. } if normal[0] > 1.0 - 1e-9));
+
+    // Step 1: the section.
+    let request = ViewSpec::Section {
+        on: "TOP".to_string(),
+        cuts: vec![Cut {
+            through: vec![bore],
+            along: Some(PageDirection::Horizontal),
+            offset_mm: None,
+        }],
+        flip: false,
+        half: false,
+    };
+    let chosen = plan_view(&model, &sheet, &request, None, None, None).expect("a section");
+    let id = chosen.edit.authored_views[0].id;
+    events.push(layout_update(4, did, &chosen.edit));
+
+    // Step 2: moved.
+    let mut live = chosen.drawing.clone();
+    let here = |d: &Drawing| -> ProjectedView {
+        d.views
+            .iter()
+            .find(|v| v.id.0 == id)
+            .expect("the section")
+            .clone()
+    };
+    let was = here(&live);
+    let to = [was.position_mm[0] + 1.0, was.position_mm[1]];
+    let edit = ViewEdit {
+        position_mm: Some(to),
+        ..ViewEdit::default()
+    };
+    let moves = live.edit_view(was.id, &edit).expect("there is room");
+    events.push(view_update(
+        5,
+        did,
+        id,
+        json!({ "position_mm": to, "moves": moves }),
+    ));
+
+    // Step 3: a dimension on it, from the hole to the side: 10.
+    let plan = plan_add(
+        &model,
+        &live,
+        &was.name,
+        &DimensionRequest::Linear {
+            from: FeaturePick::Axis { face: bore },
+            to: FeaturePick::Plane { face: side },
+            along: Along::X,
+        },
+        "agent",
+    )
+    .expect("measured");
+    events.push(layout_update(6, did, &plan.edit));
+
+    let after = rebuilt(&events);
+    let (now, then) = (here(&after), here(&plan.drawing));
+    assert_eq!(now.position_mm, to);
+    assert_eq!(bag(&now.polylines), bag(&then.polylines));
+    assert_eq!(now.dimensions.len(), 1);
+    assert!((now.dimensions[0].value - 10.0).abs() < 1e-9);
+    assert_eq!(after.sections.len(), plan.drawing.sections.len());
+
+    // One undo: the dimension goes, the moved section stays.
+    let undone = here(&rebuilt(&events[..events.len() - 1]));
+    assert!(undone.dimensions.is_empty());
+    assert_eq!(undone.position_mm, to);
+
+    // The hole grows from R3 to R4: its walls in the section stand 8 apart.
+    events.push(mould(1, "radius", 4.0, 7));
+    let grown = here(&rebuilt(&events));
+    let walls: Vec<f64> = grown
+        .polylines
+        .iter()
+        .filter(|p| p.points.iter().all(|q| (q[0].abs() - 4.0).abs() < 1e-6))
+        .map(|p| p.points[0][0])
+        .collect();
+    assert!(
+        walls.iter().any(|x| *x < 0.0) && walls.iter().any(|x| *x > 0.0),
+        "{walls:?}"
+    );
 }

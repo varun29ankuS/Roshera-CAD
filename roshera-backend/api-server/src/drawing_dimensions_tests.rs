@@ -846,6 +846,233 @@ async fn an_added_dimension_survives_a_rebuild_from_history() {
     assert!((again["value"].as_f64().unwrap() - value).abs() < 1e-9);
 }
 
+/// A section the agent asks for through the bore is drawn, lettered and marked,
+/// recorded as one layout edit carrying the policy's decision, and comes back
+/// after an undo and a redo with the id it had. One that names nothing to cut
+/// through is refused and records nothing.
+///
+/// Mutation: drop `authored_views` from the recorded edit -> the redone sheet
+/// has no section -> RED.
+#[tokio::test]
+async fn an_agent_draws_a_section_through_the_route() {
+    let state = make_test_state().await;
+    let (id, solid) = bored_box(&state, 60.0).await;
+    let b = bore(&state, solid).await;
+    let (x_lo, _) = planes(&state, solid, 0).await;
+    let choose = |view: Value| {
+        request(
+            Method::POST,
+            &format!("/api/drawings/{id}/views/chosen"),
+            AGENT,
+            Some(json!({ "view": view, "scale": 0.5 })),
+        )
+    };
+    let cut =
+        |face: u32| json!({ "shows": "section", "on": "TOP", "cuts": [{ "through": [face] }] });
+
+    let before = layout_events(&state).await.len();
+    let (s, refused) = call(&state, choose(cut(x_lo))).await;
+    assert!(!s.is_success(), "{refused}");
+    assert!(refused.to_string().contains("offset_mm"), "{refused}");
+    assert_eq!(layout_events(&state).await.len(), before);
+
+    let (s, body) = call(&state, choose(cut(b))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_delta("choose view", &body);
+    assert_stamped(&state, "add_view").await;
+    let view = body["views"][0].clone();
+    let on = |sheet: &Value| -> bool {
+        sheet["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == view["view_id"] && v["name"] == view["name"])
+    };
+    let drawn = sheet(&state, &id).await;
+    assert!(on(&drawn), "{view}");
+    let letter = view["name"].as_str().unwrap().rsplit('-').next().unwrap();
+    assert!(drawn["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["letter"] == letter && x["line"].is_object()));
+
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    for (verb, there) in [("undo", false), ("redo", true)] {
+        let (s, done) = call(
+            &state,
+            request(
+                Method::POST,
+                &format!("/api/timeline/{verb}"),
+                PERSON,
+                Some(json!({ "session_id": session.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{done}");
+        assert_eq!(on(&sheet(&state, &id).await), there, "after {verb}");
+    }
+}
+
+/// Notes the agent writes are on the sheet in their order, answered back with
+/// their writer, kept when the sheet goes on other paper, and taken back and
+/// brought again by an undo and a redo. One that states a tolerance the title
+/// block does not is refused and records nothing.
+///
+/// Mutation: leave `sheet_notes` out of `apply_layout_edit` -> RED.
+#[tokio::test]
+async fn an_agent_writes_the_sheets_notes_through_the_route() {
+    let state = make_test_state().await;
+    let (id, _) = bored_box(&state, 60.0).await;
+    let write = |notes: Value| {
+        request(
+            Method::POST,
+            &format!("/api/drawings/{id}/notes"),
+            AGENT,
+            Some(json!({ "notes": notes })),
+        )
+    };
+    let before = layout_events(&state).await.len();
+    let (s, refused) = call(&state, write(json!(["GENERAL TOLERANCES ISO 2768-fH"]))).await;
+    assert!(!s.is_success(), "{refused}");
+    assert!(
+        refused.to_string().contains("tolerance_in_note"),
+        "{refused}"
+    );
+    assert_eq!(layout_events(&state).await.len(), before);
+
+    let wanted = json!(["BREAK SHARP EDGES 0.2 MAX.", "NO PAINT."]);
+    let (s, body) = call(&state, write(wanted.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_delta("notes", &body);
+    assert_stamped(&state, "set_notes").await;
+    assert_eq!(body["notes"][0]["by"], "Claude", "{body}");
+    let on = |sheet: &Value| -> Value {
+        sheet["sheet_notes"]
+            .as_array()
+            .map(|a| a.iter().map(|n| n["text"].clone()).collect())
+            .unwrap_or_else(|| json!([]))
+    };
+    assert_eq!(on(&sheet(&state, &id).await), wanted);
+
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    for (verb, there) in [("undo", json!([])), ("redo", wanted.clone())] {
+        let (s, done) = call(
+            &state,
+            request(
+                Method::POST,
+                &format!("/api/timeline/{verb}"),
+                PERSON,
+                Some(json!({ "session_id": session.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{done}");
+        assert_eq!(on(&sheet(&state, &id).await), there, "after {verb}");
+    }
+    let (s, paper) = call(
+        &state,
+        request(
+            Method::PATCH,
+            &format!("/api/drawings/{id}/sheet"),
+            AGENT,
+            Some(json!({ "sheet_size": "A2" })),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{paper}");
+    assert_eq!(on(&sheet(&state, &id).await), wanted, "on other paper");
+}
+
+/// Several edits in one call: a preview answers the sheet they come to as a
+/// picture and changes nothing; made, they are one event, each judged under
+/// its own action, and one undo takes them all back and one redo brings them
+/// all. A batch with an edit that is refused changes nothing.
+///
+/// Mutations: commit in spite of `preview` -> RED; read only `edit` in
+/// `drawing_history::layout_edits` -> the redone sheet is bare -> RED.
+#[tokio::test]
+async fn a_batch_of_edits_is_shown_made_and_undone_as_one() {
+    let state = make_test_state().await;
+    let (id, solid) = bored_box(&state, 60.0).await;
+    let b = bore(&state, solid).await;
+    let (_, x_hi) = planes(&state, solid, 0).await;
+    let section = json!({
+        "method": "POST",
+        "path": "views/chosen",
+        "body": { "view": { "shows": "section", "on": "TOP", "cuts": [{ "through": [b] }] }, "scale": 0.5 },
+    });
+    let notes = json!({ "method": "POST", "path": "notes", "body": { "notes": ["NO PAINT."] } });
+    let length = json!({
+        "method": "POST",
+        "path": "added-dimensions",
+        "body": { "view": "TOP", "dimension": to_axis(x_hi, b, "x") },
+    });
+    let send = |edits: Vec<&Value>, preview: bool| {
+        request(
+            Method::POST,
+            &format!("/api/drawings/{id}/edits"),
+            AGENT,
+            Some(json!({ "edits": edits, "preview": preview })),
+        )
+    };
+    let reading = |sheet: &Value| {
+        (
+            sheet["views"].as_array().map_or(0, Vec::len),
+            sheet["sheet_notes"].as_array().map_or(0, Vec::len),
+            sheet["added_dimensions"].as_object().map_or(0, |m| m.len()),
+        )
+    };
+    let plain = reading(&sheet(&state, &id).await);
+    let before = layout_events(&state).await.len();
+
+    // One bad edit: none of it.
+    let bad = json!({ "method": "POST", "path": "notes", "body": { "notes": ["ISO 2768-mK"] } });
+    let (s, refused) = call(&state, send(vec![&section, &bad], false)).await;
+    assert!(!s.is_success(), "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("edit 2"),
+        "{refused}"
+    );
+    // One no batch makes.
+    let rename = json!({ "method": "PATCH", "path": "rename", "body": { "name": "X" } });
+    let (s, refused) = call(&state, send(vec![&rename], false)).await;
+    assert!(!s.is_success(), "{refused}");
+
+    let (s, seen) = call(&state, send(vec![&section, &notes, &length], true)).await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    assert_eq!(seen["preview"], true);
+    assert!(seen["png_base64"].as_str().is_some_and(|p| p.len() > 1000));
+    assert_delta("preview", &seen);
+    assert_eq!(reading(&sheet(&state, &id).await), plain);
+    assert_eq!(layout_events(&state).await.len(), before);
+
+    let (s, made) = call(&state, send(vec![&section, &notes, &length], false)).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    assert_delta("batch", &made);
+    let all = (plain.0 + 1, plain.1 + 1, plain.2 + 1);
+    assert_eq!(reading(&sheet(&state, &id).await), all);
+    let events = layout_events(&state).await;
+    assert_eq!(events.len(), before + 1, "one event");
+    assert!(events.last().unwrap()["facets"][crate::policy::POLICY_FACET].is_object());
+
+    let session = crate::handlers::timeline::live_session_id(&timeline_engine::BranchId::main());
+    for (verb, there) in [("undo", plain), ("redo", all)] {
+        let (s, done) = call(
+            &state,
+            request(
+                Method::POST,
+                &format!("/api/timeline/{verb}"),
+                PERSON,
+                Some(json!({ "session_id": session.to_string() })),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{done}");
+        assert_eq!(reading(&sheet(&state, &id).await), there, "after {verb}");
+    }
+}
+
 /// A box 60 x 40 x 30 with two Ø6 bores through it along Z, at x = -15 and
 /// x = +15, and its automatic sheet: (drawing id, solid).
 async fn twice_bored_box(state: &AppState) -> (String, u32) {
@@ -1537,7 +1764,7 @@ fn handlers(call: &str) -> Vec<(String, String)> {
 }
 
 /// Does `func`'s body in `src` call the policy -- directly, or through a
-/// function of the same file it calls (one level: `apply`,
+/// function of the same file it calls (one level: `commit`,
 /// `create_part_drawing_inner`)? The value-change path decides through
 /// `approvals::decide_value_change`, which is checked to call the engine.
 fn calls_policy(src: &str, func: &str) -> bool {

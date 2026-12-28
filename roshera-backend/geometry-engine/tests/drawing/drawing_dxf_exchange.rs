@@ -336,3 +336,97 @@ fn linear_dimensions_are_dimension_entities() {
         "two arrowheads per linear dimension"
     );
 }
+
+/// A round plate with six holes on a pitch circle: every centre line, centre
+/// mark and pitch circle of the sheet is in the file, chained, where the sheet
+/// has it. The file carried none until 2026-12-28, so a programmer opening it
+/// had no hole axes to pick.
+///
+/// Mutation: leave the centre lines out, forget the view's scale or place, or
+/// write the pitch circle as a line -> RED.
+#[test]
+fn centre_lines_and_pitch_circles_reach_the_file() {
+    use geometry_engine::drawing::dimensioning::standard_drawing_on_sheet;
+    use geometry_engine::drawing::types::{ProjectionAngle, SheetSize};
+    use geometry_engine::math::{Point3, Vector3};
+    use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
+
+    let mut m = BRepModel::new();
+    let disc =
+        |x: f64, y: f64, z: f64, r: f64, h: f64, m: &mut BRepModel| match TopologyBuilder::new(m)
+            .create_cylinder_3d(Point3::new(x, y, z), Vector3::Z, r, h)
+        {
+            Ok(GeometryId::Solid(s)) => s,
+            other => panic!("disc: {other:?}"),
+        };
+    let mut s = disc(0.0, 0.0, 0.0, 50.0, 12.0, &mut m);
+    for i in 0..6 {
+        let a = f64::from(i) * std::f64::consts::FRAC_PI_3;
+        let tool = disc(35.0 * a.cos(), 35.0 * a.sin(), -5.0, 4.0, 30.0, &mut m);
+        s = boolean_operation(
+            &mut m,
+            s,
+            tool,
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+        )
+        .unwrap();
+    }
+    // At 2:1, so a line written without the scale is somewhere else.
+    let drawing = standard_drawing_on_sheet(
+        &m,
+        s,
+        uuid::Uuid::nil(),
+        ProjectionAngle::default(),
+        SheetSize::A1.landscape(),
+        2.0,
+    )
+    .unwrap();
+
+    let (mut lines, mut circles) = (Vec::new(), Vec::new());
+    for v in &drawing.views {
+        let x = |x: f64| v.position_mm[0] + v.scale * x;
+        let y = |y: f64| v.position_mm[1] + v.scale * y;
+        for c in &v.centerlines {
+            for g in &c.segments {
+                if c.kind == "pitch_circle" {
+                    circles.push(vec![x(g[0]), y(g[1]), v.scale * g[2]]);
+                } else {
+                    lines.push(vec![x(g[0]), y(g[1]), x(g[2]), y(g[3])]);
+                }
+            }
+        }
+    }
+    assert!(!circles.is_empty(), "fixture: the sheet has a pitch circle");
+    assert!(lines.len() > 6, "fixture: and centre lines");
+
+    let dxf = String::from_utf8(render_drawing_dxf(&drawing).unwrap()).unwrap();
+    let p = pairs(&dxf);
+    let chained = |kind: &str, codes: &[&str]| -> Vec<Vec<f64>> {
+        entities(&p, kind)
+            .into_iter()
+            .filter(|e| group(e, "6") == Some("CENTER"))
+            .map(|e| {
+                let number = |c: &&str| group(e, c).and_then(|v| v.parse().ok());
+                codes.iter().filter_map(number).collect()
+            })
+            .collect()
+    };
+    let same = |sheet: &[Vec<f64>], file: &[Vec<f64>]| {
+        sheet.len() == file.len()
+            && sheet.iter().all(|a| {
+                file.iter().any(|b| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-6)
+                })
+            })
+    };
+    let in_file = chained("LINE", &["10", "20", "11", "21"]);
+    assert!(same(&lines, &in_file), "{lines:?}\n{in_file:?}");
+    let in_file = chained("CIRCLE", &["10", "20", "40"]);
+    assert!(same(&circles, &in_file), "{circles:?}\n{in_file:?}");
+    let named = entities(&p, "LTYPE");
+    assert!(
+        named.iter().any(|e| group(e, "2") == Some("CENTER")),
+        "the file defines the line type it uses"
+    );
+}

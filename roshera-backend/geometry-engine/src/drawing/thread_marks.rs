@@ -42,6 +42,9 @@ pub struct ThreadMark {
     /// The disc `[x, y, r]` a detail view shows; the mark ends at its edge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<[f64; 3]>,
+    /// The strip of a stepped or half section it belongs to; it ends there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<super::section_steps::Band>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -84,6 +87,29 @@ pub enum ThreadShape {
 impl ThreadShape {
     /// What of it lies in the disc `[x, y, r]`.
     fn inside(self, disc: [f64; 3]) -> Vec<ThreadShape> {
+        self.kept(
+            |centre, radius| (centre[0] - disc[0]).hypot(centre[1] - disc[1]) + radius <= disc[2],
+            |points| super::detail_view::clip_polyline(points, [disc[0], disc[1]], disc[2]),
+        )
+    }
+
+    /// What of it lies in a strip of a section.
+    fn in_band(self, band: &super::section_steps::Band) -> Vec<ThreadShape> {
+        let [x, y] = band.along;
+        self.kept(
+            |c, r| {
+                band.holds([c[0] - r * x, c[1] - r * y]) && band.holds([c[0] + r * x, c[1] + r * y])
+            },
+            |points| band.clip(points),
+        )
+    }
+
+    /// The shape as it is when its whole ring is kept, else its clipped path.
+    fn kept(
+        self,
+        whole: impl Fn([f64; 2], f64) -> bool,
+        clip: impl Fn(&[[f64; 2]]) -> Vec<Vec<[f64; 2]>>,
+    ) -> Vec<ThreadShape> {
         let points = match self {
             Self::Path(points) => points,
             Self::Arc {
@@ -92,8 +118,7 @@ impl ThreadShape {
                 from_deg,
                 sweep_deg,
             } => {
-                let away = (centre[0] - disc[0]).hypot(centre[1] - disc[1]);
-                if away + radius <= disc[2] {
+                if whole(centre, radius) {
                     return vec![self];
                 }
                 let steps = (sweep_deg / ARC_STEP_DEG).ceil().max(1.0) as usize;
@@ -105,7 +130,7 @@ impl ThreadShape {
                     .collect()
             }
         };
-        super::detail_view::clip_polyline(&points, [disc[0], disc[1]], disc[2])
+        clip(&points)
             .into_iter()
             .filter(|piece| piece.len() > 1)
             .map(Self::Path)
@@ -128,17 +153,20 @@ impl ProjectedView {
 impl ThreadMark {
     /// The lines to ink in a view of this scale.
     pub fn lines(&self, scale: f64) -> Vec<ThreadLine> {
-        let whole = self.whole_lines(scale);
-        let Some(disc) = self.within else {
-            return whole;
-        };
-        whole
+        self.whole_lines(scale)
             .into_iter()
             .flat_map(|l| {
                 let (wide, dashed) = (l.wide, l.dashed);
-                l.shape
-                    .inside(disc)
+                let in_disc = match self.within {
+                    Some(disc) => l.shape.inside(disc),
+                    None => vec![l.shape],
+                };
+                in_disc
                     .into_iter()
+                    .flat_map(|shape| match &self.band {
+                        Some(band) => shape.in_band(band),
+                        None => vec![shape],
+                    })
                     .map(move |shape| ThreadLine {
                         shape,
                         wide,
@@ -334,6 +362,7 @@ fn mark(
             hidden,
             faces: hole.drill_faces.clone(),
             within: None,
+            band: None,
         })
     };
 

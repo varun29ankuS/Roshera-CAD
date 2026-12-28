@@ -32,7 +32,7 @@ const UNBOUNDED_REACH: f64 = 1.0e3;
 
 /// Which analytic surface two coincident surfaces both are.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum CoincidentSurface {
+pub(crate) enum CoincidentSurface {
     Cylinder,
     Cone,
     Sphere,
@@ -53,7 +53,7 @@ impl CoincidentSurface {
 /// `Some(kind)` when `a` and `b` are the same curved analytic surface (as
 /// point sets) within `tolerance.distance()`; `None` otherwise, including for
 /// planes (see the module docs) and for any non-analytic surface.
-pub(super) fn coincident_surfaces(
+pub(crate) fn coincident_surfaces(
     a: &dyn Surface,
     b: &dyn Surface,
     tolerance: &Tolerance,

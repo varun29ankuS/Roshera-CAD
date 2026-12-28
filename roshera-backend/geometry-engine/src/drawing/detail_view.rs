@@ -170,7 +170,7 @@ const DETAIL_MAX_PAPER_MM: f64 = 150.0;
 
 /// The smallest circle about a cluster of features, mm on the part: room
 /// round them to read the geometry they sit in.
-const DETAIL_MIN_RADIUS_MM: f64 = 4.0;
+pub(super) const DETAIL_MIN_RADIUS_MM: f64 = 4.0;
 
 /// A location from the datum this module can restate as a chain: a
 /// `"position"` with provenance and a datum, not already a chain.
@@ -194,7 +194,7 @@ fn length_label(unit: crate::units::LengthUnit, v: f64) -> String {
 /// or cut to their arcs, no dimensions yet. Its extent is the disc's box.
 /// Its polylines carry no per-edge provenance (a piece of an edge is not the
 /// edge): a readback of the detail refuses rather than guesses.
-fn clipped_view(
+pub(super) fn clipped_view(
     parent: &super::types::ProjectedView,
     c: [f64; 2],
     r: f64,
@@ -284,7 +284,7 @@ fn clipped_view(
 fn free_slot(drawing: &super::types::Drawing, c: [f64; 2], r: f64, k: f64) -> Option<[f64; 2]> {
     let w = drawing.sheet().width();
     let h = drawing.sheet().height();
-    let (ml, mr, mt, mb) = super::svg::frame_margins(&drawing.sheet_size);
+    let (ml, mr, mt, mb) = super::svg::frame_margins();
     let pad = drawing.lettering().dimension_margin();
     let layout = super::layout::compute_layout(drawing);
     let obstacles: Vec<super::layout::Rect2> = layout
@@ -679,18 +679,10 @@ fn attach_length_detail(
         radius,
     });
 }
-/// The next unused view letter: SECTION A-A takes "A"; I, O and Q are not
-/// used (they read as 1 and 0).
+/// The letter an automatic detail takes; "Z" again on a sheet that has used
+/// them all.
 fn next_letter(drawing: &super::types::Drawing) -> String {
-    let taken = |c: char| {
-        (c == 'A' && drawing.section.is_some())
-            || drawing.details.iter().any(|d| d.letter.starts_with(c))
-    };
-    ('A'..='Z')
-        .filter(|&c| !matches!(c, 'I' | 'O' | 'Q'))
-        .find(|&c| !taken(c))
-        .map(String::from)
-        .unwrap_or_else(|| "Z".to_string())
+    super::authored_view::next_letter(drawing).unwrap_or_else(|| "Z".to_string())
 }
 
 #[cfg(test)]

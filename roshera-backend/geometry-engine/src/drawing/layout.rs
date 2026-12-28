@@ -676,12 +676,19 @@ pub(crate) fn view_ink(drawing: &Drawing, layout: &SheetLayout) -> ViewInk {
         for c in v.circles.iter().chain(hidden_circles.iter()) {
             ink.outlines.push((at([c.cx, c.cy]), c.r * v.scale, vi));
         }
-        if let Some(cpl) = drawing
-            .cutting_plane_line
-            .as_ref()
+        for cpl in drawing
+            .sections
+            .iter()
+            .filter_map(|s| s.line.as_ref())
             .filter(|c| c.ax_view_idx == vi)
         {
-            ink.segments.push((vi, [at(cpl.p0), at(cpl.p1)]));
+            for w in cpl.path().windows(2) {
+                ink.segments.push((vi, [at(w[0]), at(w[1])]));
+            }
+        }
+        for a in drawing.view_arrows.iter().filter(|a| a.on_view_idx == vi) {
+            let h = drawing.sheet().height();
+            ink.segments.push((vi, view_arrow_on_sheet(v, h, a)));
         }
     }
     ink
@@ -755,6 +762,59 @@ const VIEW_PLACEMENT_CLEARANCE_MM: f64 = 14.0;
 /// Step (mm) of the candidate grid a free view position is searched on.
 const VIEW_PLACEMENT_STEP_MM: f64 = 2.5;
 
+/// Clearance (mm) between a placed view and a line of the sheet's dimensions:
+/// its title is printed in this strip.
+const VIEW_LINE_CLEARANCE_MM: f64 = 7.0;
+
+/// Paper a new view may not take: all that is laid out on the sheet, with the
+/// lines of its dimensions, tags and cutting planes. Only the numbers counted
+/// once, and a detail was put on the line of a height: the height then had no
+/// place left and was gone from the sheet (part 080).
+struct TakenPaper {
+    boxes: Vec<Rect2>,
+    lines: Vec<[[f64; 2]; 2]>,
+}
+
+impl TakenPaper {
+    fn of(drawing: &Drawing) -> Self {
+        let sheet_h = drawing.sheet().height();
+        let layout = compute_layout(drawing);
+        let leaders = layout.hole_tags.iter().filter_map(|t| t.leader);
+        let frames = layout.gdt_leaders.iter().map(|l| [l.from, l.to]);
+        let lines = layout
+            .dimensions
+            .iter()
+            .flat_map(placed_line_segments)
+            .chain(leaders)
+            .chain(frames)
+            .collect();
+        let boxes = layout
+            .items
+            .into_iter()
+            .filter(|i| i.kind != SheetItemKind::ZoneRef)
+            .map(|i| i.bbox)
+            .chain(cutting_line_ends(drawing, None, sheet_h))
+            .collect();
+        Self { boxes, lines }
+    }
+
+    /// Whether a view whose geometry fills `r` fits there.
+    fn leaves(&self, r: &Rect2) -> bool {
+        let grown = |by: f64| Rect2 {
+            x0: r.x0 - by,
+            y0: r.y0 - by,
+            x1: r.x1 + by,
+            y1: r.y1 + by,
+        };
+        let (padded, strip) = (
+            grown(VIEW_PLACEMENT_CLEARANCE_MM),
+            grown(VIEW_LINE_CLEARANCE_MM),
+        );
+        !self.boxes.iter().any(|o| padded.intersects(o, 0.0))
+            && !self.lines.iter().any(|l| segment_crosses_rect(l, &strip))
+    }
+}
+
 /// Where `view` can go on `drawing`'s sheet: the `position_mm` that puts its
 /// geometry inside the frame, clear (by [`VIEW_PLACEMENT_CLEARANCE_MM`]) of
 /// every view, label, dimension, table, note and the title block already
@@ -788,13 +848,7 @@ fn free_view_position_near(
     probe.position_mm = [0.0, 0.0];
     let base = view_geometry_rect(&probe, sheet_h)?;
     let frame = super::svg::frame_rect(&drawing.sheet());
-    let pad = VIEW_PLACEMENT_CLEARANCE_MM;
-    let obstacles: Vec<Rect2> = compute_layout(drawing)
-        .items
-        .into_iter()
-        .filter(|i| i.kind != SheetItemKind::ZoneRef)
-        .map(|i| i.bbox)
-        .collect();
+    let taken = TakenPaper::of(drawing);
 
     let (w, h) = (base.width(), base.height());
     let mut best: Option<([f64; 2], f64)> = None;
@@ -808,13 +862,7 @@ fn free_view_position_near(
                 x1: x0 + w,
                 y1: y0 + h,
             };
-            let padded = Rect2 {
-                x0: cand.x0 - pad,
-                y0: cand.y0 - pad,
-                x1: cand.x1 + pad,
-                y1: cand.y1 + pad,
-            };
-            if obstacles.iter().all(|o| !padded.intersects(o, 0.0)) {
+            if taken.leaves(&cand) {
                 let c = [0.5 * (cand.x0 + cand.x1), 0.5 * (cand.y0 + cand.y1)];
                 let d = (c[0] - target[0]).hypot(c[1] - target[1]);
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -914,18 +962,7 @@ fn spot_is_clear(drawing: &Drawing, r: &Rect2) -> bool {
     {
         return false;
     }
-    let pad = VIEW_PLACEMENT_CLEARANCE_MM;
-    let padded = Rect2 {
-        x0: r.x0 - pad,
-        y0: r.y0 - pad,
-        x1: r.x1 + pad,
-        y1: r.y1 + pad,
-    };
-    compute_layout(drawing)
-        .items
-        .iter()
-        .filter(|i| i.kind != SheetItemKind::ZoneRef)
-        .all(|i| !padded.intersects(&i.bbox, 0.0))
+    TakenPaper::of(drawing).leaves(r)
 }
 
 /// Which side of its parent view a projected view belongs on.
@@ -985,12 +1022,7 @@ pub fn aligned_view_position(
     let anchor = view_geometry_rect(drawing.views.get(parent)?, sheet_h)?;
     let frame = super::svg::frame_rect(&drawing.sheet());
     let pad = VIEW_PLACEMENT_CLEARANCE_MM;
-    let obstacles: Vec<Rect2> = compute_layout(drawing)
-        .items
-        .into_iter()
-        .filter(|i| i.kind != SheetItemKind::ZoneRef)
-        .map(|i| i.bbox)
-        .collect();
+    let taken = TakenPaper::of(drawing);
     let (w, h) = (base.width(), base.height());
     let (acx, acy) = (0.5 * (anchor.x0 + anchor.x1), 0.5 * (anchor.y0 + anchor.y1));
     let free = |x0: f64, y0: f64| -> bool {
@@ -1004,15 +1036,7 @@ pub fn aligned_view_position(
             && r.x1 <= frame.x1 - 2.0
             && r.y0 >= frame.y0 + 2.0
             && r.y1 <= frame.y1 - 2.0
-            && obstacles.iter().all(|o| {
-                !Rect2 {
-                    x0: r.x0 - pad,
-                    y0: r.y0 - pad,
-                    x1: r.x1 + pad,
-                    y1: r.y1 + pad,
-                }
-                .intersects(o, 0.0)
-            })
+            && taken.leaves(&r)
     };
     // Walk outward from the parent along the alignment line.
     let mut k = 0usize;
@@ -1037,7 +1061,7 @@ pub fn aligned_view_position(
 /// The title block's rect (sheet mm, y-down): bottom-right of the frame,
 /// where `svg::render_title_block` draws it.
 fn title_block_rect(sheet: &super::types::Sheet) -> Rect2 {
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
     let (tb_w, tb_h) = title_block_size(&sheet.size);
     let frame_w = (sheet.width() - ml - mr).max(0.0);
     let frame_h = (sheet.height() - mt - mb).max(0.0);
@@ -1300,26 +1324,58 @@ pub fn view_geometry_rect(view: &ProjectedView, sheet_h: f64) -> Option<Rect2> {
     }
 }
 
+/// The straight centre lines of a view on the sheet, each as the rect it
+/// covers with 0.3 mm round it.
+fn centre_line_rects(v: &ProjectedView, sheet_h: f64) -> impl Iterator<Item = Rect2> + '_ {
+    v.centerlines
+        .iter()
+        .filter(|c| c.kind != "pitch_circle")
+        .flat_map(|c| c.segments.iter())
+        .map(move |s| {
+            let p = dim_to_sheet(v, sheet_h, [s[0], s[1]]);
+            let q = dim_to_sheet(v, sheet_h, [s[2], s[3]]);
+            Rect2 {
+                x0: p[0].min(q[0]) - 0.3,
+                y0: p[1].min(q[1]) - 0.3,
+                x1: p[0].max(q[0]) + 0.3,
+                y1: p[1].max(q[1]) + 0.3,
+            }
+        })
+}
+
 // ── place_view_labels ─────────────────────────────────────────────────────────
 
 /// Place view labels in sheet space with deterministic collision fallback.
 ///
 /// Placement rules (in order):
 /// 1. 2 mm ABOVE the view's own geometry rect, left-aligned (top-left slot).
-/// 2. 2 mm above the rect, horizontally centred (top-centre slot).
-/// 3. 2 mm BELOW the geometry rect, left-aligned (bottom-left slot).
-/// 4. 2 mm to the RIGHT of the rect's top-right corner (right-of-top slot).
-/// 5. If all four slots collide with already-placed items, choose the slot
+/// 2. The same, but above the ends of the view's centre lines, which stand out
+///    past its outline (raised slot).
+/// 3. 2 mm above the rect again, just past a centre line that crosses there,
+///    the leftmost first (beside-the-line slots): no more paper is taken.
+/// 4. 2 mm above the rect, horizontally centred (top-centre slot).
+/// 5. 2 mm BELOW the geometry rect, left-aligned (bottom-left slot).
+/// 6. 2 mm to the RIGHT of the rect's top-right corner (right-of-top slot).
+/// 7. If every slot collides with already-placed items, choose the slot
 ///    with the least total overlap area (least-overlap fallback). The
 ///    verifier will flag the residual collision via `ViewLabelCollision`.
 ///
 /// Views are processed in index order so the output is deterministic.
 /// Collision is checked against every already-placed label AND every
-/// `ViewGeometry` item AND the title block, with `LABEL_TOL` tolerance.
+/// `ViewGeometry` item AND the title block AND every view's centre lines AND
+/// the ends of every cutting line, with
+/// `LABEL_TOL` tolerance; a slot outside the frame is not taken.
 pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetItem> {
     let h = drawing.sheet().height();
     let letters = drawing.lettering();
+    let frame = super::svg::frame_rect(&drawing.sheet());
     let mut result: Vec<SheetItem> = Vec::new();
+    let centre_lines: Vec<Rect2> = drawing
+        .views
+        .iter()
+        .flat_map(|v| centre_line_rects(v, h))
+        .chain(cutting_line_ends(drawing, None, h))
+        .collect();
 
     for (idx, view) in drawing.views.iter().enumerate() {
         let label_text = format!("{} ({})", view.name, format_scale(view.scale));
@@ -1327,58 +1383,46 @@ pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetIt
 
         let gr = view_geometry_rect(view, h);
 
-        // Generate the four candidate label positions from the view's own rect.
+        // Generate the candidate label positions from the view's own rect.
         // When the view has no computable geometry rect (degenerate / empty), fall
         // back to the view's declared position_mm as the anchor.
-        let candidates: [(f64, f64); 4] = match gr {
+        let candidates: Vec<(f64, f64)> = match gr {
             Some(r) => {
                 let text_w = label_text.chars().count() as f64 * GLYPH_ADVANCE_EM * font;
-                // (anchor_x, baseline_y) for each slot:
-                // 1. Above-left: baseline at r.y0 − LABEL_GAP
-                // 2. Above-centre: centred horizontally, same y
-                // 3. Below-left: baseline at r.y1 + LABEL_GAP + font
-                // 4. Right-of-top: left-edge at r.x1 + LABEL_GAP, same y as slot 1
                 let above_y = r.y0 - LABEL_GAP;
                 let below_y = r.y1 + LABEL_GAP + font;
                 let centre_x = (r.x0 + r.x1) * 0.5 - text_w * 0.5;
                 let right_x = r.x1 + LABEL_GAP;
-                [
-                    (r.x0, above_y),
+                let ink_top = centre_line_rects(view, h).fold(r.y0, |y, c| y.min(c.y0));
+                let row = text_bbox(&label_text, font, r.x0, above_y);
+                let mut beside: Vec<f64> = centre_lines
+                    .iter()
+                    .filter(|c| c.y0 < row.y1 && c.y1 > row.y0 && c.x0 > r.x0 && c.x1 < r.x1)
+                    .map(|c| c.x1 + 0.5 * LABEL_GAP)
+                    .collect();
+                beside.sort_by(f64::total_cmp);
+                let mut slots = vec![(r.x0, above_y), (r.x0, ink_top - LABEL_GAP)];
+                slots.extend(beside.into_iter().map(|x| (x, above_y)));
+                slots.extend([
                     (centre_x, above_y),
                     (r.x0, below_y),
                     (right_x, r.y0 - LABEL_GAP),
-                ]
+                ]);
+                slots
             }
             None => {
                 // Degenerate view: place relative to position_mm only.
                 let sheet_y = h - view.position_mm[1];
                 let ax = view.position_mm[0];
-                [
-                    (ax, sheet_y - LABEL_GAP),
-                    (ax, sheet_y - LABEL_GAP),
-                    (ax, sheet_y + font + LABEL_GAP),
-                    (ax, sheet_y - LABEL_GAP),
-                ]
+                vec![(ax, sheet_y - LABEL_GAP), (ax, sheet_y + font + LABEL_GAP)]
             }
         };
 
         // Build candidate bboxes.
-        let candidate_bboxes: [(f64, f64, Rect2); 4] = {
-            let mut arr = [(
-                0.0,
-                0.0,
-                Rect2 {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 0.0,
-                    y1: 0.0,
-                },
-            ); 4];
-            for (i, &(ax, ay)) in candidates.iter().enumerate() {
-                arr[i] = (ax, ay, text_bbox(&label_text, font, ax, ay));
-            }
-            arr
-        };
+        let candidate_bboxes: Vec<Rect2> = candidates
+            .iter()
+            .map(|&(ax, ay)| text_bbox(&label_text, font, ax, ay))
+            .collect();
 
         // Obstacles: geometry items of ALL views + already-placed labels + title block.
         let obstacles: Vec<&Rect2> = placed
@@ -1393,33 +1437,27 @@ pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetIt
             })
             .chain(result.iter())
             .map(|it| &it.bbox)
+            .chain(&centre_lines)
             .collect();
 
-        // Find the first non-colliding candidate.
-        let mut chosen: Option<(f64, f64, Rect2)> = None;
-        for &(ax, ay, ref bbox) in &candidate_bboxes {
-            let collides = obstacles.iter().any(|o| bbox.intersects(o, LABEL_TOL));
-            if !collides {
-                chosen = Some((ax, ay, *bbox));
-                break;
-            }
-        }
-
-        // If all candidates collide, pick the one with the least total overlap.
-        let (ax, ay, bbox) = chosen.unwrap_or_else(|| {
-            let best = candidate_bboxes
-                .iter()
-                .min_by(|(_, _, b1), (_, _, b2)| {
-                    let o1: f64 = obstacles.iter().map(|o| b1.overlap_area(o)).sum();
-                    let o2: f64 = obstacles.iter().map(|o| b2.overlap_area(o)).sum();
-                    o1.partial_cmp(&o2).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                // SAFETY: candidate_bboxes always has 4 elements.
-                .copied()
-                .unwrap_or(candidate_bboxes[0]);
-            best
-        });
-        let _ = (ax, ay); // anchor coords are embedded in bbox
+        // The first slot in the frame that collides with nothing; when every
+        // slot collides, the one with the least total overlap.
+        let in_frame = |b: &Rect2| {
+            b.x0 >= frame.x0 && b.x1 <= frame.x1 && b.y0 >= frame.y0 && b.y1 <= frame.y1
+        };
+        let overlap = |b: &Rect2| -> f64 { obstacles.iter().map(|o| b.overlap_area(o)).sum() };
+        let Some(bbox) = candidate_bboxes
+            .iter()
+            .find(|b| in_frame(b) && !obstacles.iter().any(|o| b.intersects(o, LABEL_TOL)))
+            .or_else(|| {
+                candidate_bboxes
+                    .iter()
+                    .min_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+            })
+            .copied()
+        else {
+            continue;
+        };
 
         result.push(SheetItem {
             kind: SheetItemKind::ViewLabel,
@@ -1448,7 +1486,7 @@ pub fn place_view_labels(drawing: &Drawing, placed: &[SheetItem]) -> Vec<SheetIt
 pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
     let w = drawing.sheet().width();
     let h = drawing.sheet().height();
-    let (ml, mr, mt, mb) = frame_margins(&drawing.sheet_size);
+    let (ml, mr, mt, mb) = frame_margins();
     let frame_w = (w - ml - mr).max(0.0);
     let frame_h = (h - mt - mb).max(0.0);
 
@@ -1512,7 +1550,7 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
     let tag_places = hole_tag_reservations(drawing, &tabled_sites, h);
     let mut all_placed: Vec<PlacedDimension> = Vec::new();
     for (idx, view) in drawing.views.iter().enumerate() {
-        let (fml, fmr, fmt, fmb) = frame_margins(&drawing.sheet_size);
+        let (fml, fmr, fmt, fmb) = frame_margins();
         let frame = [fml, fmt, drawing.sheet().width() - fmr, h - fmb];
         // Other views' geometry and titles: a leader's shoulder text must not
         // print over them.
@@ -1545,22 +1583,7 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
                     .iter()
                     .enumerate()
                     .filter(|(vi, _)| *vi != idx)
-                    .flat_map(|(_, v)| {
-                        v.centerlines
-                            .iter()
-                            .filter(|c| c.kind != "pitch_circle")
-                            .flat_map(|c| c.segments.iter())
-                            .map(move |s| {
-                                let p = dim_to_sheet(v, h, [s[0], s[1]]);
-                                let q = dim_to_sheet(v, h, [s[2], s[3]]);
-                                Rect2 {
-                                    x0: p[0].min(q[0]) - 0.3,
-                                    y0: p[1].min(q[1]) - 0.3,
-                                    x1: p[0].max(q[0]) + 0.3,
-                                    y1: p[1].max(q[1]) + 0.3,
-                                }
-                            })
-                    }),
+                    .flat_map(|(_, v)| centre_line_rects(v, h)),
             )
             .collect();
         // The lines of every callout already placed (earlier views' leaders
@@ -1653,13 +1676,13 @@ pub fn compute_layout(drawing: &Drawing) -> SheetLayout {
     let proj_sym_item = place_projection_symbol(drawing);
     items.push(proj_sym_item);
 
-    // ── Cutting-plane "A" label items (Task 9) ────────────────────────
-    // When the drawing has a cutting-plane line, place the two "A" labels
-    // at the line's sheet-space endpoints as CuttingPlaneLabel items.
-    // These enter the layout so text-collision invariants cover them.
-    if let Some(cpl) = &drawing.cutting_plane_line {
-        let cp_label_items = place_cutting_plane_labels(drawing, cpl, h, &items, &all_placed);
-        items.extend(cp_label_items);
+    // ── Section letters ───────────────────────────────────────────────
+    // Each section's letter at both ends of its cutting line, as
+    // CuttingPlaneLabel items. These enter the layout so text-collision
+    // invariants cover them, and each section's keep clear of the last's.
+    for section in &drawing.sections {
+        let letters = place_cutting_plane_labels(drawing, section, h, &items, &all_placed);
+        items.extend(letters);
     }
     // Each DETAIL's letter beside its circle on the parent view.
     let detail_labels = place_detail_labels(drawing, h, &items, &all_placed);
@@ -1852,19 +1875,20 @@ pub(crate) fn place_note_items(
     drawing: &super::types::Drawing,
     frame_bottom: f64,
 ) -> Vec<SheetItem> {
-    let (ml, mr, _mt, _mb) = frame_margins(&drawing.sheet_size);
+    let (ml, mr, _mt, _mb) = frame_margins();
     let letters = drawing.lettering();
     let x = ml + NOTES_INSET_MM;
     let frame_w = drawing.sheet().width() - ml - mr;
     // Reading upward from the frame bottom, Lettering::notes_pitch apart.
     let lines = notes_lines(&drawing.sheet_size, frame_w, &note_texts(drawing));
     let last = lines.len().saturating_sub(1);
+    let bottom = frame_bottom - notes_lift(&drawing.sheet_size, frame_w);
     lines
         .into_iter()
         .enumerate()
         .map(|(i, text)| {
             let up = (last - i) as f64 * letters.notes_pitch;
-            let baseline = frame_bottom - NOTES_BOTTOM_BASELINE_MM - up;
+            let baseline = bottom - NOTES_BOTTOM_BASELINE_MM - up;
             SheetItem {
                 kind: SheetItemKind::NoteText,
                 bbox: text_bbox(&text, letters.text, x, baseline),
@@ -2103,17 +2127,44 @@ pub(crate) fn table_papers(
 /// From the frame's left line to the notes, mm.
 pub(crate) const NOTES_INSET_MM: f64 = 2.5;
 
-/// The general notes, top to bottom: projection, units, tolerance.
-pub(crate) fn note_texts(drawing: &Drawing) -> [String; 3] {
-    [
+/// The general notes, top to bottom: projection, units, tolerance, then what
+/// is still to be confirmed about the holes.
+pub(crate) fn note_texts(drawing: &Drawing) -> Vec<String> {
+    let mut notes = vec![
         drawing.projection.note().to_string(),
         drawing.unit_note.clone(),
         drawing.tolerance_note(),
-    ]
+    ];
+    if let Some(h) = &drawing.hole_features {
+        notes.extend(super::tapped_holes::open_questions(&h.stacks));
+    }
+    notes.extend(super::sheet_notes::printed(&drawing.sheet_notes));
+    notes
+}
+
+/// Paper the notes need left of the title block, mm. An upright A4 has 10 mm
+/// there: the notes ran down it one word to a line, into the title block.
+const NOTES_BESIDE_BLOCK_MM: f64 = 60.0;
+
+/// Paper left of the title block, mm.
+fn beside_title_block(size: &super::types::SheetSize, frame_w: f64) -> f64 {
+    frame_w - title_block_size(size).0 - NOTES_INSET_MM - 1.0
+}
+
+/// How far above the frame's bottom line the notes strip starts, mm: nothing
+/// where it has room beside the title block, else the block's height, and the
+/// notes run across the frame above it.
+pub(crate) fn notes_lift(size: &super::types::SheetSize, frame_w: f64) -> f64 {
+    if beside_title_block(size, frame_w) < NOTES_BESIDE_BLOCK_MM {
+        title_block_size(size).1
+    } else {
+        0.0
+    }
 }
 
 /// The lines the notes print on, top to bottom: each note on one line where
-/// it fits left of the title block, else broken between words. An A4 has
+/// it fits left of the title block (above it, across the frame, when
+/// [`notes_lift`] says so), else broken between words. An A4 has
 /// 100 mm there and an upright A3 82 mm; the units note is longer, and ran
 /// across the title block's STATUS cell.
 pub(crate) fn notes_lines(
@@ -2121,7 +2172,11 @@ pub(crate) fn notes_lines(
     frame_w: f64,
     notes: &[String],
 ) -> Vec<String> {
-    let room = frame_w - title_block_size(size).0 - NOTES_INSET_MM - 1.0;
+    let room = if notes_lift(size, frame_w) > 0.0 {
+        frame_w - 2.0 * NOTES_INSET_MM
+    } else {
+        beside_title_block(size, frame_w)
+    };
     let letters = Lettering::for_sheet(size);
     let mut lines: Vec<String> = Vec::new();
     for note in notes {
@@ -2165,7 +2220,7 @@ pub(crate) fn table_spot(
     anchor: Option<Rect2>,
     clear: impl Fn(&Rect2) -> bool,
 ) -> Result<Rect2, Rect2> {
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
     let (tb_w, tb_h) = title_block_size(&sheet.size);
     let frame_w = sheet.width() - ml - mr;
     let frame_h = sheet.height() - mt - mb;
@@ -2186,17 +2241,21 @@ pub(crate) fn table_spot(
     let lines = notes_lines(&sheet.size, frame_w, notes);
     let letters = sheet.lettering();
     let band = notes_band(lines.len(), letters);
+    let lift = notes_lift(&sheet.size, frame_w);
     let notes = Rect2 {
         x0: ml,
-        y0: frame.y1 - band,
+        y0: frame.y1 - lift - band,
         x1: match paper.kind {
             TableKind::Hole => {
                 ml + NOTES_INSET_MM + lines.iter().map(|l| letters.width(l)).fold(0.0, f64::max)
             }
             TableKind::Profile => ml + frame_w * 0.5,
         },
-        y1: frame.y1,
+        y1: frame.y1 - lift,
     };
+    // Where a table may end above the title block: above the notes too, when
+    // they stand there.
+    let above_block = tb_y0 - TABLE_MARGIN - if lift > 0.0 { band } else { 0.0 };
     let (tw, th) = (paper.w, paper.h);
     let at = |x0: f64, y0: f64| Rect2 {
         x0,
@@ -2204,22 +2263,21 @@ pub(crate) fn table_spot(
         x1: x0 + tw,
         y1: y0 + th,
     };
-    let bottom_left = at(ml + 2.0, frame.y1 - band - 1.5 - th);
+    let bottom_left = at(ml + 2.0, notes.y0 - 1.5 - th);
     let (fallback, named) = match paper.kind {
         TableKind::Hole => {
-            let x1 = tb_x0 - TABLE_MARGIN;
-            let y1 = tb_y0 - TABLE_MARGIN;
-            let right = Rect2 {
-                x0: (x1 - tw).max(ml + 1.0),
-                y0: (y1 - th).max(mt + 1.0),
-                x1,
-                y1,
-            };
+            // The table's own size, whatever room is left there: squeezed to the
+            // strip beside an upright A4's title block it passed for free, and was
+            // printed 60 mm wide over the dimensions (part 081).
+            let right = at(
+                (tb_x0 - TABLE_MARGIN - tw).max(ml + 1.0),
+                (above_block - th).max(mt + 1.0),
+            );
             let below = anchor.map(|g| at(g.x0, g.y1 + 6.0));
             (right, [Some(right), Some(bottom_left), below])
         }
         TableKind::Profile => {
-            let right = at((tb_x0 + tb_w - tw).max(ml + 1.0), tb_y0 - TABLE_MARGIN - th);
+            let right = at((tb_x0 + tb_w - tw).max(ml + 1.0), above_block - th);
             let below = anchor.map(|g| at(g.x0, g.y1 + 8.0));
             (right, [Some(right), below, Some(bottom_left)])
         }
@@ -2659,6 +2717,7 @@ fn place_hole_table(
             )
         })
         .map(|it| it.bbox)
+        .chain(cutting_line_ends(drawing, Some(axial_idx), sheet_h))
         .collect();
     let callout_lines: Vec<[[f64; 2]; 2]> =
         dimensions.iter().flat_map(placed_line_segments).collect();
@@ -2695,13 +2754,17 @@ const HOLE_TAG_LEADER_RINGS: usize = 10;
 /// and share one tag.
 const HOLE_TAG_SAME_AXIS_MM: f64 = 1e-3;
 
+/// One tag of [`hole_tag_groups`].
+type HoleTagGroup = ([f64; 2], String, Vec<f64>);
+
 /// The hole tags of the axial view, one per axis: `(centre in view mm, text,
-/// largest diameter)`. Holes on one axis there (two bores in line, at
+/// diameters, smallest first)`. Holes on one axis there (two bores in line, at
 /// different depths: one row each in the table) share one centre, and so one
 /// tag, "A1, A2" -- two tags on one point can only be printed over each
-/// other (part 115: five such pairs).
-fn hole_tag_groups(sites: &[HoleSite]) -> Vec<([f64; 2], String, f64)> {
-    let mut groups: Vec<([f64; 2], String, f64)> = Vec::new();
+/// other (part 115: five such pairs). Every diameter is kept: a tag must not
+/// cover the bore inside a counterbore either.
+fn hole_tag_groups(sites: &[HoleSite]) -> Vec<HoleTagGroup> {
+    let mut groups: Vec<HoleTagGroup> = Vec::new();
     for site in sites {
         let Some(centre) = site.axial_centre else {
             continue;
@@ -2710,13 +2773,17 @@ fn hole_tag_groups(sites: &[HoleSite]) -> Vec<([f64; 2], String, f64)> {
             (c[0] - centre[0]).abs() < HOLE_TAG_SAME_AXIS_MM
                 && (c[1] - centre[1]).abs() < HOLE_TAG_SAME_AXIS_MM
         }) {
-            Some((_, text, dia)) => {
+            Some((_, text, diameters)) => {
                 text.push_str(", ");
                 text.push_str(&site.tag);
-                *dia = dia.max(site.diameter_mm);
+                diameters.push(site.diameter_mm);
             }
-            None => groups.push((centre, site.tag.clone(), site.diameter_mm)),
+            None => groups.push((centre, site.tag.clone(), vec![site.diameter_mm])),
         }
+    }
+    for (_, _, diameters) in &mut groups {
+        diameters.sort_by(f64::total_cmp);
+        diameters.dedup();
     }
     groups
 }
@@ -2734,44 +2801,206 @@ fn hole_tag_half_extent(tag: &str, letters: Lettering) -> [f64; 2] {
     [letters.width(tag) * 0.5, letters.text * 0.5]
 }
 
-/// A tag's first place: on its hole, centred, or as near centred as keeps it
-/// inside the view's outline. A tag for several bores on one axis is wider
-/// than the paper beside a hole near the part's edge ("A1, B1" on a hole
-/// 6 mm from it); centred, it stood out past the outline on that side, and
-/// no extension line of a dimension there could pass it: sixteen locations
-/// of a benchmark block's FRONT found no lane on A2, A1 or A0. The hole is
-/// inside the outline, so the tag still covers its centre.
-fn hole_tag_on_hole(
+/// Clear paper between a tag and a hole's rim.
+const HOLE_TAG_RIM_GAP_MM: f64 = 0.5;
+
+/// The rims a tag must not be printed across: every tabled hole's, and every
+/// circle the view draws in plain sight. `(centre, radius)` on the sheet.
+fn hole_tag_rims(
     view: &ProjectedView,
-    centre: [f64; 2],
-    tag: &str,
-    letters: Lettering,
+    groups: &[HoleTagGroup],
     sheet_h: f64,
-) -> Rect2 {
-    let [cx, cy] = hole_tag_centre(view, centre, sheet_h);
-    let [hw, hh] = hole_tag_half_extent(tag, letters);
-    // Left as it is where the outline is narrower than the tag, or the hole
-    // is not in it.
-    let inside = |c: f64, half: f64, lo: f64, hi: f64| {
-        if hi - lo >= 2.0 * half && (lo..=hi).contains(&c) {
-            c.clamp(lo + half, hi - half)
-        } else {
-            c
-        }
-    };
-    let (cx, cy) = match view_geometry_rect(view, sheet_h) {
-        Some(g) => (inside(cx, hw, g.x0, g.x1), inside(cy, hh, g.y0, g.y1)),
-        None => (cx, cy),
-    };
-    Rect2 {
-        x0: cx - hw,
-        y0: cy - hh,
-        x1: cx + hw,
-        y1: cy + hh,
-    }
+) -> Vec<([f64; 2], f64)> {
+    let tabled = groups
+        .iter()
+        .flat_map(|(c, _, diameters)| diameters.iter().map(|d| (*c, 0.5 * d)));
+    let drawn = view.circles.iter().map(|c| ([c.cx, c.cy], c.r));
+    tabled
+        .chain(drawn)
+        .map(|(c, r)| (hole_tag_centre(view, c, sheet_h), r * view.scale))
+        .collect()
 }
 
-/// Each tag's first place ([`hole_tag_on_hole`]) reserved before the
+/// Whether `rect` stands clear of every rim: wholly outside it, or wholly
+/// inside. A rect over a small hole hides it, and is not clear.
+fn clear_of_rims(rect: &Rect2, rims: &[([f64; 2], f64)]) -> bool {
+    rims.iter().all(|&([cx, cy], r)| {
+        let near = [cx.clamp(rect.x0, rect.x1), cy.clamp(rect.y0, rect.y1)];
+        let far = [
+            (rect.x0 - cx).abs().max((rect.x1 - cx).abs()),
+            (rect.y0 - cy).abs().max((rect.y1 - cy).abs()),
+        ];
+        let outside = (near[0] - cx).hypot(near[1] - cy) >= r + 0.9 * HOLE_TAG_RIM_GAP_MM;
+        let inside = far[0].hypot(far[1]) <= r - 0.9 * HOLE_TAG_RIM_GAP_MM;
+        outside || inside
+    })
+}
+
+/// The places of a tag at its hole, best first: inside it where the letters
+/// fit, then beside each of its rims, the smallest first -- off its four
+/// corners, where no centre line runs, then right, left, above and below.
+/// `rims` are radii on the sheet, smallest first.
+fn hole_tag_places(centre: [f64; 2], rims: &[f64], half: [f64; 2]) -> Vec<Rect2> {
+    let at = |x: f64, y: f64| Rect2 {
+        x0: centre[0] + x - half[0],
+        y0: centre[1] + y - half[1],
+        x1: centre[0] + x + half[0],
+        y1: centre[1] + y + half[1],
+    };
+    let mut places = Vec::with_capacity(1 + 8 * rims.len());
+    if rims
+        .first()
+        .is_some_and(|rim| half[0].hypot(half[1]) + HOLE_TAG_RIM_GAP_MM <= *rim)
+    {
+        places.push(at(0.0, 0.0));
+    }
+    for rim in rims {
+        let off = rim + HOLE_TAG_RIM_GAP_MM;
+        let corner = off * std::f64::consts::FRAC_1_SQRT_2;
+        let (cx, cy) = (corner + half[0], corner + half[1]);
+        let (ex, ey) = (off + half[0], off + half[1]);
+        // The sheet's y runs down.
+        places.extend([
+            at(cx, -cy),
+            at(cx, cy),
+            at(-cx, -cy),
+            at(-cx, cy),
+            at(ex, 0.0),
+            at(-ex, 0.0),
+            at(0.0, -ey),
+            at(0.0, ey),
+        ]);
+    }
+    places
+}
+
+/// Whether `rect` stays within the outline of the view's geometry.
+fn inside_outline(view: &ProjectedView, sheet_h: f64, r: &Rect2) -> bool {
+    view_geometry_rect(view, sheet_h)
+        .is_none_or(|g| r.x0 >= g.x0 && r.x1 <= g.x1 && r.y0 >= g.y0 && r.y1 <= g.y1)
+}
+
+/// Length of the thick stroke at each end of a cutting line, sheet mm.
+pub(crate) const CUTTING_LINE_END_MM: f64 = 4.0;
+
+/// The thick strokes at the ends and turns of every cutting line, with the
+/// arrow at both tips, as boxes on the sheet, those on view `on` or on any view.
+fn cutting_line_ends(drawing: &Drawing, on: Option<usize>, sheet_h: f64) -> Vec<Rect2> {
+    let mut boxes = Vec::new();
+    for line in drawing.sections.iter().filter_map(|s| s.line.as_ref()) {
+        if on.is_some_and(|i| i != line.ax_view_idx) {
+            continue;
+        }
+        let Some(view) = drawing.views.get(line.ax_view_idx) else {
+            continue;
+        };
+        // The page's y runs down, the view's up.
+        let arrow = [line.arrow_dir[0], -line.arrow_dir[1]];
+        let one = arrow[0].hypot(arrow[1]).max(1e-9);
+        let path: Vec<[f64; 2]> = line
+            .path()
+            .into_iter()
+            .map(|p| dim_to_sheet(view, sheet_h, p))
+            .collect();
+        let straight = path.len().saturating_sub(1);
+        // Thick at both ends of every straight piece, an arrow at the two tips.
+        let strokes = path.windows(2).enumerate().flat_map(|(i, w)| {
+            let (a, b) = (w[0], w[1]);
+            let long = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+            let part = CUTTING_LINE_END_MM.min(0.5 * long) / long;
+            let along = move |t: f64| [0, 1].map(|k| a[k] + t * (b[k] - a[k]));
+            [
+                (a, along(part), i == 0),
+                (b, along(1.0 - part), i + 1 == straight),
+            ]
+        });
+        for (tip, stroke, arrowed) in strokes {
+            let reach = if arrowed { AR_L / one } else { 0.0 };
+            let tail = [0, 1].map(|k| tip[k] - reach * arrow[k]);
+            let span = |k: usize| {
+                let on_axis = [tip[k], stroke[k], tail[k]];
+                (
+                    on_axis.into_iter().fold(f64::INFINITY, f64::min) - AR_W,
+                    on_axis.into_iter().fold(f64::NEG_INFINITY, f64::max) + AR_W,
+                )
+            };
+            let ((x0, x1), (y0, y1)) = (span(0), span(1));
+            boxes.push(Rect2 { x0, y0, x1, y1 });
+        }
+    }
+    boxes
+}
+
+/// The part's own visible lines in a view, as straight pieces on the sheet.
+fn outline_ink(view: &ProjectedView, sheet_h: f64) -> Vec<[[f64; 2]; 2]> {
+    let at = |p: [f64; 2]| hole_tag_centre(view, p, sheet_h);
+    view.polylines
+        .iter()
+        .flat_map(|l| l.points.windows(2))
+        .map(|w| [at(w[0]), at(w[1])])
+        .collect()
+}
+
+/// Clear paper between a tag and the part's lines, tried in this order: half
+/// a wide line and half a millimetre of air, else bare paper. (Tags of part 008
+/// that stood on the edge's axis were printed into its width.)
+const HOLE_TAG_LINE_GAPS_MM: [f64; 2] = [1.0, 0.0];
+
+/// Whether none of the lines comes within `gap` of `rect`.
+fn clear_of_ink(rect: &Rect2, gap: f64, ink: &[[[f64; 2]; 2]]) -> bool {
+    let grown = Rect2 {
+        x0: rect.x0 - gap,
+        y0: rect.y0 - gap,
+        x1: rect.x1 + gap,
+        y1: rect.y1 + gap,
+    };
+    !ink.iter().any(|l| segment_crosses_rect(l, &grown))
+}
+
+/// Each tag's own place: the first of [`hole_tag_places`] that crosses no
+/// hole's rim, takes no earlier tag's own place and stays inside the view's
+/// outline. The outline is the extension lines': "A1, B1" on a hole 6 mm from
+/// the part's edge stood out past it, no extension line of a dimension there
+/// could pass, and sixteen locations of a benchmark block's FRONT found no
+/// lane on A2, A1 or A0. A hole with no such place gets its first place.
+///
+/// The tag used to be centred on its hole whatever the hole's size: a 3.3 mm
+/// hole at 1:2 was printed over by its own tag, and the next one by its
+/// neighbour's.
+fn hole_tag_homes(
+    view: &ProjectedView,
+    groups: &[HoleTagGroup],
+    letters: Lettering,
+    sheet_h: f64,
+) -> Vec<Rect2> {
+    let rims = hole_tag_rims(view, groups, sheet_h);
+    let within = |r: &Rect2| inside_outline(view, sheet_h, r);
+    let ink = outline_ink(view, sheet_h);
+    let mut homes: Vec<Rect2> = Vec::with_capacity(groups.len());
+    for (centre, tag, diameters) in groups {
+        let rims_here: Vec<f64> = diameters.iter().map(|d| 0.5 * d * view.scale).collect();
+        let places = hole_tag_places(
+            hole_tag_centre(view, *centre, sheet_h),
+            &rims_here,
+            hole_tag_half_extent(tag, letters),
+        );
+        let untaken = |r: &Rect2| !homes.iter().any(|h| r.intersects(h, 0.2));
+        let good = |r: &&Rect2| clear_of_rims(r, &rims) && within(r) && untaken(r);
+        let home = HOLE_TAG_LINE_GAPS_MM
+            .into_iter()
+            .find_map(|gap| {
+                places
+                    .iter()
+                    .find(|r| good(r) && clear_of_ink(r, gap, &ink))
+            })
+            .or_else(|| places.iter().find(good))
+            .or(places.first());
+        homes.extend(home);
+    }
+    homes
+}
+
+/// Each tag's own place ([`hole_tag_homes`]) reserved before the
 /// dimensions are routed, so their leaders go round it: a tag is tied to its
 /// hole, a callout's leader can take another row. Placed after the leaders,
 /// the tags of part 115 found every place on and round their holes crossed by
@@ -2781,19 +3010,19 @@ fn hole_tag_reservations(drawing: &Drawing, sites: &[HoleSite], sheet_h: f64) ->
     let Some(view) = drawing.axial_view_idx.and_then(|i| drawing.views.get(i)) else {
         return Vec::new();
     };
-    let letters = drawing.lettering();
-    hole_tag_groups(sites)
-        .into_iter()
-        .map(|(centre, tag, _)| hole_tag_on_hole(view, centre, &tag, letters, sheet_h))
-        .collect()
+    hole_tag_homes(view, &hole_tag_groups(sites), drawing.lettering(), sheet_h)
 }
 
 /// Place each tabled hole's tag ("A1") in the axial view, clear of the
 /// `obstacles` (every text on the sheet and the hole table), of the other
 /// tags, and of every callout's line.
 ///
-/// On the hole first -- its centre, then four places 4 mm off it, read with
-/// the hole they sit on. When the paper there is taken (small holes close
+/// At the hole first -- its own place ([`hole_tag_homes`]), then the others
+/// round its rims -- never across any hole's rim, and never off the part: a tag
+/// out there without a leader names nothing. A place no visible line of the part
+/// runs through comes first, on a leader if need be; one that a line crosses is
+/// taken only when there is no other (part 008: 'A1', 'B1' and 'C2' were printed
+/// across the edge of the plate). When the paper there is taken (small holes close
 /// together, drawn reduced: holes 14 mm apart are 7 mm apart at 1:2), the tag
 /// moves out on a LEADER from the hole's edge: rings of places 3 mm apart (in the small lettering),
 /// eight directions each, the first whose tag is clear and inside the frame
@@ -2812,18 +3041,17 @@ pub(crate) fn place_hole_tags(
     callout_lines: &[[[f64; 2]; 2]],
 ) -> Vec<(PlacedHoleTag, SheetItem)> {
     let groups = hole_tag_groups(sites);
-    // Each tag's place centred on its hole: a tag placed earlier and moved
-    // off its own hole must not take a later tag's (part 115: 'A5, A6' went
+    // Each tag's own place at its hole: a tag placed earlier and moved off its
+    // own must not take a later tag's (part 115: 'A5, A6' went
     // out onto the place of 'A7, A8', which then found none).
-    let hole_places: Vec<Rect2> = groups
-        .iter()
-        .map(|(centre, tag, _)| hole_tag_on_hole(axial_view, *centre, tag, letters, sheet_h))
-        .collect();
+    let hole_places = hole_tag_homes(axial_view, &groups, letters, sheet_h);
+    let rims = hole_tag_rims(axial_view, &groups, sheet_h);
+    let ink = outline_ink(axial_view, sheet_h);
     let mut out = Vec::new();
     // The leaders of the tags placed so far: a later tag must not sit on one
     // (part 107 at 1:5: A4 was put on A1's leader).
     let mut tag_leaders: Vec<[[f64; 2]; 2]> = Vec::new();
-    for (gi, (centre, tag, diameter_mm)) in groups.into_iter().enumerate() {
+    for (gi, (centre, tag, diameters)) in groups.into_iter().enumerate() {
         let later_places = hole_places.get(gi + 1..).unwrap_or_default();
         let [sx, sy] = hole_tag_centre(axial_view, centre, sheet_h);
         let [half_w, half_h] = hole_tag_half_extent(&tag, letters);
@@ -2838,6 +3066,7 @@ pub(crate) fn place_hole_tags(
         };
         let free = |r: &Rect2, obstacles: &[Rect2], tag_leaders: &[[[f64; 2]; 2]]| {
             inside(r)
+                && clear_of_rims(r, &rims)
                 && !obstacles.iter().any(|o| r.intersects(o, 0.2))
                 && !tag_leaders.iter().any(|l| segment_crosses_rect(l, r))
                 // Nor on a callout's line: a leader leg crossing the bore must
@@ -2846,26 +3075,37 @@ pub(crate) fn place_hole_tags(
                 // Nor on a later tag's place on its hole.
                 && !later_places.iter().any(|o| r.intersects(o, 0.2))
         };
-        // On the hole: its place there, its centre, then four places 4 mm
-        // off it (in the small lettering).
-        let offset = letters.run(4.0);
+        // At the hole: its own place, then every place round its rim.
         let ring_step = letters.run(HOLE_TAG_LEADER_STEP_MM);
-        let first = hole_tag_on_hole(axial_view, centre, &tag, letters, sheet_h);
-        let on_hole = [
-            [0.5 * (first.x0 + first.x1), 0.5 * (first.y0 + first.y1)],
-            [sx, sy],
-            [sx, sy - offset],
-            [sx + offset, sy],
-            [sx, sy + offset],
-            [sx - offset, sy],
-        ];
-        let mut chosen: Option<([f64; 2], Option<[[f64; 2]; 2]>)> = on_hole
+        let rims_here: Vec<f64> = diameters
             .iter()
-            .find(|&&[cx, cy]| free(&rect_at(cx, cy), &obstacles, &tag_leaders))
-            .map(|&c| (c, None));
+            .map(|d| 0.5 * d * axial_view.scale)
+            .collect();
+        let r_hole = rims_here.last().copied().unwrap_or(0.0);
+        let on_hole: Vec<[f64; 2]> = hole_places
+            .get(gi)
+            .copied()
+            .into_iter()
+            .chain(hole_tag_places([sx, sy], &rims_here, [half_w, half_h]))
+            .map(|r| [0.5 * (r.x0 + r.x1), 0.5 * (r.y0 + r.y1)])
+            .collect();
+        type Spot = ([f64; 2], Option<[[f64; 2]; 2]>);
+        // `gap`: the paper wanted between the tag and the part's lines, or none
+        // for a place that one crosses.
+        let clean = |r: &Rect2, gap: Option<f64>| gap.is_none_or(|gap| clear_of_ink(r, gap, &ink));
+        let at_hole = |gap: Option<f64>| -> Option<Spot> {
+            on_hole
+                .iter()
+                .find(|&&[cx, cy]| {
+                    let r = rect_at(cx, cy);
+                    inside_outline(axial_view, sheet_h, &r)
+                        && free(&r, &obstacles, &tag_leaders)
+                        && clean(&r, gap)
+                })
+                .map(|&c| (c, None))
+        };
         // Out on a leader from the hole's edge.
-        if chosen.is_none() {
-            let r_hole = 0.5 * diameter_mm * axial_view.scale;
+        let led_out = |gap: Option<f64>| -> Option<Spot> {
             // A tag centred here on a leader ending `reach` from the hole.
             let on_leader = |[ux, uy]: [f64; 2], reach: f64, c: [f64; 2]| {
                 let r = rect_at(c[0], c[1]);
@@ -2884,7 +3124,8 @@ pub(crate) fn place_hole_tags(
                         && inner.y1 > inner.y0
                         && segment_crosses_rect(&leader, &inner)
                 });
-                (free(&r, &obstacles, &tag_leaders) && leader_clear).then_some((c, Some(leader)))
+                (free(&r, &obstacles, &tag_leaders) && leader_clear && clean(&r, gap))
+                    .then_some((c, Some(leader)))
             };
             let rings = || (1..=HOLE_TAG_LEADER_RINGS).map(|ring| r_hole + ring as f64 * ring_step);
             let round = |n: u32| {
@@ -2893,7 +3134,7 @@ pub(crate) fn place_hole_tags(
                     [a.cos(), a.sin()]
                 })
             };
-            chosen = rings().find_map(|reach| {
+            let first = rings().find_map(|reach| {
                 round(8).find_map(|[ux, uy]| {
                     // The tag's centre sits beyond `reach` by its own
                     // half-extent along the direction, so the leader ends on
@@ -2906,7 +3147,7 @@ pub(crate) fn place_hole_tags(
             // ending on the tag's side, or under or over its middle or an
             // end: a tag naming three bores is 31 mm wide in 3.5 mm letters
             // and steps over the paper it would fit.
-            chosen = chosen.or_else(|| {
+            first.or_else(|| {
                 rings().find_map(|reach| {
                     round(24).find_map(|[ux, uy]| {
                         let end = [sx + ux * reach, sy + uy * reach];
@@ -2922,9 +3163,15 @@ pub(crate) fn place_hole_tags(
                             .find_map(|c| on_leader([ux, uy], reach, c))
                     })
                 })
-            });
-        }
-        // No place is free: on the hole, and the sheet reports the overlap.
+            })
+        };
+        // A place no line of the part runs through, else one that some do.
+        let chosen = HOLE_TAG_LINE_GAPS_MM
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .find_map(|gap| at_hole(gap).or_else(|| led_out(gap)));
+        // No place is free: its own place, and the sheet reports the overlap.
         if chosen.is_none() && super::dimensioning::draw_profile_enabled() {
             let blocked_by_lines = on_hole.iter().filter(|&&[cx, cy]| {
                 callout_lines
@@ -2933,8 +3180,7 @@ pub(crate) fn place_hole_tags(
             });
             // What rejects each place, on the hole and on the rings: off the
             // frame, on text, on a tag's leader, on a callout's line.
-            let r_hole = 0.5 * diameter_mm * axial_view.scale;
-            let mut places: Vec<[f64; 2]> = on_hole.to_vec();
+            let mut places: Vec<[f64; 2]> = on_hole.clone();
             for ring in 1..=HOLE_TAG_LEADER_RINGS {
                 let reach = r_hole + ring as f64 * ring_step;
                 for k in 0..8 {
@@ -2963,7 +3209,8 @@ pub(crate) fn place_hole_tags(
                 why[3]
             );
         }
-        let (anchor, leader) = chosen.unwrap_or(([sx, sy], None));
+        let own_place = on_hole.first().copied().unwrap_or([sx, sy]);
+        let (anchor, leader) = chosen.unwrap_or((own_place, None));
         let bbox = rect_at(anchor[0], anchor[1]);
         obstacles.push(bbox);
         tag_leaders.extend(leader);
@@ -3109,7 +3356,7 @@ pub(crate) fn datum_marker_label(item: &SheetItem, letters: Lettering) -> ([f64;
 /// The letter of each DETAIL beside its circle on the parent view
 /// ([`super::types::DetailSemantics`]), as `DetailLabel` items: the first of
 /// eight places just outside the circle, starting above-right and going round,
-/// clear of every text, dimension line and other view; the last tried when
+/// clear of every text, dimension line, line of the part and other view; the last tried when
 /// none is (and the sheet check reports the overlap). The circle's own view
 /// is not an obstacle -- the letter sits on the part beside its circle, as
 /// ISO 128-3 draws it.
@@ -3122,24 +3369,63 @@ pub(crate) fn place_detail_labels(
     let font = drawing.lettering().text;
     let lines: Vec<[[f64; 2]; 2]> = dimensions.iter().flat_map(placed_line_segments).collect();
     let mut placed: Vec<SheetItem> = Vec::new();
+    // Each letter with its view and the places tried for it, best first.
+    let mut wanted: Vec<(&str, usize, Vec<[f64; 2]>)> = Vec::new();
+    let half_width = |letter: &str| letter.chars().count() as f64 * GLYPH_ADVANCE_EM * font * 0.5;
     for d in &drawing.details {
         let Some(view) = drawing.views.get(d.parent_view_idx) else {
             continue;
         };
         let centre = dim_to_sheet(view, sheet_h, d.centre);
         let reach = d.radius * view.scale + 1.0;
-        let half_w = d.letter.chars().count() as f64 * GLYPH_ADVANCE_EM * font * 0.5;
-        let bbox_at = |cx: f64, cy: f64| Rect2 {
-            x0: cx - half_w,
-            y0: cy - 0.5 * font,
-            x1: cx + half_w,
-            y1: cy + 0.5 * font,
+        let out = reach + half_width(&d.letter).max(0.5 * font) + 0.5;
+        // Above-right first (y grows down the sheet), then round.
+        let round = (0..8)
+            .map(|k| -std::f64::consts::FRAC_PI_4 + k as f64 * std::f64::consts::FRAC_PI_4)
+            .map(|a| [centre[0] + out * a.cos(), centre[1] + out * a.sin()])
+            .collect();
+        wanted.push((&d.letter, d.parent_view_idx, round));
+    }
+    for a in &drawing.view_arrows {
+        let Some(view) = drawing.views.get(a.on_view_idx) else {
+            continue;
         };
+        let [tail, tip] = view_arrow_on_sheet(view, sheet_h, a);
+        let back = [
+            (tail[0] - tip[0]) / VIEW_ARROW_MM,
+            (tail[1] - tip[1]) / VIEW_ARROW_MM,
+        ];
+        let out = 0.5 * font + half_width(&a.letter).max(0.5 * font) + 0.5;
+        // Behind the arrow, then beside its tail, then further behind.
+        let places = [[1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [2.0, 0.0], [3.0, 0.0]]
+            .map(|[b, s]| {
+                [
+                    tail[0] + out * (b * back[0] - s * back[1]),
+                    tail[1] + out * (b * back[1] + s * back[0]),
+                ]
+            })
+            .to_vec();
+        wanted.push((&a.letter, a.on_view_idx, places));
+    }
+    for (letter, owner, places) in wanted {
+        let half_w = half_width(letter);
+        let bbox_at = |c: [f64; 2]| Rect2 {
+            x0: c[0] - half_w,
+            y0: c[1] - 0.5 * font,
+            x1: c[0] + half_w,
+            y1: c[1] + 0.5 * font,
+        };
+        let part = drawing
+            .views
+            .get(owner)
+            .map(|v| outline_ink(v, sheet_h))
+            .unwrap_or_default();
         let collides = |r: &Rect2| {
             lines.iter().any(|l| segment_crosses_rect(l, r))
+                || !clear_of_ink(r, 0.5, &part)
                 || existing.iter().chain(placed.iter()).any(|it| {
-                    let other_view = it.kind == SheetItemKind::ViewGeometry
-                        && it.owner_view != Some(d.parent_view_idx);
+                    let other_view =
+                        it.kind == SheetItemKind::ViewGeometry && it.owner_view != Some(owner);
                     let text = matches!(
                         it.kind,
                         SheetItemKind::DimensionText
@@ -3154,25 +3440,55 @@ pub(crate) fn place_detail_labels(
                     (other_view || text) && r.intersects(&it.bbox, -0.5)
                 })
         };
-        let mut bbox = bbox_at(centre[0] + reach, centre[1] - reach);
-        for k in 0..8 {
-            // Above-right first (y grows down the sheet), then round.
-            let a = -std::f64::consts::FRAC_PI_4 + k as f64 * std::f64::consts::FRAC_PI_4;
-            let out = reach + half_w.max(0.5 * font) + 0.5;
-            let cand = bbox_at(centre[0] + out * a.cos(), centre[1] + out * a.sin());
-            bbox = cand;
-            if !collides(&cand) {
-                break;
-            }
+        // No clear place: the last one tried, and the verifier reports it.
+        let chosen = places
+            .iter()
+            .map(|&c| bbox_at(c))
+            .find(|r| !collides(r))
+            .or_else(|| places.last().map(|&c| bbox_at(c)));
+        if let Some(bbox) = chosen {
+            placed.push(SheetItem {
+                kind: SheetItemKind::DetailLabel,
+                bbox,
+                owner_view: Some(owner),
+                text: Some(letter.to_string()),
+            });
         }
-        placed.push(SheetItem {
-            kind: SheetItemKind::DetailLabel,
-            bbox,
-            owner_view: Some(d.parent_view_idx),
-            text: Some(d.letter.clone()),
-        });
     }
     placed
+}
+
+/// Length of the arrow that names a view, on paper (mm).
+pub(crate) const VIEW_ARROW_MM: f64 = 8.0;
+/// Air between that arrow's tip and the face it points at (mm).
+const VIEW_ARROW_AIR_MM: f64 = 2.0;
+
+/// The two back corners of the arrowhead at `tip` of the line `tail -> tip`.
+pub(crate) fn arrow_base(tail: [f64; 2], tip: [f64; 2]) -> [[f64; 2]; 2] {
+    let (dx, dy) = (tip[0] - tail[0], tip[1] - tail[1]);
+    let l = dx.hypot(dy).max(1e-9);
+    let (dx, dy) = (dx / l, dy / l);
+    [1.0, -1.0].map(|s| {
+        [
+            tip[0] - AR_L * dx - s * AR_W * dy,
+            tip[1] - AR_L * dy + s * AR_W * dx,
+        ]
+    })
+}
+
+/// The arrow of a view square to a slanted face, on the sheet (y down):
+/// `[tail, tip]`.
+pub(crate) fn view_arrow_on_sheet(
+    view: &ProjectedView,
+    sheet_h: f64,
+    arrow: &super::types::ViewArrow,
+) -> [[f64; 2]; 2] {
+    let face = dim_to_sheet(view, sheet_h, arrow.tip);
+    let back = |mm: f64| [face[0] - mm * arrow.dir[0], face[1] + mm * arrow.dir[1]];
+    [
+        back(VIEW_ARROW_AIR_MM + VIEW_ARROW_MM),
+        back(VIEW_ARROW_AIR_MM),
+    ]
 }
 
 /// How far a section letter stands from any text (sheet mm): about a
@@ -3181,11 +3497,14 @@ pub(crate) const LETTER_TEXT_CLEAR_MM: f64 = 2.0;
 
 pub(crate) fn place_cutting_plane_labels(
     drawing: &Drawing,
-    cpl: &super::dimensioning::CuttingPlaneLine,
+    section: &super::types::SheetSection,
     sheet_h: f64,
     existing: &[SheetItem],
     dimensions: &[PlacedDimension],
 ) -> Vec<SheetItem> {
+    let Some(cpl) = section.line.as_ref() else {
+        return Vec::new();
+    };
     let Some(ax_view) = drawing.views.get(cpl.ax_view_idx) else {
         return Vec::new();
     };
@@ -3200,18 +3519,14 @@ pub(crate) fn place_cutting_plane_labels(
         ]
     };
 
-    let sp0 = to_sheet(cpl.p0);
-    let sp1 = to_sheet(cpl.p1);
+    let path: Vec<[f64; 2]> = cpl.path().into_iter().map(to_sheet).collect();
+    // The unit direction from `a` to `b`, sheet space.
+    let run_to = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+        (dx / len, dy / len)
+    };
 
-    // Direction from p0 to p1 (unit, sheet space).
-    let dx = sp1[0] - sp0[0];
-    let dy = sp1[1] - sp0[1];
-    let len = (dx * dx + dy * dy).sqrt().max(1e-9);
-    let (udx, udy) = (dx / len, dy / len);
-    // Perpendicular to the line (for the sideways fallback candidates).
-    let (pdx, pdy) = (-udy, udx);
-
-    let label_text = "A";
     // The letter is bold: its capital A is about 0.72 em wide.
     let half_w = 0.72 * font * 0.5;
 
@@ -3242,6 +3557,7 @@ pub(crate) fn place_cutting_plane_labels(
                 | SheetItemKind::ViewLabel
                 | SheetItemKind::HoleTag
                 | SheetItemKind::NoteText
+                | SheetItemKind::CuttingPlaneLabel
                 | SheetItemKind::HoleTableText => r.intersects(&it.bbox, -LETTER_TEXT_CLEAR_MM),
                 SheetItemKind::ViewGeometry | SheetItemKind::HoleTableBorder => {
                     r.intersects(&it.bbox, -0.5)
@@ -3261,7 +3577,11 @@ pub(crate) fn place_cutting_plane_labels(
     // candidate wins, then the nearest sideways place in half millimetres; if
     // all collide the legacy 4 mm anchor is used and the
     // verifier reports the overlap.
-    let place_end = |tip: [f64; 2], out_dx: f64, out_dy: f64| -> SheetItem {
+    let place_end = |tip: [f64; 2], next: [f64; 2]| -> SheetItem {
+        // Outward: away from the line's next point; and square to that.
+        let (in_dx, in_dy) = run_to(tip, next);
+        let (out_dx, out_dy) = (-in_dx, -in_dy);
+        let (pdx, pdy) = (-in_dy, in_dx);
         let at = |out: f64, perp: f64| -> [f64; 2] {
             [
                 tip[0] + out * out_dx + perp * pdx,
@@ -3303,16 +3623,20 @@ pub(crate) fn place_cutting_plane_labels(
             kind: SheetItemKind::CuttingPlaneLabel,
             bbox: bbox_at(chosen[0], chosen[1]),
             owner_view: Some(cpl.ax_view_idx),
-            text: Some(label_text.to_string()),
+            text: Some(section.letter.clone()),
         }
     };
 
-    vec![
-        // p0 end: outward = away from p1.
-        place_end(sp0, -udx, -udy),
-        // p1 end: outward = away from p0.
-        place_end(sp1, udx, udy),
-    ]
+    match path.as_slice() {
+        [p0, next, ..] => {
+            let before = path[path.len() - 2];
+            vec![
+                place_end(*p0, *next),
+                place_end(path[path.len() - 1], before),
+            ]
+        }
+        _ => Vec::new(),
+    }
 }
 
 // ── GD&T annotation placement (Task 6) ────────────────────────────────────────
@@ -3630,7 +3954,7 @@ pub(crate) fn place_gdt_annotations(drawing: &Drawing, existing: &[SheetItem]) -
 // ── Dimension placement ────────────────────────────────────────────────────────
 
 /// Map a view-space point to SVG sheet coordinates.
-fn dim_to_sheet(view: &ProjectedView, sheet_h: f64, p: [f64; 2]) -> [f64; 2] {
+pub(crate) fn dim_to_sheet(view: &ProjectedView, sheet_h: f64, p: [f64; 2]) -> [f64; 2] {
     [
         view.position_mm[0] + p[0] * view.scale,
         (sheet_h - view.position_mm[1]) - p[1] * view.scale,
@@ -6547,15 +6871,44 @@ mod tests {
         }
     }
 
+    /// A place for a table has the table's size on every sheet, and the ink of
+    /// the sheet is kept off all of it. On an upright A4 the slot beside the
+    /// title block was squeezed to the paper there, and the squeezed strip was
+    /// free (part 081).
+    ///
+    /// Mutation: end the slot at the title block again -> 60 mm of table in a
+    /// strip of 6 -> RED.
+    #[test]
+    fn a_tables_place_has_the_tables_size() {
+        use crate::drawing::types::{Sheet, SheetOrientation};
+        let paper = TablePaper {
+            kind: TableKind::Hole,
+            w: 60.0,
+            h: 40.0,
+        };
+        for size in [SheetSize::A4, SheetSize::A3, SheetSize::A2] {
+            for orientation in [SheetOrientation::Portrait, SheetOrientation::Landscape] {
+                let sheet = Sheet { size, orientation };
+                for free in [true, false] {
+                    let (Ok(r) | Err(r)) = table_spot(&sheet, &[], paper, None, |_| free);
+                    assert!(
+                        (r.x1 - r.x0 - paper.w).abs() < 1e-9
+                            && (r.y1 - r.y0 - paper.h).abs() < 1e-9,
+                        "{sheet:?}: {r:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A tag wider than the paper beside its hole is set inside the outline,
     /// over the hole, and the extension lines on that side run past it:
     /// "A1, B1" on a hole 6 mm from the part's left edge took the height of
     /// the hole on both sides, and a location ending there had no lane at
     /// any distance.
     ///
-    /// Mutation: centre the tag on its hole in `hole_tag_on_hole` (drop the
-    /// clamp) -> the reserved place stands 3.3 mm out of the outline and the
-    /// location is not placed -> RED.
+    /// Mutation: drop `within` from `hole_tag_homes` -> a reserved place stands
+    /// out of the outline -> RED.
     #[test]
     fn a_wide_hole_tag_leaves_the_outline_edge_to_the_extension_lines() {
         let letters = Lettering::for_capitals(3.5);
@@ -6581,9 +6934,11 @@ mod tests {
                 "{r:?} out of {outline:?}"
             );
             let c = hole_tag_centre(&d.views[0], s.axial_centre.expect("centre"), h);
+            let near = [c[0].clamp(r.x0, r.x1), c[1].clamp(r.y0, r.y1)];
+            let gap = (near[0] - c[0]).hypot(near[1] - c[1]) - 1.2 * d.views[0].scale;
             assert!(
-                r.x0 < c[0] && c[0] < r.x1 && r.y0 < c[1] && c[1] < r.y1,
-                "{r:?} is on its hole at {c:?}"
+                (0.0..1.0).contains(&gap),
+                "{r:?} is beside its hole at {c:?}"
             );
         }
         let placed = place_dimensions_among(
@@ -6600,6 +6955,206 @@ mod tests {
             &[],
         );
         assert_eq!(placed.len(), 1, "the location beside the tags is drawn");
+
+        // A line of the part through every place: no place is clean, and the
+        // tags still stay inside.
+        d.views[0].polylines.extend((0..=40).map(|i| {
+            let y = -10.0 + 0.5 * f64::from(i);
+            Polyline2d::from_points(vec![[-10.0, y], [10.0, y]])
+        }));
+        let ink = outline_ink(&d.views[0], h);
+        for r in hole_tag_reservations(&d, &sites, h) {
+            assert!(!clear_of_ink(&r, 0.0, &ink), "{r:?} is on a line");
+            assert!(
+                r.x0 >= outline.x0 - 1e-9 && r.x1 <= outline.x1 + 1e-9,
+                "{r:?} out of {outline:?}"
+            );
+        }
+    }
+
+    /// Four small holes in a row, 5 mm apart on the paper: no tag is printed
+    /// over a hole, its own or a neighbour's. A hole the letters fit in keeps
+    /// its tag inside. On a benchmark sheet A3, A4, A7 and A8 each covered the
+    /// mark of the hole before. A small hole beside a wide one, up and to the
+    /// right of it, may not have its tag there; nor when its own place is
+    /// taken and it has to look for the next.
+    ///
+    /// Mutation: put the tag on its hole's centre whatever its size, or drop
+    /// `clear_of_rims` from the homes or from the free test -> RED.
+    #[test]
+    fn a_hole_tag_covers_no_hole() {
+        let letters = Lettering::for_capitals(3.5);
+        let mut d = Drawing::new("tags", SheetSize::A2);
+        let mut view = simple_view("TOP", ProjectionType::Top, [300.0, 200.0]);
+        view.polylines = vec![Polyline2d::from_points(vec![
+            [-80.0, -80.0],
+            [80.0, -80.0],
+            [80.0, 80.0],
+            [-80.0, 80.0],
+            [-80.0, -80.0],
+        ])];
+        view.scale = 0.5;
+        d.add_view(view);
+        d.axial_view_idx = Some(0);
+        let h = d.sheet().height();
+        let mut sites: Vec<HoleSite> = [0.0, 10.0, 20.0, 30.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| tag_site(&format!("A{}", i + 1), [x, 0.0]))
+            .collect();
+        let mut wide = tag_site("B1", [-40.0, 0.0]);
+        wide.diameter_mm = 36.0;
+        sites.push(wide);
+        sites.push(tag_site("C1", [-57.0, -17.0]));
+        let rims = hole_tag_rims(&d.views[0], &hole_tag_groups(&sites), h);
+        assert_eq!(rims.len(), 6, "fixture: six holes");
+        let homes = hole_tag_reservations(&d, &sites, h);
+        let placed = place_hole_tags(
+            &d.views[0],
+            0,
+            &sites,
+            h,
+            letters,
+            Rect2 {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 584.0,
+                y1: 410.0,
+            },
+            vec![homes[5]],
+            &[],
+        );
+        assert_eq!((homes.len(), placed.len()), (6, 6));
+        let boxes: Vec<Rect2> = placed.iter().map(|(_, item)| item.bbox).collect();
+        for (i, b) in homes.iter().chain(&boxes).enumerate() {
+            for &([cx, cy], r) in &rims {
+                let over = cx > b.x0 - r && cx < b.x1 + r && cy > b.y0 - r && cy < b.y1 + r;
+                assert!(
+                    !over || r > 5.0,
+                    "{i}: {b:?} is over the hole at {cx}, {cy}"
+                );
+                // The wide hole's rim: all of the tag is on one side of it.
+                let nearest = [cx.clamp(b.x0, b.x1), cy.clamp(b.y0, b.y1)];
+                let out = (nearest[0] - cx).hypot(nearest[1] - cy) > r;
+                let within = [b.x0, b.x1]
+                    .iter()
+                    .all(|x| [b.y0, b.y1].iter().all(|y| (x - cx).hypot(y - cy) < r));
+                assert!(out || within, "{i}: {b:?} is across the rim at {cx}, {cy}");
+            }
+        }
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(boxes[i + 1..].iter().all(|b| !a.intersects(b, 0.0)));
+        }
+        let ([cx, cy], _) = rims[4];
+        let b1 = placed[4].0.text_anchor;
+        assert!(
+            (b1[0] - cx).hypot(b1[1] - cy) < 1e-9,
+            "B1 is inside its hole"
+        );
+    }
+
+    /// A small hole 4 mm from a plate's top edge and 4 mm from an edge that runs
+    /// up its left: its tag goes below right, where neither edge runs through it.
+    /// Boxed in on every side, it goes out on a leader.
+    ///
+    /// Mutation: call every place clean -> it stands above right, across the
+    /// top edge -> RED.
+    #[test]
+    fn a_hole_tag_is_not_printed_across_the_parts_edge() {
+        let letters = Lettering::for_capitals(3.5);
+        let h = 420.0;
+        let place = |lines: Vec<Vec<[f64; 2]>>| {
+            let mut view = simple_view("FRONT", ProjectionType::Front, [300.0, 200.0]);
+            view.polylines = lines.into_iter().map(Polyline2d::from_points).collect();
+            let sites = [tag_site("A1", [0.0, 0.0])];
+            let frame = Rect2 {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 584.0,
+                y1: 410.0,
+            };
+            let mut placed = place_hole_tags(&view, 0, &sites, h, letters, frame, vec![], &[]);
+            let (tag, item) = placed.remove(0);
+            assert!(
+                clear_of_ink(&item.bbox, 0.9, &outline_ink(&view, h)),
+                "{tag:?}"
+            );
+            tag
+        };
+        // The step above keeps the paper over the edge within the outline.
+        let step = vec![[-4.0, -40.0], [-4.0, 4.0], [40.0, 4.0], [40.0, 40.0]];
+        let far = vec![[-60.0, -40.0], [-60.0, 40.0], [60.0, 40.0], [60.0, -40.0]];
+        let tag = place(vec![step, far.clone()]);
+        assert!(tag.leader.is_none(), "{tag:?}");
+        assert!(tag.text_anchor[0] > 300.0 && tag.text_anchor[1] > h - 200.0);
+        // A line half a millimetre over the first place: near enough to print into
+        // the letters. Mutation: ask for bare paper only -> the tag stays there -> RED.
+        let half = hole_tag_half_extent("A1", letters);
+        let first = hole_tag_places([300.0, h - 200.0], &[1.2], half)[0];
+        let over = h - 200.0 - (first.y0 - 0.5);
+        let tag = place(vec![vec![[-60.0, over], [60.0, over]], far.clone()]);
+        assert!(tag.leader.is_none(), "{tag:?}");
+        assert!(tag.text_anchor[1] > h - 200.0, "{tag:?} is under the line");
+        let boxed = [[-3.0, -3.0], [3.0, -3.0], [3.0, 3.0], [-3.0, 3.0]];
+        let boxed = boxed.iter().cycle().take(5).copied().collect();
+        assert!(place(vec![boxed, far]).leader.is_some());
+    }
+
+    /// A bore and its counterbore share one tag. It covers neither circle, and
+    /// where only the paper beside the part is free it goes there on a leader. On
+    /// a benchmark block "A3, B3" was printed over the bore, and "A2, B2" stood
+    /// alone off the part.
+    ///
+    /// Mutation: keep only the larger diameter of an axis -> the tag is on the
+    /// bore; drop `inside_outline` from the places without a leader -> RED.
+    #[test]
+    fn a_tag_of_a_counterbored_hole_covers_neither_circle() {
+        let letters = Lettering::for_capitals(3.5);
+        let mut view = simple_view("FRONT", ProjectionType::Front, [300.0, 200.0]);
+        view.polylines = vec![Polyline2d::from_points(vec![
+            [-20.0, -20.0],
+            [20.0, -20.0],
+            [20.0, 20.0],
+            [-20.0, 20.0],
+            [-20.0, -20.0],
+        ])];
+        view.scale = 2.0;
+        let h = 420.0;
+        let mut bore = tag_site("A1", [-12.0, 12.0]);
+        bore.diameter_mm = 5.1;
+        let mut mouth = tag_site("B1", [-12.0, 12.0]);
+        mouth.diameter_mm = 18.0;
+        let sites = [bore, mouth];
+        let rims = hole_tag_rims(&view, &hole_tag_groups(&sites), h);
+        assert_eq!(rims.len(), 2, "fixture: two circles, one axis");
+        let place = |obstacles: Vec<Rect2>| {
+            let frame = Rect2 {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 584.0,
+                y1: 410.0,
+            };
+            let mut placed = place_hole_tags(&view, 0, &sites, h, letters, frame, obstacles, &[]);
+            assert_eq!(placed.len(), 1, "one axis, one tag");
+            placed.remove(0)
+        };
+        let (_, item) = place(Vec::new());
+        assert!(clear_of_rims(&item.bbox, &rims), "{:?}", item.bbox);
+        // All of the part right of the hole's left rim is taken.
+        let ([cx, cy], r) = rims[1];
+        let taken = Rect2 {
+            x0: cx - r + 1.0,
+            y0: cy - 60.0,
+            x1: cx + 80.0,
+            y1: cy + 60.0,
+        };
+        let (tag, item) = place(vec![taken]);
+        assert!(
+            !inside_outline(&view, h, &item.bbox),
+            "fixture: off the part"
+        );
+        assert!(clear_of_rims(&item.bbox, &rims), "{:?}", item.bbox);
+        assert!(tag.leader.is_some(), "{tag:?}");
     }
 
     /// A hole tag whose bore is crowded -- small holes close together, drawn
@@ -6886,8 +7441,13 @@ mod tests {
             near[0] + 0.25 * (far[0] - near[0]),
             near[1] + 0.25 * (far[1] - near[1]),
         ];
-        // Sheet (y down) to the view's coordinates (scale 1).
-        let centre = [mid[0] - 200.0, (h - 150.0) - mid[1]];
+        // Sheet (y down) to the view's coordinates (scale 1). The tag of a
+        // small hole stands beside it: put the hole where its tag lands on the
+        // leg.
+        let on_view = |p: [f64; 2]| [p[0] - 200.0, (h - 150.0) - p[1]];
+        let there = compute_layout(&sheet(vec![tag_site("A1", on_view(mid))]));
+        let beside = there.hole_tags.first().expect("a tag").text_anchor;
+        let centre = on_view([2.0 * mid[0] - beside[0], 2.0 * mid[1] - beside[1]]);
         assert!(
             centre[0].abs() < 10.0 && centre[1].abs() < 10.0,
             "fixture: the leg crosses the view, the hole is in it: {centre:?}"
@@ -6932,6 +7492,17 @@ mod tests {
     fn a_tag_leaving_its_hole_keeps_off_a_later_tags_place() {
         let mut view = simple_view("TOP", ProjectionType::Top, [100.0, 100.0]);
         view.scale = 0.5;
+        // A plate both holes are well inside: its edge crosses neither tag.
+        view.polylines = vec![Polyline2d::from_points(
+            [
+                [-40.0, -40.0],
+                [40.0, -40.0],
+                [40.0, 40.0],
+                [-40.0, 40.0],
+                [-40.0, -40.0],
+            ]
+            .to_vec(),
+        )];
         // A1's bore at sheet (100, 197); A2's at (105.8, 197), where A1's
         // east place on its hole would be.
         let sites = [tag_site("A1", [0.0, 0.0]), tag_site("A2", [11.6, 0.0])];
@@ -6960,8 +7531,7 @@ mod tests {
         assert_eq!(placed.len(), 2);
         let (a2, a2_item) = &placed[1];
         assert!(
-            (a2.text_anchor[0] - 105.8).abs() < 1e-9
-                && (a2.text_anchor[1] - 197.0).abs() < 1e-9
+            (a2.text_anchor[0] - 105.8).hypot(a2.text_anchor[1] - 197.0) < 6.0
                 && a2.leader.is_none(),
             "A2 left its hole: {a2:?}"
         );
@@ -7292,6 +7862,210 @@ mod tests {
     /// only of their numbers: it is placed after them, and on NIST CTC 03 the
     /// line of '211.46' ran through it.
     ///
+    /// A section lettered A with this cutting line.
+    fn lettered(
+        cpl: &crate::drawing::dimensioning::CuttingPlaneLine,
+    ) -> crate::drawing::types::SheetSection {
+        crate::drawing::types::SheetSection {
+            letter: "A".to_string(),
+            plane: crate::drawing::types::SectionSemantics {
+                origin: [0.0; 3],
+                normal: [1.0, 0.0, 0.0],
+                section_view_idx: 0,
+            },
+            steps: None,
+            line: Some(cpl.clone()),
+        }
+    }
+
+    /// Two sections marked on one view, their lines a letter apart: B's
+    /// letters stand clear of A's.
+    ///
+    /// Mutation: drop the `CuttingPlaneLabel` arm from
+    /// `place_cutting_plane_labels` -> "B" lands beside "A" -> RED.
+    #[test]
+    fn a_second_section_letter_keeps_clear_of_the_first() {
+        let mut d = Drawing::new("letters", SheetSize::A3);
+        d.add_view(simple_view("TOP", ProjectionType::Top, [100.0, 100.0]));
+        for (letter, x) in [("A", 0.0), ("B", 3.0)] {
+            let mut s = lettered(&crate::drawing::dimensioning::CuttingPlaneLine {
+                ax_view_idx: 0,
+                p0: [x, -10.0],
+                p1: [x, 10.0],
+                corners: Vec::new(),
+                arrow_dir: [1.0, 0.0],
+            });
+            s.letter = letter.to_string();
+            d.sections.push(s);
+        }
+        let layout = compute_layout(&d);
+        let ends: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|it| it.kind == SheetItemKind::CuttingPlaneLabel)
+            .collect();
+        let texts: Vec<_> = ends.iter().filter_map(|it| it.text.as_deref()).collect();
+        assert_eq!(texts, ["A", "A", "B", "B"]);
+        for a in &ends[..2] {
+            for b in &ends[2..] {
+                assert!(
+                    !a.bbox.intersects(&b.bbox, -LETTER_TEXT_CLEAR_MM),
+                    "{:?} reads into {:?}",
+                    a.bbox,
+                    b.bbox
+                );
+            }
+        }
+    }
+
+    /// Written notes that would run up into a view are refused.
+    ///
+    /// Mutation: skip the `covered` comparison of `plan_notes` -> they lie on
+    /// the view -> RED.
+    #[test]
+    fn notes_that_would_lie_on_a_view_are_refused() {
+        use crate::drawing::sheet_notes::{plan_notes, MOST_NOTES};
+        let mut d = Drawing::new("notes", SheetSize::A3);
+        d.add_view(simple_view("FRONT", ProjectionType::Front, [50.0, 60.0]));
+        plan_notes(&d, &["NO PAINT.".to_string()], "Claude").expect("one fits below the view");
+        let many: Vec<String> = (0..MOST_NOTES)
+            .map(|i| format!("NOTE {i}: SEE THE PROCESS SHEET."))
+            .collect();
+        let r = plan_notes(&d, &many, "Claude").expect_err("no paper for twelve");
+        assert_eq!(r.reason, "no_room");
+    }
+
+    /// A new view leaves the lines of the dimensions their paper, not only their
+    /// numbers: here four heights stand left of the view, the outer one further
+    /// out than the paper the view itself keeps, its number half way up.
+    ///
+    /// Mutation: count the boxes alone -> the view lies on the line -> RED.
+    #[test]
+    fn a_new_view_keeps_off_a_dimensions_line() {
+        let mut d = Drawing::new("paper", SheetSize::A3);
+        let mut v = simple_view("TOP", ProjectionType::Top, [150.0, 150.0]);
+        v.scale = 8.0;
+        v.dimensions = ["14", "16", "18", "20"]
+            .iter()
+            .zip([4.0, 6.0, 8.0, 10.0])
+            .map(|(label, top)| len_dim(label, [-10.0, -10.0], [-10.0, top]))
+            .collect();
+        d.add_view(v);
+        let h = d.sheet().height();
+        let view = view_geometry_rect(&d.views[0], h).expect("the view's rect");
+        let lines: Vec<_> = compute_layout(&d)
+            .dimensions
+            .iter()
+            .flat_map(placed_line_segments)
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .flatten()
+                .any(|p| p[0] < view.x0 - VIEW_PLACEMENT_CLEARANCE_MM - 10.0),
+            "a height stands beyond the view's own paper"
+        );
+        // Aimed at each end of the line, far from the number.
+        for target in lines.iter().flatten() {
+            let mut small = simple_view("DETAIL B", ProjectionType::Top, [0.0, 0.0]);
+            small.scale = 0.5;
+            small.position_mm = free_view_position_near(&d, &small, *target).expect("paper for it");
+            let r = view_geometry_rect(&small, h).expect("its rect");
+            assert!(
+                !lines.iter().any(|l| segment_crosses_rect(l, &r)),
+                "{r:?} lies on {target:?}"
+            );
+        }
+    }
+
+    /// The thick end and the arrow of a cutting line stand on paper a title and
+    /// a hole's tag want: part 034's "A2, B2" was printed on the arrow, part 081's
+    /// "FRONT" across it.
+    ///
+    /// Mutation: no boxes for the ends -> both are printed on them -> RED.
+    #[test]
+    fn titles_and_tags_keep_off_a_cutting_lines_ends() {
+        let mut d = Drawing::new("ends", SheetSize::A3);
+        d.add_view(simple_view("TOP", ProjectionType::Top, [100.0, 100.0]));
+        for (p0, p1, arrow_dir) in [
+            ([-5.0, -14.0], [-5.0, 14.0], [1.0, 0.0]),
+            ([-14.0, 0.0], [14.0, 0.0], [0.0, 1.0]),
+        ] {
+            d.sections
+                .push(lettered(&crate::drawing::dimensioning::CuttingPlaneLine {
+                    ax_view_idx: 0,
+                    p0,
+                    p1,
+                    corners: Vec::new(),
+                    arrow_dir,
+                }));
+        }
+        let h = d.sheet().height();
+        let ends = cutting_line_ends(&d, Some(0), h);
+        assert_eq!(ends.len(), 4);
+        assert!(cutting_line_ends(&d, Some(1), h).is_empty());
+        // The upper end of the upright line, its arrow pointing right.
+        let at = |x: f64, y: f64| Rect2 {
+            x0: x,
+            y0: y,
+            x1: x,
+            y1: y,
+        };
+        assert!(ends
+            .iter()
+            .any(|e| e.intersects(&at(95.0, h - 114.0), 0.0) && e.x0 < 95.0 - AR_L + 1e-9));
+        for title in place_view_labels(&d, &[]) {
+            assert!(
+                !ends.iter().any(|e| e.intersects(&title.bbox, 0.0)),
+                "{title:?}"
+            );
+        }
+        // A hole at the right edge, whose tag has no paper on the part.
+        let sites = [tag_site("A2, B2", [8.0, 0.0])];
+        d.axial_view_idx = Some(0);
+        let (tags, items) = place_hole_table(&d, &sites, h, &[], &[]);
+        assert_eq!(tags.len(), 1);
+        for tag in items.iter().filter(|i| i.kind == SheetItemKind::HoleTag) {
+            assert!(
+                !ends.iter().any(|e| e.intersects(&tag.bbox, 0.0)),
+                "{tag:?}"
+            );
+        }
+    }
+
+    /// The notes stand inside the frame and off the title block on every paper,
+    /// either way up; the units note is never cut into single words.
+    ///
+    /// Mutation: never lift the notes -> an upright A4 prints them down the block's
+    /// side, one word to a line and over it -> RED.
+    #[test]
+    fn the_notes_keep_off_the_title_block_on_every_paper() {
+        use SheetSize::{A0, A1, A2, A3, A4};
+        for size in [A0, A1, A2, A3, A4] {
+            for sheet in [size.landscape(), size.portrait()] {
+                let mut d = Drawing::new("notes", size);
+                d.orientation = sheet.orientation;
+                let layout = compute_layout(&d);
+                let block = title_block_rect(&d.sheet());
+                let frame = super::super::svg::frame_rect(&d.sheet());
+                let notes: Vec<_> = layout
+                    .items
+                    .iter()
+                    .filter(|i| i.kind == SheetItemKind::NoteText)
+                    .collect();
+                assert!((3..=6).contains(&notes.len()), "{sheet:?}: {notes:?}");
+                for n in notes {
+                    let b = n.bbox;
+                    assert!(!b.intersects(&block, -0.5), "{sheet:?}: {n:?}");
+                    assert!(
+                        b.x0 > frame.x0 && b.x1 < frame.x1 && b.y1 < frame.y1,
+                        "{sheet:?}: {n:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Mutation: drop the dimension lines from `place_cutting_plane_labels`'
     /// collision test -> the letter lands on the line -> RED.
     #[test]
@@ -7302,6 +8076,7 @@ mod tests {
             ax_view_idx: 0,
             p0: [-10.0, 0.0],
             p1: [10.0, 0.0],
+            corners: Vec::new(),
             arrow_dir: [0.0, 1.0],
         };
         // The p1 end is at sheet (110, 197); its first place is 4 mm beyond,
@@ -7333,7 +8108,8 @@ mod tests {
             lettering: Lettering::for_capitals(2.5),
             arc: None,
         };
-        let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &[], std::slice::from_ref(&pd));
+        let letters =
+            place_cutting_plane_labels(&d, &lettered(&cpl), 297.0, &[], std::slice::from_ref(&pd));
         assert_eq!(letters.len(), 2);
         for l in &letters {
             assert!(
@@ -7393,6 +8169,7 @@ mod tests {
             ax_view_idx: 0,
             p0: [-10.0, 0.0],
             p1: [10.0, 0.0],
+            corners: Vec::new(),
             arrow_dir: [0.0, 1.0],
         };
         // The p1 end is at sheet (110, 197).
@@ -7408,7 +8185,7 @@ mod tests {
             text: Some("ladder".to_string()),
         };
         let existing = vec![block(150.0, 197.3), block(205.1, 250.0)];
-        let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &existing, &[]);
+        let letters = place_cutting_plane_labels(&d, &lettered(&cpl), 297.0, &existing, &[]);
         let end = letters
             .iter()
             .find(|l| l.bbox.x0 > 110.0)
@@ -7447,9 +8224,10 @@ mod tests {
                 ax_view_idx: 0,
                 p0: [x, y + 30.0],
                 p1: [x, y],
+                corners: Vec::new(),
                 arrow_dir: [1.0, 0.0],
             };
-            let placed = place_cutting_plane_labels(&d, &cpl, h, &[mark], &[]);
+            let placed = place_cutting_plane_labels(&d, &lettered(&cpl), h, &[mark], &[]);
             for l in &placed {
                 assert!(
                     !l.bbox.intersects(&paper, -LETTER_TEXT_CLEAR_MM + 1e-9),
@@ -7474,6 +8252,7 @@ mod tests {
             ax_view_idx: 0,
             p0: [-10.0, 0.0],
             p1: [10.0, 0.0],
+            corners: Vec::new(),
             arrow_dir: [0.0, 1.0],
         };
         // The p1 end is at sheet (110, 197); its first place is 4 mm beyond,
@@ -7492,7 +8271,7 @@ mod tests {
             text: Some("92".to_string()),
         };
         let existing = vec![number(107.7, 112.2)];
-        let letters = place_cutting_plane_labels(&d, &cpl, 297.0, &existing, &[]);
+        let letters = place_cutting_plane_labels(&d, &lettered(&cpl), 297.0, &existing, &[]);
         let gap = |a: &Rect2, b: &Rect2| -> f64 {
             let dx = (a.x0 - b.x1).max(b.x0 - a.x1).max(0.0);
             let dy = (a.y0 - b.y1).max(b.y0 - a.y1).max(0.0);
@@ -7646,6 +8425,74 @@ mod tests {
                 "label must stay within 30 mm of its view; dx={dx:.1} dy={dy:.1}"
             );
         }
+    }
+
+    /// A section's hole axes stand out past its outline, straight through the
+    /// place its title takes: the title goes above their ends, still over the
+    /// view's left edge. One that nothing crosses stays where it was.
+    ///
+    /// Mutation: leave the centre lines out of what a title avoids -> the title
+    /// is crossed; take the raised slot away -> it leaves the left edge -> RED.
+    ///
+    /// Mutation 2: take a slot outside the frame -> at the top of the sheet the
+    /// title is printed over the border; take the beside-the-line slots away ->
+    /// it leaves its row -> RED.
+    #[test]
+    fn a_view_title_stands_clear_of_the_centre_lines() {
+        let title_at = |y: f64, lines: Vec<[f64; 4]>| {
+            let mut dwg = Drawing::new("t", SheetSize::A3);
+            let mut v = simple_view("TOP", ProjectionType::Front, [100.0, y]);
+            v.centerlines = lines
+                .into_iter()
+                .map(|s| super::super::centerlines::Centerline {
+                    kind: "axis".to_string(),
+                    segments: vec![s],
+                    entities: Vec::new(),
+                })
+                .collect();
+            dwg.add_view(v);
+            let layout = compute_layout(&dwg);
+            let of = |kind| {
+                let mut items = layout.items.iter().filter(|i| i.kind == kind);
+                items.next().expect("item").bbox
+            };
+            let lines: Vec<Rect2> =
+                centre_line_rects(&dwg.views[0], dwg.sheet().height()).collect();
+            (
+                of(SheetItemKind::ViewLabel),
+                of(SheetItemKind::ViewGeometry),
+                lines,
+            )
+        };
+        let title = |lines| title_at(150.0, lines);
+        let (plain, view, _) = title(Vec::new());
+        assert!((plain.x0 - view.x0).abs() < 1e-9 && plain.y1 < view.y0);
+
+        let axis = |x: f64| [x, -13.0, x, 13.0];
+        let (raised, _, lines) = title(vec![axis(-6.0), axis(0.0), axis(6.0)]);
+        assert!(lines.iter().any(|l| l.intersects(&plain, 0.0)), "fixture");
+        assert!(
+            !lines.iter().any(|l| l.intersects(&raised, 0.0)),
+            "{raised:?} {lines:?}"
+        );
+        assert!((raised.x0 - view.x0).abs() < 1e-9, "{raised:?}");
+        assert!(view.y0 - raised.y1 < 6.0, "close to its view: {raised:?}");
+
+        // At the top of the sheet there is no room above the line's end: the
+        // title keeps its row and stands past the line.
+        let (h, top) = (
+            SheetSize::A3.landscape().height(),
+            view.y0 - (297.0 - 150.0),
+        );
+        let y = h - (10.0 + 6.0 - top);
+        let (beside, view, lines) = title_at(y, vec![axis(-8.0)]);
+        assert!((view.y0 - 16.0).abs() < 1e-9, "fixture: {view:?}");
+        assert!(beside.y0 >= 10.0, "inside the frame: {beside:?}");
+        assert!((view.y0 - beside.y1 - (view.y0 - 16.0)).abs() < 6.0 && beside.y1 < view.y0);
+        assert!(
+            beside.x0 > lines[0].x1 && beside.x0 < lines[0].x1 + LABEL_GAP,
+            "{beside:?} {lines:?}"
+        );
     }
 
     /// SVG must ink every dimension at the EXACT anchor the layout computed.

@@ -37,7 +37,7 @@ use std::collections::HashSet;
 /// part's outer radius, floored at 1 mm so tiny parts are not over-strict).
 const REL_TOL: f64 = 1e-6;
 /// Angular tolerance for equal spacing, degrees.
-const ANGLE_TOL_DEG: f64 = 1e-4;
+pub(super) const ANGLE_TOL_DEG: f64 = 1e-4;
 
 /// Equally spaced holes on a common circle, stated as one callout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

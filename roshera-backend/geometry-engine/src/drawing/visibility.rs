@@ -871,6 +871,68 @@ fn is_parameterization_seam(
             .is_some()
 }
 
+/// Whether an edge is only where two faces of ONE curved surface meet, and is
+/// not the outline seen along `w`: no edge of the part, so no line.
+///
+/// Many systems write a bore as two half cylinders. The two joints between
+/// them were drawn like edges: a full line down the middle of every bore a
+/// section cut, a hidden one down the middle of every bore seen from the side.
+///
+/// A joint where the surface turns away from the viewer all along IS the
+/// outline, and is kept: [`synthesize_silhouettes`] and [`face_outlines`] leave
+/// a line on a face's own border to the edge that is there.
+pub(super) fn is_joint_inside_a_surface(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    faces: [FaceId; 2],
+    w: Vector3,
+) -> bool {
+    use crate::primitives::face::FaceOrientation;
+    /// Sine of the angle within which the surface still turns away here: twice
+    /// the angle [`face_outlines`] looks to each side of a line.
+    const TURNS_AWAY: f64 = 2e-4;
+    let tolerance = crate::math::Tolerance::default();
+    let side = |f: FaceId| {
+        let face = model.faces.get(f)?;
+        let sign = match face.orientation {
+            FaceOrientation::Forward => 1.0,
+            FaceOrientation::Backward => -1.0,
+        };
+        Some((model.surfaces.get(face.surface_id)?, sign))
+    };
+    let (Some((a, sign_a)), Some((b, sign_b))) = (side(faces[0]), side(faces[1])) else {
+        return false;
+    };
+    if crate::operations::boolean::coincident_surfaces(a, b, &tolerance).is_none() {
+        return false;
+    }
+    let Some(edge) = model.edges.get(edge_id) else {
+        return false;
+    };
+    let Some(curve) = model.curves.get(edge.curve_id) else {
+        return false;
+    };
+    let mut off_the_outline = false;
+    // Short of the ends: a cone's joint may run into its point.
+    for along in [0.1, 0.5, 0.9] {
+        let t = edge.param_range.start + (edge.param_range.end - edge.param_range.start) * along;
+        let outward = |s: &dyn crate::primitives::surface::Surface, sign: f64| {
+            let p = curve.point_at(t).ok()?;
+            let (u, v) = s.closest_point(&p, tolerance).ok()?;
+            Some(s.normal_at(u, v).ok()?.normalize().ok()? * sign)
+        };
+        let (Some(na), Some(nb)) = (outward(a, sign_a), outward(b, sign_b)) else {
+            return false;
+        };
+        // Two sides of one sheet, not one side of it.
+        if na.dot(&nb) <= 0.0 {
+            return false;
+        }
+        off_the_outline |= na.dot(&w).abs() > TURNS_AWAY;
+    }
+    off_the_outline
+}
+
 /// Largest turn between two flat facets that still reads as one faceted
 /// surface rather than a bend a drafter would draw.
 const FACET_SEAM_MAX_TURN_DEG: f64 = 20.0;
@@ -1008,8 +1070,34 @@ fn synth_torus_silhouette(
     ctx: &ViewOcclusionCtx,
     out: &mut ViewEdges,
 ) {
+    let n = samples_per_curve.clamp(8, 64);
+    for [a, b] in torus_folds(torus, surface, w) {
+        // Round the axis it is a whole ring or a long arc: more points.
+        let n = if a[1] == b[1] { n.max(48) } else { n };
+        emit_param_silhouette(
+            model,
+            face_id,
+            face,
+            surface,
+            vm,
+            |t| (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t),
+            n,
+            ctx,
+            out,
+        );
+    }
+}
+
+/// The folds of a torus band for a viewer looking along `w`, in the surface's
+/// own parameters (see [`synth_torus_silhouette`]).
+fn torus_folds(
+    torus: &crate::primitives::surface::Torus,
+    surface: &dyn crate::primitives::surface::Surface,
+    w: Vector3,
+) -> Vec<[[f64; 2]; 2]> {
+    let mut folds = Vec::new();
     let Some([u0, u1, v0, v1]) = torus.param_limits else {
-        return;
+        return folds;
     };
     let axis = torus.axis.normalize().unwrap_or(torus.axis);
     let wa = w.dot(&axis);
@@ -1019,7 +1107,6 @@ fn synth_torus_silhouette(
         let span = u1 - u0;
         span >= tau - 1e-9 || (u - u0).rem_euclid(tau) <= span + 1e-9
     };
-    let n = samples_per_curve.clamp(8, 64);
     if wa.abs() < TOL {
         // Radial direction at azimuth u: e(u) = cos u · e(0) + sin u · e(π/2).
         let radial = |u: f64| -> Option<Vector3> {
@@ -1028,7 +1115,7 @@ fn synth_torus_silhouette(
             (r - axis * r.dot(&axis)).normalize().ok()
         };
         let (Some(e0), Some(e90)) = (radial(0.0), radial(std::f64::consts::FRAC_PI_2)) else {
-            return;
+            return folds;
         };
         // e(u)·w = A cos u + B sin u = 0.
         let (a, b) = (e0.dot(&w), e90.dot(&w));
@@ -1036,17 +1123,7 @@ fn synth_torus_silhouette(
         for u in [u_a, u_a + std::f64::consts::PI] {
             let u = u.rem_euclid(tau);
             if u_in_face(u) {
-                emit_param_silhouette(
-                    model,
-                    face_id,
-                    face,
-                    surface,
-                    vm,
-                    |t| (u, v0 + (v1 - v0) * t),
-                    n,
-                    ctx,
-                    out,
-                );
+                folds.push([[u, v0], [u, v1]]);
             }
         }
     } else if (1.0 - wa.abs()) < TOL {
@@ -1054,20 +1131,125 @@ fn synth_torus_silhouette(
             let inside =
                 (v - v0).rem_euclid(tau) > 1e-6 && (v1 - v0) - (v - v0).rem_euclid(tau) > 1e-6;
             if inside {
-                emit_param_silhouette(
-                    model,
-                    face_id,
-                    face,
-                    surface,
-                    vm,
-                    |t| (u0 + (u1 - u0) * t, v),
-                    n.max(48),
-                    ctx,
-                    out,
-                );
+                folds.push([[u0, v], [u1, v]]);
             }
         }
     }
+    folds
+}
+
+/// The lines in which one face turns away from a viewer looking along `w` and
+/// that are no edge of the part, as points on the surface `n` to a line, only
+/// where they lie on the face with the face on both sides: a line that is the
+/// face's own border is drawn as that edge.
+///
+/// The same lines the hidden-line views draw ([`synthesize_silhouettes`]),
+/// for a view that decides what is seen in another way (a section).
+pub(super) fn face_outlines(
+    model: &BRepModel,
+    face_id: FaceId,
+    w: Vector3,
+    n: usize,
+) -> Vec<Vec<Point3>> {
+    use crate::primitives::surface::{Sphere, Surface, Torus};
+    /// How far to each side the face is asked for, in the surface's angle.
+    const ASIDE: f64 = 1e-4;
+    /// Halvings that find where a line leaves the face.
+    const HALVINGS: usize = 24;
+    let Some(face) = model.faces.get(face_id) else {
+        return Vec::new();
+    };
+    let Some(surface) = model.surfaces.get(face.surface_id) else {
+        return Vec::new();
+    };
+    let n = n.max(2);
+    let on_face =
+        |u: f64, v: f64| crate::tessellation::surface::point_inside_face_uv(u, v, face, model);
+    // One line as a point and a face test over 0..1.
+    let trace = |at: &dyn Fn(f64) -> Option<Point3>, on: &dyn Fn(f64) -> bool| {
+        let border = |mut yes: f64, mut no: f64| {
+            for _ in 0..HALVINGS {
+                let mid = 0.5 * (yes + no);
+                if on(mid) {
+                    yes = mid;
+                } else {
+                    no = mid;
+                }
+            }
+            yes
+        };
+        let t = |i: usize| i as f64 / (n - 1) as f64;
+        let mut lines: Vec<Vec<Point3>> = Vec::new();
+        let mut line: Vec<Point3> = Vec::new();
+        for i in 0..n {
+            let here = on(t(i));
+            if here {
+                if i > 0 && line.is_empty() {
+                    line.extend(at(border(t(i), t(i - 1))));
+                }
+                line.extend(at(t(i)));
+            } else if !line.is_empty() {
+                line.extend(at(border(t(i - 1), t(i))));
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+        lines.push(line);
+        lines.retain(|l| l.len() >= 2);
+        lines
+    };
+    if let Some(sphere) = surface.as_any().downcast_ref::<Sphere>() {
+        let Some((e1, e2)) = w.normalize().ok().and_then(|n| {
+            let helper = if n.x.abs() < 0.9 {
+                Vector3::X
+            } else {
+                Vector3::Y
+            };
+            let e1 = n.cross(&helper).normalize().ok()?;
+            Some((e1, n.cross(&e1).normalize().ok()?))
+        }) else {
+            return Vec::new();
+        };
+        let tol = model.tolerance();
+        let point = |t: f64| {
+            let (s, c) = (t * std::f64::consts::TAU).sin_cos();
+            sphere.center + (e1 * c + e2 * s) * sphere.radius
+        };
+        return trace(&|t| Some(point(t)), &|t| {
+            sphere
+                .closest_point(&point(t), tol)
+                .is_ok_and(|(u, v)| on_face(u, v))
+        });
+    }
+    let segments = match surface.as_any().downcast_ref::<Torus>() {
+        Some(torus) => torus_folds(torus, surface, w),
+        None => ruled_generators(model, face, surface, w),
+    };
+    segments
+        .into_iter()
+        .flat_map(|[a, b]| {
+            let uv = move |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            // Across the line: the other parameter.
+            let aside = if a[0] == b[0] {
+                [ASIDE, 0.0]
+            } else {
+                [0.0, ASIDE]
+            };
+            trace(
+                &|t| {
+                    let [u, v] = uv(t);
+                    surface.point_at(u, v).ok()
+                },
+                &|t| {
+                    // A hair inside the line's ends: they lie on the border.
+                    let [u, v] = uv(t.clamp(1e-6, 1.0 - 1e-6));
+                    [1.0, -1.0].iter().all(|side| {
+                        let u = (u + side * aside[0]).rem_euclid(std::f64::consts::TAU);
+                        on_face(u, v + side * aside[1])
+                    })
+                },
+            )
+        })
+        .collect()
 }
 
 /// Emit an outline curve `t -> (u, v)`, `t ∈ [0, 1]`, of `surface` (sampled
@@ -1865,6 +2047,33 @@ fn synthesize_face_silhouette(
         return;
     }
 
+    for [[u, v_lo], [_, v_hi]] in ruled_generators(model, face, surface, w) {
+        emit_line_silhouette(
+            model,
+            *face_id,
+            face,
+            surface,
+            vm,
+            u,
+            v_lo,
+            v_hi,
+            samples_per_curve,
+            ctx,
+            out,
+        );
+    }
+}
+
+/// The straight lines in which a cylinder or cone face turns away from a
+/// viewer looking along `w`, each from end to end in the surface's own
+/// parameters. Whether a point of one is on the trimmed face is the caller's
+/// to ask.
+fn ruled_generators(
+    model: &BRepModel,
+    face: &Face,
+    surface: &dyn crate::primitives::surface::Surface,
+    w: Vector3,
+) -> Vec<[[f64; 2]; 2]> {
     // Cylinder / Cone share the same ruled-surface derivation: the
     // silhouette condition `n(u)·w = 0` reduces to `A cos u + B sin u =
     // C` with `A = w·x_dir`, `B = w·y_dir`, and `C = tan(half_angle) *
@@ -1882,7 +2091,7 @@ fn synthesize_face_silhouette(
     {
         (cone.apex, cone.axis, cone.ref_dir, Some(cone.half_angle))
     } else {
-        return;
+        return Vec::new();
     };
 
     let x_dir = ref_dir;
@@ -1896,13 +2105,13 @@ fn synthesize_face_silhouette(
         // View direction is (near-)parallel to the axis: looking straight
         // down a cylinder/cone shows only its end rim(s), no generator
         // line turns edge-on.
-        return;
+        return Vec::new();
     }
     let c = half_angle.map(|ha| ha.tan() * wz).unwrap_or(0.0);
     if c.abs() > r + DEGENERATE {
         // No real solution: this cone's flare never turns edge-on from
         // this view direction.
-        return;
+        return Vec::new();
     }
     let phi = wy.atan2(wx);
     let delta = (c / r).clamp(-1.0, 1.0).acos();
@@ -1912,28 +2121,17 @@ fn synthesize_face_silhouette(
     }
 
     let Some((v_lo, v_hi)) = face_axis_span(model, face, origin, axis) else {
-        return;
+        return Vec::new();
     };
     if !(v_hi > v_lo) {
-        return;
+        return Vec::new();
     }
 
-    for raw_u in candidates {
-        let u = raw_u.rem_euclid(std::f64::consts::TAU);
-        emit_line_silhouette(
-            model,
-            *face_id,
-            face,
-            surface,
-            vm,
-            u,
-            v_lo,
-            v_hi,
-            samples_per_curve,
-            ctx,
-            out,
-        );
-    }
+    candidates
+        .into_iter()
+        .map(|u| u.rem_euclid(std::f64::consts::TAU))
+        .map(|u| [[u, v_lo], [u, v_hi]])
+        .collect()
 }
 
 /// What one hidden-line computation depends on: the part, the direction it
@@ -2159,6 +2357,14 @@ pub(crate) fn project_solid_edges_visibility_mode(
 
     // Seams inside a faceted surface: drawn only where they are the outline.
     let seams = facet_seams(model, &edge_faces);
+    let joints: HashSet<EdgeId> = edge_faces
+        .iter()
+        .filter(|(edge, faces)| {
+            <[FaceId; 2]>::try_from(faces.as_slice())
+                .is_ok_and(|two| is_joint_inside_a_surface(model, **edge, two, w))
+        })
+        .map(|(edge, _)| *edge)
+        .collect();
 
     // Classify every drawn edge on all cores first: each edge's visibility
     // runs are a pure function of its samples and the (read-only) occlusion
@@ -2181,6 +2387,7 @@ pub(crate) fn project_solid_edges_visibility_mode(
                 };
                 for edge_id in &topo_loop.edges {
                     if queued.insert(*edge_id)
+                        && !joints.contains(edge_id)
                         && !is_parameterization_seam(model, *edge_id, &edge_faces)
                         && !seams
                             .get(edge_id)
@@ -2248,7 +2455,9 @@ pub(crate) fn project_solid_edges_visibility_mode(
                     // `is_parameterization_seam`'s doc comment for the ruling);
                     // the true silhouette is synthesized separately below,
                     // regardless of whether it coincides with this seam.
-                    if is_parameterization_seam(model, *edge_id, &edge_faces) {
+                    if joints.contains(edge_id)
+                        || is_parameterization_seam(model, *edge_id, &edge_faces)
+                    {
                         continue;
                     }
                     if seams

@@ -11530,6 +11530,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
         )
         .route("/api/drawings/{id}/views", post(drawing_mgr::add_view))
         .route(
+            "/api/drawings/{id}/views/chosen",
+            post(drawing_dimensions::choose_view),
+        )
+        .route(
             "/api/drawings/{id}/dimensions",
             get(drawing_annotate::list_dimensions),
         )
@@ -11572,6 +11576,14 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             "/api/drawings/{id}/count",
             post(drawing_dimensions::count_dimensions),
+        )
+        .route(
+            "/api/drawings/{id}/edits",
+            post(drawing_dimensions::make_edits),
+        )
+        .route(
+            "/api/drawings/{id}/notes",
+            post(drawing_dimensions::set_notes),
         )
         .route(
             "/api/drawings/{id}/projection",

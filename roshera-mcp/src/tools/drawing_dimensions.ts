@@ -12,6 +12,7 @@
  *   drawing_suppressed_dimensions  GET    /api/drawings/{id}/suppressed-dimensions
  *   drawing_restyle_dimensions     POST   /api/drawings/{id}/restyle
  *   drawing_count_dimensions       POST   /api/drawings/{id}/count
+ *   drawing_notes                  POST   /api/drawings/{id}/notes
  *
  * Every change is decided by the drawing policy (Cedar) and the sheet
  * certificate, recorded as one undoable timeline event, and answers the
@@ -76,7 +77,7 @@ function dimensionRow(d: any) {
 }
 
 /** A sheet change's answer: the warning first, what was done, the dimensions, the delta. */
-function changeAnswer(drawing_id: string, r: any) {
+export function changeAnswer(drawing_id: string, r: any) {
   const { warning, delta } = deltaReport(r);
   return ok({
     warning,
@@ -91,6 +92,7 @@ function changeAnswer(drawing_id: string, r: any) {
         }
       : null,
     stations: r?.certificate?.station_completeness ?? null,
+    ...(Array.isArray(r?.notes) ? { notes: r.notes } : {}),
     policy: r?.policy ? { decision: r.policy.decision, policies: r.policy.policies ?? [] } : null,
     delta,
   });
@@ -327,6 +329,29 @@ export function registerDrawingDimensionTools(server: ToolHost): void {
           along: a.along,
         });
         const r = await api("POST", `/api/drawings/${a.drawing_id}/restyle`, body, 180_000);
+        return changeAnswer(a.drawing_id, r);
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  // ── drawing_notes ──────────────────────────────────────────────────────
+  server.tool(
+    "drawing_notes",
+    "WRITE THE SHEET'S NOTES: the numbered lines under the units and tolerance (break edges, " +
+      "finish, heat treatment, process). Send every note in order; the list replaces the one " +
+      "on the sheet, so a note is added, edited, moved or removed by sending the list again. " +
+      "Write only what you were told or the user agreed: nothing checks a note against the " +
+      "part. Units and the general tolerance are refused here (drawing_set_title states the " +
+      "tolerance). Answers the notes and the delta.",
+    {
+      drawing_id: drawingIdArg,
+      notes: z.array(z.string().min(1)).describe("every note, in order; [] takes them all off"),
+    },
+    async (a) => {
+      try {
+        const r = await api("POST", `/api/drawings/${a.drawing_id}/notes`, { notes: a.notes }, 180_000);
         return changeAnswer(a.drawing_id, r);
       } catch (e) {
         return fail(e);

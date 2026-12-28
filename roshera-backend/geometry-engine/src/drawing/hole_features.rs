@@ -133,6 +133,10 @@ pub struct HoleStack {
     /// The thread the hole is tapped with, when somebody has said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<HoleThread>,
+    /// A thread somebody proposed and nobody has confirmed. Never printed as
+    /// the hole's: the notes ask ([`super::tapped_holes::open_questions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<ThreadClaim>,
 }
 
 /// The thread of a tapped hole and how the callout writes it.
@@ -335,6 +339,28 @@ pub struct HoleFeatures {
 }
 
 impl HoleFeatures {
+    /// The whole row a pitch callout states, first hole to last. The callout
+    /// names the first two ("5\u{00D7} 195 (=975)") and holds for every hole of
+    /// the row. `None` when it counts no more than one step, or no row of the
+    /// part starts with the holes it names.
+    pub(crate) fn pitch_row(&self, label: &str, named: &[u32]) -> Option<Vec<&HoleStack>> {
+        self.patterns.iter().find_map(|p| {
+            [(0, 1), (1, p.counts[0])]
+                .into_iter()
+                .find_map(|(way, stride)| {
+                    let steps = p.counts[way].checked_sub(1).filter(|&n| n > 1)?;
+                    if !label.starts_with(&super::dimensioning::count_prefix(steps)) {
+                        return None;
+                    }
+                    let row = (0..=steps)
+                        .map(|n| self.stacks.get(*p.members.get(n * stride)?))
+                        .collect::<Option<Vec<_>>>()?;
+                    let first_two = |f: &u32| row[..2].iter().any(|s| s.drill_faces.contains(f));
+                    named.iter().all(first_two).then_some(row)
+                })
+        })
+    }
+
     /// Faces of every stack a PATTERN callout states (size and location) —
     /// these holes are inked by the callout, not by a hole-table row.
     pub fn callout_faces(&self) -> HashSet<u32> {
@@ -1023,6 +1049,7 @@ pub fn recognize_hole_stacks(model: &BRepModel, solid_id: SolidId) -> Vec<HoleSt
                 depth_label,
                 entry_label,
                 thread: None,
+                proposed: None,
             });
             break;
         }
@@ -1032,21 +1059,26 @@ pub fn recognize_hole_stacks(model: &BRepModel, solid_id: SolidId) -> Vec<HoleSt
     }
     stacks.sort_by_key(|s| s.drill_faces.first().copied().unwrap_or(u32::MAX));
     for s in &mut stacks {
-        s.thread = thread_of(model, &s.drill_faces).map(|claim| HoleThread {
-            label: claim.label(unit),
-            claim,
-        });
+        match claim_on(model, &s.drill_faces) {
+            Some(claim) if claim.confirmed => {
+                s.thread = Some(HoleThread {
+                    label: claim.label(unit),
+                    claim,
+                });
+            }
+            proposed => s.proposed = proposed,
+        }
     }
     stacks
 }
 
-/// The confirmed thread of the hole whose drilled wall is `faces`. A proposal
-/// is not the hole's thread: [`super::tapped_holes`] lists it as a question.
-fn thread_of(model: &BRepModel, faces: &[u32]) -> Option<ThreadClaim> {
+/// The thread stated or proposed for the hole whose drilled wall is `faces`
+/// (a hole carries one claim at most).
+fn claim_on(model: &BRepModel, faces: &[u32]) -> Option<ThreadClaim> {
     faces.iter().find_map(|&f| {
         let on_face = model.gdt.annotations(model.face_pid(f)?);
         on_face.iter().find_map(|a| match a {
-            Annotation::Thread(claim) if claim.confirmed => Some(claim.clone()),
+            Annotation::Thread(claim) => Some(claim.clone()),
             _ => None,
         })
     })
@@ -1377,6 +1409,9 @@ fn check_against(live: &[HoleStack], stack: &HoleStack, tol_mm: f64) -> Option<S
     };
     if let Some(m) = stack.spec_mismatch(l, tol_mm).or_else(|| l.uncuttable()) {
         return Some(m);
+    }
+    if stack.proposed != l.proposed {
+        return Some("the thread the notes ask about is no longer the one proposed".to_string());
     }
     let moved = norm(sub(l.entry_point, stack.entry_point));
     (moved > tol_mm).then(|| format!("the hole has moved {moved:.3} mm"))

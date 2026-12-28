@@ -9,14 +9,16 @@ use geometry_engine::drawing::dimensioning::standard_drawing_auto;
 use geometry_engine::drawing::hole_features::{
     hole_stack_live_check, recognize_hole_stacks, HoleStack,
 };
+use geometry_engine::drawing::section_steps::{stepped_section_view, SectionSteps, SectionStrip};
+use geometry_engine::drawing::sheet_certificate::{certify_drawing, SheetVerdict};
 use geometry_engine::drawing::tapped_holes::tapped_hole_questions;
 use geometry_engine::drawing::thread_marks::{
     thread_marks, Page, ThreadLine, ThreadMark, ThreadPlace, ThreadShape,
 };
 use geometry_engine::drawing::types::Drawing;
 use geometry_engine::drawing::{render_drawing_dxf, render_drawing_svg};
-use geometry_engine::gdt::edit::{validate_thread, GdtEditError};
-use geometry_engine::gdt::{evaluate, Annotation, Conforms, FeatureTarget, ThreadClaim};
+use geometry_engine::gdt::edit::{validate_plain_hole, validate_thread, GdtEditError};
+use geometry_engine::gdt::{evaluate, Annotation, Conforms, FeatureTarget, PlainHole, ThreadClaim};
 use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::primitives::solid::SolidId;
@@ -119,6 +121,92 @@ fn a_confirmed_thread_is_on_the_sheet_and_a_proposal_is_not() {
         after.iter().any(|l| l == want),
         "sheet lacks {want:?}: {after:?}"
     );
+}
+
+/// A thread is in its hole's callout and nowhere else. Every tapped hole had a
+/// frame beside it as well, with 'M8 - 6H' where a tolerance belongs, and so
+/// had a hole whose thread was only proposed.
+///
+/// Mutation: make a frame of a thread again -> RED.
+#[test]
+fn a_thread_is_never_a_tolerance_frame() {
+    for confirmed in [false, true] {
+        let mut m = BRepModel::new();
+        let s = plate_of_four(&mut m);
+        for w in walls(&m, s) {
+            tap(&mut m, s, w, m8(None).with_confirmed(confirmed)).expect("stated");
+        }
+        let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
+        assert!(d.fcf_blocks.is_empty(), "{confirmed}: {:?}", d.fcf_blocks);
+        let cert = certify_drawing(&m, &d);
+        let left_out: Vec<_> = cert
+            .facts
+            .iter()
+            .filter(|f| f.live.verdict == SheetVerdict::Omitted)
+            .map(|f| &f.label)
+            .collect();
+        assert!(left_out.is_empty(), "{confirmed}: {left_out:?}");
+        assert!(cert.sound, "{confirmed}");
+
+        // A sheet that does not know the hole is tapped leaves the thread out.
+        let mut silent = d.clone();
+        for h in silent.hole_features.iter_mut().flat_map(|h| &mut h.stacks) {
+            (h.thread, h.proposed) = (None, None);
+        }
+        assert!(certify_drawing(&m, &silent)
+            .facts
+            .iter()
+            .any(|f| f.live.verdict == SheetVerdict::Omitted && f.label.contains("M8")));
+    }
+}
+
+/// A proposed thread is a question in the sheet's notes, asked once for the
+/// four holes, on paper and in the DXF; confirming the holes answers it, and
+/// a sheet made before that is stale.
+///
+/// Mutation: ask about confirmed threads too -> the question stays -> RED.
+#[test]
+fn a_proposed_thread_is_asked_about_in_the_notes_until_it_is_confirmed() {
+    let question = "4\u{00D7} \u{00D8}6.80 TAPPED M8 - 6H: PROPOSED, TO BE CONFIRMED.";
+    let mut m = BRepModel::new();
+    let s = plate_of_four(&mut m);
+    for w in walls(&m, s) {
+        tap(&mut m, s, w, m8(None)).expect("proposed");
+    }
+    let sheet = |m: &BRepModel| standard_drawing_auto(m, s, uuid::Uuid::nil()).expect("sheet");
+    let asks = sheet(&m);
+    // The signs are set in a face of their own, and a note breaks between
+    // words on a small sheet: read the letters of the strip, line after line.
+    let svg = render_drawing_svg(&asks)
+        .replace("<tspan class=\"sym\">", "")
+        .replace("</tspan>", "");
+    let strip = svg.lines().filter(|l| l.contains("class=\"notes-strip\""));
+    let lines: Vec<&str> = strip
+        .filter_map(|l| l.split_once('>')?.1.split_once("</text>"))
+        .map(|(text, _)| text)
+        .collect();
+    let read = lines.join(" ");
+    assert_eq!(read.matches(question).count(), 1, "{read}");
+    // The DXF prints the same lines.
+    let dxf = render_drawing_dxf(&asks).expect("dxf");
+    let dxf = String::from_utf8_lossy(&dxf);
+    let asked = lines.iter().filter(|l| l.contains("PROPOSED")).count();
+    assert_eq!(dxf.matches("PROPOSED").count(), asked);
+    assert!(dxf.contains("TAPPED"));
+    let cert = certify_drawing(&m, &asks);
+    assert!(cert.sound);
+    assert!(asks.fcf_blocks.is_empty(), "{:?}", asks.fcf_blocks);
+
+    for w in walls(&m, s) {
+        let confirmed = Annotation::Thread(m8(None).with_confirmed(true));
+        m.gdt_update_annotation(s, &format!("t{w}"), None, confirmed)
+            .expect("confirmed");
+    }
+    assert!(
+        !certify_drawing(&m, &asks).sound,
+        "the old sheet still asks"
+    );
+    assert!(!render_drawing_svg(&sheet(&m)).contains("PROPOSED"));
 }
 
 /// Two tapped, two plain, all Ø6.8: never one callout of four.
@@ -371,6 +459,7 @@ fn the_two_lines_never_run_together_on_paper() {
         hidden,
         faces: Vec::new(),
         within: None,
+        band: None,
     };
     let x = |l: &ThreadLine| match &l.shape {
         ThreadShape::Path(p) => p[0][0].abs(),
@@ -395,6 +484,7 @@ fn a_detail_ends_the_thread_at_its_circle() {
         hidden: false,
         faces: Vec::new(),
         within,
+        band: None,
     };
     let whole = ring(None).lines(1.0);
     assert_eq!(ring(Some([0.0, 0.0, 5.0])).lines(1.0), whole);
@@ -407,4 +497,116 @@ fn a_detail_ends_the_thread_at_its_circle() {
         };
         assert!(p.iter().all(|q| (q[0] + 4.0).hypot(q[1]) <= 3.0 + 1e-9));
     }
+}
+
+/// Half cut through the axis of an M8 hole 15 deep, threaded for 12: the half
+/// right of the axis shows the thread's line at x 4 from the top down to z -2
+/// and the line across at its end, from the axis out; the uncut half shows no
+/// thread.
+///
+/// Mutation: do not give the marks their strip -> a line at x -4 -> RED.
+#[test]
+fn a_half_section_shows_the_thread_in_its_cut_half_only() {
+    let mut m = BRepModel::new();
+    m.set_event_key(Some("block".into()));
+    let block = solid(
+        TopologyBuilder::new(&mut m)
+            .create_box_3d(40.0, 40.0, 20.0)
+            .unwrap(),
+    );
+    m.set_event_key(None);
+    let s = drill(&mut m, block, (0.0, 0.0), 3.4, -5.0);
+    let wall = walls(&m, s)[0];
+    tap(&mut m, s, wall, m8(Some(12.0)).with_confirmed(true)).expect("tapped");
+    let steps = SectionSteps {
+        along: [1.0, 0.0, 0.0],
+        strips: vec![
+            SectionStrip {
+                from: None,
+                to: Some(0.0),
+                offset: None,
+            },
+            SectionStrip {
+                from: Some(0.0),
+                to: None,
+                offset: Some(0.0),
+            },
+        ],
+    };
+    // Seen from the front: x runs to the right.
+    let v = stepped_section_view(
+        &m,
+        s,
+        uuid::Uuid::nil(),
+        -Vector3::Y,
+        &steps,
+        "SECTION B-B",
+        [0.0, 0.0],
+        1.0,
+    )
+    .expect("drawn")
+    .expect("cuts material");
+    let mut seen: Vec<[f64; 4]> = v
+        .thread_lines()
+        .into_iter()
+        .map(|l| match l.shape {
+            ThreadShape::Path(p) => {
+                let (a, b) = (p[0], p[p.len() - 1]);
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                ]
+            }
+            arc => panic!("{arc:?}"),
+        })
+        .collect();
+    seen.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[3].total_cmp(&b[3])));
+    // Full size: the thread's line keeps 0.7 mm of paper off the drill's (ISO 6410).
+    let want = [[0.0, -2.0, 4.1, -2.0], [4.1, -2.0, 4.1, 10.0]];
+    assert_eq!(seen.len(), want.len(), "{seen:?}");
+    for (a, b) in seen.iter().zip(&want) {
+        assert!(
+            a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5),
+            "{seen:?}"
+        );
+    }
+}
+
+/// A hole stated as plain prints nothing of its own, has one answer only, and
+/// a sheet that gives it a thread is wrong about it.
+///
+/// Mutation: let a plain hole take a thread as well -> RED.
+#[test]
+fn a_hole_stated_as_plain_is_drawn_as_it_is() {
+    let mut m = BRepModel::new();
+    let s = plate_of_four(&mut m);
+    let before = inked(&m, s);
+    let wall = walls(&m, s)[0];
+    let plain = Annotation::PlainHole(PlainHole { confirmed: true });
+    let face = FeatureTarget::Face(wall);
+    m.gdt_create_annotation(s, "plain", face, plain)
+        .expect("plain");
+    assert_eq!(inked(&m, s), before);
+    let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
+    assert!(d.fcf_blocks.is_empty(), "{:?}", d.fcf_blocks);
+    let left_out = |d: &Drawing| {
+        let cert = certify_drawing(&m, d);
+        let mut facts = cert.facts.iter();
+        facts.any(|f| f.live.verdict == SheetVerdict::Omitted)
+    };
+    assert!(!left_out(&d));
+
+    let said = tap(&mut m, s, wall, m8(None))
+        .expect_err("one answer a hole")
+        .to_string();
+    assert!(said.contains("already stated as plain"), "{said}");
+    assert!(validate_plain_hole(&m, s, wall).is_err());
+    m.gdt_delete_annotation(s, "plain").expect("taken back");
+    tap(&mut m, s, wall, m8(None)).expect("free again");
+    let said = validate_plain_hole(&m, s, wall)
+        .expect_err("it is proposed as tapped")
+        .to_string();
+    assert!(said.contains("already has a thread"), "{said}");
 }

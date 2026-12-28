@@ -70,7 +70,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use super::dimensioning::Dimension2d;
-use super::hole_features::HoleStack;
+use super::hole_features::{HoleFeatures, HoleStack};
 use super::types::{Drawing, ProjectionType};
 use crate::math::Point3;
 use crate::primitives::solid::SolidId;
@@ -90,7 +90,7 @@ const SQUARE: f64 = 1e-9;
 
 /// A feature axis or a measuring direction lies along `e_k` when
 /// `|a · e_k| >= 1 - ALONG`.
-const ALONG: f64 = 1e-6;
+pub(super) const ALONG: f64 = 1e-6;
 
 /// A drawn end further than this (view mm) from the station the dimension
 /// resolves to is reported off its station.
@@ -270,22 +270,22 @@ pub struct OffStation {
 
 /// One station on one axis.
 #[derive(Debug, Clone)]
-struct Station {
-    offset: f64,
-    faces: BTreeSet<u32>,
+pub(super) struct Station {
+    pub(super) offset: f64,
+    pub(super) faces: BTreeSet<u32>,
     /// The planes square to the axis at this station.
-    planes: BTreeSet<u32>,
+    pub(super) planes: BTreeSet<u32>,
     /// The faces whose own axis (or centre) is this station.
-    centres: BTreeSet<u32>,
+    pub(super) centres: BTreeSet<u32>,
     /// The circles at this station where two coaxial turned faces meet (a
     /// hub's taper and its weld end), each by its two faces, ascending.
-    rims: BTreeSet<(u32, u32)>,
+    pub(super) rims: BTreeSet<(u32, u32)>,
     /// The edges at this station where a slanted face ends, each by the slant
     /// and the flat face it meets.
-    slant_ends: BTreeSet<(u32, u32)>,
-    box_end: Option<BoxEnd>,
+    pub(super) slant_ends: BTreeSet<(u32, u32)>,
+    pub(super) box_end: Option<BoxEnd>,
     /// No face is at this station: a box end alone.
-    synthetic: bool,
+    pub(super) synthetic: bool,
 }
 
 impl Station {
@@ -316,27 +316,27 @@ enum At {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoxEnd {
+pub(super) enum BoxEnd {
     Min,
     Max,
 }
 
 /// An edge of one axis's graph.
 #[derive(Debug, Clone)]
-struct Edge {
-    a: usize,
-    b: usize,
+pub(super) struct Edge {
+    pub(super) a: usize,
+    pub(super) b: usize,
     /// The dimension (or tie) it comes from.
-    source: String,
+    pub(super) source: String,
     /// A statement on the sheet; `false` for a tangent's tie to its axis.
     stated: bool,
     /// How it was resolved (see [`StationJoin::how`]).
-    how: &'static str,
+    pub(super) how: &'static str,
 }
 
 /// What each face of the part is, for the station graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FaceRole {
+pub(super) enum FaceRole {
     Station,
     Blend,
     Chamfer,
@@ -377,14 +377,14 @@ fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 /// The principal axis `v` lies along, if any.
-fn along(v: [f64; 3], slack: f64) -> Option<usize> {
+pub(super) fn along(v: [f64; 3], slack: f64) -> Option<usize> {
     let u = unit(v)?;
     (0..3).find(|&k| u[k].abs() >= 1.0 - slack)
 }
 
 /// The stations of one axis, sorted, merged within `merge`.
-struct AxisStations {
-    st: Vec<Station>,
+pub(super) struct AxisStations {
+    pub(super) st: Vec<Station>,
 }
 
 impl AxisStations {
@@ -455,7 +455,7 @@ impl AxisStations {
     }
 
     /// The station nearest `x` within `tol`.
-    fn nearest(&self, x: f64, tol: f64) -> Option<usize> {
+    pub(super) fn nearest(&self, x: f64, tol: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (i, s) in self.st.iter().enumerate() {
             let d = (s.offset - x).abs();
@@ -466,7 +466,7 @@ impl AxisStations {
         best.map(|(i, _)| i)
     }
 
-    fn box_end(&self, which: BoxEnd) -> Option<usize> {
+    pub(super) fn box_end(&self, which: BoxEnd) -> Option<usize> {
         self.st.iter().position(|s| s.box_end == Some(which))
     }
 }
@@ -572,10 +572,10 @@ impl<'a> Statement<'a> {
 }
 
 /// Inputs every axis shares.
-struct Part {
+pub(super) struct Part {
     /// Each face's box: `[min, max]`.
     face_box: HashMap<u32, ([f64; 3], [f64; 3])>,
-    tol: f64,
+    pub(super) tol: f64,
 }
 
 /// The two stations a linear dimension measures on axis `k`, resolved through
@@ -764,29 +764,29 @@ impl Named {
 
 /// A tangent tie: a size that joins a feature's axis station to a station on
 /// its circle, for connectivity, never as a statement.
-struct Tie {
-    axis: usize,
+pub(super) struct Tie {
+    pub(super) axis: usize,
     /// The feature axis's offset.
-    centre: f64,
+    pub(super) centre: f64,
     /// The circle's tangent line's offset.
-    tangent: f64,
+    pub(super) tangent: f64,
     /// What sizes it: "diameter (tangent tie)" for a cylinder, the diameter
     /// dimension's id for a cone's end.
-    source: String,
-    how: &'static str,
+    pub(super) source: String,
+    pub(super) how: &'static str,
 }
 
 /// A turned cone of the part (no chamfer, no hole's countersink or drill
 /// point), as the angle closure reads it.
-struct ConeFrustum {
+pub(super) struct ConeFrustum {
     /// The principal axis its own axis lies along.
-    axis: usize,
+    pub(super) axis: usize,
     /// Its axis's offset on each principal axis (the one along `axis` unused).
-    centre: [f64; 3],
+    pub(super) centre: [f64; 3],
     /// Each end: its offset along `axis` and its radius.
-    ends: [(f64, f64); 2],
+    pub(super) ends: [(f64, f64); 2],
     /// The dimension stating its angle.
-    angle: Option<String>,
+    pub(super) angle: Option<String>,
     /// The dimensions stating its end diameters.
     diameters: Vec<String>,
 }
@@ -806,16 +806,16 @@ enum Fact {
 
 /// What the face graph gives before any statement: each face's role and,
 /// per axis, its stations and the ties of cylinder tangents to their axes.
-struct Stations {
-    axes: Vec<AxisStations>,
-    part: Part,
-    role: BTreeMap<u32, FaceRole>,
-    ties: Vec<Tie>,
+pub(super) struct Stations {
+    pub(super) axes: Vec<AxisStations>,
+    pub(super) part: Part,
+    pub(super) role: BTreeMap<u32, FaceRole>,
+    pub(super) ties: Vec<Tie>,
     /// The principal axis each cylinder face's own axis lies along.
     cylinder_axis: HashMap<u32, usize>,
     /// Where each slant's stated end is: the slant, the flat face it meets.
     slant_ends: HashMap<(u32, u32), [f64; 3]>,
-    cones: Vec<ConeFrustum>,
+    pub(super) cones: Vec<ConeFrustum>,
 }
 
 /// Is a face of this shape a blend (amendment 1)? A cylinder covering less
@@ -1389,6 +1389,7 @@ impl Stations {
     fn join(
         &self,
         statements: &[Statement],
+        holes: Option<&HoleFeatures>,
         edges: &mut [Vec<Edge>; 3],
         unresolved: &mut Vec<UnresolvedDimension>,
         off_station: &mut Vec<OffStation>,
@@ -1419,8 +1420,13 @@ impl Stations {
             if d.kind == "pitch" {
                 // A pitch locates every member of its pattern (amendment 8):
                 // the members' axis stations, equally spaced, are one orbit.
-                let mut members: Vec<usize> = d
-                    .entities
+                // One that counts its steps names two holes for the row.
+                let row = holes.and_then(|h| h.pitch_row(d.label, d.entities));
+                let faces: Vec<u32> = row.map_or_else(
+                    || d.entities.to_vec(),
+                    |r| r.iter().flat_map(|s| s.drill_faces.clone()).collect(),
+                );
+                let mut members: Vec<usize> = faces
                     .iter()
                     .filter_map(|f| {
                         let (lo, hi) = part.face_box.get(f)?;
@@ -1436,13 +1442,12 @@ impl Stations {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
                 if members.len() >= 2 {
-                    for (n, pair) in members.windows(2).enumerate() {
+                    for pair in members.windows(2) {
                         edges[k].push(Edge {
                             a: pair[0],
                             b: pair[1],
                             source: d.id.to_string(),
-                            // The callout states the pitch once.
-                            stated: n == 0,
+                            stated: true,
                             how: "pitch",
                         });
                     }
@@ -1799,16 +1804,16 @@ pub(crate) fn station_completeness_with(
 
 /// A sheet's station graph before its verdict: the part's stations and
 /// every join the sheet's statements make.
-struct SheetGraph {
-    stations: Stations,
-    edges: [Vec<Edge>; 3],
-    unresolved: Vec<UnresolvedDimension>,
+pub(super) struct SheetGraph {
+    pub(super) stations: Stations,
+    pub(super) edges: [Vec<Edge>; 3],
+    pub(super) unresolved: Vec<UnresolvedDimension>,
     off_station: Vec<OffStation>,
     cone_redundant: Vec<(usize, RedundantCycle)>,
 }
 
 /// The station graph of `drawing` ([`station_completeness_with`]).
-fn sheet_graph(
+pub(super) fn sheet_graph(
     model: &BRepModel,
     solid: SolidId,
     drawing: &Drawing,
@@ -1818,9 +1823,17 @@ fn sheet_graph(
     // with the projection of the first view that draws it.
     let mut dims: Vec<(&Dimension2d, ProjectionType)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
+    // A place the hole table gives is not inked beside it: the row is what
+    // states it, and only as far as its cells do ([`Stations::join_hole_sites`]).
+    let tabled = super::layout::tabled_face_ids(drawing);
+    let left_to_table = |d: &Dimension2d| {
+        d.kind == "position"
+            && !d.entities.is_empty()
+            && d.entities.iter().all(|f| tabled.contains(f))
+    };
     for view in &drawing.views {
         for d in &view.dimensions {
-            if !states_on_sheet(drawing, d) {
+            if !states_on_sheet(drawing, d) || left_to_table(d) {
                 continue;
             }
             if seen.insert(d.id.as_str()) {
@@ -1829,7 +1842,8 @@ fn sheet_graph(
         }
     }
 
-    // The members a counted linear callout states besides its head.
+    // The members a counted callout states besides its head: "4\u{00D7} 3 \u{00D7}
+    // 45\u{00B0}" holds for four corners, not the one its leader points at.
     let by_identity: HashMap<String, &DimensionRecord> = table
         .unwrap_or_default()
         .iter()
@@ -1837,7 +1851,7 @@ fn sheet_graph(
         .collect();
     let mut members: Vec<&DimensionRecord> = Vec::new();
     for (d, _) in &dims {
-        if d.members.len() < 2 || !LINEAR.contains(&d.kind.as_str()) {
+        if d.members.len() < 2 {
             continue;
         }
         let own = super::dimensioning::dimension_identity(d);
@@ -1869,7 +1883,13 @@ fn sheet_graph(
         .collect();
     let mut edges = stations.tie_edges();
     let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
-    stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
+    stations.join(
+        &statements,
+        drawing.hole_features.as_ref(),
+        &mut edges,
+        &mut unresolved,
+        &mut off_station,
+    );
     stations.join_hole_sites(drawing, &mut edges);
     // The holes whose callout or PRINTED table row is on the sheet state
     // their depths.
@@ -1877,7 +1897,7 @@ fn sheet_graph(
         .into_iter()
         .chain(
             dims.iter()
-                .filter(|(d, _)| d.kind == "hole_callout")
+                .filter(|(d, _)| super::dimensioning::states_whole_hole(d))
                 .flat_map(|(d, _)| d.entities.iter().copied()),
         )
         .collect();
@@ -1927,27 +1947,35 @@ pub(crate) fn is_owed_dimension(datum: Option<&crate::readable::DatumDescriptor>
 /// left to the certificate, which names it. A cone's stated angle locates
 /// what it gives (`close_cones`), so a cone stated by its two diameters and
 /// its angle owes no length.
-/// `holes` are the part's hole stacks: the sheet states each one, callout or
-/// table row, depths included, so their floors are not owed again.
+/// `holes` are the part's holes: the sheet states each one, callout or table
+/// row, depths included, so their floors are not owed again; and a pitch that
+/// counts its steps places its whole row.
 pub(crate) fn owed_dimensions(
     model: &BRepModel,
     solid: SolidId,
     table: &[DimensionRecord],
-    holes: &[&HoleStack],
+    holes: Option<&HoleFeatures>,
 ) -> Vec<DimensionRecord> {
+    let stacks: Vec<&HoleStack> = holes.iter().flat_map(|h| h.stacks.iter()).collect();
     let mut named = Named::default();
     for r in table {
         named.note(&r.kind, &r.entities, r.value, &r.id);
     }
-    named.note_holes(holes.iter().copied());
+    named.note_holes(stacks.iter().copied());
     let Some(stations) = stations_of(model, solid, &named) else {
         return Vec::new();
     };
     let statements: Vec<Statement> = table.iter().map(Statement::of_record).collect();
     let mut edges = stations.tie_edges();
     let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
-    stations.join(&statements, &mut edges, &mut unresolved, &mut off_station);
-    stations.join_hole_depths(holes, &mut edges);
+    stations.join(
+        &statements,
+        holes,
+        &mut edges,
+        &mut unresolved,
+        &mut off_station,
+    );
+    stations.join_hole_depths(&stacks, &mut edges);
     stations.close_cones(&mut edges);
 
     let unit = model.document_unit();
@@ -2075,7 +2103,7 @@ pub(crate) fn owed_dimensions(
 /// parentheses, [`super::dimension_edit::DimTolerance::Reference`]):
 /// information, not a requirement, exactly as a label the automatic sheet
 /// printed in parentheses ([`is_reference_label`]).
-fn states_on_sheet(drawing: &Drawing, d: &Dimension2d) -> bool {
+pub(super) fn states_on_sheet(drawing: &Drawing, d: &Dimension2d) -> bool {
     let edit = d.key.as_ref().and_then(|k| drawing.dimension_edits.get(k));
     !edit.is_some_and(|e| {
         e.suppressed.is_some()
@@ -2438,7 +2466,7 @@ mod tests {
             record("plate", "length", 22.0, vec![z22, z0]),
             record("taper", "angle", 17.8, vec![hub]),
         ];
-        let owed = owed_dimensions(&m, s, &table, &[]);
+        let owed = owed_dimensions(&m, s, &table, None);
         assert_eq!(owed.len(), 1, "{owed:?}");
         let o = &owed[0];
         assert!(o.direction[2].abs() > 0.5, "along the axis: {o:?}");

@@ -244,7 +244,7 @@ fn tolerance_label(drawing: &Drawing) -> String {
 pub fn title_block_layout(drawing: &Drawing) -> TitleBlockLayout {
     let sheet = drawing.sheet();
     let (w_sheet, h_sheet) = sheet.dims();
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
     let (w, h) = title_block_size(&sheet.size);
     let frame_w = (w_sheet - ml - mr).max(0.0);
     let frame_h = (h_sheet - mt - mb).max(0.0);

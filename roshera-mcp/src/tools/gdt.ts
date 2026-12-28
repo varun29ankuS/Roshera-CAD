@@ -679,7 +679,8 @@ export function registerGdtTools(server: ToolHost): void {
       "hole where a thread goes, so a sheet cannot know. op 'list': every hole, " +
       "its thread, or the threads its size suits with the evidence; ASK the " +
       "person which. op 'state': put a thread on holes; from an agent it is a " +
-      "PROPOSAL, not printed until a person confirms it. op 'remove': by " +
+      "PROPOSAL, not printed until a person confirms it; 'none' states them " +
+      "PLAIN and closes the question. op 'remove': by " +
       "annotation_id. Recorded on the timeline (undoable).",
     {
       part_id: z.number().int().describe(PART_ID_DOC),
@@ -691,7 +692,7 @@ export function registerGdtTools(server: ToolHost): void {
       designation: z
         .string()
         .optional()
-        .describe("state: the thread, e.g. 'M8', 'M8x1', '1/4-20 UNC'"),
+        .describe("state: the thread, e.g. 'M8', 'M8x1', '1/4-20 UNC'; 'none' = plain hole"),
       class: z
         .string()
         .optional()

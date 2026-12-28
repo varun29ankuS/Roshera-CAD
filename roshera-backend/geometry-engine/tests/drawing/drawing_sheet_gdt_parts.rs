@@ -1937,12 +1937,13 @@ fn removing_a_view_keeps_every_index_and_every_value() {
     let a = act(&m, &d, remove_view(&d, "RIGHT")).expect("removed");
     let r = &a.plan.drawing;
     assert!(!r.views.iter().any(|v| v.name == "RIGHT"));
-    let sec = r.section.expect("section kept");
+    let kept = r.sections.first().expect("section kept");
+    let sec = kept.plane;
     assert_eq!(r.views[sec.section_view_idx].name, "SECTION A-A");
     let ax = r.axial_view_idx.expect("axial kept");
     assert_eq!(r.views[ax].name, "TOP");
     assert_eq!(
-        r.views[r.cutting_plane_line.as_ref().expect("plane").ax_view_idx].name,
+        r.views[kept.line.as_ref().expect("plane").ax_view_idx].name,
         "TOP"
     );
     // Every frame and datum is still in the view it was in (TOP, or FRONT

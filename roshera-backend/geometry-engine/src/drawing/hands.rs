@@ -121,6 +121,14 @@ pub struct LayoutEdit {
     /// materialize_added_dimensions`] measures them onto their views.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_dimensions: Vec<super::added_dimension::KeyedAddedDimension>,
+    /// Views chosen for the sheet or redrawn. They need the model:
+    /// [`super::authored_view::replay`] draws them after the rest is applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authored_views: Vec<super::authored_view::KeyedAuthoredView>,
+    /// The sheet's written notes, all of them, in their order
+    /// ([`super::sheet_notes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_notes: Option<Vec<super::sheet_notes::SheetNote>>,
 }
 
 impl LayoutEdit {
@@ -131,6 +139,8 @@ impl LayoutEdit {
             && self.removed_views.is_empty()
             && self.gdt_placements.is_empty()
             && self.added_dimensions.is_empty()
+            && self.authored_views.is_empty()
+            && self.sheet_notes.is_none()
     }
 }
 
@@ -193,6 +203,9 @@ impl Drawing {
                     }
                 }
             }
+        }
+        if let Some(notes) = &edit.sheet_notes {
+            probe.sheet_notes = notes.clone();
         }
         *self = probe;
         Ok(())

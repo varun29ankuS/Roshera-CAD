@@ -19,7 +19,6 @@
 //! a gigapixel buffer. A 4096 px A-series sheet is about 47 MB of RGBA.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, LazyLock};
 
 use resvg::usvg;
 use thiserror::Error;
@@ -176,16 +175,6 @@ pub struct SheetPng {
     pub px_per_mm: f64,
 }
 
-/// The system fonts, loaded once per process (the first load costs a few
-/// hundred ms; an agent looking space after space must not pay it each time).
-/// `usvg` has no built-in fonts: without these, every `<text>` -- every
-/// dimension value -- renders as nothing (see `pdf.rs`).
-static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut db = usvg::fontdb::Database::new();
-    db.load_system_fonts();
-    Arc::new(db)
-});
-
 fn sheet_rect(drawing: &Drawing) -> Rect2 {
     Rect2 {
         x0: 0.0,
@@ -287,10 +276,7 @@ pub fn render_drawing_png(
         }
     }
 
-    let options = usvg::Options {
-        fontdb: Arc::clone(&FONTS),
-        ..usvg::Options::default()
-    };
+    let options = super::fonts::text_options();
     let tree =
         usvg::Tree::from_str(&svg, &options).map_err(|e| RasterError::SvgParse(e.to_string()))?;
     // Tree units per paper mm, read off the parsed tree (the sheet's

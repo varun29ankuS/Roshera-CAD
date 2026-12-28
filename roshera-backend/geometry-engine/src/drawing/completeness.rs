@@ -292,15 +292,15 @@ pub fn dimension_omissions(model: &BRepModel, drawing: &Drawing) -> Vec<Dimensio
                 .collect()
         })
         .collect();
-    let section_view = drawing.section.as_ref().map(|s| s.section_view_idx);
-
     let records = convention_records(model, solid_id);
     let mut covered: HashSet<String> = HashSet::new();
     // (identity, candidate, view name, view index)
     let mut missing: Vec<(String, Dimension2d, &str, Option<usize>)> = Vec::new();
     for (projection, name) in PRINCIPAL {
         let owner = drawing.views.iter().enumerate().position(|(i, v)| {
-            v.projection == projection && v.shaded_raster.is_none() && Some(i) != section_view
+            v.projection == projection
+                && v.shaded_raster.is_none()
+                && drawing.section_in_view(i).is_none()
         });
         let candidates = candidates_from_records(model, records.clone(), projection, MIN_SPAN);
         // The locations this view owes that a chain states, as they read

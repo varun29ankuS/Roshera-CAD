@@ -60,6 +60,8 @@ pub enum DxfRenderError {
 const LAYER_FRAME: &str = "FRAME";
 /// Line type of hidden (occluded) edges.
 const LINE_TYPE_HIDDEN: &str = "HIDDEN";
+/// Line type of centre lines, centre marks and pitch circles.
+const LINE_TYPE_CENTRE: &str = "CENTER";
 const LAYER_TITLEBLOCK: &str = "TITLEBLOCK";
 const LAYER_TITLEBLOCK_TEXT: &str = "TITLEBLOCK_TEXT";
 const LAYER_NOTES: &str = "NOTES";
@@ -167,6 +169,14 @@ pub fn render_drawing_dxf(drawing: &Drawing) -> Result<Vec<u8>, DxfRenderError> 
     hidden.total_pattern_length = 6.0;
     hidden.dash_dot_space_lengths = vec![4.0, -2.0];
     dxf.add_line_type(hidden);
+    // The chain of the SVG sheet's centre lines: 8 mm, a gap, 1 mm, a gap.
+    let mut centre = LineType::default();
+    centre.name = LINE_TYPE_CENTRE.to_string();
+    centre.description = "ISO 128 04.1 long-dashed dotted narrow ____ _ ____".to_string();
+    centre.element_count = 4;
+    centre.total_pattern_length = 11.0;
+    centre.dash_dot_space_lengths = vec![8.0, -1.0, 1.0, -1.0];
+    dxf.add_line_type(centre);
     let view_layers = assign_view_layers(&drawing.views);
     for layer_name in &view_layers {
         register_layer(&mut dxf, layer_name, ACI_INK);
@@ -198,6 +208,7 @@ pub fn render_drawing_dxf(drawing: &Drawing) -> Result<Vec<u8>, DxfRenderError> 
             emit_view_hidden(&mut ink, view, layer);
         }
         emit_view_threads(&mut ink, view, layer);
+        emit_view_centerlines(&mut ink, view, layer);
         // ELLIPSE stays on the sheet, on the view's layer: FreeCAD's legacy
         // importer reads LINE, LWPOLYLINE, ARC, CIRCLE, SOLID and INSERT
         // inside a block but not ELLIPSE, and dropped every isometric rim
@@ -305,16 +316,8 @@ fn emit_sheet_frame(dxf: &mut DxfDrawing, sheet: &Sheet) {
     // Outer trim (faint).
     add_rect(dxf, LAYER_FRAME, 0.0, 0.0, w, h);
     // Inner drawing frame — match the SVG renderer's margins exactly.
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = super::svg::frame_margins();
     add_rect(dxf, LAYER_FRAME, ml, mb, w - mr, h - mt);
-}
-
-/// `svg.rs::frame_margins`, the one margin table (a copy here could drift
-/// from the frame the SVG draws).
-///
-/// Returns `(left, right, top, bottom)` in mm.
-fn frame_margins(sheet: &SheetSize) -> (f64, f64, f64, f64) {
-    super::svg::frame_margins(sheet)
 }
 
 /// Emit every polyline in a view as an LWPOLYLINE on the view's
@@ -474,6 +477,39 @@ fn emit_view_hidden(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
     }
 }
 
+/// Emit a view's centre lines, centre marks and pitch circles on the view's
+/// layer with line type CENTER, as the SVG chains them.
+fn emit_view_centerlines(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
+    let s = view.scale;
+    let at = |x: f64, y: f64| {
+        Point::new(
+            view.position_mm[0] + s * x,
+            view.position_mm[1] + s * y,
+            0.0,
+        )
+    };
+    for cl in &view.centerlines {
+        for &[a, b, c, d] in &cl.segments {
+            let kind = if cl.kind == "pitch_circle" {
+                // `[cx, cy, r, _]`
+                EntityType::Circle(Circle {
+                    center: at(a, b),
+                    radius: s * c,
+                    normal: Vector::z_axis(),
+                    ..Circle::default()
+                })
+            } else {
+                EntityType::Line(Line::new(at(a, b), at(c, d)))
+            };
+            let mut ent = Entity::new(kind);
+            ent.common.layer = layer.to_string();
+            ent.common.line_type_name = LINE_TYPE_CENTRE.to_string();
+            ent.common.color = Color::from_index(ACI_HIDDEN);
+            out.push(ent);
+        }
+    }
+}
+
 /// Emit the threads of a view's tapped holes on the view's layer, dashed where
 /// the SVG dashes them.
 fn emit_view_threads(out: &mut Vec<Entity>, view: &ProjectedView, layer: &str) {
@@ -599,8 +635,44 @@ fn emit_labels_from_layout(dxf: &mut DxfDrawing, drawing: &Drawing, sheet_h: f64
         ent.common.layer = LAYER_VIEW_LABELS.to_string();
         dxf.add_entity(ent);
     }
+    // ── Cutting lines and view arrows, as the SVG inks them ────────────
+    // Line, arrows and letters; the file carried none of them until
+    // 2026-12-28, so a section on it named a cut nobody could find.
+    let line = |dxf: &mut DxfDrawing, p: [f64; 2], q: [f64; 2]| {
+        let layer = LAYER_VIEW_LABELS;
+        add_line(dxf, layer, p[0], sheet_h - p[1], q[0], sheet_h - q[1]);
+    };
+    let arrow = |dxf: &mut DxfDrawing, tail: [f64; 2], tip: [f64; 2]| {
+        let [a, b] = super::layout::arrow_base(tail, tip);
+        for (p, q) in [(tail, tip), (tip, a), (tip, b), (a, b)] {
+            line(dxf, p, q);
+        }
+    };
+    for cut in drawing.sections.iter().filter_map(|s| s.line.as_ref()) {
+        let Some(view) = drawing.views.get(cut.ax_view_idx) else {
+            continue;
+        };
+        let on_sheet = |p| super::layout::dim_to_sheet(view, sheet_h, p);
+        for w in cut.path().windows(2) {
+            line(dxf, on_sheet(w[0]), on_sheet(w[1]));
+        }
+        for tip in [cut.p0, cut.p1].map(on_sheet) {
+            let l = super::layout::AR_L;
+            let tail = [tip[0] - l * cut.arrow_dir[0], tip[1] + l * cut.arrow_dir[1]];
+            arrow(dxf, tail, tip);
+        }
+    }
+    for a in &drawing.view_arrows {
+        if let Some(view) = drawing.views.get(a.on_view_idx) {
+            let [tail, tip] = super::layout::view_arrow_on_sheet(view, sheet_h, a);
+            arrow(dxf, tail, tip);
+        }
+    }
     for item in &layout.items {
-        if item.kind != SheetItemKind::DetailLabel {
+        if !matches!(
+            item.kind,
+            SheetItemKind::DetailLabel | SheetItemKind::CuttingPlaneLabel
+        ) {
             continue;
         }
         let text = item.text.as_deref().unwrap_or("");
@@ -1058,16 +1130,17 @@ fn emit_title_block(dxf: &mut DxfDrawing, drawing: &Drawing) {
 fn emit_notes_strip(dxf: &mut DxfDrawing, drawing: &Drawing) {
     let sheet = &drawing.sheet_size;
     let letters = drawing.lettering();
-    let (ml, mr, _mt, mb) = frame_margins(sheet);
+    let (ml, mr, _mt, mb) = super::svg::frame_margins();
     // Bottom-left of the frame, on the SVG notes strip's lines and baselines.
     let frame_w = drawing.sheet().width() - ml - mr;
     let lines = super::layout::notes_lines(sheet, frame_w, &super::layout::note_texts(drawing));
+    let bottom = mb + super::layout::notes_lift(sheet, frame_w);
     for (i, line) in lines.iter().rev().enumerate() {
         add_text(
             dxf,
             LAYER_NOTES,
             ml + super::layout::NOTES_INSET_MM,
-            mb + NOTES_BOTTOM_BASELINE_MM + i as f64 * letters.notes_pitch,
+            bottom + NOTES_BOTTOM_BASELINE_MM + i as f64 * letters.notes_pitch,
             letters.text,
             0.0,
             line,

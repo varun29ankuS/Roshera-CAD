@@ -462,7 +462,7 @@ fn a_round_part_is_sectioned_through_its_axis() {
     for start in [0.0, 45.0] {
         let (m, s) = raised_face_flange(start);
         let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
-        let sec = d.section.as_ref().expect("section");
+        let sec = d.sections.first().expect("section").plane;
         // The plane contains the part axis (Z through the origin): its origin
         // has no offset along its own normal.
         let off = sec.origin[0] * sec.normal[0] + sec.origin[1] * sec.normal[1];

@@ -230,12 +230,38 @@ impl GroupKey {
     }
 }
 
-/// Whether `record` is the `kind` of measurement that states the wall `wall`
-/// (a diameter record's faces): it names every one of them. It may name more:
-/// a tube's bore and its outside sit on one axis, so they share one position
-/// record, which carries the faces of both.
-pub(crate) fn is_measured_by(wall: &[u32], record: &DimensionRecord, kind: &str) -> bool {
-    record.kind == kind && !wall.is_empty() && wall.iter().all(|f| record.entities.contains(f))
+/// The `kind` of measurements that state the wall `wall` (a diameter record's
+/// faces). Every face of the wall is measured, and measured the same: by one
+/// record, or by several that agree. A bore whose halves were made with their
+/// axes pointing opposite ways has one diameter and two records of its place,
+/// one for each half (part 000030: its hole A1 had no X and no Y). A record may
+/// name more than the wall: a tube's bore and its outside sit on one axis, so
+/// they share one position record, which carries the faces of both.
+pub(crate) fn measured_by<'a>(
+    wall: &[u32],
+    dims: &'a [DimensionRecord],
+    kind: &str,
+) -> Vec<&'a DimensionRecord> {
+    let own: Vec<&DimensionRecord> = dims
+        .iter()
+        .filter(|d| d.kind == kind && d.entities.iter().any(|f| wall.contains(f)))
+        .collect();
+    own.iter()
+        .copied()
+        .filter(|d| {
+            wall.iter().all(|f| {
+                own.iter()
+                    .any(|o| o.entities.contains(f) && measure_the_same(d, o))
+            })
+        })
+        .collect()
+}
+
+/// Whether two records state one length along one line, to a thousandth of a
+/// millimetre.
+fn measure_the_same(a: &DimensionRecord, b: &DimensionRecord) -> bool {
+    let along: f64 = (0..3).map(|k| a.direction[k] * b.direction[k]).sum();
+    along.abs() > 0.999 && (a.value - b.value).abs() <= 1e-3
 }
 
 // ── build_hole_table ──────────────────────────────────────────────────────────
@@ -256,7 +282,7 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
     //   - two position records (X and Y offsets from the part corner)
     //
     // The length and the positions name the diameter's faces, and may name a
-    // coaxial wall's as well ([`is_measured_by`]).
+    // coaxial wall's as well ([`measured_by`]).
 
     // Index records by entity set (sorted face ids as a key).
     let entity_key = |d: &DimensionRecord| -> Vec<u32> {
@@ -319,7 +345,7 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         // Bore depth from the length record. ABSENT when the model measured
         // none — `extract_dimensions` omits the record for a face whose axial
         // extent it could not establish, and that absence is the answer.
-        let length = dims.iter().find(|d| is_measured_by(ents, d, "length"));
+        let length = measured_by(ents, dims, "length").first().copied();
         let depth_mm: Option<f64> = length.map(|lr| lr.value);
 
         // THRU: bore length == part extent along dominant axis (±0.01 mm).
@@ -346,10 +372,7 @@ pub fn build_hole_table(dims: &[DimensionRecord], part_extents: [f64; 3]) -> Vec
         };
 
         // Position labels and raw mm values.
-        let positions: Vec<&DimensionRecord> = dims
-            .iter()
-            .filter(|d| is_measured_by(ents, d, "position"))
-            .collect();
+        let positions = measured_by(ents, dims, "position");
 
         // The two perpendicular axes relative to the dominant axis.
         let perps = match dominant {
@@ -610,6 +633,38 @@ mod tests {
         ];
         let table = build_hole_table(&dims, [350.0, 500.0, 10.0]);
         assert_eq!((table[0].x_mm, table[0].y_mm), (30.0, 470.0));
+    }
+
+    /// A bore in two halves whose axes point opposite ways: one diameter, and a
+    /// depth and a place measured on each half. They agree, so the row has its
+    /// depth, X and Y. Halves that disagree leave the cell unknown.
+    ///
+    /// Mutation: ask for one record that names both halves -> depth, X and Y
+    /// are blank -> RED.
+    #[test]
+    fn two_halves_measured_alike_state_the_hole() {
+        let row = |second_y: f64| {
+            let mut dia = dia_rec("d0", 3.3, [0.0, 0.0, 1.0], 1);
+            dia.entities = vec![1, 2];
+            let mut back = len_rec("d2", 6.0, 2);
+            back.direction = [0.0, 0.0, -1.0];
+            let dims = vec![
+                dia,
+                len_rec("d1", 6.0, 1),
+                back,
+                pos_rec("d3", 135.0, 0, 1),
+                pos_rec("d4", 135.0, 0, 2),
+                pos_rec("d5", 8.0, 1, 1),
+                pos_rec("d6", second_y, 1, 2),
+            ];
+            build_hole_table(&dims, [270.0, 300.0, 10.0]).remove(0)
+        };
+        let alike = row(8.0);
+        assert_eq!((alike.x_mm, alike.y_mm), (135.0, 8.0));
+        assert_eq!(alike.depth_mm, Some(6.0));
+        let unlike = row(9.0);
+        assert_eq!(unlike.x_mm, 135.0);
+        assert_eq!(unlike.y_label, "\u{2014}");
     }
 
     /// Two different diameters → two groups A and B.

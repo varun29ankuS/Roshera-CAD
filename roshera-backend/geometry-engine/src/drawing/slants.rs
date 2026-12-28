@@ -46,7 +46,7 @@ const SQUARE_TOL: f64 = 1e-7;
 
 /// Most the printed angle may put the slant's far end out (mm): half the last
 /// place a length prints.
-const FAR_END_TOL_MM: f64 = 0.005;
+pub(super) const FAR_END_TOL_MM: f64 = 0.005;
 
 /// Most an angle in tenths of a degree may differ from a whole number of them
 /// and be a designed one.

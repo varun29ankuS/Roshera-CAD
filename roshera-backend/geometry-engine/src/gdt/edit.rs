@@ -67,7 +67,7 @@
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::drawing::hole_features::recognize_hole_stacks;
+use crate::drawing::hole_features::{recognize_hole_stacks, HoleStack};
 use crate::gdt::drf::{datum_feature_of, solid_face_ids, GdtError};
 use crate::gdt::model::{
     Annotation, Datum, DatumKind, DimensionalTolerance, FeatureControlFrame, ToleranceBound,
@@ -358,6 +358,7 @@ fn refuse_uncuttable_thread(
 ) -> Result<(), GdtEditError> {
     match annotation {
         Annotation::Thread(claim) => check_thread(model, solid, Some(id), face, claim),
+        Annotation::PlainHole(_) => unanswered_hole(model, solid, Some(id), face).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -374,6 +375,56 @@ pub fn validate_thread(
     check_thread(model, solid, None, Some(face), claim)
 }
 
+/// Can the hole whose wall is `face` be stated as plain? As
+/// [`validate_thread`], for the other answer.
+pub fn validate_plain_hole(
+    model: &BRepModel,
+    solid: SolidId,
+    face: FaceId,
+) -> Result<(), GdtEditError> {
+    unanswered_hole(model, solid, None, Some(face)).map(|_| ())
+}
+
+/// The recognised hole whose drilled wall is `face`, when nothing but `id`
+/// says yet whether it is tapped. A hole has one answer.
+fn unanswered_hole(
+    model: &BRepModel,
+    solid: SolidId,
+    id: Option<&str>,
+    face: Option<FaceId>,
+) -> Result<HoleStack, GdtEditError> {
+    let refuse = |reason: &str| {
+        Err(GdtEditError::InvalidThread {
+            reason: reason.to_string(),
+        })
+    };
+    let Some(hole) = face.and_then(|f| {
+        recognize_hole_stacks(model, solid)
+            .into_iter()
+            .find(|s| s.drill_faces.contains(&f))
+    }) else {
+        return refuse("the face is not the drilled wall of a hole the kernel recognises");
+    };
+    let given = hole
+        .drill_faces
+        .iter()
+        .filter_map(|&f| model.face_pid(f))
+        .find_map(|pid| {
+            let on_face = model.gdt.annotations(pid).iter().enumerate();
+            on_face
+                .filter(|(i, _)| id.is_none() || model.gdt.annotation_id(pid, *i) != id)
+                .find_map(|(_, a)| match a {
+                    Annotation::Thread(_) => Some("the hole already has a thread"),
+                    Annotation::PlainHole(_) => Some("the hole is already stated as plain"),
+                    Annotation::Dimensional(_) | Annotation::Geometric(_) => None,
+                })
+        });
+    match given {
+        Some(what) => refuse(&format!("{what}; change that one or delete it first")),
+        None => Ok(hole),
+    }
+}
+
 fn check_thread(
     model: &BRepModel,
     solid: SolidId,
@@ -382,43 +433,19 @@ fn check_thread(
     claim: &ThreadClaim,
 ) -> Result<(), GdtEditError> {
     let refuse = |reason: String| Err(GdtEditError::InvalidThread { reason });
-    let Some(hole) = face.and_then(|f| {
-        recognize_hole_stacks(model, solid)
-            .into_iter()
-            .find(|s| s.drill_faces.contains(&f))
-    }) else {
-        return refuse("the face is not the drilled wall of a hole the kernel recognises".into());
-    };
+    let hole = unanswered_hole(model, solid, id, face)?;
     if let Some(reason) = claim.misfit(hole.diameter) {
         return refuse(reason);
     }
     match (hole.depth, claim.depth) {
-        (Some(hole_depth), None) => {
-            return refuse(format!(
-                "the hole is blind, {hole_depth:.3} mm deep; say how deep the full thread runs"
-            ));
-        }
-        (Some(hole_depth), Some(d)) if d > hole_depth => {
-            return refuse(format!(
-                "the full thread runs {d:.3} mm deep, the hole only {hole_depth:.3}"
-            ));
-        }
-        _ => {}
+        (Some(hole_depth), None) => refuse(format!(
+            "the hole is blind, {hole_depth:.3} mm deep; say how deep the full thread runs"
+        )),
+        (Some(hole_depth), Some(d)) if d > hole_depth => refuse(format!(
+            "the full thread runs {d:.3} mm deep, the hole only {hole_depth:.3}"
+        )),
+        _ => Ok(()),
     }
-    let taken = hole
-        .drill_faces
-        .iter()
-        .filter_map(|&f| model.face_pid(f))
-        .any(|pid| {
-            model.gdt.annotations(pid).iter().enumerate().any(|(i, a)| {
-                matches!(a, Annotation::Thread(_))
-                    && (id.is_none() || model.gdt.annotation_id(pid, i) != id)
-            })
-        });
-    if taken {
-        return refuse("the hole already has a thread; change that one or delete it first".into());
-    }
-    Ok(())
 }
 
 /// Whether an edit is a live request (every rule applies) or the replay of
@@ -442,6 +469,7 @@ pub fn validate_annotation(
         Annotation::Thread(claim) => claim
             .check()
             .map_err(|reason| GdtEditError::InvalidThread { reason }),
+        Annotation::PlainHole(_) => Ok(()),
     }
 }
 
@@ -488,7 +516,7 @@ impl BRepModel {
     pub fn gdt_frames_referencing(&self, solid: SolidId, label: &str) -> Vec<String> {
         let refs = |a: &Annotation| match a {
             Annotation::Geometric(fcf) => fcf.datum_refs.iter().any(|d| d.label == label),
-            Annotation::Dimensional(_) | Annotation::Thread(_) => false,
+            Annotation::Dimensional(_) | Annotation::Thread(_) | Annotation::PlainHole(_) => false,
         };
         let mut out: Vec<String> = self
             .gdt
@@ -682,7 +710,9 @@ impl BRepModel {
                     Annotation::Geometric(fcf) => {
                         fcf.datum_refs.iter().any(|r| r.label == new_label)
                     }
-                    Annotation::Dimensional(_) | Annotation::Thread(_) => false,
+                    Annotation::Dimensional(_)
+                    | Annotation::Thread(_)
+                    | Annotation::PlainHole(_) => false,
                 })
                 .map(|(i, _)| {
                     self.gdt

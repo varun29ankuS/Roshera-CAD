@@ -676,8 +676,7 @@ fn stacked_pattern_dimensions_clear_the_view_below() {
 /// drawing frame.
 fn assert_leaders_inside_frame(d: &Drawing) {
     let layout = geometry_engine::drawing::layout::compute_layout(d);
-    let a4 = matches!(d.sheet_size, geometry_engine::drawing::types::SheetSize::A4);
-    let (x0, x1) = (if a4 { 15.0 } else { 20.0 }, d.sheet().width() - 10.0);
+    let (x0, x1) = (20.0, d.sheet().width() - 10.0);
     let (y0, y1) = (10.0, d.sheet().height() - 10.0);
     for pd in &layout.dimensions {
         let v = &d.views[pd.owner_view];
@@ -820,17 +819,13 @@ fn a_pattern_leader_stays_inside_the_frame() {
     let (m, s) = cbore_grid(6.8, 0.0);
     let d = standard_drawing_auto(&m, s, uuid::Uuid::nil()).expect("sheet");
     let layout = geometry_engine::drawing::layout::compute_layout(&d);
-    // The drawing frame: 15 mm (A4) / 20 mm filing margin left, 10 mm right.
+    // The drawing frame: 20 mm filing margin left, 10 mm right.
     struct Frame {
         x0: f64,
         x1: f64,
     }
     let frame = Frame {
-        x0: if matches!(d.sheet_size, geometry_engine::drawing::types::SheetSize::A4) {
-            15.0
-        } else {
-            20.0
-        },
+        x0: 20.0,
         x1: d.sheet().width() - 10.0,
     };
     let mut checked = 0;
@@ -996,9 +991,17 @@ fn the_section_plane_passes_through_a_row_of_holes() {
     use geometry_engine::drawing::section_comprehension::SectionCutKind;
     let (m, s) = cbore_grid(6.8, 0.0);
     let (d, _) = sheet(&m, s, "cbore_grid_section");
-    let sec = d.section.as_ref().expect("a drilled plate gets a section");
+    let sec = d
+        .sections
+        .first()
+        .expect("a drilled plate gets a section")
+        .plane;
     let cert = certify_drawing(&m, &d);
-    let cuts = cert.section_cuts.as_ref().expect("section cut-through");
+    let cuts = &cert
+        .section_cuts
+        .first()
+        .expect("section cut-through")
+        .through;
     let bores = cuts
         .cuts
         .iter()
@@ -1357,7 +1360,7 @@ fn the_live_mounting_plate_sheet_is_right_and_clean() {
     // SECTION A-A goes through the MAIN feature -- the Ø30 bore and the boss
     // under it -- not through a column of two Ø6.6 holes. It first cut at
     // x = -50 because two small holes outnumbered one big one.
-    let sec = d.section.as_ref().expect("section");
+    let sec = d.sections.first().expect("section").plane;
     let off = sec.origin[0] * sec.normal[0] + sec.origin[1] * sec.normal[1];
     assert!(
         off.abs() < 1e-6,

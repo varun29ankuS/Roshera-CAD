@@ -181,9 +181,7 @@ fn with_owed_stations(
     mut table: Vec<crate::readable::DimensionRecord>,
     holes: Option<&super::hole_features::HoleFeatures>,
 ) -> Vec<crate::readable::DimensionRecord> {
-    let stacks: Vec<&super::hole_features::HoleStack> =
-        holes.iter().flat_map(|h| h.stacks.iter()).collect();
-    let owed = super::station_graph::owed_dimensions(model, solid_id, &table, &stacks);
+    let owed = super::station_graph::owed_dimensions(model, solid_id, &table, holes);
     table.extend(owed);
     table
 }
@@ -845,6 +843,13 @@ pub(crate) fn count_pattern_lengths(
             head.label = format!("{}{}", count_prefix(head.members.len()), head.label);
         }
     }
+}
+
+/// Whether `d` prints its hole whole, the depths with the size: a callout, or
+/// a diameter that carries them (`\u{00D8}5 \u{21A7} 12`).
+pub(crate) fn states_whole_hole(d: &Dimension2d) -> bool {
+    d.kind == "hole_callout"
+        || (d.kind == "diameter" && d.label.contains(['\u{21A7}', '\u{2334}', '\u{2335}']))
 }
 
 /// A blend callout -- a fillet's "R3.00" or a chamfer's "0.50 × 45°" -- is a
@@ -2483,7 +2488,7 @@ fn room_for_left_lanes(
     mut positions: [[f64; 2]; 4],
     left_bands: &[f64],
 ) -> [[f64; 2]; 4] {
-    let (ml, mr, _, _) = super::svg::frame_margins(&sheet.size);
+    let (ml, mr, _, _) = super::svg::frame_margins();
     let (frame_x0, frame_x1) = (ml, sheet.width() - mr);
     // Sheet x-extent of view `i`.
     let span = |i: usize| -> Option<(f64, f64)> {
@@ -2548,7 +2553,7 @@ fn bottom_dim_shortfall(letters: super::lettering::Lettering) -> f64 {
 
 /// The usable drawing area for the 2×2 arrangement — `(x0, y0, width,
 /// height)` in sheet mm — with the frame margins, the left/bottom dimension
-/// pads and the title-block band already deducted.
+/// pads, the title-block band and any notes standing above it already deducted.
 ///
 /// Single source of truth for both the fill-scale computation
 /// ([`fill_scale_four_view`]) and the explicit-scale fit check
@@ -2557,7 +2562,7 @@ fn bottom_dim_shortfall(letters: super::lettering::Lettering) -> f64 {
 fn four_view_area(sheet: &super::types::Sheet) -> (f64, f64, f64, f64) {
     let w = sheet.width();
     let h = sheet.height();
-    let (ml, mr, mt, mb) = super::svg::frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = super::svg::frame_margins();
     let (_tb_w, tb_h) = super::svg::title_block_size(&sheet.size);
 
     let letters = sheet.lettering();
@@ -2565,7 +2570,13 @@ fn four_view_area(sheet: &super::types::Sheet) -> (f64, f64, f64, f64) {
     let avail_x0 = ml + letters.dimension_margin();
     let avail_x1 = w - mr;
     let avail_y0 = mt;
-    let avail_y1 = h - mb - tb_h - letters.pad_bottom();
+    // The three general notes stand above the title block of a narrow sheet.
+    let notes = if super::layout::notes_lift(&sheet.size, w - ml - mr) > 0.0 {
+        super::layout::notes_band(3, letters)
+    } else {
+        0.0
+    };
+    let avail_y1 = h - mb - tb_h - notes - letters.pad_bottom();
     (
         avail_x0,
         avail_y0,
@@ -2884,7 +2895,7 @@ pub fn standard_drawing_auto_with_options(
                 .map(|v| v.scale)
                 .find(|&p| {
                     p < scale - 1e-12
-                        && (d.section.is_none()
+                        && (d.sections.is_empty()
                             || matches!(
                                 section_slot_rule(&d.sheet_size),
                                 SectionSlotRule::FifthSlot
@@ -3353,7 +3364,7 @@ struct SheetShape {
     /// paper at every scale, and on every sheet of one lettering.
     tables: PerLettering<Vec<(super::layout::TablePaper, Option<String>)>>,
     /// The general notes ([`super::layout::note_texts`]).
-    notes: [String; 3],
+    notes: Vec<String>,
     /// The ways up the search lays each size, its own first: landscape then
     /// portrait, or only the orientation an engineer or agent asked for.
     orientations: Vec<super::types::SheetOrientation>,
@@ -3370,7 +3381,7 @@ fn views_leave_title_room(
     positions: &[[f64; 2]],
     scale: f64,
 ) -> bool {
-    let (_, _, mt, _) = super::svg::frame_margins(&sheet.size);
+    let (_, _, mt, _) = super::svg::frame_margins();
     let title = sheet.lettering().title_room();
     extents.iter().zip(positions).all(|(e, p)| {
         // Sheet y (down) of the view's top edge.
@@ -3402,8 +3413,8 @@ impl SheetShape {
         orientations: Vec<super::types::SheetOrientation>,
     ) -> Self {
         let e = |i: usize| plan.extents.get(i).copied().unwrap_or_default();
-        let section = seed.section.as_ref().and_then(|s| {
-            seed.views.get(s.section_view_idx).map(|v| {
+        let section = seed.sections.first().and_then(|s| {
+            seed.views.get(s.plane.section_view_idx).map(|v| {
                 let gaps = PerLettering::measure(|l| section_layout_gaps(seed, l));
                 (v.extent, gaps)
             })
@@ -4525,7 +4536,7 @@ fn pictorial_slot(
 ) -> Option<([f64; 2], f64)> {
     let w = drawing.sheet().width();
     let h = drawing.sheet().height();
-    let (ml, mr, mt, mb) = super::svg::frame_margins(&drawing.sheet_size);
+    let (ml, mr, mt, mb) = super::svg::frame_margins();
     let letters = drawing.lettering();
 
     let ew = iso_unit_extent.width().max(1e-9);
@@ -4903,6 +4914,13 @@ pub(crate) fn attach_gdt_annotations(
 
         // Build one PlacedFcfBlock per annotation on this feature.
         for (annotation_index, ann) in annotations.iter().enumerate() {
+            // A thread is part of the hole's callout, and one nobody has
+            // confirmed is a question in the notes. Neither is a frame, and a
+            // hole stated as plain is drawn as it is.
+            use crate::gdt::model::Annotation;
+            if matches!(ann, Annotation::Thread(_) | Annotation::PlainHole(_)) {
+                continue;
+            }
             let FcfInk {
                 glyph,
                 tolerance: tol_text,
@@ -5249,6 +5267,12 @@ pub(crate) fn fcf_ink(
             tolerance: claim.label(unit),
             datums: Vec::new(),
         },
+        // An answer about the hole, with nothing to print.
+        Annotation::PlainHole(_) => FcfInk {
+            glyph: String::new(),
+            tolerance: "PLAIN HOLE".to_string(),
+            datums: Vec::new(),
+        },
     }
 }
 
@@ -5535,10 +5559,7 @@ fn attach_hole_table_from_dims(
                     _ => [0, 1],
                 };
 
-                let pos_recs: Vec<&crate::readable::DimensionRecord> = dims
-                    .iter()
-                    .filter(|p| super::hole_table::is_measured_by(&key, p, "position"))
-                    .collect();
+                let pos_recs = super::hole_table::measured_by(&key, &dims, "position");
                 if !pos_recs.is_empty() {
                     // Use the datum origin from the first position record.
                     let datum_origin = pos_recs
@@ -5697,8 +5718,7 @@ fn say_far_side(drawing: &mut super::types::Drawing) {
         };
         for d in &mut view.dimensions {
             // A bare diameter says nothing of a depth or a counterbore.
-            let full = d.kind == "hole_callout"
-                || (d.kind == "diameter" && d.label.contains(['\u{21A7}', '\u{2334}', '\u{2335}']));
+            let full = states_whole_hole(d);
             let far = full
                 && d.entities
                     .iter()
@@ -6838,8 +6858,9 @@ pub(crate) fn attach_section_view(
     //   - Arrows point in the +Y direction (the viewing direction of the section).
     //
     // General rule: project the plane's intersection with the view's extents.
+    let mut line = None;
     if let Some(ax_idx) = drawing.axial_view_idx {
-        if let Some(ax_view) = drawing.views.get_mut(ax_idx) {
+        if let Some(ax_view) = drawing.views.get(ax_idx) {
             let ext = &ax_view.extent;
             // The cut position on the axial view's page, through the one
             // projection every line of the view is drawn with. A second copy
@@ -6892,10 +6913,11 @@ pub(crate) fn attach_section_view(
                 .max(1e-12);
             let arrow_dir = [-cn_view_x / alen, -cn_view_y / alen];
 
-            drawing.cutting_plane_line = Some(CuttingPlaneLine {
+            line = Some(CuttingPlaneLine {
                 ax_view_idx: ax_idx,
                 p0,
                 p1,
+                corners: Vec::new(),
                 arrow_dir,
             });
         }
@@ -6925,10 +6947,15 @@ pub(crate) fn attach_section_view(
     // survived, so "what does SECTION A-A cut through?" was unanswerable. With
     // the plane stored, a readback derives the cut-through list against the LIVE
     // model and detects staleness.
-    drawing.section = Some(super::types::SectionSemantics {
-        origin: [plane_origin.x, plane_origin.y, plane_origin.z],
-        normal: [cut_normal.x, cut_normal.y, cut_normal.z],
-        section_view_idx,
+    drawing.sections.push(super::types::SheetSection {
+        letter: "A".to_string(),
+        plane: super::types::SectionSemantics {
+            origin: [plane_origin.x, plane_origin.y, plane_origin.z],
+            normal: [cut_normal.x, cut_normal.y, cut_normal.z],
+            section_view_idx,
+        },
+        steps: None,
+        line,
     });
 }
 
@@ -6944,9 +6971,24 @@ pub struct CuttingPlaneLine {
     pub p0: [f64; 2],
     /// Second endpoint in axial-view space (view-space mm, pre-scale).
     pub p1: [f64; 2],
+    /// Where a stepped or half section's line turns, from `p0` to `p1`.
+    /// Empty: one straight line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corners: Vec<[f64; 2]>,
     /// Arrow direction in axial-view space (unit vector, pointing in the
     /// direction the section eye looks — i.e. toward the viewer of SECTION A-A).
     pub arrow_dir: [f64; 2],
+}
+
+impl CuttingPlaneLine {
+    /// The whole line in order: its first end, its turns, its other end.
+    pub fn path(&self) -> Vec<[f64; 2]> {
+        let mut path = Vec::with_capacity(self.corners.len() + 2);
+        path.push(self.p0);
+        path.extend_from_slice(&self.corners);
+        path.push(self.p1);
+        path
+    }
 }
 
 #[cfg(test)]
@@ -7397,7 +7439,7 @@ mod tests {
                     Vec::new()
                 }
             }),
-            notes: ["N".repeat(45), String::new(), String::new()],
+            notes: vec!["N".repeat(45)],
             orientations: vec![super::super::types::SheetOrientation::Landscape],
         }
     }
@@ -7982,7 +8024,7 @@ mod tests {
                 &mut Vec::new(),
             )
             .expect("capped sheet");
-            assert!(sheet.section.is_some(), "the flange is sectioned");
+            assert!(!sheet.sections.is_empty(), "the flange is sectioned");
             for v in &sheet.views {
                 assert!(
                     v.scale <= 0.5 + 1e-9,
@@ -8719,7 +8761,7 @@ mod tests {
         );
         println!(
             "  section         = {}",
-            if drawing.section.is_some() {
+            if !drawing.sections.is_empty() {
                 "SOME"
             } else {
                 "NONE"
@@ -8738,7 +8780,7 @@ mod tests {
             origin.z
         );
         assert!(
-            drawing.section.is_some(),
+            !drawing.sections.is_empty(),
             "a bored flange with no other internal feature must still be sectioned"
         );
         assert!(
@@ -8802,7 +8844,7 @@ mod tests {
         );
         println!(
             "  section         = {}",
-            if drawing2.section.is_some() {
+            if !drawing2.sections.is_empty() {
                 "SOME"
             } else {
                 "NONE"
@@ -8819,7 +8861,8 @@ mod tests {
             origin2.z
         );
         assert!(
-            drawing2.section.is_some() && drawing2.views.iter().any(|v| v.name.contains("SECTION")),
+            !drawing2.sections.is_empty()
+                && drawing2.views.iter().any(|v| v.name.contains("SECTION")),
             "the drilled flange sectioned before this change and must still do so; \
              views were {:?}",
             drawing2
@@ -8983,7 +9026,7 @@ mod tests {
     /// hatch/outline SPLIT on the section view, and the reference datum on
     /// position callouts. Pre-#55 all three were computed then discarded.
     ///
-    /// Mutation proof: reverting `attach_section_view`'s `drawing.section = …`
+    /// Mutation proof: reverting `attach_section_view`'s `drawing.sections.push(…)`
     /// write drops the plane (→ RED on `section.is_some()`); reverting the
     /// section_view outline/hatch split leaves `hatch_polylines` empty (→ RED).
     #[test]
@@ -8994,7 +9037,9 @@ mod tests {
         // Section semantics: the world cutting plane is stored (not just the
         // view-space ink), with a valid section-view index.
         let sec = drawing
-            .section
+            .sections
+            .first()
+            .map(|s| s.plane)
             .expect("SECTION A-A world plane must be stored");
         assert!(
             sec.section_view_idx < drawing.views.len(),

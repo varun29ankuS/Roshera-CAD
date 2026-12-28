@@ -97,7 +97,7 @@ impl std::fmt::Display for DimensionRefusal {
     }
 }
 
-fn refuse(reason: &'static str, message: impl Into<String>) -> DimensionRefusal {
+pub(super) fn refuse(reason: &'static str, message: impl Into<String>) -> DimensionRefusal {
     DimensionRefusal {
         reason,
         message: message.into(),
@@ -419,11 +419,11 @@ fn measuring<'d>(
         .map(|(k, a)| (k.as_str(), a))
 }
 
-fn pid_hex(pid: PersistentId) -> String {
+pub(super) fn pid_hex(pid: PersistentId) -> String {
     format!("{:032x}", pid.as_u128())
 }
 
-fn parse_pid(hex: &str) -> Option<PersistentId> {
+pub(super) fn parse_pid(hex: &str) -> Option<PersistentId> {
     u128::from_str_radix(hex.trim(), 16).ok().map(PersistentId)
 }
 
@@ -523,7 +523,7 @@ impl ViewBasis {
 // ── The part ───────────────────────────────────────────────────────────────
 
 /// The live part a request is resolved against.
-struct Part<'m> {
+pub(super) struct Part<'m> {
     model: &'m BRepModel,
     solid: SolidId,
     aag: AttributedAdjacencyGraph,
@@ -534,7 +534,7 @@ struct Part<'m> {
 }
 
 impl<'m> Part<'m> {
-    fn new(model: &'m BRepModel, solid: SolidId) -> Result<Self, DimensionRefusal> {
+    pub(super) fn new(model: &'m BRepModel, solid: SolidId) -> Result<Self, DimensionRefusal> {
         if model.solids.get(solid).is_none() {
             return Err(refuse(
                 "part_gone",
@@ -556,7 +556,7 @@ impl<'m> Part<'m> {
     }
 
     /// The live face a recorded persistent id names, on this part.
-    fn face(&self, pid: &str) -> Result<u32, DimensionRefusal> {
+    pub(super) fn face(&self, pid: &str) -> Result<u32, DimensionRefusal> {
         let gone = || {
             refuse(
                 "gone",
@@ -575,12 +575,21 @@ impl<'m> Part<'m> {
         Ok(face)
     }
 
-    fn geometry(&self, face: u32) -> Option<&FaceGeometry> {
+    pub(super) fn geometry(&self, face: u32) -> Option<&FaceGeometry> {
         self.aag.node(face).map(|n| &n.geometry)
     }
 
+    /// The walls of the part's closed round holes, in face order.
+    pub(super) fn bores(&self) -> Vec<u32> {
+        let mut faces: Vec<u32> = super::arcs::closed_bore_faces(self.model, self.solid)
+            .into_iter()
+            .collect();
+        faces.sort_unstable();
+        faces
+    }
+
     /// The persistent id of a live face of this part, as recorded.
-    fn pid_of(&self, face: u32) -> Result<String, DimensionRefusal> {
+    pub(super) fn pid_of(&self, face: u32) -> Result<String, DimensionRefusal> {
         if self.aag.node(face).is_none() {
             return Err(refuse(
                 "not_on_part",
@@ -636,6 +645,23 @@ impl<'m> Part<'m> {
                     })
             })
             .collect()
+    }
+
+    /// Points along every edge of a face: what it reaches on a page.
+    pub(super) fn face_outline(&self, face: u32) -> Result<Vec<V3>, DimensionRefusal> {
+        let f = self
+            .model
+            .faces
+            .get(face)
+            .ok_or_else(|| refuse("gone", format!("face {face} is no longer on the part")))?;
+        let mut points = Vec::new();
+        for l in std::iter::once(f.outer_loop).chain(f.inner_loops.iter().copied()) {
+            let edges = self.model.loops.get(l).map_or(&[][..], |l| &l.edges);
+            for &e in edges {
+                points.extend(self.edge_samples(e)?);
+            }
+        }
+        Ok(points)
     }
 
     /// The live edges two faces share (seams excluded).
@@ -2116,7 +2142,7 @@ pub(crate) fn sheet_solid(drawing: &Drawing) -> Option<SolidId> {
     })
 }
 
-fn view_index(drawing: &Drawing, view: &str) -> Result<usize, DimensionRefusal> {
+pub(super) fn view_index(drawing: &Drawing, view: &str) -> Result<usize, DimensionRefusal> {
     let key = view.trim();
     let key = key.strip_prefix("view:").unwrap_or(key);
     if let Ok(id) = Uuid::parse_str(key) {
@@ -2543,13 +2569,13 @@ pub struct DimensionPlan {
 
 /// The live model as a sheet is measured on: as it is, or moved into the
 /// frame the sheet was drawn in.
-enum Framed<'m> {
+pub(super) enum Framed<'m> {
     AsItIs(&'m BRepModel),
     Moved(BRepModel),
 }
 
 impl Framed<'_> {
-    fn model(&self) -> &BRepModel {
+    pub(super) fn model(&self) -> &BRepModel {
         match self {
             Framed::AsItIs(m) => m,
             Framed::Moved(m) => m,
@@ -2561,7 +2587,7 @@ impl Framed<'_> {
 /// sheet was drawn in when it was drawn in one. When that move cannot be
 /// made, refused ([`super::part_frame::model_in_drawn_frame`]): a squared
 /// sheet's sizes are never measured on the unsquared part.
-fn framed_model<'m>(
+pub(super) fn framed_model<'m>(
     model: &'m BRepModel,
     drawing: &Drawing,
 ) -> Result<Framed<'m>, DimensionRefusal> {

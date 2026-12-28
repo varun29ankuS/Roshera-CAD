@@ -128,7 +128,7 @@ fn section_key(solid_id: SolidId, plane_origin: Point3, plane_normal: Vector3) -
     )
 }
 
-fn cut_caps(
+pub(super) fn cut_caps(
     model: &BRepModel,
     solid_id: SolidId,
     plane_origin: Point3,
@@ -234,6 +234,20 @@ pub fn section_view(
     }
 }
 
+/// The page of a view square to the unit direction `n`, which points at its
+/// viewer: the view's right and up in the world. The world's vertical stays
+/// vertical on the paper -- an arbitrary frame could stand a long part on its
+/// end, a tall sliver that starves the layout of scale. For `n` along Z, world
+/// Y is up.
+///
+/// `right x up = n` (load-bearing for the cutting line's arrows): with v
+/// square to n, u = v × n gives u × v = (v×n)×v = n(v·v) − v(v·n) = n.
+pub(super) fn page_axes(n: Vector3) -> Option<(Vector3, Vector3)> {
+    let square_to_n = |d: Vector3| (d - n * n.dot(&d)).normalize().ok();
+    let up = square_to_n(Vector3::Z).or_else(|| square_to_n(Vector3::Y))?;
+    Some((up.cross(&n), up))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn section_view_inner(
     model: &BRepModel,
@@ -273,31 +287,13 @@ fn section_view_inner(
     }
 
     let n = plane_normal.normalize().ok()?;
-    // In-plane frame (u = view right, v = view up). Keep the WORLD-VERTICAL
-    // axis vertical on paper: v = world-Z projected into the plane. The
-    // previous arbitrary `n.perpendicular()` frame could land the part's
-    // long axis VERTICAL in the view — a tall sliver that starves the
-    // layout solver of scale (live ring-plate sheet: 10% utilization with
-    // a 12×60 upright section in the ISO slot).
-    //
-    // Orientation invariant (load-bearing for the cutting-plane arrows):
-    // u × v = n, i.e. n points OUT of the drawn section toward its viewer,
-    // so SECTION A-A is what you see looking along −n. With v ⊥ n unit,
-    // u = v × n gives u × v = (v×n)×v = n(v·v) − v(v·n) = n. ✓
-    let v = {
-        let world_up = Vector3::new(0.0, 0.0, 1.0);
-        let proj = world_up - n * n.dot(&world_up);
-        match proj.normalize() {
-            Ok(p) => p,
-            Err(_) => {
-                // n ∥ Z (horizontal section plane): world Y plays "up".
-                let alt = Vector3::new(0.0, 1.0, 0.0);
-                let p = alt - n * n.dot(&alt);
-                p.normalize().ok()?
-            }
-        }
-    };
-    let u = v.cross(&n);
+    let (u, v) = page_axes(n)?;
+    // The plane's own point nearest the world origin: the page is then the
+    // projection `project_point` gives for this view's rotation, and what is
+    // measured on the part lands on the section's own lines. Drawn from the
+    // point the caller cut at, a dimension stood off by that point.
+    let along = n.dot(&(plane_origin - Point3::ORIGIN));
+    let plane_origin = Point3::ORIGIN + n * along;
     let to2d = |p: Point3| -> [f64; 2] {
         let d = p - plane_origin;
         [d.dot(&u), d.dot(&v)]
@@ -548,6 +544,9 @@ fn tri_hatch_span(t: &[[f64; 2]; 3], c: f64) -> Option<(f64, f64)> {
 /// Samples along a straight edge behind the plane: enough that a stretch of
 /// it seen through a bore between two hidden ends is found.
 const LINE_SAMPLES: usize = 9;
+
+/// Samples along the line in which a round face turns away from the viewer.
+const OUTLINE_SAMPLES: usize = 33;
 
 /// Halvings of a chord to find where an edge passes behind something: 2^-10
 /// of the chord.
@@ -864,11 +863,69 @@ fn back_of_plane_outline(
         }
     };
 
+    // Draw what is shown of one line, given as points along it.
+    let trace = |pts3: &[Point3], out: &mut Vec<Polyline2d>| {
+        // Walk consecutive samples, splitting the run wherever a
+        // sample stops or starts being shown: behind the plane
+        // (the material a section leaves standing once the front
+        // half is cut away) and seen.
+        let depths: Vec<f64> = pts3.iter().map(|&p| depth(p)).collect();
+        let coords: Vec<[f64; 2]> = pts3.iter().map(|&p| coord2d(p)).collect();
+        let shown: Vec<bool> = pts3
+            .iter()
+            .zip(&depths)
+            .map(|(&p, &d)| keep(d) && seen(p))
+            .collect();
+        let mut cur: Vec<[f64; 2]> = Vec::new();
+        for i in 0..pts3.len() {
+            if shown[i] {
+                cur.push(coords[i]);
+            } else if cur.len() >= 2 {
+                out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
+            } else {
+                cur.clear();
+            }
+            if i + 1 < pts3.len() && shown[i] != shown[i + 1] {
+                let (d0, d1) = (depths[i], depths[i + 1]);
+                let cross = if keep(d0) != keep(d1) {
+                    // It crosses the plane: the run ends (or
+                    // starts) exactly there.
+                    let t = d0 / (d0 - d1);
+                    [
+                        coords[i][0] + t * (coords[i + 1][0] - coords[i][0]),
+                        coords[i][1] + t * (coords[i + 1][1] - coords[i][1]),
+                    ]
+                } else {
+                    // Something comes in front of it: bisect the
+                    // chord for where.
+                    let (mut a, mut b) = (pts3[i], pts3[i + 1]);
+                    for _ in 0..VISIBILITY_BISECTIONS {
+                        let mid = a + (b - a) * 0.5;
+                        if seen(mid) == shown[i] {
+                            a = mid;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    coord2d(a + (b - a) * 0.5)
+                };
+                cur.push(cross);
+                if shown[i] {
+                    out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
+                }
+                // else: the cross point starts a new run.
+            }
+        }
+        if cur.len() >= 2 {
+            out.push(Polyline2d::from_points(cur));
+        }
+    };
+
     let mut visited: HashSet<EdgeId> = HashSet::new();
     let mut out: Vec<Polyline2d> = Vec::new();
 
-    for sh in shell_ids {
-        let Some(shell) = model.shells.get(sh) else {
+    for sh in &shell_ids {
+        let Some(shell) = model.shells.get(*sh) else {
             continue;
         };
         for face_id in &shell.faces {
@@ -884,8 +941,25 @@ fn back_of_plane_outline(
                     if !visited.insert(*edge_id) {
                         continue;
                     }
-                    if edge_faces.get(edge_id).map(HashSet::len).unwrap_or(0) <= 1 {
-                        continue; // seam edge — see doc.
+                    let faces: Vec<FaceId> = edge_faces
+                        .get(edge_id)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    match faces[..] {
+                        [] | [_] => continue, // seam edge — see doc.
+                        [a, b]
+                            if super::visibility::is_joint_inside_a_surface(
+                                model,
+                                *edge_id,
+                                [a, b],
+                                -n,
+                            ) =>
+                        {
+                            continue
+                        }
+                        _ => {}
                     }
                     let Some(edge) = model.edges.get(*edge_id) else {
                         continue;
@@ -920,60 +994,22 @@ fn back_of_plane_outline(
                         continue;
                     }
 
-                    // Walk consecutive samples, splitting the run wherever a
-                    // sample stops or starts being shown: behind the plane
-                    // (the material a section leaves standing once the front
-                    // half is cut away) and seen.
-                    let depths: Vec<f64> = pts3.iter().map(|&p| depth(p)).collect();
-                    let coords: Vec<[f64; 2]> = pts3.iter().map(|&p| coord2d(p)).collect();
-                    let shown: Vec<bool> = pts3
-                        .iter()
-                        .zip(&depths)
-                        .map(|(&p, &d)| keep(d) && seen(p))
-                        .collect();
-                    let mut cur: Vec<[f64; 2]> = Vec::new();
-                    for i in 0..pts3.len() {
-                        if shown[i] {
-                            cur.push(coords[i]);
-                        } else if cur.len() >= 2 {
-                            out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
-                        } else {
-                            cur.clear();
-                        }
-                        if i + 1 < pts3.len() && shown[i] != shown[i + 1] {
-                            let (d0, d1) = (depths[i], depths[i + 1]);
-                            let cross = if keep(d0) != keep(d1) {
-                                // It crosses the plane: the run ends (or
-                                // starts) exactly there.
-                                let t = d0 / (d0 - d1);
-                                [
-                                    coords[i][0] + t * (coords[i + 1][0] - coords[i][0]),
-                                    coords[i][1] + t * (coords[i + 1][1] - coords[i][1]),
-                                ]
-                            } else {
-                                // Something comes in front of it: bisect the
-                                // chord for where.
-                                let (mut a, mut b) = (pts3[i], pts3[i + 1]);
-                                for _ in 0..VISIBILITY_BISECTIONS {
-                                    let mid = a + (b - a) * 0.5;
-                                    if seen(mid) == shown[i] {
-                                        a = mid;
-                                    } else {
-                                        b = mid;
-                                    }
-                                }
-                                coord2d(a + (b - a) * 0.5)
-                            };
-                            cur.push(cross);
-                            if shown[i] {
-                                out.push(Polyline2d::from_points(std::mem::take(&mut cur)));
-                            }
-                            // else: the cross point starts a new run.
-                        }
-                    }
-                    if cur.len() >= 2 {
-                        out.push(Polyline2d::from_points(cur));
-                    }
+                    trace(&pts3, &mut out);
+                }
+            }
+        }
+    }
+    // Where a round face turns away from the viewer there is a line and no
+    // edge: the sides of a boss behind the plane. One IN the plane is the
+    // cut's own outline, drawn already.
+    for sh in &shell_ids {
+        let Some(shell) = model.shells.get(*sh) else {
+            continue;
+        };
+        for &face in &shell.faces {
+            for line in super::visibility::face_outlines(model, face, -n, OUTLINE_SAMPLES) {
+                if line.iter().any(|&p| depth(p) < -eps) {
+                    trace(&line, &mut out);
                 }
             }
         }

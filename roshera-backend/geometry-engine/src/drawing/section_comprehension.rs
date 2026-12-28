@@ -35,6 +35,7 @@ use crate::primitives::surface::Plane;
 use crate::primitives::topology_builder::BRepModel;
 
 use super::hole_table::HoleSite;
+use super::section_steps::SectionSteps;
 use super::types::SectionSemantics;
 
 /// Distance tolerance (kernel mm) for the "does the plane cross this face?"
@@ -110,6 +111,15 @@ pub struct SectionCutThrough {
     /// the viewer, so this is `−normal` — consistent with `section_view`'s
     /// `u × v = n` orientation invariant.
     pub view_dir: [f64; 3],
+}
+
+/// What one of the sheet's sections cuts through.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetSectionCuts {
+    /// The section's letter: "A" for SECTION A-A.
+    pub letter: String,
+    #[serde(flatten)]
+    pub through: SectionCutThrough,
 }
 
 impl SectionCutThrough {
@@ -209,12 +219,58 @@ fn part_bounds(model: &BRepModel, solid_id: SolidId) -> Option<([f64; 3], [f64; 
 /// LIVE model. `hole_sites` are the drawing's tabulated bores, used to join a
 /// bore cut to its tag (by face-id intersection — no coordinate heuristics).
 ///
+/// `steps` says how a stepped or half section is cut: each strip answers for
+/// its own plane, and only for what lies inside the strip.
+///
 /// Cost is bounded: one edge-sample pass per face, analytic surface downcasts,
 /// O(faces·edges·SAMPLES) with no tessellation.
 pub fn section_cut_through(
     model: &BRepModel,
     solid_id: SolidId,
     sec: &SectionSemantics,
+    steps: Option<&SectionSteps>,
+    hole_sites: &[HoleSite],
+) -> SectionCutThrough {
+    let Some(steps) = steps else {
+        return plane_cut_through(model, solid_id, sec, None, hole_sites);
+    };
+    let mut whole: Option<SectionCutThrough> = None;
+    for strip in &steps.strips {
+        let Some(offset) = strip.offset else { continue };
+        let normal = Vector3::from(sec.normal);
+        let origin = Point3::from(sec.origin);
+        let on = origin + normal * (offset - (origin - Point3::ORIGIN).dot(&normal));
+        let plane = SectionSemantics {
+            origin: [on.x, on.y, on.z],
+            ..*sec
+        };
+        let kept = Some((Vector3::from(steps.along), strip.span()));
+        let part = plane_cut_through(model, solid_id, &plane, kept, hole_sites);
+        match &mut whole {
+            None => whole = Some(part),
+            Some(w) => w.cuts.extend(part.cuts),
+        }
+    }
+    let mut whole = whole.unwrap_or(SectionCutThrough {
+        cuts: Vec::new(),
+        view_dir: sec.normal.map(|c| -c),
+    });
+    merge_tagged_bores(&mut whole.cuts);
+    whole.cuts.sort_by(|a, b| {
+        a.center()
+            .partial_cmp(&b.center())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    whole
+}
+
+/// What ONE plane cuts through; `strip`: only between two places along a world
+/// direction.
+fn plane_cut_through(
+    model: &BRepModel,
+    solid_id: SolidId,
+    sec: &SectionSemantics,
+    strip: Option<(Vector3, [f64; 2])>,
     hole_sites: &[HoleSite],
 ) -> SectionCutThrough {
     let origin = Point3::new(sec.origin[0], sec.origin[1], sec.origin[2]);
@@ -268,7 +324,7 @@ pub fn section_cut_through(
             // extent (both-sides test).
             let mut min_d = f64::INFINITY;
             let mut max_d = f64::NEG_INFINITY;
-            let mut crossings_u: Vec<f64> = Vec::new();
+            let mut crossings: Vec<Point3> = Vec::new();
             let mut loops = vec![face.outer_loop];
             loops.extend_from_slice(&face.inner_loops);
             for lid in loops {
@@ -298,7 +354,7 @@ pub fn section_cut_through(
                             if (pd < 0.0) != (d < 0.0) && (pd - d).abs() > 1e-12 {
                                 let t = pd / (pd - d);
                                 let cx = pp + (p - pp) * t;
-                                crossings_u.push((cx - origin).dot(&u_axis));
+                                crossings.push(cx);
                             }
                         }
                         prev = Some((d, p));
@@ -309,9 +365,19 @@ pub fn section_cut_through(
             // The plane must genuinely pass THROUGH the face interior: material
             // on both sides AND at least one located crossing. A face grazing
             // the plane at one vertex (or coincident with it) is not "cut".
-            if !(min_d < -CUT_EPS && max_d > CUT_EPS) || crossings_u.is_empty() {
+            if !(min_d < -CUT_EPS && max_d > CUT_EPS) || crossings.is_empty() {
                 continue;
             }
+            if let Some((along, span)) = strip {
+                crossings = in_strip(&crossings, along, span);
+                if crossings.is_empty() {
+                    continue;
+                }
+            }
+            let crossings_u: Vec<f64> = crossings
+                .iter()
+                .map(|p| (*p - origin).dot(&u_axis))
+                .collect();
 
             let lo = crossings_u.iter().cloned().fold(f64::INFINITY, f64::min);
             let hi = crossings_u
@@ -350,6 +416,33 @@ pub fn section_cut_through(
     });
 
     SectionCutThrough { cuts, view_dir }
+}
+
+/// The two ends of where a face is cut, held inside a strip; none when the
+/// face is cut outside it only.
+fn in_strip(crossings: &[Point3], along: Vector3, [lo, hi]: [f64; 2]) -> Vec<Point3> {
+    let at = |p: &Point3| (*p - Point3::ORIGIN).dot(&along);
+    let by_place = |a: &&Point3, b: &&Point3| at(a).total_cmp(&at(b));
+    let (Some(a), Some(b)) = (
+        crossings.iter().min_by(by_place),
+        crossings.iter().max_by(by_place),
+    ) else {
+        return Vec::new();
+    };
+    let (sa, sb) = (at(a), at(b));
+    // Cut across the strip's direction: in it or not.
+    if sb - sa <= CUT_EPS {
+        return if sa >= lo - CUT_EPS && sb <= hi + CUT_EPS {
+            crossings.to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    if sb.min(hi) - sa.max(lo) <= CUT_EPS {
+        return Vec::new();
+    }
+    let place = |s: f64| *a + (*b - *a) * ((s - sa) / (sb - sa));
+    vec![place(sa.max(lo)), place(sb.min(hi))]
 }
 
 /// Classify a cut face as bore / wall / web.
@@ -487,7 +580,7 @@ mod tests {
     fn blind_bore_section_reports_bore_web_and_walls() {
         let (m, part, [cx, cy], [zmin, zmax]) = blind_bored_plate();
         let sec = plane_through(cx, cy, 0.5 * (zmin + zmax));
-        let ct = section_cut_through(&m, part, &sec, &[]);
+        let ct = section_cut_through(&m, part, &sec, None, &[]);
 
         assert!(!ct.is_empty(), "the plane must cut material: {ct:?}");
         let bore = ct
@@ -523,7 +616,7 @@ mod tests {
     fn cuts_are_ordered_along_the_reading_axis() {
         let (m, part, [cx, cy], [zmin, zmax]) = blind_bored_plate();
         let sec = plane_through(cx, cy, 0.5 * (zmin + zmax));
-        let ct = section_cut_through(&m, part, &sec, &[]);
+        let ct = section_cut_through(&m, part, &sec, None, &[]);
         let centers: Vec<f64> = ct
             .cuts
             .iter()
@@ -548,7 +641,7 @@ mod tests {
             normal: [1.0, 0.0, 0.0],
             section_view_idx: 0,
         };
-        let ct = section_cut_through(&m, part, &sec, &[]);
+        let ct = section_cut_through(&m, part, &sec, None, &[]);
         assert!(
             !ct.cuts.iter().any(|c| c.kind == SectionCutKind::Bore),
             "an off-axis plane must NOT report the bore: {ct:?}"
@@ -561,7 +654,7 @@ mod tests {
     fn re_drilled_larger_bore_widens_the_span() {
         let (m, part, [cx, cy], [zmin, zmax]) = blind_bored_plate();
         let sec = plane_through(cx, cy, 0.5 * (zmin + zmax));
-        let ct0 = section_cut_through(&m, part, &sec, &[]);
+        let ct0 = section_cut_through(&m, part, &sec, None, &[]);
         let d0 = ct0
             .cuts
             .iter()
@@ -587,7 +680,7 @@ mod tests {
         )
         .expect("wide bore");
         let sec2 = plane_through(cx, cy, 0.5 * (min[2] + max[2]));
-        let ct1 = section_cut_through(&m2, part2, &sec2, &[]);
+        let ct1 = section_cut_through(&m2, part2, &sec2, None, &[]);
         let d1 = ct1
             .cuts
             .iter()

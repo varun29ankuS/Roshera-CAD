@@ -731,8 +731,14 @@ pub fn verify_face_annotation(
         Annotation::Dimensional(dim) => verify_dimensional(model, face, dim),
         Annotation::Geometric(fcf) => verify_form_on_face(model, face, fcf, measure_tol),
         Annotation::Thread(claim) => verify_tapped_hole(model, face, claim),
+        Annotation::PlainHole(_) => {
+            ConformanceResult::not_verified("PLAIN HOLE", 0.0, NOTHING_TO_MEASURE.to_string())
+        }
     }
 }
+
+/// Why a hole stated as plain has no verdict.
+const NOTHING_TO_MEASURE: &str = "a plain hole carries no thread to measure";
 
 /// Does the hole at `face` have the size its thread is cut in? Measures the
 /// hole the model holds, the plain cylinder before tapping, against the
@@ -1093,6 +1099,7 @@ pub fn evaluate(
         Annotation::Dimensional(_) => ("DIMENSIONAL", 0.0),
         Annotation::Geometric(fcf) => (fcf.characteristic.mnemonic(), fcf.tolerance_value),
         Annotation::Thread(_) => ("THREAD", 0.0),
+        Annotation::PlainHole(_) => ("PLAIN HOLE", 0.0),
     };
 
     // Spec-A membership discipline: the `solid` parameter is a contract. A
@@ -1117,6 +1124,9 @@ pub fn evaluate(
             )
         }
         Annotation::Geometric(fcf) => evaluate_fcf(model, solid, face, fcf, drf, measure_tol),
+        Annotation::PlainHole(_) => {
+            Verdict::not_evaluable("PLAIN HOLE", 0.0, NOTHING_TO_MEASURE.to_string())
+        }
         Annotation::Thread(claim) => {
             let r = verify_tapped_hole(model, face, claim);
             Verdict {

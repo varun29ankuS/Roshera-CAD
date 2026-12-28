@@ -174,8 +174,10 @@ const table = buildTable();
   // 165 -> 170 (2026-12-08, part graph): part_target_declare,
   // part_target_amend, part_node_begin, part_node_complete, part_graph.
   // 170 -> 171 (2026-12-27): gdt_thread -- which holes are tapped.
-  if (table.size === 171) pass("table holds 171 tools (166 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 171`);
+  // 171 -> 172 (2026-12-28): drawing_notes -- the sheet's written notes.
+  // 172 -> 173 (2026-12-28): drawing_edits -- several sheet edits as one.
+  if (table.size === 173) pass("table holds 173 tools (168 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 173`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count

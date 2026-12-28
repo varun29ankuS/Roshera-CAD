@@ -141,8 +141,17 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * 79 -> 80 (2026-12-27): gdt_thread joined the drawing bench (80, the sole
  * max). Raised by exactly the overshoot, same policy: a sheet that prints the
  * drill of a tapped hole and not its thread scraps the part.
+ *
+ * 80 -> 81 (2026-12-28): drawing_notes joined the drawing bench (81, the sole
+ * max). Raised by exactly the overshoot, same policy: edges, finish and
+ * treatment had no place on a sheet the agent could write.
+ *
+ * 81 -> 82 (2026-12-28): drawing_edits joined the drawing bench (82, the sole
+ * max). Raised by exactly the overshoot, same policy: a sheet is rearranged in
+ * several moves, and the agent could neither see where they end nor undo them
+ * as one.
  */
-export const LIVE_SURFACE_CEILING = 80;
+export const LIVE_SURFACE_CEILING = 82;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

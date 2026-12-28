@@ -130,6 +130,8 @@ const stub = http.createServer((req, res) => {
     if (m === "GET" && url === `/api/drawings/${GONE}/certificate`)
       return json(200, { owner: { kind: "part", part_id: "p" }, unavailable_reason: "cannot re-measure: the part is gone", solid_soundness: [] });
     if (m === "GET" && url === `${P}/quality`) return json(200, { passed: true, sheet_utilization: 0.3, issues: [] });
+    if (m === "POST" && url === `${P}/views/chosen`)
+      return json(200, withDelta({ done: "drawn", views: [{ view_id: "v", name: "SECTION B-B", scale: 1, position_mm: [9, 9] }] }));
     if (m === "POST" && url === `${P}/views`)
       return json(200, withDelta({ view_id: "eeeeeeee-1111-4222-8333-555555555555", aligned: true, feedback: { certificate_before: { sound: true, complete: true }, certificate_after: { sound: true, complete: false } } }));
     if (m === "GET" && url === "/api/drawings")
@@ -161,7 +163,7 @@ const stub = http.createServer((req, res) => {
       return json(200, withDelta({ success: true, dimension: { id: "d20" }, certificate: { sound: true, complete: false } }));
     // The dimensioning tools (slice 2).
     if (
-      (m === "POST" && (url === `${P}/added-dimensions` || url === `${P}/restyle` || url === `${P}/count`)) ||
+      (m === "POST" && (url === `${P}/added-dimensions` || url === `${P}/restyle` || url === `${P}/count` || url === `${P}/notes` || url === `${P}/edits`)) ||
       (url.startsWith(`${P}/added-dimensions/`) && (m === "PATCH" || m === "DELETE"))
     )
       return json(200, withDelta({ success: true, done: "stub", dimensions: [{ id: "a1b2c3", kind: "length", value: 20 }] }));
@@ -287,6 +289,47 @@ await check("(s3) drawing_add_view finds like_view by name and sends what the ro
   assert.ok(!seen.some((s) => s.method === "POST"), "nothing is added on a view that is not there");
 });
 
+await check("(s3) drawing_add_view asks for a section, a detail or a slanted view by face", async () => {
+  const cases = [
+    [{ section: { through: [7], along: "horizontal" } }, { shows: "section", on: "TOP", cuts: [{ through: [7], along: "horizontal" }], flip: false }],
+    [
+      { section: { through: [7], along: "horizontal", then: [{ through: [8] }, { through: [3], offset_mm: 5 }] } },
+      {
+        shows: "section",
+        on: "TOP",
+        cuts: [
+          { through: [7], along: "horizontal" },
+          { through: [8], along: "horizontal" },
+          { through: [3], offset_mm: 5 },
+        ],
+        flip: false,
+      },
+    ],
+    [{ section: { through: [7], half: true } }, { shows: "section", on: "TOP", cuts: [{ through: [7] }], flip: false, half: true }],
+    [{ detail: { around: [4, 5] } }, { shows: "detail", on: "TOP", around: [4, 5] }],
+    [{ square_to: { face: 9 } }, { shows: "square_to", face: 9, on: "TOP" }],
+  ];
+  for (const [ask, view] of cases) {
+    seen = [];
+    const r = await call("drawing_add_view", { drawing_id: D, like_view: "TOP", ...ask });
+    assert.notEqual(r.isError, true, r.content?.[0]?.text);
+    assert.deepEqual(seen.map((s) => [s.method, s.url]), [["POST", `/api/drawings/${D}/views/chosen`]]);
+    assert.deepEqual(seen[0].body, { view });
+  }
+  for (const unclear of [
+    {},
+    { name: "LEFT" },
+    { name: "LEFT", projection: "left", detail: { around: [4] } },
+    { detail: { around: [4] }, square_to: { face: 9 } },
+    { name: "LEFT", projection: "left", redraws: "SECTION A-A" },
+  ]) {
+    seen = [];
+    const r = await call("drawing_add_view", { drawing_id: D, like_view: FRONT_ID, ...unclear });
+    assert.equal(r.isError, true, JSON.stringify(unclear));
+    assert.equal(seen.length, 0, "nothing is sent");
+  }
+});
+
 await check("(s4) drawing_delete refuses without confirm and sends nothing", async () => {
   const refused = await call("drawing_delete", { drawing_id: D });
   assert.equal(refused.isError, true);
@@ -327,6 +370,8 @@ const CHANGES = {
   drawing_restore_dimension: { drawing_id: D, dimension_id: "d19" },
   drawing_restyle_dimensions: { drawing_id: D, style: "ordinate", view: "FRONT", along: "x" },
   drawing_count_dimensions: { drawing_id: D, dimension_ids: ["d3", "d4"], mode: "count" },
+  drawing_notes: { drawing_id: D, notes: ["NO PAINT."] },
+  drawing_edits: { drawing_id: D, edits: [{ tool: "drawing_notes", args: { notes: ["NO PAINT."] } }], preview: false },
 };
 const NOT_A_SHEET_EDIT = {
   make_drawing: "makes a new sheet: there is no sheet before it to compare",

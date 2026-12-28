@@ -1327,7 +1327,7 @@ fn dangling_verdict(
                 statuses,
             )
         }
-        Annotation::Dimensional(_) | Annotation::Thread(_) => {
+        Annotation::Dimensional(_) | Annotation::Thread(_) | Annotation::PlainHole(_) => {
             (annotation.kind_label().to_string(), 0.0, Vec::new())
         }
     };
@@ -1506,12 +1506,13 @@ pub async fn update_fcf_handler(
             }))
         }
         Some((_, Annotation::Geometric(fcf))) => fcf.clone(),
-        Some((_, Annotation::Dimensional(_) | Annotation::Thread(_))) => {
+        Some((_, other)) => {
+            let found = other.kind_label();
             return Err(edit_refusal(GdtEditError::KindMismatch {
                 id: annotation_id,
                 expected: "geometric",
-                found: "dimensional",
-            }))
+                found,
+            }));
         }
     };
     let target = if req.face_id.is_some() || req.selector.is_some() {
@@ -1862,7 +1863,9 @@ pub async fn get_gdt_handler(
                 feature_pid: pid_str.clone(),
                 modifier: match ann {
                     Annotation::Geometric(fcf) => Some(modifier_wire(fcf.modifier)),
-                    Annotation::Dimensional(_) | Annotation::Thread(_) => None,
+                    Annotation::Dimensional(_)
+                    | Annotation::Thread(_)
+                    | Annotation::PlainHole(_) => None,
                 },
                 verdict: verdict_to_wire(verdict_raw, doc_unit),
                 target_face_id,

@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::section_comprehension::SectionCutThrough;
+use super::section_comprehension::SheetSectionCuts;
 use super::sheet_certificate::{SheetFact, SheetFactKind, SheetReadbackCertificate, SheetVerdict};
 use super::types::{Drawing, ToleranceRef};
 
@@ -44,8 +44,12 @@ pub enum DrawingQuery {
         #[serde(default)]
         datum: Option<String>,
     },
-    /// What SECTION A-A cuts through (the ordered cut-through list).
-    SectionCuts {},
+    /// What a section cuts through (the ordered cut-through list). `section`
+    /// names it by letter; a sheet with one section needs none.
+    SectionCuts {
+        #[serde(default)]
+        section: Option<String>,
+    },
     /// The dimension(s) spanning an entity — by face id, PID, or label.
     DimensionOf {
         #[serde(default)]
@@ -127,7 +131,7 @@ pub struct EntityAtAnswer {
 pub enum DrawingAnswer {
     TolerancedDiameter(TolerancedDiameterAnswer),
     Fcf(FcfAnswer),
-    SectionCuts(SectionCutThrough),
+    SectionCuts(SheetSectionCuts),
     Dimensions {
         facts: Vec<SheetFact>,
     },
@@ -195,13 +199,34 @@ pub fn answer_query(
     q: &DrawingQuery,
 ) -> DrawingAnswer {
     match q {
-        DrawingQuery::SectionCuts {} => match &cert.section_cuts {
-            Some(ct) => DrawingAnswer::SectionCuts(ct.clone()),
-            None => refused(
-                "this sheet carries no SECTION view — nothing to cut through",
-                SheetVerdict::Unprovenanced,
-            ),
-        },
+        DrawingQuery::SectionCuts { section } => {
+            let letters = || {
+                let all: Vec<&str> = cert
+                    .section_cuts
+                    .iter()
+                    .map(|c| c.letter.as_str())
+                    .collect();
+                all.join(", ")
+            };
+            match (section, cert.section_cuts.as_slice()) {
+                (_, []) => refused(
+                    "this sheet carries no SECTION view — nothing to cut through",
+                    SheetVerdict::Unprovenanced,
+                ),
+                (None, [only]) => DrawingAnswer::SectionCuts(only.clone()),
+                (None, _) => refused(
+                    format!("this sheet has sections {}: name one", letters()),
+                    SheetVerdict::Unprovenanced,
+                ),
+                (Some(letter), all) => match all.iter().find(|c| c.letter == *letter) {
+                    Some(c) => DrawingAnswer::SectionCuts(c.clone()),
+                    None => refused(
+                        format!("no section {letter} on this sheet; it has {}", letters()),
+                        SheetVerdict::Unprovenanced,
+                    ),
+                },
+            }
+        }
 
         DrawingQuery::TolerancedDiameter { tag, face_id, pid } => {
             // Find the matching diameter-bearing fact (a hole row, or a diameter
@@ -641,17 +666,55 @@ mod tests {
     fn founder_section_cuts() {
         let (m, drawing) = founder_fixture();
         let cert = certify_drawing(&m, &drawing);
-        let ans = answer_query(&drawing, &cert, &DrawingQuery::SectionCuts {});
+        let ans = answer_query(
+            &drawing,
+            &cert,
+            &DrawingQuery::SectionCuts { section: None },
+        );
         match ans {
             DrawingAnswer::SectionCuts(ct) => {
                 assert!(
-                    ct.cuts
+                    ct.through
+                        .cuts
                         .iter()
                         .any(|c| c.kind == crate::drawing::SectionCutKind::Bore),
                     "SECTION A-A must cut the bore: {ct:?}"
                 );
             }
             other => panic!("expected section cuts, got {other:?}"),
+        }
+    }
+
+    /// A sheet with two sections answers for the one named, and asks which when
+    /// none is.
+    ///
+    /// Mutation: answer the first whatever the letter -> "B" reads as A -> RED.
+    #[test]
+    fn a_sheet_with_two_sections_is_asked_by_letter() {
+        let (m, mut drawing) = founder_fixture();
+        let mut b = drawing.sections[0].clone();
+        b.letter = "B".to_string();
+        drawing.sections.push(b);
+        let cert = certify_drawing(&m, &drawing);
+        let ask = |section: Option<&str>| {
+            let q = DrawingQuery::SectionCuts {
+                section: section.map(String::from),
+            };
+            answer_query(&drawing, &cert, &q)
+        };
+        for letter in ["A", "B"] {
+            match ask(Some(letter)) {
+                DrawingAnswer::SectionCuts(ct) => assert_eq!(ct.letter, letter),
+                other => panic!("{letter}: {other:?}"),
+            }
+        }
+        for unclear in [None, Some("C")] {
+            match ask(unclear) {
+                DrawingAnswer::Refused { reason, .. } => {
+                    assert!(reason.contains("A, B"), "{reason}")
+                }
+                other => panic!("{unclear:?}: {other:?}"),
+            }
         }
     }
 
@@ -664,9 +727,13 @@ mod tests {
             .create_box_3d(20.0, 20.0, 20.0)
             .expect("cube"));
         let drawing = standard_drawing_auto(&m, cube, uuid::Uuid::nil()).expect("sheet");
-        assert!(drawing.section.is_none(), "a plain cube has no section");
+        assert!(drawing.sections.is_empty(), "a plain cube has no section");
         let cert = certify_drawing(&m, &drawing);
-        let ans = answer_query(&drawing, &cert, &DrawingQuery::SectionCuts {});
+        let ans = answer_query(
+            &drawing,
+            &cert,
+            &DrawingQuery::SectionCuts { section: None },
+        );
         assert!(
             matches!(
                 ans,

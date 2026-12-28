@@ -11,6 +11,7 @@ mod drawing_arcs_and_radii;
 mod drawing_blend_location;
 mod drawing_centerlines;
 mod drawing_certificate_missing_part;
+mod drawing_chosen_views;
 mod drawing_composition;
 mod drawing_dense_stack;
 mod drawing_dimension_ink;

@@ -2598,6 +2598,7 @@ pub async fn set_sheet(
     // when it applies, does the same from the recorded events).
     let carried_edits = before.dimension_edits.clone();
     let carried_added = before.added_dimensions.clone();
+    let carried_notes = before.sheet_notes.clone();
     let built = tokio::task::spawn_blocking(move || {
         let mut owned = BRepModel::new();
         snap.restore(&mut owned);
@@ -2609,6 +2610,7 @@ pub async fn set_sheet(
                 drawing.drawn_frame = drawn_frame;
                 drawing.dimension_edits = carried_edits;
                 drawing.added_dimensions = carried_added;
+                drawing.sheet_notes = carried_notes;
                 // `owned` is in the sheet's frame already.
                 geometry_engine::drawing::added_dimension::materialize_added_dimensions_in_frame(
                     &owned,

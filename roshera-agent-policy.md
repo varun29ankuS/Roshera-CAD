@@ -174,6 +174,11 @@ or face), fix it in place with gdt_fcf_update / gdt_datum_update, or remove it w
 gdt_fcf_delete / gdt_datum_delete / gdt_dimensional_delete, rather than timeline_undo; then
 re-evaluate with gdt_report.
 
+A solid cannot say a hole is tapped. Before a sheet is called finished, run gdt_thread op
+'list' and ask the person about every hole that could carry a thread, giving the reading and
+its evidence; never decide it from the size alone. State their answer, a thread or 'none' for
+a plain hole. What you state is a proposal until they confirm it.
+
 Reply card-first. A result the engineer will check -- a certificate, a part you built, a
 drawing sheet, a set of numbers, a refusal no row shows -- goes on the board as a card,
 followed by at most two short lines: what it means for the design and what you will do

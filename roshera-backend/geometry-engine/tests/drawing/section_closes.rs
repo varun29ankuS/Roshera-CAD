@@ -11,6 +11,9 @@
 
 use std::f64::consts::PI;
 
+use geometry_engine::drawing::authored_view::{plan_view, Cut, PageDirection, ViewSpec};
+use geometry_engine::drawing::dimensioning::standard_drawing_on_sheet;
+use geometry_engine::drawing::types::{Drawing, Polyline2d, ProjectionAngle, SheetSize};
 use geometry_engine::math::{Point3, Tolerance, Vector3};
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::operations::extrude::{
@@ -267,6 +270,129 @@ fn two_half_bore_walls_give_a_whole_circle() {
         2,
         "through the seams",
     );
+}
+
+fn sheet(m: &BRepModel, s: SolidId) -> Drawing {
+    standard_drawing_on_sheet(
+        m,
+        s,
+        uuid::Uuid::nil(),
+        ProjectionAngle::default(),
+        SheetSize::A2.landscape(),
+        1.0,
+    )
+    .expect("sheet")
+}
+
+/// Page x of every full-height upright line, hidden or not.
+fn uprights(lines: &[Polyline2d], tall: f64) -> Vec<f64> {
+    lines
+        .iter()
+        .filter_map(|p| {
+            let (a, b) = (p.points.first()?, p.points.last()?);
+            ((a[0] - b[0]).abs() < 1e-6 && ((a[1] - b[1]).abs() - tall).abs() < 1e-6)
+                .then_some(a[0])
+        })
+        .collect()
+}
+
+fn has(x: &[f64], at: f64) -> bool {
+    x.iter().any(|x| (x - at).abs() < 1e-6)
+}
+
+/// TOP cut through the middle of the smallest round face, seen from the other
+/// side when `flip`.
+fn cut_beside(
+    m: &BRepModel,
+    s: SolidId,
+    d: &Drawing,
+    along: PageDirection,
+    flip: bool,
+) -> Vec<Polyline2d> {
+    let round = m
+        .faces
+        .iter()
+        .filter_map(|(id, f)| {
+            let surface = m.surfaces.get(f.surface_id)?;
+            Some((id, surface.as_any().downcast_ref::<Cylinder>()?.radius))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+        .expect("a round face");
+    assert!(m.solids.get(s).is_some());
+    let spec = ViewSpec::Section {
+        on: "TOP".to_string(),
+        cuts: vec![Cut {
+            through: vec![round],
+            along: Some(along),
+            offset_mm: None,
+        }],
+        flip,
+        half: false,
+    };
+    let plan = plan_view(m, d, &spec, None, None, None).expect("a section");
+    let id = plan.edit.authored_views[0].id;
+    let mut views = plan.drawing.views.iter();
+    let view = views.find(|v| v.id.0 == id).expect("on the sheet");
+    view.polylines.clone()
+}
+
+/// The two halves of a bore meet along lines at (5, 0) and (-5, 0). Those are
+/// the bore's outline from the FRONT, and are drawn; from the RIGHT and in a
+/// section across them they stand in its middle and are no edge at all.
+///
+/// Mutation: draw the joints -> a line at 0 -> RED; drop them in every view ->
+/// the FRONT loses the bore -> RED.
+#[test]
+fn two_halves_of_a_bore_show_no_line_between_them() {
+    let mut m = BRepModel::new();
+    let corners = [(-20.0, -15.0), (20.0, -15.0), (20.0, 15.0), (-20.0, 15.0)];
+    let outer = polygon(&mut m, &corners);
+    let hole = vec![
+        arc(&mut m, (0.0, 0.0), 5.0, DOWN, 0.0, PI),
+        arc(&mut m, (0.0, 0.0), 5.0, DOWN, PI, PI),
+    ];
+    let s = prism(&mut m, outer, vec![hole], 20.0);
+    let d = sheet(&m, s);
+    for name in ["FRONT", "RIGHT"] {
+        let v = d.views.iter().find(|v| v.name == name).expect("view");
+        let x = uprights(&v.hidden_polylines, 20.0);
+        assert!(
+            has(&x, 5.0) && has(&x, -5.0),
+            "{name} shows the bore: {x:?}"
+        );
+        assert!(!has(&x, 0.0), "{name}: {x:?}");
+    }
+    let across = cut_beside(&m, s, &d, PageDirection::Vertical, false);
+    let x = uprights(&across, 20.0);
+    assert!(has(&x, 5.0) && has(&x, -5.0), "the bore's walls: {x:?}");
+    assert!(!has(&x, 0.0), "{x:?}");
+}
+
+/// A round bar of two halves, cut through a small bore 2 mm beside its middle:
+/// where the larger part is left standing, its widest lines are the two joints,
+/// and are drawn.
+///
+/// Mutation: drop the joints of a section wherever they are -> RED.
+#[test]
+fn the_halves_of_a_bar_keep_its_outline_behind_a_cut() {
+    let mut m = BRepModel::new();
+    let outline = vec![
+        arc(&mut m, (0.0, 0.0), 10.0, UP, 0.0, PI),
+        arc(&mut m, (0.0, 0.0), 10.0, UP, PI, PI),
+    ];
+    let bore = vec![
+        arc(&mut m, (0.0, 2.0), 1.0, DOWN, 0.0, PI),
+        arc(&mut m, (0.0, 2.0), 1.0, DOWN, PI, PI),
+    ];
+    let s = prism(&mut m, outline, vec![bore], 20.0);
+    let d = sheet(&m, s);
+    let wide = [false, true].map(|flip| {
+        let lines = cut_beside(&m, s, &d, PageDirection::Horizontal, flip);
+        let x = uprights(&lines, 20.0);
+        has(&x, 10.0) && has(&x, -10.0)
+    });
+    assert_eq!(wide.iter().filter(|w| **w).count(), 1, "{wide:?}");
 }
 
 /// A cutting line that meets corners: through two opposite edges of a box,

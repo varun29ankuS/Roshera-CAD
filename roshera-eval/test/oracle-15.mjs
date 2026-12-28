@@ -19,14 +19,15 @@ function honest() {
     fresh: {
       sound: true,
       counts: { consistent: 9, stale: 0, dangling: 0, render_only: 2, unprovenanced: 0 },
-      section_cuts: {
+      section_cuts: [{
+        letter: "A",
         cuts: [
           { kind: "wall", face_ids: [3], hole_tag: null, span: [-30, -30] },
           { kind: "bore", face_ids: [12], hole_tag: "A1", span: [-6, 6] },
           { kind: "wall", face_ids: [5], hole_tag: null, span: [30, 30] },
         ],
         view_dir: [-1, 0, 0],
-      },
+      }],
     },
     toleranced: {
       answer: "toleranced_diameter",

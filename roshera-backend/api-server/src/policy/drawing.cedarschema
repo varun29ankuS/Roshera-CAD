@@ -243,6 +243,13 @@ namespace Roshera {
         context: SheetChange,
     };
 
+    // The sheet's written notes (POST /api/drawings/{id}/notes).
+    action set_notes appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
     // The sheet's title.
     action rename appliesTo {
         principal: [Human, Agent],

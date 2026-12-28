@@ -142,6 +142,31 @@ pub fn tapped_hole_questions(stacks: &[HoleStack], tol: f64) -> Vec<TappedHoleQu
         .collect()
 }
 
+/// What the notes of a sheet ask about its holes: one line for each thread
+/// proposed and not confirmed, with the size and the number of holes it is
+/// for. Confirming the proposal or taking it back answers it.
+pub(crate) fn open_questions(stacks: &[HoleStack]) -> Vec<String> {
+    let mut asked: Vec<(String, usize)> = Vec::new();
+    for s in stacks {
+        let Some(claim) = &s.proposed else { continue };
+        let what = format!(
+            "{} TAPPED {} - {}",
+            s.drill_label, claim.designation, claim.class
+        );
+        match asked.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, n)) => *n += 1,
+            None => asked.push((what, 1)),
+        }
+    }
+    asked
+        .into_iter()
+        .map(|(what, n)| match n {
+            1 => format!("{what}: PROPOSED, TO BE CONFIRMED."),
+            _ => format!("{n}\u{00D7} {what}: PROPOSED, TO BE CONFIRMED."),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +189,7 @@ mod tests {
             depth_label: String::new(),
             entry_label: String::new(),
             thread: None,
+            proposed: None,
         }
     }
 

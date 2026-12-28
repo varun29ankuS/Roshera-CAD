@@ -106,6 +106,18 @@ pub(crate) fn is_geometry_event(event: &TimelineEvent) -> bool {
     !is_param_meta(k) && !k.contains('.')
 }
 
+/// The edits of one layout event: one verb's (`edit`), or a batch's in the
+/// order they were made (`edits`). `None` when any cannot be read.
+fn layout_edits(params: Option<&Value>) -> Option<Vec<geometry_engine::drawing::LayoutEdit>> {
+    let params = params?;
+    match params.get("edits") {
+        Some(edits) => serde_json::from_value(edits.clone()).ok(),
+        None => Some(vec![
+            serde_json::from_value(params.get("edit")?.clone()).ok()?
+        ]),
+    }
+}
+
 /// Rebuild every sheet `events` creates, with its recorded edits applied.
 pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> DrawingRebuild {
     let mut ordered: Vec<&TimelineEvent> = events.iter().collect();
@@ -441,17 +453,34 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
             // nothing, as the live verb was; an edit that no longer applies
             // (a moved view that no longer fits) is stated, never half-done.
             geometry_engine::drawing::LAYOUT_UPDATE_EVENT => {
-                let edit = params(e).and_then(|p| p.get("edit")).and_then(|v| {
-                    serde_json::from_value::<geometry_engine::drawing::LayoutEdit>(v.clone()).ok()
-                });
-                match (target, edit) {
-                    (Some(id), Some(edit)) => {
-                        if let Some(d) = out.drawings.get_mut(&id) {
+                match (target, layout_edits(params(e))) {
+                    (Some(id), Some(edits)) => {
+                        let Some(d) = out.drawings.get_mut(&id) else {
+                            continue;
+                        };
+                        for edit in edits {
                             if let Err(err) = d.apply_layout_edit(&edit) {
                                 out.issues.push(format!(
                                     "sequence {}: a layout edit no longer applies: {err}",
                                     e.sequence_number
                                 ));
+                            } else if !edit.authored_views.is_empty() {
+                                // A chosen view is drawn HERE, not after the
+                                // whole history: the events that follow move
+                                // it and dimension on it.
+                                let (model, _, _) = frames.replay(&geometry);
+                                for v in &edit.authored_views {
+                                    if let Err(r) = geometry_engine::drawing::authored_view::replay(
+                                        &model, d, v,
+                                    ) {
+                                        out.issues.push(format!(
+                                            "sequence {}: {} is not drawn: {}",
+                                            e.sequence_number,
+                                            v.view.name(),
+                                            r.message
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }

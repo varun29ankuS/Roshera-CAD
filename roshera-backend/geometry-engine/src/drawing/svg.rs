@@ -43,7 +43,7 @@ use super::types::{Drawing, ProjectedView, Sheet, SheetSize};
 pub fn render_drawing_svg(drawing: &Drawing) -> String {
     let sheet = drawing.sheet();
     let (w, h) = sheet.dims();
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
 
     let frame_x = ml;
     let frame_y = mt;
@@ -111,10 +111,13 @@ pub fn render_drawing_svg(drawing: &Drawing) -> String {
     }
 
     // Cutting-plane indicator (Task 9): ISO 128 style — chain-line body with
-    // thick ends, arrows at both ends, "A" letters from CuttingPlaneLabel items.
-    if let Some(cpl) = &drawing.cutting_plane_line {
-        render_cutting_plane(&mut out, drawing, cpl, h, &layout);
+    // thick ends, arrows at both ends, its letter from CuttingPlaneLabel items.
+    for section in &drawing.sections {
+        if let Some(cpl) = &section.line {
+            render_cutting_plane(&mut out, drawing, cpl, h);
+        }
     }
+    render_section_letters(&mut out, &layout);
 
     // DETAIL views: each one's circle on its parent view and its letter
     // beside it (the enlarged view itself is inked with the other views).
@@ -296,13 +299,7 @@ fn write_stylesheet(out: &mut String, letters: Lettering) {
         out,
         "    .hole-table-text {{ font: 500 {text}px sans-serif; fill: #111; }}"
     );
-    // Drafting symbols (counterbore, countersink, depth): a font stack that
-    // carries them and a size that reads, so the rest of the label stays in
-    // the sheet's sans-serif.
-    out.push_str(
-        "    .sym { font-family: 'Segoe UI Symbol', 'Cambria Math', 'DejaVu Sans', \
-         'Noto Sans Symbols 2', sans-serif; font-size: 1.3em; }\n",
-    );
+    let _ = writeln!(out, "    {}", symbol_style());
     // Cutting-plane indicator (Task 9, ISO 128):
     //   - Body: chain line 0.18 mm (same as centerline tier).
     //   - Thick ends: 0.50 mm heavy segments at each tip (ISO 128 §7.3).
@@ -360,19 +357,16 @@ fn write_stylesheet(out: &mut String, letters: Lettering) {
 // Sheet geometry
 // ---------------------------------------------------------------------
 
-/// Frame margins (left, right, top, bottom) in mm. The same either way up:
-/// the wider filing margin stays on the left edge (ISO 5457).
-pub(crate) fn frame_margins(sheet: &SheetSize) -> (f64, f64, f64, f64) {
-    match sheet {
-        SheetSize::A4 => (15.0, 10.0, 10.0, 10.0),
-        _ => (20.0, 10.0, 10.0, 10.0),
-    }
+/// Frame margins (left, right, top, bottom) in mm. The same on every size and
+/// either way up: the wider filing margin stays on the left edge (ISO 5457).
+pub(crate) fn frame_margins() -> (f64, f64, f64, f64) {
+    (20.0, 10.0, 10.0, 10.0)
 }
 
 /// The drawing frame (the border inside the margins) in sheet millimetres,
 /// y down, on the sheet as oriented.
 pub fn frame_rect(sheet: &Sheet) -> super::layout::Rect2 {
-    let (ml, mr, mt, mb) = frame_margins(&sheet.size);
+    let (ml, mr, mt, mb) = frame_margins();
     super::layout::Rect2 {
         x0: ml,
         y0: mt,
@@ -1243,12 +1237,26 @@ fn dim_line(out: &mut String, x1: f64, y1: f64, x2: f64, y2: f64) {
 /// — −90 for the vertical callouts so the text reads bottom-to-top.
 /// Drafting symbols the sheet's sans-serif usually lacks: counterbore,
 /// countersink, depth.
-const DRAFTING_SYMBOLS: [char; 3] = ['\u{2334}', '\u{2335}', '\u{21A7}'];
+pub(super) const DRAFTING_SYMBOLS: [char; 3] = ['\u{2334}', '\u{2335}', '\u{21A7}'];
+
+/// Fonts that carry the [`DRAFTING_SYMBOLS`], the first one present is used.
+pub(super) const SYMBOL_FONTS: [&str; 4] = [
+    "Segoe UI Symbol",
+    "Cambria Math",
+    "DejaVu Sans",
+    "Noto Sans Symbols 2",
+];
+
+/// The style of a drafting symbol's span: a font that carries it and a size
+/// that reads, so the rest of the label stays in the sheet's sans-serif.
+pub(super) fn symbol_style() -> String {
+    let stack = SYMBOL_FONTS.map(|f| format!("'{f}'")).join(", ");
+    format!(".sym {{ font-family: {stack}, sans-serif; font-size: 1.3em; }}")
+}
 
 /// Escape `text` for SVG and wrap each drafting symbol in a `sym` span. The
-/// span carries a symbol-font stack and a larger size: without it the PDF
-/// renderer (usvg) set the WHOLE label in the fallback serif that has the
-/// glyph, and the counterbore / countersink marks read at about a millimetre
+/// span carries a symbol-font stack and a larger size ([`super::fonts`] keeps
+/// the rest of the label in the sheet's letters): the counterbore / countersink marks read at about a millimetre
 /// on a 3.1 mm line.
 pub(crate) fn ink_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
@@ -1306,7 +1314,7 @@ fn render_notes_from_layout(out: &mut String, layout: &SheetLayout) {
             "  <text class=\"notes-strip\" x=\"{:.3}\" y=\"{:.3}\">{}</text>\n",
             item.bbox.x0,
             item.bbox.y1,
-            escape_xml(text)
+            ink_text(text)
         );
     }
 }
@@ -1702,8 +1710,8 @@ fn escape_xml(input: &str) -> String {
 /// - Thick end segments (`.cutting-plane-end`, 0.50 mm) at each tip.
 /// - Filled arrowheads (`.cutting-plane-arrow`) pointing in the section
 ///   viewing direction.
-/// - "A" letters (`.cutting-plane-label`, the sheet's text size) at each end,
-///   inked from the `CuttingPlaneLabel` layout items.
+///
+/// The letters at its ends are [`render_section_letters`]'s.
 ///
 /// All geometry is in SHEET space (the axial view has already been
 /// coordinate-transformed via `position_mm` + `scale`).
@@ -1712,10 +1720,7 @@ fn render_cutting_plane(
     drawing: &super::types::Drawing,
     cpl: &super::dimensioning::CuttingPlaneLine,
     sheet_h: f64,
-    layout: &super::layout::SheetLayout,
 ) {
-    use super::layout::SheetItemKind;
-
     let Some(ax_view) = drawing.views.get(cpl.ax_view_idx) else {
         return;
     };
@@ -1738,39 +1743,29 @@ fn render_cutting_plane(
     let alen = (adx * adx + ady * ady).sqrt().max(1e-9);
     let (adx, ady) = (adx / alen, ady / alen);
 
-    // Line direction (sp0 → sp1), normalised.
-    let ldx = sp1[0] - sp0[0];
-    let ldy = sp1[1] - sp0[1];
-    let llen = (ldx * ldx + ldy * ldy).sqrt().max(1e-9);
-    let (udx, udy) = (ldx / llen, ldy / llen);
-
-    // Thick-end segment length: 4 mm each tip.
-    const END_LEN: f64 = 4.0;
-    // Chain-line body: from sp0 + END_LEN to sp1 − END_LEN.
-    let body_s = [sp0[0] + END_LEN * udx, sp0[1] + END_LEN * udy];
-    let body_e = [sp1[0] - END_LEN * udx, sp1[1] - END_LEN * udy];
-
-    // ── Chain-line body ────────────────────────────────────────────────────────
-    let _ = write!(
-        out,
-        "  <line class=\"cutting-plane\" \
-         x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" />\n",
-        body_s[0], body_s[1], body_e[0], body_e[1]
-    );
-
-    // ── Thick ends ─────────────────────────────────────────────────────────────
-    let _ = write!(
-        out,
-        "  <line class=\"cutting-plane-end\" \
-         x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" />\n",
-        sp0[0], sp0[1], body_s[0], body_s[1]
-    );
-    let _ = write!(
-        out,
-        "  <line class=\"cutting-plane-end\" \
-         x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" />\n",
-        sp1[0], sp1[1], body_e[0], body_e[1]
-    );
+    // Chain line along the path, thick for 4 mm at its ends and at every turn.
+    const END_LEN: f64 = super::layout::CUTTING_LINE_END_MM;
+    let path: Vec<[f64; 2]> = cpl.path().into_iter().map(to_sheet).collect();
+    for w in path.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+        let end = END_LEN.min(0.5 * len);
+        let (udx, udy) = ((b[0] - a[0]) / len, (b[1] - a[1]) / len);
+        let body_s = [a[0] + end * udx, a[1] + end * udy];
+        let body_e = [b[0] - end * udx, b[1] - end * udy];
+        for (class, p, q) in [
+            ("cutting-plane", body_s, body_e),
+            ("cutting-plane-end", a, body_s),
+            ("cutting-plane-end", b, body_e),
+        ] {
+            let _ = write!(
+                out,
+                "  <line class=\"{class}\" \
+                 x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" />\n",
+                p[0], p[1], q[0], q[1]
+            );
+        }
+    }
 
     // ── Arrowheads at both ends ────────────────────────────────────────────────
     // Arrowhead at sp0: tip at sp0, pointing in arrow_dir.
@@ -1809,8 +1804,12 @@ fn render_cutting_plane(
         "  <polygon class=\"cutting-plane-arrow\" points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" />\n",
         sp1[0], sp1[1], base1_a[0], base1_a[1], base1_b[0], base1_b[1]
     );
+}
 
-    // ── "A" labels from CuttingPlaneLabel layout items ────────────────────────
+/// Every section's letter at the ends of its cutting line, from the
+/// `CuttingPlaneLabel` layout items.
+fn render_section_letters(out: &mut String, layout: &super::layout::SheetLayout) {
+    use super::layout::SheetItemKind;
     for item in layout
         .items
         .iter()
@@ -1821,7 +1820,8 @@ fn render_cutting_plane(
         let cy = item.bbox.y1; // baseline = bbox bottom (matching text_bbox convention)
         let _ = write!(
             out,
-            "  <text class=\"cutting-plane-label\" x=\"{cx:.3}\" y=\"{cy:.3}\">A</text>\n"
+            "  <text class=\"cutting-plane-label\" x=\"{cx:.3}\" y=\"{cy:.3}\">{}</text>\n",
+            escape_xml(item.text.as_deref().unwrap_or(""))
         );
     }
 }
@@ -1830,6 +1830,19 @@ fn render_cutting_plane(
 /// the region the detail enlarges) and its letter, from the `DetailLabel`
 /// layout items (the same `.cutting-plane-label` lettering as SECTION A-A's).
 fn render_detail_circles(out: &mut String, drawing: &Drawing, h: f64, layout: &SheetLayout) {
+    for a in &drawing.view_arrows {
+        let Some(view) = drawing.views.get(a.on_view_idx) else {
+            continue;
+        };
+        let [tail, tip] = super::layout::view_arrow_on_sheet(view, h, a);
+        let [b0, b1] = super::layout::arrow_base(tail, tip);
+        let _ = write!(
+            out,
+            "  <line class=\"detail-circle\" x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" />\n  \
+             <polygon class=\"cutting-plane-arrow\" points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" />\n",
+            tail[0], tail[1], tip[0], tip[1], tip[0], tip[1], b0[0], b0[1], b1[0], b1[1]
+        );
+    }
     for d in &drawing.details {
         let Some(view) = drawing.views.get(d.parent_view_idx) else {
             continue;

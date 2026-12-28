@@ -6,6 +6,7 @@
  * Server URL via ROSHERA_URL (default http://localhost:8081).
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -303,12 +304,36 @@ export async function apiBytes(
   return { bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers };
 }
 
+/** One call that would change something, as `api` was asked to make it. */
+export interface HeldCall {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+const heldCalls = new AsyncLocalStorage<HeldCall[]>();
+
+/**
+ * Run `run` with its changing calls held, not sent: each answers `{}` and is
+ * returned beside what `run` returned. Reads go through.
+ */
+export async function holdCalls<T>(run: () => Promise<T>): Promise<{ result: T; calls: HeldCall[] }> {
+  const calls: HeldCall[] = [];
+  const result = await heldCalls.run(calls, run);
+  return { result, calls };
+}
+
 export async function api(
   method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
   timeoutMs: number = TIMEOUT_MS,
 ): Promise<any> {
+  const held = heldCalls.getStore();
+  if (held && method !== "GET") {
+    held.push({ method, path, body });
+    return {};
+  }
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, {

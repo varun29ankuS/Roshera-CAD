@@ -53,7 +53,7 @@ pub use model::{
     GeometricCharacteristic, MaterialModifier, ToleranceBound,
 };
 pub use sidecar::{AnnotationHome, GdtSidecar};
-pub use thread::ThreadClaim;
+pub use thread::{PlainHole, ThreadClaim};
 pub use verify::{
     evaluate, Conformance, ConformanceResult, Conforms, DatumStatus, ResolvedFrame, Verdict,
 };

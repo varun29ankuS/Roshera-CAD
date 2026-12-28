@@ -46,7 +46,9 @@ use crate::primitives::topology_builder::BRepModel;
 use crate::readable::{DatumDescriptor, DimensionRecord};
 
 use super::hole_table::{HoleSite, UNKNOWN_DEPTH_LABEL};
-use super::section_comprehension::{section_cut_through, SectionCutKind, SectionCutThrough};
+use super::section_comprehension::{
+    section_cut_through, SectionCutKind, SectionCutThrough, SheetSectionCuts,
+};
 use super::types::{Drawing, ViewSource};
 use super::verify::{verify_drawing, DrawingQualityReport};
 
@@ -163,9 +165,11 @@ pub enum SheetFactKind {
     Fcf,
     /// A GD&T datum feature symbol.
     DatumSymbol,
-    /// The SECTION A-A cutting plane.
+    /// A section's cutting plane.
     Section,
-    /// A structured sheet note (unit + general tolerance).
+    /// A view someone chose whose face is no longer on the part.
+    AuthoredView,
+    /// A sheet note: units and general tolerance, checked; a written one, not.
     Note,
     /// One ordinate of a freeform outline's table (an aerofoil's upper or
     /// lower surface at a station, or its chord), re-measured on the live
@@ -521,13 +525,12 @@ pub struct SheetReadbackCertificate {
     /// The layout-quality report (the existing 2D perception oracle), embedded
     /// so one certificate covers readability + truth.
     pub quality: DrawingQualityReport,
-    /// The ordered SECTION A-A cut-through list (campaign #55 Slice 3), derived
-    /// live against the model: what the section plane passes through (bores with
-    /// their tags, outer walls, interior webs) in reading order. `None` when the
-    /// sheet carries no section. `#[serde(default)]` keeps Slice-2 certificates
-    /// (no cut-through) deserializing.
+    /// What each section of the sheet cuts through, derived live against the
+    /// model: what its plane passes through (bores with their tags, outer
+    /// walls, interior webs) in reading order. Empty when the sheet carries no
+    /// section.
     #[serde(default)]
-    pub section_cuts: Option<SectionCutThrough>,
+    pub section_cuts: Vec<SheetSectionCuts>,
     /// Set when the solid the sheet was drawn from is not in the model at
     /// all, saying so in words. Every fact then reads `dangling` (honestly),
     /// but the one thing a reader must know is that the PART is gone -- no
@@ -1231,8 +1234,12 @@ fn gdt_live_side_facts(
         let Some((_, annotation)) = model.gdt.identified(&id) else {
             continue;
         };
+        let face = model.face_by_pid(home.feature);
+        if face.is_some_and(|f| states_the_thread(drawing, f, annotation)) {
+            continue;
+        }
         let ink = super::dimensioning::fcf_ink(annotation, unit);
-        let (verdict, why) = missing(model.face_by_pid(home.feature).is_some());
+        let (verdict, why) = missing(face.is_some());
         out.push(fact(
             SheetFactKind::Fcf,
             ink_text(&ink),
@@ -1246,12 +1253,9 @@ fn gdt_live_side_facts(
         .into_iter()
         .collect();
     for (feature, list) in model.gdt.iter() {
-        if !model
-            .face_by_pid(feature)
-            .is_some_and(|f| faces.contains(&f))
-        {
+        let Some(face) = model.face_by_pid(feature).filter(|f| faces.contains(f)) else {
             continue;
-        }
+        };
         let hex = pid_hex(feature);
         for (i, annotation) in list.iter().enumerate() {
             if model.gdt.annotation_id(feature, i).is_some() {
@@ -1260,7 +1264,7 @@ fn gdt_live_side_facts(
             let shown = drawing.fcf_blocks.iter().any(|b| {
                 b.feature_pid.as_deref() == Some(hex.as_str()) && b.annotation_index == Some(i)
             });
-            if shown {
+            if shown || states_the_thread(drawing, face, annotation) {
                 continue;
             }
             let ink = super::dimensioning::fcf_ink(annotation, unit);
@@ -1274,6 +1278,34 @@ fn gdt_live_side_facts(
         }
     }
     out
+}
+
+/// Whether `annotation` is a thread the sheet states, or asks about, with the
+/// hole whose wall is `face`: in the hole's callout or its row once somebody
+/// has confirmed it, as a question in the notes until then. A hole stated as
+/// plain has nothing to print: a sheet that gives it no thread says so.
+fn states_the_thread(
+    drawing: &Drawing,
+    face: u32,
+    annotation: &crate::gdt::model::Annotation,
+) -> bool {
+    use crate::gdt::model::Annotation;
+    let mut here = drawing
+        .hole_features
+        .iter()
+        .flat_map(|h| &h.stacks)
+        .filter(|s| s.drill_faces.contains(&face));
+    match annotation {
+        Annotation::Dimensional(_) | Annotation::Geometric(_) => false,
+        Annotation::PlainHole(_) => here.all(|s| s.thread.is_none() && s.proposed.is_none()),
+        Annotation::Thread(claim) => here.any(|s| {
+            let said = match &s.thread {
+                Some(t) => Some(&t.claim),
+                None => s.proposed.as_ref(),
+            };
+            said == Some(claim)
+        }),
+    }
 }
 
 /// Live diameter of a bore from its (analytic) cylindrical face — `2·radius`,
@@ -2262,9 +2294,12 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
 
     // ── Section plane + cut-through (Slice 3) ─────────────────────────────────
     stage("FCF blocks and datum symbols");
-    let mut section_cuts: Option<SectionCutThrough> = None;
-    if let Some(sec) = &drawing.section {
-        let ct = solid_id.map(|s| section_cut_through(model, s, sec, &drawing.hole_sites));
+    let mut section_cuts: Vec<SheetSectionCuts> = Vec::new();
+    for section in &drawing.sections {
+        let sec = &section.plane;
+        let ct = solid_id.map(|s| {
+            section_cut_through(model, s, sec, section.steps.as_ref(), &drawing.hole_sites)
+        });
         let live = match &ct {
             Some(cut_through) => {
                 section_live_check(model, solid_id, cut_through, &drawing.hole_sites)
@@ -2280,7 +2315,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         facts.push(SheetFact {
             kind: SheetFactKind::Section,
             owner_view: Some(sec.section_view_idx),
-            label: "SECTION A-A".to_string(),
+            label: section.name(),
             value: None,
             unit: String::new(),
             pid: None,
@@ -2290,8 +2325,18 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
             tolerance_check: None,
             live,
         });
-        section_cuts = ct;
-    } else if let Some(refusal) = &drawing.section_refusal {
+        if let Some(through) = ct {
+            section_cuts.push(SheetSectionCuts {
+                letter: section.letter.clone(),
+                through,
+            });
+        }
+    }
+    if let Some(refusal) = drawing
+        .section_refusal
+        .as_ref()
+        .filter(|_| drawing.sections.is_empty())
+    {
         // The section the part owes the sheet, not drawn: the sheet omits a
         // view of the model's internal features, and says why.
         facts.push(SheetFact {
@@ -2311,6 +2356,59 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 deviation: None,
                 verdict: SheetVerdict::Omitted,
                 detail: Some(refusal.message.clone()),
+            },
+        });
+    }
+
+    // ── Chosen views that are no longer drawn ─────────────────────────────────
+    for (id, authored) in &drawing.authored_views {
+        if drawing.views.iter().any(|v| v.id.0 == *id) {
+            continue;
+        }
+        facts.push(SheetFact {
+            kind: SheetFactKind::AuthoredView,
+            owner_view: None,
+            label: format!("{} (not drawn)", authored.name()),
+            value: None,
+            unit: String::new(),
+            pid: None,
+            face_ids: Vec::new(),
+            datum: None,
+            tolerance: None,
+            tolerance_check: None,
+            live: LiveCheck {
+                code: None,
+                measured: None,
+                deviation: None,
+                verdict: SheetVerdict::Dangling,
+                detail: Some(
+                    "the faces it was drawn from are no longer on the part, or no longer make \
+                     that view: remove it or draw it again"
+                        .to_string(),
+                ),
+            },
+        });
+    }
+
+    // ── Written notes: words, which nothing on the part can confirm ───────────
+    for note in super::sheet_notes::printed(&drawing.sheet_notes) {
+        facts.push(SheetFact {
+            kind: SheetFactKind::Note,
+            owner_view: None,
+            label: note,
+            value: None,
+            unit: String::new(),
+            pid: None,
+            face_ids: Vec::new(),
+            datum: None,
+            tolerance: None,
+            tolerance_check: None,
+            live: LiveCheck {
+                code: None,
+                measured: None,
+                deviation: None,
+                verdict: SheetVerdict::RenderOnly,
+                detail: Some("a written note: not checked against the part".to_string()),
             },
         });
     }
@@ -3288,7 +3386,7 @@ mod tests {
             let _ = crate::drawing::frame_for_drawing(&mut m, part);
             let mut drawing = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
             assert!(
-                drawing.section.is_some(),
+                !drawing.sections.is_empty(),
                 "{pose_name}: fixture: the bored plate is sectioned"
             );
             // The plate's side walls parallel to the cut, put on a surface no
@@ -3296,7 +3394,7 @@ mod tests {
             // square to an axis along the wall's normal, revolved about it (a
             // disc covering the wall). The cut does not reach them; the rays
             // from the cut to the edges behind it do.
-            let sec = drawing.section.clone().expect("section");
+            let sec = drawing.sections.first().expect("section").plane;
             let cut_n = Vector3::new(sec.normal[0], sec.normal[1], sec.normal[2]);
             let walls: Vec<(u32, crate::primitives::surface::Plane)> = m
                 .faces
@@ -3353,9 +3451,9 @@ mod tests {
                 swapped.push(wall);
             }
             // Re-attach the section on the changed model.
-            if let Some(sec) = drawing.section.take() {
-                if sec.section_view_idx < drawing.views.len() {
-                    drawing.views.remove(sec.section_view_idx);
+            if let Some(sec) = drawing.sections.pop() {
+                if sec.plane.section_view_idx < drawing.views.len() {
+                    drawing.views.remove(sec.plane.section_view_idx);
                 }
             }
             let dims = crate::drawing::arcs::drafting_dimensions(&m, part);
@@ -3368,7 +3466,7 @@ mod tests {
                 None,
             );
             assert!(
-                drawing.section.is_none(),
+                drawing.sections.is_empty(),
                 "{pose_name}: an undecided section is not drawn"
             );
             let refusal = drawing
@@ -3443,7 +3541,7 @@ mod tests {
             let _ = crate::drawing::frame_for_drawing(&mut m, part);
             let mut drawing = standard_drawing_auto(&m, part, uuid::Uuid::nil()).expect("sheet");
             assert!(
-                drawing.section.is_some(),
+                !drawing.sections.is_empty(),
                 "{pose_name}: fixture: the bored plate is sectioned"
             );
             let walls: Vec<(u32, Cylinder)> = m
@@ -3510,9 +3608,9 @@ mod tests {
                 }
                 swapped.push(wall);
             }
-            if let Some(sec) = drawing.section.take() {
-                if sec.section_view_idx < drawing.views.len() {
-                    drawing.views.remove(sec.section_view_idx);
+            if let Some(sec) = drawing.sections.pop() {
+                if sec.plane.section_view_idx < drawing.views.len() {
+                    drawing.views.remove(sec.plane.section_view_idx);
                 }
             }
             let dims = crate::drawing::arcs::drafting_dimensions(&m, part);
@@ -3525,7 +3623,7 @@ mod tests {
                 None,
             );
             assert!(
-                drawing.section.is_none(),
+                drawing.sections.is_empty(),
                 "{pose_name}: an undecided cut is not drawn"
             );
             let refusal = drawing
@@ -3592,7 +3690,7 @@ mod tests {
         let (m_a, s_a) = bored_plate(5.0);
         let drawing = standard_drawing_auto(&m_a, s_a, uuid::Uuid::nil()).expect("sheet");
         assert!(
-            drawing.section.is_some(),
+            !drawing.sections.is_empty(),
             "a bored plate must carry SECTION A-A"
         );
 
@@ -3610,7 +3708,8 @@ mod tests {
         );
         let ct = cert_a
             .section_cuts
-            .as_ref()
+            .first()
+            .map(|c| &c.through)
             .expect("cut-through present on a sectioned sheet");
         assert!(
             ct.cuts.iter().any(|c| c.kind == SectionCutKind::Bore),
@@ -4088,10 +4187,10 @@ mod tests {
         // The SECTION path is genuinely exercised: the plane still crosses the
         // untabled bore, and its cut now carries no hole tag — the `continue`
         // site this gate exists for.
-        let ct = cert
-            .section_cuts
-            .as_ref()
-            .expect("the fixture sheet carries a SECTION, so the certificate must carry its cuts");
+        let ct =
+            cert.section_cuts.first().map(|c| &c.through).expect(
+                "the fixture sheet carries a SECTION, so the certificate must carry its cuts",
+            );
         let untagged = ct.cuts.iter().any(|c| {
             c.kind == SectionCutKind::Bore
                 && c.hole_tag.is_none()

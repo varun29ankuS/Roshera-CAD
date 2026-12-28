@@ -19,6 +19,12 @@ PAPER = {(841, 1189): "A0", (594, 841): "A1", (420, 594): "A2", (297, 420): "A3"
 _font = {}
 
 
+def _off(p, box):
+    """How far `p` is from the letters whose corners are `box`."""
+    xs, ys = [x for x, _ in box], [y for _, y in box]
+    return math.hypot(max(min(xs) - p[0], 0, p[0] - max(xs)), max(min(ys) - p[1], 0, p[1] - max(ys)))
+
+
 def _tag(e):
     return e.tag.split("}")[-1]
 
@@ -263,7 +269,7 @@ def read(path):
             s["unreadable"].append("hole table row %s: its tag is on no view" % " ".join(c))
             continue
         vi = view_of(tg.c)
-        led = next((l for l in tag_leaders if min(math.dist(p, tg.c) for p in l) < 5), None)
+        led = next((l for l in tag_leaders if min(_off(p, tg.box) for p in l) < 5), None)
         spot = max(led, key=lambda p: math.dist(p, tg.c)) if led else tg.c
         # a reader finds the hole by its tag and by X and Y from the 0,0 mark; when a circle is there, that is it
         at, nums = None, [float(q) for q in c[1:3] if re.fullmatch("-?" + NUM, q)]
@@ -272,12 +278,16 @@ def read(path):
             xy = (datum[0] + nums[0] * k, datum[1] - nums[1] * k)
             seen = [(i, (cx, cy)) for i, cx, cy, _ in circles] + [
                 (i, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)) for i, a, b in marks]       # a hidden hole shows its cross
-            if any(i == vi and math.dist(q, xy) < 0.6 for i, q in seen) and math.dist(xy, tg.c) < 20:
+            if any(i == vi and math.dist(q, xy) < 0.6 for i, q in seen) and math.dist(xy, spot) < 20:
                 at = xy
         if at is None:
             # else the smallest circle the tag stands in, or one it nearly touches
             ins = min(((r, cx, cy) for i, cx, cy, r in circles if i == vi and math.dist((cx, cy), spot) < r), default=None)
-            near = min(((math.dist((cx, cy), spot), cx, cy) for i, cx, cy, _ in circles if i == vi), default=None)
+            # (from its letters to the circle's line, as the eye measures: a tag beside a small hole)
+            xs, ys = [p for p, _ in tg.box], [q for _, q in tg.box]
+            reach = lambda cx, cy, r: (math.dist((cx, cy), spot) if led else abs(math.hypot(
+                max(min(xs) - cx, 0, cx - max(xs)), max(min(ys) - cy, 0, cy - max(ys))) - r))
+            near = min(((reach(cx, cy, r), cx, cy) for i, cx, cy, r in circles if i == vi), default=None)
             at = ins[1:] if ins else near[1:] if near and near[0] < 2.5 else spot
         _dimension(s, names[vi], "1× %s %s" % (c[3], c[4] if len(c) > 4 and c[4] != "—" else ""), tg, [at], [at],
                    table=True)

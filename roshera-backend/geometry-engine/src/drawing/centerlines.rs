@@ -210,76 +210,92 @@ pub fn centerlines(
     dedup_centerlines(cands)
 }
 
-/// Grouping key + a "keep the bigger" metric for a centerline.
-fn centerline_key(cl: &Centerline) -> (String, f64) {
-    if cl.kind == "center_mark" {
-        let h = &cl.segments[0];
-        let cx = 0.5 * (h[0] + h[2]);
-        let cy = h[1];
-        let half = (h[2] - h[0]).abs() * 0.5;
-        (format!("c|{cx:.2}|{cy:.2}"), half)
-    } else {
-        // Axis: key on the supporting line in normal form (direction mod π +
-        // perpendicular offset from origin); metric is the segment length.
-        let s = cl.segments[0];
-        let dx = s[2] - s[0];
-        let dy = s[3] - s[1];
-        let len = (dx * dx + dy * dy).sqrt();
-        if len < 1e-9 {
-            return (format!("a|deg|{:.2}|{:.2}", s[0], s[1]), 0.0);
-        }
-        let ux = dx / len;
-        let uy = dy / len;
-        // Normal (−uy, ux); offset = n·p0. Fold direction to [0,π) so a line and
-        // its reverse share a key.
-        let mut theta = uy.atan2(ux);
-        if theta < 0.0 {
-            theta += std::f64::consts::PI;
-        }
-        let offset = -uy * s[0] + ux * s[1];
-        (format!("a|{theta:.3}|{offset:.2}"), len)
+/// Two centre lines or marks this close (view mm) are one.
+const SAME_CENTRE_MM: f64 = 0.01;
+
+/// One centre line for both, when they mark one axis: two marks on one centre
+/// (the larger is kept), or two lines on one straight line that overlap or
+/// touch (the line over both). Two holes apart on one axis keep a line each.
+fn joined(a: &Centerline, b: &Centerline) -> Option<Centerline> {
+    if a.kind != b.kind {
+        return None;
     }
+    let (&s, &t) = (a.segments.first()?, b.segments.first()?);
+    let half = |s: [f64; 4]| [0.5 * (s[2] - s[0]), 0.5 * (s[3] - s[1])];
+    let mid = |s: [f64; 4]| [0.5 * (s[0] + s[2]), 0.5 * (s[1] + s[3])];
+    let len = |d: [f64; 2]| d[0].hypot(d[1]);
+    let (big, small) = if len(half(t)) > len(half(s)) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let (&s, &t) = (big.segments.first()?, small.segments.first()?);
+    let (h, c, m) = (half(s), mid(s), mid(t));
+    let segments = if a.kind == "center_mark" {
+        if len([m[0] - c[0], m[1] - c[1]]) > SAME_CENTRE_MM {
+            return None;
+        }
+        big.segments.clone()
+    } else {
+        let l = len(h);
+        if l < 1e-9 {
+            return None;
+        }
+        let u = [h[0] / l, h[1] / l];
+        // Each end of the shorter, along the longer from its middle and off it.
+        let along = |x: f64, y: f64| (x - c[0]) * u[0] + (y - c[1]) * u[1];
+        let off = |x: f64, y: f64| (-(x - c[0]) * u[1] + (y - c[1]) * u[0]).abs();
+        if off(t[0], t[1]).max(off(t[2], t[3])) > SAME_CENTRE_MM {
+            return None;
+        }
+        let (p, q) = (along(t[0], t[1]), along(t[2], t[3]));
+        let (lo, hi) = (p.min(q), p.max(q));
+        if lo > l + SAME_CENTRE_MM || hi < -l - SAME_CENTRE_MM {
+            return None;
+        }
+        if lo >= -l && hi <= l {
+            big.segments.clone()
+        } else {
+            let at = |d: f64| [c[0] + d * u[0], c[1] + d * u[1]];
+            let (p, q) = (at(lo.min(-l)), at(hi.max(l)));
+            vec![[p[0], p[1], q[0], q[1]]]
+        }
+    };
+    let mut entities = a.entities.clone();
+    entities.extend(b.entities.iter().filter(|e| !a.entities.contains(e)));
+    Some(Centerline {
+        kind: a.kind.clone(),
+        segments,
+        entities,
+    })
 }
 
+/// One centre line per axis, naming every face on it.
+///
 /// `pub(crate)`: shared with `section_view::section_centerlines` (see
-/// `face_axial_extent`) — a section view collapses coaxial features (the
-/// bore's axis line and an off-plane hole sharing the same projected axis)
-/// exactly the way an orthographic view does, so the merge rule must match.
+/// `face_axial_extent`) -- a section view collapses coaxial features exactly
+/// the way an orthographic view does, so the rule must match.
+///
+/// The axes used to be told apart by their places written to two decimals:
+/// two lines on one axis were drawn over each other, or not, by where the part
+/// stood, and of two holes apart on one axis only the longer had a line.
 pub(crate) fn dedup_centerlines(cands: Vec<Centerline>) -> Vec<Centerline> {
-    use std::collections::HashMap;
-    let mut best: HashMap<String, (f64, Centerline)> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for cl in cands {
-        let (key, metric) = centerline_key(&cl);
-        match best.get_mut(&key) {
-            Some((m, keep)) => {
-                // Union entities regardless of which geometry wins.
-                for e in &cl.entities {
-                    if !keep.entities.contains(e) {
-                        keep.entities.push(*e);
-                    }
-                }
-                if metric > *m {
-                    let mut merged = cl;
-                    for e in &keep.entities {
-                        if !merged.entities.contains(e) {
-                            merged.entities.push(*e);
-                        }
-                    }
-                    *m = metric;
-                    *keep = merged;
-                }
-            }
-            None => {
-                order.push(key.clone());
-                best.insert(key, (metric, cl));
-            }
+    let mut out: Vec<Centerline> = Vec::new();
+    for mut cl in cands {
+        let mut place = out.len();
+        // The line over both may reach one that neither did.
+        while let Some((i, both)) = out
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| Some((i, joined(o, &cl)?)))
+        {
+            out.remove(i);
+            place = place.min(i);
+            cl = both;
         }
+        out.insert(place.min(out.len()), cl);
     }
-    order
-        .into_iter()
-        .filter_map(|k| best.remove(&k).map(|(_, c)| c))
-        .collect()
+    out
 }
 
 #[cfg(test)]
@@ -293,6 +309,55 @@ mod tests {
             GeometryId::Solid(s) => s,
             o => panic!("expected solid, got {o:?}"),
         }
+    }
+
+    fn axis(s: [f64; 4], face: u32) -> Centerline {
+        Centerline {
+            kind: "axis".to_string(),
+            segments: vec![s],
+            entities: vec![face],
+        }
+    }
+
+    /// Lines on one axis become one wherever the part stands, whichever way
+    /// they run; a hole apart on the same axis keeps its own line.
+    ///
+    /// Mutation: compare places rounded to two decimals -> two lines at some
+    /// place -> RED; take the overlap test away -> the hole apart loses its
+    /// line -> RED.
+    #[test]
+    fn one_axis_has_one_line_wherever_it_stands() {
+        for k in 0..200 {
+            let x = 0.0013 * f64::from(k);
+            let got = dedup_centerlines(vec![
+                axis([x, 0.0, x, 10.0], 1),
+                axis([x + 1e-9, 12.0, x - 1e-9, 4.0], 2),
+                axis([x, 30.0, x, 40.0], 3),
+                axis([x + 0.5, 0.0, x + 0.5, 10.0], 4),
+            ]);
+            assert_eq!(got.len(), 3, "at {x}: {got:?}");
+            let s = got[0].segments[0];
+            let (lo, hi) = (s[1].min(s[3]), s[1].max(s[3]));
+            assert!(lo.abs() < 1e-9 && (hi - 12.0).abs() < 1e-9, "{s:?}");
+            assert_eq!(got[0].entities, vec![1, 2]);
+            assert_eq!(got[1].entities, vec![3]);
+        }
+    }
+
+    /// A line that closes the gap between two makes one of all three.
+    #[test]
+    fn a_line_between_two_joins_them() {
+        let got = dedup_centerlines(vec![
+            axis([0.0, 0.0, 5.0, 0.0], 1),
+            axis([9.0, 0.0, 14.0, 0.0], 2),
+            axis([4.0, 0.0, 10.0, 0.0], 3),
+        ]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let s = got[0].segments[0];
+        assert!((s[0].min(s[2])).abs() < 1e-9 && (s[0].max(s[2]) - 14.0).abs() < 1e-9);
+        let mut faces = got[0].entities.clone();
+        faces.sort_unstable();
+        assert_eq!(faces, vec![1, 2, 3]);
     }
 
     #[test]

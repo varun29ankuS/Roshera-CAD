@@ -46,17 +46,7 @@ pub enum PdfRenderError {
 pub fn render_drawing_pdf(drawing: &Drawing) -> Result<Vec<u8>, PdfRenderError> {
     let svg = render_drawing_svg(drawing);
 
-    // `usvg::Options` carries the fontdb. **System fonts must be
-    // loaded** — usvg has no built-in fonts, so without a populated
-    // fontdb every `<text>` element (the entire title block: TITLE,
-    // DRAWN BY, DATE, MATERIAL, drawing number, scale, sheet, rev,
-    // notes strip, zone markers) renders as zero glyphs. The PDF
-    // then looks "empty" even though the polylines and frame
-    // rectangles transcoded fine. ~150-300 ms cold-cache cost on
-    // first export is acceptable for production export; subsequent
-    // exports in the same process amortise the load.
-    let mut options = svg2pdf::usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
+    let options = super::fonts::text_options();
     let tree = svg2pdf::usvg::Tree::from_str(&svg, &options)
         .map_err(|e| PdfRenderError::SvgParse(e.to_string()))?;
 

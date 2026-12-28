@@ -301,6 +301,15 @@ pub fn threads_a_hole_suits(diameter: f64) -> Vec<ThreadSize> {
         .collect()
 }
 
+/// A statement that a hole is NOT tapped, though its size suits a thread: the
+/// answer that closes the question about it. Nothing is printed for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlainHole {
+    /// Has a person confirmed it? Until then the question stays open.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 /// A person's statement that a hole is tapped: the thread, its class, and how
 /// deep the full thread runs. The kernel never makes one by itself; it checks
 /// that the thread can be cut in the hole it is claimed for.

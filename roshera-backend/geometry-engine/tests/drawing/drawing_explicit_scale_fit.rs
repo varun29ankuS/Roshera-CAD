@@ -303,7 +303,9 @@ fn the_fit_refusal_and_the_quality_verifier_never_disagree() {
 /// * a 40 mm bored plate -- A4, 1.0, the A4 ReplaceIso arrangement where
 ///   SECTION A-A displaces the isometric cell and the pictorial is re-attached
 ///   (A3 at 2:1 would fill more paper, but a part is never moved up a sheet
-///   only to fill it: Varun 11-21);
+///   only to fill it: Varun 11-21). Re-pinned 2026-12-28 on purpose: A4 has the
+///   20 mm filing margin of every other size (ISO 5457; it had 15), so the views
+///   stand 2.5 mm further right, the pictorial 1 mm, at the same scale;
 /// * a 150x90x60 block -- the plain four-view arrangement. Re-pinned
 ///   2026-11-12 (it was A3 at 0.75, not an ISO 5455 scale) to A2 at 1:1, and
 ///   2026-11-21 on purpose ("smallest sheet", Varun): a part is no longer
@@ -345,13 +347,24 @@ fn the_automatic_route_is_bit_identical() {
         &auto,
         SheetSize::A4,
         &[
-            ("FRONT", 1.0, 4638637247447433216, 4636666922610458624),
-            ("TOP", 1.0, 4638637247447433216, 4639868700470542336),
-            ("RIGHT", 1.0, 4641135337865740288, 4636666922610458624),
-            ("SECTION A-A", 1.0, 4641135337865740288, 4639516856749654016),
-            ("ISOMETRIC", 1.0, 4643080480235970904, 4640062394047828689),
+            ("FRONT", 1.0, 129.5_f64.to_bits(), 4636666922610458624),
+            ("TOP", 1.0, 129.5_f64.to_bits(), 4639868700470542336),
+            ("RIGHT", 1.0, 199.5_f64.to_bits(), 4636666922610458624),
+            // Drawn in the part's own coordinates since 2026-12-28: z -10 to
+            // 10 about its place, where it was 0 to 20 from 151. Same paper.
+            ("SECTION A-A", 1.0, 199.5_f64.to_bits(), 161.0_f64.to_bits()),
+            (
+                "ISOMETRIC",
+                1.0,
+                253.2842712474619_f64.to_bits(),
+                4640062394047828689,
+            ),
         ],
     );
+
+    let cut = &auto.views[3];
+    assert_eq!(cut.position_mm[1] + cut.scale * cut.extent.min_y, 151.0);
+    assert_eq!(cut.position_mm[1] + cut.scale * cut.extent.max_y, 171.0);
 
     let mut m2 = BRepModel::new();
     m2.set_event_key(Some("explicit-scale-big".to_string()));

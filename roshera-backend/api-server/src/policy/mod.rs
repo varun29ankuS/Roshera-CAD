@@ -436,6 +436,8 @@ pub enum DrawingAction {
     /// `POST /api/drawings/{id}/count` -- equal features counted or
     /// uncounted.
     CountDimensions,
+    /// `POST /api/drawings/{id}/notes` -- the sheet's written notes.
+    SetNotes,
     /// `POST /api/part-graph/target/approve` -- a person approves a target.
     ApproveTarget,
     /// `POST /api/part-graph/target/waive` -- a person waives one node.
@@ -493,6 +495,7 @@ impl DrawingAction {
             DrawingAction::RestoreDimension => "restore_dimension",
             DrawingAction::RestyleDimensions => "restyle_dimensions",
             DrawingAction::CountDimensions => "count_dimensions",
+            DrawingAction::SetNotes => "set_notes",
             DrawingAction::ApproveTarget => "approve_target",
             DrawingAction::WaiveTargetNode => "waive_target_node",
             DrawingAction::BuildTaggedNode => "build_tagged_node",
@@ -535,6 +538,7 @@ impl DrawingAction {
             DrawingAction::RestoreDimension,
             DrawingAction::RestyleDimensions,
             DrawingAction::CountDimensions,
+            DrawingAction::SetNotes,
             DrawingAction::ApproveTarget,
             DrawingAction::WaiveTargetNode,
             DrawingAction::BuildTaggedNode,
@@ -1218,6 +1222,21 @@ pub fn authorize_sheet(
     }
     approvals::record_denial(state, &first);
     first.into_result()
+}
+
+/// What [`authorize_sheet`] would decide with no waiver, recording nothing:
+/// for a preview, which changes nothing.
+pub fn judge_sheet(
+    principal: &Principal,
+    action: DrawingAction,
+    resource: &Resource,
+    mut facts: SheetFacts,
+) -> Result<PolicyDecision, ApiError> {
+    facts.waiver_given = false;
+    facts.logged_in = principal.logged_in;
+    engine()?
+        .authorize(principal, action, resource, &facts)?
+        .into_result()
 }
 
 /// Decide, then refuse typed on a deny: the call every route makes. A

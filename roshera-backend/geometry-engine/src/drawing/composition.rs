@@ -608,11 +608,7 @@ pub fn composition(drawing: &Drawing) -> Composition {
 }
 
 fn view_kind(drawing: &Drawing, vi: usize) -> String {
-    if drawing
-        .section
-        .as_ref()
-        .is_some_and(|s| s.section_view_idx == vi)
-    {
+    if drawing.section_in_view(vi).is_some() {
         return "section".to_string();
     }
     if drawing.details.iter().any(|d| d.detail_view_idx == vi) {

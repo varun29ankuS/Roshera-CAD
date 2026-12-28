@@ -43,6 +43,7 @@
 {"type":"Tool","data":{"name":"drawing_delete_added_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_dimension_properties","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_dimensions","bench":"drawing","effects":"read"}}
+{"type":"Tool","data":{"name":"drawing_edits","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_export_sheet","bench":"drawing","effects":"additive"}}
 {"type":"Tool","data":{"name":"drawing_get","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_issues","bench":"drawing","effects":"read"}}
@@ -51,6 +52,7 @@
 {"type":"Tool","data":{"name":"drawing_look","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_move_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_move_view","bench":"drawing","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_notes","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_query","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_read_semantics","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_reattach_dimension","bench":"drawing","effects":"changes"}}
@@ -472,6 +474,9 @@
 {"edge":"ActsOn","from":"drawing_delete","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_dimension_properties","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_dimensions","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_edits","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_edits","to":"Sheet","data":{}}
+{"edge":"ActsOn","from":"drawing_edits","to":"View","data":{}}
 {"edge":"ActsOn","from":"drawing_export_sheet","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_get","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_get","to":"View","data":{}}
@@ -484,6 +489,7 @@
 {"edge":"ActsOn","from":"drawing_look","to":"View","data":{}}
 {"edge":"ActsOn","from":"drawing_move_dimension","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_move_view","to":"View","data":{}}
+{"edge":"ActsOn","from":"drawing_notes","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_query","to":"Datum","data":{}}
 {"edge":"ActsOn","from":"drawing_query","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_query","to":"Feature","data":{}}

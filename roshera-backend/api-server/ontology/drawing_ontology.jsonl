@@ -40,6 +40,8 @@
 {"acts_on":"drawing_suppressed_dimensions","concepts":["Dimension"]}
 {"acts_on":"drawing_restyle_dimensions","concepts":["Dimension","Datum"]}
 {"acts_on":"drawing_count_dimensions","concepts":["Dimension","Feature"]}
+{"acts_on":"drawing_notes","concepts":["Sheet"]}
+{"acts_on":"drawing_edits","concepts":["Sheet","View","Dimension"]}
 {"acts_on":"gdt_datum","concepts":["Datum"]}
 {"acts_on":"gdt_datum_update","concepts":["Datum"]}
 {"acts_on":"gdt_datum_delete","concepts":["Datum"]}
