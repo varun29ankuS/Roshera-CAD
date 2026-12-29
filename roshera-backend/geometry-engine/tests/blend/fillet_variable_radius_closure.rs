@@ -89,8 +89,17 @@ fn face_triangles(model: &BRepModel, solid: SolidId, face: u32, chord: f64) -> u
         chord_tolerance: chord,
         ..TessellationParams::default()
     };
+    triangles_with(model, solid, face, &params)
+}
+
+fn triangles_with(
+    model: &BRepModel,
+    solid: SolidId,
+    face: u32,
+    params: &TessellationParams,
+) -> usize {
     let solid_ref = model.solids.get(solid).expect("solid exists");
-    let mesh = tessellate_solid(solid_ref, model, &params);
+    let mesh = tessellate_solid(solid_ref, model, params);
     mesh.face_map.iter().filter(|&&f| f == face).count()
 }
 
@@ -302,30 +311,39 @@ fn the_conforming_stitch_emits_the_pinned_mesh() {
         &mut model,
         solid,
         vec![edge],
-        options(FilletType::VariableStations(vec![(0.0, 1.0), (1.0, 2.0)])),
+        options(FilletType::VariableStations(vec![
+            (0.0, 1.0),
+            (0.5, 1.7),
+            (1.0, 2.0),
+        ])),
     )
-    .expect("a 1 mm -> 2 mm blend on a cube edge applies");
+    .expect("a 1 mm -> 1.7 mm -> 2 mm blend on a cube edge applies");
     let blend = faces[0];
 
-    // 169 / 233 -> 167 / 167 (2026-12-10): `NurbsCurve::fit_to_points`
-    // interpolates its points instead of taking them as control points. The
-    // blend's rails -- the contact lines of a linearly varying radius on a
-    // straight cube edge -- are straight lines, and now fit as straight: the
-    // edge sampler's collinearity probe gives each rail its two end samples
-    // (three before), and the finer chord no longer adds rows to follow a
-    // bow the old fit invented. Along the edge the surface is ruled, so the
-    // cap arcs (17 and 32 samples at both chords) carry all its curvature.
-    // Closure, soundness and the closed-form volume (the tests above) hold.
+    // The course has a bend in it (2026-12-28): an even one is a cone now, and
+    // the stitch is for the general band. Its long sides are curves, so what
+    // sets the count at both chords is the longest facet the default parameters
+    // allow, 0.1: 10 mm of rail in 100 steps, the most there may be; quarter
+    // circles of 1 mm and 2 mm in 16 and 32.
+    let (along, small, large) = (100, 16, 32);
+    let lattice = 2 * (along - 2) * (large - 2);
+    let bands = 2 * (along + along - 2) + (small + large - 2) + (large + large - 2);
+    let counts = [GATE_CHORD, DISPLAY_CHORD].map(|c| face_triangles(&model, solid, blend, c));
     assert_eq!(
-        face_triangles(&model, solid, blend, GATE_CHORD),
-        167,
-        "blend face triangle count at the gate chord changed"
+        counts,
+        [lattice + bands; 2],
+        "blend face triangle counts changed"
     );
-    assert_eq!(
-        face_triangles(&model, solid, blend, DISPLAY_CHORD),
-        167,
-        "blend face triangle count at the display chord changed"
-    );
+    // With no such limit the chord and the angle ask for far less, and get it.
+    for chord in [GATE_CHORD, DISPLAY_CHORD] {
+        let params = TessellationParams {
+            chord_tolerance: chord,
+            max_edge_length: SIZE,
+            ..TessellationParams::default()
+        };
+        let count = triangles_with(&model, solid, blend, &params);
+        assert!(count < 1000, "{count} triangles at chord {chord}");
+    }
 
     // Every face of the shell must contribute triangles at BOTH chords.
     // A face that emits ZERO is the failure mode behind the display

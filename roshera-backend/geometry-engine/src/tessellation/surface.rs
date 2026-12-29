@@ -3187,7 +3187,7 @@ fn tessellate_spherical_central(
 /// triangle that adds the shorter new diagonal, so it is robust to a jagged
 /// boundary (no reliance on angular monotonicity). Winding is set for the
 /// outward normal, flipped by `forward`.
-fn stitch_rings(
+pub(super) fn stitch_rings(
     bound: &[(Point3, u32)],
     rim: &[(Point3, u32)],
     outward_at: &dyn Fn(Point3) -> Vector3,
@@ -4335,7 +4335,8 @@ fn tessellate_spherical_face(
                 .is_some_and(|p| !super::sphere_trim::holds(&part, sphere, *p));
             if folded || elsewhere || !super::sphere_trim::meets_its_rims(&part, &rims) {
                 let from_rims =
-                    super::sphere_trim::mesh_from_rims(face, sphere, model, &rims, step);
+                    super::sphere_trim::mesh_from_rims(face, sphere, model, &rims, step)
+                        .or_else(|| super::sphere_band::mesh(face, sphere, model, cache, step));
                 if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
                     eprintln!(
                         "[tess] sphere face {} {}; from its edges: {}",

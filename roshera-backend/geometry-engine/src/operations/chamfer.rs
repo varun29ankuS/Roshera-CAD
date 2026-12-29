@@ -8,15 +8,17 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::blend_graph::BlendVertexKind;
+use super::coaxial_rim::{self, Size};
 use super::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
 use super::edge_blend_topology::{
     coalesce_smooth_cocurve_chains, resolve_coalesced, splice_blend_edge, BlendEdgeSurgery,
 };
-use super::fillet::{bore_rim_room, face_axial_extent, get_face_oriented_normal, runs_round};
+use super::fillet::get_face_oriented_normal;
 use super::lifecycle::{self, OpSpec};
 use super::mixed_corner::{Blend, Corners};
 use super::mixed_kind_corner_cap::SeamContinuity;
-use super::orientation::{orient_face_for_outward, orient_face_for_outward_at};
+use super::narrow_face::close_strips;
+use super::orientation::orient_face_for_outward;
 use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_bevel_to_end_faces};
 use super::wedge::{drop_voids, hidden_under, Wedge};
 use super::{CommonOptions, OperationError, OperationResult};
@@ -190,8 +192,8 @@ fn chamfer_edges_unguarded(
     // F2-δ corner pre-flight below refuses the rim with a `NotImplemented`
     // same-kind corner-patch message — exactly the fillet/chamfer parity gap
     // this closes. Coalescing merges each arc chain back into the single
-    // canonical closed rim edge, which `create_edge_chamfer` then routes to
-    // `create_closed_edge_chamfer` (the cone-frustum rim blend). The selection
+    // canonical closed rim edge, which `create_edge_chamfer` then hands to
+    // `coaxial_rim`. The selection
     // is remapped onto the surviving edges. No-op on already-canonical
     // topology (clean boxes, prisms, single-edge rims), so the common path is
     // untouched; when it DOES merge arcs the result is strictly canonical
@@ -699,6 +701,7 @@ fn chamfer_edges_unguarded(
             }
         }
 
+        close_strips(model, solid_id, &chamfer_faces)?;
         ends_on_flat_faces(model, solid_id, &chamfer_faces)?;
         leaves_no_sliver(model, solid_id, &chamfer_faces)?;
 
@@ -966,32 +969,17 @@ fn create_edge_chamfer(
     // `(p1 - p0).normalize()` which is zero-length and surfaces as a
     // cryptic `DivisionByZero` from the math layer.
     //
-    // Dispatch closed cylinder rims to the cone-frustum blend pipeline
-    // — mirrors `create_closed_edge_fillet` in operations/fillet.rs but
-    // produces a truncated cone instead of a torus (chamfer's straight
-    // cross-section vs fillet's circular cross-section).
+    // A closed rim is blended about the axis of its two faces instead.
     let is_closed = model
         .edges
         .get(edge_id)
         .map(|e| e.is_loop())
         .unwrap_or(false);
     if is_closed {
-        let (d_lat, d_cap) = chamfer_distances_for_closed_edge(
-            model,
-            edge_id,
-            face1_id,
-            face2_id,
-            &options.chamfer_type,
-        )?;
-        return create_closed_edge_chamfer(
-            model,
-            edge_id,
-            face1_id,
-            face2_id,
-            d_lat,
-            d_cap,
-            options.common.tolerance,
-        );
+        let size = rim_bevel(model, edge_id, &options.chamfer_type)?;
+        let faces = [face1_id, face2_id];
+        return coaxial_rim::blend(model, edge_id, faces, size, options.common.tolerance)
+            .map(|face| (face, None));
     }
 
     let (first, other) = setbacks(model, edge_id, face1_id, face2_id, &options.chamfer_type)?;
@@ -1154,729 +1142,42 @@ fn create_two_distance_chamfer(
     Ok((face_id, surgery))
 }
 
-/// Resolve `(d_lat, d_cap)` distances for a closed-rim chamfer, where
-/// `d_lat` is the axial pullback along the cylinder and `d_cap` is the
-/// radial pullback on the cap face. Cylinder rims always have a π/2
-/// dihedral between cap and lateral, which fixes the geometry for
-/// `DistanceAngle` and `Angle` chamfer types.
-///
-/// Mapping of the four [`ChamferType`] variants:
-///
-///   * `EqualDistance(d)` → `(d, d)`.
-///   * `TwoDistances(d1, d2)` — `d1` is the pullback on `face1`; we
-///     route it to `d_lat` or `d_cap` depending on which face is the
-///     cylinder.
-///   * `DistanceAngle(d, a)` — by law of sines in the chamfer triangle
-///     with a π/2 dihedral, the second distance is `d · tan(a)`. The
-///     base distance `d` is on `face1` (same orientation convention as
-///     [`setbacks`]).
-///   * `Angle(a)` — the base distance defaults to one-tenth of the
-///     edge arc-length (matching [`setbacks`]); the second
-///     follows by `tan(a)` as above. For a closed rim
-///     `edge_length = 2π·R`, so `Angle` typically requires a small
-///     cylinder radius to keep `d_cap < R`.
-fn chamfer_distances_for_closed_edge(
+/// The bevel a chamfer asks for on a closed rim, the first face's distance first.
+fn rim_bevel(
     model: &BRepModel,
     edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
     chamfer_type: &ChamferType,
-) -> OperationResult<(f64, f64)> {
-    use crate::primitives::surface::Cylinder;
-    use std::f64::consts::FRAC_PI_2;
-
-    let face1 = model
-        .faces
-        .get(face1_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face1_id} not found")))?;
-    let face2 = model
-        .faces
-        .get(face2_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face2_id} not found")))?;
-    let surf1 = model.surfaces.get(face1.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face1.surface_id))
-    })?;
-    let surf2 = model.surfaces.get(face2.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face2.surface_id))
-    })?;
-
-    let face1_is_cylinder = surf1.as_any().downcast_ref::<Cylinder>().is_some();
-    let face2_is_cylinder = surf2.as_any().downcast_ref::<Cylinder>().is_some();
-
-    if face1_is_cylinder == face2_is_cylinder {
-        // Either both faces are cylinders (impossible for a manifold
-        // rim) or neither is — closed-edge chamfer only supports a
-        // Plane–Cylinder pair in this slice.
-        return Err(OperationError::NotImplemented(format!(
-            "Closed-edge chamfer (edge {edge_id}) currently supports only \
-             Plane–Cylinder rims (cylinder caps). Other rim topologies \
-             (cone, torus, revolve seams) are tracked as follow-ups."
-        )));
-    }
-
-    // `face1`'s distance is the user's `distance1` slot; route to
-    // (d_lat, d_cap) per which face is the cylinder.
-    let route = |d1_for_face1: f64, d2_for_face2: f64| -> (f64, f64) {
-        if face1_is_cylinder {
-            (d1_for_face1, d2_for_face2) // face1=lat, face2=cap
+) -> OperationResult<Size> {
+    let distance = |d: f64| {
+        if d.is_finite() && d > 0.0 {
+            Ok(d)
         } else {
-            (d2_for_face2, d1_for_face1) // face1=cap, face2=lat → swap
+            Err(OperationError::InvalidRadius(d))
         }
     };
-
-    match chamfer_type {
-        ChamferType::EqualDistance(d) => {
-            if !d.is_finite() || *d <= 0.0 {
-                return Err(OperationError::InvalidRadius(*d));
-            }
-            Ok((*d, *d))
+    let slope = |a: f64| {
+        if a.is_finite() && a > 0.0 && a < std::f64::consts::PI {
+            Ok(a)
+        } else {
+            Err(OperationError::InvalidGeometry(format!(
+                "a chamfer's angle to its first face is between 0 and pi; got {a}"
+            )))
         }
-        ChamferType::TwoDistances(d1, d2) => {
-            if !d1.is_finite() || *d1 <= 0.0 {
-                return Err(OperationError::InvalidRadius(*d1));
-            }
-            if !d2.is_finite() || *d2 <= 0.0 {
-                return Err(OperationError::InvalidRadius(*d2));
-            }
-            Ok(route(*d1, *d2))
-        }
-        ChamferType::DistanceAngle(d, angle) => {
-            if !d.is_finite() || *d <= 0.0 {
-                return Err(OperationError::InvalidRadius(*d));
-            }
-            if !angle.is_finite() || *angle <= 0.0 || *angle >= FRAC_PI_2 {
-                return Err(OperationError::InvalidGeometry(format!(
-                    "Chamfer angle {angle} rad must be in (0, π/2) rad for a \
-                     cylinder-rim chamfer (dihedral = π/2)"
-                )));
-            }
-            // π/2 dihedral: d2 = d * sin(a) / sin(π/2 − a) = d · tan(a).
-            let d_other = *d * angle.tan();
-            Ok(route(*d, d_other))
-        }
+    };
+    Ok(match chamfer_type {
+        ChamferType::EqualDistance(d) => Size::Bevel([distance(*d)?; 2]),
+        ChamferType::TwoDistances(a, b) => Size::Bevel([distance(*a)?, distance(*b)?]),
+        ChamferType::DistanceAngle(d, angle) => Size::Slope(distance(*d)?, slope(*angle)?),
         ChamferType::Angle(angle) => {
-            if !angle.is_finite() || *angle <= 0.0 || *angle >= FRAC_PI_2 {
-                return Err(OperationError::InvalidGeometry(format!(
-                    "Chamfer angle {angle} rad must be in (0, π/2) rad for a \
-                     cylinder-rim chamfer (dihedral = π/2)"
-                )));
-            }
-            // Match `setbacks`' default: distance1 = 1/10
-            // of the underlying edge's arc-length. For a closed rim
-            // that's 2π·R / 10. We cannot reach `length()` without a
-            // mutable handle to curves here, so derive it from the
-            // cylinder radius directly.
-            // `Edge::length` is `&mut self` (caches the result), so we
-            // clone before measuring — chamfer_distances_for_closed_edge
-            // borrows `model` immutably and must not mutate the store.
-            let mut edge = model
+            // The distance `setbacks` takes too: a tenth of the edge.
+            let length = model
                 .edges
                 .get(edge_id)
                 .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
-                .clone();
-            let edge_length = edge
-                .length(&model.curves, Tolerance::default())
-                .map_err(|e| OperationError::NumericalError(format!("Rim length: {:?}", e)))?;
-            if !edge_length.is_finite() || edge_length <= 0.0 {
-                return Err(OperationError::FeatureTooSmall);
-            }
-            let d1 = (edge_length * 0.1).max(Tolerance::default().distance() * 10.0);
-            let d2 = d1 * angle.tan();
-            Ok(route(d1, d2))
+                .compute_arc_length(&model.curves, Tolerance::default())?;
+            Size::Slope(distance(0.1 * length)?, slope(*angle)?)
         }
-    }
-}
-
-/// Build a cone-frustum chamfer that replaces a cylinder rim.
-///
-/// Mirrors `cylinder_rim_fillet` in `operations/fillet.rs`. The only
-/// surface-level difference is the chamfer surface — a truncated cone
-/// — versus the fillet's quarter-torus. Both produce the same loop
-/// topology (lateral trim circle + cap trim circle + two seam
-/// traversals), and both perform inline topology surgery (no
-/// [`BlendEdgeSurgery`] is returned because the rim has no V0/V1 pair
-/// to splice).
-///
-/// Returns `(blend_face_id, None)`. The `None` tells
-/// [`update_adjacent_faces_for_chamfer`] to skip the open-edge splice.
-#[allow(clippy::too_many_lines)] // mirrors cylinder_rim_fillet's structure for maintainability
-/// Largest radial distance of any vertex on a face's OUTER loop, used to
-/// gate a bore-rim chamfer so the growing hole can't reach the cap edge.
-fn chamfer_face_outer_loop_max_radius(
-    model: &BRepModel,
-    face_id: FaceId,
-    origin: Point3,
-    axis: Vector3,
-) -> f64 {
-    let mut max_r = 0.0_f64;
-    let Some(face) = model.faces.get(face_id) else {
-        return max_r;
-    };
-    if let Some(l) = model.loops.get(face.outer_loop) {
-        for &e in &l.edges {
-            if let Some(ed) = model.edges.get(e) {
-                for v in [ed.start_vertex, ed.end_vertex] {
-                    if let Some(p) = model.vertices.get_position(v) {
-                        let d = Point3::new(p[0], p[1], p[2]) - origin;
-                        let radial = d - axis * d.dot(&axis);
-                        max_r = max_r.max(radial.magnitude());
-                    }
-                }
-            }
-        }
-    }
-    max_r
-}
-
-fn create_closed_edge_chamfer(
-    model: &mut BRepModel,
-    rim_edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    d_lat: f64,
-    d_cap: f64,
-    tol: Tolerance,
-) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    use crate::primitives::curve::{Arc, Line, ParameterRange};
-    use crate::primitives::r#loop::{Loop, LoopType};
-    use crate::primitives::surface::{Cone, Cylinder, Plane};
-    use std::collections::HashMap;
-
-    // ---------- step 0: identify cap (Plane) vs lateral (Cylinder). ----------
-    let face1 = model
-        .faces
-        .get(face1_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face1_id} not found")))?
-        .clone();
-    let face2 = model
-        .faces
-        .get(face2_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face2_id} not found")))?
-        .clone();
-    let surf1 = model.surfaces.get(face1.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face1.surface_id))
-    })?;
-    let surf2 = model.surfaces.get(face2.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face2.surface_id))
-    })?;
-
-    let plane1 = surf1.as_any().downcast_ref::<Plane>();
-    let cyl1 = surf1.as_any().downcast_ref::<Cylinder>();
-    let plane2 = surf2.as_any().downcast_ref::<Plane>();
-    let cyl2 = surf2.as_any().downcast_ref::<Cylinder>();
-
-    let (cap_face_id, lat_face_id, plane, cylinder) = if let (Some(p), Some(c)) = (plane1, cyl2) {
-        (face1_id, face2_id, *p, *c)
-    } else if let (Some(c), Some(p)) = (cyl1, plane2) {
-        (face2_id, face1_id, *p, *c)
-    } else {
-        return Err(OperationError::NotImplemented(format!(
-            "Closed-edge chamfer (edge {rim_edge_id}) currently supports only \
-             Plane–Cylinder rims (cylinder caps)."
-        )));
-    };
-
-    let axis = cylinder.axis;
-    let big_r = cylinder.radius;
-    let origin = cylinder.origin;
-    // θ = 0 of the chamfer is where the rim's seam vertex actually IS, not
-    // the surface's stored `ref_dir`: a surface rebuilt by an earlier blend
-    // (an R3 fillet at the cylinder's other end) carries a fresh ref_dir a
-    // quarter turn from the seam, and the new seam, trim circles and cone
-    // all landed off the existing seam ("edge lies 6.59 off face's Cylinder
-    // surface"). The surface's ref_dir is only the fallback for a vertex on
-    // the axis, which a rim of a finite-radius cylinder never has.
-    let ref_dir = model
-        .edges
-        .get(rim_edge_id)
-        .and_then(|e| model.vertices.get_position(e.start_vertex))
-        .and_then(|p| {
-            let r = Point3::new(p[0], p[1], p[2]) - origin;
-            (r - axis * r.dot(&axis)).normalize().ok()
-        })
-        .unwrap_or(cylinder.ref_dir);
-    // The wall is as tall as its face, not as its surface says: a boolean leaves
-    // the uncut tool's limits on it.
-    let (h_low, h_high) = face_axial_extent(model, lat_face_id, origin, axis).ok_or_else(|| {
-        OperationError::InvalidGeometry("Lateral face has no vertices".to_string())
-    })?;
-    let height = h_high - h_low;
-
-    // ---------- step 0b: rim sign. ----------
-    // sign = +1 for the rim at the cylinder's HIGH axial end (h_high),
-    //      = -1 for the rim at the LOW axial end (h_low).
-    //
-    // This must be derived from the rim's actual axial position, NOT from
-    // `plane.normal.dot(&axis)`. A `Plane`'s stored `normal` is the raw
-    // surface normal as constructed and is NOT guaranteed to be the
-    // OUTWARD-oriented normal — face orientation is carried separately by
-    // `FaceOrientation`. In particular `revolve` (and `revolve_meridian`)
-    // stores BOTH the bottom (z = h_low) and the top (z = h_high) annular
-    // cap planes with the SAME +axis normal, so the dot test mis-classifies
-    // the bottom rim as a top rim and pulls the whole chamfer to the wrong
-    // end of the cylinder (cap circle, lateral seam, and cone apex all land
-    // off their host faces → "edge lies off surface" validation failure).
-    //
-    // The rim circle lies in the cap plane; project any rim vertex onto the
-    // cylinder axis to recover its axial height and compare to the two
-    // cylinder ends. Whichever end it coincides with fixes the sign
-    // unambiguously, independent of how the cap surface was constructed.
-    let sign: f64 = {
-        let rim_v = model
-            .edges
-            .get(rim_edge_id)
-            .map(|e| e.start_vertex)
-            .ok_or_else(|| OperationError::InvalidGeometry("Rim edge not found".to_string()))?;
-        let rim_pos = model.vertices.get_position(rim_v).ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim vertex position missing".to_string())
-        })?;
-        let h_rim = (Point3::new(rim_pos[0], rim_pos[1], rim_pos[2]) - origin).dot(&axis);
-        if (h_rim - h_high).abs() <= (h_rim - h_low).abs() {
-            1.0
-        } else {
-            -1.0
-        }
-    };
-
-    // ---------- step 0c: outer vs bore rim. ----------
-    // An annular cap (tube/washer/flange) carries the bore rim in one of
-    // its inner loops. The two cases mirror radially: an outer rim pulls
-    // the cap edge in to R−d_cap; a bore rim pushes the hole out to
-    // R+d_cap, and the chamfer cone opens the other way (apex on the far
-    // side of the cap).
-    let (cap_loop_id, radial_out) = {
-        let cap_face = model
-            .faces
-            .get(cap_face_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap face missing".to_string()))?;
-        let has_rim = |lid| -> bool {
-            model
-                .loops
-                .get(lid)
-                .is_some_and(|l| l.edges.contains(&rim_edge_id))
-        };
-        if has_rim(cap_face.outer_loop) {
-            (cap_face.outer_loop, 1.0_f64)
-        } else if let Some(&inner) = cap_face.inner_loops.iter().find(|&&lid| has_rim(lid)) {
-            (inner, -1.0_f64)
-        } else {
-            return Err(OperationError::InvalidGeometry(
-                "Rim edge not found in cap loop".to_string(),
-            ));
-        }
-    };
-    let inner = radial_out < 0.0;
-    // Cap circle radius after the chamfer: R−d_cap (outer) or R+d_cap (bore).
-    let cap_r = big_r - radial_out * d_cap;
-
-    // ---------- step 0d: geometric preconditions. ----------
-    // d_lat < height keeps the shortened lateral cylinder non-degenerate
-    // (both kinds). The radial gate differs: an outer rim's cap circle
-    // must stay off the axis (d_cap < R); a bore rim's growing hole must
-    // not reach the cap's outer edge.
-    // AUDIT-H1: safety margins use the caller-supplied tolerance.
-    let margin = tol.distance();
-    if d_lat >= height - margin {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Chamfer lateral distance {d_lat} is too large for cylinder rim: \
-             exceeds available cylinder height ({height}); the lateral \
-             surface would collapse."
-        )));
-    }
-    if inner {
-        let cap_outer_r = chamfer_face_outer_loop_max_radius(model, cap_face_id, origin, axis);
-        if cap_r >= cap_outer_r - margin {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Chamfer cap distance {d_cap} too large for bore rim: the chamfered \
-                 bore (R+d_cap = {cap_r}) would reach the cap's outer edge ({cap_outer_r})."
-            )));
-        }
-        if let Some(room) =
-            bore_rim_room(model, rim_edge_id, &|_| 0.0).filter(|&r| d_cap >= r - margin)
-        {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Chamfer cap distance {d_cap} too large for bore rim: the widened circle \
-                 (R+d_cap = {cap_r}) would run over the cap's edge or another hole in it; the \
-                 largest size that fits is just under {room}."
-            )));
-        }
-    } else if d_cap >= big_r - margin {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Chamfer cap distance {d_cap} is too large for cylinder rim: must \
-             be strictly less than the cylinder radius ({big_r}); the inner \
-             cap circle would collapse to (or invert through) the axis."
-        )));
-    }
-
-    let cap_h = if sign > 0.0 { h_high } else { h_low };
-    let lat_seam_h = cap_h - sign * d_lat;
-
-    let new_height_limits = if sign > 0.0 {
-        [h_low, lat_seam_h]
-    } else {
-        [lat_seam_h, h_high]
-    };
-
-    // World-frame positions of the two new rim seam vertices.
-    //   v_lat (= old rim seam vertex, repurposed) lives on the lateral
-    //   cylinder at the new shorter height.
-    //   v_cap (= newly created) lives on the cap at the reduced radius.
-    let lat_seam_pos = origin + axis * lat_seam_h + ref_dir * big_r;
-    let cap_seam_pos = origin + axis * cap_h + ref_dir * cap_r;
-
-    // ---------- step 0d: cone geometry. ----------
-    // Walking the chamfer line in (radial, axial) coordinates from
-    // (big_r, lat_seam_h) toward (big_r - d_cap, cap_h), the line hits
-    // the axis (r = 0) at axial height `cap_h + sign * h_a` where
-    //   h_a = d_lat * (big_r - d_cap) / d_cap.
-    // That intercept is the cone apex; the cone half-angle is
-    // atan2(d_cap, d_lat) (cap pullback over axial pullback). The
-    // cone's natural v-direction runs from the apex outward into the
-    // cylinder; v = h_a coincides with the cap seam circle (smaller
-    // radius), v = h_a + d_lat with the lateral seam circle (radius
-    // = big_r).
-    // `h_a` is the signed axial offset of the apex from the cap plane.
-    // For an outer rim it is positive (apex beyond the cap, cone narrows
-    // toward the axis); for a bore rim it is negative (apex on the far
-    // side, cone widens away from the axis). `cone_v_*` are the unsigned
-    // distances from the apex to each circle; for a bore rim the cap is
-    // FARTHER than the lateral, so the v-ordering flips.
-    let h_a = d_lat * cap_r / (radial_out * d_cap);
-    let cone_apex = origin + axis * (cap_h + sign * h_a);
-    let cone_axis = axis * (-sign) * radial_out;
-    let cone_half_angle = (d_cap / d_lat).atan();
-    let cone_v_cap = cap_r * d_lat / d_cap;
-    let cone_v_lat = big_r * d_lat / d_cap;
-
-    // ---------- step 1: snapshot the rim edge. ----------
-    let rim_edge = model
-        .edges
-        .get(rim_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Rim edge not found".to_string()))?
-        .clone();
-    if rim_edge.start_vertex != rim_edge.end_vertex {
-        return Err(OperationError::InvalidGeometry(
-            "Closed-edge chamfer invariant violated: rim edge is not a loop".to_string(),
-        ));
-    }
-    let v_lat = rim_edge.start_vertex;
-
-    // ---------- step 2: locate the cap and lateral loops. ----------
-    let lat_loop_id = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("Lateral face missing".to_string()))?;
-    // (cap_loop_id was resolved in step 0c — outer loop for an outer rim,
-    // the matching inner loop for a bore rim.)
-
-    // The lateral seam edge appears twice in the lateral loop (once
-    // forward, once backward) — same "seamed face" pattern the fillet
-    // uses. Find both occurrences so they can be replaced together
-    // with a fresh shorter seam.
-    let (rim_idx_in_lat, seam_edge_id, seam_idx_first, seam_idx_second) = {
-        let lat_loop = model
-            .loops
-            .get(lat_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Lateral loop missing".to_string()))?;
-        let mut counts: HashMap<EdgeId, Vec<usize>> = HashMap::new();
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            counts.entry(e).or_default().push(i);
-        }
-        let mut rim_idx: Option<usize> = None;
-        let mut seam_id: Option<EdgeId> = None;
-        let mut seam_first: Option<usize> = None;
-        let mut seam_second: Option<usize> = None;
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                rim_idx = Some(i);
-                break;
-            }
-        }
-        for (e, idxs) in &counts {
-            if idxs.len() == 2 {
-                seam_id = Some(*e);
-                seam_first = Some(idxs[0]);
-                seam_second = Some(idxs[1]);
-                break;
-            }
-        }
-        (
-            rim_idx.ok_or_else(|| {
-                OperationError::InvalidGeometry("Rim edge not found in lateral loop".to_string())
-            })?,
-            seam_id.ok_or_else(|| {
-                OperationError::InvalidGeometry(
-                    "Lateral seam edge not found (no duplicate edge in loop)".to_string(),
-                )
-            })?,
-            seam_first.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam first occurrence missing".to_string())
-            })?,
-            seam_second.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam second occurrence missing".to_string())
-            })?,
-        )
-    };
-
-    let rim_runs_round = runs_round(model, rim_edge_id, axis, ref_dir)?;
-    let seam_edge = model
-        .edges
-        .get(seam_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Seam edge not found".to_string()))?
-        .clone();
-
-    // ---------- step 3: move v_lat to its shortened-rim position. ----------
-    // Every edge that referenced v_lat (rim, seam) is being rewritten
-    // in this same pass, so the move is safe.
-    if !model
-        .vertices
-        .set_position(v_lat, lat_seam_pos.x, lat_seam_pos.y, lat_seam_pos.z)
-    {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Failed to move lateral seam vertex {v_lat} to new rim position"
-        )));
-    }
-
-    // ---------- step 4: create v_cap at the reduced cap radius. ----------
-    let tol = Tolerance::default().distance();
-    let v_cap = model
-        .vertices
-        .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, tol);
-
-    // ---------- step 5: build the new curves. ----------
-    // Cap and lateral trim circles run round the cylinder's axis, whichever way
-    // the rim did: `rim_runs_round` puts that right in the loops' flags.
-    // Each starts at the seam vertex, wherever the part is turned to.
-    let mut cap_trim_circle = Arc::circle(origin + axis * cap_h, axis, cap_r)
-        .map_err(|e| OperationError::NumericalError(format!("cap trim circle: {e}")))?;
-    cap_trim_circle.x_axis = ref_dir;
-    let mut lat_trim_circle = Arc::circle(origin + axis * lat_seam_h, axis, big_r)
-        .map_err(|e| OperationError::NumericalError(format!("lat trim circle: {e}")))?;
-    lat_trim_circle.x_axis = ref_dir;
-
-    // Chamfer cross-section is a straight slant — a Line from the
-    // lateral seam vertex to the cap seam vertex. (Fillet uses an Arc
-    // here; that's the only surface-shape difference.)
-    let cone_seam_line = Line::new(lat_seam_pos, cap_seam_pos);
-
-    // New (shorter) lateral seam line. Vertex IDs are preserved; only
-    // the position of v_lat has moved (step 3).
-    let new_seam_start_pos = {
-        let v = model.vertices.get(seam_edge.start_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam start vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let new_seam_end_pos = {
-        let v = model.vertices.get(seam_edge.end_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam end vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let new_seam_line = Line::new(new_seam_start_pos, new_seam_end_pos);
-
-    let cap_trim_curve_id = model.curves.add(Box::new(cap_trim_circle));
-    let lat_trim_curve_id = model.curves.add(Box::new(lat_trim_circle));
-    let cone_seam_curve_id = model.curves.add(Box::new(cone_seam_line));
-    let new_seam_line_id = model.curves.add(Box::new(new_seam_line));
-
-    // ---------- step 6: build the new edges. ----------
-    // ParameterRange::new(0.0, 1.0) matches `Arc`'s and `Line`'s unit
-    // parameterisation — same convention as the fillet path.
-    // F7-α: rail/cap/seam edges thread the caller's tolerance so the
-    // F7-δ sew pass can compare gaps against the same value the edge
-    // was built with. `Tolerance::default().distance()` matches the
-    // historical 1e-6 hardcode — no semantic change vs. pre-F7-α.
-    let rail_tol = crate::math::Tolerance::default().distance();
-    let cap_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_cap,
-        v_cap,
-        cap_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let lat_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_lat,
-        lat_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let cone_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_cap,
-        cone_seam_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let new_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        seam_edge.start_vertex,
-        seam_edge.end_vertex,
-        new_seam_line_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-
-    // ---------- step 7: replace the rim slot in the cap loop. ----------
-    // The cap loop is a single closed circle: it keeps its direction.
-    let cap_orientation = {
-        let cap_loop = model
-            .loops
-            .get(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing".to_string()))?;
-        let mut orient = None;
-        for (i, &e) in cap_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                orient = Some(cap_loop.orientations[i]);
-                break;
-            }
-        }
-        orient.ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim edge not found in cap loop".to_string())
-        })?
-    };
-    {
-        let cap_loop = model
-            .loops
-            .get_mut(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing (mut)".to_string()))?;
-        for (i, edge) in cap_loop.edges.iter_mut().enumerate() {
-            if *edge == rim_edge_id {
-                *edge = cap_trim_edge_id;
-                cap_loop.orientations[i] = cap_orientation == rim_runs_round;
-                break;
-            }
-        }
-    }
-
-    // ---------- step 8: replace rim + both seam slots in lateral loop. ----------
-    {
-        let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
-        })?;
-        let rim_orient = lat_loop.orientations[rim_idx_in_lat] == rim_runs_round;
-        let s1 = lat_loop.orientations[seam_idx_first];
-        let s2 = lat_loop.orientations[seam_idx_second];
-        lat_loop.edges[rim_idx_in_lat] = lat_trim_edge_id;
-        lat_loop.orientations[rim_idx_in_lat] = rim_orient;
-        lat_loop.edges[seam_idx_first] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_first] = s1;
-        lat_loop.edges[seam_idx_second] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_second] = s2;
-    }
-
-    // ---------- step 9: shorten the lateral cylinder. ----------
-    // On a surface of its own: other faces may lie on the old one.
-    let new_height = new_height_limits[1] - new_height_limits[0];
-    let new_origin = origin + axis * new_height_limits[0];
-    let mut new_cylinder = Cylinder::new_finite(new_origin, axis, big_r, new_height)
-        .map_err(|e| OperationError::NumericalError(format!("Shortened cylinder: {e}")))?;
-    // Preserve the ORIGINAL cylinder's angular reference direction. The new
-    // seam vertices (lat_seam_pos / cap_seam_pos in steps 3-4) and the cone
-    // surface (step 10) were all placed using `ref_dir` for θ = 0. But
-    // `Cylinder::new_finite` derives a FRESH ref_dir from `axis.perpendicular()`
-    // — which for a +Z axis is NOT +X. If left default, the lateral surface's
-    // θ = 0 generator would point in a different direction than where the seam
-    // vertices were placed. On a SINGLE rim chamfer the seam vertices and the
-    // shortened cylinder are not re-read together so the mismatch is latent;
-    // but a SECOND closed-edge chamfer on the SAME cylinder (e.g. the opposite
-    // rim) reads this surface's ref_dir to place its own seam vertex, landing
-    // it at the wrong angle (≈ −90°) while the first chamfer's seam vertex is
-    // still at θ = 0 — so the shared lateral seam edge cuts diagonally across
-    // the cylinder ("edge lies off Cylinder surface"). Carrying ref_dir
-    // forward keeps every chamfer's angular frame consistent.
-    new_cylinder.ref_dir = ref_dir;
-    let new_lat_surface = model.surfaces.add(Box::new(new_cylinder));
-    model
-        .faces
-        .get_mut(lat_face_id)
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral face missing for surface swap".to_string())
-        })?
-        .surface_id = new_lat_surface;
-
-    // ---------- step 10: build the cone surface + blend face. ----------
-    // height_limits expects ascending [bottom, top]; for a bore rim the
-    // cap distance exceeds the lateral distance, so order them.
-    let (v_lo, v_hi) = if cone_v_cap <= cone_v_lat {
-        (cone_v_cap, cone_v_lat)
-    } else {
-        (cone_v_lat, cone_v_cap)
-    };
-    let mut cone = Cone::truncated(cone_apex, cone_axis, cone_half_angle, v_lo, v_hi)
-        .map_err(|e| OperationError::NumericalError(format!("Cone blend: {e}")))?;
-    // Anchor u=0 to the cylinder's ref_dir so the cone's seam aligns
-    // with the new lateral seam edge.
-    cone.ref_dir = ref_dir;
-    cone.angle_limits = Some([0.0, std::f64::consts::TAU]);
-    // Outward is between the two faces' own outward directions at the seam,
-    // whether the rim is raised (a boss's top, a hole's mouth) or hollow (a
-    // boss's foot, a blind hole's floor).
-    let (cap, wall) = if cap_face_id == face1_id {
-        (&face1, &face2)
-    } else {
-        (&face2, &face1)
-    };
-    let outward = plane.normal * cap.orientation.sign() + ref_dir * wall.orientation.sign();
-    let blend_orientation = orient_face_for_outward_at(&cone, outward, 0.0, 0.5 * (v_lo + v_hi))?;
-    let cone_surface_id = model.surfaces.add(Box::new(cone));
-
-    // Loop sequence — same convention as `cylinder_rim_fillet`:
-    //   lat_trim forward, seam forward, cap_trim backward, seam backward.
-    // The two trim circles are stored with cylinder-axis orientation
-    // (CCW from +axis) and the seam line walks lat → cap forward.
-    // Stored-edge orientations match the fillet exactly; the cone's
-    // parametric chirality differs from the torus's, which the kernel
-    // tolerates because `FaceOrientation::Forward` plus the loop's
-    // closed cycle uniquely determines the boundary regardless of the
-    // surface's natural normal direction.
-    // Bore rim flips the lateral/cap slots (same as the fillet's inner
-    // branch) because the lateral circle is now the FARTHER v boundary.
-    let mut blend_loop = Loop::new(0, LoopType::Outer);
-    if inner {
-        // The seam runs lateral -> cap (`v_lat` to the cap vertex). After the
-        // cap rim (closed at the cap vertex) the loop goes UP the seam (cap ->
-        // lateral: reversed), back along the lateral rim, and DOWN the seam
-        // (forward). Using it forward first broke the chain -- the loop
-        // walked from the cap vertex onto an edge starting at the lateral
-        // one -- and the face's (u, v) trim polygon self-intersected: a ray
-        // near the seam passed straight through a concave hub fillet.
-        blend_loop.add_edge(cap_trim_edge_id, true);
-        blend_loop.add_edge(cone_seam_edge_id, false);
-        blend_loop.add_edge(lat_trim_edge_id, false);
-        blend_loop.add_edge(cone_seam_edge_id, true);
-    } else {
-        blend_loop.add_edge(lat_trim_edge_id, true);
-        blend_loop.add_edge(cone_seam_edge_id, true);
-        blend_loop.add_edge(cap_trim_edge_id, false);
-        blend_loop.add_edge(cone_seam_edge_id, false);
-    }
-    let blend_loop_id = model.loops.add(blend_loop);
-
-    let mut blend_face = Face::new(0, cone_surface_id, blend_loop_id, blend_orientation);
-    blend_face.outer_loop = blend_loop_id;
-    let blend_face_id = model.faces.add(blend_face);
-    // Measure the minted face's parametric domain from its own boundary
-    // loop - see `measure_and_set_face_uv_bounds`.
-    crate::tessellation::surface::measure_and_set_face_uv_bounds(model, blend_face_id);
-
-    // ---------- step 11: cleanup. ----------
-    // The original rim edge and old seam edge are no longer referenced
-    // by any loop. Curves are append-only; the orphaned circle/line
-    // curves remain in the curve store (same trade-off as the fillet).
-    model.edges.remove(rim_edge_id);
-    model.edges.remove(seam_edge_id);
-
-    Ok((blend_face_id, None))
+    })
 }
 
 /// Data for chamfer computation
@@ -2091,7 +1392,7 @@ fn compute_chamfer_offsets(
     // close when the edge's own two ends land within tolerance of each other.
     // The kernel does not know WHY that happened — a seam-less rim walked over
     // its curve's whole period is one way, but such a rim normally routes to
-    // `create_closed_edge_chamfer` long before reaching here, so a degenerate
+    // `coaxial_rim::blend` long before reaching here, so a degenerate
     // or sub-tolerance-short edge is at least as likely. Report the
     // MEASUREMENT (sample count, chord, tolerance) and name both readings
     // rather than asserting a cause the measurement does not establish.
@@ -5521,7 +4822,7 @@ mod tests {
     ///    measure against, answers "straight", and `build_rail_curve` would
     ///    mint a ZERO-LENGTH `Line` as the carrier rail under a full boundary
     ///    — a wrong answer wearing the shape of a successful chamfer. Closed
-    ///    rims have their own pipeline (`create_closed_edge_chamfer`); this
+    ///    rims have their own pipeline (`coaxial_rim::blend`); this
     ///    path refuses by name.
     #[test]
     fn an_offset_trail_that_closes_on_itself_is_refused() {

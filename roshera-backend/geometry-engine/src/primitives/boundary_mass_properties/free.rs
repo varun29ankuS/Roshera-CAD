@@ -238,6 +238,22 @@ impl<'a> Sheet<'a> {
         })
     }
 
+    /// 1 where the surface's own normal, by which its faces are told front from
+    /// back, is along `r_u x r_v`, -1 where it is against it.
+    fn handed(&self) -> Result<f64, BoundaryRefusal> {
+        let middle = [0, 1].map(|k| self.range[k].0 + 0.5 * self.span(k));
+        let (u, v) = self.own(middle);
+        let e = self
+            .surface
+            .evaluate_full(u, v)
+            .map_err(|_| BoundaryRefusal::SingularBoundary)?;
+        Ok(if e.normal.dot(&e.du.cross(&e.dv)) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        })
+    }
+
     /// The surface at `at` as a nearest point to `c`, and how far that is.
     fn stand(&self, c: &Point3, at: [f64; 2]) -> Result<(Foot, f64), BoundaryRefusal> {
         let jet = self.jet(at)?;
@@ -1137,7 +1153,7 @@ pub(super) fn integrate(
         }
     }
     let mut deviation = tracks.iter().fold(0.0_f64, |m, t| m.max(t.off));
-    let sigma = prep.facing() * if sheet.swapped { -1.0 } else { 1.0 };
+    let sigma = prep.facing() * sheet.handed()? * if sheet.swapped { -1.0 } else { 1.0 };
     let turn = sheet.span(0);
     let winding: Vec<i64> = round.iter().map(|r| (r[0] / turn).round() as i64).collect();
     let winding_loops: Vec<usize> = (0..prep.loops).filter(|&l| winding[l] != 0).collect();

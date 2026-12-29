@@ -758,17 +758,18 @@ async fn fillet_oversize_radius_routes_to_blend_failed_400() {
     );
 }
 
-/// The NIST CTC 01 pentagon — (0,0),(100,0),(100,80),(90,90),(0,90), 50
-/// thick — seeded straight into the live model, with its five vertical
-/// edges in profile order.
-async fn seed_pentagon_prism(state: &AppState) -> (Uuid, Vec<EdgeId>) {
+/// An L 50 thick with a foot 15 wide, seeded straight into the live model, with
+/// its six vertical edges in profile order. No ball of 20 goes round the foot's
+/// end, whose two edges stand 15 apart between parallel sides.
+async fn seed_foot_prism(state: &AppState) -> (Uuid, Vec<EdgeId>) {
     use geometry_engine::math::{Point3, Tolerance, Vector3};
     use geometry_engine::operations::extrude::{extrude_polygon, ExtrudeOptions};
     let corners = [
         (0.0, 0.0),
         (100.0, 0.0),
-        (100.0, 80.0),
-        (90.0, 90.0),
+        (100.0, 15.0),
+        (50.0, 15.0),
+        (50.0, 90.0),
         (0.0, 90.0),
     ];
     let mut model_guard = state.model.write().await;
@@ -809,12 +810,12 @@ async fn seed_pentagon_prism(state: &AppState) -> (Uuid, Vec<EdgeId>) {
 /// never reports an edge the kernel did not build. An explicit list with
 /// two unbuildable edges is a typed 400 naming both; the all-edges mode
 /// answers 200 with `filleted_edges` read off the kernel's report (the
-/// three built edges, not the five requested) and the two skipped edges
+/// four built edges, not the six requested) and the two skipped edges
 /// with their reasons.
 #[tokio::test]
 async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
     let state = make_test_state().await;
-    let (uuid, edges) = seed_pentagon_prism(&state).await;
+    let (uuid, edges) = seed_foot_prism(&state).await;
 
     let (status, body) = dispatch(
         &state,
@@ -837,7 +838,7 @@ async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
         .collect();
     assert_eq!(
         named,
-        vec![edges[2] as u64, edges[3] as u64],
+        vec![edges[1] as u64, edges[2] as u64],
         "failure = {failure}"
     );
     assert_eq!(
@@ -868,7 +869,12 @@ async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
         .collect();
     assert_eq!(
         built,
-        vec![edges[0] as u64, edges[1] as u64, edges[4] as u64],
+        vec![
+            edges[0] as u64,
+            edges[3] as u64,
+            edges[4] as u64,
+            edges[5] as u64
+        ],
         "the echo is what was built, not the request; body = {body}"
     );
     let skipped: Vec<u64> = body["skipped_edges"]
@@ -879,7 +885,7 @@ async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
         .collect();
     assert_eq!(
         skipped,
-        vec![edges[2] as u64, edges[3] as u64],
+        vec![edges[1] as u64, edges[2] as u64],
         "body = {body}"
     );
 }

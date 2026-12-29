@@ -199,10 +199,16 @@ fn per_edge_profile_mixed_kinds_dispatch_through_fillet_edges() {
          a cylindrical analytic carrier; got kinds {:?}",
         kinds
     );
+    let conical = kinds.iter().filter(|&&k| k == SurfaceType::Cone).count();
     assert_eq!(
-        nurbs, 2,
-        "Linear + Variable profiles must dispatch to general \
-         NURBS carriers; got kinds {:?}",
+        conical, 1,
+        "a radius changing evenly between two planes is a cone, exactly; \
+         got kinds {:?}",
+        kinds
+    );
+    assert_eq!(
+        nurbs, 1,
+        "a radius with a bend in it needs a general carrier; got kinds {:?}",
         kinds
     );
 

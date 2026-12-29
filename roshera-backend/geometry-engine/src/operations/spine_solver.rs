@@ -49,8 +49,8 @@ use crate::primitives::face::FaceId;
 use crate::primitives::surface::{Cylinder, Plane, RuledSurface, Sphere, Surface, SurfaceType};
 use crate::primitives::topology_builder::BRepModel;
 
-/// No spine is solved between faces this near, in radians, to flush or to folded
-/// back on each other.
+/// No spine is solved between faces, one of them curved, this near, in radians, to
+/// flush or to folded back on each other.
 pub(super) const NEAR_FLUSH: f64 = 0.1;
 
 /// Which solver produced this spine. Tests pin the kind so a
@@ -857,13 +857,13 @@ fn solve_plane_plane(
     .map_err(|e| OperationError::NumericalError(format!("Dihedral compute failed: {:?}", e)))?;
 
     let abs_angle = dihedral.abs();
-    if abs_angle < NEAR_FLUSH || (std::f64::consts::PI - abs_angle) < NEAR_FLUSH {
-        // Match the legacy near-tangent guard so analytic dispatch
-        // doesn't accept inputs the bisector path would reject.
-        // F3-γ's marching solver may relax this; F3-α stays
-        // conservative.
+    // Two planes have an exact ball at every angle; only where they are one
+    // plane, or folded onto each other, is there no edge to round.
+    let least = options.tolerance.angle();
+    if abs_angle < least || (std::f64::consts::PI - abs_angle) < least {
         return Err(OperationError::InvalidGeometry(
-            "Near-tangent surfaces require special handling".to_string(),
+            "the two faces are one plane, to the tolerance: there is no corner to round"
+                .to_string(),
         ));
     }
 

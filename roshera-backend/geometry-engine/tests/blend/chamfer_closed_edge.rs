@@ -37,7 +37,7 @@ use geometry_engine::operations::chamfer::{
     chamfer_edges, ChamferOptions, ChamferType, PropagationMode,
 };
 use geometry_engine::operations::OperationError;
-use geometry_engine::primitives::curve::{Arc, Line};
+use geometry_engine::primitives::curve::{Arc, Circle, Line};
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::surface::SurfaceType;
@@ -352,7 +352,7 @@ fn chamfer_closed_edge_cone_blend() {
             .curves
             .get(edge.curve_id)
             .expect("blend-loop curve exists");
-        if curve.as_any().downcast_ref::<Arc>().is_some() {
+        if curve.as_any().is::<Arc>() || curve.as_any().is::<Circle>() {
             arc_refs += 1;
         } else if curve.as_any().downcast_ref::<Line>().is_some() {
             line_refs += 1;

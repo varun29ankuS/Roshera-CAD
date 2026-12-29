@@ -58,6 +58,7 @@
 //! [`TopologyViolation`]: BlendFailure::TopologyViolation
 
 use super::blend_graph::BlendVertexKind;
+use super::slanted_end::rounded_down;
 use super::OperationError;
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
@@ -576,16 +577,20 @@ pub struct SkippedBlendEdge {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlendEdgeSkipReason {
-    /// The radius is larger than the shortest edge meeting this one at
-    /// an endpoint, so the blend's tangent line would run off that
-    /// neighbour.
+    /// The ball touches a face further from the edge than an edge beside
+    /// this one is long, alone or together with the round that comes the
+    /// other way along it.
     RadiusExceedsNeighbour {
         /// The radius asked for on this edge.
         radius: f64,
-        /// The shortest neighbouring edge, when one was measured.
+        /// The edge that is too short, when one was measured.
         neighbour_edge: Option<EdgeId>,
         /// Its length.
         neighbour_length: Option<f64>,
+        /// The radius it is just long enough for, those of the call
+        /// changed alike.
+        #[serde(default)]
+        largest_radius: Option<f64>,
     },
     /// The per-edge pre-flight refused the edge for a reason other than
     /// neighbour room; `detail` is that refusal verbatim.
@@ -609,19 +614,6 @@ pub enum BlendEdgeSkipReason {
     /// A chord length that does not convert to a radius on this edge
     /// (tangent-flat or unmeasurable dihedral).
     ChordUnmeasurable,
-    /// A plane–cylinder rim whose radius reaches the wall's available
-    /// height; the lateral surface would collapse.
-    RimHeightExceeded {
-        /// The radius asked for.
-        radius: f64,
-        /// The wall height available.
-        available_height: f64,
-    },
-    /// A bore rim whose rounded opening would run off the cap face.
-    BoreRimOverrun {
-        /// The radius asked for.
-        radius: f64,
-    },
     /// The surgery produced no blend face for the edge.
     NotBuilt,
 }
@@ -633,10 +625,21 @@ impl std::fmt::Display for BlendEdgeSkipReason {
                 radius,
                 neighbour_edge: Some(n),
                 neighbour_length: Some(len),
-            } => write!(
-                f,
-                "radius {radius} is larger than the {len:.3} mm neighbouring edge {n}"
-            ),
+                largest_radius,
+            } => {
+                write!(
+                    f,
+                    "radius {radius} takes more of neighbouring edge {n} than its {len:.4} mm"
+                )?;
+                match largest_radius {
+                    Some(r) => write!(
+                        f,
+                        ": the largest that fits is just under {}",
+                        rounded_down(*r)
+                    ),
+                    None => Ok(()),
+                }
+            }
             BlendEdgeSkipReason::RadiusExceedsNeighbour { radius, .. } => {
                 write!(f, "radius {radius} overruns a neighbouring edge")
             }
@@ -652,17 +655,6 @@ impl std::fmt::Display for BlendEdgeSkipReason {
             BlendEdgeSkipReason::ChordUnmeasurable => write!(
                 f,
                 "the chord does not convert to a radius on this edge (tangent-flat dihedral)"
-            ),
-            BlendEdgeSkipReason::RimHeightExceeded {
-                radius,
-                available_height,
-            } => write!(
-                f,
-                "radius {radius} reaches the {available_height:.3} mm wall height of this rim"
-            ),
-            BlendEdgeSkipReason::BoreRimOverrun { radius } => write!(
-                f,
-                "radius {radius} would run the rounded bore opening off its cap face"
             ),
             BlendEdgeSkipReason::NotBuilt => write!(f, "no blend face was built for it"),
         }
@@ -686,8 +678,13 @@ impl std::fmt::Display for BlendFailure {
                 r_max,
             } => write!(
                 f,
-                "blend radius {} at edge {} station {:.3} exceeds local curvature limit r_max={}",
-                r_requested, edge, station, r_max
+                "blend radius {} at edge {} station {:.3} exceeds local curvature limit r_max={}: \
+                 the largest that fits is just under {}",
+                r_requested,
+                edge,
+                station,
+                r_max,
+                rounded_down(*r_max)
             ),
             BlendFailure::SetbackTooLong {
                 vertex,

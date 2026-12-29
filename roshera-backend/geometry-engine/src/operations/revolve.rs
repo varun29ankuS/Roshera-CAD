@@ -1705,7 +1705,9 @@ fn classify_curved_band(
             if r_c < -1e-6 * rho {
                 return None;
             }
-            Some(r_c.atan2(d.dot(&axis)))
+            // On the axis but for rounding is on it: a hair past it at the lower
+            // pole would read as a whole turn the other way.
+            Some(r_c.max(0.0).atan2(d.dot(&axis)))
         };
         let (Some(v0), Some(v1), Some(vm)) = (polar(p0), polar(p1), polar(pm)) else {
             return CurvedBandSurface::Revolution;

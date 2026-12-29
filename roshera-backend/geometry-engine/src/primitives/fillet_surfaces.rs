@@ -8,10 +8,10 @@
 //! dimensions. Matches the pattern used in nurbs.rs.
 #![allow(clippy::indexing_slicing)]
 
-use crate::math::bspline::KnotVector;
 use crate::math::nurbs::NurbsSurface;
+use crate::math::spline_fit::interpolate;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
-use crate::primitives::curve::{Curve, Line};
+use crate::primitives::curve::{Curve, Line, NurbsCurve};
 use crate::primitives::surface::{
     spline_breakpoints, spline_partials, Cylinder, Surface, SurfaceIntersectionResult,
     SurfacePoint, SurfaceType,
@@ -37,11 +37,8 @@ fn newton_closest_point(
     tolerance: Tolerance,
 ) -> MathResult<(f64, f64)> {
     // Respect the surface's actual parameter bounds. Hard-coding [0,1]² is
-    // wrong for any surface whose NURBS knot vector is not normalized — e.g.
-    // VariableRadiusFillet ([0,17] × [0,3] from `KnotVector::uniform(3, 20)`
-    // and `(2, 5)` respectively). With [0,1] clamps the Newton search is
-    // confined to a 1/51 corner of the actual surface and never reaches
-    // points on the rest of it.
+    // wrong for any surface whose NURBS knot vector is not normalized, such as a
+    // VariableRadiusFillet over part of its edge.
     let ((u_min, u_max), (v_min, v_max)) = surface.parameter_bounds();
     let u_span = (u_max - u_min).max(1e-12);
     let v_span = (v_max - v_min).max(1e-12);
@@ -1319,216 +1316,113 @@ impl Clone for VariableRadiusFillet {
     }
 }
 
+/// Where a ball rolled between two faces stands at one station of its way: at
+/// `at` of it, its centre, and the points of the two faces it touches.
+#[derive(Debug, Clone, Copy)]
+pub struct BallSection {
+    pub at: f64,
+    pub centre: Point3,
+    pub feet: [Point3; 2],
+}
+
 impl VariableRadiusFillet {
-    pub fn new(
-        spine: Box<dyn Curve>,
-        radius_start: f64,
-        radius_end: f64,
-        contact1: Box<dyn Curve>,
-        contact2: Box<dyn Curve>,
-    ) -> MathResult<Self> {
-        // Build a NURBS surface whose u-direction follows the spine and
-        // whose v-direction sweeps an arc between the two contact curves
-        // at every spine sample. The arc lies in the plane perpendicular
-        // to the spine tangent at u, anchored on the line spine→contact1
-        // and rotated to the line spine→contact2. The radius interpolates
-        // linearly between radius_start and radius_end across the spine.
-
-        let num_u = 20;
-        let num_v = 5;
-        let mut control_points = vec![vec![Point3::ZERO; num_v]; num_u];
-        let weights = vec![vec![1.0; num_v]; num_u];
-
-        for i in 0..num_u {
-            let u = i as f64 / (num_u - 1) as f64;
-            let spine_point = spine.evaluate(u)?.position;
-            let spine_tangent = spine.tangent_at(u)?;
-            let radius = radius_start + u * (radius_end - radius_start);
-
-            // Reproject contact directions into the plane perpendicular
-            // to the spine tangent so the arc sits in a true cross-section.
-            let z_axis = spine_tangent.normalize().unwrap_or(Vector3::Z);
-            let c1_point = contact1.evaluate(u)?.position;
-            let c2_point = contact2.evaluate(u)?.position;
-            let raw_x = c1_point - spine_point;
-            let x_in_plane = raw_x - z_axis * raw_x.dot(&z_axis);
-            let x_axis = x_in_plane.normalize().unwrap_or_else(|_| {
-                // Spine and contact1 collinear — fall back to any direction
-                // perpendicular to z_axis.
-                if z_axis.cross(&Vector3::X).magnitude_squared() > 1e-6 {
-                    z_axis.cross(&Vector3::X).normalize().unwrap_or(Vector3::X)
-                } else {
-                    z_axis.cross(&Vector3::Y).normalize().unwrap_or(Vector3::Y)
+    /// The surface through the balls' own arcs, each from its first foot to its
+    /// second in the plane of the two and the centre: exact at every station,
+    /// cubic between them. Each stretch is smooth in itself; where one ends and
+    /// the next, which starts with the same ball, begins there may be a crease.
+    pub fn through_balls(stretches: &[Vec<BallSection>]) -> MathResult<Self> {
+        const DEGREE: usize = 3;
+        let mut knots: Vec<f64> = Vec::new();
+        // The centres, the first feet, the middle poles times their weight, the
+        // second feet, and that weight.
+        let mut poles: [Vec<Point3>; 5] = Default::default();
+        let mut radius_samples = Vec::new();
+        for balls in stretches {
+            let mut rows: [Vec<Point3>; 5] = Default::default();
+            for ball in balls {
+                let [a, b] = ball.feet.map(|p| p - ball.centre);
+                let radius = a.magnitude();
+                let cos = a.dot(&b) / (radius * b.magnitude());
+                // The two tangents at the feet meet where the middle pole is.
+                if !cos.is_finite() || 1.0 + cos <= f64::EPSILON {
+                    return Err(MathError::InvalidParameter(format!(
+                        "the ball at {} touches both faces along one line",
+                        ball.at
+                    )));
                 }
-            });
-            let y_axis = z_axis.cross(&x_axis);
-
-            // Sweep angle is the in-plane angle between the contact
-            // directions; clamp to (0, π) for numerical safety.
-            let raw_y = c2_point - spine_point;
-            let y_in_plane = raw_y - z_axis * raw_y.dot(&z_axis);
-            let cos_sweep =
-                (x_axis.dot(&y_in_plane) / y_in_plane.magnitude().max(1e-12)).clamp(-1.0, 1.0);
-            let sweep = cos_sweep.acos().clamp(1e-6, std::f64::consts::PI);
-
-            for j in 0..num_v {
-                let v = j as f64 / (num_v - 1) as f64;
-                let angle = v * sweep;
-                let radial = x_axis * angle.cos() + y_axis * angle.sin();
-                control_points[i][j] = spine_point + radial * radius;
+                let weight = (0.5 * (1.0 + cos)).sqrt();
+                let middle = ball.centre + (a + b) * (1.0 / (1.0 + cos));
+                let row = [
+                    ball.centre,
+                    ball.feet[0],
+                    middle * weight,
+                    ball.feet[1],
+                    Point3::new(weight, 0.0, 0.0),
+                ];
+                for (rows, p) in rows.iter_mut().zip(row) {
+                    rows.push(p);
+                }
+                radius_samples.push(radius);
+            }
+            let at: Vec<f64> = balls.iter().map(|b| b.at).collect();
+            let joined = !knots.is_empty();
+            for (k, (rows, poles)) in rows.iter().zip(poles.iter_mut()).enumerate() {
+                let (more, over) = interpolate(rows, &at, DEGREE)?;
+                poles.extend(more.into_iter().skip(usize::from(joined)));
+                if k == 0 {
+                    if joined {
+                        knots.pop();
+                    }
+                    knots.extend(over.into_iter().skip(if joined { DEGREE + 1 } else { 0 }));
+                }
             }
         }
-
-        // Create knot vectors
-        let knot_u = KnotVector::uniform(3, num_u);
-        let knot_v = KnotVector::uniform(2, num_v);
-
-        let nurbs = NurbsSurface::new(
-            control_points,
-            weights,
-            knot_u.values().to_vec(),
-            knot_v.values().to_vec(),
-            3, // degree_u
-            2, // degree_v
-        )
-        .map_err(|e| MathError::InvalidParameter(e.to_string()))?;
-
-        let radius_samples = (0..num_u)
-            .map(|i| {
-                let u = i as f64 / (num_u - 1) as f64;
-                radius_start + u * (radius_end - radius_start)
-            })
-            .collect();
-
+        let [centres, first, middle, second, weight] = poles;
+        let mut net = Vec::with_capacity(first.len());
+        let mut weights = Vec::with_capacity(first.len());
+        for (((a, m), b), w) in first.iter().zip(&middle).zip(&second).zip(&weight) {
+            net.push(vec![*a, *m * (1.0 / w.x), *b]);
+            weights.push(vec![1.0, w.x, 1.0]);
+        }
+        let across = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurbs = NurbsSurface::new(net, weights, knots.clone(), across, DEGREE, 2)
+            .map_err(|e| MathError::InvalidParameter(e.to_string()))?;
+        let curve = |poles: Vec<Point3>| -> MathResult<Box<dyn Curve>> {
+            let ones = vec![1.0; poles.len()];
+            Ok(Box::new(NurbsCurve::new(
+                DEGREE,
+                poles,
+                ones,
+                knots.clone(),
+            )?))
+        };
         Ok(Self {
             nurbs,
-            spine,
+            spine: curve(centres)?,
             radius_samples,
-            contact1,
-            contact2,
+            contact1: curve(first)?,
+            contact2: curve(second)?,
         })
     }
 
-    /// Construct a variable-radius fillet from an explicit per-sample
-    /// radius profile. Unlike `new`, which linearly interpolates between
-    /// `radius_start` and `radius_end`, this constructor honors every
-    /// sample independently — supporting arbitrary radius variation
-    /// (linear, quadratic, user-defined function, polyline, etc.).
-    ///
-    /// `radii.len()` must equal the internal u-sampling density (20).
-    /// The caller is responsible for sampling their radius profile to
-    /// that density; helpers in `operations::fillet` resample edges to
-    /// match.
-    pub fn with_radius_profile(
-        spine: Box<dyn Curve>,
-        radii: Vec<f64>,
-        contact1: Box<dyn Curve>,
-        contact2: Box<dyn Curve>,
-    ) -> MathResult<Self> {
-        const NUM_U: usize = 20;
-        const NUM_V: usize = 5;
-
-        if radii.len() != NUM_U {
-            return Err(MathError::InvalidParameter(format!(
-                "VariableRadiusFillet::with_radius_profile expected {} radius samples, got {}",
-                NUM_U,
-                radii.len()
-            )));
-        }
-        for (i, &r) in radii.iter().enumerate() {
-            if !r.is_finite() || r <= 0.0 {
-                return Err(MathError::InvalidParameter(format!(
-                    "VariableRadiusFillet::with_radius_profile: radius[{}]={} is not positive-finite",
-                    i, r
-                )));
+    /// Its boundaries across the way: at the start from the second face to the
+    /// first, at the end from the first to the second.
+    pub fn end_sections(&self) -> MathResult<[NurbsCurve; 2]> {
+        let n = self.nurbs.control_points.len();
+        let section = |row: usize, back: bool| {
+            let (net, weights) = (&self.nurbs.control_points, &self.nurbs.weights);
+            let (Some(points), Some(weights)) = (net.get(row), weights.get(row)) else {
+                return Err(MathError::InvalidParameter("a fillet without rows".into()));
+            };
+            let (mut points, mut weights) = (points.clone(), weights.clone());
+            if back {
+                points.reverse();
+                weights.reverse();
             }
-        }
-
-        let mut control_points = vec![vec![Point3::ZERO; NUM_V]; NUM_U];
-        let weights = vec![vec![1.0; NUM_V]; NUM_U];
-
-        for i in 0..NUM_U {
-            let u = i as f64 / (NUM_U - 1) as f64;
-            let spine_point = spine.evaluate(u)?.position;
-            // Honor the caller-supplied radius for this sample exactly.
-            let radius = radii[i];
-
-            let c1_point = contact1.evaluate(u)?.position;
-            let c2_point = contact2.evaluate(u)?.position;
-
-            // Define the rolling-ball cross-section frame directly from the
-            // contact-spine vectors. These two vectors span the cross-section
-            // plane by construction (the rolling sphere touches face1 at c1,
-            // face2 at c2, with centre at spine; all three are coplanar in
-            // the plane spanned by the two face inward-normals).
-            //
-            // Using `spine_tangent` as the cross-section normal would be
-            // wrong for variable-radius fillets: when dr/du ≠ 0 the spine
-            // moves both along the edge and toward the surfaces, so
-            // spine_tangent acquires a component out of the contact plane.
-            // Projecting raw_x/raw_y perpendicular to spine_tangent would
-            // then shorten them, and the surface's u-iso boundary would
-            // miss c1/c2 by an O(dr/du) offset — exactly the bug the
-            // Task #84 cap-validation tests pin.
-            let raw_x = c1_point - spine_point;
-            let raw_y = c2_point - spine_point;
-            let raw_x_mag = raw_x.magnitude();
-            let raw_y_mag = raw_y.magnitude();
-            if raw_x_mag < 1e-12 || raw_y_mag < 1e-12 {
-                return Err(MathError::InvalidParameter(format!(
-                    "VariableRadiusFillet::with_radius_profile: degenerate \
-                     contact-spine vector at sample {} (|c1-spine|={}, \
-                     |c2-spine|={})",
-                    i, raw_x_mag, raw_y_mag
-                )));
-            }
-            let x_axis = raw_x / raw_x_mag;
-            let y_target = raw_y / raw_y_mag;
-            let cos_sweep = x_axis.dot(&y_target).clamp(-1.0, 1.0);
-            let sweep = cos_sweep.acos().max(1e-6);
-            let sin_sweep = sweep.sin();
-            if sin_sweep.abs() < 1e-12 {
-                return Err(MathError::InvalidParameter(format!(
-                    "VariableRadiusFillet::with_radius_profile: degenerate \
-                     sweep (cos={}, sin={}) at sample {} — c1, c2, and spine \
-                     are collinear",
-                    cos_sweep, sin_sweep, i
-                )));
-            }
-            // y_axis: unit vector perpendicular to x_axis within the
-            // (x_axis, y_target) plane, oriented toward y_target.
-            // Derivation: y_target = cos_sweep * x_axis + sin_sweep * y_axis,
-            // so y_axis = (y_target - cos_sweep * x_axis) / sin_sweep.
-            let y_axis = (y_target - x_axis * cos_sweep) / sin_sweep;
-
-            for j in 0..NUM_V {
-                let v = j as f64 / (NUM_V - 1) as f64;
-                let angle = v * sweep;
-                let radial = x_axis * angle.cos() + y_axis * angle.sin();
-                control_points[i][j] = spine_point + radial * radius;
-            }
-        }
-
-        let knot_u = KnotVector::uniform(3, NUM_U);
-        let knot_v = KnotVector::uniform(2, NUM_V);
-
-        let nurbs = NurbsSurface::new(
-            control_points,
-            weights,
-            knot_u.values().to_vec(),
-            knot_v.values().to_vec(),
-            3,
-            2,
-        )
-        .map_err(|e| MathError::InvalidParameter(e.to_string()))?;
-
-        Ok(Self {
-            nurbs,
-            spine,
-            radius_samples: radii,
-            contact1,
-            contact2,
-        })
+            let across = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            NurbsCurve::new(2, points, weights, across)
+        };
+        Ok([section(0, true)?, section(n.saturating_sub(1), false)?])
     }
 }
 
@@ -2084,30 +1978,32 @@ mod variable_radius_joins {
     /// joins, and one fillet on a cube took over a minute to measure.
     #[test]
     fn a_variable_fillet_says_where_its_pieces_join() {
-        let line = |y: f64, z: f64, y1: f64, z1: f64| -> Box<dyn Curve> {
-            Box::new(Line::new(Point3::new(0.0, y, z), Point3::new(10.0, y1, z1)))
+        // From 1 mm to 1.5 mm along a square edge, evenly, then not.
+        let ball = |t: f64, r: f64| BallSection {
+            at: t,
+            centre: Point3::new(10.0 * t, r, r),
+            feet: [Point3::new(10.0 * t, 0.0, r), Point3::new(10.0 * t, r, 0.0)],
         };
-        let fillet = VariableRadiusFillet::new(
-            line(1.0, 1.0, 2.0, 2.0),
-            1.0,
-            2.0,
-            line(0.0, 1.0, 0.0, 2.0),
-            line(1.0, 0.0, 2.0, 0.0),
-        )
-        .expect("a fillet from 1 mm to 2 mm");
+        let stretch = |from: f64, r: &dyn Fn(f64) -> f64| -> Vec<BallSection> {
+            let at = (0..5).map(|i| from + 0.125 * i as f64);
+            at.map(|t| ball(t, r(t))).collect()
+        };
+        let fillet = VariableRadiusFillet::through_balls(&[
+            stretch(0.0, &|t| 1.0 + t),
+            stretch(0.5, &|t| 1.0 + t * (1.5 - t)),
+        ])
+        .expect("a fillet from 1 mm to 1.5 mm");
 
-        // 20 rows of degree 3 and 5 of degree 2: 17 pieces by 3, one apart.
+        // Five stations of a cubic make two pieces; the bend is a join too.
         let (u, v) = fillet.breakpoints();
-        assert_eq!(fillet.parameter_bounds(), ((0.0, 17.0), (0.0, 3.0)));
-        let whole = |n: usize| (1..n).map(|i| i as f64).collect::<Vec<f64>>();
-        for (got, want) in [(u, whole(17)), (v, whole(3))] {
-            assert_eq!(got.len(), want.len(), "{got:?}");
-            for (g, w) in got.iter().zip(&want) {
-                assert!((g - w).abs() < 1e-12, "{got:?}");
-            }
+        assert_eq!(fillet.parameter_bounds(), ((0.0, 1.0), (0.0, 1.0)));
+        assert!(v.is_empty(), "{v:?}");
+        assert_eq!(u.len(), 3, "{u:?}");
+        for (g, w) in u.iter().zip([0.25, 0.5, 0.75]) {
+            assert!((g - w).abs() < 1e-12, "{u:?}");
         }
 
-        for (u, v) in [(0.0, 0.0), (5.3, 1.2), (13.1, 2.7), (17.0, 3.0)] {
+        for (u, v) in [(0.0, 0.0), (0.31, 0.4), (0.77, 0.9), (1.0, 1.0)] {
             let whole = fillet.evaluate_full(u, v).expect("on the surface");
             let (p, du, dv) = fillet.partials_at(u, v).expect("on the surface");
             assert!(p.distance(&whole.position) < 1e-12);

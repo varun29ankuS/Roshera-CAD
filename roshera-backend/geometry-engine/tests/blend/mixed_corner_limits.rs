@@ -6,6 +6,7 @@
 //! corners on its edges, holes near it, edges that drop out, corners that are
 //! nearly square, and blends made after it.
 
+use super::coaxial_rims::least_named;
 use super::mixed_corner::*;
 use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::blend_graph::{BlendRadius, EdgeFilletProfile};
@@ -107,33 +108,30 @@ fn a_corner_beside_an_ordinary_one_is_skipped_not_fatal() {
     }
 }
 
-/// The same edges asked for by name: refused naming the corner at the foot,
-/// before anything is touched. One more millimetre of step and all are made.
+/// The same edges asked for by name: refused naming the size the step's wall
+/// has room for, before anything is touched. With a step higher than two radii
+/// all are made.
 #[test]
 fn a_corner_beside_an_ordinary_one_is_refused_by_name() {
     let mut m = BRepModel::new();
     let s = step(&mut m, 3.0, false);
     let (e, before) = (every_edge(&m, s), sizes(&m));
-    let feet: Vec<u32> = m
-        .vertices
-        .iter()
-        .filter(|(_, v)| v.position[0].abs() < 1e-9 && (v.position[2] - 10.0).abs() < 1e-9)
-        .map(|(id, _)| id)
-        .collect();
     let err = fillet(&mut m, s, e, FilletType::Constant(2.0), HOLLOW).unwrap_err();
-    let (v, why) = refused(err);
-    assert!(feet.contains(&v), "{v} is not one of {feet:?}");
-    assert!(why.contains("too short"), "{why}");
+    // Two rounds in a wall 3 high: half of it each.
+    assert!((least_named(&err.to_string()) - 1.5).abs() < 1e-9, "{err}");
     assert_eq!(sizes(&m), before);
 
-    let mut m = BRepModel::new();
-    let s = step(&mut m, 4.5, false);
-    let e = every_edge(&m, s);
-    let n = e.len();
-    let r = fillet(&mut m, s, e, FilletType::Constant(2.0), HOLLOW).unwrap();
-    assert_eq!(r.built_edges.len(), n);
-    let c = m.certify_solid(s);
-    assert!(c.is_sound(), "{c:?}");
+    // Just under the size named, and with room to spare.
+    for (high, r) in [(3.0, 1.499), (4.5, 2.0)] {
+        let mut m = BRepModel::new();
+        let s = step(&mut m, high, false);
+        let e = every_edge(&m, s);
+        let n = e.len();
+        let made = fillet(&mut m, s, e, FilletType::Constant(r), HOLLOW).unwrap();
+        assert_eq!(made.built_edges.len(), n);
+        let c = m.certify_solid(s);
+        assert!(c.is_sound(), "{high} high, {r}: {c:?}");
+    }
 }
 
 /// Four edges, the second of them the only concave one.

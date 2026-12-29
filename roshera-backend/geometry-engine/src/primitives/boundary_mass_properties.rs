@@ -477,6 +477,17 @@ impl Param {
         !matches!(self, Param::Plane { .. })
     }
 
+    /// A point and the direction of the axis `u` turns about, if it turns.
+    fn axis(&self) -> Option<(Point3, Vector3)> {
+        match *self {
+            Param::Plane { .. } => None,
+            Param::Cylinder { o, a, .. } => Some((o, a)),
+            Param::Cone { apex, a, .. } => Some((apex, a)),
+            Param::Sphere { c, z, .. } => Some((c, z)),
+            Param::Torus { c, a, .. } => Some((c, a)),
+        }
+    }
+
     /// Longest inner (`v`) panel for which one 15-point Kronrod rule is at
     /// round-off: unbounded where the integrand is a polynomial in `v`.
     fn inner_panel(&self) -> f64 {
@@ -1768,10 +1779,11 @@ impl<'a> FacePrep<'a> {
         };
 
         // ── Main pass: adaptive Gauss–Kronrod along every edge, per loop.
-        let tol = component_tolerances(&param, size, rel);
+        let tolerances = component_tolerances(&param, size, rel);
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
         for (idx, seg) in self.segments.iter().enumerate() {
+            let tol = with_turn_rounding(tolerances, &param, &seg.samples);
             let mut off = 0.0_f64;
             let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
                 edge_integrand(
@@ -2312,7 +2324,7 @@ impl<'a> FacePrep<'a> {
 
         // ── Main pass: every trim edge, `v` on its loop's branch, from the
         // loop's own lowest `v`, or the pinch it turns at.
-        let tol = component_tolerances(param, size, rel);
+        let tolerances = component_tolerances(param, size, rel);
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
         for (idx, seg) in self.segments.iter().enumerate() {
@@ -2320,6 +2332,7 @@ impl<'a> FacePrep<'a> {
                 continue;
             };
             let v_ref = loop_v_min[seg.loop_index];
+            let tol = with_turn_rounding(tolerances, param, &seg.samples);
             let mut off = 0.0_f64;
             let mut eval = |s: f64, out: &mut Vals| -> Result<(), BoundaryRefusal> {
                 edge_integrand(
@@ -2454,6 +2467,29 @@ fn component_tolerances(param: &Param, size: f64, rel: f64) -> Vals {
     tol[C_DU] = rel * u_scale;
     tol[C_DV] = rel * v_scale;
     tol[C_LEN] = rel * size;
+    tol
+}
+
+/// The most the rule for an edge's turn `∫u'` is ever let off, relative: well
+/// under the 1e-8 that turn is held to against the edge's own ends.
+const TURN_REL_MAX: f64 = 1e-9;
+
+/// `tol` for an edge through `points`: its turn about the surface's axis is read
+/// from points good to their coordinates' last digits, which at a small distance
+/// from the axis is a coarser angle than `tol` asks (a round of a quarter micron
+/// ten millimetres out is read to 1e-11). The rule could halve for ever. The
+/// moments keep their own tolerances.
+fn with_turn_rounding(mut tol: Vals, param: &Param, points: &[Point3]) -> Vals {
+    let Some((on, axis)) = param.axis() else {
+        return tol;
+    };
+    let (mut far, mut near) = (0.0_f64, f64::INFINITY);
+    for p in points {
+        far = far.max(p.magnitude());
+        near = near.min((*p - on).cross(&axis).magnitude());
+    }
+    let rounding = (ROUNDING_ULPS * f64::EPSILON * far / near).min(TURN_REL_MAX);
+    tol[C_DU] = tol[C_DU].max(rounding * TAU);
     tol
 }
 

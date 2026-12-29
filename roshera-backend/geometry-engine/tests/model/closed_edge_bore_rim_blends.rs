@@ -353,8 +353,9 @@ fn bore_rim_fillet_radius_too_large_rejected_cleanly() {
         fillet_edges(&mut m, s, vec![rim], opts).expect_err("over-large bore fillet rejected");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("bore") || msg.contains("outer edge"),
-        "expected a bore-width rejection, got: {msg}"
+        msg.contains("the largest that fits is just under 3.999")
+            || msg.contains("the largest that fits is just under 4"),
+        "expected a refusal naming the room there is, 4: {msg}"
     );
 }
 

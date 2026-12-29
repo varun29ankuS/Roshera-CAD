@@ -15,9 +15,11 @@ pub mod blend;
 pub mod boolean;
 pub mod boolean_general;
 pub mod chamfer;
+mod coaxial_rim;
 pub mod deep_clone;
 pub mod delete;
 pub mod draft;
+mod edge_room;
 pub mod extrude;
 pub mod fillet;
 mod fillet_clearance;
@@ -29,6 +31,7 @@ pub mod merge_coplanar;
 pub mod mixed_corner;
 pub mod modify;
 pub mod mould;
+mod narrow_face;
 pub mod nurbs_loft;
 pub mod offset;
 pub mod pattern;
@@ -38,6 +41,7 @@ pub mod revolve;
 mod slanted_end;
 pub mod sweep;
 pub mod transform;
+mod varying_round;
 mod wedge;
 
 // Utility modules

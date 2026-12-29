@@ -86,12 +86,8 @@ pub enum OpSpec<'a> {
         /// standard pre-flight (no carve-out). See
         /// [`crate::operations::fillet::FilletOptions::partial_corner_vertices`].
         partial_corner_vertices: &'a [VertexId],
-        /// D-1 — the request's largest blend displacement (max fillet
-        /// radius across the selection). Drives the same-kind
-        /// blend-scar proximity gate
-        /// ([`validate_same_kind_scar_adjacency`]): an endpoint within
-        /// this distance of an existing same-kind scar boundary marks
-        /// the unsupported sequential-adjacent surgery.
+        /// D-1 — how near an existing same-kind blend scar an endpoint may
+        /// come ([`validate_same_kind_scar_adjacency`]).
         setback: f64,
         /// ALL-edges "round what it can" mode
         /// ([`crate::operations::fillet::FilletOptions::graceful_corner_skip`]).

@@ -184,6 +184,8 @@ pub(crate) struct Corners {
     pub(crate) plans: Vec<CornerPlan>,
     pub(crate) pairs: Vec<pair::PairPlan>,
     pub(crate) unmade: BTreeMap<VertexId, Unmade>,
+    /// Those of the unmade that smaller blends would leave room for.
+    crowded: HashSet<VertexId>,
 }
 
 impl Corners {
@@ -317,6 +319,7 @@ impl Corners {
             .collect();
         self.pairs
             .retain(|p| !crowded.iter().any(|(v, _)| *v == p.vertex()));
+        self.crowded.extend(crowded.iter().map(|(v, _)| *v));
         self.unmade.extend(crowded);
     }
 
@@ -342,10 +345,17 @@ impl Corners {
                         "the corners at the ends of edge {e} need all of it: it is too short for \
                          these radii"
                     );
+                    self.crowded.insert(p.vertex);
                     self.unmade.insert(p.vertex, Unmade::new(why));
                 }
             }
         }
+    }
+
+    /// Whether what [`Self::refusal`] names is only a matter of size.
+    pub(crate) fn wants_room(&self) -> bool {
+        let first = self.unmade.keys().next();
+        first.is_some_and(|v| self.crowded.contains(v))
     }
 
     /// How much of `edge` the corner planned at `vertex` takes on `face`.

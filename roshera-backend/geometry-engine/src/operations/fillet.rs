@@ -14,6 +14,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::blend_graph::{self, BlendGraph, BlendRadius, BlendVertexKind, EdgeFilletProfile};
+use super::coaxial_rim::{self, Size};
 use super::diagnostics::{
     BlendEdgeSkipReason, BlendFailure, MixedKindRejectDetail, SkippedBlendEdge, VertexBlendKindSet,
     VertexBlendUnsupportedReason,
@@ -22,9 +23,11 @@ use super::edge_blend_topology::{
     coalesce_smooth_cocurve_chains, resolve_coalesced, splice_blend_edge,
     third_face_candidate_count, BlendEdgeSurgery,
 };
+use super::edge_room::{no_room_beside, short_across, short_beside};
 use super::feasibility;
 use super::lifecycle::{self, OpSpec};
 use super::mixed_kind_corner_cap::SeamContinuity;
+use super::narrow_face::{close_strips, swallow};
 use super::orientation::{orient_face_for_outward, orient_face_for_outward_at};
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Matrix3, Point3, Tolerance, Vector3};
@@ -32,8 +35,8 @@ use crate::primitives::{
     curve::{Arc, Curve, Line, ParameterRange},
     edge::{Edge, EdgeId, EdgeOrientation},
     face::{Face, FaceId},
-    fillet_surfaces::{CylindricalFillet, ToroidalFillet, VariableRadiusFillet},
-    r#loop::{Loop, LoopId, LoopType},
+    fillet_surfaces::{BallSection, CylindricalFillet, ToroidalFillet, VariableRadiusFillet},
+    r#loop::{Loop, LoopType},
     shell::ShellId,
     solid::{BlendKind, SolidId},
     surface::{Cylinder, Sphere, Surface},
@@ -46,9 +49,9 @@ use std::collections::{HashMap, HashSet};
 use super::fillet_clearance::{hole_under, into_face};
 use super::fillet_robust::*;
 use super::mixed_corner::{Corners, MixedCornerShape};
-use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_to_end_faces};
+use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_to_end_faces, Caps};
+use super::varying_round::{self, Course};
 use super::wedge::{drop_voids, hidden_under, Wedge};
-use crate::queries::point::edge_candidates;
 
 /// Options for fillet operations
 #[derive(Debug, Clone)]
@@ -223,8 +226,7 @@ pub enum FilletType {
     /// The dispatcher in `create_fillet_chain` fans each edge out
     /// to the matching legacy creation function:
     /// - `Radius(Constant)` → `create_constant_radius_fillet`
-    /// - `Radius(Linear)` → `create_variable_radius_fillet`
-    /// - `Radius(Variable)` → `create_function_radius_fillet`
+    /// - `Radius(Linear)` and `Radius(Variable)` → `create_changing_fillet`
     /// - `Chord` → the constant-radius path, at the radius
     ///   `resolve_chord_radii` measured for that edge
     PerEdgeProfile(HashMap<EdgeId, EdgeFilletProfile>),
@@ -261,22 +263,13 @@ pub enum FilletType {
 }
 
 /// Number of intervals the edge parameter is divided into when a
-/// [`FilletType::Function`] radius schedule is sampled — the rolling-
-/// ball construction in [`create_function_radius_fillet`] and the
-/// pre-flight gates MUST agree on this density, or a gate can pass a
-/// radius the surgery then builds (or refuse one it never would).
-/// `NUM_SAMPLES + 1` stations are produced, `t = i / NUM_SAMPLES`.
+/// [`FilletType::Function`] radius schedule is looked at before anything is
+/// built: whether each value is a radius, and which is the largest. The round
+/// itself takes as many as it needs ([`varying_round`]).
 const FUNCTION_RADIUS_SAMPLES: usize = 20;
 
-/// Sample a radius function over the full edge parameter range at the
-/// density the surgery loop uses. Returns `FUNCTION_RADIUS_SAMPLES + 1`
-/// values including both endpoints.
-///
-/// Non-finite and non-positive samples are returned VERBATIM — the
-/// caller decides whether that is a refusal (`validate_fillet_
-/// parameters` rejects `r <= 0`; `create_function_radius_fillet`
-/// rejects non-finite with the offending station). Filtering them
-/// here would hide the defect the gates exist to catch.
+/// A radius function's values over the edge, both ends included, whatever they
+/// are: the caller says whether one that is no radius is a refusal.
 fn sample_radius_function(radius_fn: &dyn Fn(f64) -> f64) -> Vec<f64> {
     (0..=FUNCTION_RADIUS_SAMPLES)
         .map(|i| radius_fn(i as f64 / FUNCTION_RADIUS_SAMPLES as f64))
@@ -285,9 +278,9 @@ fn sample_radius_function(radius_fn: &dyn Fn(f64) -> f64) -> Vec<f64> {
 
 /// The largest FINITE sample of a radius function, or `0.0` when the
 /// schedule produces no finite value. Used by the gates that need a
-/// conservative upper bound (F6-α curvature, the over-height rim
+/// conservative upper bound (F6-α curvature, the closed rim
 /// pre-filter). `0.0` degrades those gates to a no-op and leaves the
-/// rejection to `create_function_radius_fillet`, which names the
+/// rejection to `radius_refusal`, which names the
 /// offending station.
 fn max_finite_function_radius(radius_fn: &dyn Fn(f64) -> f64) -> f64 {
     sample_radius_function(radius_fn)
@@ -470,6 +463,35 @@ fn fillet_edges_unguarded(
         }
         edges = working;
     }
+    // A face too narrow for the rounds of both its edges: the round goes over
+    // it. The edge that is no more keeps its place in the recorded event.
+    let mut bridged: Vec<(EdgeId, EdgeId, serde_json::Value)> = Vec::new();
+    {
+        let pids: HashMap<EdgeId, serde_json::Value> = edges
+            .iter()
+            .map(|&e| (e, edge_pid_value(model, e)))
+            .collect();
+        let kind = options.fillet_type.clone();
+        let radius = |e: EdgeId| match &kind {
+            FilletType::Constant(r) => Some(*r),
+            FilletType::PerEdgeConstant(radii) => radii.get(&e).copied(),
+            _ => None,
+        };
+        for (gone, kept) in swallow(model, solid_id, &edges, &radius, options.common.tolerance)? {
+            edges.retain(|e| *e != gone);
+            if let FilletType::PerEdgeConstant(radii) = &mut options.fillet_type {
+                radii.remove(&gone);
+            }
+            let names = caller_ids.remove(&gone).unwrap_or_default();
+            caller_ids.entry(kept).or_default().extend(names);
+            // The kept edge may stand for others, and give way in its turn.
+            for (_, over, _) in bridged.iter_mut().filter(|(_, over, _)| *over == gone) {
+                *over = kept;
+            }
+            let pid = pids.get(&gone).cloned().unwrap_or_default();
+            bridged.push((gone, kept, pid));
+        }
+    }
     // The requested edges in working ids, in request order — the set the
     // "never report an edge it did not build" contract is checked against.
     let requested: Vec<EdgeId> = edges.clone();
@@ -548,77 +570,29 @@ fn fillet_edges_unguarded(
     // `validate_no_shared_corners` blanket reject). Atomic — the
     // model is untouched if pre-flight fails.
     if options.common.validate_before {
-        // The selection's largest radius. Computed BEFORE
-        // `validate_can_apply` because the D-1 same-kind blend-scar
-        // gate uses it as its endpoint-proximity setback; F6-α below
-        // reuses it as the curvature-feasibility bound.
-        //
-        // F6-α: radius vs. curvature feasibility gate. Catches the
-        // common "rolling ball larger than the cylinder / sphere it
-        // sits against" case before the spine solver burns its
-        // marching iteration budget diverging on an infeasible
-        // request. Conservative — analytic surfaces only; cones,
-        // ruled, and NURBS surfaces are pass-through pending F6-β
-        // sampling-based curvature evaluation. Failures surface as
-        // the typed Diagnostics-α Phase-2
-        // `OperationError::BlendFailed(BlendFailure::RadiusExceedsCurvature)`
-        // so callers can recover with `r ≤ r_max * 0.95` without
-        // string-parsing.
-        let max_radius = match &options.fillet_type {
-            FilletType::Constant(r) => *r,
-            FilletType::Variable(r1, r2) => r1.max(*r2),
-            // Per-station upper bound is the largest sample radius;
-            // F6-α uses it to gate against the analytic curvature
-            // limit. Empty list is rejected later by
-            // `validate_fillet_inputs`; here we treat it as 0.0 so
-            // F6-α is a no-op and the input validator owns the
-            // rejection.
-            FilletType::VariableStations(samples) => {
-                samples.iter().map(|&(_, r)| r).fold(0.0_f64, f64::max)
-            }
-            // F5-β.5: per-edge map's largest constant radius. Empty
-            // / missing-edge cases are rejected by
-            // `validate_fillet_inputs`; treating the empty fold
-            // identity as 0.0 keeps F6-α a no-op and lets the input
-            // validator own the rejection.
-            FilletType::PerEdgeConstant(map) => map.values().copied().fold(0.0_f64, f64::max),
-            // F5-β.5.6/.7: per-edge profile's largest *sample* radius
-            // across every profile shape. `Radius(Constant/Linear/
-            // Variable)` normalises to its inner
-            // `BlendRadius::max_value` via `max_radius_bound`; a
-            // `Chord` entry reports the radius the seam measured for
-            // that edge (`max_radius_bound` cannot — it has no
-            // dihedral — which is why it returns 0.0 and is bypassed
-            // here). Empty fold identity is 0.0 so an empty map
-            // degrades F6-α to a no-op and lets
-            // `validate_fillet_inputs` own the rejection.
-            FilletType::PerEdgeProfile(map) => map
-                .iter()
-                .map(|(eid, p)| match p {
-                    EdgeFilletProfile::Radius(_) => p.max_radius_bound(),
-                    EdgeFilletProfile::Chord(_) => resolved_chord_radius(&chord_radii, *eid),
-                })
-                .fold(0.0_f64, f64::max),
-            // AUDIT 2026-09-03: both of these used to report 0.0,
-            // which switched F6-α OFF for the two request shapes most
-            // likely to need it — a chord across a shallow dihedral
-            // produces an unboundedly LARGE radius, and a radius
-            // function is unconstrained by construction. The chord is
-            // now a measured radius; the function is sampled at the
-            // surgery's own density and gated on its largest sample,
-            // exactly as a constant of that size would be.
-            FilletType::Chord(_) => edges
-                .iter()
-                .map(|&e| resolved_chord_radius(&chord_radii, e))
-                .fold(0.0_f64, f64::max),
-            FilletType::Function(f) => max_finite_function_radius(f.as_ref()),
-        };
+        // A ball too big for a face it would lie in is refused before anything
+        // about corners: no corner is made of it at any rate, and the refusal
+        // carries the radius that face allows.
+        fits_its_round_faces(model, &edges, &options, &chord_radii)?;
 
         // Corners of convex and concave edges: made as planned, or refused by
         // name. Those that can be made need no other corner check.
         let mixed = mixed_corners(model, solid_id, &edges, &options, &chord_radii);
         if explicit {
             if let Some(refusal) = mixed.refusal() {
+                // A corner speaks for its own edges only. Where all it wants is
+                // room, the size to name is the one the faces have room for too.
+                if mixed.wants_room() {
+                    let mut short = radius_refusals(model, &edges, &options, &chord_radii);
+                    let mut named: Vec<_> = edges
+                        .iter()
+                        .filter_map(|e| Some((*e, short.remove(e)?.0)))
+                        .collect();
+                    if !named.is_empty() {
+                        skipped.append(&mut named);
+                        return Err(edges_not_buildable(&requested, &caller_ids, skipped));
+                    }
+                }
                 return Err(refusal);
             }
         }
@@ -631,15 +605,13 @@ fn fillet_edges_unguarded(
                 solid_id,
                 edges: &edges,
                 partial_corner_vertices: &cleared_corners,
-                setback: max_radius,
+                // How far a round comes along the edges beside it is measured
+                // edge by edge further on; here only one that starts on an
+                // earlier round is told apart.
+                setback: 0.0,
                 graceful_corner_skip: options.graceful_corner_skip,
             },
         )?;
-
-        if max_radius > 0.0 {
-            feasibility::validate_radius_against_curvature(model, &edges, max_radius)
-                .map_err(|f| OperationError::BlendFailed(Box::new(f)))?;
-        }
     }
 
     // F2-δ transactional wrapper: any Err out of the body restores
@@ -727,8 +699,9 @@ fn fillet_edges_unguarded(
         let mut feasible: Vec<EdgeId> = Vec::with_capacity(edges.len());
         let mut first_reject: Option<OperationError> = None;
         let mut preflight_rejects: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
+        let mut refused = radius_refusals(model, &edges, &options, &chord_radii);
         for &edge_id in &edges {
-            match radius_refusal(model, edge_id, &options, &chord_radii) {
+            match refused.remove(&edge_id) {
                 Some((reason, e)) => {
                     preflight_rejects.push((edge_id, reason));
                     first_reject.get_or_insert(e);
@@ -736,14 +709,12 @@ fn fillet_edges_unguarded(
                 None => feasible.push(edge_id),
             }
         }
-        if feasible.is_empty() && explicit && edges.len() > 1 {
-            // An explicit list of several edges, none buildable: name every
-            // one with its reason, not just the first refusal.
-            return Err(edges_not_buildable(
-                &requested,
-                &caller_ids,
-                preflight_rejects,
-            ));
+        if explicit && edges.len() > 1 && !preflight_rejects.is_empty() {
+            // An explicit list of several edges, some without the room: every
+            // one of those is named with its reason, before the corners they
+            // would leave behind are looked at.
+            skipped.extend(preflight_rejects);
+            return Err(edges_not_buildable(&requested, &caller_ids, skipped));
         }
         if feasible.is_empty() {
             // Nothing in the selection is buildable: the single-edge
@@ -754,10 +725,8 @@ fn fillet_edges_unguarded(
                 )
             }));
         }
-        // Some, not all, of the list is buildable. These edges are never
-        // dropped silently: an explicit list is refused below (before any
-        // surgery) naming each of them; the round-what-it-can mode builds
-        // the rest and returns them as skipped.
+        // Some, not all, of the list is buildable: the round-what-it-can mode
+        // builds the rest and returns these as skipped.
         skipped.extend(preflight_rejects);
         edges = feasible;
 
@@ -877,6 +846,11 @@ fn fillet_edges_unguarded(
                 );
                 selected_edges.retain(|e| !unmeasurable.contains(e));
             }
+        }
+
+        if explicit {
+            // The edges propagation added had no say before.
+            fits_its_round_faces(model, &selected_edges, &options, &chord_radii)?;
         }
 
         // Persistent ids of the edges propagation added, taken before surgery
@@ -1304,6 +1278,7 @@ fn fillet_edges_unguarded(
         // validate gate runs.
         let _ = super::mixed_kind_corner_cap::sweep_dead_pending_corners(model, solid_id);
 
+        close_strips(model, solid_id, &fillet_faces)?;
         ends_on_flat_faces(model, solid_id, &fillet_faces)?;
         leaves_no_sliver(model, solid_id, &fillet_faces)?;
 
@@ -1346,6 +1321,11 @@ fn fillet_edges_unguarded(
             recorded.extend(propagated);
         }
         recorded.retain(|(e, _)| built.contains(e));
+        for (gone, kept, pid) in &bridged {
+            if built.contains(kept) {
+                recorded.push((*gone, pid.clone()));
+            }
+        }
         let (recorded_edges, recorded_pids): (Vec<EdgeId>, Vec<serde_json::Value>) =
             recorded.into_iter().unzip();
 
@@ -1488,7 +1468,11 @@ fn fillet_edges_unguarded(
         } else {
             recorded_edges
                 .iter()
-                .map(|&e| radius_record(&options.fillet_type, e, &chord_radii))
+                .map(|&e| {
+                    let made = bridged.iter().find(|(gone, ..)| *gone == e);
+                    let made = made.map_or(e, |(_, kept, _)| *kept);
+                    radius_record(&options.fillet_type, made, &chord_radii)
+                })
                 .collect()
         };
         // Given edge by edge and all the same, it is the one radius.
@@ -1613,36 +1597,6 @@ fn unsupported_corner_of_edge(
     )
 }
 
-/// The shortest edge sharing an endpoint with `edge_id`, and its length —
-/// the neighbour room `validate_fillet_parameters` bounds a radius by.
-fn shortest_neighbour_edge(
-    model: &BRepModel,
-    edge_id: EdgeId,
-    tolerance: &Tolerance,
-) -> Option<(EdgeId, f64)> {
-    let edge = model.edges.get(edge_id)?;
-    let (start_v, end_v) = (edge.start_vertex, edge.end_vertex);
-    let mut best: Option<(EdgeId, f64)> = None;
-    for (other_id, other) in model.edges.iter() {
-        if other_id == edge_id {
-            continue;
-        }
-        let shares_endpoint = other.start_vertex == start_v
-            || other.start_vertex == end_v
-            || other.end_vertex == start_v
-            || other.end_vertex == end_v;
-        if !shares_endpoint {
-            continue;
-        }
-        if let Ok(len) = other.compute_arc_length(&model.curves, *tolerance) {
-            if best.map_or(true, |(_, b)| len < b) {
-                best = Some((other_id, len));
-            }
-        }
-    }
-    best
-}
-
 /// The chord length this fillet type asks for on `edge_id`, or `None`
 /// when the edge's profile is a radius schedule rather than a chord.
 fn edge_chord_length(fillet_type: &FilletType, edge_id: EdgeId) -> Option<f64> {
@@ -1691,7 +1645,7 @@ fn carries_chord(fillet_type: &FilletType) -> bool {
 /// — the same formula the old `create_chord_fillet` applied at surgery
 /// time, hoisted here so it runs *before* `blend_graph::build`,
 /// `compute_setbacks`, the F6-α curvature gate, the half-neighbour
-/// bound and the over-height / bore-overrun pre-filters. Every one of
+/// bound and the closed-rim pre-filter. Every one of
 /// those consumed the raw chord as if it were a radius: on a 90° box
 /// edge that overstated the radius by 41 %, and on a shallow dihedral
 /// it *understated* it without bound (`θ → 0 ⇒ r → ∞`), which is
@@ -1992,14 +1946,14 @@ fn roundable(
     loop {
         edges = without_unmade_corners(model, solid_id, edges, options, chord_radii, skipped)?;
         let whole = edges.len();
-        edges = without_over_height_rims(model, edges, options, chord_radii, skipped)?;
-        edges = without_overrun_rims(model, edges, options, chord_radii, skipped)?;
+        edges = without_unmade_rims(model, edges, options, chord_radii, skipped)?;
 
         // A straight edge with a hole where its round would lie, or a radius the
         // edge has no room for. When that is every edge left, the checks further
         // on say so.
         let mixed = mixed_corners(model, solid_id, &edges, options, chord_radii);
         let mut blocked: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
+        let mut refused = radius_refusals(model, &edges, options, chord_radii);
         for &e in &edges {
             let radius = edge_representative_radius(options, chord_radii, e);
             if let Some(face) = hole_in_the_way(model, e, radius, &mixed) {
@@ -2010,7 +1964,7 @@ fn roundable(
                 voids_under(model, solid_id, e, &edges, options, chord_radii)
             {
                 blocked.push((e, BlendEdgeSkipReason::Refused { detail }));
-            } else if let Some((reason, _)) = radius_refusal(model, e, options, chord_radii) {
+            } else if let Some((reason, _)) = refused.remove(&e) {
                 blocked.push((e, reason));
             }
         }
@@ -2146,152 +2100,97 @@ fn without_unmade_corners(
     Ok(edges)
 }
 
-/// ALL-edges over-height rim pre-filter (live-dogfood fix, 2026-07-12). A
-/// closed plane–cylinder rim whose fillet radius would exceed the wall's
-/// AVAILABLE axial height collapses the lateral surface; `cylinder_rim_fillet`
-/// rejects it mid-surgery ("exceeds available cylinder height … the lateral
-/// surface would collapse"). Under `graceful_corner_skip` that mid-surgery
-/// refusal would roll back and abort the WHOLE "round what it can" op on one
-/// bad rim — exactly the contract this mode promises to avoid. Mirror the
-/// corner pre-filter: DROP such rims up front (geometry-derived available
-/// height via `plane_cylinder_rim_available_height`, so a stale / inverted
-/// stored `height_limits` — degenerate or negative — is caught too) and round
-/// the rest, reporting the skip via `tracing::warn`. The explicit-`edge_ids`
-/// path (`graceful_corner_skip == false`) is untouched: it still hits the
-/// honest per-rim refusal.
-fn without_over_height_rims(
+/// The edges without the closed rims whose round does not fit, each named with
+/// why. One at a time: a rim left sharp leaves its neighbours the more room.
+fn without_unmade_rims(
     model: &BRepModel,
     mut edges: Vec<EdgeId>,
     options: &FilletOptions,
     chord_radii: &HashMap<EdgeId, f64>,
     skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
 ) -> OperationResult<Vec<EdgeId>> {
-    let margin = options.common.tolerance.distance();
-    let over_height: Vec<EdgeId> = edges
-        .iter()
-        .copied()
-        .filter(|&e| {
-            let r = edge_representative_radius(options, chord_radii, e);
-            r > 0.0
-                && plane_cylinder_rim_available_height(model, e)
-                    .is_some_and(|avail| r >= avail - margin)
-        })
-        .collect();
-    if !over_height.is_empty() {
-        let kept = edges.len() - over_height.len();
-        if kept == 0 {
-            // Nothing roundable — refuse cleanly (model untouched here) with
-            // the concrete per-rim reason rather than a surgery crash.
-            let e = over_height[0];
-            let avail = plane_cylinder_rim_available_height(model, e).unwrap_or(0.0);
-            let r = edge_representative_radius(options, chord_radii, e);
-            return Err(OperationError::InvalidGeometry(format!(
-                "Fillet radius {r} too large for cylinder rim (edge {e}): exceeds \
-                     available cylinder height ({avail}); the lateral surface would collapse."
-            )));
-        }
-        tracing::warn!(
-            target: "geometry_engine::blend",
-            "fillet (all-edges): skipping {} over-height cylinder rim(s) {:?} (fillet \
-             radius exceeds the available wall height); rounding {} of {} candidate edge(s)",
-            over_height.len(),
-            over_height,
-            kept,
-            edges.len(),
-        );
-        for &e in &over_height {
-            skipped.push((
-                e,
-                BlendEdgeSkipReason::RimHeightExceeded {
-                    radius: edge_representative_radius(options, chord_radii, e),
-                    available_height: plane_cylinder_rim_available_height(model, e).unwrap_or(0.0),
-                },
-            ));
-        }
-        edges.retain(|e| !over_height.contains(e));
-    }
-    Ok(edges)
-}
-
-/// ALL-edges bore-rim OVERRUN pre-filter (live-dogfood fix, 2026-07-12). A
-/// CONCAVE closed bore-rim fillet grows the planar cap's opening from the
-/// bore radius R to R+r. On a CROWDED cap — a bore close to the cap's edge or
-/// to an adjacent hole, e.g. a ring of bores through a pocket floor — that
-/// enlarged opening runs OFF the cap boundary. The surgery still yields a
-/// combinatorially valid B-Rep, but the cap face's 2D trimmed region
-/// self-overlaps (the enlarged hole contour crosses the outer boundary), so
-/// its CDT emits ZERO triangles → the whole solid tessellates "geometrically
-/// OPEN" and `validate_blend_geometric_closure` rolls the WHOLE graceful op
-/// back — the live symptom (a dense bored part 500s at an aggressive radius,
-/// succeeds at a small one, with a radius-independent boundary-edge count
-/// once the cap face fails entirely). Mirror the corner / over-height
-/// pre-filters: DROP such rims up front (geometry-derived clearance) and
-/// round the rest. The explicit-`edge_ids` path (`graceful_corner_skip ==
-/// false`) is untouched: it still hits the honest per-face closure refusal.
-fn without_overrun_rims(
-    model: &BRepModel,
-    mut edges: Vec<EdgeId>,
-    options: &FilletOptions,
-    chord_radii: &HashMap<EdgeId, f64>,
-    skipped: &mut Vec<(EdgeId, BlendEdgeSkipReason)>,
-) -> OperationResult<Vec<EdgeId>> {
-    // One at a time: a rim left sharp leaves its neighbours the more room.
-    let mut overrun: Vec<EdgeId> = Vec::new();
+    let tol = options.common.tolerance;
+    let round = |e: EdgeId| Size::Round(edge_representative_radius(options, chord_radii, e));
+    let mut unmade: Vec<(EdgeId, OperationError)> = Vec::new();
     for &e in &edges {
-        let radius = |e| edge_representative_radius(options, chord_radii, e);
-        let moves_in = |other: EdgeId| {
-            if !edges.contains(&other) || overrun.contains(&other) {
+        if !model.edges.get(e).is_some_and(Edge::is_loop) {
+            continue;
+        }
+        let Ok((f1, f2)) = get_adjacent_faces_safe(model, e) else {
+            continue;
+        };
+        let moves = |other: EdgeId, face: FaceId| {
+            if !edges.contains(&other) || unmade.iter().any(|(u, _)| *u == other) {
                 return 0.0;
             }
-            flat_reach(model, other, radius(other)).map_or(radius(other), |(_, _, reach)| reach)
+            let Ok((a, b)) = get_adjacent_faces_safe(model, other) else {
+                return 0.0;
+            };
+            let radius = edge_representative_radius(options, chord_radii, other);
+            coaxial_rim::reach(model, other, [a, b], round(other), face, tol)
+                .or_else(|| flat_reach(model, other, radius).map(|(_, _, reach)| reach))
+                .unwrap_or(radius)
         };
-        if plane_cap_bore_rim_fillet_overruns(model, e, radius(e), &moves_in) {
-            overrun.push(e);
+        let fits = coaxial_rim::check(model, e, [f1, f2], round(e), &moves, tol);
+        if let Err(why) = fits {
+            unmade.push((e, why));
         }
     }
-    if !overrun.is_empty() {
-        let kept = edges.len() - overrun.len();
-        if kept == 0 {
-            // Nothing roundable — refuse cleanly (model untouched here) with
-            // the concrete per-rim reason rather than a broken-mesh rollback.
-            let e = overrun[0];
-            let r = edge_representative_radius(options, chord_radii, e);
-            return Err(OperationError::InvalidGeometry(format!(
-                "Fillet radius {r} too large for bore rim (edge {e}): the rounded opening \
-                     would overrun the cap-face boundary (collide with a nearby wall or hole)."
-            )));
-        }
+    if unmade.len() == edges.len() {
+        // Nothing to round: the first of the reasons, and the model as it was.
+        return unmade
+            .into_iter()
+            .next()
+            .map_or(Ok(edges), |(_, why)| Err(why));
+    }
+    if !unmade.is_empty() {
         tracing::warn!(
             target: "geometry_engine::blend",
-            "fillet (all-edges): skipping {} bore rim(s) {:?} whose fillet opening would \
-             overrun the cap-face boundary; rounding {} of {} candidate edge(s)",
-            overrun.len(),
-            overrun,
-            kept,
+            "fillet (all-edges): {} rim(s) of {} candidate edge(s) have no room for their round",
+            unmade.len(),
             edges.len(),
         );
-        for &e in &overrun {
-            skipped.push((
-                e,
-                BlendEdgeSkipReason::BoreRimOverrun {
-                    radius: edge_representative_radius(options, chord_radii, e),
-                },
-            ));
-        }
-        edges.retain(|e| !overrun.contains(e));
+        edges.retain(|e| !unmade.iter().any(|(u, _)| u == e));
+        skipped.extend(unmade.into_iter().map(|(e, why)| {
+            let detail = why.to_string();
+            (e, BlendEdgeSkipReason::Refused { detail })
+        }));
     }
     Ok(edges)
 }
 
-/// Why `edge_id` has no room for its radius, if it has none: each radius along
-/// it against the edges beside it.
-fn radius_refusal(
+/// The `edges` of a call that have no room for their radii, and why. Where some
+/// have none by themselves it is those: the others may have it without them.
+fn radius_refusals(
     model: &BRepModel,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> HashMap<EdgeId, (BlendEdgeSkipReason, OperationError)> {
+    let of = |e: EdgeId, edges: &[EdgeId]| {
+        radius_refusal(model, e, edges, options, chord_radii).map(|why| (e, why))
+    };
+    let together: HashMap<_, _> = edges.iter().filter_map(|&e| of(e, edges)).collect();
+    let alone: HashMap<_, _> = edges
+        .iter()
+        .filter(|&e| together.contains_key(e))
+        .filter_map(|&e| of(e, &[e]))
+        .collect();
+    if alone.is_empty() {
+        together
+    } else {
+        alone
+    }
+}
+
+/// The radii a fillet asks for along `edge_id`: all of them, but for a function,
+/// which is looked at often.
+fn radii_on(
     edge_id: EdgeId,
     options: &FilletOptions,
     chord_radii: &HashMap<EdgeId, f64>,
-) -> Option<(BlendEdgeSkipReason, OperationError)> {
-    let radii_to_check: Vec<f64> = match &options.fillet_type {
+) -> Vec<f64> {
+    match &options.fillet_type {
         FilletType::Constant(r) => vec![*r],
         FilletType::Variable(r1, r2) => vec![*r1, *r2],
         FilletType::VariableStations(samples) => samples.iter().map(|&(_, r)| r).collect(),
@@ -2331,46 +2230,124 @@ fn radius_refusal(
             }
             None => vec![options.radius],
         },
-        // AUDIT 2026-09-03: the schedule is SAMPLED here, at
-        // the same density `create_function_radius_fillet`
-        // uses, and every sample is bounds-checked. The old
-        // `vec![1.0]` placeholder validated a radius nobody
-        // asked for — its comment claimed per-sample
-        // validation happened later, and it did not:
-        // `validate_fillet_parameters` has exactly one caller,
-        // this loop.
+        // Every sample of the schedule, not one of them.
         FilletType::Function(f) => sample_radius_function(f.as_ref()),
         FilletType::Chord(_) => vec![resolved_chord_radius(chord_radii, edge_id)],
-    };
-    for radius in radii_to_check {
-        // A non-finite radius slips through every comparison
-        // in `validate_fillet_parameters` (`NaN <= 0.0` and
-        // `NaN > min_neighbour` are both false), so refuse it
-        // here rather than letting it reach surface assembly.
-        let refusal = if radius.is_finite() {
-            validate_fillet_parameters(model, edge_id, radius, &options.common.tolerance).err()
-        } else {
-            Some(OperationError::InvalidRadius(radius))
-        };
-        let Some(e) = refusal else {
-            continue;
-        };
-        let reason = match &e {
-            OperationError::InvalidRadius(r) if r.is_finite() && *r > 0.0 => {
-                let neighbour = shortest_neighbour_edge(model, edge_id, &options.common.tolerance);
-                BlendEdgeSkipReason::RadiusExceedsNeighbour {
-                    radius: *r,
-                    neighbour_edge: neighbour.map(|(n, _)| n),
-                    neighbour_length: neighbour.map(|(_, len)| len),
-                }
-            }
-            other => BlendEdgeSkipReason::Refused {
-                detail: other.to_string(),
-            },
-        };
-        return Some((reason, e));
     }
-    None
+}
+
+/// Whether the ball of each of the open `edges` goes into the hollow of every
+/// round face beside it. A closed rim is measured where it is made.
+fn fits_its_round_faces(
+    model: &BRepModel,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> OperationResult<()> {
+    for &e in edges {
+        if model.edges.get(e).is_some_and(Edge::is_loop) {
+            continue;
+        }
+        let radii = radii_on(e, options, chord_radii);
+        let largest = radii.into_iter().fold(0.0, f64::max);
+        feasibility::validate_radius_against_curvature(model, &[e], largest)
+            .map_err(|f| OperationError::BlendFailed(Box::new(f)))?;
+    }
+    Ok(())
+}
+
+/// Why `edge_id`, one of the `edges` of a call, has no room for its radius, if it
+/// has none: what the ball takes of the edges beside it, with the others.
+fn radius_refusal(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    edges: &[EdgeId],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Option<(BlendEdgeSkipReason, OperationError)> {
+    for radius in radii_on(edge_id, options, chord_radii) {
+        if let Err(e) = validate_fillet_radius(radius) {
+            let detail = e.to_string();
+            return Some((BlendEdgeSkipReason::Refused { detail }, e));
+        }
+    }
+    let (face1, face2) = get_adjacent_faces_safe(model, edge_id).ok()?;
+    let radius_at = |e: EdgeId, v: VertexId| {
+        if !edges.contains(&e) {
+            return None;
+        }
+        let at_start = model.edges.get(e)?.start_vertex == v;
+        let t = if at_start { 0.0 } else { 1.0 };
+        Some(radius_along(&options.fillet_type, e, chord_radii, t))
+    };
+    let tol = options.common.tolerance;
+    if let Err(refusal) = fits_its_round_faces(model, &[edge_id], options, chord_radii) {
+        let detail = refusal.to_string();
+        return Some((BlendEdgeSkipReason::Refused { detail }, refusal));
+    }
+    let course = |e: EdgeId, t: f64| {
+        edges
+            .contains(&e)
+            .then(|| radius_along(&options.fillet_type, e, chord_radii, t))
+    };
+    let stations = stations_of(&options.fillet_type, edge_id, chord_radii);
+    let beside = short_beside(model, edge_id, [face1, face2], &radius_at, tol);
+    let across = short_across(model, edge_id, [face1, face2], &course, &stations, tol);
+    // The tighter of the two: the size named has to pass both.
+    let short = beside
+        .into_iter()
+        .chain(across)
+        .min_by(|a, b| (a.largest / a.radius).total_cmp(&(b.largest / b.radius)))?;
+    let refusal = no_room_beside(&short);
+    let reason = if short.across.is_some() {
+        BlendEdgeSkipReason::Refused {
+            detail: refusal.to_string(),
+        }
+    } else {
+        BlendEdgeSkipReason::RadiusExceedsNeighbour {
+            radius: short.radius,
+            neighbour_edge: Some(short.border),
+            neighbour_length: Some(short.length),
+            largest_radius: Some(short.largest),
+        }
+    };
+    Some((reason, refusal))
+}
+
+/// Parameters of `edge_id` between which its radius changes evenly.
+fn stations_of(
+    fillet_type: &FilletType,
+    edge_id: EdgeId,
+    chord_radii: &HashMap<EdgeId, f64>,
+) -> Vec<f64> {
+    const LOOKS: usize = 64;
+    if matches!(fillet_type, FilletType::Function(_)) {
+        return (0..=LOOKS).map(|i| i as f64 / LOOKS as f64).collect();
+    }
+    let mut at = vec![0.0, 1.0];
+    if let BlendRadius::Variable(stations) =
+        fillet_type_to_blend_radius(fillet_type, edge_id, chord_radii)
+    {
+        at.extend(stations.iter().map(|&(t, _)| t));
+    }
+    at
+}
+
+/// The radius `edge_id` has at `t` of it.
+fn radius_along(
+    fillet_type: &FilletType,
+    edge_id: EdgeId,
+    chord_radii: &HashMap<EdgeId, f64>,
+    t: f64,
+) -> f64 {
+    if let FilletType::Function(f) = fillet_type {
+        return f(t);
+    }
+    match fillet_type_to_blend_radius(fillet_type, edge_id, chord_radii) {
+        BlendRadius::Constant(r) => r,
+        BlendRadius::Linear { start, end } => start + (end - start) * t,
+        BlendRadius::Variable(stations) => piecewise_linear_radius(&stations, t),
+    }
 }
 
 /// The blend graph of `edges` with what the corner at each end takes of every
@@ -2875,33 +2852,26 @@ fn create_fillet_chain(
                 blend_graph,
                 tol,
             )?,
-            FilletType::Variable(r1, r2) => create_variable_radius_fillet(
+            FilletType::Variable(r1, r2) => create_changing_fillet(
                 model,
                 edge_id,
                 face1_id,
                 face2_id,
-                *r1,
-                *r2,
+                &Course {
+                    at: &|t| r1 + (r2 - r1) * t,
+                    bends: Vec::new(),
+                },
                 blend_graph,
                 tol,
             )?,
             FilletType::VariableStations(samples) => {
-                // Per-station variable radius: build a piecewise-linear
-                // evaluator over the stations and route through the
-                // existing function-radius surgery path. The structural
-                // invariants (non-empty, monotone, in [0,1]) were
-                // checked by `validate_variable_stations` at the top
-                // of `fillet_edges`, so the evaluator can rely on
-                // them.
-                let samples = samples.clone();
-                let evaluator: Box<dyn Fn(f64) -> f64> =
-                    Box::new(move |u: f64| piecewise_linear_radius(&samples, u));
-                create_function_radius_fillet(
+                // Their shape was checked by `validate_variable_stations`.
+                create_changing_fillet(
                     model,
                     edge_id,
                     face1_id,
                     face2_id,
-                    evaluator.as_ref(),
+                    &course_through(samples, &|t| piecewise_linear_radius(samples, t)),
                     blend_graph,
                     tol,
                 )?
@@ -2963,27 +2933,26 @@ fn create_fillet_chain(
                         )?
                     }
                     EdgeFilletProfile::Radius(BlendRadius::Linear { start, end }) => {
-                        create_variable_radius_fillet(
+                        create_changing_fillet(
                             model,
                             edge_id,
                             face1_id,
                             face2_id,
-                            *start,
-                            *end,
+                            &Course {
+                                at: &|t| start + (end - start) * t,
+                                bends: Vec::new(),
+                            },
                             blend_graph,
                             tol,
                         )?
                     }
                     EdgeFilletProfile::Radius(BlendRadius::Variable(samples)) => {
-                        let samples = samples.clone();
-                        let evaluator: Box<dyn Fn(f64) -> f64> =
-                            Box::new(move |u: f64| piecewise_linear_radius(&samples, u));
-                        create_function_radius_fillet(
+                        create_changing_fillet(
                             model,
                             edge_id,
                             face1_id,
                             face2_id,
-                            evaluator.as_ref(),
+                            &course_through(samples, &|t| piecewise_linear_radius(samples, t)),
                             blend_graph,
                             tol,
                         )?
@@ -3014,12 +2983,15 @@ fn create_fillet_chain(
                     }
                 }
             }
-            FilletType::Function(f) => create_function_radius_fillet(
+            FilletType::Function(f) => create_changing_fillet(
                 model,
                 edge_id,
                 face1_id,
                 face2_id,
-                f.as_ref(),
+                &Course {
+                    at: f.as_ref(),
+                    bends: Vec::new(),
+                },
                 blend_graph,
                 tol,
             )?,
@@ -3124,15 +3096,12 @@ fn create_constant_radius_fillet(
         .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
         .clone();
 
-    // Closed circular edges (cylinder/hole rims, torus seams) require a
-    // distinct topology — a torus blend with two periodic trim loops and
-    // no V0/V1 caps. The default 4-sided template assumes V0 != V1 and
-    // would hit `Edge axis normalize failed: DivisionByZero` at the cap
-    // construction step. Slice A2 fills in the real implementation; for
-    // now this surfaces a clean error so the caller sees an actionable
-    // message instead of the cryptic numerical failure.
+    // A closed edge has no ends to cap: its round goes all the way about the axis
+    // of its two faces.
     if edge.is_loop() {
-        return create_closed_edge_fillet(model, edge_id, face1_id, face2_id, radius, radius, tol);
+        let faces = [face1_id, face2_id];
+        return coaxial_rim::blend(model, edge_id, faces, Size::Round(radius), tol)
+            .map(|face| (face, None));
     }
 
     // F3-δ.5: route every constant-radius chain through the spine
@@ -3156,7 +3125,7 @@ fn create_constant_radius_fillet(
             })?;
     let sides = [face1_id, face2_id];
     let caps = run_to_end_faces(model, edge_id, sides, blend_graph, &mut spine_rail)?;
-    let rolling_ball_data = rolling_ball_data_from_spine_rail(&spine_rail, tol);
+    let rolling_ball_data = rolling_ball_data_from_spine_rail(&spine_rail);
 
     // F4-α: route through the typed BlendSurfaceCarrier derived from
     // `spine_rail.solver_kind` + per-station radius constancy.
@@ -3183,382 +3152,105 @@ fn create_constant_radius_fillet(
         face1_id,
         face2_id,
     )?;
+    // What a spline fits only at its stations ends in its own borders; the
+    // others in the ball's trails and its arcs.
+    let own = fillet_surface
+        .as_any()
+        .downcast_ref::<VariableRadiusFillet>()
+        .map(|f| {
+            let [start, end] = f.end_sections()?;
+            let feet = [f.contact1.clone_box(), f.contact2.clone_box()];
+            let caps: Caps = (Box::new(start), Box::new(end));
+            Ok::<_, crate::math::MathError>((feet, caps))
+        })
+        .transpose()?;
     let surface_id = model.surfaces.add(fillet_surface);
-
-    // Create trimming curves on adjacent faces
-    let (trim_curve1, trim_curve2) =
-        compute_fillet_trim_curves(model, &rolling_ball_data, face1_id, face2_id)?;
-
-    let cap_v0_center = *rolling_ball_data
-        .centers
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v1_center = *rolling_ball_data
-        .centers
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v0_radius = *rolling_ball_data
-        .radii
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-    let cap_v1_radius = *rolling_ball_data
-        .radii
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-
-    // Create fillet face with proper trimming. Constant-radius rolling
-    // balls trace cylindrical or toroidal surfaces whose natural u=const
-    // cross-section is exactly a planar circular arc of the constant
-    // radius — so the default `Arc` cap is correct and `None` keeps it,
-    // unless the round ends on a face that is not square to the edge.
+    let (feet, caps) = match own {
+        Some((feet, own)) => (feet, Some(caps.unwrap_or(own))),
+        None => (
+            [
+                trail(&rolling_ball_data.contacts1)?,
+                trail(&rolling_ball_data.contacts2)?,
+            ],
+            caps,
+        ),
+    };
+    let ends = [spine_rail.samples.first(), spine_rail.samples.last()];
+    let [Some(first), Some(last)] = ends else {
+        return Err(OperationError::InvalidGeometry(
+            "Rolling-ball centers empty".to_string(),
+        ));
+    };
     create_trimmed_fillet_face(
         model,
         surface_id,
         edge_id,
         face1_id,
         face2_id,
-        trim_curve1,
-        trim_curve2,
-        cap_v0_center,
-        cap_v1_center,
-        cap_v0_radius,
-        cap_v1_radius,
+        feet,
+        [first, last].map(|s| (s.center, s.radius)),
         caps,
     )
 }
 
-/// Create a variable radius fillet
-fn create_variable_radius_fillet(
+/// The round of `edge_id` with its radius after `course`.
+fn create_changing_fillet(
     model: &mut BRepModel,
     edge_id: EdgeId,
     face1_id: FaceId,
     face2_id: FaceId,
-    start_radius: f64,
-    end_radius: f64,
-    _blend_graph: &BlendGraph,
+    course: &Course<'_>,
+    blend_graph: &BlendGraph,
     tol: Tolerance,
 ) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    // Get edge and face data
-    let edge = model
-        .edges
-        .get(edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
-        .clone();
-
-    // Same closed-edge guard as the constant path. A variable-radius
-    // closed fillet is geometrically more nuanced (the radius profile
-    // must be periodic to avoid a discontinuity at the seam) and is
-    // doubly-not-supported until A2 lands the constant case first.
-    if edge.is_loop() {
-        return create_closed_edge_fillet(
+    if let Some(radius) = course.constant(tol) {
+        return create_constant_radius_fillet(
             model,
             edge_id,
             face1_id,
             face2_id,
-            start_radius,
-            end_radius,
+            radius,
+            blend_graph,
             tol,
         );
     }
-
-    // Compute rolling ball positions with variable radius
-    let rolling_ball_data = compute_variable_rolling_ball_positions(
+    if model.edges.get(edge_id).is_some_and(Edge::is_loop) {
+        return Err(OperationError::NotImplemented(format!(
+            "a radius that changes along a closed edge (edge {edge_id}) is not made yet: use one \
+             radius"
+        )));
+    }
+    let made = varying_round::round(
         model,
-        &edge,
         edge_id,
-        face1_id,
-        face2_id,
-        start_radius,
-        end_radius,
+        [face1_id, face2_id],
+        course,
+        blend_graph,
         tol,
     )?;
-
-    // Create variable radius fillet surface
-    let fillet_surface = create_rolling_ball_surface(&rolling_ball_data)?;
-
-    // Build cap NURBS curves by sampling the surface's parametric
-    // boundary at u = u_min (cap V0) and u = u_max (cap V1), v running
-    // across the full v-domain. The previous implementation built a
-    // circular `Arc` in the plane perpendicular to the edge axis at
-    // each cap, which is only on-surface when `dr/du = 0`. For variable
-    // radii the surface's cross-section plane tilts in proportion to
-    // the radius gradient; sampling the actual iso-curve makes the cap
-    // sit on the surface boundary by construction.
-    //
-    // Orientation: the surface construction places the v=0 control
-    // points along contact1 and v=v_max along contact2. The blend-loop
-    // traversal needs cap_V0 to go from v_t2_start (contact2[0]) to
-    // v_t1_start (contact1[0]) — i.e. v_max → v_min at u_min — and
-    // cap_V1 to go from v_t1_end (contact1[N]) to v_t2_end
-    // (contact2[N]) — i.e. v_min → v_max at u_max.
-    let ((surf_u_min, surf_u_max), (surf_v_min, surf_v_max)) = fillet_surface.parameter_bounds();
-    let cap_v0_curve = sample_cap_iso_curve(&*fillet_surface, surf_u_min, surf_v_max, surf_v_min)?;
-    let cap_v1_curve = sample_cap_iso_curve(&*fillet_surface, surf_u_max, surf_v_min, surf_v_max)?;
-
-    let surface_id = model.surfaces.add(fillet_surface);
-
-    // Create trimming curves
-    let (trim_curve1, trim_curve2) =
-        compute_fillet_trim_curves(model, &rolling_ball_data, face1_id, face2_id)?;
-
-    let cap_v0_center = *rolling_ball_data
-        .centers
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v1_center = *rolling_ball_data
-        .centers
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v0_radius = *rolling_ball_data
-        .radii
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-    let cap_v1_radius = *rolling_ball_data
-        .radii
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-
-    // Create fillet face with surface-sampled cap NURBS
+    let surface_id = model.surfaces.add(made.surface);
     create_trimmed_fillet_face(
         model,
         surface_id,
         edge_id,
         face1_id,
         face2_id,
-        trim_curve1,
-        trim_curve2,
-        cap_v0_center,
-        cap_v1_center,
-        cap_v0_radius,
-        cap_v1_radius,
-        Some((cap_v0_curve, cap_v1_curve)),
+        made.feet,
+        made.ends,
+        Some(made.caps),
     )
 }
 
-/// Closed-edge fillet (cylinder/hole rim, torus seam) — entry dispatcher.
-///
-/// A closed edge has `start_vertex == end_vertex`, so the rolling-ball
-/// sweep produces a torus segment that closes on itself with no V0/V1
-/// caps. The default 4-sided template assumes V0 != V1 and would hit
-/// `Edge axis normalize failed: DivisionByZero` at the cap construction
-/// step.
-///
-/// Slice A2 ships the cylinder-rim case (Plane cap + Cylinder lateral):
-///   - The cap circle shrinks from `R` to `R - r`.
-///   - The lateral cylinder shortens by `r` along its axis on the rim
-///     side; the lateral surface itself is replaced in-place with a new
-///     `Cylinder` carrying updated `height_limits`.
-///   - A new quarter-torus surface (`Torus` with `param_limits` set to
-///     `u ∈ [0, 2π], v ∈ [0, π/2]`) becomes the blend face. Its outer
-///     loop is the standard "seamed" pattern shared with cylinder
-///     lateral faces:
-///         lat_trim_edge  forward
-///         seam_arc_edge  forward
-///         cap_trim_edge  backward
-///         seam_arc_edge  backward
-///   - The original rim edge and seam edge are retired; the rim seam
-///     vertex is mutated to its new (shortened) position and a fresh
-///     vertex is added at the reduced cap radius.
-///
-/// Cone caps (Cone+Plane), torus seams (Torus+Plane), and revolve seams
-/// land in follow-up slices — they need their own surface-type pairs and
-/// are surfaced here as `NotImplemented`.
-///
-/// Returns `(blend_face_id, None)` — closed-edge fillets do their own
-/// surgery in-line (no four-sided splice via `BlendEdgeSurgery`), so
-/// the surgery slot is left empty for `update_adjacent_faces` to skip.
-fn create_closed_edge_fillet(
-    model: &mut BRepModel,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    start_radius: f64,
-    end_radius: f64,
-    tol: Tolerance,
-) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    use crate::primitives::surface::{Cone, Cylinder, Plane};
-
-    // Variable radius on a closed edge requires a *periodic* radius
-    // profile (same value at u=0 and u=2π) to avoid a discontinuity at
-    // the seam. Slice A2 ships the constant case only.
-    //
-    // AUDIT-H1: equality check uses the caller-supplied distance
-    // tolerance.
-    if (start_radius - end_radius).abs() > tol.distance() {
-        return Err(OperationError::NotImplemented(format!(
-            "Variable-radius fillet on closed edges (edge {edge_id}) requires a \
-             periodic radius profile and is not yet supported. Use a constant \
-             radius (start == end). Tracked as a follow-up under task #89."
-        )));
+/// The radius along an edge given at stations, straight between them.
+fn course_through<'a>(samples: &[(f64, f64)], at: &'a dyn Fn(f64) -> f64) -> Course<'a> {
+    Course {
+        at,
+        bends: samples.iter().map(|s| s.0).collect(),
     }
-    let radius = start_radius;
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Closed-edge fillet (edge {edge_id}) radius must be a positive finite \
-             number; got {radius}"
-        )));
-    }
-
-    // Identify cap (Plane) vs lateral (Cylinder). The cylinder-rim case
-    // is the only Plane–Cylinder pair we ship in slice A2.
-    let face1 = model
-        .faces
-        .get(face1_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face1_id} not found")))?
-        .clone();
-    let face2 = model
-        .faces
-        .get(face2_id)
-        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {face2_id} not found")))?
-        .clone();
-
-    let surf1 = model.surfaces.get(face1.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face1.surface_id))
-    })?;
-    let surf2 = model.surfaces.get(face2.surface_id).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Surface {} not found", face2.surface_id))
-    })?;
-
-    let plane1 = surf1.as_any().downcast_ref::<Plane>();
-    let cyl1 = surf1.as_any().downcast_ref::<Cylinder>();
-    let cone1 = surf1.as_any().downcast_ref::<Cone>();
-    let plane2 = surf2.as_any().downcast_ref::<Plane>();
-    let cyl2 = surf2.as_any().downcast_ref::<Cylinder>();
-    let cone2 = surf2.as_any().downcast_ref::<Cone>();
-
-    // Copy the matched surfaces OUT of the model so the immutable surface
-    // borrow ends before the surgery takes `&mut model`.
-    // Plane–Cylinder rim (cylinder cap) — the original A2 fast path.
-    if let (Some(p), Some(c)) = (plane1, cyl2) {
-        let (p, c) = (*p, *c);
-        return cylinder_rim_fillet(model, edge_id, face1_id, face2_id, &p, &c, radius, tol);
-    }
-    if let (Some(c), Some(p)) = (cyl1, plane2) {
-        let (p, c) = (*p, *c);
-        return cylinder_rim_fillet(model, edge_id, face2_id, face1_id, &p, &c, radius, tol);
-    }
-    // Plane–Cone rim (frustum / cone cap) — task #89. The blend is still a
-    // torus (the rolling ball traces a circle about the cone axis); only the
-    // geometry is derived from the cone's slant.
-    if let (Some(p), Some(c)) = (plane1, cone2) {
-        let (p, c) = (*p, c.clone());
-        return cone_rim_fillet(model, edge_id, face1_id, face2_id, &p, &c, radius, tol);
-    }
-    if let (Some(c), Some(p)) = (cone1, plane2) {
-        let (p, c) = (*p, c.clone());
-        return cone_rim_fillet(model, edge_id, face2_id, face1_id, &p, &c, radius, tol);
-    }
-    Err(OperationError::NotImplemented(format!(
-        "Closed-edge fillet (edge {edge_id}) currently supports Plane–Cylinder \
-         and Plane–Cone rims. Torus and general revolve seams are tracked as \
-         follow-up slices under task #89."
-    )))
-}
-
-/// Largest radial distance (perpendicular to `axis`) of any vertex on a
-/// face's OUTER loop. Used to gate a bore-rim fillet so the growing hole
-/// (R → R+r) can't reach the cap's outer edge.
-fn face_outer_loop_max_radius(
-    model: &BRepModel,
-    face_id: FaceId,
-    origin: Point3,
-    axis: Vector3,
-) -> f64 {
-    let mut max_r = 0.0_f64;
-    let Some(face) = model.faces.get(face_id) else {
-        return max_r;
-    };
-    if let Some(l) = model.loops.get(face.outer_loop) {
-        for &e in &l.edges {
-            if let Some(ed) = model.edges.get(e) {
-                for v in [ed.start_vertex, ed.end_vertex] {
-                    if let Some(p) = model.vertices.get_position(v) {
-                        let d = Point3::new(p[0], p[1], p[2]) - origin;
-                        let radial = d - axis * d.dot(&axis);
-                        max_r = max_r.max(radial.magnitude());
-                    }
-                }
-            }
-        }
-    }
-    max_r
-}
-
-/// `(min, max)` axial coordinate of any vertex on a face's loops (outer +
-/// inner), projected onto `axis` from `origin`. `None` when the face carries no
-/// resolvable vertices. Used to read a lateral cylinder's TRUE available wall
-/// height from its own geometry, so a stale / inverted stored `height_limits`
-/// (from a boolean re-trim or a prior shared-wall rim surgery) cannot mislead
-/// the rim-fillet collapse guard.
-pub(super) fn face_axial_extent(
-    model: &BRepModel,
-    face_id: FaceId,
-    origin: Point3,
-    axis: Vector3,
-) -> Option<(f64, f64)> {
-    let face = model.faces.get(face_id)?;
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
-        if let Some(l) = model.loops.get(lid) {
-            for &e in &l.edges {
-                if let Some(ed) = model.edges.get(e) {
-                    for v in [ed.start_vertex, ed.end_vertex] {
-                        if let Some(p) = model.vertices.get_position(v) {
-                            let h = (Point3::new(p[0], p[1], p[2]) - origin).dot(&axis);
-                            lo = lo.min(h);
-                            hi = hi.max(h);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
-}
-
-/// Geometry-derived available axial wall height for a CLOSED plane–cylinder rim
-/// edge, or `None` when the edge is not such a rim (so the caller leaves it to
-/// the normal pipeline). This is the same quantity the `cylinder_rim_fillet`
-/// collapse guard tests; exposing it lets the ALL-edges "round what it can"
-/// pre-filter DROP a rim whose fillet would exceed (or, on a degenerate /
-/// inverted stored extent, invert) the wall — up front, before any destructive
-/// surgery — instead of hard-failing the whole graceful op mid-surgery.
-fn plane_cylinder_rim_available_height(model: &BRepModel, edge_id: EdgeId) -> Option<f64> {
-    use crate::primitives::surface::Plane;
-    let edge = model.edges.get(edge_id)?;
-    if !edge.is_loop() {
-        return None;
-    }
-    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
-    let surf_of = |fid: FaceId| -> Option<&dyn Surface> {
-        let face = model.faces.get(fid)?;
-        model.surfaces.get(face.surface_id)
-    };
-    // Identify the lateral (cylinder) face and require the other to be a plane
-    // cap — the only rim kind whose over-height the closed-edge fillet rejects.
-    let mut lateral: Option<(FaceId, Point3, Vector3)> = None;
-    let mut has_plane_cap = false;
-    for fid in [f1, f2] {
-        let Some(surf) = surf_of(fid) else {
-            return None;
-        };
-        if let Some(c) = surf.as_any().downcast_ref::<Cylinder>() {
-            lateral = Some((fid, c.origin, c.axis));
-        } else if surf.as_any().downcast_ref::<Plane>().is_some() {
-            has_plane_cap = true;
-        }
-    }
-    let (lat_face_id, origin, axis) = lateral?;
-    if !has_plane_cap {
-        return None;
-    }
-    let (lo, hi) = face_axial_extent(model, lat_face_id, origin, axis)?;
-    Some(hi - lo)
 }
 
 /// The representative fillet radius for a single edge under `options`, used by
-/// the ALL-edges over-height rim pre-filter. Conservative (the largest radius
+/// the ALL-edges closed-rim pre-filter. Conservative (the largest radius
 /// the edge could see) so a rim is skipped whenever ANY station would collapse
 /// the wall; the common `Constant` case is exact.
 fn edge_representative_radius(
@@ -3587,109 +3279,6 @@ fn edge_representative_radius(
         // here reported a bound unrelated to the request.
         FilletType::Function(f) => max_finite_function_radius(f.as_ref()),
     }
-}
-
-/// Does `loop_id` contain `edge_id` among its edges?
-fn loop_contains_edge(model: &BRepModel, loop_id: LoopId, edge_id: EdgeId) -> bool {
-    model
-        .loops
-        .get(loop_id)
-        .is_some_and(|l| l.edges.contains(&edge_id))
-}
-
-/// A CLOSED bore-rim edge — a cylinder wall meeting a PLANAR cap where the rim
-/// is a HOLE in the cap — whose CONCAVE fillet would grow the cap's opening from
-/// the bore radius `R` to `R + radius` and OVERRUN the cap face's other boundary
-/// loops (run off the cap into a nearby wall, or into an adjacent hole).
-///
-/// Such a fillet still yields a combinatorially valid B-Rep, but the cap face's
-/// trimmed 2D region self-overlaps (the enlarged hole contour crosses the outer
-/// boundary), so the planar CDT refuses it and the face emits zero triangles —
-/// the "geometrically OPEN" mesh that `validate_blend_geometric_closure` rolls
-/// the WHOLE graceful op back on. This is the live dogfood symptom: a dense
-/// pocketed part with a ring of bores 500s at an aggressive radius (the rounded
-/// bore opening runs past the pocket wall) yet succeeds at a small one (the
-/// opening still fits).
-///
-/// `true` means the rim cannot be filleted at `radius` without colliding; the
-/// ALL-edges "round what it can" pre-filter DROPs it and rounds the rest.
-///
-/// `false` (left to the normal pipeline) whenever the edge is not a plane-cap
-/// bore rim, or the rim is the cap's OUTER loop (filleting SHRINKS a disk —
-/// R − r, never overruns). `moves_in` is how far the round of another edge of
-/// the cap moves the cap's boundary towards the rim.
-fn plane_cap_bore_rim_fillet_overruns(
-    model: &BRepModel,
-    edge_id: EdgeId,
-    radius: f64,
-    moves_in: &dyn Fn(EdgeId) -> f64,
-) -> bool {
-    // The margin keeps a rim that only just fits on the side that is rounded.
-    let margin = model.tolerance.distance();
-    radius > 0.0
-        && bore_rim_room(model, edge_id, moves_in).is_some_and(|room| radius >= room - margin)
-}
-
-/// How far the rim of a bore can widen on its flat cap before it meets the
-/// cap's edge or another hole in it, each of whose edges comes nearer by
-/// `moves_in`; `None` where `edge_id` is not such a rim.
-pub(super) fn bore_rim_room(
-    model: &BRepModel,
-    edge_id: EdgeId,
-    moves_in: &dyn Fn(EdgeId) -> f64,
-) -> Option<f64> {
-    use crate::primitives::surface::{Cylinder, Plane};
-    let edge = model.edges.get(edge_id)?;
-    if !edge.is_loop() {
-        return None;
-    }
-    let (f1, f2) = get_adjacent_faces_safe(model, edge_id).ok()?;
-    // Identify the cylinder wall (bore radius R) and the planar cap face.
-    let mut bore: Option<(Point3, Vector3, f64)> = None;
-    let mut cap_face: Option<FaceId> = None;
-    for fid in [f1, f2] {
-        let face = model.faces.get(fid)?;
-        let surf = model.surfaces.get(face.surface_id)?;
-        if let Some(c) = surf.as_any().downcast_ref::<Cylinder>() {
-            bore = Some((c.origin, c.axis, c.radius));
-        } else if surf.as_any().downcast_ref::<Plane>().is_some() {
-            cap_face = Some(fid);
-        }
-    }
-    let ((origin, axis, big_r), cap_fid) = (bore?, cap_face?);
-    let cap = model.faces.get(cap_fid)?;
-    // The fillet GROWS the cap opening only when the rim is a HOLE (an inner
-    // loop) of the cap. On the cap's OUTER loop the fillet shrinks the disk
-    // (R − r), which cannot overrun — leave those to the pipeline.
-    let rim_is_hole = cap
-        .inner_loops
-        .iter()
-        .any(|&lid| loop_contains_edge(model, lid, edge_id));
-    if !rim_is_hole {
-        return None;
-    }
-    // The rim's centre: where the bore's axis passes the rim's own vertex.
-    let on_rim = Point3::from(model.vertices.get_position(edge.start_vertex)?);
-    let centre = origin + axis * (on_rim - origin).dot(&axis);
-    let mut min_clear = f64::INFINITY;
-    for lid in std::iter::once(cap.outer_loop).chain(cap.inner_loops.iter().copied()) {
-        if loop_contains_edge(model, lid, edge_id) {
-            continue; // the rim's own loop
-        }
-        for &other in &model.loops.get(lid)?.edges {
-            let e = model.edges.get(other)?;
-            let curve = model.curves.get(e.curve_id)?;
-            let (a, b) = (e.param_range.start, e.param_range.end);
-            let (at, n) = edge_candidates(curve, centre, a.min(b), a.max(b), model.tolerance);
-            let near = at[..n]
-                .iter()
-                .filter_map(|&t| curve.point_at(t).ok())
-                .map(|p| p.distance(&centre))
-                .fold(f64::INFINITY, f64::min);
-            min_clear = min_clear.min(near - moves_in(other));
-        }
-    }
-    min_clear.is_finite().then_some(min_clear - big_r)
 }
 
 /// The two flat faces beside an edge, and how far in a round of `radius` starts
@@ -3766,613 +3355,6 @@ fn hole_in_the_way(
     })
 }
 
-/// Build the quarter-torus blend that replaces a cylinder/cap rim.
-///
-/// See [`create_closed_edge_fillet`] for the high-level recipe. This
-/// helper does the topology surgery directly because the new face's
-/// loop pattern is the same "seamed" rectangle a cylinder lateral uses,
-/// which `splice_blend_edge` (designed for the open V0–V1 case) cannot
-/// produce.
-///
-/// Handles both the OUTER rim of a (solid or annular) cap and the INNER
-/// bore rim of an annular cap (tube/washer/flange). The two are radial
-/// mirrors: the outer rim's cap circle shrinks to R−r and the blend sits
-/// on the torus outer equator (v ∈ [0, π/2]); the bore rim's hole grows
-/// to R+r and the blend sits on the inner equator (v ∈ [π/2, π]).
-fn cylinder_rim_fillet(
-    model: &mut BRepModel,
-    rim_edge_id: EdgeId,
-    cap_face_id: FaceId,
-    lat_face_id: FaceId,
-    plane: &crate::primitives::surface::Plane,
-    cylinder: &crate::primitives::surface::Cylinder,
-    radius: f64,
-    tol: Tolerance,
-) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    use crate::primitives::curve::Arc;
-    use crate::primitives::edge::EdgeOrientation;
-    use crate::primitives::face::Face;
-    use crate::primitives::r#loop::{Loop, LoopType};
-    use crate::primitives::surface::{Cylinder, Torus};
-    use std::f64::consts::{FRAC_PI_2, PI, TAU};
-
-    let axis = cylinder.axis;
-    let big_r = cylinder.radius;
-    let origin = cylinder.origin;
-
-    // Angular reference direction for the seam. Derive it from the rim edge's
-    // OWN seam vertex (its radial offset from the axis), NOT from the cylinder
-    // surface's stored `ref_dir`. On a THROUGH-hole both bore rims share ONE
-    // wall cylinder; when the first rim's surgery rebuilds that surface with
-    // `Cylinder::new_finite` (step 7), `new_finite` resets `ref_dir` to
-    // `axis.perpendicular()` — a DIFFERENT angular anchor than the bore's
-    // original seam. The second rim, reading the rebuilt surface, would then
-    // seat its seam vertex at that new angle while the first rim's seam vertex
-    // still sits at the original angle, so the straight lateral seam LINE
-    // between them becomes a chord that bows `R(1 − cos(Δθ/2))` inside the wall
-    // (e.g. Δθ = 90° → 6(1 − 1/√2) = 1.757) and validation rejects it ("edge
-    // lies off Cylinder surface"). The seam vertex already lies at the true
-    // seam angle, so its radial projection onto the plane ⟂ axis is invariant
-    // to any prior rim's re-parameterization — this mirrors the `cap_h` pattern
-    // below (derive from rim-vertex geometry, not the stored surface params).
-    // Fall back to the stored `ref_dir` only if the vertex is unavailable or
-    // the radial component is degenerate.
-    let ref_dir = model
-        .edges
-        .get(rim_edge_id)
-        .and_then(|e| model.vertices.get_position(e.start_vertex))
-        .and_then(|p| {
-            let d = Point3::new(p[0], p[1], p[2]) - origin;
-            (d - axis * d.dot(&axis)).normalize().ok()
-        })
-        .unwrap_or(cylinder.ref_dir);
-
-    let height_limits = cylinder.height_limits.ok_or_else(|| {
-        OperationError::InvalidGeometry(
-            "Closed-edge fillet requires a finite cylinder (height_limits set)".to_string(),
-        )
-    })?;
-    let h_low = height_limits[0];
-    let h_high = height_limits[1];
-
-    // Cap height + lateral wall extent come from the surviving GEOMETRY, NOT the
-    // cylinder surface's stored `height_limits`. A boolean Difference that cuts
-    // this bore can leave `height_limits` describing the un-clipped cutter
-    // extent; and on a THROUGH-hole whose two rims share ONE wall cylinder, the
-    // FIRST rim's surgery (step 7) rebuilds that surface via
-    // `Cylinder::new_finite`, storing the SHORTENED extent as a fresh
-    // `[0, new_height]`. When the shortening picks the wrong end (the pre-fix
-    // `sign` bug below) that stored height is even inverted/negative, so the
-    // SECOND rim mis-reads a bogus "available height" (e.g. -1.5) from
-    // `h_high - h_low` and the collapse guard refuses a rim that has ample wall.
-    // The rim circle lies in the cap plane, so its axial projection is the true
-    // cap height; the lateral face's own vertices give the true available wall.
-    // Fall back to the stored extent only when the geometry is unavailable.
-    let cap_h_geom = model
-        .edges
-        .get(rim_edge_id)
-        .and_then(|e| model.vertices.get_position(e.start_vertex))
-        .map(|p| (Point3::new(p[0], p[1], p[2]) - origin).dot(&axis));
-    let (lat_lo, lat_hi) = face_axial_extent(model, lat_face_id, origin, axis)
-        .unwrap_or((h_low.min(h_high), h_low.max(h_high)));
-    let available_height = lat_hi - lat_lo;
-    // Cap-height fallback: nearest stored bound by the cap-plane normal.
-    let cap_h = cap_h_geom.unwrap_or(if plane.normal.dot(&axis) > 0.0 {
-        h_high
-    } else {
-        h_low
-    });
-
-    // `sign` = +1 when the rim sits at the HIGH axial end of the lateral
-    // cylinder, -1 at the LOW end — i.e. the direction the rolling ball must
-    // RETRACT along the wall (away from the cap, into the body). This is the
-    // *intent* of the old rule ("+1 top rim / -1 bottom rim"), but derived from
-    // GEOMETRY (cap height vs the wall's axial midpoint) instead of the raw
-    // cap-plane normal. On a boolean-cut BLIND/POCKET floor the cap's stored
-    // normal points INTO the material (−axis) while the rim sits at the wall's
-    // HIGH end, so `plane.normal · axis` reported a bottom rim (-1) and the
-    // shortening inverted `new_height_limits` (the −1.5 live bug). This mirrors
-    // the Fix-A pattern the torus-orientation block below already applies (trust
-    // the geometry, not the raw stored normal). Fall back to the normal only for
-    // a degenerate wall where the midpoint test is meaningless.
-    let sign: f64 = if available_height > tol.distance() {
-        if cap_h >= 0.5 * (lat_lo + lat_hi) {
-            1.0
-        } else {
-            -1.0
-        }
-    } else if plane.normal.dot(&axis) > 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
-
-    // Does the rim sit on the cap's OUTER boundary, or on an INNER
-    // (bore/hole) boundary? An annular cap — every tube, washer, or
-    // flange — carries its bore rim in one of the cap face's inner loops.
-    //   * outer rim (radial_out = +1): the cap edge shrinks toward the
-    //     axis to R−r.
-    //   * bore  rim (radial_out = −1): the hole grows away from the axis
-    //     to R+r.
-    let (cap_loop_id, radial_out) = {
-        let cap_face = model
-            .faces
-            .get(cap_face_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap face missing".to_string()))?;
-        let has_rim = |lid| -> bool {
-            model
-                .loops
-                .get(lid)
-                .is_some_and(|l| l.edges.contains(&rim_edge_id))
-        };
-        if has_rim(cap_face.outer_loop) {
-            (cap_face.outer_loop, 1.0_f64)
-        } else if let Some(&inner) = cap_face.inner_loops.iter().find(|&&lid| has_rim(lid)) {
-            (inner, -1.0_f64)
-        } else {
-            return Err(OperationError::InvalidGeometry(
-                "Rim edge not found in cap loop".to_string(),
-            ));
-        }
-    };
-    let inner = radial_out < 0.0;
-    // Cap circle radius after the blend: R−r for an outer rim, R+r for a
-    // bore rim.
-    let cap_r = big_r - radial_out * radius;
-
-    // Geometric preconditions. `r < height` keeps the shortened lateral
-    // cylinder non-degenerate (both rim kinds). The radial gate differs:
-    // an outer rim must keep r < R/2 so the torus doesn't self-pinch
-    // (minor >= major); a bore rim's growing hole must not reach the
-    // cap's outer edge.
-    // AUDIT-H1: numerical safety margins use the caller-supplied tolerance.
-    let margin = tol.distance();
-    if radius >= available_height - margin {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Fillet radius {radius} too large for cylinder rim: exceeds available \
-             cylinder height ({available_height}); the lateral surface would collapse."
-        )));
-    }
-    if inner {
-        let cap_outer_r = face_outer_loop_max_radius(model, cap_face_id, origin, axis);
-        if cap_r >= cap_outer_r - margin {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Fillet radius {radius} too large for bore rim: the rounded bore \
-                 (R+r = {cap_r}) would reach the cap's outer edge ({cap_outer_r})."
-            )));
-        }
-    } else if radius >= big_r * 0.5 - margin {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Fillet radius {radius} too large for cylinder rim: must be strictly \
-             less than half the cylinder radius ({big_r}); the resulting torus \
-             would self-pinch (minor >= major)."
-        )));
-    }
-
-    // After the fillet:
-    //   - cap stays at its original height (cap_h) but its outer
-    //     boundary shrinks from R to (R - r);
-    //   - the lateral cylinder is shortened by r on the cap side, so
-    //     its boundary on that side moves to lat_seam_h.
-    //
-    // `cap_h` and the wall extent (`lat_lo`/`lat_hi`) were derived from geometry
-    // above (trust the geometry, not the stored `height_limits`). Because
-    // `lat_seam_h` retracts from the cap by `radius` toward the wall's interior
-    // (`sign` now names the true axial end), the new extent is ALWAYS the
-    // geometry span with the cap-side bound moved to `lat_seam_h` — sorted and
-    // non-degenerate (the collapse guard above proved `radius < available_height`),
-    // so the shared-wall surface can never again be handed an inverted interval.
-    let lat_seam_h = cap_h - sign * radius;
-
-    let new_height_limits = if sign > 0.0 {
-        [lat_lo, lat_seam_h]
-    } else {
-        [lat_seam_h, lat_hi]
-    };
-
-    // World-frame positions of the two new rim seam vertices.
-    //   v_lat (= old rim seam vertex, repurposed) lives on the lateral
-    //   cylinder at the new shorter height.
-    //   v_cap (= newly created) lives on the cap at the reduced radius.
-    let lat_seam_pos = origin + axis * lat_seam_h + ref_dir * big_r;
-    let cap_seam_pos = origin + axis * cap_h + ref_dir * cap_r;
-
-    // Torus blend center on the cylinder axis at the lateral shrink
-    // height; its axis is the cylinder axis flipped for the rim's
-    // outward direction so v=0 of the parametrisation lies on the
-    // lateral side and v=π/2 on the cap side, regardless of which rim.
-    let torus_center = origin + axis * lat_seam_h;
-    let torus_axis = axis * sign;
-    // Center of the meridional quarter-arc (in the seam plane).
-    let torus_arc_center = torus_center + ref_dir * cap_r;
-
-    // Snapshot the rim edge before mutating anything else.
-    let rim_edge = model
-        .edges
-        .get(rim_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Rim edge not found".to_string()))?
-        .clone();
-    if rim_edge.start_vertex != rim_edge.end_vertex {
-        return Err(OperationError::InvalidGeometry(
-            "Closed-edge fillet invariant violated: rim edge is not a loop".to_string(),
-        ));
-    }
-    let v_lat = rim_edge.start_vertex;
-
-    // Locate the two loops we need to rewrite.
-    let lat_loop_id = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("Lateral face missing".to_string()))?;
-    // (cap_loop_id was resolved above — outer loop for an outer rim, the
-    // matching inner loop for a bore rim.)
-
-    // The lateral seam edge appears twice in the lateral loop (once
-    // forward, once backward) — that's the canonical "seamed face"
-    // pattern. We need both index positions so we can replace them
-    // together with a fresh seam edge whose endpoints reflect v_lat's
-    // new position.
-    let (rim_idx_in_lat, seam_edge_id, seam_idx_first, seam_idx_second) = {
-        let lat_loop = model
-            .loops
-            .get(lat_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Lateral loop missing".to_string()))?;
-        let mut counts: HashMap<EdgeId, Vec<usize>> = HashMap::new();
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            counts.entry(e).or_default().push(i);
-        }
-        let mut rim_idx: Option<usize> = None;
-        let mut seam_id: Option<EdgeId> = None;
-        let mut seam_first: Option<usize> = None;
-        let mut seam_second: Option<usize> = None;
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                rim_idx = Some(i);
-                break;
-            }
-        }
-        for (e, idxs) in &counts {
-            if idxs.len() == 2 {
-                seam_id = Some(*e);
-                seam_first = Some(idxs[0]);
-                seam_second = Some(idxs[1]);
-                break;
-            }
-        }
-        (
-            rim_idx.ok_or_else(|| {
-                OperationError::InvalidGeometry("Rim edge not found in lateral loop".to_string())
-            })?,
-            seam_id.ok_or_else(|| {
-                OperationError::InvalidGeometry(
-                    "Lateral seam edge not found (no duplicate edge in loop)".to_string(),
-                )
-            })?,
-            seam_first.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam first occurrence missing".to_string())
-            })?,
-            seam_second.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam second occurrence missing".to_string())
-            })?,
-        )
-    };
-
-    // Snapshot the seam edge so we preserve its (start, end) vertex
-    // ordering on the replacement.
-    let seam_edge = model
-        .edges
-        .get(seam_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Seam edge not found".to_string()))?
-        .clone();
-
-    let rim_runs_round = runs_round(model, rim_edge_id, axis, ref_dir)?;
-
-    // ---- step 1: mutate v_lat to its new shortened-rim position. ----
-    // Every edge that referenced v_lat (rim, seam) is being rewritten
-    // in this same pass, so the move is safe.
-    if !model
-        .vertices
-        .set_position(v_lat, lat_seam_pos.x, lat_seam_pos.y, lat_seam_pos.z)
-    {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Failed to move lateral seam vertex {v_lat} to new rim position"
-        )));
-    }
-
-    // ---- step 2: create v_cap at the reduced cap radius. ----
-    let tol = Tolerance::default().distance();
-    let v_cap = model
-        .vertices
-        .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, tol);
-
-    // ---- step 3: build the new curves. ----
-    // Cap and lateral trim circles run round the cylinder's axis, whichever way
-    // the rim did: `rim_runs_round` puts that right in the loops' flags.
-    //
-    // Each circle's t = 0 is anchored to `ref_dir`, where its seam vertex
-    // (v_cap, v_lat) sits, as the cone path below anchors to `u_rad`.
-    // `Arc::circle` picks a canonical t = 0 (+X for a Z axis) that agrees
-    // with `ref_dir` only by accident: on a mirrored part (ref_dir = −X) both
-    // circles started half a turn from the vertex they close on, so every
-    // consumer that walks the edge from its vertex doubled back along it.
-    let mut cap_trim_circle = Arc::circle(origin + axis * cap_h, axis, cap_r)
-        .map_err(|e| OperationError::NumericalError(format!("cap trim circle: {e}")))?;
-    cap_trim_circle.x_axis = ref_dir;
-    let mut lat_trim_circle = Arc::circle(torus_center, axis, big_r)
-        .map_err(|e| OperationError::NumericalError(format!("lat trim circle: {e}")))?;
-    lat_trim_circle.x_axis = ref_dir;
-
-    // The seam arc connects v_lat (radial direction at the start) to
-    // v_cap (axial direction at the end) along a quarter-circle in the
-    // meridional plane spanned by (ref_dir, axis*sign). Arc picks its
-    // own canonical x_axis based on the normal it's given, so we
-    // compute start/sweep in the (x_axis, y_axis) frame Arc actually
-    // uses rather than assuming any particular alignment.
-    let normal_arc = ref_dir.cross(&axis) * sign;
-    let seam_arc = {
-        let probe = Arc::new(torus_arc_center, normal_arc, radius, 0.0, 0.0)
-            .map_err(|e| OperationError::NumericalError(format!("seam arc probe: {e}")))?;
-        let x_axis = probe.x_axis;
-        // probe.normal is the normalised version of normal_arc.
-        let y_axis = probe.normal.cross(&x_axis);
-        // The arc starts at v_lat, whose radial offset from the arc
-        // centre is +ref_dir for an outer rim and −ref_dir for a bore
-        // rim (the arc centre sits outside the wall in the bore case).
-        let start_dir = ref_dir * radial_out;
-        let start_a = start_dir.dot(&y_axis).atan2(start_dir.dot(&x_axis));
-        let end_dir = axis * sign;
-        let end_a = end_dir.dot(&y_axis).atan2(end_dir.dot(&x_axis));
-        let mut sweep = end_a - start_a;
-        if sweep > PI {
-            sweep -= TAU;
-        } else if sweep < -PI {
-            sweep += TAU;
-        }
-        Arc::new(torus_arc_center, normal_arc, radius, start_a, sweep)
-            .map_err(|e| OperationError::NumericalError(format!("seam arc: {e}")))?
-    };
-
-    // The new lateral seam line keeps the original edge's (start, end)
-    // vertex IDs — the IDs are unchanged, only their positions have
-    // moved (or v_cap, which didn't exist before).
-    let start_pos = {
-        let v = model.vertices.get(seam_edge.start_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam start vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let end_pos = {
-        let v = model.vertices.get(seam_edge.end_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam end vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let new_seam_line = Line::new(start_pos, end_pos);
-
-    let cap_trim_curve_id = model.curves.add(Box::new(cap_trim_circle));
-    let lat_trim_curve_id = model.curves.add(Box::new(lat_trim_circle));
-    let seam_arc_curve_id = model.curves.add(Box::new(seam_arc));
-    let new_seam_line_id = model.curves.add(Box::new(new_seam_line));
-
-    // ---- step 4: build the new edges. ----
-    // ParameterRange::new(0.0, 1.0) matches `Arc`'s unit
-    // parameterisation (see `Arc::new` → `range = ParameterRange::unit()`)
-    // — using [0, 2π] would clamp every t > 1 to 1 and pile every
-    // sample after the first onto the seam vertex (same trap fixed
-    // in `create_cylinder_topology`).
-    // F7-α: rail/cap/seam edges thread the caller's tolerance so the
-    // F7-δ sew pass can compare gaps against the same value the edge
-    // was built with. `Tolerance::default().distance()` matches the
-    // historical 1e-6 hardcode — no semantic change vs. pre-F7-α.
-    let rail_tol = crate::math::Tolerance::default().distance();
-    let cap_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_cap,
-        v_cap,
-        cap_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let lat_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_lat,
-        lat_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let torus_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_cap,
-        seam_arc_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let new_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        seam_edge.start_vertex,
-        seam_edge.end_vertex,
-        new_seam_line_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-
-    // ---- step 5: replace the rim slot in the cap loop. ----
-    // The cap loop is a single closed circle: it keeps its direction.
-    let cap_orientation = {
-        let cap_loop = model
-            .loops
-            .get(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing".to_string()))?;
-        let mut orient = None;
-        for (i, &e) in cap_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                orient = Some(cap_loop.orientations[i]);
-                break;
-            }
-        }
-        orient.ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim edge not found in cap loop".to_string())
-        })?
-    };
-    {
-        let cap_loop = model
-            .loops
-            .get_mut(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing (mut)".to_string()))?;
-        for (i, edge) in cap_loop.edges.iter_mut().enumerate() {
-            if *edge == rim_edge_id {
-                *edge = cap_trim_edge_id;
-                cap_loop.orientations[i] = cap_orientation == rim_runs_round;
-                break;
-            }
-        }
-    }
-
-    // ---- step 6: replace rim + both seam slots in the lateral loop. ----
-    {
-        let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
-        })?;
-        let rim_orient = lat_loop.orientations[rim_idx_in_lat] == rim_runs_round;
-        let s1 = lat_loop.orientations[seam_idx_first];
-        let s2 = lat_loop.orientations[seam_idx_second];
-        lat_loop.edges[rim_idx_in_lat] = lat_trim_edge_id;
-        lat_loop.orientations[rim_idx_in_lat] = rim_orient;
-        lat_loop.edges[seam_idx_first] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_first] = s1;
-        lat_loop.edges[seam_idx_second] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_second] = s2;
-    }
-
-    // ---- step 7: shorten the lateral cylinder surface. ----
-    // Assign the shortened cylinder to a FRESH surface object and repoint the
-    // lateral face at it, rather than mutating the existing surface in place. A
-    // boolean Difference can leave an ORPHANED cutter-cylinder face (in no
-    // shell) that SHARES this surface object with the live bore wall; shortening
-    // it in place strands the orphan's rim edges off the new (shorter) surface
-    // and — because an orphan is unattributed (`solid_id: None`) —
-    // `validate_solid_scoped` keeps that error and fails the whole fillet on an
-    // otherwise-watertight solid. A fresh surface leaves any such orphan
-    // self-consistent on its original extent, so the model stays globally valid.
-    let new_height = new_height_limits[1] - new_height_limits[0];
-    let new_origin = origin + axis * new_height_limits[0];
-    let new_cylinder = Cylinder::new_finite(new_origin, axis, big_r, new_height)
-        .map_err(|e| OperationError::NumericalError(format!("Shortened cylinder: {e}")))?;
-    let new_lat_surface_id = model.surfaces.add(Box::new(new_cylinder));
-    match model.faces.get_mut(lat_face_id) {
-        Some(f) => f.surface_id = new_lat_surface_id,
-        None => {
-            return Err(OperationError::InvalidGeometry(
-                "Lateral face missing for surface swap".to_string(),
-            ))
-        }
-    }
-
-    // ---- step 8: build the torus surface + blend face. ----
-    let mut torus = Torus::new(torus_center, torus_axis, cap_r, radius)
-        .map_err(|e| OperationError::NumericalError(format!("Torus blend: {e}")))?;
-    // Restrict to the quarter-toroidal sector. The lateral contact is at
-    // radius `big_r`; for an outer rim that is the torus OUTER equator
-    // (v=0, major+minor) so the sector is v ∈ [0, π/2]; for a bore rim it
-    // is the INNER equator (v=π, major−minor) so the sector is
-    // v ∈ [π/2, π]. The cap contact is at v = π/2 in both cases.
-    let v_range = if inner {
-        [FRAC_PI_2, PI]
-    } else {
-        [0.0, FRAC_PI_2]
-    };
-    torus.param_limits = Some([0.0, TAU, v_range[0], v_range[1]]);
-    // Anchor u=0 to the same ref_dir as the cylinder so the torus seam
-    // aligns with the new lateral seam edge.
-    torus.ref_dir = ref_dir;
-    // Outward target at the corner diagonal = sum of the two neighbours'
-    // ORIENTED outward normals. Deriving from the raw `axis·sign` /
-    // `ref_dir·radial_out` is wrong on a boolean-cut BLIND-FLOOR rim: the cap
-    // plane's RAW normal points into the material (−Z) while its face flag is
-    // Backward (true outward +Z), so the `sign` at ~fillet.rs:2135 inverts
-    // `torus_axis` → the target lands exactly perpendicular to the blend normal
-    // → the `>=0` tie-break mis-picks Forward (oriented=false, 200 inconsistent
-    // edges). Building from the oriented FLAGS is the Fix-A pattern (trust the
-    // geometry, not the raw stored normal): floor → Backward (fixed), convex
-    // rims unchanged.
-    let cap_sign = model
-        .faces
-        .get(cap_face_id)
-        .map(|f| f.orientation.sign())
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("cap face missing for blend target".to_string())
-        })?;
-    let lat_sign = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.orientation.sign())
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("lateral face missing for blend target".to_string())
-        })?;
-    let blend_outward_target = plane.normal * cap_sign + ref_dir * lat_sign;
-    // Pick the face orientation by sampling the torus normal at the u=0 SEAM
-    // (where `blend_outward_target` is anchored via `torus.ref_dir`), NOT at the
-    // parametric midpoint u=π. On a symmetric rim (e.g. the blind-bore floor
-    // rim) the far-side normal at u=π cancels the target's `ref_dir` term
-    // exactly, collapsing `normal·target` to 0.0 — and the `>= 0` tie-break then
-    // mis-picks Forward, flipping the torus blend face (oriented=false, 200
-    // inconsistent directed edges). At u=0 the normal is collinear with the
-    // target so the sign is unambiguous. `cone_rim_fillet` already does this for
-    // the identical bug (task #89); `cylinder_rim_fillet` never got the fix.
-    let v_mid = 0.5 * (v_range[0] + v_range[1]);
-    let blend_orientation = orient_face_for_outward_at(&torus, blend_outward_target, 0.0, v_mid)?;
-    let torus_surface_id = model.surfaces.add(Box::new(torus));
-
-    // Loop sequence (parameter-space CCW for the outward-pointing torus).
-    // Outer rim, v ∈ [0, π/2]:  lat(v=0) fwd, seam fwd, cap(v=π/2) back, seam back.
-    // Bore rim,  v ∈ [π/2, π]:  cap(v=π/2) fwd, seam fwd, lat(v=π) back, seam back
-    //   — the lateral edge is now at the higher v, so its slot flips.
-    let mut blend_loop = Loop::new(0, LoopType::Outer);
-    if inner {
-        // The seam runs lateral -> cap (`v_lat` to the cap vertex). After the
-        // cap rim (closed at the cap vertex) the loop goes UP the seam (cap ->
-        // lateral: reversed), back along the lateral rim, and DOWN the seam
-        // (forward). Using it forward first broke the chain -- the loop
-        // walked from the cap vertex onto an edge starting at the lateral
-        // one -- and the face's (u, v) trim polygon self-intersected: a ray
-        // near the seam passed straight through a concave hub fillet.
-        blend_loop.add_edge(cap_trim_edge_id, true);
-        blend_loop.add_edge(torus_seam_edge_id, false);
-        blend_loop.add_edge(lat_trim_edge_id, false);
-        blend_loop.add_edge(torus_seam_edge_id, true);
-    } else {
-        blend_loop.add_edge(lat_trim_edge_id, true);
-        blend_loop.add_edge(torus_seam_edge_id, true);
-        blend_loop.add_edge(cap_trim_edge_id, false);
-        blend_loop.add_edge(torus_seam_edge_id, false);
-    }
-    let blend_loop_id = model.loops.add(blend_loop);
-
-    let mut blend_face = Face::new(0, torus_surface_id, blend_loop_id, blend_orientation);
-    blend_face.outer_loop = blend_loop_id;
-    let blend_face_id = model.faces.add(blend_face);
-    // Measure the minted face's parametric domain from its own boundary
-    // loop - see `measure_and_set_face_uv_bounds`.
-    crate::tessellation::surface::measure_and_set_face_uv_bounds(model, blend_face_id);
-
-    // ---- step 9: cleanup. ----
-    // The original rim edge and seam edge are no longer referenced by
-    // any loop. Curves are append-only in the kernel, so the old
-    // circle/line curves become orphaned but cannot be safely removed
-    // here without a curve-store reference count (out of scope).
-    model.edges.remove(rim_edge_id);
-    model.edges.remove(seam_edge_id);
-
-    Ok((blend_face_id, None))
-}
-
 /// Whether a closed rim runs round `axis`, seen from its own vertex in the
 /// direction `out`. A boolean leaves the rims of a hole running either way.
 pub(super) fn runs_round(
@@ -4389,796 +3371,6 @@ pub(super) fn runs_round(
         .tangent_at(0.0, &model.curves)
         .map_err(|e| OperationError::NumericalError(format!("rim tangent: {e}")))?;
     Ok(tangent.dot(&axis.cross(&out)) > 0.0)
-}
-
-/// Build the torus blend that replaces a plane–cone rim (task #89).
-///
-/// A rolling ball of radius `r` seated in the plane/cone corner traces a
-/// circle about the cone axis, so the blend surface is a `Torus` — exactly as
-/// for the cylinder rim — but the geometry is derived from the cone's slant
-/// rather than a constant radius. We solve the rolling ball at ONE rim point
-/// (its centre + the two surface contacts, from the outward face normals),
-/// then rotational symmetry gives the torus (major = ball-centre radius, minor
-/// = r), the two trim circles, and the meridian seam arc (sweep 90°±half-angle).
-/// The topology surgery is the same seamed-rectangle rewrite
-/// `cylinder_rim_fillet` performs; only the lateral surface shortened in step 7
-/// is a re-trimmed `Cone` (clone + new `height_limits`) instead of a cylinder.
-#[allow(clippy::too_many_lines)]
-fn cone_rim_fillet(
-    model: &mut BRepModel,
-    rim_edge_id: EdgeId,
-    cap_face_id: FaceId,
-    lat_face_id: FaceId,
-    plane: &crate::primitives::surface::Plane,
-    cone: &crate::primitives::surface::Cone,
-    radius: f64,
-    tol: Tolerance,
-) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    use crate::primitives::curve::Arc;
-    use crate::primitives::edge::EdgeOrientation;
-    use crate::primitives::face::Face;
-    use crate::primitives::r#loop::{Loop, LoopType};
-    use crate::primitives::surface::Torus;
-    use std::f64::consts::{PI, TAU};
-
-    let _ = plane; // outward orientation is taken from the face normal, not the raw plane.
-
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Closed-edge cone fillet (edge {rim_edge_id}) radius must be a positive \
-             finite number; got {radius}"
-        )));
-    }
-
-    let axis = cone.axis;
-    let apex = cone.apex;
-
-    // ---- rolling-ball solve at the rim seam point. ----
-    let rim_edge = model
-        .edges
-        .get(rim_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Rim edge not found".to_string()))?
-        .clone();
-    if rim_edge.start_vertex != rim_edge.end_vertex {
-        return Err(OperationError::InvalidGeometry(
-            "Closed-edge fillet invariant violated: rim edge is not a loop".to_string(),
-        ));
-    }
-    let v_lat = rim_edge.start_vertex;
-    let q = {
-        let p = model.vertices.get_position(v_lat).ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim seam vertex missing".to_string())
-        })?;
-        Point3::new(p[0], p[1], p[2])
-    };
-
-    // Axis decomposition about the cone apex.
-    let axial_of = |p: Point3| -> f64 { (p - apex).dot(&axis) };
-    let radial_vec = |p: Point3| -> Vector3 {
-        let d = p - apex;
-        d - axis * d.dot(&axis)
-    };
-    let u_rad = radial_vec(q)
-        .normalize()
-        .map_err(|e| OperationError::NumericalError(format!("cone rim radial dir: {e}")))?;
-
-    // Cap normal is reliable from the planar cap. The cone normal is computed
-    // ANALYTICALLY in the rim meridian: `get_face_oriented_normal` projects the
-    // point to find (u, v), but `create_cone_3d` leaves `cone.ref_dir` offset
-    // from the rim seam (cone-rim-seam-alignment), so the projection lands at a
-    // wrong u and tilts the normal OFF the meridian — which throws the ball
-    // centre off-axis and breaks the rotational symmetry the torus blend needs.
-    // The exact cone outward normal at radius dir `u_rad` is
-    // `cos α·u_rad − sin α·axis` (axis = apex→base); orient it by the probe sign.
-    let n_cap = get_face_oriented_normal(model, cap_face_id, &q)?;
-    let alpha = cone.half_angle;
-    let s = axial_of(q).signum();
-    let mut n_cone = (u_rad * alpha.cos() - axis * (alpha.sin() * s))
-        .normalize()
-        .map_err(|e| OperationError::NumericalError(format!("cone analytic normal: {e}")))?;
-    let n_probe = get_face_oriented_normal(model, lat_face_id, &q)?;
-    if n_cone.dot(&n_probe) < 0.0 {
-        n_cone = n_cone * -1.0;
-    }
-
-    // Convex rim: the ball sits INSIDE the solid along the inward bisector;
-    // each contact is one radius back along the corresponding outward normal
-    // (matches `compute_variable_rolling_ball_positions`' convex branch).
-    let bis = (n_cap + n_cone)
-        .normalize()
-        .map_err(|e| OperationError::NumericalError(format!("cone rim bisector: {e}")))?;
-    let bd = bis.dot(&n_cap);
-    if bd.abs() < tol.parallel_threshold() {
-        return Err(OperationError::NumericalError(
-            "Degenerate plane/cone dihedral at rim (anti-parallel normals)".to_string(),
-        ));
-    }
-    let center = q - bis * (radius / bd);
-    let contact_cap = center + n_cap * radius;
-    let contact_cone = center + n_cone * radius;
-
-    let rho = radial_vec(center).magnitude();
-    if rho <= radius + tol.distance() {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Fillet radius {radius} too large for cone rim: the ball-centre radius \
-             ({rho:.4}) is not greater than the radius; the torus would self-pinch."
-        )));
-    }
-
-    // Torus carrier centred on the axis at the ball-centre height.
-    let torus_center = apex + axis * axial_of(center);
-
-    // Meridian-frame angle of a point about the ball centre (u=0 plane,
-    // ref_dir = u_rad): matches `Torus::evaluate` so the seam arc and the
-    // torus patch boundary coincide.
-    let v_param = |p: Point3| -> f64 {
-        let d = p - center;
-        d.dot(&axis).atan2(d.dot(&u_rad))
-    };
-    let v_cone = v_param(contact_cone);
-    let v_cap = v_param(contact_cap);
-    let mut sweep_v = v_cap - v_cone;
-    if sweep_v > PI {
-        sweep_v -= TAU;
-    } else if sweep_v < -PI {
-        sweep_v += TAU;
-    }
-    let v_end = v_cone + sweep_v;
-    // Keep the natural meridian range (it may straddle the outer equator v=0 by
-    // the cone half-angle); do NOT shift it across the 0/2π seam.
-    let (v0, v1) = (v_cone.min(v_end), v_cone.max(v_end));
-
-    // ---- resolve the cap loop carrying the rim (outer vs bore). ----
-    let cap_loop_id = model
-        .faces
-        .get(cap_face_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Cap face missing".to_string()))?
-        .all_loops()
-        .into_iter()
-        .find(|&l| loop_contains_edge(model, l, rim_edge_id))
-        .ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim edge not found in cap loop".to_string())
-        })?;
-
-    // New seam vertex positions.
-    let lat_seam_pos = contact_cone; // v_lat moves onto the cone contact circle
-    let cap_seam_pos = contact_cap; // v_cap created on the cap contact circle
-
-    // ---- locate the lateral seam edge (the meridian line, twice in loop). ----
-    let lat_loop_id = model
-        .faces
-        .get(lat_face_id)
-        .map(|f| f.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("Lateral face missing".to_string()))?;
-    let (rim_idx_in_lat, seam_edge_id, seam_idx_first, seam_idx_second) = {
-        let lat_loop = model
-            .loops
-            .get(lat_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Lateral loop missing".to_string()))?;
-        let mut counts: HashMap<EdgeId, Vec<usize>> = HashMap::new();
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            counts.entry(e).or_default().push(i);
-        }
-        let mut rim_idx: Option<usize> = None;
-        for (i, &e) in lat_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                rim_idx = Some(i);
-                break;
-            }
-        }
-        let mut seam_id = None;
-        let mut seam_first = None;
-        let mut seam_second = None;
-        for (e, idxs) in &counts {
-            if idxs.len() == 2 {
-                seam_id = Some(*e);
-                seam_first = Some(idxs[0]);
-                seam_second = Some(idxs[1]);
-                break;
-            }
-        }
-        (
-            rim_idx.ok_or_else(|| {
-                OperationError::InvalidGeometry("Rim edge not found in lateral loop".to_string())
-            })?,
-            seam_id.ok_or_else(|| {
-                OperationError::InvalidGeometry(
-                    "Lateral seam edge not found (no duplicate edge in loop)".to_string(),
-                )
-            })?,
-            seam_first.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam first occurrence missing".to_string())
-            })?,
-            seam_second.ok_or_else(|| {
-                OperationError::InvalidGeometry("Seam second occurrence missing".to_string())
-            })?,
-        )
-    };
-    let seam_edge = model
-        .edges
-        .get(seam_edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Seam edge not found".to_string()))?
-        .clone();
-
-    // ---- step 1: move v_lat onto the cone contact circle. ----
-    if !model
-        .vertices
-        .set_position(v_lat, lat_seam_pos.x, lat_seam_pos.y, lat_seam_pos.z)
-    {
-        return Err(OperationError::InvalidGeometry(format!(
-            "Failed to move cone-rim seam vertex {v_lat}"
-        )));
-    }
-    // ---- step 2: create v_cap on the cap contact circle. ----
-    let vtol = Tolerance::default().distance();
-    let v_cap_vertex =
-        model
-            .vertices
-            .add_or_find(cap_seam_pos.x, cap_seam_pos.y, cap_seam_pos.z, vtol);
-
-    // ---- step 3: build the new curves. ----
-    // Each trim circle starts at the seam and runs the way the rim did, so it
-    // takes the rim's place in its loop as it stood. Run the other way, the
-    // cone's two rims go round alike and its boundary goes round twice.
-    let rim_turn = rim_edge
-        .tangent_at(0.0, &model.curves)
-        .map_err(|e| OperationError::NumericalError(format!("cone rim tangent: {e}")))?
-        .dot(&axis.cross(&u_rad))
-        .signum();
-    let trim_circle = |contact: Point3| {
-        Arc::new(
-            apex + axis * axial_of(contact),
-            axis,
-            radial_vec(contact).magnitude(),
-            0.0,
-            rim_turn * TAU,
-        )
-        .map(|mut circle| {
-            circle.x_axis = u_rad;
-            circle
-        })
-        .map_err(|e| OperationError::NumericalError(format!("cone rim trim circle: {e}")))
-    };
-    let cap_trim_circle = trim_circle(contact_cap)?;
-    let lat_trim_circle = trim_circle(contact_cone)?;
-    // Meridian seam arc from v_lat (cone contact) to v_cap (cap contact),
-    // centred on the ball centre, in the (u_rad, axis) plane.
-    let normal_arc = u_rad.cross(&axis);
-    let seam_arc = {
-        let probe = Arc::new(center, normal_arc, radius, 0.0, 0.0)
-            .map_err(|e| OperationError::NumericalError(format!("seam arc probe: {e}")))?;
-        let x_axis = probe.x_axis;
-        let y_axis = probe.normal.cross(&x_axis);
-        let start_dir = (contact_cone - center)
-            .normalize()
-            .map_err(|e| OperationError::NumericalError(format!("seam start dir: {e}")))?;
-        let end_dir = (contact_cap - center)
-            .normalize()
-            .map_err(|e| OperationError::NumericalError(format!("seam end dir: {e}")))?;
-        let start_a = start_dir.dot(&y_axis).atan2(start_dir.dot(&x_axis));
-        let end_a = end_dir.dot(&y_axis).atan2(end_dir.dot(&x_axis));
-        let mut sweep = end_a - start_a;
-        if sweep > PI {
-            sweep -= TAU;
-        } else if sweep < -PI {
-            sweep += TAU;
-        }
-        Arc::new(center, normal_arc, radius, start_a, sweep)
-            .map_err(|e| OperationError::NumericalError(format!("seam arc: {e}")))?
-    };
-    // Recompute the lateral seam line from the (moved) endpoints.
-    let start_pos = {
-        let v = model.vertices.get(seam_edge.start_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam start vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let end_pos = {
-        let v = model.vertices.get(seam_edge.end_vertex).ok_or_else(|| {
-            OperationError::InvalidGeometry("Seam end vertex missing".to_string())
-        })?;
-        Point3::new(v.position[0], v.position[1], v.position[2])
-    };
-    let new_seam_line = Line::new(start_pos, end_pos);
-
-    let cap_trim_curve_id = model.curves.add(Box::new(cap_trim_circle));
-    let lat_trim_curve_id = model.curves.add(Box::new(lat_trim_circle));
-    let seam_arc_curve_id = model.curves.add(Box::new(seam_arc));
-    let new_seam_line_id = model.curves.add(Box::new(new_seam_line));
-
-    // ---- step 4: build the new edges. ----
-    let rail_tol = crate::math::Tolerance::default().distance();
-    let cap_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_cap_vertex,
-        v_cap_vertex,
-        cap_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let lat_trim_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_lat,
-        lat_trim_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let torus_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        v_lat,
-        v_cap_vertex,
-        seam_arc_curve_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-    let new_seam_edge_id = model.edges.add(Edge::new_with_tolerance(
-        0,
-        seam_edge.start_vertex,
-        seam_edge.end_vertex,
-        new_seam_line_id,
-        EdgeOrientation::Forward,
-        ParameterRange::new(0.0, 1.0),
-        rail_tol,
-    ));
-
-    // ---- step 5: replace the rim slot in the cap loop. ----
-    let cap_orientation = {
-        let cap_loop = model
-            .loops
-            .get(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing".to_string()))?;
-        let mut orient = None;
-        for (i, &e) in cap_loop.edges.iter().enumerate() {
-            if e == rim_edge_id {
-                orient = Some(cap_loop.orientations[i]);
-                break;
-            }
-        }
-        orient.ok_or_else(|| {
-            OperationError::InvalidGeometry("Rim edge not found in cap loop".to_string())
-        })?
-    };
-    {
-        let cap_loop = model
-            .loops
-            .get_mut(cap_loop_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Cap loop missing (mut)".to_string()))?;
-        for (i, edge) in cap_loop.edges.iter_mut().enumerate() {
-            if *edge == rim_edge_id {
-                *edge = cap_trim_edge_id;
-                cap_loop.orientations[i] = cap_orientation;
-                break;
-            }
-        }
-    }
-
-    // ---- step 6: replace rim + both seam slots in the lateral loop. ----
-    let rim_orient = {
-        let lat_loop = model.loops.get_mut(lat_loop_id).ok_or_else(|| {
-            OperationError::InvalidGeometry("Lateral loop missing (mut)".to_string())
-        })?;
-        let rim_orient = lat_loop.orientations[rim_idx_in_lat];
-        let s1 = lat_loop.orientations[seam_idx_first];
-        let s2 = lat_loop.orientations[seam_idx_second];
-        lat_loop.edges[rim_idx_in_lat] = lat_trim_edge_id;
-        lat_loop.orientations[rim_idx_in_lat] = rim_orient;
-        lat_loop.edges[seam_idx_first] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_first] = s1;
-        lat_loop.edges[seam_idx_second] = new_seam_edge_id;
-        lat_loop.orientations[seam_idx_second] = s2;
-        rim_orient
-    };
-
-    // ---- step 7: re-trim the cone (shorten on the rim side), on a surface of
-    // its own: other faces may lie on the old one. ----
-    {
-        let [v_bot, v_top] = cone.height_limits.ok_or_else(|| {
-            OperationError::InvalidGeometry(
-                "Closed-edge cone fillet requires a finite cone (height_limits set)".to_string(),
-            )
-        })?;
-        let v_rim = axial_of(q);
-        let v_seam = axial_of(contact_cone);
-        // Replace whichever limit the rim sat on with the shortened seam height.
-        let new_limits = if (v_rim - v_top).abs() <= (v_rim - v_bot).abs() {
-            [v_bot, v_seam]
-        } else {
-            [v_seam, v_top]
-        };
-        let mut new_cone = cone.clone();
-        new_cone.height_limits = Some(new_limits);
-        let surface = model.surfaces.add(Box::new(new_cone));
-        model
-            .faces
-            .get_mut(lat_face_id)
-            .ok_or_else(|| OperationError::InvalidGeometry("Lateral face missing".to_string()))?
-            .surface_id = surface;
-    }
-
-    // ---- step 8: build the torus surface + blend face. ----
-    let mut torus = Torus::new(torus_center, axis, rho, radius)
-        .map_err(|e| OperationError::NumericalError(format!("Torus blend: {e}")))?;
-    torus.ref_dir = u_rad;
-    torus.param_limits = Some([0.0, TAU, v0, v1]);
-    // Outward at the corner diagonal: from the ball centre toward the original
-    // sharp rim point.
-    let blend_outward_target = q - center;
-    // Sample the torus normal at the SEAM (u = 0), NOT the parametric midpoint
-    // (u = π). The blend sweeps the full major circle (u ∈ [0, 2π]); its
-    // midpoint lands on the FAR side of the axis, where the surface's outward
-    // radial component is −u_rad — the opposite sign to the seam where the
-    // outward `target` (q − centre, anchored at u_rad) was derived. Comparing
-    // the far-side normal to the near-side target flips the orientation pick,
-    // winding the whole blend inward (mis-oriented mesh: `oriented == false`).
-    // The seam u = 0 is exactly where `q`, `center` and the target live, so the
-    // surface normal there is collinear with the outward target and the sign is
-    // unambiguous. v is taken at the meridian midpoint (well inside [v0, v1],
-    // away from the trim boundaries).
-    let v_mid = 0.5 * (v0 + v1);
-    let blend_orientation = orient_face_for_outward_at(&torus, blend_outward_target, 0.0, v_mid)?;
-    let torus_surface_id = model.surfaces.add(Box::new(torus));
-
-    let mut blend_loop = Loop::new(0, LoopType::Outer);
-    // Each circle is run here against the way the face beside it runs it.
-    blend_loop.add_edge(lat_trim_edge_id, !rim_orient);
-    blend_loop.add_edge(torus_seam_edge_id, true);
-    blend_loop.add_edge(cap_trim_edge_id, rim_orient);
-    blend_loop.add_edge(torus_seam_edge_id, false);
-    let blend_loop_id = model.loops.add(blend_loop);
-
-    let mut blend_face = Face::new(0, torus_surface_id, blend_loop_id, blend_orientation);
-    blend_face.outer_loop = blend_loop_id;
-    let blend_face_id = model.faces.add(blend_face);
-    // Measure the minted face's parametric domain from its own boundary
-    // loop - see `measure_and_set_face_uv_bounds`.
-    crate::tessellation::surface::measure_and_set_face_uv_bounds(model, blend_face_id);
-
-    // ---- step 9: cleanup. ----
-    model.edges.remove(rim_edge_id);
-    model.edges.remove(seam_edge_id);
-
-    Ok((blend_face_id, None))
-}
-
-/// Compute rolling ball positions for variable radius.
-///
-/// Convexity classification is shared with `compute_rolling_ball_positions`
-/// — a single signed-dihedral measurement at the edge midpoint
-/// (`robust_face_angle` on outward-oriented normals + the loop-aligned
-/// tangent) determines whether the ball sits inside the solid (convex
-/// edge) or in the cavity (concave edge), and that classification is
-/// then committed to every sample along the edge. The previous
-/// `normal1·normal2 < 0` heuristic was orientation-dependent and
-/// flipped on perpendicular box edges (dot = 0 → wrong branch),
-/// producing concave fillets on edges that should have been convex.
-fn compute_variable_rolling_ball_positions(
-    model: &BRepModel,
-    edge: &Edge,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    start_radius: f64,
-    end_radius: f64,
-    tol: Tolerance,
-) -> OperationResult<RollingBallData> {
-    let num_samples = 20;
-    let mut data = RollingBallData {
-        centers: Vec::with_capacity(num_samples + 1),
-        contacts1: Vec::with_capacity(num_samples + 1),
-        contacts2: Vec::with_capacity(num_samples + 1),
-        parameters: Vec::with_capacity(num_samples + 1),
-        radii: Vec::with_capacity(num_samples + 1),
-        tolerance: tol,
-    };
-
-    // Signed-dihedral classification at midpoint — see the matching
-    // block in `compute_rolling_ball_positions` for the full
-    // derivation. Briefly: convex ⇒ ball inside solid along -bisector
-    // and contact = center + r·n; concave ⇒ ball in cavity along
-    // +bisector and contact = center - r·n.
-    let edge_midpoint = edge.evaluate(0.5, &model.curves)?;
-    let face1_mid_normal = get_face_oriented_normal(model, face1_id, &edge_midpoint)?;
-    let face2_mid_normal = get_face_oriented_normal(model, face2_id, &edge_midpoint)?;
-    // Fix A: tangent handedness from face1's outward normal + interior
-    // geometry, not the (Difference-stale) loop flag. See
-    // `edge_classification::geometry_signed_edge_tangent`.
-    let edge_tangent_in_loop =
-        crate::operations::edge_classification::geometry_signed_edge_tangent(
-            model,
-            edge_id,
-            face1_id,
-            &face1_mid_normal,
-            &edge_midpoint,
-        )?;
-    let dihedral_angle = robust_face_angle(
-        &face1_mid_normal,
-        &face2_mid_normal,
-        &edge_tangent_in_loop,
-        &Tolerance::default(),
-    )
-    .map_err(|e| OperationError::NumericalError(format!("Dihedral angle failed: {:?}", e)))?;
-    let (offset_sign, contact_sign) = if dihedral_angle > 0.0 {
-        (-1.0, 1.0)
-    } else {
-        (1.0, -1.0)
-    };
-
-    for i in 0..=num_samples {
-        let t = i as f64 / num_samples as f64;
-        data.parameters.push(t);
-
-        let radius = start_radius + t * (end_radius - start_radius);
-        data.radii.push(radius);
-
-        // Validate edge differentiability at this sample (tangent value
-        // is unused — we only fail if the edge is non-differentiable).
-        let edge_point = edge.evaluate(t, &model.curves)?;
-        edge.tangent_at(t, &model.curves)?;
-
-        let normal1 = get_face_oriented_normal(model, face1_id, &edge_point)?;
-        let normal2 = get_face_oriented_normal(model, face2_id, &edge_point)?;
-
-        let bisector = (normal1 + normal2).normalize().map_err(|e| {
-            OperationError::NumericalError(format!("Bisector normalization failed: {:?}", e))
-        })?;
-        let bisector_dot_n1 = bisector.dot(&normal1);
-        // AUDIT-H1: bisector · n1 == sin(angle between bisector and the
-        // face plane); near zero means the bisector lies in the plane,
-        // i.e. the two face normals are anti-parallel (knife-edge
-        // dihedral). Threshold from the caller-supplied tolerance via
-        // `parallel_threshold` (= sin(angle()))).
-        if bisector_dot_n1.abs() < tol.parallel_threshold() {
-            return Err(OperationError::NumericalError(
-                "Bisector orthogonal to face normal — degenerate dihedral".to_string(),
-            ));
-        }
-        let offset_distance = radius / bisector_dot_n1;
-
-        let fillet_center = edge_point + bisector * (offset_sign * offset_distance);
-        data.centers.push(fillet_center);
-
-        let contact1 = fillet_center + normal1 * (contact_sign * radius);
-        let contact2 = fillet_center + normal2 * (contact_sign * radius);
-
-        data.contacts1.push(contact1);
-        data.contacts2.push(contact2);
-    }
-
-    Ok(data)
-}
-
-/// Create a function-based radius fillet.
-///
-/// The radius function `r(t)` is sampled along the edge parameter; the
-/// resulting profile drives the rolling-ball construction directly so
-/// arbitrary radius variation (linear, quadratic, sigmoid, polyline,
-/// any user-supplied closure) is honored exactly. If the function is
-/// near-constant within 1% relative tolerance, this collapses to the
-/// constant-radius fast path for the cylindrical/toroidal patches.
-fn create_function_radius_fillet(
-    model: &mut BRepModel,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    radius_fn: &dyn Fn(f64) -> f64,
-    blend_graph: &BlendGraph,
-    tol: Tolerance,
-) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    // Validate the function over the full edge parameter at the same
-    // density used by the rolling-ball construction — we don't want
-    // to discover a non-finite radius midway through surface assembly.
-    let mut radii = Vec::with_capacity(FUNCTION_RADIUS_SAMPLES + 1);
-    for i in 0..=FUNCTION_RADIUS_SAMPLES {
-        let t = i as f64 / FUNCTION_RADIUS_SAMPLES as f64;
-        let r = radius_fn(t);
-        if !r.is_finite() || r <= 0.0 {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Radius function returned invalid value {} at t={:.3}",
-                r, t
-            )));
-        }
-        radii.push(r);
-    }
-
-    // Constant-radius shortcut: if every sample lies within 1% of the
-    // mean, the cylindrical/toroidal exact path is faster and produces
-    // a smaller (and analytically simpler) surface than the NURBS path.
-    let r_mean = radii.iter().copied().sum::<f64>() / radii.len() as f64;
-    let r_max_dev = radii
-        .iter()
-        .map(|r| (r - r_mean).abs())
-        .fold(0.0_f64, f64::max);
-    if r_mean > 0.0 && r_max_dev / r_mean < 0.01 {
-        return create_constant_radius_fillet(
-            model,
-            edge_id,
-            face1_id,
-            face2_id,
-            r_mean,
-            blend_graph,
-            tol,
-        );
-    }
-
-    // Variable path: build rolling-ball data using the function-derived
-    // radii directly, then route through the same NURBS surface
-    // construction the start/end variant uses.
-    let edge = model
-        .edges
-        .get(edge_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".to_string()))?
-        .clone();
-    let rolling_ball_data = compute_function_rolling_ball_positions(
-        model, &edge, edge_id, face1_id, face2_id, &radii, tol,
-    )?;
-    let fillet_surface = create_rolling_ball_surface(&rolling_ball_data)?;
-
-    // Same surface-iso-curve cap-sampling as the linear variable-radius
-    // path — see the docstring there for the orientation rationale.
-    // A non-constant radius profile (function radius) makes the
-    // surface's cross-section plane tilt with `dr/du`, so the
-    // perpendicular-plane Arc cap drifts off the surface.
-    let ((surf_u_min, surf_u_max), (surf_v_min, surf_v_max)) = fillet_surface.parameter_bounds();
-    let cap_v0_curve = sample_cap_iso_curve(&*fillet_surface, surf_u_min, surf_v_max, surf_v_min)?;
-    let cap_v1_curve = sample_cap_iso_curve(&*fillet_surface, surf_u_max, surf_v_min, surf_v_max)?;
-
-    let surface_id = model.surfaces.add(fillet_surface);
-
-    let (trim_curve1, trim_curve2) =
-        compute_fillet_trim_curves(model, &rolling_ball_data, face1_id, face2_id)?;
-
-    let cap_v0_center = *rolling_ball_data
-        .centers
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v1_center = *rolling_ball_data
-        .centers
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball centers empty".to_string()))?;
-    let cap_v0_radius = *rolling_ball_data
-        .radii
-        .first()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-    let cap_v1_radius = *rolling_ball_data
-        .radii
-        .last()
-        .ok_or_else(|| OperationError::InvalidGeometry("Rolling-ball radii empty".to_string()))?;
-
-    create_trimmed_fillet_face(
-        model,
-        surface_id,
-        edge_id,
-        face1_id,
-        face2_id,
-        trim_curve1,
-        trim_curve2,
-        cap_v0_center,
-        cap_v1_center,
-        cap_v0_radius,
-        cap_v1_radius,
-        Some((cap_v0_curve, cap_v1_curve)),
-    )
-}
-
-/// Build rolling-ball data using a caller-supplied per-sample radius
-/// profile. Identical geometry as `compute_variable_rolling_ball_positions`
-/// but with arbitrary radii instead of linear interpolation between
-/// start/end.
-fn compute_function_rolling_ball_positions(
-    model: &BRepModel,
-    edge: &Edge,
-    edge_id: EdgeId,
-    face1_id: FaceId,
-    face2_id: FaceId,
-    radii: &[f64],
-    tol: Tolerance,
-) -> OperationResult<RollingBallData> {
-    let num_samples = radii.len() - 1;
-    let mut data = RollingBallData {
-        centers: Vec::with_capacity(radii.len()),
-        contacts1: Vec::with_capacity(radii.len()),
-        contacts2: Vec::with_capacity(radii.len()),
-        parameters: Vec::with_capacity(radii.len()),
-        radii: Vec::with_capacity(radii.len()),
-        tolerance: tol,
-    };
-
-    // Same midpoint signed-dihedral classification as the variable /
-    // constant paths — see `compute_rolling_ball_positions` for the
-    // geometric derivation.
-    let edge_midpoint = edge.evaluate(0.5, &model.curves)?;
-    let face1_mid_normal = get_face_oriented_normal(model, face1_id, &edge_midpoint)?;
-    let face2_mid_normal = get_face_oriented_normal(model, face2_id, &edge_midpoint)?;
-    // Fix A: tangent handedness from face1's outward normal + interior
-    // geometry, not the (Difference-stale) loop flag. See
-    // `edge_classification::geometry_signed_edge_tangent`.
-    let edge_tangent_in_loop =
-        crate::operations::edge_classification::geometry_signed_edge_tangent(
-            model,
-            edge_id,
-            face1_id,
-            &face1_mid_normal,
-            &edge_midpoint,
-        )?;
-    let dihedral_angle = robust_face_angle(
-        &face1_mid_normal,
-        &face2_mid_normal,
-        &edge_tangent_in_loop,
-        &Tolerance::default(),
-    )
-    .map_err(|e| OperationError::NumericalError(format!("Dihedral angle failed: {:?}", e)))?;
-    let (offset_sign, contact_sign) = if dihedral_angle > 0.0 {
-        (-1.0, 1.0)
-    } else {
-        (1.0, -1.0)
-    };
-
-    for (i, &radius) in radii.iter().enumerate() {
-        let t = i as f64 / num_samples as f64;
-        data.parameters.push(t);
-        data.radii.push(radius);
-
-        let edge_point = edge.evaluate(t, &model.curves)?;
-        edge.tangent_at(t, &model.curves)?;
-
-        let normal1 = get_face_oriented_normal(model, face1_id, &edge_point)?;
-        let normal2 = get_face_oriented_normal(model, face2_id, &edge_point)?;
-
-        let bisector = (normal1 + normal2).normalize().map_err(|e| {
-            OperationError::NumericalError(format!("Bisector normalization failed: {:?}", e))
-        })?;
-        let bisector_dot_n1 = bisector.dot(&normal1);
-        // AUDIT-H1: see matching block in
-        // `compute_variable_rolling_ball_positions`.
-        if bisector_dot_n1.abs() < tol.parallel_threshold() {
-            return Err(OperationError::NumericalError(
-                "Bisector orthogonal to face normal — degenerate dihedral".to_string(),
-            ));
-        }
-        let offset_distance = radius / bisector_dot_n1;
-
-        let fillet_center = edge_point + bisector * (offset_sign * offset_distance);
-        data.centers.push(fillet_center);
-        data.contacts1
-            .push(fillet_center + normal1 * (contact_sign * radius));
-        data.contacts2
-            .push(fillet_center + normal2 * (contact_sign * radius));
-    }
-
-    Ok(data)
-}
-
-/// Resample an arbitrary-length radius array onto a fixed `target_len`
-/// uniform grid via linear interpolation. Required because the
-/// rolling-ball pipeline samples 21 points (`0..=20`) but the
-/// `VariableRadiusFillet` surface uses 20 control points in u —
-/// without resampling the surface and the trimming data drift apart.
-fn resample_radii_uniform(radii: &[f64], target_len: usize) -> Vec<f64> {
-    if radii.is_empty() || target_len == 0 {
-        return Vec::new();
-    }
-    if radii.len() == target_len {
-        return radii.to_vec();
-    }
-    let mut out = Vec::with_capacity(target_len);
-    let last = radii.len() - 1;
-    for j in 0..target_len {
-        // Map j ∈ [0, target_len-1] → s ∈ [0, last]
-        let s = if target_len == 1 {
-            0.0
-        } else {
-            j as f64 * (last as f64) / (target_len - 1) as f64
-        };
-        let i = (s.floor() as usize).min(last);
-        let i_next = (i + 1).min(last);
-        let frac = s - i as f64;
-        out.push(radii[i] * (1.0 - frac) + radii[i_next] * frac);
-    }
-    out
 }
 
 /// Describes one filleted edge-blend surface adjacent to a vertex.
@@ -5240,7 +3432,7 @@ struct IncidentEdgeClassification {
 ///
 ///   * Raw [`Cylinder`] — produced by the pre-F4-α path and by
 ///     a handful of specialised closed-edge specialisations
-///     (`cylinder_rim_fillet`).
+///     (`coaxial_rim`).
 ///   * [`CylindricalFillet`] — the F4-α analytic dispatch output
 ///     for plane/plane and coaxial-cylinder/cylinder edges. Even
 ///     though it reports `SurfaceType::Cylinder`, it is a distinct
@@ -8325,21 +6517,11 @@ struct RollingBallData {
     parameters: Vec<f64>,
     /// Radius at each position
     radii: Vec<f64>,
-    /// Tolerance threaded from the caller's `FilletOptions::common.tolerance`.
-    ///
-    /// AUDIT-H1: replaces hardcoded `1e-6` literals previously embedded in
-    /// the `is_edge_straight` / `is_radius_constant` heuristics. Callers
-    /// (constant/variable/function/closed-edge paths) populate this from
-    /// the operation options so the user's tolerance setting flows through
-    /// the rolling-ball surface-type classifier instead of being silently
-    /// pinned at default.
-    tolerance: Tolerance,
 }
 
 /// Convert a F3-α [`SpineRail`](super::spine_solver::SpineRail) into the
 /// legacy [`RollingBallData`] shape so the existing downstream pipeline
-/// (`create_rolling_ball_surface`, `compute_fillet_trim_curves`, cap
-/// construction) consumes analytic-arm output without modification.
+/// (the blend surface, the trim curves, the caps) consumes analytic-arm output without modification.
 ///
 /// This is the parallel-deployment bridge: F3-α produces a richer
 /// `SpineRail` (with explicit `solver_kind` + spine/rail curves), but
@@ -8348,7 +6530,6 @@ struct RollingBallData {
 /// delete this converter.
 fn rolling_ball_data_from_spine_rail(
     spine_rail: &super::spine_solver::SpineRail,
-    tolerance: Tolerance,
 ) -> RollingBallData {
     let n = spine_rail.samples.len();
     let mut data = RollingBallData {
@@ -8357,7 +6538,6 @@ fn rolling_ball_data_from_spine_rail(
         contacts2: Vec::with_capacity(n),
         parameters: Vec::with_capacity(n),
         radii: Vec::with_capacity(n),
-        tolerance,
     };
     for s in &spine_rail.samples {
         data.parameters.push(s.edge_parameter);
@@ -8414,33 +6594,6 @@ pub(crate) fn get_face_oriented_normal(
         OperationError::NumericalError(format!("Surface normal evaluation failed: {:?}", e))
     })?;
     Ok(normal * face.orientation.sign())
-}
-
-/// Create surface from rolling ball data.
-///
-/// **Legacy heuristic dispatch** retained for callers that do not
-/// produce a [`SpineRail`] — today that is exclusively the variable-
-/// radius path (`create_variable_radius_fillet`) which still routes
-/// through `compute_variable_rolling_ball_positions`'s legacy
-/// bisector. The constant-radius path now goes through
-/// [`create_blend_surface_for_carrier`] which dispatches on the
-/// solver's `solver_kind` rather than re-deriving the geometry from
-/// sample arrays.
-fn create_rolling_ball_surface(data: &RollingBallData) -> OperationResult<Box<dyn Surface>> {
-    // Analyze the rolling ball data to determine surface type
-    let is_straight_edge = is_edge_straight(data);
-    let is_constant_radius = is_radius_constant(data);
-
-    if is_straight_edge && is_constant_radius {
-        // Create cylindrical fillet
-        create_cylindrical_fillet_surface(data)
-    } else if !is_straight_edge && is_constant_radius {
-        // Create toroidal fillet
-        create_toroidal_fillet_surface(data)
-    } else {
-        // Create general NURBS fillet for variable radius
-        create_nurbs_fillet_surface(data)
-    }
 }
 
 /// F4-α — carrier-driven blend surface construction.
@@ -8560,7 +6713,6 @@ fn build_toroidal_kpart_plane_cylinder(
     face_b_id: FaceId,
 ) -> OperationResult<Box<dyn Surface>> {
     use crate::primitives::curve::Arc;
-    use crate::primitives::surface::Cylinder;
 
     let fillet_radius = match data.radii.first() {
         Some(&r) if r > 0.0 => r,
@@ -8653,7 +6805,6 @@ fn build_toroidal_kpart_plane_sphere(
     face_b_id: FaceId,
 ) -> OperationResult<Box<dyn Surface>> {
     use crate::primitives::curve::Arc;
-    use crate::primitives::surface::Sphere;
 
     let fillet_radius = match data.radii.first() {
         Some(&r) if r > 0.0 => r,
@@ -8766,66 +6917,6 @@ fn read_sphere_face(
     None
 }
 
-/// Check if edge is straight within tolerance.
-///
-/// AUDIT-H1: the parallel-vectors threshold is now derived from the
-/// caller-supplied tolerance via `Tolerance::parallel_threshold()`
-/// (which returns `sin(angle())`). For unit vectors `v1_norm`,
-/// `v2_norm` the cross-product magnitude equals `sin(θ)`, so
-/// comparing `|v1_norm × v2_norm|² > parallel_threshold²` reads
-/// "are these spine sample directions misaligned by more than the
-/// configured angle tolerance".
-fn is_edge_straight(data: &RollingBallData) -> bool {
-    if data.centers.len() < 3 {
-        return true;
-    }
-
-    // Check if all centers are collinear
-    let v1 = data.centers[1] - data.centers[0];
-    let v1_norm = match v1.normalize() {
-        Ok(n) => n,
-        Err(_) => return true,
-    };
-
-    let parallel_sq = data.tolerance.parallel_threshold().powi(2);
-
-    for i in 2..data.centers.len() {
-        let v2 = data.centers[i] - data.centers[0];
-        let v2_norm = match v2.normalize() {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-
-        let cross = v1_norm.cross(&v2_norm);
-        if cross.magnitude_squared() > parallel_sq {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Check if radius is constant within the caller-supplied distance
-/// tolerance.
-///
-/// AUDIT-H1: replaces hardcoded `1e-6` with `data.tolerance.distance()`,
-/// the value threaded through `FilletOptions::common.tolerance`.
-fn is_radius_constant(data: &RollingBallData) -> bool {
-    if data.radii.is_empty() {
-        return true;
-    }
-
-    let first_radius = data.radii[0];
-    let radius_tol = data.tolerance.distance();
-    for &radius in &data.radii[1..] {
-        if (radius - first_radius).abs() > radius_tol {
-            return false;
-        }
-    }
-
-    true
-}
-
 /// Create cylindrical fillet surface
 fn create_cylindrical_fillet_surface(data: &RollingBallData) -> OperationResult<Box<dyn Surface>> {
     // Create spine curve from edge centers
@@ -8859,32 +6950,23 @@ fn create_toroidal_fillet_surface(data: &RollingBallData) -> OperationResult<Box
     Ok(Box::new(fillet))
 }
 
-/// Create NURBS fillet surface for variable radius
+/// Create the spline surface through the ball's arcs.
 fn create_nurbs_fillet_surface(data: &RollingBallData) -> OperationResult<Box<dyn Surface>> {
-    // Create spine curve
-    let spine = create_spine_curve_from_points(&data.centers)?;
-
-    // Create contact curves
-    let contact1 = create_curve_from_points(&data.contacts1)?;
-    let contact2 = create_curve_from_points(&data.contacts2)?;
-
-    // Resample the rolling-ball radii onto the surface's u-sampling
-    // density (20). The previous implementation collapsed the entire
-    // radius profile to its endpoints — `VariableRadiusFillet::new`
-    // would then linearly interpolate, discarding any non-linear
-    // variation the caller had provided. `with_radius_profile` honors
-    // every sample independently.
-    let resampled_radii = resample_radii_uniform(&data.radii, 20);
-
-    let fillet =
-        VariableRadiusFillet::with_radius_profile(spine, resampled_radii, contact1, contact2)
-            .map_err(|e| {
-                OperationError::NumericalError(format!(
-                    "Failed to create variable radius fillet: {:?}",
-                    e
-                ))
-            })?;
-
+    let feet = data.contacts1.iter().zip(&data.contacts2);
+    let balls: Vec<BallSection> = data
+        .parameters
+        .iter()
+        .zip(&data.centers)
+        .zip(feet)
+        .map(|((&at, &centre), (&a, &b))| BallSection {
+            at,
+            centre,
+            feet: [a, b],
+        })
+        .collect();
+    let fillet = VariableRadiusFillet::through_balls(&[balls]).map_err(|e| {
+        OperationError::NumericalError(format!("Failed to create variable radius fillet: {e:?}"))
+    })?;
     Ok(Box::new(fillet))
 }
 
@@ -8918,46 +7000,6 @@ fn create_curve_from_points(points: &[Point3]) -> OperationResult<Box<dyn Curve>
 /// Create spine curve from edge center points
 fn create_spine_curve_from_points(points: &[Point3]) -> OperationResult<Box<dyn Curve>> {
     create_curve_from_points(points)
-}
-
-/// Compute trim curves for fillet on adjacent faces
-fn compute_fillet_trim_curves(
-    model: &BRepModel,
-    data: &RollingBallData,
-    face1_id: FaceId,
-    face2_id: FaceId,
-) -> OperationResult<(Vec<Point3>, Vec<Point3>)> {
-    // For trim curve computation, we use the contact curves from the rolling ball data
-    // The actual fillet surface is created separately
-
-    // Get adjacent surfaces
-    let face1 = model
-        .faces
-        .get(face1_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Face1 not found".to_string()))?;
-    let face2 = model
-        .faces
-        .get(face2_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Face2 not found".to_string()))?;
-
-    // Validate both surfaces exist; the trim curves come straight from
-    // the rolling-ball data so the surface bodies themselves are not
-    // needed here.
-    model
-        .surfaces
-        .get(face1.surface_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Surface1 not found".to_string()))?;
-    model
-        .surfaces
-        .get(face2.surface_id)
-        .ok_or_else(|| OperationError::InvalidGeometry("Surface2 not found".to_string()))?;
-
-    // Use the contact curves from the rolling ball data directly
-    // These represent where the fillet will meet the adjacent faces
-    let trim_points1 = data.contacts1.clone();
-    let trim_points2 = data.contacts2.clone();
-
-    Ok((trim_points1, trim_points2))
 }
 
 /// Build a circular-arc cap edge that closes the fillet face's outer
@@ -9017,47 +7059,37 @@ fn build_cap_arc(
         .map_err(|e| OperationError::NumericalError(format!("Cap arc construction: {:?}", e)))
 }
 
-/// Sample an iso-parametric curve on a fillet surface as a `Box<dyn Curve>`,
-/// used to build cap edges on variable-radius / function-radius fillet
-/// blends where the swept-surface boundary at `u = u_min` / `u = u_max`
-/// is no longer a planar circular arc. When `dr/du ≠ 0` the rolling-ball
-/// cross-section plane tilts in proportion to the radius gradient and a
-/// perpendicular-plane `Arc` cap drifts off the surface. Sampling the
-/// actual surface iso-curve keeps the cap on the surface boundary by
-/// construction.
-///
-/// `v_start` / `v_end` may be supplied in either order so the caller can
-/// match the cap-edge orientation expected by the blend-loop traversal:
-/// the v-sweep walks linearly from `v_start` to `v_end`.
-fn sample_cap_iso_curve(
-    surface: &dyn Surface,
-    u_fixed: f64,
-    v_start: f64,
-    v_end: f64,
-) -> OperationResult<Box<dyn Curve>> {
-    // 31 samples along the v-iso-curve at fixed u. The cap is a short
-    // arc (rolling-ball cross-section, length ≈ r · π/2 ≈ 0.6-1.5 plane
-    // units for typical sub-mm-to-mm radii), so 31 samples ≈ 1 sample
-    // per 0.03 plane units. This gives the degree-3 NURBS least-squares
-    // fit enough constraints to hug the iso-curve to well within the
-    // 1e-3 surface-residence tolerance pinned by the cap-validation tests
-    // — `fit_to_points` is least-squares (not interpolation), so under-
-    // sampling lets the fit drift mid-cap even though both endpoints
-    // are pinned.
-    const NUM_SAMPLES: usize = 31;
-    let mut points = Vec::with_capacity(NUM_SAMPLES);
-    for i in 0..NUM_SAMPLES {
-        let s = i as f64 / (NUM_SAMPLES - 1) as f64;
-        let v = v_start + s * (v_end - v_start);
-        let p = surface.point_at(u_fixed, v).map_err(|e| {
-            OperationError::NumericalError(format!(
-                "Cap iso-curve sample at (u={u_fixed}, v={v}) failed: {:?}",
-                e
-            ))
-        })?;
-        points.push(p);
-    }
-    create_curve_from_points(&points)
+/// The curve through the points a ball touches a face in.
+fn trail(points: &[Point3]) -> OperationResult<Box<dyn Curve>> {
+    use crate::math::surface_intersection::{intersection_curve_to_nurbs, IntersectionCurve};
+    use crate::primitives::curve::NurbsCurve;
+
+    let failed = |e: String| OperationError::NumericalError(format!("fillet trim curve: {e}"));
+    let curve = intersection_curve_to_nurbs(
+        &IntersectionCurve {
+            points: points.to_vec(),
+            params1: vec![(0.0, 0.0); points.len()],
+            params2: vec![(0.0, 0.0); points.len()],
+            tangents: vec![Vector3::X; points.len()],
+            is_closed: false,
+        },
+        3,
+    )
+    .map_err(|e| failed(format!("{e:?}")))?;
+    let curve = NurbsCurve::new(
+        curve.degree,
+        curve.control_points,
+        curve.weights,
+        curve.knots.values().to_vec(),
+    )
+    .map_err(|e| failed(e.to_string()))?;
+    Ok(Box::new(curve))
+}
+
+/// Where a curve starts and ends.
+fn curve_ends(curve: &dyn Curve) -> OperationResult<[Point3; 2]> {
+    let range = curve.parameter_range();
+    Ok([curve.point_at(range.start)?, curve.point_at(range.end)?])
 }
 
 /// Create trimmed fillet face.
@@ -9068,41 +7100,23 @@ fn sample_cap_iso_curve(
 /// trim curves collapse onto the original edge endpoints and no F3/F4
 /// cap insertion is needed).
 ///
-/// `cap_v0_center` / `cap_v1_center` are the rolling-ball centers at the
-/// V0 and V1 ends of the original edge (== fillet-surface axis at the
-/// caps). `cap_v0_radius` / `cap_v1_radius` are the rolling-ball radii at
-/// those ends. Together they define the circular-arc cross-section the
-/// blend face's natural boundary takes at each cap; the cap edges are
-/// constructed as those arcs so the loop boundary tracks the fillet
-/// surface instead of cutting a chord across it.
-///
-/// `cap_curve_overrides`: optional caller-supplied cap curves
-/// `(cap_v0_curve, cap_v1_curve)`. When `None`, the function builds a
-/// circular `Arc` cap in the plane perpendicular to the edge axis — the
-/// natural cross-section for a constant-radius rolling-ball sweep
-/// (cylindrical or toroidal fillet surface). When `Some`, the supplied
-/// curves are used verbatim. This is required for variable-radius and
-/// function-radius fillets where the rolling-ball cross-section plane
-/// tilts in proportion to `dr/du` and the swept-surface boundary at
-/// `u = u_min` / `u = u_max` is no longer a planar circular arc — the
-/// caller samples the surface's actual iso-curve and passes a NURBS so
-/// the cap stays on the surface boundary.
+/// `feet` are the curves the ball touches the first and the second face in, from
+/// the edge's start; `ends` its centre and radius at the two ends. `caps` are the
+/// curves it ends in, at the start from the second face to the first and at the
+/// end back; without them it ends square to the edge, in the ball's own arcs.
 fn create_trimmed_fillet_face(
     model: &mut BRepModel,
     surface_id: u32,
     edge_id: EdgeId,
     face1_id: FaceId,
     face2_id: FaceId,
-    trim_curve1: Vec<Point3>,
-    trim_curve2: Vec<Point3>,
-    cap_v0_center: Point3,
-    cap_v1_center: Point3,
-    cap_v0_radius: f64,
-    cap_v1_radius: f64,
-    cap_curve_overrides: Option<(Box<dyn Curve>, Box<dyn Curve>)>,
+    feet: [Box<dyn Curve>; 2],
+    ends: [(Point3, f64); 2],
+    caps: Option<Caps>,
 ) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
-    use crate::math::surface_intersection::intersection_curve_to_nurbs;
     use crate::primitives::r#loop::Loop;
+
+    let [(cap_v0_center, cap_v0_radius), (cap_v1_center, cap_v1_radius)] = ends;
 
     // Get the original edge for start/end vertices
     let original_edge = model
@@ -9114,61 +7128,11 @@ fn create_trimmed_fillet_face(
     let start_vertex = original_edge.start_vertex;
     let end_vertex = original_edge.end_vertex;
 
-    // Create curves for trim boundaries
-    let trim_curve1_math = intersection_curve_to_nurbs(
-        &crate::math::surface_intersection::IntersectionCurve {
-            points: trim_curve1.clone(),
-            params1: vec![(0.0, 0.0); trim_curve1.len()],
-            params2: vec![(0.0, 0.0); trim_curve1.len()],
-            tangents: vec![Vector3::X; trim_curve1.len()],
-            is_closed: false,
-        },
-        3,
-    )
-    .map_err(|e| {
-        OperationError::NumericalError(format!("Failed to create trim curve 1: {:?}", e))
-    })?;
-
-    let trim_curve2_math = intersection_curve_to_nurbs(
-        &crate::math::surface_intersection::IntersectionCurve {
-            points: trim_curve2.clone(),
-            params1: vec![(0.0, 0.0); trim_curve2.len()],
-            params2: vec![(0.0, 0.0); trim_curve2.len()],
-            tangents: vec![Vector3::X; trim_curve2.len()],
-            is_closed: false,
-        },
-        3,
-    )
-    .map_err(|e| {
-        OperationError::NumericalError(format!("Failed to create trim curve 2: {:?}", e))
-    })?;
-
-    // Convert to primitives NurbsCurve
-    use crate::primitives::curve::NurbsCurve as PrimNurbsCurve;
-    let trim_curve1_nurbs = PrimNurbsCurve::new(
-        trim_curve1_math.degree,
-        trim_curve1_math.control_points,
-        trim_curve1_math.weights,
-        trim_curve1_math.knots.values().to_vec(),
-    )
-    .map_err(|e| {
-        OperationError::NumericalError(format!("Failed to convert trim curve 1: {:?}", e))
-    })?;
-
-    let trim_curve2_nurbs = PrimNurbsCurve::new(
-        trim_curve2_math.degree,
-        trim_curve2_math.control_points,
-        trim_curve2_math.weights,
-        trim_curve2_math.knots.values().to_vec(),
-    )
-    .map_err(|e| {
-        OperationError::NumericalError(format!("Failed to convert trim curve 2: {:?}", e))
-    })?;
-
-    // Add trim curves to model up-front; reused by both 3-sided and
-    // 4-sided face construction below.
-    let curve1_id = model.curves.add(Box::new(trim_curve1_nurbs));
-    let curve2_id = model.curves.add(Box::new(trim_curve2_nurbs));
+    let [foot1, foot2] = feet;
+    let [trim1_first, trim1_last] = curve_ends(foot1.as_ref())?;
+    let [trim2_first, trim2_last] = curve_ends(foot2.as_ref())?;
+    let curve1_id = model.curves.add(foot1);
+    let curve2_id = model.curves.add(foot2);
 
     // Trim-curve endpoints + original-edge vertex positions drive the
     // 3-vs-4-sided decision. Both branches need the same data, so
@@ -9187,23 +7151,6 @@ fn create_trimmed_fillet_face(
     let dist = |a: [f64; 3], b: Point3| -> f64 {
         ((a[0] - b.x).powi(2) + (a[1] - b.y).powi(2) + (a[2] - b.z).powi(2)).sqrt()
     };
-    let trim1_first = trim_curve1
-        .first()
-        .copied()
-        .ok_or_else(|| OperationError::InvalidGeometry("Trim curve 1 is empty".to_string()))?;
-    let trim1_last = trim_curve1
-        .last()
-        .copied()
-        .ok_or_else(|| OperationError::InvalidGeometry("Trim curve 1 is empty".to_string()))?;
-    let trim2_first = trim_curve2
-        .first()
-        .copied()
-        .ok_or_else(|| OperationError::InvalidGeometry("Trim curve 2 is empty".to_string()))?;
-    let trim2_last = trim_curve2
-        .last()
-        .copied()
-        .ok_or_else(|| OperationError::InvalidGeometry("Trim curve 2 is empty".to_string()))?;
-
     let three_sided_ok = dist(start_pos, trim1_first) < endpoint_tol
         && dist(end_pos, trim1_last) < endpoint_tol
         && dist(start_pos, trim2_first) < endpoint_tol
@@ -9308,14 +7255,9 @@ fn create_trimmed_fillet_face(
         // Edge axis direction (V0 → V1). The cap arcs lie in planes
         // perpendicular to this direction — the cylinder/torus
         // cross-section at each end of the rolling-ball sweep. Only
-        // used when `cap_curve_overrides` is None (constant-radius
-        // fillet). For variable / function radius, the caller has
-        // sampled the actual fillet surface boundary and passed
-        // explicit NURBS cap curves; the perpendicular-plane arc is
-        // wrong there because the surface's cross-section plane
-        // tilts in proportion to `dr/du`.
+        // used where the caller gave no caps.
         let (cap_v0_curve, cap_v1_curve): (Box<dyn Curve>, Box<dyn Curve>) =
-            if let Some((c0, c1)) = cap_curve_overrides {
+            if let Some((c0, c1)) = caps {
                 (c0, c1)
             } else {
                 let axis_dir = (Point3::new(end_pos[0], end_pos[1], end_pos[2])
@@ -11302,86 +9244,13 @@ fn blend_closure_verdict(
     )))
 }
 
-/// Validate fillet parameters
-fn validate_fillet_parameters(
-    model: &BRepModel,
-    edge_id: EdgeId,
-    radius: f64,
-    tolerance: &Tolerance,
-) -> OperationResult<()> {
-    if radius <= 0.0 {
-        return Err(OperationError::InvalidRadius(radius));
+/// Whether `radius` is one: more than nothing, and a number.
+fn validate_fillet_radius(radius: f64) -> OperationResult<()> {
+    if radius.is_finite() && radius > 0.0 {
+        Ok(())
+    } else {
+        Err(OperationError::InvalidRadius(radius))
     }
-
-    // Get edge
-    if model.edges.get(edge_id).is_none() {
-        return Err(OperationError::InvalidGeometry(
-            "Edge not found".to_string(),
-        ));
-    }
-
-    // A fillet radius is bounded by the PERPENDICULAR room on the two
-    // adjacent faces, NOT by the filleted edge's own length. The rolling
-    // ball runs ALONG the edge; what limits its radius is how far each
-    // adjacent face extends AWAY from the edge. A 30 mm-tall box edge
-    // between 200 mm faces takes a 20 mm fillet fine — the old
-    // `radius > edge_length * 0.5` test measured the wrong dimension and
-    // falsely rejected such valid fillets (KNOWN_BUGS #38).
-    //
-    // The standard proxy for that perpendicular room is the length of the
-    // neighbouring edges that meet this edge at its two endpoints: the
-    // fillet's tangent line runs along each of them, so the radius must not
-    // overrun the shortest neighbour. (For a cube every neighbour equals the
-    // edge length, recovering a sensible bound; for a slab the long
-    // neighbours correctly permit a radius far exceeding the short edge.)
-    let shortest = shortest_neighbour_edge(model, edge_id, tolerance);
-    let min_neighbor = shortest.map_or(f64::INFINITY, |(_, len)| len);
-    let min_neighbor_id: Option<EdgeId> = shortest.map(|(id, _)| id);
-
-    // `min_neighbor` is INFINITY only for an isolated edge with no
-    // neighbours — a degenerate fixture, not a real solid feature; such an
-    // edge has no adjacent-face room to reason about, so the upper bound is
-    // left to the downstream blend construction + validation.
-    if min_neighbor.is_finite() && radius > min_neighbor {
-        // #70 (reverse order) — when the too-short neighbour is an edge
-        // of an existing CHAMFER blend face (a wall rail or V-side cap
-        // chord), the real obstruction is not the radius magnitude: the
-        // requested fillet chain terminates inside an existing chamfer
-        // scar (the mirror of chamfer-crosses-fillet). `InvalidRadius`
-        // would misdirect the caller toward shrinking a perfectly
-        // reasonable radius; refuse with the typed cross-kind conflict
-        // instead so agents get the honest reason (re-order the
-        // features, or keep the fillet chain clear of the chamfer zone —
-        // fillet-crosses-chamfer termination is not implemented).
-        if let Some(nid) = min_neighbor_id {
-            let neighbor_in_chamfer_face = model.solids.iter().any(|(_, solid)| {
-                solid
-                    .blend_faces_by_kind
-                    .iter()
-                    .filter(|(_, kind)| **kind == crate::primitives::solid::BlendKind::Chamfer)
-                    .any(|(&fid, _)| {
-                        model
-                            .faces
-                            .get(fid)
-                            .and_then(|f| model.loops.get(f.outer_loop))
-                            .map(|lp| lp.edges.contains(&nid))
-                            .unwrap_or(false)
-                    })
-            });
-            if neighbor_in_chamfer_face {
-                return Err(OperationError::BlendFailed(Box::new(
-                    super::diagnostics::BlendFailure::ConflictingBlendKind {
-                        edge: edge_id,
-                        existing_kind: crate::primitives::solid::BlendKind::Chamfer,
-                        requested_kind: crate::primitives::solid::BlendKind::Fillet,
-                    },
-                )));
-            }
-        }
-        return Err(OperationError::InvalidRadius(radius));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -11921,64 +9790,16 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // validate_fillet_parameters
+    // validate_fillet_radius
     // -------------------------------------------------------------------
 
     #[test]
-    fn validate_fillet_parameters_rejects_negative_radius() {
-        let mut model = BRepModel::new();
-        let (edge_id, _, _) =
-            add_simple_edge(&mut model, Point3::ORIGIN, Point3::new(1.0, 0.0, 0.0));
-        let tol = Tolerance::default();
-        let result = validate_fillet_parameters(&model, edge_id, -1.0, &tol);
-        assert!(matches!(result, Err(OperationError::InvalidRadius(_))));
-    }
-
-    #[test]
-    fn validate_fillet_parameters_rejects_zero_radius() {
-        let mut model = BRepModel::new();
-        let (edge_id, _, _) =
-            add_simple_edge(&mut model, Point3::ORIGIN, Point3::new(1.0, 0.0, 0.0));
-        let tol = Tolerance::default();
-        let result = validate_fillet_parameters(&model, edge_id, 0.0, &tol);
-        assert!(matches!(result, Err(OperationError::InvalidRadius(_))));
-    }
-
-    #[test]
-    fn validate_fillet_parameters_rejects_unknown_edge() {
-        let model = BRepModel::new();
-        let tol = Tolerance::default();
-        let result = validate_fillet_parameters(&model, 99_999, 1.0, &tol);
-        assert!(matches!(result, Err(OperationError::InvalidGeometry(_))));
-    }
-
-    #[test]
-    fn validate_fillet_parameters_rejects_radius_above_neighbor_bound() {
-        // #38: the radius bound is the shortest NEIGHBOURING edge
-        // (perpendicular-face room), not the filleted edge's own length.
-        // On a 4 mm cube every neighbour is 4 mm, so R5 (> 4) is rejected.
-        let mut model = BRepModel::new();
-        let _ = TopologyBuilder::new(&mut model)
-            .create_box_3d(4.0, 4.0, 4.0)
-            .expect("box creation succeeds");
-        let edge_id = model
-            .edges
-            .iter()
-            .find(|(_, e)| !e.is_loop())
-            .map(|(id, _)| id)
-            .expect("box has open edges");
-        let tol = Tolerance::default();
-        let result = validate_fillet_parameters(&model, edge_id, 5.0, &tol);
-        assert!(matches!(result, Err(OperationError::InvalidRadius(_))));
-    }
-
-    #[test]
-    fn validate_fillet_parameters_accepts_radius_below_half_edge_length() {
-        let mut model = BRepModel::new();
-        let (edge_id, _, _) =
-            add_simple_edge(&mut model, Point3::ORIGIN, Point3::new(10.0, 0.0, 0.0));
-        let tol = Tolerance::default();
-        assert!(validate_fillet_parameters(&model, edge_id, 1.0, &tol).is_ok());
+    fn a_radius_is_a_number_above_nothing() {
+        for r in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            let refused = validate_fillet_radius(r);
+            assert!(matches!(refused, Err(OperationError::InvalidRadius(_))));
+        }
+        assert!(validate_fillet_radius(1e-3).is_ok());
     }
 
     /// #38 REGRESSION: a fillet radius is bounded by adjacent-face room,
@@ -12011,10 +9832,6 @@ mod tests {
             })
             .map(|(id, _)| id)
             .expect("box must have a 30 mm edge");
-
-        // The bound must accept R20 (neighbour faces are 200/120 mm).
-        validate_fillet_parameters(&model, short_edge, 20.0, &tol)
-            .expect("#38: R20 on a 30mm edge between 200×120 faces must pass the radius gate");
 
         let faces_before = model.faces.len();
         fillet_edges(
@@ -12330,51 +10147,6 @@ mod tests {
         let result =
             propagate_edge_selection(&model, vec![e1], PropagationMode::None).expect("propagate");
         assert_eq!(result, vec![e1]);
-    }
-
-    // -------------------------------------------------------------------
-    // resample_radii_uniform — variable-radius profile resampling
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn resample_radii_uniform_preserves_endpoints() {
-        let radii = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let resampled = resample_radii_uniform(&radii, 20);
-        assert_eq!(resampled.len(), 20);
-        assert!((resampled[0] - 1.0).abs() < 1e-12);
-        assert!((resampled[19] - 5.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn resample_radii_uniform_linear_profile_stays_linear() {
-        // r(t) = 1 + 9t over t ∈ [0, 1] sampled at 21 points
-        let radii: Vec<f64> = (0..=20).map(|i| 1.0 + 9.0 * (i as f64 / 20.0)).collect();
-        let resampled = resample_radii_uniform(&radii, 20);
-        for (j, r) in resampled.iter().enumerate() {
-            // Map j ∈ [0, 19] → t ∈ [0, 1]
-            let t = j as f64 / 19.0;
-            let expected = 1.0 + 9.0 * t;
-            assert!(
-                (r - expected).abs() < 1e-9,
-                "resample[{}]={} expected {}",
-                j,
-                r,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn resample_radii_uniform_identity_when_lengths_match() {
-        let radii = vec![1.0, 2.5, 4.0, 0.5, 3.0];
-        let resampled = resample_radii_uniform(&radii, 5);
-        assert_eq!(resampled, radii);
-    }
-
-    #[test]
-    fn resample_radii_uniform_handles_empty_input() {
-        let resampled = resample_radii_uniform(&[], 20);
-        assert!(resampled.is_empty());
     }
 
     // ------------------------------------------------------------------
@@ -15609,7 +13381,7 @@ mod tests {
     //     wrong distance, and the curvature gate was disabled outright
     //     (`max_radius = 0.0`).
     //   * `FilletType::Function(f)` was never sampled before the
-    //     gates: `vec![1.0]` went to `validate_fillet_parameters`,
+    //     gates: `vec![1.0]` went to the radius check,
     //     `Constant(1.0)` to the graph, `0.0` to the curvature gate.
     //   * `Clone` of a `Function` substituted `Constant(5.0)` — a
     //     silently different fillet.
@@ -16001,7 +13773,7 @@ mod tests {
     /// decided in this kernel, so the honest answer is to say so.
     ///
     /// Before this fix the negative value flowed on: it reached
-    /// `validate_fillet_parameters` and came back as
+    /// the radius check and came back as
     /// `InvalidRadius(-0.707)`, a message that invites the caller to
     /// shrink a radius they never asked for; it re-disabled the
     /// F6-alpha gate through `fold(0.0, f64::max)`; it no-op'd the
@@ -16160,7 +13932,7 @@ mod tests {
 
     /// `Function(|_| 40.0)` on a 10 mm cube asks for a 40 mm radius
     /// where the shortest neighbouring edge is 10 mm. It must be
-    /// refused with the OFFENDING radius — `InvalidRadius(40.0)`.
+    /// refused with the OFFENDING radius, 40, and the largest that fits.
     ///
     /// The `40.0` in the assertion is load-bearing. Before the fix
     /// the Function arm of the representative-radius match reported
@@ -16190,11 +13962,11 @@ mod tests {
         );
 
         match result {
-            Err(OperationError::InvalidRadius(r)) => assert!(
-                (r - 40.0).abs() < 1.0e-9,
-                "the refusal must name the sampled radius 40.0, not a placeholder; got {r}"
+            Err(OperationError::InvalidGeometry(why)) => assert!(
+                why.contains("40") && why.contains("just under "),
+                "the refusal must name the sampled radius 40, not a placeholder; got {why}"
             ),
-            other => panic!("expected InvalidRadius(40.0), got {other:?}"),
+            other => panic!("expected a refusal of 40 for want of room, got {other:?}"),
         }
     }
 
@@ -16202,7 +13974,7 @@ mod tests {
     /// variant, at the `fillet_edges` entry point.
     ///
     /// `function_fillet_within_bounds_is_applied` uses `|_| 1.0`,
-    /// which `create_function_radius_fillet` recognises as constant
+    /// which `create_changing_fillet` recognises as constant
     /// within 1 % and diverts to the cylindrical fast path - so it
     /// proves the GATES let a function through and proves nothing
     /// about the varying-radius surgery. `|t| 0.5 + t` spans 0.5 mm

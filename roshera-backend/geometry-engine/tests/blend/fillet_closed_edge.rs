@@ -35,7 +35,7 @@ use std::f64::consts::PI;
 use geometry_engine::math::{Point3, Vector3};
 use geometry_engine::operations::fillet::{FilletType, PropagationMode};
 use geometry_engine::operations::{fillet_edges, FilletOptions, OperationError};
-use geometry_engine::primitives::curve::{Arc, Line};
+use geometry_engine::primitives::curve::{Arc, Circle, Line};
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::surface::SurfaceType;
@@ -362,7 +362,7 @@ fn fillet_closed_edge_torus_blend() {
             .curves
             .get(edge.curve_id)
             .expect("blend-loop curve exists");
-        if curve.as_any().downcast_ref::<Arc>().is_some() {
+        if curve.as_any().is::<Arc>() || curve.as_any().is::<Circle>() {
             arc_refs += 1;
         } else if curve.as_any().downcast_ref::<Line>().is_some() {
             line_refs += 1;

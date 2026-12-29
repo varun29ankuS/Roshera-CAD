@@ -708,11 +708,12 @@ fn blends_on_non_box_solids() {
     }
 
     let counts = table.render("BLENDS on NON-BOX solids");
-    // 1 since 2026-12-26: the cone chamfer. 5e was the other from 2026-12-04:
+    // 0 since 2026-12-28: every rim about one axis is blended by one rule, the
+    // cone's too. 5e was the other from 2026-12-04:
     // its explicit list of every straight edge of the box∪box union ends at
     // corners where convex and concave edges meet, on a hole of the big box's
     // top. The kernel makes those corners now, and the case is judged sound.
-    gate(&counts, "BLENDS on NON-BOX solids", 1);
+    gate(&counts, "BLENDS on NON-BOX solids", 0);
 }
 
 // ===========================================================================

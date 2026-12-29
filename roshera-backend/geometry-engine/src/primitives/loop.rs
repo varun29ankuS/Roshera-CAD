@@ -148,7 +148,7 @@ impl Loop {
 
     /// Invalidate cached statistics
     #[inline]
-    fn invalidate_cache(&mut self) {
+    pub(crate) fn invalidate_cache(&mut self) {
         self.cached_stats = None;
     }
 

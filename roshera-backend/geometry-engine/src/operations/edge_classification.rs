@@ -462,6 +462,44 @@ fn membership_tangent_sign(
     None
 }
 
+/// [`loop_tangent_sign_core`] for the first of an edge's two faces, read off
+/// whichever of them can tell. Only where neither can is it the stored loop flag.
+fn tangent_sign_of_two(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    faces: [(FaceId, Vector3); 2],
+    midpoint: &Point3,
+    raw_tangent: &Vector3,
+) -> OperationResult<f64> {
+    let told = faces.iter().zip([1.0, -1.0]).find_map(|((face, n), way)| {
+        membership_tangent_sign(model, edge_id, *face, n, midpoint, raw_tangent).map(|s| s * way)
+    });
+    match told {
+        Some(sign) => Ok(sign),
+        None => loop_flag_tangent_sign(model, edge_id, faces[0].0),
+    }
+}
+
+/// [`geometry_signed_edge_tangent`] for the first of an edge's two faces, read
+/// off whichever of them can tell.
+pub(super) fn signed_tangent_of_two(
+    model: &BRepModel,
+    edge_id: EdgeId,
+    faces: [FaceId; 2],
+    normals: [Vector3; 2],
+    midpoint: &Point3,
+) -> OperationResult<Vector3> {
+    let edge = model
+        .edges
+        .get(edge_id)
+        .ok_or_else(|| OperationError::InvalidGeometry(format!("Edge {} not found", edge_id)))?;
+    let raw = edge
+        .tangent_at(0.5, &model.curves)
+        .map_err(|e| OperationError::NumericalError(format!("tangent eval failed: {:?}", e)))?;
+    let faces = [(faces[0], normals[0]), (faces[1], normals[1])];
+    Ok(raw * tangent_sign_of_two(model, edge_id, faces, midpoint, &raw)?)
+}
+
 /// Two-face dihedral classification. The convexity-sign convention
 /// matches `fillet::compute_face_angle` exactly — positive dihedrals
 /// are convex, negative are concave — because we reuse the same
@@ -514,39 +552,15 @@ fn classify_manifold_edge(
             });
         }
     };
-    let sign = match membership_tangent_sign(
-        model,
-        edge_id,
-        face1_id,
-        &face1_normal,
-        &edge_midpoint,
-        &raw_tangent,
-    ) {
-        Some(s) => s,
-        None => match membership_tangent_sign(
-            model,
-            edge_id,
-            face2_id,
-            &face2_normal,
-            &edge_midpoint,
-            &raw_tangent,
-        ) {
-            Some(s2) => -s2,
-            // Neither face's membership resolved: genuinely degenerate
-            // micro-geometry. Last resort — the stored loop flag; a hard failure
-            // ⇒ soft manifold-undefined classification.
-            None => match loop_flag_tangent_sign(model, edge_id, face1_id) {
-                Ok(s) => s,
-                Err(_) => {
-                    return Ok(EdgeClassification {
-                        manifold_kind: ManifoldKind::Manifold,
-                        dihedral_angle: None,
-                        convexity: 0,
-                        sharpness: 1.0,
-                    });
-                }
-            },
-        },
+    let faces = [(face1_id, face1_normal), (face2_id, face2_normal)];
+    let Ok(sign) = tangent_sign_of_two(model, edge_id, faces, &edge_midpoint, &raw_tangent) else {
+        // A hard failure ⇒ soft manifold-undefined classification.
+        return Ok(EdgeClassification {
+            manifold_kind: ManifoldKind::Manifold,
+            dihedral_angle: None,
+            convexity: 0,
+            sharpness: 1.0,
+        });
     };
     let edge_tangent = raw_tangent * sign;
 

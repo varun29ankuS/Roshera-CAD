@@ -300,6 +300,16 @@ fn reverse_order_sound_or_typed_refusal() {
                 "rollback must restore volume exactly: {v} vs {before}"
             );
         }
+        // The round takes more of the chamfer's end than there is of it.
+        Err(OperationError::InvalidGeometry(why)) if why.contains("just under ") => {
+            eprintln!("reverse order refused for want of room: {why}");
+            assert_sound(&mut model, solid, "reverse order after rollback");
+            let v = volume(&mut model, solid);
+            assert!(
+                (v - before).abs() < 1e-9,
+                "rollback must restore volume exactly: {v} vs {before}"
+            );
+        }
         Err(e) => panic!("reverse order failed UNTYPED: {e:?}"),
     }
 }

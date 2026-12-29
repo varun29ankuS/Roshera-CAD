@@ -2135,8 +2135,23 @@ fn dispatch_generic(
             // Today an explicit list with such an edge is refused, naming it;
             // for those old events only, the replay rebuilds what the original
             // call built — the same list minus exactly the edges the kernel
-            // names — so a document recorded then still opens as it was.
+            // names — so a document recorded then still opens as it was. An edge
+            // that kernel had no room for is left out first: today's may have
+            // learned to build it.
             let legacy_unreported = inner.get("skipped_edges").is_none();
+            let (mut edge_ids, mut options) = (edge_ids, options);
+            if legacy_unreported {
+                let had_room: Vec<EdgeId> = edge_ids
+                    .iter()
+                    .copied()
+                    .filter(|&e| legacy_fillet_had_room(model, e, &options.fillet_type))
+                    .collect();
+                // With none left the call failed, and was not recorded.
+                if !had_room.is_empty() && had_room.len() < edge_ids.len() {
+                    keep_radii_of(&mut options.fillet_type, &had_room);
+                    edge_ids = had_room;
+                }
+            }
             match fillet_edges(model, solid, edge_ids.clone(), options.clone()) {
                 Ok(_) => {}
                 Err(OperationError::BlendFailed(failure)) if legacy_unreported => {
@@ -2152,12 +2167,7 @@ fn dispatch_generic(
                     if rest.is_empty() {
                         return Err(kernel_err(kind, &OperationError::BlendFailed(failure)));
                     }
-                    let mut options = options;
-                    match &mut options.fillet_type {
-                        FilletType::PerEdgeConstant(m) => m.retain(|e, _| rest.contains(e)),
-                        FilletType::PerEdgeProfile(m) => m.retain(|e, _| rest.contains(e)),
-                        _ => {}
-                    }
+                    keep_radii_of(&mut options.fillet_type, &rest);
                     fillet_edges(model, solid, rest, options).map_err(|e| kernel_err(kind, &e))?;
                 }
                 Err(e) => return Err(kernel_err(kind, &e)),
@@ -3356,6 +3366,52 @@ fn recorded_fillet_type(
     })
 }
 
+/// Whether the kernels that dropped edges in silence (before 2026-12-04) had
+/// room for the round on `edge`: its radius no longer than the shortest edge
+/// that meets it. This is the rule of that day, kept as it was: it says what is
+/// in the old documents, not what can be built now.
+fn legacy_fillet_had_room(model: &BRepModel, edge: EdgeId, fillet: &FilletType) -> bool {
+    let radius = match fillet {
+        FilletType::Constant(r) => *r,
+        FilletType::Variable(a, b) => a.max(*b),
+        FilletType::VariableStations(at) => at.iter().map(|&(_, r)| r).fold(0.0, f64::max),
+        FilletType::PerEdgeConstant(radii) => match radii.get(&edge) {
+            Some(r) => *r,
+            None => return true,
+        },
+        FilletType::PerEdgeProfile(radii) => match radii.get(&edge) {
+            Some(EdgeFilletProfile::Radius(BlendRadius::Constant(r))) => *r,
+            Some(EdgeFilletProfile::Radius(BlendRadius::Linear { start, end })) => start.max(*end),
+            Some(EdgeFilletProfile::Radius(BlendRadius::Variable(at))) => {
+                at.iter().map(|&(_, r)| r).fold(0.0, f64::max)
+            }
+            Some(EdgeFilletProfile::Chord(_)) | None => return true,
+        },
+        FilletType::Function(_) | FilletType::Chord(_) => return true,
+    };
+    let Some(this) = model.edges.get(edge) else {
+        return true;
+    };
+    let ends = [this.start_vertex, this.end_vertex];
+    model
+        .edges
+        .iter()
+        .filter(|(id, e)| {
+            *id != edge && (ends.contains(&e.start_vertex) || ends.contains(&e.end_vertex))
+        })
+        .filter_map(|(_, e)| e.compute_arc_length(&model.curves, model.tolerance).ok())
+        .all(|length| radius <= length)
+}
+
+/// Leaves only the radii of `edges` in a fillet that gives one for each edge.
+fn keep_radii_of(fillet: &mut FilletType, edges: &[EdgeId]) {
+    match fillet {
+        FilletType::PerEdgeConstant(m) => m.retain(|e, _| edges.contains(e)),
+        FilletType::PerEdgeProfile(m) => m.retain(|e, _| edges.contains(e)),
+        _ => {}
+    }
+}
+
 /// The edges a step built, by the ids of when it was recorded and by today's,
 /// and those it was asked for and did not build.
 struct EdgesThenAndNow<'a> {
@@ -3954,7 +4010,8 @@ mod tests {
     /// The NIST CTC 01 pentagon (0,0),(100,0),(100,80),(90,90),(0,90), 50
     /// thick, built straight in the kernel; returns the model, the solid and
     /// its five vertical edges in profile order. R20 fits the three right-
-    /// angle corners and not the two at the ends of the 14.1 mm side.
+    /// angle corners; the two at the ends of the 14.1 mm side share one round,
+    /// which kernels before 2026-12-04 could not make and left out.
     fn ctc01_pentagon() -> (BRepModel, SolidId, Vec<EdgeId>) {
         use geometry_engine::math::Tolerance;
         use geometry_engine::operations::extrude::extrude_polygon;
@@ -4023,8 +4080,8 @@ mod tests {
     /// An event recorded BEFORE fillets reported what they built lists every
     /// requested edge, and that kernel built only the buildable ones. Its
     /// replay rebuilds exactly that: the three R20 corners, not a refusal.
-    /// Mutation proof: delete the legacy branch in the `fillet_edges` arm and
-    /// this event is refused (`EdgesNotBuildable`), quarantining the document.
+    /// Mutation proof: let `legacy_fillet_had_room` say yes to every edge and
+    /// the old document opens with a fourth round it never had.
     #[test]
     fn a_legacy_fillet_event_replays_the_edges_its_kernel_built() {
         let (mut m, s, edges) = ctc01_pentagon();
@@ -4054,8 +4111,15 @@ mod tests {
     /// replays).
     #[test]
     fn a_reported_fillet_event_is_held_to_its_edges_and_its_propagation() {
+        // R60 at both ends of the 90 mm side: no room, and nothing to round over.
         let (mut m, s, edges) = ctc01_pentagon();
-        let ev = ctc01_fillet_event(s, &edges, serde_json::json!({ "skipped_edges": [] }));
+        let ev = ctc01_fillet_event(
+            s,
+            &[edges[0], edges[4]],
+            serde_json::json!({
+                "skipped_edges": [], "fillet_type": "Constant(60.0)", "radius": 60.0
+            }),
+        );
         let err = apply_event(
             &mut m,
             &mut AssemblyStore::default(),

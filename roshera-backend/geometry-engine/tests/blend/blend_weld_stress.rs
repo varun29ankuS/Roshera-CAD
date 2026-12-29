@@ -666,7 +666,8 @@ fn blend_weld_sphere_union_cylinder() {
         "NOTE: a curved sphere↔cylinder SSI seam fillet/chamfer is a prime new-bug \
          candidate (general curved-CDT path; the cone-rim/bore-rim fixes were the same class)."
     );
-    gate(&counts, "BLEND-WELD sphere∪cylinder seam", 6);
+    // 6 until 2026-12-28, when every rim about one axis came under one rule.
+    gate(&counts, "BLEND-WELD sphere∪cylinder seam", 0);
 }
 
 // ===========================================================================
@@ -790,7 +791,10 @@ fn blend_weld_cone_edges() {
          fillet/chamfer with the BLEND-WELD signature is a candidate REGRESSION or a \
          new config the conforming mesher does not yet cover."
     );
-    gate(&counts, "BLEND-WELD cone edges", 18);
+    // 18 until 2026-12-28. Left are sizes that do not fit, each named with the
+    // largest that does: the six on the 0.1 micron stump `cone r5→0` ends in, and
+    // the bevel of 1.5 on a top of radius 1.
+    gate(&counts, "BLEND-WELD cone edges", 7);
 }
 
 // ===========================================================================

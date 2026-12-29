@@ -11,6 +11,7 @@
 //! convex fillets, and resting on three), checked against the shape's definition
 //! by random points.
 
+use super::coaxial_rims::least_named;
 use geometry_engine::math::{Point3, Tolerance, Vector3};
 use geometry_engine::operations::boolean::{boolean_operation, BooleanOp, BooleanOptions};
 use geometry_engine::operations::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
@@ -707,8 +708,16 @@ fn two_corners_sharing_an_edge() {
     // Too close together for the two to have the edge between them.
     let mut m = BRepModel::new();
     let (s, e) = body(&mut m, 1.5);
-    let (_, why) = refused(fillet(&mut m, s, e, FilletType::Constant(1.0), HOLLOW).unwrap_err());
-    assert!(why.contains("too short"), "{why}");
+    let before = (m.faces.len(), m.edges.len(), m.vertices.len());
+    let err = fillet(&mut m, s, e, FilletType::Constant(1.0), HOLLOW).unwrap_err();
+    assert_eq!((m.faces.len(), m.edges.len(), m.vertices.len()), before);
+    let named = least_named(&err.to_string());
+    assert!(named > 0.25 && named < 0.75 + 1e-9, "{err}");
+    // The same corners, as far apart for their size as the ones above.
+    let mut m = BRepModel::new();
+    let (s, e) = body(&mut m, 1.5);
+    fillet(&mut m, s, e, FilletType::Constant(0.25), HOLLOW).unwrap();
+    assert!(m.certify_solid(s).is_sound());
 }
 
 /// Every edge of the body at once: the six-edge corner, three corners of one

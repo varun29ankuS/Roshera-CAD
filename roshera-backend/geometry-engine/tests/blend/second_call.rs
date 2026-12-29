@@ -218,8 +218,8 @@ fn an_end_with_no_exact_cap_is_never_left_off_its_face() {
 }
 
 /// Two rounds of a rib's end that leave less between them than the kernel can
-/// tell from nothing: refused, both rounds or bevels, and nothing is changed. A
-/// hair more, and they are made.
+/// tell from nothing meet in one line, both rounds or bevels, and no face is
+/// left between them. A hair more, and there is one.
 #[test]
 fn no_strip_thinner_than_the_tolerance_is_left() {
     let (w, l, h) = (
@@ -229,7 +229,7 @@ fn no_strip_thinner_than_the_tolerance_is_left() {
     );
     let tol = BRepModel::new().tolerance().distance();
     let mut wrong = Vec::new();
-    for (strip, fits) in [(1.6e-8, false), (0.4 * tol, false), (100.0 * tol, true)] {
+    for (strip, faces) in [(1.6e-8, 7), (0.4 * tol, 7), (100.0 * tol, 8)] {
         for round in [true, false] {
             let mut m = BRepModel::new();
             let ring = [(0.0, 0.0), (w, 0.0), (w, l), (0.0, l)];
@@ -254,14 +254,14 @@ fn no_strip_thinner_than_the_tolerance_is_left() {
             let after = m.calculate_solid_volume(s).unwrap();
             let sound = m.certify_solid(s).is_sound();
             let share = if round { 1.0 - FRAC_PI_4 } else { 0.5 };
-            let want = if fits {
-                before - 2.0 * share * r * r * h
-            } else {
-                before
-            };
-            if done.is_ok() != fits || !sound || (after - want).abs() > 1e-9 {
+            let want = before - 2.0 * share * r * r * h;
+            let shell = m.solids.get(s).unwrap().outer_shell;
+            let left = m.shells.get(shell).unwrap().faces.len();
+            // Moving the two sides of a strip together moves half of it.
+            let near = 1e-9 + if faces == 7 { 0.5 * strip * l * h } else { 0.0 };
+            if done.is_err() || !sound || left != faces || (after - want).abs() > near {
                 wrong.push(format!(
-                    "strip {strip:e}, round {round}: {done:?}, {after} not {want}, sound {sound}"
+                    "strip {strip:e}, round {round}: {done:?}, {after} not {want}, {left} faces, sound {sound}"
                 ));
             }
         }

@@ -113,9 +113,11 @@ fn variable_fillet_rejects_when_r2_exceeds_half_edge_length() {
         "variable fillet (0.5, 5.0) on a 4.0 cube must fail — r2 = 5.0 \
          exceeds neighbour bound = 4.0",
     );
+    // What refuses is the room beside the edge, and it names what would fit.
+    let why = err.to_string();
     assert!(
-        matches!(err, OperationError::InvalidRadius(_)),
-        "expected InvalidRadius for r2 out of bounds; got {err:?}"
+        matches!(err, OperationError::InvalidGeometry(_)) && why.contains("just under "),
+        "expected a refusal of r2 that names the largest that fits; got {err:?}"
     );
 }
 
@@ -134,9 +136,11 @@ fn variable_fillet_rejects_when_r1_exceeds_half_edge_length() {
         "variable fillet (5.0, 0.5) on a 4.0 cube must fail — r1 = 5.0 \
          exceeds neighbour bound = 4.0",
     );
+    // What refuses is the room beside the edge, and it names what would fit.
+    let why = err.to_string();
     assert!(
-        matches!(err, OperationError::InvalidRadius(_)),
-        "expected InvalidRadius for r1 out of bounds; got {err:?}"
+        matches!(err, OperationError::InvalidGeometry(_)) && why.contains("just under "),
+        "expected a refusal of r1 that names the largest that fits; got {err:?}"
     );
 }
 

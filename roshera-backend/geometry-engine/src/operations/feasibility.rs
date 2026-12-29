@@ -34,6 +34,7 @@
 //! |-----------|--------------------------------------|
 //! | `Plane`   | 0 (never binds)                      |
 //! | `Cylinder`| `1 / radius`                         |
+//! | straight fillet | `1 / radius`                   |
 //! | `Sphere`  | `1 / radius`                         |
 //! | `Torus`   | `1 / minor_radius` (worst case)      |
 //! | other     | skipped (pass-through, no rejection) |
@@ -46,42 +47,30 @@
 //! pass-through so the existing dispatch (spine solver, etc.) keeps
 //! handling them.
 //!
-//! ## What this MVP does NOT determine
+//! ## Which side the ball is on
 //!
-//! The gate does **not** decide which side of each adjacent face the
-//! rolling ball sits on. The conservative direction is to reject
-//! whenever the analytic curvature is high enough, regardless of
-//! ball-side. This means a fillet on the *convex-from-ball* side of
-//! a cylinder (where the surface curves away from the ball and any
-//! radius is geometrically valid) can be rejected. The trade-off is
-//! deliberate: a wrong-reject is recoverable by the caller (try a
-//! smaller radius); a wrong-accept silently corrupts the model
-//! through the spine solver. Ball-side disambiguation is F6-β.
+//! Only a face that curves round the ball limits it: the inside of a hole's
+//! wall under a fillet in its corner, the outside of a rod whose rim is
+//! rounded. On the other side any radius touches it. The edge says which: a
+//! convex one has the ball in the material, a concave one in the open. Where
+//! the edge cannot be read the face is taken to limit the ball.
 //!
 //! ## Where this runs
 //!
-//! Called from `fillet_edges` (operations/fillet.rs) right after
-//! `lifecycle::validate_can_apply` succeeds, before the
-//! `with_rollback` snapshot is taken. Pure read-only — never mutates
-//! the model.
+//! Called from `fillet_edges` (operations/fillet.rs) before the corners are
+//! looked at, for the edges asked for and again for those tangent propagation
+//! adds; and for a closed rim (`coaxial_rim`) whose ball turns out too big. Pure
+//! read-only — never mutates the model.
 
 use crate::operations::diagnostics::BlendFailure;
-use crate::operations::edge_classification::find_adjacent_faces;
+use crate::operations::edge_classification::{
+    classify_dihedral, find_adjacent_faces, DihedralClass,
+};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
-use crate::primitives::surface::{Cylinder, Sphere, Torus};
+use crate::primitives::fillet_surfaces::straight_round;
+use crate::primitives::surface::{Sphere, Torus};
 use crate::primitives::topology_builder::BRepModel;
-
-/// Safety factor applied to `r_max`. The rolling-ball spine solver
-/// becomes ill-conditioned as `r / r_max → 1`; we reject at 99 % to
-/// keep a small headroom and avoid borderline divergence. Tightening
-/// this factor is a follow-up once F6-β surfaces empirical limits.
-const RADIUS_SAFETY_FACTOR: f64 = 0.99;
-
-/// Curvatures below this are treated as flat. Anything ~1e-12 is
-/// numerically indistinguishable from zero on a `Plane` and would
-/// produce a meaningless `r_max ≈ 1e12`.
-const FLAT_CURVATURE_EPSILON: f64 = 1.0e-9;
 
 /// Run the F6-α feasibility check.
 ///
@@ -105,15 +94,17 @@ pub fn validate_radius_against_curvature(
 
     for &edge_id in edges {
         let faces = find_adjacent_faces(model, edge_id);
+        // Which way the ball lies from the faces, along their normals.
+        let ball = match classify_dihedral(model, edge_id) {
+            Ok(Some(DihedralClass::Convex)) => Some(-1.0),
+            Ok(Some(DihedralClass::Concave)) => Some(1.0),
+            _ => None,
+        };
         for face_id in faces {
-            let Some(kappa_max) = max_analytic_curvature(model, face_id) else {
+            let Some(r_max) = hollow(model, edge_id, face_id, ball) else {
                 continue;
             };
-            if kappa_max < FLAT_CURVATURE_EPSILON {
-                continue;
-            }
-            let r_max = 1.0 / kappa_max;
-            if radius >= r_max * RADIUS_SAFETY_FACTOR {
+            if radius >= r_max - model.tolerance.distance() {
                 return Err(BlendFailure::RadiusExceedsCurvature {
                     edge: edge_id,
                     // Analytic surfaces in this MVP have uniform
@@ -130,35 +121,29 @@ pub fn validate_radius_against_curvature(
     Ok(())
 }
 
-/// Maximum analytic principal curvature for a face's underlying
-/// surface, or `None` if the surface type is not analytically
-/// classified by this MVP. The value is `|κ_max|` — sign is not
-/// preserved here because we use it only for `1 / |κ|` comparisons.
-fn max_analytic_curvature(model: &BRepModel, face_id: FaceId) -> Option<f64> {
-    let face = model.faces.get(face_id)?;
-    let surface = model.surfaces.get(face.surface_id)?;
-    let any = surface.as_any();
-
-    if let Some(cyl) = any.downcast_ref::<Cylinder>() {
-        return Some(1.0 / cyl.radius.max(FLAT_CURVATURE_EPSILON));
+/// The radius of the round face, or of the tube of the ring, that a ball on the
+/// `ball` side of it lies in the hollow of; either side where that is not known.
+/// `None` on the outside of it, and on every other surface: a plane limits no
+/// ball, and the rest are measured where the blend is made.
+fn hollow(model: &BRepModel, edge: EdgeId, face: FaceId, ball: Option<f64>) -> Option<f64> {
+    let f = model.faces.get(face)?;
+    let surface = model.surfaces.get(f.surface_id)?;
+    if let Some(ring) = surface.as_any().downcast_ref::<Torus>() {
+        // Its own normal points away from the middle of the tube.
+        let inside = ball.is_none_or(|ball| ball * f.orientation.sign() < 0.0);
+        return inside.then_some(ring.minor_radius);
     }
-    if let Some(sph) = any.downcast_ref::<Sphere>() {
-        return Some(1.0 / sph.radius.max(FLAT_CURVATURE_EPSILON));
-    }
-    if let Some(tor) = any.downcast_ref::<Torus>() {
-        // Worst case on a torus is `1 / minor_radius` (the tube
-        // curvature, present at every point on the torus). The
-        // alternate curvature along the major-direction is bounded
-        // by the same value on the inner ring (`1 / (major - minor)`
-        // can exceed `1 / minor` only when major < 2·minor, i.e. a
-        // self-intersecting torus — the kernel rejects those at
-        // construction).
-        return Some(1.0 / tor.minor_radius.max(FLAT_CURVATURE_EPSILON));
-    }
-    // Plane / Cone / RuledSurface / NurbsSurface: MVP pass-through.
-    // Plane has κ = 0 (no constraint); the others need surface
-    // evaluation, which is F6-β.
-    None
+    let at = model.edges.get(edge)?.evaluate(0.5, &model.curves).ok()?;
+    let (radius, middle) = if let Some((on, axis, radius)) = straight_round(surface) {
+        (radius, on + axis * (at - on).dot(&axis))
+    } else {
+        let ball = surface.as_any().downcast_ref::<Sphere>()?;
+        (ball.radius, ball.center)
+    };
+    let (u, v) = surface.closest_point(&at, model.tolerance).ok()?;
+    let normal = surface.normal_at(u, v).ok()? * f.orientation.sign();
+    let inside = ball.is_none_or(|ball| ball * normal.dot(&(middle - at)) > 0.0);
+    inside.then_some(radius)
 }
 
 #[cfg(test)]
@@ -267,10 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn safety_factor_rejects_at_r_max() {
-        // Exact-equality case: r = r_max should reject because of
-        // the 99 % safety factor. Tightening this is F6-β work, but
-        // pin the current behaviour so the change is observable.
+    fn a_ball_as_large_as_the_wall_is_refused_and_one_just_under_is_not() {
         let mut model = BRepModel::new();
         let solid_id = match unit_cylinder(&mut model, 1.0) {
             GeometryId::Solid(s) => s,
@@ -279,12 +261,11 @@ mod tests {
         let edges = all_edge_ids(&model, solid_id);
         assert!(
             validate_radius_against_curvature(&model, &edges, 1.0).is_err(),
-            "r=1.0 == r_max must reject under the 0.99 safety factor"
+            "r=1.0 == r_max must reject"
         );
-        // And a hair below 0.99 must pass.
         assert!(
-            validate_radius_against_curvature(&model, &edges, 0.98).is_ok(),
-            "r=0.98 < 0.99·r_max must pass"
+            validate_radius_against_curvature(&model, &edges, 0.9999).is_ok(),
+            "r=0.9999 < r_max must pass"
         );
     }
 }

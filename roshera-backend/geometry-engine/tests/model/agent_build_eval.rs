@@ -24,7 +24,6 @@ use geometry_engine::operations::chamfer::{chamfer_edges, ChamferOptions, Chamfe
 use geometry_engine::operations::fillet::{fillet_edges, FilletOptions, FilletType};
 use geometry_engine::operations::revolve::{revolve_profile, RevolveOptions};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
-use geometry_engine::operations::OperationError;
 use geometry_engine::primitives::curve::{Line, ParameterRange};
 use geometry_engine::primitives::edge::{Edge, EdgeId, EdgeOrientation};
 use geometry_engine::primitives::solid::SolidId;
@@ -1582,15 +1581,10 @@ fn gen_filleted_cone_rim() {
     );
 }
 
-/// CAPABILITY-EDGE probe — the CHAMFER side of #89. The closed-edge FILLET now
-/// supports Plane–Cone rims (`cone_rim_fillet`), but the closed-edge CHAMFER path
-/// (`create_closed_edge_chamfer`, chamfer.rs ~913) still handles only
-/// Plane–Cylinder rims. Chamfering a frustum's base rim must therefore fail with
-/// a clean NotImplemented — never a corrupt solid. Characterization test that
-/// pins the boundary; promote it to a verify_comprehensive gate when the chamfer
-/// side lands (mirror `cone_rim_fillet` with a cone bevel).
+/// The CHAMFER side of #89: a bevel of 5 round a frustum's base rim, 5 along the
+/// base and 5 up the slant, is a cone, and the part a stack of two frusta.
 #[test]
-fn chamfer_cone_rim_is_89_notimplemented() {
+fn chamfer_cone_rim_is_a_cone() {
     let mut m = BRepModel::new();
     let cone = match TopologyBuilder::new(&mut m)
         .create_cone_3d(Point3::ZERO, Vector3::Z, 40.0, 20.0, 60.0)
@@ -1616,7 +1610,7 @@ fn chamfer_cone_rim_is_89_notimplemented() {
         1,
         "expected exactly 1 base-rim closed edge, got {rim:?}"
     );
-    let result = chamfer_edges(
+    let bevel = chamfer_edges(
         &mut m,
         cone,
         rim,
@@ -1627,13 +1621,17 @@ fn chamfer_cone_rim_is_89_notimplemented() {
             symmetric: true,
             ..Default::default()
         },
-    );
-    assert!(
-        matches!(result, Err(OperationError::NotImplemented(_))),
-        "#89 chamfer side moved: a Plane–Cone rim chamfer returned {result:?}, not \
-         NotImplemented — if cone-rim chamfers now work, promote this to a \
-         verify_comprehensive gate"
-    );
+    )
+    .expect("cone-rim chamfer");
+    assert_eq!(bevel.len(), 1);
+    // 5 up a slant that comes in 20 over a height of 60.
+    let slant = 20.0_f64.hypot(60.0);
+    let (r, z) = (40.0 - 5.0 * 20.0 / slant, 5.0 * 60.0 / slant);
+    let frustum = |a: f64, b: f64, h: f64| std::f64::consts::PI * h * (a * a + a * b + b * b) / 3.0;
+    let want = frustum(35.0, r, z) + frustum(r, 20.0, 60.0 - z);
+    let got = m.calculate_solid_volume(cone).expect("volume");
+    assert!((got - want).abs() < 1e-9 * want, "{got} not {want}");
+    verify_comprehensive(&m, cone, "bevelled frustum", want * 0.99, want * 1.01);
 }
 
 /// Visual demo of the #89 cone-rim fillet — writes a shaded isometric PNG of a

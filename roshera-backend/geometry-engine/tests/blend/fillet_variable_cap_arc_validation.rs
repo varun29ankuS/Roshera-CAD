@@ -102,7 +102,7 @@ fn cap_edges(model: &BRepModel, fillet_face: FaceId) -> Vec<EdgeId> {
 
 #[test]
 fn variable_radius_cap_edges_lie_on_fillet_surface() {
-    // 10×10×10 box, variable fillet 0.4 → 0.8 on the first open edge.
+    // 10×10×10 box, variable fillet 0.4 → 0.7 → 0.8 on the first open edge.
     // The radius ramp is significant enough (2× gradient) that any
     // out-of-surface offset in the cap would show up as a real
     // distance, not just floating-point noise. Edge length 10.0,
@@ -120,7 +120,9 @@ fn variable_radius_cap_edges_lie_on_fillet_surface() {
     // cache off the neighbour's chords), so the opt-out is gone and
     // the closure gate now guards this fixture too.
     let opts = FilletOptions {
-        fillet_type: FilletType::Variable(0.4, 0.8),
+        // With a bend in it: an even change is a cone, whose ends are not lines
+        // of its parameters (`changing_round` holds those to the ball).
+        fillet_type: FilletType::VariableStations(vec![(0.0, 0.4), (0.5, 0.7), (1.0, 0.8)]),
         radius: 0.4,
         propagation: PropagationMode::None,
         ..Default::default()

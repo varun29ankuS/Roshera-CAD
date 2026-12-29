@@ -647,7 +647,7 @@ pub(crate) fn prune_boolean_orphan_topology(
 /// while the retired parent still carries `face_pids[parent] = pid`. Blindly
 /// removing the inverse would clobber the live result face's round-trip;
 /// guarding on identity leaves the inherited mapping intact.
-fn purge_face_sidecars(model: &mut BRepModel, face_id: FaceId) {
+pub(super) fn purge_face_sidecars(model: &mut BRepModel, face_id: FaceId) {
     model.cap_apex_hint.remove(&face_id);
     if let Some(pid) = model.face_pids.remove(&face_id) {
         if model.pid_to_face.get(&pid) == Some(&face_id) {

@@ -6,7 +6,7 @@
 //! straight rulings until the face cuts it, in an ellipse: the circle carried
 //! along the edge, which is exact. A bevel runs on likewise and ends in a line.
 //!
-//! What has no exact end there, a round of changing radius, is refused by
+//! What would end off such a face all the same is refused by
 //! [`ends_on_flat_faces`].
 
 use super::blend_graph::BlendGraph;
@@ -29,7 +29,7 @@ pub(super) type Caps = (Box<dyn Curve>, Box<dyn Curve>);
 
 /// The flat face a blend ends on where it is the only one at `vertex`, by its
 /// normal, with the edges that face shares with the two in `sides`.
-fn end_face(
+pub(super) fn end_face(
     model: &BRepModel,
     vertex: VertexId,
     sides: [FaceId; 2],
@@ -43,7 +43,7 @@ fn end_face(
 }
 
 /// A flat face by its normal, and the edges it shares with a blend's two sides.
-type EndFace = (Vector3, [EdgeId; 2]);
+pub(super) type EndFace = (Vector3, [EdgeId; 2]);
 
 /// The one flat face that `others`, the edges at a vertex that stay, share with
 /// the two in `sides`.
@@ -186,7 +186,12 @@ fn slide_onto(n: Vector3, along: Vector3, v: Vector3) -> Vector3 {
 }
 
 /// Refuses a blend that uses up `border`, the edge it ends on.
-fn room_along(model: &BRepModel, border: EdgeId, need: f64, size: f64) -> OperationResult<()> {
+pub(super) fn room_along(
+    model: &BRepModel,
+    border: EdgeId,
+    need: f64,
+    size: f64,
+) -> OperationResult<()> {
     let tol = model.tolerance;
     let len = model
         .edges
@@ -330,7 +335,7 @@ pub(super) fn ends_on_flat_faces(
             if off > model.tolerance.distance().max(edge.tolerance) {
                 return Err(OperationError::InvalidGeometry(format!(
                     "the blend would end {off:.3e} off face {face}, which is not square to its \
-                     edge: only a round of one radius or a bevel can end there"
+                     edge"
                 )));
             }
         }
@@ -338,7 +343,7 @@ pub(super) fn ends_on_flat_faces(
     Ok(())
 }
 
-fn faces_of(model: &BRepModel, solid: SolidId) -> Vec<FaceId> {
+pub(super) fn faces_of(model: &BRepModel, solid: SolidId) -> Vec<FaceId> {
     let shells = model.solids.get(solid).map(|s| s.all_shells());
     shells
         .iter()
@@ -393,10 +398,27 @@ pub(super) fn leaves_no_sliver(
     Ok(())
 }
 
-fn no_room(edge: EdgeId, len: f64, need: f64, size: f64) -> OperationError {
+pub(super) fn no_room(edge: EdgeId, len: f64, need: f64, size: f64) -> OperationError {
     let fits = if need > 0.0 { size * len / need } else { 0.0 };
     OperationError::InvalidGeometry(format!(
         "a blend of {size} needs {need:.4} of edge {edge}, which is {len:.4} long: the largest \
-         that fits is just under {fits:.4}"
+         that fits is just under {}",
+        rounded_down(fits)
     ))
+}
+
+/// A size to five figures, never more than it is: the largest that fits, as it
+/// is told.
+pub(super) fn rounded_down(size: f64) -> f64 {
+    if !(size.is_finite() && size > 0.0) {
+        return 0.0;
+    }
+    let places = 4 - size.log10().floor() as i32;
+    if places >= 0 {
+        let unit = 10f64.powi(places);
+        (size * unit).floor() / unit
+    } else {
+        let unit = 10f64.powi(-places);
+        (size / unit).floor() * unit
+    }
 }
