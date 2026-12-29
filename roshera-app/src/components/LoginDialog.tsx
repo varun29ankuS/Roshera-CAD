@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Eye, EyeOff } from '@/components/ui/icons'
 import { SignInHero } from '@/components/SignInHero'
-import { isAuthRequired, login, onAuthChange } from '@/lib/auth'
-import { friendlyLoginError } from '@/lib/first-run'
+import { createFirstAccount, isAuthRequired, login, needsFirstAccount, onAuthChange } from '@/lib/auth'
+import { PASSWORD_RULE, friendlyAccountError, friendlyLoginError } from '@/lib/first-run'
 
 const API_BASE = import.meta.env.VITE_API_URL || ''
 
@@ -16,6 +16,9 @@ const API_BASE = import.meta.env.VITE_API_URL || ''
  * callout of the aircraft's own numbers, and a sign-in card. Everything on it
  * is real: the fields sign in, the status line reads the server's /health,
  * and nothing claims a kernel verdict before anything has been checked.
+ *
+ * On a server nobody has an account on yet (the installed app's first start)
+ * the same card makes that account and signs in with it.
  */
 export function LoginDialog() {
   const [open, setOpen] = useState(isAuthRequired())
@@ -25,12 +28,37 @@ export function LoginDialog() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [online, setOnline] = useState<boolean | null>(null)
+  const [first, setFirst] = useState(false)
+  const screen = useRef<HTMLDivElement>(null)
+  const nameField = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     return onAuthChange(() => {
       if (isAuthRequired()) setOpen(true)
     })
   }, [])
+
+  // The app is still mounted behind this screen, and its message box asks for
+  // the focus when it loads: while signing in, the focus stays here.
+  useEffect(() => {
+    if (!open) return
+    const keep = () => {
+      if (!screen.current?.contains(document.activeElement)) nameField.current?.focus()
+    }
+    keep()
+    document.addEventListener('focusin', keep)
+    return () => document.removeEventListener('focusin', keep)
+  }, [open])
+
+  // Asked again when the server comes back: the app's window can open first.
+  useEffect(() => {
+    if (!open || online === false) return
+    let live = true
+    void needsFirstAccount().then((yes) => live && setFirst(yes))
+    return () => {
+      live = false
+    }
+  }, [open, online])
 
   // The status line is the server's own answer, checked while the screen is up.
   useEffect(() => {
@@ -52,7 +80,7 @@ export function LoginDialog() {
     e.preventDefault()
     setBusy(true)
     setError(null)
-    const result = await login(username.trim(), password)
+    const result = await (first ? createFirstAccount : login)(username.trim(), password)
     setBusy(false)
     if (result.success) {
       setOpen(false)
@@ -61,7 +89,9 @@ export function LoginDialog() {
       // WebSocket reconnects and re-authenticates cleanly.
       window.location.reload()
     } else {
-      setError(friendlyLoginError(result.error ?? ''))
+      const reason = result.error ?? ''
+      setError(first ? friendlyAccountError(reason) : friendlyLoginError(reason))
+      if (first) setFirst(await needsFirstAccount())
     }
   }
 
@@ -70,6 +100,7 @@ export function LoginDialog() {
   const mono = 'font-mono text-[11px] uppercase tracking-[0.08em]'
   return (
     <div
+      ref={screen}
       role="dialog"
       aria-modal="true"
       aria-labelledby="signin-title"
@@ -120,10 +151,12 @@ export function LoginDialog() {
         <form onSubmit={submit} className="px-6 pb-5 pt-6">
           <h1 id="signin-title" className="flex items-center gap-2.5 text-[20px] font-semibold tracking-tight">
             <img src="/logo.png" alt="" width={22} height={22} className="h-[22px] w-[22px]" />
-            Sign in
+            {first ? 'Create your account' : 'Sign in'}
           </h1>
           <p className="mb-5 mt-1.5 text-[13px] leading-snug text-muted-foreground">
-            Welcome back. Your parts, drawings and design history are where you left them.
+            {first
+              ? 'It stays on this server, with your parts and drawings. Keep the password safe.'
+              : 'Welcome back. Your parts, drawings and design history are where you left them.'}
           </p>
 
           <label htmlFor="signin-username" className={`mb-1.5 block text-muted-foreground ${mono}`}>
@@ -136,7 +169,7 @@ export function LoginDialog() {
             </svg>
             <input
               id="signin-username"
-              autoFocus
+              ref={nameField}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               autoComplete="username"
@@ -160,7 +193,8 @@ export function LoginDialog() {
               type={showPassword ? 'text' : 'password'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
+              autoComplete={first ? 'new-password' : 'current-password'}
+              aria-describedby={first ? 'signin-password-rule' : undefined}
               className="flex-1 bg-transparent text-[14px] outline-none"
             />
             <button
@@ -175,6 +209,12 @@ export function LoginDialog() {
             </button>
           </div>
 
+          {first && (
+            <p id="signin-password-rule" className="-mt-2 mb-4 text-[12px] leading-snug text-muted-foreground">
+              {PASSWORD_RULE}
+            </p>
+          )}
+
           {error && (
             <p role="alert" className="mb-3 text-[12.5px] leading-snug text-red-600 dark:text-red-400">
               {error}
@@ -186,14 +226,16 @@ export function LoginDialog() {
             disabled={busy || !username.trim() || !password}
             className="flex h-11 w-full items-center justify-center gap-2.5 rounded-[10px] bg-primary text-[14px] font-semibold text-primary-foreground transition hover:opacity-90 active:translate-y-px disabled:opacity-50"
           >
-            {busy ? 'Signing in…' : 'Sign in'}
+            {first ? (busy ? 'Creating…' : 'Create account') : busy ? 'Signing in…' : 'Sign in'}
             {!busy && (
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                 <path d="M5 12h14M13 6l6 6-6 6" />
               </svg>
             )}
           </button>
-          <p className="mt-3 text-center text-[12px] text-muted-foreground">Need an account? Ask your Roshera admin.</p>
+          {!first && (
+            <p className="mt-3 text-center text-[12px] text-muted-foreground">Need an account? Ask your Roshera admin.</p>
+          )}
         </form>
         <div className="flex items-center justify-between border-t border-border bg-background/60 px-6 py-3 font-mono text-[11px] text-muted-foreground">
           <span className="flex items-center gap-2">

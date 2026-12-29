@@ -843,6 +843,8 @@ export type CommandId =
   | 'inspect.interference'
   | 'help.getting-started'
   | 'theme.toggle'
+  | 'account.password'
+  | 'account.sign-out'
   | `sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`
   | `sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`
   | `sketch.constrain.${Lowercase<SketchConstraint>}`
@@ -1030,6 +1032,8 @@ export const CATALOG: readonly CatalogEntry[] = [
 
   { id: 'help.getting-started', label: 'Getting started', group: 'Help', where: EVERYWHERE, keywords: ['help', 'guide', 'tour', 'how'] },
   { id: 'theme.toggle', label: 'Switch light or dark theme', group: 'Appearance', where: EVERYWHERE, keywords: ['dark', 'light', 'theme', 'colors'] },
+  { id: 'account.password', label: 'Change password', group: 'Account', where: EVERYWHERE, keywords: ['password', 'account', 'security'] },
+  { id: 'account.sign-out', label: 'Sign out', group: 'Account', where: EVERYWHERE, keywords: ['log out', 'logout', 'leave', 'account'] },
 
   // The sketch bench (its tools were a rail of their own with their own keys,
   // until 2026-12-12). They apply only while a sketch is open on the bench.

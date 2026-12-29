@@ -662,6 +662,9 @@ impl DatabasePersistence for GatedStore {
     async fn load_user_by_email(&self, email: &str) -> Result<UserData, SessionError> {
         self.inner.load_user_by_email(email).await
     }
+    async fn has_users(&self) -> Result<bool, SessionError> {
+        self.inner.has_users().await
+    }
     async fn update_user(&self, user: &UserData) -> Result<(), SessionError> {
         self.inner.update_user(user).await
     }

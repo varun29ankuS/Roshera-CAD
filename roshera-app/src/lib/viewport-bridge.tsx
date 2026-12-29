@@ -21,6 +21,7 @@
 import { useEffect, useRef, type MutableRefObject } from 'react'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import { useSceneStore, type CADObject } from '@/stores/scene-store'
+import { resolveWsUrl } from '@/lib/ws-client'
 
 type SnapshotCmd = {
   cmd: 'snapshot'
@@ -68,13 +69,9 @@ function bridgeUrl(): string {
   if (wsBase) {
     return wsBase.replace(/\/ws\/?$/, '') + '/ws/viewport-bridge'
   }
-  // Default: same host as the page, ws scheme matched to http(s).
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  // The api-server defaults to port 8081 in development. Falling back to
-  // window.location.host would point at Vite (5173) and 404. Prefer
-  // explicit override via VITE_VIEWPORT_BRIDGE_URL when running on a
-  // non-default port.
-  return `${proto}//${window.location.hostname}:8081/ws/viewport-bridge`
+  // The server the app's own socket talks to: the dev server's fixed port, or
+  // the address this page came from (an installed app may be on any port).
+  return resolveWsUrl(undefined, import.meta.env.DEV, window.location) + '/viewport-bridge'
 }
 
 /** Convert base64 (with or without data: prefix) to a Uint8Array. */

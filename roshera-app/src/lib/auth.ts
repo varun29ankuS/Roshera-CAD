@@ -285,6 +285,78 @@ export async function login(username: string, password: string): Promise<LoginRe
   }
 }
 
+/** Whether this server still waits for its first account. A server that does
+ *  not answer, or an older one without the question, gets the sign-in form. */
+export async function needsFirstAccount(): Promise<boolean> {
+  try {
+    const res = await originalFetch(`${API_BASE}/api/auth/setup`)
+    if (!res.ok) return false
+    const body = (await res.json()) as { needs_first_account?: boolean }
+    return body.needs_first_account === true
+  } catch {
+    return false
+  }
+}
+
+/** Make the first account of this server, then sign in with it. The address
+ *  only fills the account's field: nothing is ever sent to it. */
+export async function createFirstAccount(username: string, password: string): Promise<LoginResult> {
+  try {
+    const res = await originalFetch(`${API_BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password, email: `${username}@localhost`, full_name: null }),
+    })
+    const body = (await res.json().catch(() => null)) as { success?: boolean; error?: string } | null
+    if (!res.ok || !body?.success) {
+      return { success: false, error: body?.error ?? `Account failed (${res.status})` }
+    }
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : 'Network error' }
+  }
+  return login(username, password)
+}
+
+/** Sign out: the server ends the session, and this browser forgets it either
+ *  way. Resolves false when the server did not confirm, so the token may live
+ *  on there until it expires. */
+export async function signOut(): Promise<boolean> {
+  const token = currentToken()
+  let ended = token === null
+  if (token !== null) {
+    try {
+      const res = await originalFetch(`${API_BASE}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const body = (await res.json().catch(() => null)) as { success?: boolean; error?: string } | null
+      // A token the server no longer takes is a session already over.
+      ended = res.status === 401 || body?.error === 'INVALID_TOKEN' || (res.ok && body?.success === true)
+    } catch {
+      ended = false
+    }
+  }
+  logout()
+  return ended
+}
+
+/** Change the signed-in person's own password. A wrong current password is a
+ *  401 here, so this goes round the interceptor: it must not end the session. */
+export async function changePassword(current: string, next: string): Promise<LoginResult> {
+  try {
+    const res = await originalFetch(`${API_BASE}/api/auth/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentToken() ?? ''}` },
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    })
+    const body = (await res.json().catch(() => null)) as { success?: boolean; message?: string; error?: string } | null
+    if (res.ok && body?.success) return { success: true }
+    return { success: false, error: body?.message ?? `The password was not changed (${res.status}).` }
+  } catch {
+    return { success: false, error: "Can't reach the Roshera server. The password was not changed." }
+  }
+}
+
 export function logout(): void {
   clearScheduledRefresh()
   clearToken()

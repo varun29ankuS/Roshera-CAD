@@ -240,16 +240,22 @@ pub(crate) enum GooseAcpError {
 /// absolutization works around. `roshera-mcp` is a sibling of
 /// `roshera-backend` in the workspace layout, hence `../../roshera-mcp`.
 /// `ROSHERA_MCP_DIST_PATH` overrides for deployments where the sibling
-/// checkout is not where the build output lands.
+/// checkout is not where the build output lands. An installed app carries the
+/// tools beside its own program: that copy is taken before a checkout's.
 fn resolve_mcp_entry_path() -> Result<PathBuf, GooseAcpError> {
-    let path = match std::env::var_os("ROSHERA_MCP_DIST_PATH") {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("roshera-mcp")
-            .join("dist")
-            .join("index.js"),
+    let in_folder = |folder: PathBuf| folder.join("roshera-mcp").join("dist").join("index.js");
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| in_folder(folder.to_path_buf())))
+        .filter(|path| path.is_file());
+    let path = match (std::env::var_os("ROSHERA_MCP_DIST_PATH"), installed) {
+        (Some(chosen), _) => PathBuf::from(chosen),
+        (None, Some(path)) => path,
+        (None, None) => in_folder(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(".."),
+        ),
     };
     let path = std::path::absolute(&path).map_err(|source| GooseAcpError::RootDir {
         path: path.display().to_string(),
@@ -787,8 +793,21 @@ pub(crate) fn initialize(
     // Resolve the MCP entry point last, after the lockdown itself has
     // proven closed — a build that boots with a live tool surface must
     // never get this far regardless of whether roshera-mcp is present.
-    let mcp_entry = resolve_mcp_entry_path()?;
-    let _ = MCP_ENTRY_PATH.set(mcp_entry);
+    // Without the tools the app still draws, edits and exports: it starts, and
+    // each agent session is refused with the reason. A path somebody chose
+    // and that is not there is a mistake to be told about at once.
+    match resolve_mcp_entry_path() {
+        Ok(entry) => {
+            let _ = MCP_ENTRY_PATH.set(entry);
+        }
+        Err(missing @ GooseAcpError::McpEntryMissing(_))
+            if crate::home::is_single_user()
+                && std::env::var_os("ROSHERA_MCP_DIST_PATH").is_none() =>
+        {
+            tracing::warn!("the agent is off: {missing}");
+        }
+        Err(other) => return Err(other),
+    }
 
     let _ = GOOSE_ROOT.set(root.clone());
     Ok(root)
@@ -1296,8 +1315,8 @@ async fn inject_roshera_mcp_server(
     let Some(mcp_entry_path) = MCP_ENTRY_PATH.get() else {
         return ApiError::new(
             ErrorCode::Internal,
-            "roshera-mcp's entry path was not resolved at boot — /acp cannot \
-             serve sessions without it",
+            "the agent is off: this copy of Roshera has no agent tools \
+             (roshera-mcp/dist/index.js), so no agent session can start",
         )
         .into_response();
     };

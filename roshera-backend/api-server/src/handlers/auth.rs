@@ -201,6 +201,64 @@ pub async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>> {
+    register_on(&state, payload, crate::home::is_single_user()).await
+}
+
+/// What the sign-in screen asks before anybody has signed in.
+#[derive(Debug, Serialize)]
+pub struct AccountSetup {
+    /// Nobody has an account yet: the screen offers to make the first one.
+    pub needs_first_account: bool,
+}
+
+/// `GET /api/auth/setup` -- does this server still wait for its first account?
+/// Public, and says nothing else about the accounts there are.
+pub async fn account_setup(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<AccountSetup>, StatusCode> {
+    match state.database.has_users().await {
+        Ok(any) => Ok(Json(AccountSetup {
+            needs_first_account: !any,
+        })),
+        Err(e) => {
+            error!("could not look for accounts: {e:?}");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+}
+
+/// One first account, however many requests ask at the same moment.
+static FIRST_ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Make an account. A single-user app takes its owner's and no other: any
+/// program on the computer could otherwise make itself one.
+pub(crate) async fn register_on(
+    state: &AppState,
+    payload: RegisterRequest,
+    single_user: bool,
+) -> Result<Json<RegisterResponse>> {
+    let _one_at_a_time = FIRST_ACCOUNT.lock().await;
+    if single_user {
+        let refusal = match state.database.has_users().await {
+            Ok(false) => None,
+            Ok(true) => Some((
+                "This Roshera already has its account. Sign in with it.",
+                "REGISTRATION_CLOSED",
+            )),
+            Err(e) => {
+                error!("could not look for accounts: {e:?}");
+                Some(("Registration failed due to a server error", "STORAGE_ERROR"))
+            }
+        };
+        if let Some((message, code)) = refusal {
+            return Ok(Json(RegisterResponse {
+                success: false,
+                user_id: None,
+                message: message.to_string(),
+                error: Some(code.to_string()),
+            }));
+        }
+    }
     info!("Registration attempt for user: {}", payload.username);
 
     let auth_manager = state.session_manager.auth_manager();
@@ -257,8 +315,17 @@ pub async fn register(
             return Ok(Json(RegisterResponse {
                 success: false,
                 user_id: None,
-                message: "Password does not meet security requirements".to_string(),
-                error: Some(format!("{:?}", e)),
+                message: match &e {
+                    SessionError::InvalidInput { field } => field.clone(),
+                    _ => "Registration failed due to a server error".to_string(),
+                },
+                error: Some(
+                    match e {
+                        SessionError::InvalidInput { .. } => "WEAK_PASSWORD",
+                        _ => "STORAGE_ERROR",
+                    }
+                    .to_string(),
+                ),
             }));
         }
     };

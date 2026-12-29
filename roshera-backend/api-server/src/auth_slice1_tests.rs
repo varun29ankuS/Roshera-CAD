@@ -632,6 +632,7 @@ const EXPECTED_PUBLIC_ROUTES: &[&str] = &[
     "/api/auth/login",     // credential issue
     "/api/auth/register",  // credential issue
     "/api/auth/refresh",   // credential rotation
+    "/api/auth/setup",     // is the first account still to be made: one yes or no
 ];
 
 /// Password rotation must be declared, and must require a credential.

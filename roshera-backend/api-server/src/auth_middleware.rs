@@ -235,13 +235,19 @@ fn dev_auth_info() -> AuthInfo {
 /// * `/api/auth/login`, `/api/auth/register`, `/api/auth/refresh` — the
 ///   credential-issuing routes. Requiring a credential to reach the
 ///   only routes that mint one would make authentication unreachable.
+///   `/api/auth/setup` tells the sign-in screen whether the first account
+///   is still to be made, and nothing more.
 ///   `/api/auth/logout` is deliberately *not* here: revoking a session
 ///   requires presenting that session's token, which the middleware
 ///   validates like any other request.
 pub(crate) fn path_is_exempt(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/health" | "/api/auth/login" | "/api/auth/register" | "/api/auth/refresh"
+        "/" | "/health"
+            | "/api/auth/login"
+            | "/api/auth/register"
+            | "/api/auth/refresh"
+            | "/api/auth/setup"
     ) || path == "/ws"
         || path.starts_with("/ws/")
 }

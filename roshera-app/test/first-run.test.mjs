@@ -18,6 +18,8 @@ import {
   shouldShowGuide,
   markGuideSeen,
   friendlyLoginError,
+  friendlyAccountError,
+  PASSWORD_RULE,
   guideMayOpen,
   isSignInProblem,
 } from '../src/lib/first-run.ts'
@@ -75,6 +77,30 @@ test('sign-in failures are said in plain words', () => {
   assert.match(friendlyLoginError('NetworkError when attempting to fetch resource.'), /can.t reach the Roshera server/i)
   assert.match(friendlyLoginError('Login failed (429)'), /too many attempts/i)
   assert.match(friendlyLoginError('Login failed (500)'), /server could not sign you in/i)
+})
+
+test('every refusal of a first account says what to do', () => {
+  assert.match(friendlyAccountError('INVALID_USERNAME'), /3 characters/)
+  assert.match(friendlyAccountError('INVALID_USERNAME_CHARS'), /letters, numbers/)
+  assert.match(friendlyAccountError('WEAK_PASSWORD'), /rule above/)
+  assert.ok(src('components/LoginDialog.tsx').includes('{PASSWORD_RULE}') && PASSWORD_RULE.includes('8 characters'))
+  assert.match(friendlyAccountError('REGISTRATION_CLOSED'), /Sign in with it/)
+  assert.match(friendlyAccountError('Failed to fetch'), /can.t reach the Roshera server/i)
+  assert.match(friendlyAccountError('STORAGE_ERROR'), /could not make the account/)
+  // The codes are the server's own: a renamed one would fall to the last line.
+  const server = readFileSync(join(here, '../../roshera-backend/api-server/src/handlers/auth.rs'), 'utf8')
+  for (const code of ['INVALID_USERNAME', 'INVALID_USERNAME_CHARS', 'WEAK_PASSWORD', 'REGISTRATION_CLOSED', 'USERNAME_TAKEN']) {
+    assert.ok(server.includes(`"${code}"`), code)
+  }
+})
+
+test('the first start offers to make the account, on the server the page came from', () => {
+  const login = src('components/LoginDialog.tsx')
+  assert.ok(login.includes('needsFirstAccount()') && login.includes('createFirstAccount'))
+  assert.ok(login.includes("addEventListener('focusin'"), 'the message box behind cannot take the focus')
+  assert.ok(src('components/settings/PasswordDialog.tsx').includes('initialFocus={firstField}'))
+  const bridge = src('lib/viewport-bridge.tsx')
+  assert.ok(bridge.includes('resolveWsUrl(') && !bridge.includes(':8081'), 'no fixed port in a shipped build')
 })
 
 test('the guide is mounted in the app and reopenable from the command palette', () => {

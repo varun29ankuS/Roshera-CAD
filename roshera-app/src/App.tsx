@@ -28,6 +28,7 @@ import { DockResizeHandle } from '@/components/layout/DockResizeHandle'
 import { useDockWidth, useTrackWindowWidth } from '@/stores/dock-store'
 import { AppDialogHost } from '@/components/AppDialogHost'
 import { LoginDialog } from '@/components/LoginDialog'
+import { PasswordDialog } from '@/components/settings/PasswordDialog'
 import { FirstRunGuide } from '@/components/FirstRunGuide'
 import { cn } from '@/lib/utils'
 import { useKeyboardShortcuts } from '@/lib/shortcuts'
@@ -453,6 +454,7 @@ export function App() {
           the first interaction. */}
       <CommandPalette />
       <AppDialogHost />
+      <PasswordDialog />
       {/* Sign-in dialog — mounted unconditionally but only opens when a
           backend request returns 401 (auth-required signal). Invisible
           against a local insecure-bypass backend. */}

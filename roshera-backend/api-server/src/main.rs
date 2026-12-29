@@ -85,6 +85,9 @@ mod geometry_routes_coverage_tests;
 mod goose_acp;
 mod guidance;
 mod handlers;
+mod home;
+#[cfg(test)]
+mod home_tests;
 mod idempotency;
 mod import_blobs;
 #[cfg(test)]
@@ -10349,6 +10352,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // back to being genuinely absent, matching today's behaviour exactly.
     dotenvy::dotenv().ok();
 
+    // The single-user app's folder and defaults (`ROSHERA_HOME`), before
+    // anything reads the variables they fill in.
+    let boot = home::settle()?;
+
     // Initialize tracing with timestamped, leveled output.
     //
     // Provenance requires every log line to carry a wall-clock
@@ -10440,7 +10447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/roshera".to_string());
 
     let db_config = session_manager::database::DatabaseConfig {
-        db_type: session_manager::database::DatabaseType::PostgreSQL,
+        db_type: home::database_type(&database_url)?,
         url: database_url,
         max_connections: 10,
         connect_timeout: 5,
@@ -10448,7 +10455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let database: Arc<dyn DatabasePersistence + Send + Sync> =
-        Arc::new(PostgresDatabase::new(&db_config).await?);
+        session_manager::database::create_database(&db_config).await?;
 
     // Initialize session management components
     let broadcast_manager = session_manager::broadcast::BroadcastManager::new();
@@ -10612,7 +10619,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Initialize export engine
-    let export_engine = Arc::new(export_engine::ExportEngine::new());
+    let export_engine = Arc::new(export_engine::ExportEngine::with_output_directory(
+        home::export_dir().to_string_lossy().to_string(),
+    ));
     // Import steps in a document's history replay by re-importing their
     // stored files; this process is the one that holds the store.
     import_blobs::install();
@@ -10815,15 +10824,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start server. `SERVER_PORT` runs a second instance beside the usual one
     // (a debug build checked against a live release server); unset, 8081 as
     // always. A value that is not a port refuses to boot rather than quietly
-    // taking 8081 -- and the port the other server holds.
-    let port: u16 = match std::env::var("SERVER_PORT") {
-        Ok(raw) => raw
-            .trim()
-            .parse()
-            .map_err(|e| anyhow::anyhow!("SERVER_PORT='{raw}' is not a port: {e}"))?,
-        Err(_) => 8081,
-    };
-    let addr = format!("0.0.0.0:{port}");
+    // taking 8081 -- and the port the other server holds (`home::read`).
+    let port = boot.port;
+    let addr = std::net::SocketAddr::new(boot.host, port);
     tracing::info!("Starting Roshera CAD API server on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -12168,6 +12171,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         // Auth endpoints
         .route("/api/auth/login", post(login))
         .route("/api/auth/register", post(register))
+        .route("/api/auth/setup", get(handlers::auth::account_setup))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/refresh", post(refresh_token))
         // Password rotation. Deliberately NOT in the auth-middleware

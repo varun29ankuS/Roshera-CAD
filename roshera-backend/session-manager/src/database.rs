@@ -259,6 +259,8 @@ pub trait DatabasePersistence: Send + Sync {
     async fn save_user(&self, user: &UserData) -> Result<(), SessionError>;
     async fn load_user(&self, user_id: &str) -> Result<UserData, SessionError>;
     async fn load_user_by_email(&self, email: &str) -> Result<UserData, SessionError>;
+    /// Whether anybody has an account here.
+    async fn has_users(&self) -> Result<bool, SessionError>;
     async fn update_user(&self, user: &UserData) -> Result<(), SessionError>;
 
     // Permission operations
@@ -1523,6 +1525,16 @@ impl DatabasePersistence for PostgresDatabase {
             is_verified: row.get("is_verified"),
             profile: row.get("profile"),
         })
+    }
+
+    async fn has_users(&self) -> Result<bool, SessionError> {
+        sqlx::query("SELECT id FROM users LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map(|row| row.is_some())
+            .map_err(|e| SessionError::PersistenceError {
+                reason: format!("Failed to look for accounts: {}", e),
+            })
     }
 
     async fn update_user(&self, user: &UserData) -> Result<(), SessionError> {
@@ -3207,6 +3219,16 @@ impl DatabasePersistence for SqliteDatabase {
             is_verified: row.get("is_verified"),
             profile: row.get("profile"),
         })
+    }
+
+    async fn has_users(&self) -> Result<bool, SessionError> {
+        sqlx::query("SELECT id FROM users LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map(|row| row.is_some())
+            .map_err(|e| SessionError::PersistenceError {
+                reason: format!("Failed to look for accounts: {}", e),
+            })
     }
 
     async fn update_user(&self, user: &UserData) -> Result<(), SessionError> {

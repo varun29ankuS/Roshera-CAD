@@ -211,7 +211,7 @@ fn default_state_path() -> PathBuf {
 /// Best-effort: `icacls` absence or failure is logged and reported via
 /// [`AclOutcome::DefaultInherited`], never treated as a save failure —
 /// the credential is still usable, just less protected than intended.
-fn restrict_acl_windows(path: &Path) -> AclOutcome {
+pub(crate) fn restrict_acl_windows(path: &Path) -> AclOutcome {
     let username = std::env::var("USERNAME").unwrap_or_default();
     if username.is_empty() {
         tracing::warn!(

@@ -459,7 +459,6 @@ pub async fn export_mesh(
     // agent or human — can diagnose the exact failing surface/topology instead
     // of a blank status code. (Dogfood finding F2.)
     let mut ros_contents: Option<RosFileContents> = None;
-    let mut ros_file_size = 0;
     let filename = match request.format {
         ExportFormat::STL => state
             .export_engine
@@ -528,7 +527,6 @@ pub async fn export_mesh(
                         .to_string()
                 }),
             });
-            ros_file_size = summary.file_size;
             filename
         }
         ExportFormat::STEP => state
@@ -553,24 +551,21 @@ pub async fn export_mesh(
         }
     };
 
-    // Calculate file size (approximate)
-    let file_size = match request.format {
-        ExportFormat::STL => {
-            // Binary STL: 80 byte header + 4 bytes + (50 bytes per triangle)
-            84 + (final_mesh.triangle_count() * 50) as u64
+    // The file itself says how large it is.
+    let written = crate::home::export_dir().join(&filename);
+    let file_size = match tokio::fs::metadata(&written).await {
+        Ok(file) => file.len(),
+        Err(e) => {
+            tracing::error!(
+                "the exported file {} cannot be read: {e}",
+                written.display()
+            );
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the exported file {filename} cannot be read: {e}"),
+            )
+                .into_response());
         }
-        ExportFormat::OBJ => {
-            // Rough estimate: ~50 bytes per vertex + ~20 bytes per face
-            (final_mesh.vertex_count() * 50 + final_mesh.triangle_count() * 20) as u64
-        }
-        // The file itself says.
-        ExportFormat::ROS => ros_file_size,
-        ExportFormat::STEP => {
-            // STEP format: ASCII text with verbose entity definitions
-            // Rough estimate: ~200 bytes per vertex + ~100 bytes per face + overhead
-            2048 + (final_mesh.vertex_count() * 200 + final_mesh.triangle_count() * 100) as u64
-        }
-        _ => 0,
     };
 
     // Generate download URL
@@ -598,7 +593,7 @@ pub async fn download_file(
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     // Construct the export directory path
-    let export_dir = std::path::PathBuf::from("exports");
+    let export_dir = crate::home::export_dir();
     let file_path = export_dir.join(&filename);
 
     // Security: prevent directory traversal

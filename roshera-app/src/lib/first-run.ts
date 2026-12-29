@@ -105,6 +105,26 @@ export function friendlyLoginError(raw: string): string {
   return 'The server could not sign you in. Try again; if it keeps failing, restart the server.'
 }
 
+/** The password rule, said before anyone breaks it. */
+export const PASSWORD_RULE = 'At least 8 characters, with a capital letter, a small letter, a number and a symbol.'
+
+/** Why the first account was not made. The server answers with a code;
+ *  anything else is a failure the sign-in wording already covers. */
+export function friendlyAccountError(code: string): string {
+  switch (code) {
+    case 'INVALID_USERNAME':
+      return 'The username needs at least 3 characters.'
+    case 'INVALID_USERNAME_CHARS':
+      return 'Use only letters, numbers, - and _ in the username.'
+    case 'WEAK_PASSWORD':
+      return 'That password does not follow the rule above.'
+    case 'REGISTRATION_CLOSED':
+    case 'USERNAME_TAKEN':
+      return 'This Roshera already has an account. Sign in with it.'
+    default:
+      return friendlyLoginError(code).replace('sign you in', 'make the account')
+  }
+}
 
 // --- reopening the guide -------------------------------------------------
 

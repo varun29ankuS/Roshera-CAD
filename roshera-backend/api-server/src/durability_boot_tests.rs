@@ -2727,6 +2727,9 @@ impl DatabasePersistence for FailingSaves {
     ) -> Result<session_manager::UserData, session_manager::SessionError> {
         self.inner.load_user_by_email(email).await
     }
+    async fn has_users(&self) -> Result<bool, session_manager::SessionError> {
+        self.inner.has_users().await
+    }
     async fn update_user(
         &self,
         user: &session_manager::UserData,
