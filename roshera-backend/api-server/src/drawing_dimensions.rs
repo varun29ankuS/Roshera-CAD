@@ -65,7 +65,7 @@ use crate::policy::sheet::{change_facts, feedback, SheetReading};
 use crate::policy::{DrawingAction, Principal, Resource, WaiverQuery};
 use crate::AppState;
 
-fn drawing_not_found(id: Uuid) -> ApiError {
+pub(crate) fn drawing_not_found(id: Uuid) -> ApiError {
     ApiError::new(ErrorCode::SolidNotFound, format!("drawing {id} not found"))
 }
 
@@ -84,7 +84,7 @@ fn refused(drawing: Uuid, verb: &str, r: DimensionRefusal) -> ApiError {
 }
 
 /// The certificate fields a client shows after a change.
-fn certificate_summary(c: &SheetReadbackCertificate) -> Value {
+pub(crate) fn certificate_summary(c: &SheetReadbackCertificate) -> Value {
     json!({
         "sound": c.sound,
         "complete": c.complete,
@@ -403,7 +403,7 @@ async fn shown(
     Ok(Json(answer))
 }
 
-fn body<T: for<'de> Deserialize<'de>>(
+pub(crate) fn body<T: for<'de> Deserialize<'de>>(
     raw: Result<Json<Value>, JsonRejection>,
     what: &str,
 ) -> Result<(T, Value), ApiError> {

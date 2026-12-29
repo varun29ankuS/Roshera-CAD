@@ -155,6 +155,7 @@ fn nobody_commits_a_change_that_makes_the_sheet_unsound() {
         for a in [
             DrawingAction::Layout,
             DrawingAction::SetSheet,
+            DrawingAction::SetScheme,
             DrawingAction::SetProjection,
             DrawingAction::AnnotateDimension,
         ] {

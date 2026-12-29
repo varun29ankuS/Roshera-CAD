@@ -1,12 +1,75 @@
 //! This calculation beside the station graph's, on one sheet.
 
-use super::verdict::Verdict;
-use super::{as_drawn, sheet_locations, LocationScheme, SchemeError, SheetLocations};
+use super::complete::{complete, Completion};
+use super::part::{graph_of, read, About, Source};
+use super::verdict::{Problem, Statement, Verdict};
+use super::{
+    in_frame, read_sheet, sheet_records, LocationScheme, PartFeatures, SchemeError, SheetLocations,
+};
 use crate::drawing::station_graph::station_completeness_with;
 use crate::drawing::types::Drawing;
 use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 use std::collections::BTreeSet;
+
+/// Which of the table's statements a completion starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// All of them: only what they leave free is added.
+    All,
+    /// None, not even a size.
+    Nothing,
+    /// The sizes, angles and hole depths: every location is stated anew.
+    Sizes,
+}
+
+/// What the dimensions on `drawing` fix, leave free and say twice, measured
+/// from the scheme's datums.
+pub(crate) fn sheet_locations(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &Drawing,
+    scheme: &LocationScheme,
+) -> Result<SheetLocations, SchemeError> {
+    let framed = in_frame(model, solid, drawing)?;
+    let model = framed.as_ref().unwrap_or(model);
+    let table = sheet_records(model, solid, drawing);
+    let source = Source::Sheet {
+        drawing,
+        table: Some(&table),
+    };
+    let graph = graph_of(model, solid, &source)?;
+    read_sheet(model, solid, drawing, Some(&table), &graph, scheme)
+}
+
+/// The statements to add so that every feature is placed exactly once, the
+/// scheme's way.
+pub(crate) fn complete_part(
+    model: &BRepModel,
+    solid: SolidId,
+    scheme: &LocationScheme,
+    keep: Keep,
+) -> Result<(Problem, Completion), SchemeError> {
+    let found = PartFeatures::of_part(model, solid);
+    let source = Source::Table {
+        records: &found.convention,
+        holes: found.holes.as_ref(),
+    };
+    let graph = graph_of(model, solid, &source)?;
+    let read = read(model, solid, &graph, &source, scheme)?;
+    let stated: Vec<Statement> = read
+        .sheet
+        .into_iter()
+        .filter(|s| match keep {
+            Keep::All => true,
+            Keep::Sizes => s.about == About::Size,
+            Keep::Nothing => false,
+        })
+        .map(|s| s.statement)
+        .collect();
+    let completion = complete(&read.problem, &stated, &read.plan)?;
+    Ok((read.problem, completion))
+}
 
 type Named = BTreeSet<String>;
 
@@ -52,10 +115,11 @@ pub(crate) fn compare(
     solid: SolidId,
     drawing: &Drawing,
 ) -> Result<Compared, SchemeError> {
-    let (framed, table) = as_drawn(model, solid, drawing)?;
+    let framed = in_frame(model, solid, drawing)?;
     let here = framed.as_ref().unwrap_or(model);
-    let graph = station_completeness_with(here, solid, drawing, table.as_deref())
-        .ok_or(SchemeError::NoPart)?;
+    let table = sheet_records(here, solid, drawing);
+    let graph =
+        station_completeness_with(here, solid, drawing, Some(&table)).ok_or(SchemeError::NoPart)?;
     let rank = sheet_locations(model, solid, drawing, &LocationScheme::from_the_corner())?;
     let mut out = Compared::default();
     let quantities = &rank.problem.quantities;

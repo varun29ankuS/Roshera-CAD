@@ -1512,6 +1512,41 @@ fn raw_tools() -> Vec<ToolSpec> {
             }),
         ),
         t(
+            "drawing_scheme",
+            Drawing,
+            Experimental,
+            Curated,
+            "What a sheet's locations are measured from: set the datum faces for X, Y and Z and the groups measured another way (chain, equal pitch, symmetric, polar), read the scheme with what is still free and what is said twice, or clear it back to the part's corner. Refused with the reason when it is not so on the part or the sheet cannot show it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "drawing_id": {"type": "string", "format": "uuid", "description": "drawing_id from make_drawing"},
+                    "action": {"type": "string", "enum": ["read", "set", "clear"], "description": "what to do"},
+                    "x": {"type": "array", "items": {"type": "integer"}, "maxItems": 2, "description": "set: the datum for X; omitted = the corner"},
+                    "y": {"type": "array", "items": {"type": "integer"}, "maxItems": 2, "description": "set: the datum for Y; omitted = the corner"},
+                    "z": {"type": "array", "items": {"type": "integer"}, "maxItems": 2, "description": "set: the datum for Z; omitted = the corner"},
+                    "groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1, "description": "what the group is called in answers"},
+                                "features": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "face ids of its features"},
+                                "along": {"type": "string", "enum": ["x", "y", "z"], "description": "the one axis this holds for; omitted = all"},
+                                "how": {"type": "string", "enum": ["from_datum", "chain", "equal_chain", "symmetric", "polar"], "description": "chain: each from the one before; equal_chain: one counted pitch; symmetric: pairs either side of `about`; polar: a full circle of equally spaced holes"},
+                                "about": {"type": "array", "items": {"type": "integer"}, "maxItems": 2, "description": "symmetric: the place they lie either side of"},
+                                "centre": {"type": "integer", "description": "polar: the round face it goes round"},
+                                "angle_from": {"type": "string", "enum": ["x", "y", "z"], "description": "polar: the direction the first angle is read from; omitted = x"}
+                            },
+                            "required": ["name", "features", "how"]
+                        },
+                        "description": "set: features not measured straight from the datums"
+                    }
+                },
+                "required": ["drawing_id", "action"]
+            }),
+        ),
+        t(
             "drawing_list",
             Drawing,
             Experimental,
@@ -3160,7 +3195,9 @@ mod tests {
         // (POST /api/drawings/{id}/notes).
         // 157 -> 158 (2026-12-28): drawing_edits -- several sheet edits as one
         // (POST /api/drawings/{id}/edits).
-        assert_eq!(tools.len(), 158, "expected 158 tools, got {}", tools.len());
+        // 158 -> 159 (2026-12-28): drawing_scheme -- what a sheet's locations are
+        // measured from (GET, PATCH, DELETE /api/drawings/{id}/scheme).
+        assert_eq!(tools.len(), 159, "expected 159 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3181,7 +3218,8 @@ mod tests {
         // 159 -> 162 (2026-12-04, agent guidance phase 1): 150 table rows.
         // 162 -> 167 (2026-12-08, part graph): 155 table rows.
         // 168 -> 170 (2026-12-28, written notes, several edits at once): 158 table rows.
-        assert_eq!(tools.len(), 170, "158 table rows + 12 assembly definitions");
+        // 170 -> 171 (2026-12-28, drawing_scheme): 159 table rows.
+        assert_eq!(tools.len(), 171, "159 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

@@ -452,6 +452,7 @@ fn the_agent_tools_call_the_composition_and_sheet_routes() {
             "drawing_add_view",
             "`/api/drawings/${drawing_id}/views/chosen`",
         ),
+        ("drawing_scheme", "`/api/drawings/${drawing_id}/scheme`"),
         ("drawing_list", "\"/api/drawings\""),
         ("drawing_get", "`/api/drawings/${drawing_id}`"),
         (

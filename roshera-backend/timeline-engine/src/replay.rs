@@ -69,6 +69,7 @@
 //! re-applying events does not double-record them into the timeline. The
 //! original recorder is reattached before the function returns.
 
+use geometry_engine::drawing::location_scheme::{LocationScheme, SheetScheme};
 use std::collections::HashMap;
 
 use geometry_engine::assembly::instancing::InstancedAssembly;
@@ -286,8 +287,11 @@ pub fn rederive_part_drawing(
     id_remap: &HashMap<u64, u64>,
     switch: Option<SheetSwitch>,
 ) -> DrawingRederive {
-    let projection_switch = switch.and_then(|s| s.projection);
-    let pinned_sheet = switch.and_then(|s| s.sheet);
+    let SheetSwitch {
+        projection: projection_switch,
+        sheet: pinned_sheet,
+        scheme,
+    } = switch.unwrap_or_default();
     let Operation::Generic { parameters, .. } = &event.operation else {
         return DrawingRederive::Failed("non-Generic drawing operation".to_string());
     };
@@ -358,31 +362,66 @@ pub fn rederive_part_drawing(
     // sheet is found by the search again, as a sheet with no choice recorded:
     // a part edit must still yield a drawing, and its title block states the
     // size and scale it is actually on.
-    let pinned = pinned_sheet.and_then(|p| {
-        geometry_engine::drawing::standard_drawing_on_sheet(
-            &framed,
-            solid_id,
-            part_uuid,
-            projection,
-            geometry_engine::drawing::Sheet::new(p.sheet_size, p.orientation),
-            p.scale,
-        )
-        .ok()
-    });
-    let mut drawing = match pinned.map(Ok).unwrap_or_else(|| {
-        geometry_engine::drawing::standard_drawing_auto_with_options(
-            &framed,
-            solid_id,
-            part_uuid,
-            projection,
-            orientation,
-        )
-    }) {
+    let derive = |scheme: Option<&LocationScheme>| {
+        let pinned = pinned_sheet.and_then(|p| {
+            geometry_engine::drawing::standard_drawing_on_sheet_with_scheme(
+                &framed,
+                solid_id,
+                part_uuid,
+                projection,
+                geometry_engine::drawing::Sheet::new(p.sheet_size, p.orientation),
+                p.scale,
+                scheme,
+            )
+            .ok()
+        });
+        pinned.map(Ok).unwrap_or_else(|| {
+            geometry_engine::drawing::standard_drawing_auto_with_scheme(
+                &framed,
+                solid_id,
+                part_uuid,
+                projection,
+                orientation,
+                scheme,
+            )
+        })
+    };
+    // A sheet its location scheme lays out badly is drawn without it, says so,
+    // and keeps it: a part edit must still yield a drawing.
+    let mut drawing = match derive(scheme.as_ref()) {
         Ok(d) => d,
         Err(e) => {
             return DrawingRederive::Failed(format!("sheet derivation failed: {e}"));
         }
     };
+    let measured_by_it = drawing
+        .location_scheme
+        .as_ref()
+        .is_some_and(|s| s.not_applied.is_none());
+    let report = geometry_engine::drawing::verify_drawing(&drawing);
+    if measured_by_it && !report.passed {
+        let faults: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.severity == geometry_engine::drawing::Severity::Error)
+            .map(|i| i.message.as_str())
+            .collect();
+        let why = format!(
+            "the sheet it gives does not pass its layout checks: {}",
+            faults.join("; ")
+        );
+        drawing = match derive(None) {
+            Ok(d) => d,
+            Err(e) => {
+                return DrawingRederive::Failed(format!("sheet derivation failed: {e}"));
+            }
+        };
+        drawing.location_scheme = scheme.map(|scheme| SheetScheme {
+            scheme,
+            not_applied: Some(why),
+            called_out: Vec::new(),
+        });
+    }
     drawing.drawn_frame = drawn_frame;
     // Constraint 2: preserve the drawing's identity (same registry slot).
     drawing.id = geometry_engine::drawing::DrawingId(drawing_id);
@@ -547,6 +586,20 @@ fn projection_switches(
 /// scale, after creation (`PATCH /api/drawings/{id}/sheet`).
 pub const DRAWING_SET_SHEET_KIND: &str = "drawing.set_sheet";
 
+/// Command recorded when a sheet is given a location scheme -- what its
+/// locations are measured from -- or has it taken away
+/// (`PATCH` and `DELETE /api/drawings/{id}/scheme`).
+pub const DRAWING_SET_SCHEME_KIND: &str = "drawing.set_scheme";
+
+/// The parameters of a [`DRAWING_SET_SCHEME_KIND`] event, written by the route
+/// that records it and read back here. `null` measures the sheet from the
+/// corner of the part again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChosenScheme {
+    /// Its faces named by their persistent ids.
+    pub scheme: Option<LocationScheme>,
+}
+
 /// The paper and scale a sheet was put on after it was made: the parameters
 /// of a [`DRAWING_SET_SHEET_KIND`] event, written by the route that records
 /// it and read back here, so the two cannot drift apart.
@@ -561,19 +614,26 @@ pub struct PinnedSheet {
 }
 
 /// What was chosen for a sheet after it was made: its projection method
-/// (`drawing.set_projection`) and its paper and scale (`drawing.set_sheet`).
-/// The sheet is re-derived under both.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// (`drawing.set_projection`), its paper and scale (`drawing.set_sheet`) and
+/// its location scheme (`drawing.set_scheme`). The sheet is re-derived under
+/// all of them.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SheetSwitch {
     /// The latest projection switch, when there is one.
     pub projection: Option<geometry_engine::drawing::ProjectionAngle>,
     /// The latest paper and scale chosen, when there is one.
     pub sheet: Option<PinnedSheet>,
+    /// The latest location scheme chosen, unless it was taken away again.
+    pub scheme: Option<LocationScheme>,
 }
 
-/// The latest paper and scale recorded for each drawing in `events` (keyed by
-/// the drawing's `drawing:<uuid>` output), in sequence order.
-fn pinned_sheets(events: &[TimelineEvent]) -> HashMap<uuid::Uuid, PinnedSheet> {
+/// The latest parameters recorded by an event of `kind` for each drawing in
+/// `events` (keyed by the drawing's `drawing:<uuid>` output), in sequence
+/// order.
+fn latest_chosen<T: serde::de::DeserializeOwned>(
+    events: &[TimelineEvent],
+    kind: &str,
+) -> HashMap<uuid::Uuid, T> {
     let mut ordered: Vec<&TimelineEvent> = events.iter().collect();
     ordered.sort_by_key(|e| e.sequence_number);
     let mut out = HashMap::new();
@@ -585,11 +645,11 @@ fn pinned_sheets(events: &[TimelineEvent]) -> HashMap<uuid::Uuid, PinnedSheet> {
         else {
             continue;
         };
-        if command_type != DRAWING_SET_SHEET_KIND {
+        if command_type != kind {
             continue;
         }
         let inner = parameters.get("params").unwrap_or(parameters);
-        let Ok(pinned) = serde_json::from_value::<PinnedSheet>(inner.clone()) else {
+        let Ok(chosen) = serde_json::from_value::<T>(inner.clone()) else {
             continue;
         };
         if let Some(id) = parameters
@@ -597,21 +657,24 @@ fn pinned_sheets(events: &[TimelineEvent]) -> HashMap<uuid::Uuid, PinnedSheet> {
             .and_then(|v| v.as_array())
             .and_then(|a| a.iter().find_map(parse_drawing_ref))
         {
-            out.insert(id, pinned);
+            out.insert(id, chosen);
         }
     }
     out
 }
 
-/// Every drawing's [`SheetSwitch`] in `events`: its latest projection switch
-/// and its latest chosen paper.
+/// Every drawing's [`SheetSwitch`] in `events`: its latest projection switch,
+/// its latest chosen paper and its latest location scheme.
 pub fn sheet_switches(events: &[TimelineEvent]) -> HashMap<uuid::Uuid, SheetSwitch> {
     let mut out: HashMap<uuid::Uuid, SheetSwitch> = HashMap::new();
     for (id, angle) in projection_switches(events) {
         out.entry(id).or_default().projection = Some(angle);
     }
-    for (id, pinned) in pinned_sheets(events) {
+    for (id, pinned) in latest_chosen::<PinnedSheet>(events, DRAWING_SET_SHEET_KIND) {
         out.entry(id).or_default().sheet = Some(pinned);
+    }
+    for (id, chosen) in latest_chosen::<ChosenScheme>(events, DRAWING_SET_SCHEME_KIND) {
+        out.entry(id).or_default().scheme = chosen.scheme;
     }
     out
 }
@@ -6581,6 +6644,19 @@ mod tests {
                 "timeline_engine",
                 |_code| {
                     Some(DRAWING_SET_SHEET_KIND)
+                        .filter(|kind| !kind.contains('.'))
+                        .map(|kind| vec![kind.to_string()])
+                        .unwrap_or_default()
+                },
+            ),
+            // `RecordedOperation::new(DRAWING_SET_SCHEME_KIND)`: the scheme
+            // route records this crate's own location-scheme kind, a dotted
+            // drawing event like the sheet's pin above.
+            (
+                "api-server/src/drawing_scheme.rs",
+                "DRAWING_SET_SCHEME_KIND",
+                |_code| {
+                    Some(DRAWING_SET_SCHEME_KIND)
                         .filter(|kind| !kind.contains('.'))
                         .map(|kind| vec![kind.to_string()])
                         .unwrap_or_default()

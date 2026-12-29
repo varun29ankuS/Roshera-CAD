@@ -186,6 +186,13 @@ namespace Roshera {
         context: SheetChange,
     };
 
+    // What the sheet's locations are measured from, set or cleared.
+    action set_scheme appliesTo {
+        principal: [Human, Agent],
+        resource: [Sheet],
+        context: SheetChange,
+    };
+
     // One layout verb (move, align, re-route, remove a view or a dimension).
     action layout appliesTo {
         principal: [Human, Agent],

@@ -58,6 +58,9 @@ mod drawing_hands;
 mod drawing_mgr;
 #[cfg(test)]
 mod drawing_ownership_tests;
+mod drawing_scheme;
+#[cfg(test)]
+mod drawing_scheme_tests;
 mod durability;
 #[cfg(test)]
 mod durability_boot_tests;
@@ -11592,6 +11595,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             "/api/drawings/{id}/sheet",
             axum::routing::patch(drawing_mgr::set_sheet),
+        )
+        .route(
+            "/api/drawings/{id}/scheme",
+            get(drawing_scheme::read_scheme)
+                .patch(drawing_scheme::set_scheme)
+                .delete(drawing_scheme::clear_scheme),
         )
         .route(
             "/api/drawings/{id}/views/{view_id}",

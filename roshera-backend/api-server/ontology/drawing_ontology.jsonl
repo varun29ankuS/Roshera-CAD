@@ -16,6 +16,7 @@
 {"acts_on":"make_drawing","concepts":["Sheet"]}
 {"acts_on":"drawing_set_sheet","concepts":["Sheet"]}
 {"acts_on":"drawing_set_projection","concepts":["Sheet","View"]}
+{"acts_on":"drawing_scheme","concepts":["Datum","Station","Dimension"]}
 {"acts_on":"drawing_set_title","concepts":["Sheet"]}
 {"acts_on":"drawing_export_sheet","concepts":["Sheet"]}
 {"acts_on":"drawing_read_semantics","concepts":["Sheet"]}

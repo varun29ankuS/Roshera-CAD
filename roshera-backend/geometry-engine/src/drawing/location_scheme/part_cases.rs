@@ -5,10 +5,11 @@
 // failure mechanism; the workspace production deny stands.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::compare::{compare, Compared};
+use super::compare::{compare, complete_part, sheet_locations, Compared, Keep};
+use super::complete::Completion;
+use super::verdict::Problem;
 use super::{
-    complete_sheet, sheet_locations, AngleFrom, Axis, Centre, Completion, FaceRef, FeatureGroup,
-    Keep, LocationScheme, Measured, Place, Problem, SchemeError,
+    AngleFrom, Axis, Centre, FaceRef, FeatureGroup, LocationScheme, Measured, Place, SchemeError,
 };
 use crate::drawing::dimensioning::{standard_drawing_auto, Dimension2d};
 use crate::drawing::types::Drawing;
@@ -21,9 +22,9 @@ use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
 use crate::readable::adjacency::{attributed_adjacency_graph, FaceGeometry};
 
-type Made = (BRepModel, SolidId);
+pub(super) type Made = (BRepModel, SolidId);
 
-fn prism(profile: &[(f64, f64)], tall: f64) -> Made {
+pub(super) fn prism(profile: &[(f64, f64)], tall: f64) -> Made {
     let mut m = BRepModel::new();
     let pts: Vec<Point3> = profile
         .iter()
@@ -37,7 +38,7 @@ fn prism(profile: &[(f64, f64)], tall: f64) -> Made {
     (m, s)
 }
 
-fn cut((m, s): &mut Made, tool: impl FnOnce(&mut TopologyBuilder) -> GeometryId) {
+pub(super) fn cut((m, s): &mut Made, tool: impl FnOnce(&mut TopologyBuilder) -> GeometryId) {
     let GeometryId::Solid(t) = tool(&mut TopologyBuilder::new(m)) else {
         panic!("fixture: a solid tool");
     };
@@ -45,7 +46,7 @@ fn cut((m, s): &mut Made, tool: impl FnOnce(&mut TopologyBuilder) -> GeometryId)
         .expect("fixture: the cut");
 }
 
-fn drill(part: &mut Made, x: f64, y: f64, r: f64) {
+pub(super) fn drill(part: &mut Made, x: f64, y: f64, r: f64) {
     cut(part, |b| {
         b.create_cylinder_3d(Point3::new(x, y, -1.0), Vector3::Z, r, 60.0)
             .expect("drill")
@@ -53,7 +54,7 @@ fn drill(part: &mut Made, x: f64, y: f64, r: f64) {
 }
 
 /// 100 x 60 x 10, four holes at X 20 and 80, Y 15 and 45.
-fn plate() -> Made {
+pub(super) fn plate() -> Made {
     let mut p = prism(
         &[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)],
         10.0,
@@ -65,7 +66,7 @@ fn plate() -> Made {
 }
 
 /// A step, a slot and an overall: planes at X 0, 12, 40, 70.
-fn stepped() -> Made {
+pub(super) fn stepped() -> Made {
     prism(
         &[
             (0.0, 0.0),
@@ -95,7 +96,7 @@ fn turned(meridian: &[(f64, f64)]) -> Made {
 }
 
 /// Ø85 x 12 with a Ø22 bore and `n` Ø9 holes on Ø60, the first at `start`.
-fn flange(n: usize, start: f64) -> Made {
+pub(super) fn flange(n: usize, start: f64) -> Made {
     let mut p = turned(&[(11.0, 0.0), (42.5, 0.0), (42.5, 12.0), (11.0, 12.0)]);
     for i in 0..n {
         let a = (start + 360.0 * i as f64 / n as f64).to_radians();
@@ -114,7 +115,7 @@ fn flange_along_y(n: usize, start: f64) -> Made {
 
 /// A bar with four blind holes in a row at a pitch of 18: one callout, one
 /// pitch.
-fn row_of_holes() -> Made {
+pub(super) fn row_of_holes() -> Made {
     let mut p = prism(&[(0.0, 0.0), (100.0, 0.0), (100.0, 20.0), (0.0, 20.0)], 8.0);
     for i in 0..4 {
         cut(&mut p, |b| {
@@ -127,7 +128,7 @@ fn row_of_holes() -> Made {
 }
 
 /// 100 x 60 x 10 with 3 x 45 degrees off its four corners.
-fn chamfered() -> Made {
+pub(super) fn chamfered() -> Made {
     prism(
         &[
             (3.0, 0.0),
@@ -144,7 +145,7 @@ fn chamfered() -> Made {
 }
 
 /// A hub with a taper from Ø60 at Z 10 to Ø40 at Z 30.
-fn hub() -> Made {
+pub(super) fn hub() -> Made {
     turned(&[
         (10.0, 0.0),
         (50.0, 0.0),
@@ -182,7 +183,7 @@ fn askew() -> Made {
     p
 }
 
-fn sheet((m, s): &Made) -> Drawing {
+pub(super) fn sheet((m, s): &Made) -> Drawing {
     standard_drawing_auto(m, *s, uuid::Uuid::nil()).expect("sheet")
 }
 
@@ -198,7 +199,7 @@ fn face((m, s): &Made, pick: impl Fn(&FaceGeometry) -> bool) -> u32 {
     found[0]
 }
 
-fn flat(p: &Made, k: usize, at: f64) -> FaceRef {
+pub(super) fn flat(p: &Made, k: usize, at: f64) -> FaceRef {
     let f = face(p, |g| {
         matches!(g, FaceGeometry::Plane { origin, normal }
             if normal[k].abs() > 0.999_999 && (origin[k] - at).abs() < 1e-6)
@@ -206,7 +207,7 @@ fn flat(p: &Made, k: usize, at: f64) -> FaceRef {
     named(p, f)
 }
 
-fn hole(p: &Made, x: f64, y: f64) -> FaceRef {
+pub(super) fn hole(p: &Made, x: f64, y: f64) -> FaceRef {
     let f = face(p, |g| {
         matches!(g, FaceGeometry::Cylinder { origin, axis, .. }
             if axis[2].abs() > 0.999_999
@@ -216,8 +217,19 @@ fn hole(p: &Made, x: f64, y: f64) -> FaceRef {
     named(p, f)
 }
 
+/// The bore of radius `r` at (x, y), where a counterbore shares its axis.
+pub(super) fn bore_of(p: &Made, x: f64, y: f64, r: f64) -> FaceRef {
+    let f = face(p, |g| {
+        matches!(g, FaceGeometry::Cylinder { origin, radius, .. }
+            if (radius - r).abs() < 1e-6
+                && (origin[0] - x).abs() < 1e-6
+                && (origin[1] - y).abs() < 1e-6)
+    });
+    named(p, f)
+}
+
 /// The flange's Ø22.
-fn bore(p: &Made) -> FaceRef {
+pub(super) fn bore(p: &Made) -> FaceRef {
     let f = face(
         p,
         |g| matches!(g, FaceGeometry::Cylinder { radius, .. } if (radius - 11.0).abs() < 1e-6),
@@ -229,11 +241,11 @@ fn named(p: &Made, f: u32) -> FaceRef {
     FaceRef::new(p.0.face_pid(f).expect("fixture: a named face"))
 }
 
-fn scheme(datums: [Place; 3], groups: Vec<FeatureGroup>) -> LocationScheme {
+pub(super) fn scheme(datums: [Place; 3], groups: Vec<FeatureGroup>) -> LocationScheme {
     LocationScheme { datums, groups }
 }
 
-fn group(
+pub(super) fn group(
     name: &str,
     direction: Option<Axis>,
     features: Vec<FaceRef>,
@@ -248,7 +260,7 @@ fn group(
 }
 
 fn done(p: &Made, scheme: &LocationScheme, keep: Keep) -> (Problem, Completion) {
-    complete_sheet(&p.0, p.1, &sheet(p), scheme, keep).expect("a scheme of this part")
+    complete_part(&p.0, p.1, scheme, keep).expect("a scheme of this part")
 }
 
 /// What was added, without the names of the faces, which are the kernel's.
@@ -551,7 +563,7 @@ fn a_plate_is_completed_from_its_edges_and_about_its_middle() {
             hole(&p, 20.0, 45.0),
         ]
     };
-    let about = |place| Measured::SymmetricAbout { place, shown: true };
+    let about = |place| Measured::SymmetricAbout { place };
     let s = scheme(
         [
             across(0, 100.0),
@@ -599,26 +611,23 @@ fn a_flange_with_a_key_slot_is_completed_polar() {
         .collect();
     let bore = bore(&p);
     let axis = || Place::Face(bore.clone());
-    let polar = |shown| Measured::Polar {
+    let polar = |equally_spaced| Measured::Polar {
         centre: Centre::Axis(bore.clone()),
         angle_from: AngleFrom::Face(flat(&p, 1, -38.0)),
-        equal_spacing: shown,
+        equally_spaced,
     };
     let walls = vec![flat(&p, 0, -4.0), flat(&p, 0, 4.0)];
-    let about = Measured::SymmetricAbout {
-        place: axis(),
-        shown: true,
-    };
-    let s = |shown| {
+    let about = Measured::SymmetricAbout { place: axis() };
+    let s = |equally_spaced| {
         scheme(
             [axis(), axis(), Place::Face(flat(&p, 2, 0.0))],
             vec![
-                group("bolt holes", None, holes.clone(), polar(shown)),
+                group("bolt holes", None, holes.clone(), polar(equally_spaced)),
                 group("slot", Some(Axis::X), walls.clone(), about.clone()),
             ],
         )
     };
-    let (_, c) = done(&p, &s(Some(true)), Keep::Sizes);
+    let (_, c) = done(&p, &s(true), Keep::Sizes);
     assert!(c.verdict.exactly_once(), "{:#?} {:#?}", c.added, c.verdict);
     let text = added(&c);
     assert!(text[0].contains("\u{00D8}60 pitch circle"), "{text:?}");
@@ -628,16 +637,10 @@ fn a_flange_with_a_key_slot_is_completed_polar() {
     assert!(text.iter().any(|t| t == "8"), "the slot's width: {text:?}");
     assert!(text.iter().any(|t| t == "38"), "the slot's floor: {text:?}");
 
-    let (_, c) = done(&p, &s(None), Keep::Sizes);
+    let (_, c) = done(&p, &s(false), Keep::Sizes);
     assert!(c.verdict.exactly_once());
     let angles = added(&c).iter().filter(|t| t.contains('\u{00B0}')).count();
     assert_eq!(angles, 6);
-
-    let (_, c) = done(&p, &s(Some(false)), Keep::Sizes);
-    assert!(!c.verdict.all_located());
-    assert!(c.cannot.iter().any(|n| n
-        .why
-        .contains("equal spacing round the circle: the sheet does not show it")));
 }
 
 /// The angles are the sheet's own, whichever way the holes run: the first hole
@@ -660,7 +663,7 @@ fn the_first_angle_is_the_one_the_callout_prints() {
             let polar = Measured::Polar {
                 centre: Centre::Axis(bore(&p)),
                 angle_from: AngleFrom::Direction(from),
-                equal_spacing: Some(true),
+                equally_spaced: true,
             };
             let corner = LocationScheme::from_the_corner().datums;
             let s = scheme(corner, vec![group("holes", None, holes.clone(), polar)]);
@@ -694,15 +697,8 @@ fn the_first_angle_is_the_one_the_callout_prints() {
 #[test]
 fn a_taper_is_completed_with_its_end_sizes() {
     let p = hub();
-    let bare = {
-        let mut d = sheet(&p);
-        for v in &mut d.views {
-            v.dimensions.clear();
-        }
-        d
-    };
     let corner = LocationScheme::from_the_corner();
-    let (_, c) = complete_sheet(&p.0, p.1, &bare, &corner, Keep::All).expect("read");
+    let (_, c) = done(&p, &corner, Keep::Nothing);
     assert!(c.verdict.exactly_once(), "{:#?} {:#?}", c.added, c.verdict);
     let sizes: Vec<String> = added(&c)
         .into_iter()
@@ -735,7 +731,7 @@ fn a_scheme_that_cannot_be_read_is_refused_by_name() {
     let d = sheet(&p);
     let read = |groups| {
         let corner = LocationScheme::from_the_corner().datums;
-        complete_sheet(&p.0, p.1, &d, &scheme(corner, groups), Keep::Sizes)
+        complete_part(&p.0, p.1, &scheme(corner, groups), Keep::Sizes)
     };
     let a = hole(&p, 20.0, 15.0);
     let gone: FaceRef = serde_json::from_str("\"00000000000000000000000000000001\"").unwrap();
@@ -752,7 +748,7 @@ fn a_scheme_that_cannot_be_read_is_refused_by_name() {
         "{err}"
     );
 
-    let about = |place| Measured::SymmetricAbout { place, shown: true };
+    let about = |place| Measured::SymmetricAbout { place };
     let place = Place::Face(hole(&p, 80.0, 45.0));
     let err = read(vec![group("pair", None, vec![a.clone()], about(place))]).unwrap_err();
     assert!(matches!(err, SchemeError::WhichDirection { .. }), "{err}");
@@ -760,7 +756,7 @@ fn a_scheme_that_cannot_be_read_is_refused_by_name() {
     let polar = Measured::Polar {
         centre: Centre::Axis(flat(&p, 0, 0.0)),
         angle_from: AngleFrom::Direction(Axis::X),
-        equal_spacing: None,
+        equally_spaced: false,
     };
     let err = read(vec![group("round", None, vec![a], polar)]).unwrap_err();
     assert!(matches!(err, SchemeError::NotRound { .. }), "{err}");
@@ -774,7 +770,7 @@ fn the_same_sheet_gives_the_same_answer() {
     let corner = LocationScheme::from_the_corner();
     let read = || {
         let a = sheet_locations(&p.0, p.1, &d, &corner).expect("read");
-        let b = complete_sheet(&p.0, p.1, &d, &corner, Keep::Sizes).expect("read");
+        let b = complete_part(&p.0, p.1, &corner, Keep::Sizes).expect("read");
         format!("{a:?} {b:?}")
     };
     let once = read();

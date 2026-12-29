@@ -126,7 +126,7 @@ pub struct StationCompleteness {
 /// The verdict in words: per axis, how many of its stations are located,
 /// a tick or a cross, and the first groups located by nothing; then the
 /// faces no axis station can locate.
-fn summarise(per_axis: &[AxisCompleteness], not_covered: &[u32]) -> Vec<String> {
+pub(super) fn summarise(per_axis: &[AxisCompleteness], not_covered: &[u32]) -> Vec<String> {
     let mut lines = Vec::new();
     for a in per_axis {
         let mut line = format!(
@@ -291,7 +291,7 @@ pub(super) struct Station {
 impl Station {
     /// The face a dimension to this station names: a plane before a feature
     /// axis (a tangent line alone names none -- its axis is the statement).
-    fn named_face(&self) -> Option<u32> {
+    pub(super) fn named_face(&self) -> Option<u32> {
         self.planes
             .iter()
             .next()
@@ -329,7 +329,7 @@ pub(super) struct Edge {
     /// The dimension (or tie) it comes from.
     pub(super) source: String,
     /// A statement on the sheet; `false` for a tangent's tie to its axis.
-    stated: bool,
+    pub(super) stated: bool,
     /// How it was resolved (see [`StationJoin::how`]).
     pub(super) how: &'static str,
 }
@@ -507,6 +507,52 @@ fn drawn_along(
     Some(([a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]], map))
 }
 
+/// Where on axis `k` a dimension's two ends are drawn, in the part's own
+/// coordinate. `None` when it does not run along `k`, or the view does not
+/// draw that axis at true length along it.
+pub(super) fn view_span(d: &Dimension2d, projection: ProjectionType, k: usize) -> Option<[f64; 2]> {
+    if !LINEAR.contains(&d.kind.as_str()) || along(d.dir3?, ALONG) != Some(k) {
+        return None;
+    }
+    let (ends, (scale, shift)) = drawn_along(d.a, d.b, projection, k)?;
+    Some(ends.map(|e| (e - shift) / scale))
+}
+
+/// A centre line a view draws for a location scheme.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CentrePlaneInk {
+    pub(super) view: usize,
+    pub(super) axis: usize,
+    /// Its place on that axis, in the part's own coordinate.
+    pub(super) at: f64,
+}
+
+/// Every centre plane the sheet's views draw as a line, read off the line.
+pub(super) fn centre_planes_drawn(drawing: &Drawing) -> Vec<CentrePlaneInk> {
+    let mut out = Vec::new();
+    for (view, v) in drawing.views.iter().enumerate() {
+        let lines = v
+            .centerlines
+            .iter()
+            .filter(|c| c.kind == super::centerlines::CENTRE_PLANE);
+        for s in lines.flat_map(|c| &c.segments) {
+            let (dx, dy) = (s[2] - s[0], s[3] - s[1]);
+            let len = dx.hypot(dy);
+            if len < 1e-12 {
+                continue;
+            }
+            // Square to the line, the way the axis it marks runs.
+            let u = [dy / len, -dx / len];
+            let seen = (0..AXES.len()).find_map(|k| Some((k, view_axis(v.projection, k, u)?)));
+            if let Some((axis, (scale, shift))) = seen {
+                let at = (s[0] * u[0] + s[1] * u[1] - shift) / scale;
+                out.push(CentrePlaneInk { view, axis, at });
+            }
+        }
+    }
+    out
+}
+
 /// Where a statement is drawn: what breaks ties between equally good
 /// station pairs, and what a dimension drawn off its stations is reported
 /// against.
@@ -529,6 +575,8 @@ struct Statement<'a> {
     entities: &'a [u32],
     dir3: Option<[f64; 3]>,
     drawn: Drawn,
+    /// Made for a location scheme ([`SCHEME_DATUM`]).
+    of_scheme: bool,
 }
 
 impl<'a> Statement<'a> {
@@ -541,6 +589,7 @@ impl<'a> Statement<'a> {
             entities: &d.entities,
             dir3: d.dir3,
             drawn: Drawn::View(projection, d.a, d.b),
+            of_scheme: is_scheme_dimension(d.datum.as_ref()),
         }
     }
 
@@ -558,6 +607,7 @@ impl<'a> Statement<'a> {
                 [c[0] - u[0] * h, c[1] - u[1] * h, c[2] - u[2] * h],
                 [c[0] + u[0] * h, c[1] + u[1] * h, c[2] + u[2] * h],
             ),
+            of_scheme: is_scheme_dimension(r.datum.as_ref()),
         }
     }
 
@@ -576,6 +626,14 @@ pub(super) struct Part {
     /// Each face's box: `[min, max]`.
     face_box: HashMap<u32, ([f64; 3], [f64; 3])>,
     pub(super) tol: f64,
+}
+
+impl Part {
+    /// The middle of a face's box.
+    pub(super) fn middle_of(&self, face: u32) -> Option<[f64; 3]> {
+        let (lo, hi) = self.face_box.get(&face)?;
+        Some([0, 1, 2].map(|i| 0.5 * (lo[i] + hi[i])))
+    }
 }
 
 /// The two stations a linear dimension measures on axis `k`, resolved through
@@ -774,6 +832,10 @@ pub(super) struct Tie {
     /// dimension's id for a cone's end.
     pub(super) source: String,
     pub(super) how: &'static str,
+    /// The round face it sizes.
+    pub(super) face: u32,
+    /// That face is a corner round ([`blend_by_shape`]).
+    pub(super) blend: bool,
 }
 
 /// A turned cone of the part (no chamfer, no hole's countersink or drill
@@ -812,7 +874,7 @@ pub(super) struct Stations {
     pub(super) role: BTreeMap<u32, FaceRole>,
     pub(super) ties: Vec<Tie>,
     /// The principal axis each cylinder face's own axis lies along.
-    cylinder_axis: HashMap<u32, usize>,
+    pub(super) cylinder_axis: HashMap<u32, usize>,
     /// Where each slant's stated end is: the slant, the flat face it meets.
     slant_ends: HashMap<(u32, u32), [f64; 3]>,
     pub(super) cones: Vec<ConeFrustum>,
@@ -1058,7 +1120,8 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                 None => FaceRole::NotCovered,
                 Some(a) => {
                     let covers = coverage.get(&f).copied().unwrap_or(std::f64::consts::TAU);
-                    if blend_by_shape(&node.geometry, covers) && !locating.contains(&f) {
+                    let blend = blend_by_shape(&node.geometry, covers);
+                    if blend && !locating.contains(&f) {
                         FaceRole::Blend
                     } else {
                         for k in (0..3).filter(|&k| k != a) {
@@ -1075,6 +1138,8 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                                         tangent: t,
                                         source: "diameter (tangent tie)".to_string(),
                                         how: "tangent tie",
+                                        face: f,
+                                        blend,
                                     });
                                 }
                             }
@@ -1202,6 +1267,8 @@ fn stations_of(model: &BRepModel, solid: SolidId, named: &Named) -> Option<Stati
                             tangent: t,
                             source: id.to_string(),
                             how: "cone diameter",
+                            face: f,
+                            blend: false,
                         });
                     }
                 }
@@ -1391,6 +1458,7 @@ impl Stations {
         statements: &[Statement],
         holes: Option<&HoleFeatures>,
         edges: &mut [Vec<Edge>; 3],
+        open_ends: &mut Vec<OpenEnd>,
         unresolved: &mut Vec<UnresolvedDimension>,
         off_station: &mut Vec<OffStation>,
     ) {
@@ -1455,6 +1523,14 @@ impl Stations {
                 }
             }
             let drawn = d.drawn_along(k);
+            if d.of_scheme {
+                // The hole table's row says it, not a dimension beside it.
+                let in_table = d.kind == "position" && matches!(d.drawn, Drawn::View(..));
+                if !in_table {
+                    self.join_drawn_ends(d, k, drawn, edges, open_ends, unresolved);
+                }
+                continue;
+            }
             match resolve(part, d, k, st, drawn) {
                 Ok((i, j, how)) => {
                     edges[k].push(Edge {
@@ -1490,6 +1566,44 @@ impl Stations {
                     why,
                 }),
             }
+        }
+    }
+
+    /// A location scheme's own length is read where it is drawn: it may end at
+    /// a centre line, where the part has no face to resolve it by.
+    fn join_drawn_ends(
+        &self,
+        d: &Statement,
+        k: usize,
+        drawn: Option<([f64; 2], (f64, f64))>,
+        edges: &mut [Vec<Edge>; 3],
+        open_ends: &mut Vec<OpenEnd>,
+        unresolved: &mut Vec<UnresolvedDimension>,
+    ) {
+        let st = &self.axes[k];
+        let ends = drawn.map(|(ends, (scale, shift))| ends.map(|e| (e - shift) / scale));
+        let found = ends.map(|e| e.map(|at| (st.nearest(at, self.part.tol), at)));
+        match found {
+            Some([(Some(i), _), (Some(j), _)]) if i != j => edges[k].push(Edge {
+                a: i,
+                b: j,
+                source: d.id.to_string(),
+                stated: true,
+                how: "drawn ends",
+            }),
+            Some([(Some(station), _), (None, at)] | [(None, at), (Some(station), _)]) => {
+                open_ends.push(OpenEnd {
+                    source: d.id.to_string(),
+                    axis: k,
+                    station,
+                    at,
+                });
+            }
+            _ => unresolved.push(UnresolvedDimension {
+                dimension: d.id.to_string(),
+                label: d.label.to_string(),
+                why: "it is not drawn between two places of the part".to_string(),
+            }),
         }
     }
 
@@ -1558,7 +1672,12 @@ impl Stations {
     /// keeps its site as data under the sheet, and that is no statement. Each
     /// pair of stations is joined once: two holes at one coordinate state one
     /// station there.
-    fn join_hole_sites(&self, drawing: &Drawing, edges: &mut [Vec<Edge>; 3]) {
+    fn join_hole_sites(
+        &self,
+        drawing: &Drawing,
+        edges: &mut [Vec<Edge>; 3],
+        open_ends: &mut Vec<OpenEnd>,
+    ) {
         let tol = self.part.tol.max(1e-6);
         let printed = super::layout::tabled_face_ids(drawing);
         let mut joined: HashSet<(usize, usize, usize)> = HashSet::new();
@@ -1581,6 +1700,35 @@ impl Stations {
                 let Some(i) = st.nearest(c[k], tol) else {
                     continue;
                 };
+                // A scheme's row is measured from the scheme's own origin.
+                let origin = site
+                    .datum
+                    .as_ref()
+                    .filter(|d| d.kind == SCHEME_DATUM)
+                    .map(|d| d.origin[k]);
+                if let Some(at) = origin {
+                    let from = st.nearest(at, tol);
+                    let source = format!("hole table {}", site.tag);
+                    match from {
+                        Some(j) if j != i && joined.insert((k, i.min(j), i.max(j))) => {
+                            edges[k].push(Edge {
+                                a: j,
+                                b: i,
+                                source,
+                                stated: true,
+                                how: "hole table",
+                            });
+                        }
+                        None if joined.insert((k, i, usize::MAX)) => open_ends.push(OpenEnd {
+                            source,
+                            axis: k,
+                            station: i,
+                            at,
+                        }),
+                        _ => {}
+                    }
+                    continue;
+                }
                 let mut best: Option<(bool, usize)> = None;
                 for v in [site.x_mm, site.y_mm] {
                     for target in [c[k] - v, c[k] + v] {
@@ -1661,6 +1809,71 @@ impl Stations {
         let origin = st.box_end(BoxEnd::Min).unwrap_or(0);
         let root = all.find(origin);
         (all, origin, root)
+    }
+
+    /// The length to a station from a place on its axis, drawn at the face it
+    /// runs to: that face's middle across the axis, the two places along it.
+    /// It names the face -- a plane or a feature axis; else a rim's two faces,
+    /// the second standing for the circle they share; else a slant and the
+    /// flat face it ends at -- and then the face it is measured from, if any.
+    /// Returned with whether it runs to a corner of a slant; its `pid` is the
+    /// caller's to give. `None` when the station has nothing a length can run
+    /// to, or is no further than the part's tolerance.
+    pub(super) fn length_to(
+        &self,
+        k: usize,
+        target: usize,
+        from: LengthFrom,
+        id: String,
+        unit: crate::units::LengthUnit,
+    ) -> Option<(DimensionRecord, bool)> {
+        let at = self.axes[k].st.get(target)?;
+        let slant_end = at.slant_ends.iter().next().filter(|_| at.rims.is_empty());
+        let mut entities: Vec<u32> = match at.named_face() {
+            Some(f) => vec![f],
+            None => {
+                let &(a, b) = at.rims.iter().next().or(slant_end)?;
+                vec![a, b]
+            }
+        };
+        let corner = at
+            .named_face()
+            .is_none()
+            .then(|| slant_end.and_then(|e| self.slant_ends.get(e)))
+            .flatten();
+        let value = (at.offset - from.at).abs();
+        if value <= self.part.tol {
+            return None;
+        }
+        let (lo, hi) = self.part.face_box.get(&entities[0])?;
+        let mut anchor = match corner {
+            Some(corner) => *corner,
+            None => [0, 1, 2].map(|i| 0.5 * (lo[i] + hi[i])),
+        };
+        anchor[k] = 0.5 * (at.offset + from.at);
+        let mut direction = [0.0; 3];
+        direction[k] = if at.offset >= from.at { 1.0 } else { -1.0 };
+        let mut origin = anchor;
+        origin[k] = from.at;
+        entities.extend(from.face);
+        let record = DimensionRecord {
+            id,
+            kind: "length".to_string(),
+            value,
+            unit: unit.suffix().to_string(),
+            label: format!("L {}", unit.format_len_bare(value)),
+            entities,
+            anchor,
+            direction,
+            axis: None,
+            pid: None,
+            datum: Some(crate::readable::DatumDescriptor {
+                kind: from.kind.to_string(),
+                name: from.name,
+                origin,
+            }),
+        };
+        Some((record, corner.is_some()))
     }
 
     /// The verdict, axis by axis, on the stations `edges` join.
@@ -1802,11 +2015,49 @@ pub(crate) fn station_completeness_with(
     )
 }
 
+/// [`station_completeness_with`] together with what the sheet leaves free and
+/// says twice, by name ([`super::location_scheme::sheet_places`]). On a sheet
+/// measured by a location scheme the first is told from the second: a hole
+/// centred between two faces is located, though no length runs to it.
+pub(crate) fn sheet_reading(
+    model: &BRepModel,
+    solid: SolidId,
+    drawing: &Drawing,
+    table: Option<&[DimensionRecord]>,
+) -> (
+    Option<StationCompleteness>,
+    Option<super::location_scheme::SheetPlaces>,
+) {
+    let Some(g) = sheet_graph(model, solid, drawing, table) else {
+        return (None, None);
+    };
+    let read = super::location_scheme::sheet_places(model, solid, drawing, table, &g);
+    let mut stations = g
+        .stations
+        .verdict(&g.edges, g.unresolved, g.off_station, g.cone_redundant);
+    let places = match read {
+        Ok((places, per_axis)) => {
+            if places.by_scheme {
+                stations.summary = summarise(&per_axis, &stations.not_covered);
+                stations.per_axis = per_axis.to_vec();
+            }
+            Some(places)
+        }
+        Err(why) => {
+            tracing::warn!("the sheet's locations could not be read back: {why}");
+            None
+        }
+    };
+    (Some(stations), places)
+}
+
 /// A sheet's station graph before its verdict: the part's stations and
 /// every join the sheet's statements make.
 pub(super) struct SheetGraph {
     pub(super) stations: Stations,
     pub(super) edges: [Vec<Edge>; 3],
+    /// Lengths and table rows that end where the part has no station.
+    pub(super) open_ends: Vec<OpenEnd>,
     pub(super) unresolved: Vec<UnresolvedDimension>,
     off_station: Vec<OffStation>,
     cone_redundant: Vec<(usize, RedundantCycle)>,
@@ -1850,17 +2101,24 @@ pub(super) fn sheet_graph(
         .map(|r| (super::dimensioning::record_identity(r), r))
         .collect();
     let mut members: Vec<&DimensionRecord> = Vec::new();
+    // The holes whose callout says how deep they go.
+    let mut deep: HashSet<u32> = HashSet::new();
     for (d, _) in &dims {
+        let says_depth = super::dimensioning::states_whole_hole(d);
+        if says_depth {
+            deep.extend(d.entities.iter().copied());
+        }
         if d.members.len() < 2 {
             continue;
         }
         let own = super::dimensioning::dimension_identity(d);
-        members.extend(
-            d.members
-                .iter()
-                .filter(|m| **m != own)
-                .filter_map(|m| by_identity.get(m).copied()),
-        );
+        let others = d.members.iter().filter(|m| **m != own);
+        for m in others.filter_map(|m| by_identity.get(m).copied()) {
+            if says_depth {
+                deep.extend(m.entities.iter().copied());
+            }
+            members.push(m);
+        }
     }
 
     let mut named = Named::default();
@@ -1882,24 +2140,22 @@ pub(super) fn sheet_graph(
         .chain(members.iter().map(|r| Statement::of_record(r)))
         .collect();
     let mut edges = stations.tie_edges();
+    let mut open_ends = Vec::new();
     let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
     stations.join(
         &statements,
         drawing.hole_features.as_ref(),
         &mut edges,
+        &mut open_ends,
         &mut unresolved,
         &mut off_station,
     );
-    stations.join_hole_sites(drawing, &mut edges);
+    stations.join_hole_sites(drawing, &mut edges, &mut open_ends);
     // The holes whose callout or PRINTED table row is on the sheet state
     // their depths.
     let stated: HashSet<u32> = super::layout::tabled_face_ids(drawing)
         .into_iter()
-        .chain(
-            dims.iter()
-                .filter(|(d, _)| super::dimensioning::states_whole_hole(d))
-                .flat_map(|(d, _)| d.entities.iter().copied()),
-        )
+        .chain(deep)
         .collect();
     let stacks: Vec<&HoleStack> = drawing
         .hole_features
@@ -1912,10 +2168,63 @@ pub(super) fn sheet_graph(
     Some(SheetGraph {
         stations,
         edges,
+        open_ends,
         unresolved,
         off_station,
         cone_redundant,
     })
+}
+
+/// The station graph of a dimension `table`, before any sheet is made from
+/// it. `holes` are the part's holes: a sheet states each one, callout or table
+/// row, depths included, and a pitch that counts its steps places its whole
+/// row.
+pub(super) fn table_graph(
+    model: &BRepModel,
+    solid: SolidId,
+    table: &[DimensionRecord],
+    holes: Option<&HoleFeatures>,
+) -> Option<SheetGraph> {
+    let stacks: Vec<&HoleStack> = holes.iter().flat_map(|h| h.stacks.iter()).collect();
+    let mut named = Named::default();
+    for r in table {
+        named.note(&r.kind, &r.entities, r.value, &r.id);
+    }
+    named.note_holes(stacks.iter().copied());
+    let stations = stations_of(model, solid, &named)?;
+    let statements: Vec<Statement> = table.iter().map(Statement::of_record).collect();
+    let mut edges = stations.tie_edges();
+    let mut open_ends = Vec::new();
+    let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
+    stations.join(
+        &statements,
+        holes,
+        &mut edges,
+        &mut open_ends,
+        &mut unresolved,
+        &mut off_station,
+    );
+    stations.join_hole_depths(&stacks, &mut edges);
+    let cone_redundant = stations.close_cones(&mut edges);
+    Some(SheetGraph {
+        stations,
+        edges,
+        open_ends,
+        unresolved,
+        off_station,
+        cone_redundant,
+    })
+}
+
+/// Where a length starts ([`Stations::length_to`]).
+pub(super) struct LengthFrom {
+    /// Its place on the axis.
+    pub(super) at: f64,
+    /// The face there, if any.
+    pub(super) face: Option<u32>,
+    /// The kind and the name of the datum it is.
+    pub(super) kind: &'static str,
+    pub(super) name: String,
 }
 
 /// The datum kind ([`crate::readable::DatumDescriptor::kind`]) of a
@@ -1927,6 +2236,47 @@ pub(crate) const STATION_DATUM: &str = "station";
 /// A dimension the station graph owes ([`owed_dimensions`]).
 pub(crate) fn is_owed_dimension(datum: Option<&crate::readable::DatumDescriptor>) -> bool {
     datum.is_some_and(|d| d.kind == STATION_DATUM)
+}
+
+/// The datum kind of every length and hole-table row a location scheme makes
+/// ([`super::location_scheme`]).
+pub(crate) const SCHEME_DATUM: &str = "scheme";
+
+/// A dimension a location scheme made.
+pub(crate) fn is_scheme_dimension(datum: Option<&crate::readable::DatumDescriptor>) -> bool {
+    datum.is_some_and(|d| d.kind == SCHEME_DATUM)
+}
+
+/// Is it one of the lengths that run from one place: an owed one, or a
+/// location scheme's? A pitch counts its own steps and is not.
+pub(crate) fn is_ladder_member(d: &Dimension2d) -> bool {
+    let datum = d.datum.as_ref();
+    is_owed_dimension(datum) || (is_scheme_dimension(datum) && d.kind != "pitch")
+}
+
+/// A length made to place a feature, owed or a scheme's: never one of a
+/// pattern's equal sizes, whatever it comes to.
+pub(crate) fn is_made_location(datum: Option<&crate::readable::DatumDescriptor>) -> bool {
+    is_owed_dimension(datum) || is_scheme_dimension(datum)
+}
+
+/// Is one of the two a length a location scheme made, and the other a round
+/// face's size? A blade 4 wide over a Ø4 hole: they come to one number over one
+/// interval, and are two facts, each stated.
+pub(crate) fn is_place_beside_size(a: &Dimension2d, b: &Dimension2d) -> bool {
+    let place = |d: &Dimension2d| is_scheme_dimension(d.datum.as_ref());
+    let size = |d: &Dimension2d| matches!(d.kind.as_str(), "diameter" | "hole_callout");
+    (place(a) && size(b)) || (place(b) && size(a))
+}
+
+/// A length or a table row with one end at a station and the other where the
+/// part has none: at a centre line.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct OpenEnd {
+    pub(super) source: String,
+    pub(super) axis: usize,
+    pub(super) station: usize,
+    pub(super) at: f64,
 }
 
 /// The dimensions `table` owes the part (spec step 3): the station graph of
@@ -1956,30 +2306,14 @@ pub(crate) fn owed_dimensions(
     table: &[DimensionRecord],
     holes: Option<&HoleFeatures>,
 ) -> Vec<DimensionRecord> {
-    let stacks: Vec<&HoleStack> = holes.iter().flat_map(|h| h.stacks.iter()).collect();
-    let mut named = Named::default();
-    for r in table {
-        named.note(&r.kind, &r.entities, r.value, &r.id);
-    }
-    named.note_holes(stacks.iter().copied());
-    let Some(stations) = stations_of(model, solid, &named) else {
+    let Some(SheetGraph {
+        stations, edges, ..
+    }) = table_graph(model, solid, table, holes)
+    else {
         return Vec::new();
     };
-    let statements: Vec<Statement> = table.iter().map(Statement::of_record).collect();
-    let mut edges = stations.tie_edges();
-    let (mut unresolved, mut off_station) = (Vec::new(), Vec::new());
-    stations.join(
-        &statements,
-        holes,
-        &mut edges,
-        &mut unresolved,
-        &mut off_station,
-    );
-    stations.join_hole_depths(&stacks, &mut edges);
-    stations.close_cones(&mut edges);
 
     let unit = model.document_unit();
-    let unit_suffix = unit.suffix();
     let mut out = Vec::new();
     for k in 0..3 {
         let st = &stations.axes[k];
@@ -2016,82 +2350,29 @@ pub(crate) fn owed_dimensions(
             else {
                 continue;
             };
-            // The face the length runs to: a plane or a feature axis; else the
-            // rim's two faces, the second standing for the circle they share;
-            // else a slant and the flat face it ends at.
-            let at = &st.st[target];
-            let slant_end = at.slant_ends.iter().next().filter(|_| at.rims.is_empty());
-            let named_faces: Vec<u32> = match at.named_face() {
-                Some(f) => vec![f],
-                None => match at.rims.iter().next().or(slant_end) {
-                    Some(&(a, b)) => vec![a, b],
-                    None => continue,
+            let from = LengthFrom {
+                at: datum_at,
+                face: datum_face,
+                kind: STATION_DATUM,
+                name: match datum_face {
+                    Some(f) => format!("face {f}"),
+                    None => format!("part end ({} min)", AXES[k]),
                 },
             };
-            let corner = at
-                .named_face()
-                .is_none()
-                .then(|| slant_end.and_then(|e| stations.slant_ends.get(e)))
-                .flatten();
-            let face = named_faces[0];
-            let target_at = st.st[target].offset;
-            let value = (target_at - datum_at).abs();
-            if value <= stations.part.tol {
-                continue;
-            }
-            // Drawn at the target face: its middle across the axis, the two
-            // stations along it -- from the origin to the target.
-            let Some((lo, hi)) = stations.part.face_box.get(&face) else {
+            let id = format!("st{}{}", AXES[k].to_lowercase(), out.len());
+            let Some((mut record, corner)) = stations.length_to(k, target, from, id, unit) else {
                 continue;
             };
-            let mut anchor = [
-                0.5 * (lo[0] + hi[0]),
-                0.5 * (lo[1] + hi[1]),
-                0.5 * (lo[2] + hi[2]),
-            ];
-            // ... or at the corner itself.
-            if let Some(corner) = corner {
-                anchor = *corner;
-            }
-            anchor[k] = 0.5 * (target_at + datum_at);
-            let mut direction = [0.0; 3];
-            direction[k] = if target_at >= datum_at { 1.0 } else { -1.0 };
-            let mut origin_point = anchor;
-            origin_point[k] = datum_at;
-            let entities: Vec<u32> = named_faces.into_iter().chain(datum_face).collect();
-            out.push(DimensionRecord {
-                id: format!("st{}{}", AXES[k].to_lowercase(), out.len()),
-                kind: "length".to_string(),
-                value,
-                unit: unit_suffix.to_string(),
-                label: format!("L {}", unit.format_len_bare(value)),
-                // A corner is owed up to two lengths, on two axes, that may
-                // name the same faces.
-                pid: match corner {
-                    Some(_) => crate::readable::dimensions::feature_dim_pid(
-                        model,
-                        &entities,
-                        &format!("{STATION_DATUM}_{}", AXES[k].to_lowercase()),
-                    ),
-                    None => crate::readable::dimensions::feature_dim_pid(
-                        model,
-                        &entities,
-                        STATION_DATUM,
-                    ),
-                },
-                entities,
-                anchor,
-                direction,
-                axis: None,
-                datum: Some(crate::readable::DatumDescriptor {
-                    kind: STATION_DATUM.to_string(),
-                    name: match datum_face {
-                        Some(f) => format!("face {f}"),
-                        None => format!("part end ({} min)", AXES[k]),
-                    },
-                    origin: origin_point,
-                }),
-            });
+            // A corner is owed up to two lengths, on two axes, that may name
+            // the same faces.
+            let tag = if corner {
+                format!("{STATION_DATUM}_{}", AXES[k].to_lowercase())
+            } else {
+                STATION_DATUM.to_string()
+            };
+            record.pid =
+                crate::readable::dimensions::feature_dim_pid(model, &record.entities, &tag);
+            out.push(record);
         }
     }
     out
@@ -2511,6 +2792,8 @@ mod tests {
                         tangent: t,
                         source: id.to_string(),
                         how: "cone diameter",
+                        face,
+                        blend: false,
                     });
                 }
             }

@@ -1724,7 +1724,7 @@ pub(crate) fn table_line_of_sight(drawing: &Drawing) -> Option<usize> {
 /// The hole sites that get a hole-table ROW: every site that is round in the
 /// table's view, except the ones a round-part or hole-pattern callout states
 /// instead.
-fn tabled_hole_sites(drawing: &Drawing) -> Vec<&HoleSite> {
+pub(crate) fn tabled_hole_sites(drawing: &Drawing) -> Vec<&HoleSite> {
     let mut callout_faces = drawing
         .round_part
         .as_ref()
@@ -1738,8 +1738,19 @@ fn tabled_hole_sites(drawing: &Drawing) -> Vec<&HoleSite> {
         .hole_sites
         .iter()
         .filter(|s| !s.face_entities.iter().any(|f| callout_faces.contains(f)))
-        .filter(|s| along.is_none_or(|k| s.is_round_along(k)))
+        .filter(|s| along.is_none_or(|k| may_have_a_row(drawing, s, k)))
         .collect()
+}
+
+/// Whether the hole table can state this bore: it is round in the table's view,
+/// which looks along world axis `along`, and both its offsets are measured from
+/// the table's origin. A location scheme may give a bore another place.
+pub(crate) fn may_have_a_row(drawing: &Drawing, site: &HoleSite, along: usize) -> bool {
+    let elsewhere = drawing
+        .location_scheme
+        .as_ref()
+        .is_some_and(|s| site.face_entities.iter().any(|f| s.called_out.contains(f)));
+    site.is_round_along(along) && !elsewhere
 }
 
 /// The hole table's rows: every tabled site, its size cell carrying the
@@ -3308,6 +3319,20 @@ pub(crate) fn place_datum_marker(drawing: &Drawing, sheet_h: f64) -> Option<Shee
         super::types::ProjectionType::Bottom => (ext.min_x, ext.max_y),
         super::types::ProjectionType::Left => (ext.max_x, ext.min_y),
         _ => (ext.min_x, ext.min_y),
+    };
+    // A location scheme's rows are measured from its own origin.
+    let origin = tabled_hole_sites(drawing)
+        .into_iter()
+        .filter_map(|s| s.datum.as_ref())
+        .find(|d| super::station_graph::is_scheme_dimension(Some(d)))
+        .map(|d| d.origin);
+    let (vx, vy) = match origin {
+        Some(o) => {
+            let at = crate::math::Point3::new(o[0], o[1], o[2]);
+            let p = super::projection::project_point(view.projection, at);
+            (p[0], p[1])
+        }
+        None => (vx, vy),
     };
     let sx = view.position_mm[0] + vx * view.scale;
     let sy = (sheet_h - view.position_mm[1]) - vy * view.scale;
@@ -5305,8 +5330,7 @@ fn place_dimensions_led(
         // Owed station lengths all run from the part's end: a ladder from
         // one datum like the bore locations (CADGenBench 103's FRONT stacked
         // 23 of them, one lane each, and the sheet went to A0).
-        let location =
-            d.kind == "position" || super::station_graph::is_owed_dimension(d.datum.as_ref());
+        let location = d.kind == "position" || super::station_graph::is_ladder_member(d);
 
         // A diameter (or pitch circle) stated on its CIRCLE view keeps the
         // view's edge: from the circle's tangent its extension lines would

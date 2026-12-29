@@ -169,6 +169,8 @@ pub enum SheetFactKind {
     Section,
     /// A view someone chose whose face is no longer on the part.
     AuthoredView,
+    /// The location scheme a sheet was given and could not be drawn with.
+    LocationScheme,
     /// A sheet note: units and general tolerance, checked; a written one, not.
     Note,
     /// One ordinate of a freeform outline's table (an aerofoil's upper or
@@ -548,6 +550,11 @@ pub struct SheetReadbackCertificate {
     /// `serde(default)` keeps older certificates deserializing.
     #[serde(default)]
     pub station_completeness: Option<super::station_graph::StationCompleteness>,
+    /// Every feature placed exactly once, or which are still free and which are
+    /// said twice, by name and axis: read back from the finished sheet.
+    /// `None` when there is no part to read it on.
+    #[serde(default)]
+    pub locations: Option<super::location_scheme::SheetPlaces>,
     /// The printed tolerances checked against the live part, by outcome:
     /// `not_verified` counts the ones the check could not measure, so a
     /// reader sees how much of "sound" stands on a measured tolerance.
@@ -991,6 +998,38 @@ fn hole_live_check(
                 detail: None,
             }
         }
+    }
+}
+
+/// The two offsets of a hole-table row measured from a location scheme's
+/// origin, against the same offsets on the live part. A row says how far a hole
+/// is from the datums: a hole that stayed while a datum moved is not where the
+/// row says.
+fn scheme_row_check(site: &HoleSite, live: &[DimensionRecord], oracle: f64, check: &mut LiveCheck) {
+    if !super::station_graph::is_scheme_dimension(site.datum.as_ref()) {
+        return;
+    }
+    // The two are recorded in the order of the axes, as the row prints them.
+    let offsets: Vec<f64> = live
+        .iter()
+        .filter(|d| d.kind == "position")
+        .filter(|d| d.entities.iter().any(|f| site.face_entities.contains(f)))
+        .map(|d| d.value)
+        .collect();
+    let [x, y] = offsets[..] else {
+        check.verdict = SheetVerdict::Dangling;
+        check.detail = Some("its offsets can no longer be measured from the datums".to_string());
+        return;
+    };
+    let moved: Vec<String> = [("X", site.x_mm, x), ("Y", site.y_mm, y)]
+        .into_iter()
+        .filter(|(_, sheet, live)| (sheet - live).abs() > oracle)
+        .map(|(name, sheet, live)| format!("{name}: sheet {sheet:.2}, live {live:.2}"))
+        .collect();
+    if !moved.is_empty() {
+        check.verdict = SheetVerdict::Stale;
+        check.code = Some(ReasonCode::StaleValue);
+        check.detail = Some(moved.join("; "));
     }
 }
 
@@ -1948,9 +1987,23 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
     let live_dims: Vec<DimensionRecord> = solid_id
         .map(|s| super::arcs::drafting_dimensions(model, s))
         .unwrap_or_default();
+    // A sheet measured by a location scheme is checked against the same scheme
+    // read on the live part.
+    let by_scheme = solid_id.and_then(|s| {
+        let scheme = super::location_scheme::applied(drawing)?;
+        Some(super::dimensioning::PartFeatures::find(
+            model,
+            s,
+            Some(scheme),
+        ))
+    });
     let mut live_by_pid: HashMap<String, f64> = HashMap::new();
     let mut live_record_by_pid: HashMap<&str, &DimensionRecord> = HashMap::new();
-    for d in &live_dims {
+    let scheme_dims = by_scheme
+        .iter()
+        .flat_map(|f| &f.convention)
+        .filter(|d| super::station_graph::is_scheme_dimension(d.datum.as_ref()));
+    for d in live_dims.iter().chain(scheme_dims) {
         if let Some(pid) = &d.pid {
             live_by_pid.insert(pid.clone(), d.value);
             live_record_by_pid.insert(pid.as_str(), d);
@@ -1966,7 +2019,10 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         .flat_map(|v| v.dimensions.iter())
         .any(|d| d.members.len() > 1);
     let counted_table: Option<Vec<DimensionRecord>> = match solid_id {
-        Some(s) if counts_something => Some(super::dimensioning::convention_records(model, s)),
+        Some(s) if counts_something || by_scheme.is_some() => Some(match &by_scheme {
+            Some(f) => f.convention.clone(),
+            None => super::dimensioning::convention_records(model, s),
+        }),
         _ => None,
     };
     let live_members: HashMap<String, (String, f64)> = counted_table
@@ -2121,6 +2177,11 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         let row_ink = super::dimension_edit::dimension_ink(&row, row_edit, drawing.document_unit);
         let row_oracle = value_oracle(&row, &row_ink, drawing);
         let mut live = hole_live_check(hole, &live_dims, row_oracle, depth_oracle(hole, drawing));
+        if live.verdict == SheetVerdict::Consistent {
+            if let Some(f) = &by_scheme {
+                scheme_row_check(hole, &f.drafting, row_oracle, &mut live);
+            }
+        }
         let tolerance_check = tolerance_in_band(
             model,
             &row,
@@ -2410,6 +2471,33 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
                 verdict: SheetVerdict::RenderOnly,
                 detail: Some("a written note: not checked against the part".to_string()),
             },
+        });
+    }
+
+    // ── A location scheme the part cannot take ────────────────────────────────
+    if let Some(why) = drawing
+        .location_scheme
+        .as_ref()
+        .and_then(|s| s.not_applied.as_ref())
+    {
+        facts.push(SheetFact {
+            kind: SheetFactKind::LocationScheme,
+            owner_view: None,
+            label: "location scheme (not applied)".to_string(),
+            value: None,
+            unit: String::new(),
+            pid: None,
+            face_ids: Vec::new(),
+            datum: None,
+            tolerance: None,
+            tolerance_check: None,
+            live: annotation_check(
+                SheetVerdict::Dangling,
+                Some(format!(
+                    "{why}. The sheet is measured from the corner of the part instead: set the \
+                     scheme again or clear it"
+                )),
+            ),
         });
     }
 
@@ -2745,14 +2833,11 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         && counts.invalid == 0;
     let complete = counts.omitted == 0 && counts.not_dimensioned == 0;
     let omission_summary = super::completeness::omission_summary(&omissions);
-    let station_completeness = match (solid_id, &missing_part) {
-        (Some(s), None) => super::station_graph::station_completeness_with(
-            model,
-            s,
-            drawing,
-            counted_table.as_deref(),
-        ),
-        _ => None,
+    let (station_completeness, locations) = match (solid_id, &missing_part) {
+        (Some(s), None) => {
+            super::station_graph::sheet_reading(model, s, drawing, counted_table.as_deref())
+        }
+        _ => (None, None),
     };
     stage("station graph");
     SheetReadbackCertificate {
@@ -2766,6 +2851,7 @@ fn certify_drawing_in_frame(model: &BRepModel, drawing: &Drawing) -> SheetReadba
         section_cuts,
         missing_part,
         station_completeness,
+        locations,
         tolerance_checks,
     }
 }

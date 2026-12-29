@@ -29,10 +29,15 @@ use geometry_engine::readable::adjacency::{attributed_adjacency_graph, FaceGeome
 use crate::router_integration_tests::make_test_state;
 use crate::{build_router, AppState};
 
-const AGENT: Option<&str> = Some("Claude");
-const PERSON: Option<&str> = None;
+pub(crate) const AGENT: Option<&str> = Some("Claude");
+pub(crate) const PERSON: Option<&str> = None;
 
-fn request(method: Method, uri: &str, agent: Option<&str>, body: Option<Value>) -> Request<Body> {
+pub(crate) fn request(
+    method: Method,
+    uri: &str,
+    agent: Option<&str>,
+    body: Option<Value>,
+) -> Request<Body> {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(a) = agent {
         b = b.header("X-Roshera-Agent", a);
@@ -46,7 +51,7 @@ fn request(method: Method, uri: &str, agent: Option<&str>, body: Option<Value>) 
     .expect("request builds")
 }
 
-async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, Value) {
+pub(crate) async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, Value) {
     let response = build_router(state.clone())
         .oneshot(req)
         .await
@@ -63,7 +68,7 @@ async fn call(state: &AppState, req: Request<Body>) -> (StatusCode, Value) {
 
 /// A box `w` x 40 x 30 with a Ø6 bore through its middle along Z, built
 /// through the live routes, and its automatic sheet: (drawing id, solid).
-async fn bored_box(state: &AppState, w: f64) -> (String, u32) {
+pub(crate) async fn bored_box(state: &AppState, w: f64) -> (String, u32) {
     let (s, b) = call(
         state,
         request(
@@ -141,13 +146,13 @@ async fn planes_apart(state: &AppState, solid: u32, axis: usize) -> (u32, u32, f
     (lo.1, hi.1, hi.0 - lo.0)
 }
 
-async fn planes(state: &AppState, solid: u32, axis: usize) -> (u32, u32) {
+pub(crate) async fn planes(state: &AppState, solid: u32, axis: usize) -> (u32, u32) {
     let (lo, hi, _) = planes_apart(state, solid, axis).await;
     (lo, hi)
 }
 
 /// A face of the bore.
-async fn bore(state: &AppState, solid: u32) -> u32 {
+pub(crate) async fn bore(state: &AppState, solid: u32) -> u32 {
     let model = state.model.read().await;
     attributed_adjacency_graph(&model, solid)
         .nodes
@@ -157,7 +162,7 @@ async fn bore(state: &AppState, solid: u32) -> u32 {
         .expect("the bore")
 }
 
-async fn sheet(state: &AppState, id: &str) -> Value {
+pub(crate) async fn sheet(state: &AppState, id: &str) -> Value {
     let (s, d) = call(
         state,
         request(Method::GET, &format!("/api/drawings/{id}"), PERSON, None),
@@ -263,7 +268,7 @@ fn first_id(body: &Value) -> String {
         .to_string()
 }
 
-fn assert_delta(what: &str, body: &Value) {
+pub(crate) fn assert_delta(what: &str, body: &Value) {
     let d = &body["delta"];
     assert!(d.is_object(), "{what}: no delta: {body}");
     assert!(
@@ -1075,7 +1080,7 @@ async fn a_batch_of_edits_is_shown_made_and_undone_as_one() {
 
 /// A box 60 x 40 x 30 with two Ø6 bores through it along Z, at x = -15 and
 /// x = +15, and its automatic sheet: (drawing id, solid).
-async fn twice_bored_box(state: &AppState) -> (String, u32) {
+pub(crate) async fn twice_bored_box(state: &AppState) -> (String, u32) {
     let (s, b) = call(
         state,
         request(
@@ -1137,7 +1142,7 @@ async fn twice_bored_box(state: &AppState) -> (String, u32) {
 }
 
 /// A face of the bore whose axis stands at `x`.
-async fn bore_at(state: &AppState, solid: u32, x: f64) -> u32 {
+pub(crate) async fn bore_at(state: &AppState, solid: u32, x: f64) -> u32 {
     let model = state.model.read().await;
     attributed_adjacency_graph(&model, solid)
         .nodes
@@ -1547,6 +1552,7 @@ fn every_mutating_drawing_route_asks_the_policy() {
         ("drawing_edit", include_str!("drawing_edit.rs")),
         ("drawing_hands", include_str!("drawing_hands.rs")),
         ("drawing_dimensions", include_str!("drawing_dimensions.rs")),
+        ("drawing_scheme", include_str!("drawing_scheme.rs")),
         (
             "drawing_composition",
             include_str!("drawing_composition.rs"),
@@ -1628,6 +1634,7 @@ fn every_route_that_judges_a_sheet_passes_the_certificate_gate() {
         ("drawing_edit", include_str!("drawing_edit.rs")),
         ("drawing_hands", include_str!("drawing_hands.rs")),
         ("drawing_dimensions", include_str!("drawing_dimensions.rs")),
+        ("drawing_scheme", include_str!("drawing_scheme.rs")),
     ];
     // The two routes that change no stated value, each named with why, so a
     // new route cannot hide here. Removing, moving, renaming or rescaling a
@@ -1703,6 +1710,8 @@ fn calls_one_level(src: &str, func: &str, needle: &str) -> bool {
 /// same body. `None` when it never judges a sheet.
 fn gate_order(src: &str, func: &str) -> Option<bool> {
     let check = |b: &str| -> Option<bool> {
+        // `drawing_mgr::judge` judges for its callers: its own body answers.
+        let b = if calls_judge(b) { judge_body() } else { b };
         let judged = b.find("authorize_sheet(")?;
         Some(
             ["certificate_gate(", "certificate_gate_allowing("]
@@ -1718,6 +1727,16 @@ fn gate_order(src: &str, func: &str) -> Option<bool> {
         .iter()
         .filter(|n| n.as_str() != func)
         .find_map(|n| check(fn_body(src, n)))
+}
+
+/// The body of `drawing_mgr::judge`, the one judgement several routes share.
+fn judge_body() -> &'static str {
+    fn_body(include_str!("drawing_mgr.rs"), "judge")
+}
+
+/// Does `body` hand the judgement to `drawing_mgr::judge`?
+fn calls_judge(body: &str) -> bool {
+    called_names(body).iter().any(|n| n == "judge")
 }
 
 /// The end of a `.route(...)` call's arguments (balanced parentheses).
@@ -1766,7 +1785,8 @@ fn handlers(call: &str) -> Vec<(String, String)> {
 /// Does `func`'s body in `src` call the policy -- directly, or through a
 /// function of the same file it calls (one level: `commit`,
 /// `create_part_drawing_inner`)? The value-change path decides through
-/// `approvals::decide_value_change`, which is checked to call the engine.
+/// `approvals::decide_value_change`, and several routes through
+/// `drawing_mgr::judge`; both are checked to call the engine.
 fn calls_policy(src: &str, func: &str) -> bool {
     const APPROVALS: &str = include_str!("policy/approvals.rs");
     let value_change_asks = fn_body(APPROVALS, "decide_value_change").contains(".authorize(");
@@ -1774,6 +1794,7 @@ fn calls_policy(src: &str, func: &str) -> bool {
         b.contains("policy::authorize(")
             || b.contains("authorize_sheet(")
             || (value_change_asks && b.contains("approvals::decide_value_change("))
+            || (calls_judge(b) && judge_body().contains("authorize_sheet("))
     };
     let body = fn_body(src, func);
     if direct(body) {

@@ -392,6 +392,9 @@ pub enum DrawingAction {
     SetProjection,
     /// `PATCH /api/drawings/{id}/sheet`.
     SetSheet,
+    /// `PATCH/DELETE /api/drawings/{id}/scheme` -- what the sheet's locations
+    /// are measured from.
+    SetScheme,
     /// `POST /api/drawings/{id}/layout`.
     Layout,
     /// `PATCH /api/drawings/{id}/rename`.
@@ -476,6 +479,7 @@ impl DrawingAction {
             DrawingAction::AnnotateDimension => "annotate_dimension",
             DrawingAction::SetProjection => "set_projection",
             DrawingAction::SetSheet => "set_sheet",
+            DrawingAction::SetScheme => "set_scheme",
             DrawingAction::Layout => "layout",
             DrawingAction::Rename => "rename",
             DrawingAction::SetTitleBlock => "set_title_block",
@@ -519,6 +523,7 @@ impl DrawingAction {
             DrawingAction::AnnotateDimension,
             DrawingAction::SetProjection,
             DrawingAction::SetSheet,
+            DrawingAction::SetScheme,
             DrawingAction::Layout,
             DrawingAction::Rename,
             DrawingAction::SetTitleBlock,

@@ -134,6 +134,15 @@ const stub = http.createServer((req, res) => {
       return json(200, withDelta({ done: "drawn", views: [{ view_id: "v", name: "SECTION B-B", scale: 1, position_mm: [9, 9] }] }));
     if (m === "POST" && url === `${P}/views`)
       return json(200, withDelta({ view_id: "eeeeeeee-1111-4222-8333-555555555555", aligned: true, feedback: { certificate_before: { sound: true, complete: true }, certificate_after: { sound: true, complete: false } } }));
+    if (url === `${P}/scheme`) {
+      const locations = {
+        by_scheme: true,
+        exactly_once: false,
+        still_free: [{ axis: "Y", says: "face 9: nothing on the sheet places it" }],
+        said_twice: [],
+      };
+      return json(200, m === "GET" ? { scheme: null, locations } : withDelta({ locations }));
+    }
     if (m === "GET" && url === "/api/drawings")
       return json(200, [{ id: D, owner: { kind: "legacy", document_id: "doc" }, name: "BRACKET", sheet: "A3 landscape", views: 4 }]);
     if (m === "GET" && url === P)
@@ -201,6 +210,7 @@ const NEW_TOOLS = [
   ["drawing_score", { drawing_id: D }, "GET", `/api/drawings/${D}/score`],
   ["drawing_certificate", { drawing_id: D }, "GET", `/api/drawings/${D}/certificate`],
   ["drawing_add_view", { drawing_id: D, name: "LEFT", projection: "left", like_view: FRONT_ID }, "POST", `/api/drawings/${D}/views`],
+  ["drawing_scheme", { drawing_id: D, action: "read" }, "GET", `/api/drawings/${D}/scheme`],
   ["drawing_list", {}, "GET", "/api/drawings"],
   ["drawing_get", { drawing_id: D }, "GET", `/api/drawings/${D}`],
   ["drawing_delete", { drawing_id: D, confirm: true }, "DELETE", `/api/drawings/${D}`],
@@ -330,6 +340,68 @@ await check("(s3) drawing_add_view asks for a section, a detail or a slanted vie
   }
 });
 
+await check("(s3) drawing_scheme sends places and groups as the route reads them", async () => {
+  const route = `/api/drawings/${D}/scheme`;
+  const r = await call("drawing_scheme", {
+    drawing_id: D,
+    action: "set",
+    x: [3, 4],
+    y: [7],
+    groups: [
+      { name: "holes", features: [8, 9], along: "x", how: "symmetric", about: [3, 4] },
+      { name: "row", features: [10, 11, 12], along: "y", how: "equal_chain" },
+      { name: "bolts", features: [13, 14], how: "polar", centre: 7 },
+    ],
+  });
+  assert.notEqual(r.isError, true, r.content?.[0]?.text);
+  assert.deepEqual(seen.map((s) => [s.method, s.url]), [["PATCH", route]]);
+  assert.deepEqual(seen[0].body, {
+    scheme: {
+      datums: [{ between: [3, 4] }, { face: 7 }, "part_end"],
+      groups: [
+        {
+          name: "holes",
+          features: [8, 9],
+          direction: "x",
+          measured: { how: "symmetric_about", place: { between: [3, 4] } },
+        },
+        { name: "row", features: [10, 11, 12], direction: "y", measured: { how: "equal_chain" } },
+        {
+          name: "bolts",
+          features: [13, 14],
+          measured: {
+            how: "polar",
+            centre: { axis: 7 },
+            angle_from: { direction: "x" },
+            equally_spaced: true,
+          },
+        },
+      ],
+    },
+  });
+  const said = textOf(await call("drawing_scheme", { drawing_id: D, action: "read" }));
+  assert.deepEqual(said.locations.still_free, {
+    count: 1,
+    first: ["Y: face 9: nothing on the sheet places it"],
+  });
+  seen = [];
+  await call("drawing_scheme", { drawing_id: D, action: "clear" });
+  assert.deepEqual(seen.map((s) => [s.method, s.url]), [["DELETE", route]]);
+  for (const [unclear, says] of [
+    [{ action: "read", x: [3] }, /go with action "set"/],
+    [
+      { action: "set", groups: [{ name: "holes", features: [8], how: "symmetric" }] },
+      /"holes" is symmetric: give its about/,
+    ],
+  ]) {
+    seen = [];
+    const refused = await call("drawing_scheme", { drawing_id: D, ...unclear });
+    assert.equal(refused.isError, true, JSON.stringify(unclear));
+    assert.match(refused.content[0].text, says);
+    assert.equal(seen.length, 0, "nothing is sent");
+  }
+});
+
 await check("(s4) drawing_delete refuses without confirm and sends nothing", async () => {
   const refused = await call("drawing_delete", { drawing_id: D });
   assert.equal(refused.isError, true);
@@ -354,6 +426,7 @@ const CHANGES = {
   drawing_remove_view: { drawing_id: D, view: "RIGHT" },
   drawing_remove_dimension: { drawing_id: D, dimension: "d19", reason: "stated twice" },
   drawing_add_view: { drawing_id: D, name: "LEFT", projection: "left", like_view: FRONT_ID },
+  drawing_scheme: { drawing_id: D, action: "set", x: [3] },
   drawing_rename: { drawing_id: D, name: "BRACKET 2" },
   // The dimensioning tools (slice 2).
   drawing_add_dimension: { drawing_id: D, view: "TOP", kind: "diameter", face: 7 },
@@ -444,6 +517,8 @@ await check("(s7) find_tool finds each new tool for an agent's words", async () 
     ["the composition score numbers of the drawing sheet", "drawing_score"],
     ["is the drawing sheet sound and complete: read its certificate", "drawing_certificate"],
     ["add a left view to the drawing sheet", "drawing_add_view"],
+    ["which features on the drawing sheet are still free, not located", "drawing_scheme"],
+    ["set the origin of the drawing's hole table", "drawing_scheme"],
     ["list every drawing sheet", "drawing_list"],
     ["delete this drawing sheet", "drawing_delete"],
     ["rename the drawing sheet", "drawing_rename"],
@@ -457,4 +532,4 @@ await check("(s7) find_tool finds each new tool for an agent's words", async () 
 });
 
 stub.close();
-console.log(`drawing_sheet: ${passed}/7 passed`);
+console.log(`drawing_sheet: ${passed}/9 passed`);

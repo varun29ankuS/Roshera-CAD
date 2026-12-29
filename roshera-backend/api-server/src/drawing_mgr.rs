@@ -2483,7 +2483,7 @@ pub struct SetSheetRequest {
 
 /// The part a sheet draws and the scale of its main views: its FRONT view's
 /// (every automatic sheet has one), else its first view's.
-fn sheet_part_and_scale(drawing: &Drawing) -> Option<(Uuid, SolidId, f64)> {
+pub(crate) fn sheet_part_and_scale(drawing: &Drawing) -> Option<(Uuid, SolidId, f64)> {
     let main = drawing
         .views
         .iter()
@@ -2509,6 +2509,119 @@ async fn live_events(state: &AppState) -> Vec<timeline_engine::TimelineEvent> {
         all.truncate(limit);
     }
     all
+}
+
+/// A sheet rebuilt from the history with one more event on it.
+pub(crate) struct Rebuilt {
+    pub(crate) sheet: Drawing,
+    /// It is the history's own sheet, not the one drawn from the live part.
+    pub(crate) from_history: bool,
+    /// Edits recorded on it that no longer apply, in words.
+    pub(crate) not_applied: Vec<String>,
+}
+
+/// Drawing `id` as an undo or a restart will rebuild it once `op` is recorded:
+/// the history replayed with `op` appended in memory, so what is judged is what
+/// will be kept. The history's sheet is taken when `is_it` accepts it; else
+/// `live`, drawn from the live part, stands, carrying what was authored on
+/// `before`.
+pub(crate) async fn rebuilt_with(
+    state: &AppState,
+    id: Uuid,
+    op: &RecordedOperation,
+    before: &Drawing,
+    mut live: Drawing,
+    is_it: impl Fn(&Drawing) -> bool,
+) -> Rebuilt {
+    let mut events = live_events(state).await;
+    events.push(timeline_engine::TimelineEvent {
+        id: timeline_engine::EventId::new(),
+        sequence_number: events.last().map(|e| e.sequence_number + 1).unwrap_or(0),
+        timestamp: chrono::Utc::now(),
+        author: timeline_engine::Author::System,
+        operation: timeline_engine::recorder_bridge::to_timeline_operation(op),
+        inputs: timeline_engine::OperationInputs::default(),
+        outputs: Default::default(),
+        metadata: timeline_engine::EventMetadata::default(),
+    });
+    let frames = Arc::clone(&state.frames);
+    let rebuild = tokio::task::spawn_blocking(move || {
+        timeline_engine::drawing_history::rebuild_drawings(&events, &frames)
+    })
+    .await
+    .ok();
+    let mut not_applied: Vec<String> = Vec::new();
+    let replayed = rebuild.and_then(|mut r| {
+        not_applied = r
+            .issues
+            .iter()
+            .filter(|i| i.contains("no longer applies"))
+            .cloned()
+            .collect();
+        r.drawings.remove(&id)
+    });
+    let from_history = replayed.as_ref().is_some_and(is_it);
+    let mut sheet = match replayed {
+        Some(d) if from_history => d,
+        _ => {
+            live.id = before.id;
+            live.name = before.name.clone();
+            live.title_block = before.title_block.clone();
+            live.dimension_edits = before.dimension_edits.clone();
+            live.sheet_notes = before.sheet_notes.clone();
+            live.stabilize_view_ids();
+            live
+        }
+    };
+    if sheet.title_block.date.trim().is_empty() {
+        sheet.title_block.date = before.title_block.date.clone();
+    }
+    stamp_issue_date(&mut sheet);
+    Rebuilt {
+        sheet,
+        from_history,
+        not_applied,
+    }
+}
+
+/// A change of a sheet the policy allows, with what each sheet certifies.
+pub(crate) struct Judged {
+    pub(crate) decision: crate::policy::PolicyDecision,
+    pub(crate) before: (crate::policy::sheet::SheetReading, SheetReadbackCertificate),
+    pub(crate) after: (crate::policy::sheet::SheetReading, SheetReadbackCertificate),
+}
+
+/// The facts: the certificate of the sheet as it stands and of the candidate,
+/// against the drawing's own model. Decided before anything is recorded; a
+/// refusal leaves the history and the sheet as they were.
+#[allow(clippy::too_many_arguments)] // Reason: who, what and the two sheets.
+pub(crate) async fn judge(
+    state: &AppState,
+    id: Uuid,
+    principal: &crate::policy::Principal,
+    action: crate::policy::DrawingAction,
+    waiver: Option<&str>,
+    model: &Arc<RwLock<BRepModel>>,
+    before: &Drawing,
+    after: &Drawing,
+) -> Result<Judged, ApiError> {
+    use crate::policy::sheet::{change_facts, SheetReading};
+    let before = SheetReading::certify(Arc::clone(model), before).await?;
+    let after = SheetReading::certify(Arc::clone(model), after).await?;
+    let decision = crate::policy::authorize_sheet(
+        state,
+        principal,
+        action,
+        &crate::policy::Resource::Sheet(id),
+        change_facts(&before.0, &after.0, false, false),
+        waiver,
+    )?;
+    sheet_certificate_gate(id, &before.1, &after.1)?;
+    Ok(Judged {
+        decision,
+        before,
+        after,
+    })
 }
 
 /// `PATCH /api/drawings/{id}/sheet` -- put an existing sheet on other paper,
@@ -2598,19 +2711,24 @@ pub async fn set_sheet(
     // when it applies, does the same from the recorded events).
     let carried_edits = before.dimension_edits.clone();
     let carried_added = before.added_dimensions.clone();
-    let carried_notes = before.sheet_notes.clone();
+    let scheme = before.location_scheme.as_ref().map(|s| s.scheme.clone());
     let built = tokio::task::spawn_blocking(move || {
         let mut owned = BRepModel::new();
         snap.restore(&mut owned);
         let (_, drawn_frame) = geometry_engine::drawing::frame_for_drawing(&mut owned, solid_id);
-        match geometry_engine::drawing::standard_drawing_on_sheet(
-            &owned, solid_id, part_uuid, projection, sheet, scale,
+        match geometry_engine::drawing::standard_drawing_on_sheet_with_scheme(
+            &owned,
+            solid_id,
+            part_uuid,
+            projection,
+            sheet,
+            scale,
+            scheme.as_ref(),
         ) {
             Ok(mut drawing) => {
                 drawing.drawn_frame = drawn_frame;
                 drawing.dimension_edits = carried_edits;
                 drawing.added_dimensions = carried_added;
-                drawing.sheet_notes = carried_notes;
                 // `owned` is in the sheet's frame already.
                 geometry_engine::drawing::added_dimension::materialize_added_dimensions_in_frame(
                     &owned,
@@ -2622,7 +2740,12 @@ pub async fn set_sheet(
             Err(e) => {
                 // The scale that would fit, for the refusal to name.
                 let fits = geometry_engine::drawing::largest_scale_on_sheet(
-                    &owned, solid_id, part_uuid, projection, sheet,
+                    &owned,
+                    solid_id,
+                    part_uuid,
+                    projection,
+                    sheet,
+                    scheme.as_ref(),
                 )
                 .ok()
                 .flatten();
@@ -2632,7 +2755,7 @@ pub async fn set_sheet(
     })
     .await
     .map_err(|_| ApiError::new(ErrorCode::KernelError, "the sheet layout task failed"))?;
-    let mut candidate = match built {
+    let candidate = match built {
         Ok(d) => d,
         Err((e, fits)) => {
             use geometry_engine::drawing::ProjectionError as PE;
@@ -2691,33 +2814,6 @@ pub async fn set_sheet(
         )
         .with_input_drawing(id)
         .with_output_drawing(id);
-    let mut events = live_events(&state).await;
-    events.push(timeline_engine::TimelineEvent {
-        id: timeline_engine::EventId::new(),
-        sequence_number: events.last().map(|e| e.sequence_number + 1).unwrap_or(0),
-        timestamp: chrono::Utc::now(),
-        author: timeline_engine::Author::System,
-        operation: timeline_engine::recorder_bridge::to_timeline_operation(&op),
-        inputs: timeline_engine::OperationInputs::default(),
-        outputs: Default::default(),
-        metadata: timeline_engine::EventMetadata::default(),
-    });
-    let frames = Arc::clone(&state.frames);
-    let rebuild = tokio::task::spawn_blocking(move || {
-        timeline_engine::drawing_history::rebuild_drawings(&events, &frames)
-    })
-    .await
-    .ok();
-    let mut not_applied: Vec<String> = Vec::new();
-    let replayed = rebuild.and_then(|mut r| {
-        not_applied = r
-            .issues
-            .iter()
-            .filter(|i| i.contains("no longer applies"))
-            .cloned()
-            .collect();
-        r.drawings.remove(&id)
-    });
     // The history's sheet is taken when it IS this sheet on this paper. A
     // part made outside the recorded history (an import, a live edit not yet
     // settled) replays to something else or to nothing: the sheet just drawn
@@ -2726,40 +2822,29 @@ pub async fn set_sheet(
         d.sheet() == sheet
             && sheet_part_and_scale(d).is_some_and(|(_, _, s)| (s - scale).abs() < 1e-9)
     };
-    let from_history = replayed.as_ref().is_some_and(on_asked_paper);
-    let mut after = match replayed {
-        Some(d) if from_history => d,
-        _ => {
-            candidate.id = before.id;
-            candidate.name = before.name.clone();
-            candidate.title_block = before.title_block.clone();
-            candidate.dimension_edits = before.dimension_edits.clone();
-            candidate.stabilize_view_ids();
-            candidate
-        }
-    };
-    if after.title_block.date.trim().is_empty() {
-        after.title_block.date = before.title_block.date.clone();
-    }
-    stamp_issue_date(&mut after);
+    let Rebuilt {
+        sheet: after,
+        from_history,
+        not_applied,
+    } = rebuilt_with(&state, id, &op, &before, candidate, on_asked_paper).await;
 
-    // The facts: the certificate of the sheet as it stands and of the
-    // candidate, against the drawing's own model. Decided before anything
-    // is recorded; a refusal leaves the history and the sheet as they were.
-    let (reading_before, cert_before) =
-        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &before).await?;
-    let (reading_after, cert_after) =
-        crate::policy::sheet::SheetReading::certify(Arc::clone(&model_handle), &after).await?;
-    let decision = crate::policy::authorize_sheet(
+    let judged = judge(
         &state,
+        id,
         &principal,
         crate::policy::DrawingAction::SetSheet,
-        &crate::policy::Resource::Sheet(id),
-        crate::policy::sheet::change_facts(&reading_before, &reading_after, false, false),
         waiver.reason(),
-    )?;
-    sheet_certificate_gate(id, &cert_before, &cert_after)?;
-    state.drawings.record_event(decision.stamp(op));
+        &model_handle,
+        &before,
+        &after,
+    )
+    .await?;
+    state.drawings.record_event(judged.decision.stamp(op));
+    let Judged {
+        decision,
+        before: (reading_before, cert_before),
+        after: (reading_after, cert_after),
+    } = judged;
 
     let quality = verify_drawing(&after);
     let views: Vec<serde_json::Value> = after

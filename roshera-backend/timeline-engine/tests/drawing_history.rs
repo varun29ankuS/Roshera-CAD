@@ -1402,3 +1402,155 @@ fn a_chosen_section_with_its_move_and_dimension_survives_a_rebuild() {
         "{walls:?}"
     );
 }
+
+fn set_scheme(
+    seq: u64,
+    did: Uuid,
+    scheme: Option<geometry_engine::drawing::location_scheme::LocationScheme>,
+) -> TimelineEvent {
+    generic(
+        timeline_engine::replay::DRAWING_SET_SCHEME_KIND,
+        seq,
+        json!({
+            "params": timeline_engine::replay::ChosenScheme { scheme },
+            "inputs": [format!("drawing:{did}")],
+            "outputs": [format!("drawing:{did}")]
+        }),
+    )
+}
+
+/// A sheet measured from the block's far sides, and then from its hole, by a
+/// recorded choice: it comes back after a restart, one undo takes it off, a
+/// cleared one is off, and it is measured on the part as it is now. When the
+/// hole it is measured from goes, the scheme is kept, the sheet is measured
+/// from the corner, and both the rebuild and the certificate say so.
+///
+/// Mutation: leave the scheme out of the sheet's cache key -> the cleared sheet
+/// comes from the cache with it still on -> RED.
+#[test]
+fn a_location_scheme_is_replayed_and_follows_the_part() {
+    use geometry_engine::drawing::location_scheme::{plan_scheme, LocationScheme, Place};
+    use geometry_engine::drawing::types::Drawing;
+    use geometry_engine::drawing::{certify_drawing, standard_drawing_auto_with_scheme};
+    use geometry_engine::readable::adjacency::{attributed_adjacency_graph, FaceGeometry};
+
+    let did = Uuid::new_v4();
+    let frames = FrameCache::new(64);
+    let part = plate();
+    let mut events = part.clone();
+    events.push(from_part(3, 3, did));
+    let rebuilt = |events: &[TimelineEvent]| -> (Drawing, Vec<String>) {
+        let mut built = rebuild_drawings(events, &frames);
+        (
+            built.drawings.remove(&did).expect("the sheet"),
+            built.issues,
+        )
+    };
+    let (model, _, _) = frames.replay(&part);
+    let (plain, _) = rebuilt(&events);
+    let geometry_engine::drawing::types::ViewSource::Part { solid_id, .. } = plain.views[0].source;
+    let graph = attributed_adjacency_graph(&model, solid_id);
+    let face = |is: &dyn Fn(&FaceGeometry) -> bool| {
+        let found = graph.nodes.iter().find(|n| is(&n.geometry));
+        found.expect("face").face
+    };
+    let bore = face(&|g| matches!(g, FaceGeometry::Cylinder { .. }));
+    let far = |k: usize| {
+        Place::Face(face(
+            &|g| matches!(g, FaceGeometry::Plane { normal, .. } if normal[k] > 1.0 - 1e-9),
+        ))
+    };
+    let named = |x: Place<u32>, y: Place<u32>| -> LocationScheme {
+        let asked = LocationScheme {
+            datums: [x, y, Place::PartEnd],
+            groups: Vec::new(),
+        };
+        plan_scheme(&model, &plain, &asked).expect("a scheme of this part")
+    };
+    let row = |d: &Drawing| [d.hole_sites[0].x_mm, d.hole_sites[0].y_mm];
+    assert_eq!(row(&plain), [10.0, 10.0], "fixture: from the corner");
+
+    let sides = named(far(0), far(1));
+    events.push(set_scheme(4, did, Some(sides.clone())));
+    let (d, issues) = rebuilt(&events);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(row(&d), [-10.0, -10.0]);
+    let carried = d.location_scheme.as_ref().expect("carried");
+    assert_eq!((&carried.scheme, &carried.not_applied), (&sides, &None));
+
+    // One undo, and one that clears it.
+    let (undone, _) = rebuilt(&events[..events.len() - 1]);
+    assert!(undone.location_scheme.is_none());
+    assert_eq!(row(&undone), [10.0, 10.0]);
+    let mut cleared = events.clone();
+    cleared.push(set_scheme(5, did, None));
+    let (cleared, _) = rebuilt(&cleared);
+    assert!(cleared.location_scheme.is_none());
+    assert_eq!(row(&cleared), [10.0, 10.0]);
+
+    // The block grows to 30 wide: its far side moves away from the hole.
+    let mut wider = events.clone();
+    wider.push(mould(0, "width", 30.0, 5));
+    let (d, issues) = rebuilt(&wider);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(row(&d), [-15.0, -10.0]);
+    // Against the wider part the sheet made before is stale: the hole did not
+    // move and its size is the same, but it is further from the side.
+    let (grown, _, _) = frames.replay(&{
+        let mut p = part.clone();
+        p.push(mould(0, "width", 30.0, 5));
+        p
+    });
+    let old = standard_drawing_auto_with_scheme(
+        &model,
+        solid_id,
+        Uuid::nil(),
+        Default::default(),
+        None,
+        Some(&sides),
+    )
+    .expect("a sheet");
+    assert!(certify_drawing(&model, &old).sound);
+    assert!(!certify_drawing(&grown, &old).sound);
+
+    // Measured from the hole, and the hole is taken out.
+    let from_hole = named(Place::Face(bore), Place::Face(bore));
+    let mut without = part.clone();
+    without.push(from_part(3, 3, did));
+    without.push(set_scheme(4, did, Some(from_hole.clone())));
+    let (d, _) = rebuilt(&without);
+    assert_eq!(d.location_scheme.as_ref().unwrap().not_applied, None);
+    without.push(suppressed(2, 5));
+    let (d, issues) = rebuilt(&without);
+    let carried = d.location_scheme.as_ref().expect("kept");
+    assert_eq!(carried.scheme, from_hole);
+    let why = carried.not_applied.as_ref().expect("said");
+    assert!(why.contains("no longer on the part"), "{why}");
+    assert!(
+        issues.iter().any(|i| i.contains(why.as_str())),
+        "{issues:?}"
+    );
+}
+
+/// A scheme event nobody can read is said, not passed over.
+#[test]
+fn an_unreadable_scheme_is_an_issue() {
+    let did = Uuid::new_v4();
+    let mut events = plate();
+    events.push(from_part(3, 3, did));
+    let mut bad = set_scheme(4, did, None);
+    if let Operation::Generic { parameters, .. } = &mut bad.operation {
+        parameters["params"] = json!({ "scheme": { "datums": "here" } });
+    }
+    events.push(bad);
+    let built = rebuild_drawings(&events, &FrameCache::new(64));
+    assert!(built.drawings.contains_key(&did));
+    let said = built.issues.iter().any(|i| i.contains("location scheme"));
+    assert!(said, "{:?}", built.issues);
+}
+
+fn suppressed(target_seq: u64, own_seq: u64) -> TimelineEvent {
+    let mut e = generic("param.suppress", own_seq, json!(null));
+    e.operation = timeline_engine::mould::suppress_operation(&[target_seq]);
+    e
+}

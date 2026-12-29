@@ -227,7 +227,7 @@ fn letter_of(
     })
 }
 
-fn solid_of(drawing: &Drawing) -> Result<u32, DimensionRefusal> {
+pub(super) fn solid_of(drawing: &Drawing) -> Result<u32, DimensionRefusal> {
     sheet_solid(drawing).ok_or_else(|| refuse("part_gone", "the sheet draws no part"))
 }
 

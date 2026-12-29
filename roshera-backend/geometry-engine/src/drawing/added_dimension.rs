@@ -531,6 +531,8 @@ pub(super) struct Part<'m> {
     /// The part's dimension table in its drawing conventions, read once when
     /// a callout or a pid adoption needs it.
     table: OnceCell<Vec<DimensionRecord>>,
+    /// The scheme that table is stated by, on a sheet measured by one.
+    scheme: Option<super::location_scheme::LocationScheme>,
 }
 
 impl<'m> Part<'m> {
@@ -547,12 +549,26 @@ impl<'m> Part<'m> {
             aag: attributed_adjacency_graph(model, solid),
             tol: model.tolerance().distance().max(1e-9),
             table: OnceCell::new(),
+            scheme: None,
+        })
+    }
+
+    /// The part as `drawing` measures it: by its location scheme, if it has one.
+    fn on_sheet(
+        model: &'m BRepModel,
+        solid: SolidId,
+        drawing: &Drawing,
+    ) -> Result<Self, DimensionRefusal> {
+        Ok(Self {
+            scheme: super::location_scheme::applied(drawing).cloned(),
+            ..Self::new(model, solid)?
         })
     }
 
     fn table(&self) -> &[DimensionRecord] {
-        self.table
-            .get_or_init(|| super::dimensioning::convention_records(self.model, self.solid))
+        self.table.get_or_init(|| {
+            super::location_scheme::table_by(self.model, self.solid, self.scheme.as_ref())
+        })
     }
 
     /// The live face a recorded persistent id names, on this part.
@@ -2290,7 +2306,7 @@ pub(crate) fn materialize_in_frame(
         return Vec::new();
     };
     let _adjacency = AdjacencyCacheScope::enter(model);
-    let part = Part::new(model, solid);
+    let part = Part::on_sheet(model, solid, drawing);
     // Reshape the automatic dimensions first: an uncounted callout's members
     // come back, a chain restyle restates its locations.
     if let Ok(part) = &part {
@@ -2537,7 +2553,7 @@ pub(crate) fn live_measure(
     let Some(solid) = solid else {
         return LiveMeasure::Refused(refuse("part_gone", "the sheet draws no part"));
     };
-    let part = match Part::new(model, solid) {
+    let part = match Part::on_sheet(model, solid, drawing) {
         Ok(p) => p,
         Err(r) => return LiveMeasure::Refused(r),
     };
@@ -2646,7 +2662,7 @@ fn with_part<T>(
     let framed = framed_model(model, before)?;
     let m = framed.model();
     let _adjacency = AdjacencyCacheScope::enter(m);
-    let part = Part::new(m, solid)?;
+    let part = Part::on_sheet(m, solid, before)?;
     f(m, &part)
 }
 

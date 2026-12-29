@@ -269,7 +269,7 @@ fn replay_with_report(
         }
     }
     for (sequence, dispatched) in deferred_sheets {
-        let switch = drawing_output_id(&dispatched).and_then(|id| switches.get(&id).copied());
+        let switch = drawing_output_id(&dispatched).and_then(|id| switches.get(&id).cloned());
         let derived = match crate::replay::with_followed_solid(events, &dispatched) {
             Err(entity) => DrawingRederive::Dangling(entity),
             Ok(followed) => rederive_part_drawing(model, &followed, &outcome.id_remap, switch),
@@ -457,11 +457,11 @@ fn replay_with_report_frames(
     for event in ordered.iter().filter(|e| is_sheet(e)) {
         let overridden = overrides.overridden_event(event);
         let dispatched = overridden.as_ref().unwrap_or(event);
-        let switch = drawing_output_id(dispatched).and_then(|id| switches.get(&id).copied());
+        let switch = drawing_output_id(dispatched).and_then(|id| switches.get(&id).cloned());
         let derived = match crate::replay::with_followed_solid(events, dispatched) {
             Err(entity) => DrawingRederive::Dangling(entity),
             Ok(followed) => {
-                let key = crate::drawing_history::sheet_key(&geometry, &followed, switch);
+                let key = crate::drawing_history::sheet_key(&geometry, &followed, switch.as_ref());
                 match frames.sheet(&key) {
                     Some(hit) => DrawingRederive::Rebuilt(hit.0, Box::new(hit.1.clone())),
                     None => {

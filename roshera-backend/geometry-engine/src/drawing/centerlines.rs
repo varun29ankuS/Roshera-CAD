@@ -25,13 +25,19 @@ use crate::primitives::surface::Cylinder;
 use crate::primitives::topology_builder::BRepModel;
 use serde::{Deserialize, Serialize};
 
+/// [`Centerline::kind`] of a centre plane a location scheme measures from: one
+/// line across the view that sees it edge on.
+pub(crate) const CENTRE_PLANE: &str = "centre_plane";
+
 /// A centerline annotation in view-space (mm, pre-scale) — the same frame as the
 /// projected polylines, so the renderer maps both uniformly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Centerline {
     /// "axis" (chain line through a side-on feature) | "center_mark" (cross at
     /// an end-on circular feature) | "pitch_circle" (a bolt circle's pitch
-    /// circle on the face view; its single segment is `[cx, cy, r, 0]`).
+    /// circle on the face view; its single segment is `[cx, cy, r, 0]`) |
+    /// "centre_plane" (the line a location scheme's features lie either side
+    /// of).
     pub kind: String,
     /// One or more line segments `[x1, y1, x2, y2]` in view-space mm. An axis is
     /// a single segment; a centre mark is two crossed segments.

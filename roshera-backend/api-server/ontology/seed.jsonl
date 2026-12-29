@@ -62,6 +62,7 @@
 {"type":"Tool","data":{"name":"drawing_rename","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_restore_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_restyle_dimensions","bench":"drawing","effects":"changes"}}
+{"type":"Tool","data":{"name":"drawing_scheme","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_score","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drawing_set_dimension","bench":"drawing","effects":"changes"}}
 {"type":"Tool","data":{"name":"drawing_set_projection","bench":"drawing","effects":"changes"}}
@@ -503,6 +504,9 @@
 {"edge":"ActsOn","from":"drawing_restore_dimension","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_restyle_dimensions","to":"Datum","data":{}}
 {"edge":"ActsOn","from":"drawing_restyle_dimensions","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_scheme","to":"Datum","data":{}}
+{"edge":"ActsOn","from":"drawing_scheme","to":"Dimension","data":{}}
+{"edge":"ActsOn","from":"drawing_scheme","to":"Station","data":{}}
 {"edge":"ActsOn","from":"drawing_score","to":"Sheet","data":{}}
 {"edge":"ActsOn","from":"drawing_set_dimension","to":"Dimension","data":{}}
 {"edge":"ActsOn","from":"drawing_set_dimension","to":"Feature","data":{}}

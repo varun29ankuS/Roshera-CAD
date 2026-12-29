@@ -64,6 +64,9 @@ pub(crate) struct Cannot {
     pub(crate) quantity: usize,
     pub(crate) name: String,
     pub(crate) why: String,
+    /// Its own group says something of it that is not so, or is not enough;
+    /// otherwise no scheme places it.
+    pub(crate) by_its_group: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -450,13 +453,15 @@ pub(crate) fn complete(
         .collect();
     let cannot = moving
         .into_iter()
-        .map(|quantity| Cannot {
-            quantity,
-            name: problem.name(quantity).to_string(),
-            why: work
-                .cannot
-                .remove(&quantity)
-                .unwrap_or_else(|| "it hangs on a feature the scheme cannot place".to_string()),
+        .map(|quantity| {
+            let why = work.cannot.remove(&quantity);
+            Cannot {
+                quantity,
+                name: problem.name(quantity).to_string(),
+                by_its_group: why.is_some(),
+                why: why
+                    .unwrap_or_else(|| "it hangs on a feature the scheme cannot place".to_string()),
+            }
         })
         .collect();
     Ok(Completion {

@@ -40,10 +40,7 @@ pub mod hole_features;
 pub mod hole_table;
 pub mod layout;
 pub mod lettering;
-// Reason: connected to the sheet and the tools in the next step (the recorded
-// scheme); until then only its tests call it.
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
-pub(crate) mod location_scheme;
+pub mod location_scheme;
 pub mod natural_frame;
 pub mod ordinate;
 pub mod part_frame;
@@ -88,9 +85,10 @@ pub use dimension_edit::{
 pub use dimensioning::{
     added_view, auto_dimensions, candidate_dimensions, largest_scale_on_sheet, section_slot_rule,
     set_projection, standard_drawing, standard_drawing_auto, standard_drawing_auto_with_options,
-    standard_drawing_auto_with_projection, standard_drawing_hlr,
-    standard_drawing_hlr_with_projection, standard_drawing_on_sheet, visible_dimensions,
-    CuttingPlaneLine, Dimension2d, SectionSlotRule,
+    standard_drawing_auto_with_projection, standard_drawing_auto_with_scheme, standard_drawing_hlr,
+    standard_drawing_hlr_with_projection, standard_drawing_on_sheet,
+    standard_drawing_on_sheet_with_scheme, visible_dimensions, CuttingPlaneLine, Dimension2d,
+    SectionSlotRule,
 };
 pub use dxf::{render_drawing_dxf, DxfRenderError};
 pub use hands::{

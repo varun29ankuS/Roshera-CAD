@@ -150,8 +150,12 @@ export const SWITCHABLE_BENCHES: Bench[] = [
  * max). Raised by exactly the overshoot, same policy: a sheet is rearranged in
  * several moves, and the agent could neither see where they end nor undo them
  * as one.
+ *
+ * 82 -> 83 (2026-12-28): drawing_scheme joined the drawing bench (83, the sole
+ * max). Raised by exactly the overshoot, same policy: a sheet whose locations
+ * start at a corner nothing sits on is read, and then measured again by hand.
  */
-export const LIVE_SURFACE_CEILING = 82;
+export const LIVE_SURFACE_CEILING = 83;
 
 /** Callback that flips real server tool handles on a bench switch. */
 export type ApplyTransition = (toEnable: string[], toDisable: string[]) => void;

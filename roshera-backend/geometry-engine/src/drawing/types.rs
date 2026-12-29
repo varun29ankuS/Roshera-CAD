@@ -1374,6 +1374,11 @@ pub struct Drawing {
     /// Notes written on the sheet, in their order ([`super::sheet_notes`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_notes: Vec<super::sheet_notes::SheetNote>,
+    /// What the sheet's locations are measured from, when somebody chose it
+    /// ([`super::location_scheme`]); absent on a sheet measured from the corner
+    /// of the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_scheme: Option<super::location_scheme::SheetScheme>,
     /// Letters of views taken off the sheet: never given to another view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_letters: Vec<String>,
@@ -1538,6 +1543,7 @@ impl Drawing {
             view_arrows: Vec::new(),
             authored_views: std::collections::BTreeMap::new(),
             sheet_notes: Vec::new(),
+            location_scheme: None,
             retired_letters: Vec::new(),
             document_unit: LengthUnit::default(),
             round_part: None,

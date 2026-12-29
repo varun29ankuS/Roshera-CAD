@@ -13,9 +13,10 @@ use super::verdict::{
 };
 use super::SchemeError;
 use crate::drawing::dimensioning::{record_identity, Dimension2d};
+use crate::drawing::hole_features::HoleFeatures;
 use crate::drawing::station_graph::{
-    along, is_reference_label, sheet_graph, states_on_sheet, BoxEnd, FaceRole, SheetGraph, Station,
-    ALONG,
+    along, centre_planes_drawn, is_reference_label, sheet_graph, states_on_sheet, table_graph,
+    view_span, BoxEnd, CentrePlaneInk, FaceRole, SheetGraph, Station, ALONG,
 };
 use crate::drawing::types::Drawing;
 use crate::drawing::{round_part, slants};
@@ -24,14 +25,25 @@ use crate::primitives::topology_builder::BRepModel;
 use crate::readable::adjacency::{
     attributed_adjacency_graph, AttributedAdjacencyGraph, FaceGeometry,
 };
+use crate::readable::DimensionRecord;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// A sheet's statement, and whether it is a location a new scheme replaces
-/// (a length, a circle) or a size it keeps.
+/// What a statement is about, for a new scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum About {
+    /// A size, an angle or a hole's depth: any scheme keeps it.
+    Size,
+    /// A length, a pitch or a table row: stated anew.
+    Place,
+    /// A circle of holes, and its holes' spacing.
+    Circle,
+}
+
+/// A sheet's statement.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OnSheet {
     pub(crate) statement: Statement,
-    pub(crate) locates: bool,
+    pub(crate) about: About,
 }
 
 /// A dimension that could not be read as a row.
@@ -48,6 +60,9 @@ pub(crate) struct Reading {
     pub(crate) sheet: Vec<OnSheet>,
     pub(crate) unread: Vec<Unread>,
     pub(crate) plan: Plan,
+    /// Per axis, its first quantity: the stations of the graph follow in
+    /// their order.
+    pub(crate) first: [usize; 3],
 }
 
 /// A hole or another member of a polar pattern, by its axis.
@@ -67,26 +82,52 @@ struct Said {
     faces: BTreeSet<u32>,
 }
 
+/// A dimension of a sheet, or a row of the table a sheet is made from.
+struct Dim<'a> {
+    id: &'a str,
+    kind: &'a str,
+    label: &'a str,
+    value: f64,
+    faces: &'a [u32],
+    members: &'a [String],
+}
+
+/// Where the statements come from.
+pub(crate) enum Source<'a> {
+    /// A finished sheet: what it does not show does not count. `table` gives
+    /// the features its counted callouts name.
+    Sheet {
+        drawing: &'a Drawing,
+        table: Option<&'a [DimensionRecord]>,
+    },
+    /// The dimension table a sheet will be made from, which shows what a
+    /// scheme says.
+    Table {
+        records: &'a [DimensionRecord],
+        holes: Option<&'a HoleFeatures>,
+    },
+}
+
 /// The angles, chamfers and diameters among `dims`, the counted ones looked up
 /// in the dimension table.
-fn said(dims: &[&Dimension2d], table: Option<&[crate::readable::DimensionRecord]>) -> Vec<Said> {
-    let counted: BTreeMap<String, &crate::readable::DimensionRecord> = table
+fn said(dims: &[Dim], table: Option<&[DimensionRecord]>) -> Vec<Said> {
+    let counted: BTreeMap<String, &DimensionRecord> = table
         .unwrap_or_default()
         .iter()
         .map(|r| (record_identity(r), r))
         .collect();
     dims.iter()
-        .filter(|d| matches!(d.kind.as_str(), "angle" | "chamfer" | "diameter"))
+        .filter(|d| matches!(d.kind, "angle" | "chamfer" | "diameter"))
         .map(|d| Said {
-            id: d.id.clone(),
-            kind: d.kind.clone(),
+            id: d.id.to_string(),
+            kind: d.kind.to_string(),
             value: d.value.abs(),
             faces: d
                 .members
                 .iter()
                 .filter_map(|m| counted.get(m))
                 .flat_map(|r| r.entities.iter())
-                .chain(&d.entities)
+                .chain(d.faces)
                 .copied()
                 .collect(),
         })
@@ -96,7 +137,7 @@ fn said(dims: &[&Dimension2d], table: Option<&[crate::readable::DimensionRecord]
 struct Reader<'a> {
     model: &'a BRepModel,
     aag: AttributedAdjacencyGraph,
-    graph: SheetGraph,
+    graph: &'a SheetGraph,
     /// The first quantity of each axis: its stations follow in their order.
     first: [usize; 3],
     problem: Problem,
@@ -107,6 +148,12 @@ struct Reader<'a> {
     /// Per station that is an outline and nothing else, the axis it is the
     /// outline of ([`Reader::is_outline_of`]).
     outlines: BTreeMap<usize, usize>,
+    /// The middles something is measured from: places of their own, whatever
+    /// outline happens to end there.
+    middles: BTreeSet<usize>,
+    /// The centre lines the sheet draws; `None` for a table, which draws the
+    /// ones its scheme needs.
+    ink: Option<Vec<CentrePlaneInk>>,
 }
 
 fn list(faces: &BTreeSet<u32>) -> String {
@@ -139,7 +186,13 @@ fn station_name(s: &Station, holes: &BTreeMap<u32, String>) -> String {
     match kind_of(s) {
         Kind::Plane => list(&s.planes),
         Kind::Axis => match s.centres.iter().find_map(|f| holes.get(f)) {
-            Some(hole) => format!("the {hole} hole ({})", list(&s.centres)),
+            Some(hole) if s.centres.iter().all(|f| holes.get(f) == Some(hole)) => {
+                format!("the {hole} hole ({})", list(&s.centres))
+            }
+            Some(hole) => format!(
+                "the axis of the {hole} hole and whatever else is centred there ({})",
+                list(&s.centres)
+            ),
             None => format!("the axis of {}", list(&s.centres)),
         },
         Kind::Rim => {
@@ -155,18 +208,33 @@ fn station_name(s: &Station, holes: &BTreeMap<u32, String>) -> String {
     }
 }
 
-/// The part, its sheet and the scheme read together. `model` sits in the frame
-/// the sheet is drawn in.
+/// The graph of a finished sheet, or of the table one is made from. `model`
+/// sits in the frame the sheet is drawn in.
+pub(crate) fn graph_of(
+    model: &BRepModel,
+    solid: SolidId,
+    from: &Source,
+) -> Result<SheetGraph, SchemeError> {
+    match *from {
+        Source::Sheet { drawing, table } => sheet_graph(model, solid, drawing, table),
+        Source::Table { records, holes } => table_graph(model, solid, records, holes),
+    }
+    .ok_or(SchemeError::NoPart)
+}
+
+/// The part, its statements ([`graph_of`]) and the scheme read together.
 pub(crate) fn read(
     model: &BRepModel,
     solid: SolidId,
-    drawing: &Drawing,
-    table: Option<&[crate::readable::DimensionRecord]>,
+    graph: &SheetGraph,
+    from: &Source,
     scheme: &LocationScheme,
 ) -> Result<Reading, SchemeError> {
-    let graph = sheet_graph(model, solid, drawing, table).ok_or(SchemeError::NoPart)?;
-    let holes: BTreeMap<u32, String> = drawing
-        .hole_features
+    let features = match *from {
+        Source::Sheet { drawing, .. } => drawing.hole_features.as_ref(),
+        Source::Table { holes, .. } => holes,
+    };
+    let holes: BTreeMap<u32, String> = features
         .iter()
         .flat_map(|h| h.stacks.iter())
         .flat_map(|s| s.faces().into_iter().map(|f| (f, s.drill_label.clone())))
@@ -197,6 +265,16 @@ pub(crate) fn read(
             });
         }
     }
+    let dims = match *from {
+        Source::Sheet { drawing, .. } => printed(drawing),
+        Source::Table { records, .. } => records.iter().map(Dim::of_record).collect(),
+    };
+    let (said, ink) = match *from {
+        Source::Sheet { drawing, table } => {
+            (said(&dims, table), Some(centre_planes_drawn(drawing)))
+        }
+        Source::Table { .. } => (said(&dims, None), None),
+    };
     let mut reader = Reader {
         model,
         aag: attributed_adjacency_graph(model, solid),
@@ -204,14 +282,15 @@ pub(crate) fn read(
         first,
         problem,
         members: Vec::new(),
-        said: said(&printed(drawing), table),
+        said,
         outlines: BTreeMap::new(),
+        middles: BTreeSet::new(),
+        ink,
     };
     // The scheme before the sheet: a pattern both speak of takes its angles
     // from where the scheme says.
     let plan = reader.plan(scheme)?;
-    let mut unread: Vec<Unread> = reader
-        .graph
+    let mut unread: Vec<Unread> = graph
         .unresolved
         .iter()
         .map(|u| Unread {
@@ -219,9 +298,12 @@ pub(crate) fn read(
             why: u.why.clone(),
         })
         .collect();
-    let dims = printed(drawing);
     reader.sizes();
     let mut sheet = reader.lengths(&dims, &mut unread);
+    sheet.extend(reader.to_centre_lines(&mut unread));
+    if let Source::Sheet { drawing, .. } = *from {
+        sheet.extend(reader.symmetries(drawing, &plan));
+    }
     sheet.extend(reader.cones());
     sheet.extend(reader.slants());
     reader.turned_chamfers();
@@ -231,29 +313,55 @@ pub(crate) fn read(
         sheet,
         unread,
         plan,
+        first,
     })
 }
 
+impl<'a> Dim<'a> {
+    fn of_record(r: &'a DimensionRecord) -> Self {
+        Self {
+            id: &r.id,
+            kind: &r.kind,
+            label: &r.label,
+            value: r.value,
+            faces: &r.entities,
+            members: &[],
+        }
+    }
+}
+
+/// Does the sheet state it, as itself and not as a reference?
+fn is_stated(drawing: &Drawing, d: &Dimension2d) -> bool {
+    states_on_sheet(drawing, d) && !is_reference_label(&d.label)
+}
+
 /// The dimensions the sheet states, each once.
-fn printed(drawing: &Drawing) -> Vec<&Dimension2d> {
+fn printed(drawing: &Drawing) -> Vec<Dim<'_>> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     drawing
         .views
         .iter()
         .flat_map(|v| &v.dimensions)
-        .filter(|d| states_on_sheet(drawing, d) && !is_reference_label(&d.label))
-        .filter(|d| seen.insert(d.id.as_str()))
+        .filter(|d| is_stated(drawing, d) && seen.insert(d.id.as_str()))
+        .map(|d| Dim {
+            id: &d.id,
+            kind: &d.kind,
+            label: &d.label,
+            value: d.value,
+            faces: &d.entities,
+            members: &d.members,
+        })
         .collect()
 }
 
-fn stated(name: &str, rows: Vec<Row>, locates: bool) -> OnSheet {
+fn stated(name: &str, rows: Vec<Row>, about: About) -> OnSheet {
     OnSheet {
         statement: Statement {
             name: name.to_string(),
             basis: Basis::Stated,
             rows,
         },
-        locates,
+        about,
     }
 }
 
@@ -371,7 +479,9 @@ impl Reader<'_> {
                     self.problem.name(qb)
                 );
                 let middle = self.at_or_middle(k, 0.5 * (at[0] + at[1]), name.clone(), false);
-                self.given(name, Basis::Picture, Row::symmetry(qa, qb, middle, true));
+                self.middles.insert(middle);
+                let shown = self.shows_centre_plane(k, 0.5 * (at[0] + at[1]));
+                self.given(name, Basis::Picture, Row::symmetry(qa, qb, middle, shown));
                 Ok((
                     middle,
                     Some(if at[0] <= at[1] { (qa, qb) } else { (qb, qa) }),
@@ -454,8 +564,9 @@ impl Reader<'_> {
         Ok(match &group.measured {
             Measured::FromDatum => (How::FromDatum, ALL),
             Measured::Chain => (How::Chain, ALL),
-            Measured::EqualChain { shown } => (How::EqualChain { shown: *shown }, ALL),
-            Measured::SymmetricAbout { place, shown } => {
+            // The sheet counts the pitch: "3\u{00D7} 20 (=60)".
+            Measured::EqualChain => (How::EqualChain { shown: true }, ALL),
+            Measured::SymmetricAbout { place } => {
                 let mut on = Vec::new();
                 for axis in Axis::ALL {
                     if group.direction.is_none_or(|d| d == axis) {
@@ -473,13 +584,13 @@ impl Reader<'_> {
                 };
                 let mut only = [false; 3];
                 only[k] = true;
-                let shown = *shown;
+                let shown = self.shows_centre_plane(k, self.value(about));
                 (How::Symmetric { about, shown }, only)
             }
             Measured::Polar {
                 centre,
                 angle_from,
-                equal_spacing,
+                equally_spaced,
             } => {
                 let mut holes = Vec::new();
                 for &(named, face) in faces {
@@ -487,7 +598,9 @@ impl Reader<'_> {
                         face: named.clone(),
                     })?);
                 }
-                let polar = self.polar(&group.name, holes, centre, angle_from, *equal_spacing)?;
+                // Its note, "EQ SP", stands in the holes' own callout.
+                let equal = equally_spaced.then_some(true);
+                let polar = self.polar(&group.name, holes, centre, angle_from, equal)?;
                 let mut only = ALL;
                 if let Some(axis) = faces.first().and_then(|f| self.round(f.1)).map(|r| r.axis) {
                     only[axis] = false;
@@ -677,45 +790,143 @@ impl Reader<'_> {
 
     // ── The sheet ─────────────────────────────────────────────────────────
 
-    /// A cylinder's outline is its axis and its size.
-    fn sizes(&mut self) {
-        let mut done: HashSet<(usize, usize)> = HashSet::new();
-        let ties: Vec<(usize, f64, f64)> = self
-            .graph
-            .stations
-            .ties
-            .iter()
-            .filter(|t| t.how == "tangent tie")
-            .map(|t| (t.axis, t.centre, t.tangent))
-            .collect();
-        for (k, centre, tangent) in ties {
-            let (Some(c), Some(t)) = (self.station_at(k, centre), self.station_at(k, tangent))
-            else {
+    /// Does the sheet draw a centre line at `at` on axis `k`?
+    fn shows_centre_plane(&self, k: usize, at: f64) -> bool {
+        let tol = self.graph.stations.part.tol;
+        self.ink.as_ref().is_none_or(|lines| {
+            lines
+                .iter()
+                .any(|l| l.axis == k && (l.at - at).abs() <= tol)
+        })
+    }
+
+    /// The lengths and table rows measured from a centre line the scheme
+    /// speaks of, where the sheet draws it.
+    fn to_centre_lines(&mut self, unread: &mut Vec<Unread>) -> Vec<OnSheet> {
+        let mut out = Vec::new();
+        for e in &self.graph.open_ends {
+            let tol = self.graph.stations.part.tol;
+            let middle = self.problem.quantities.iter().position(|q| {
+                q.kind == Kind::Middle && q.axis == Some(e.axis) && (q.at - e.at).abs() <= tol
+            });
+            match middle.filter(|_| self.shows_centre_plane(e.axis, e.at)) {
+                Some(middle) => {
+                    let row = Row::distance(self.first[e.axis] + e.station, middle);
+                    out.push(stated(&e.source, vec![row], About::Place));
+                }
+                None => unread.push(Unread {
+                    dimension: e.source.clone(),
+                    why: format!(
+                        "it ends at {} {}, where the sheet draws no centre line and the part has \
+                         no feature",
+                        AXES[e.axis],
+                        number(e.at)
+                    ),
+                }),
+            }
+        }
+        out
+    }
+
+    /// The pairs the sheet shows symmetric, among those the scheme says are:
+    /// a centre line, and in the same view a width that lies equally either
+    /// side of it. A reader sees no symmetry in anything less.
+    fn symmetries(&self, drawing: &Drawing, plan: &Plan) -> Vec<OnSheet> {
+        let tol = self.graph.stations.part.tol;
+        let lines = self.ink.as_deref().unwrap_or_default();
+        let mut out = Vec::new();
+        for g in &plan.groups {
+            let How::Symmetric { about, .. } = g.how else {
                 continue;
             };
-            if c != t && done.insert((c, t)) {
-                let name = format!("the diameter that ends at {}", self.problem.name(t));
-                let basis = if self.is_outline_of(k, t, c) {
-                    Basis::Size
-                } else {
-                    Basis::LinesUp
+            let Some(k) = self.problem.quantities.get(about).and_then(|q| q.axis) else {
+                continue;
+            };
+            let middle = self.value(about);
+            let mut paired: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for line in lines
+                .iter()
+                .filter(|l| l.axis == k && (l.at - middle).abs() <= tol)
+            {
+                let Some(view) = drawing.views.get(line.view) else {
+                    continue;
                 };
-                self.given(name, basis, Row::distance(t, c));
+                for d in view.dimensions.iter().filter(|d| is_stated(drawing, d)) {
+                    let Some([a, b]) = view_span(d, view.projection, k) else {
+                        continue;
+                    };
+                    let (Some(a), Some(b)) = (self.station_at(k, a), self.station_at(k, b)) else {
+                        continue;
+                    };
+                    let pair = (a.min(b), a.max(b));
+                    let either_side = (self.value(a) + self.value(b) - 2.0 * middle).abs() <= tol;
+                    if a != b
+                        && either_side
+                        && g.targets.contains(&a)
+                        && g.targets.contains(&b)
+                        && paired.insert(pair)
+                    {
+                        let name = format!(
+                            "{} and {} either side of the centre line in {}",
+                            self.problem.name(pair.0),
+                            self.problem.name(pair.1),
+                            view.name
+                        );
+                        let row = Row::symmetry(pair.0, pair.1, about, true);
+                        out.push(stated(&name, vec![row], About::Place));
+                    }
+                }
             }
+        }
+        out
+    }
+
+    /// A cylinder's outline is its axis and its size.
+    fn sizes(&mut self) {
+        // Per axis and end, the faces that end there: another feature on the
+        // same axis says nothing about where this one's outline is. A corner
+        // round is where the wall it runs into puts it, not the other way
+        // about: its radius places no wall.
+        let mut ends: BTreeMap<(usize, usize), (usize, BTreeSet<u32>)> = BTreeMap::new();
+        let ties = self.graph.stations.ties.iter();
+        for tie in ties.filter(|t| t.how == "tangent tie") {
+            let k = tie.axis;
+            let (Some(c), Some(t)) = (
+                self.station_at(k, tie.centre),
+                self.station_at(k, tie.tangent),
+            ) else {
+                continue;
+            };
+            if c != t {
+                let (_, own) = ends.entry((c, t)).or_insert_with(|| (k, BTreeSet::new()));
+                let stations = &self.graph.stations.axes[k].st;
+                let end = stations.get(t - self.first[k]);
+                let at_a_wall = end.is_some_and(|s| !s.planes.is_empty());
+                if !(tie.blend && at_a_wall) {
+                    own.insert(tie.face);
+                }
+            }
+        }
+        for ((c, t), (k, own)) in ends {
+            let name = format!("the diameter that ends at {}", self.problem.name(t));
+            let basis = if self.is_outline_of(k, t, c, &own) {
+                Basis::Size
+            } else {
+                Basis::LinesUp
+            };
+            self.given(name, basis, Row::distance(t, c));
         }
     }
 
-    /// Is station `t` the outline of the round faces about station `c`? Two
+    /// Is station `t` the outline of `own`, round faces about station `c`? Two
     /// that reach one bare line have it only once: it is the first one's.
-    fn is_outline_of(&mut self, k: usize, t: usize, c: usize) -> bool {
-        let at = |q: usize| self.graph.stations.axes[k].st.get(q - self.first[k]);
-        let Some((bare, own)) = at(t).zip(at(c)).map(|(end, axis)| {
-            let bare = end.planes.is_empty();
-            (bare, axis.centres.clone())
-        }) else {
+    fn is_outline_of(&mut self, k: usize, t: usize, c: usize, own: &BTreeSet<u32>) -> bool {
+        let stations = &self.graph.stations.axes[k].st;
+        let Some(end) = stations.get(t - self.first[k]) else {
             return false;
         };
-        self.is_end_of(t, &own) && (!bare || *self.outlines.entry(t).or_insert(c) == c)
+        let bare = end.planes.is_empty();
+        self.is_end_of(t, own) && (!bare || *self.outlines.entry(t).or_insert(c) == c)
     }
 
     /// Is station `q` where the faces `own` end, or another feature's place
@@ -737,14 +948,15 @@ impl Reader<'_> {
         let edges: Vec<&(u32, u32)> = st.rims.iter().chain(&st.slant_ends).collect();
         let theirs = |e: &&(u32, u32)| own.contains(&e.0) || own.contains(&e.1);
         runs_in
-            || (st.planes.is_empty()
+            || (!self.middles.contains(&q)
+                && st.planes.is_empty()
                 && st.centres.is_empty()
                 && (edges.iter().any(theirs) || (edges.is_empty() && !st.faces.is_disjoint(own))))
     }
 
     /// Every length, pitch, hole-table row, hole depth and bolt circle the
     /// sheet states, in the order the station graph takes them.
-    fn lengths(&mut self, dims: &[&Dimension2d], unread: &mut Vec<Unread>) -> Vec<OnSheet> {
+    fn lengths(&mut self, dims: &[Dim], unread: &mut Vec<Unread>) -> Vec<OnSheet> {
         let mut out: Vec<OnSheet> = Vec::new();
         let mut circles: BTreeSet<String> = BTreeSet::new();
         for k in 0..AXES.len() {
@@ -768,13 +980,20 @@ impl Reader<'_> {
                 match out.last_mut() {
                     // A pitch ties every neighbour in its row.
                     Some(last) if open.as_ref() == Some(&e.source) => last.statement.rows.push(row),
-                    _ => out.push(stated(&e.source, vec![row], e.how != "hole depth")),
+                    _ => {
+                        let about = if e.how == "hole depth" {
+                            About::Size
+                        } else {
+                            About::Place
+                        };
+                        out.push(stated(&e.source, vec![row], about));
+                    }
                 }
                 open = Some(e.source);
             }
         }
         for d in dims.iter().filter(|d| d.kind == "pcd") {
-            if circles.insert(d.id.clone()) {
+            if circles.insert(d.id.to_string()) {
                 out.extend(self.bolt_circle(d, dims, unread));
             }
         }
@@ -783,13 +1002,8 @@ impl Reader<'_> {
 
     /// A pitch circle's callout: the radius of every hole on it, and what the
     /// holes' own callout says of their angles.
-    fn bolt_circle(
-        &mut self,
-        d: &Dimension2d,
-        dims: &[&Dimension2d],
-        unread: &mut Vec<Unread>,
-    ) -> Vec<OnSheet> {
-        let holes: Vec<Round3> = d.entities.iter().filter_map(|&f| self.round(f)).collect();
+    fn bolt_circle(&mut self, d: &Dim, dims: &[Dim], unread: &mut Vec<Unread>) -> Vec<OnSheet> {
+        let holes: Vec<Round3> = d.faces.iter().filter_map(|&f| self.round(f)).collect();
         let axis = holes.first().map(|h| h.axis);
         let polar = match axis.filter(|a| holes.iter().all(|h| h.axis == *a)) {
             Some(axis) => {
@@ -809,7 +1023,7 @@ impl Reader<'_> {
             Ok(p) => p,
             Err(why) => {
                 unread.push(Unread {
-                    dimension: d.id.clone(),
+                    dimension: d.id.to_string(),
                     why,
                 });
                 return Vec::new();
@@ -823,14 +1037,14 @@ impl Reader<'_> {
                 ..Row::fixed(Says::Radius, m.0)
             })
             .collect();
-        let mut out = vec![stated(&d.id, circle, true)];
+        let mut out = vec![stated(d.id, circle, About::Circle)];
         // The note is the holes' own callout: it counts when it is printed.
-        let callout = dims.iter().find(|c| {
-            c.kind == "hole_callout" && c.entities.iter().any(|f| d.entities.contains(f))
-        });
+        let callout = dims
+            .iter()
+            .find(|c| c.kind == "hole_callout" && c.faces.iter().any(|f| d.faces.contains(f)));
         let angles: Vec<usize> = polar.members.iter().map(|m| m.1).collect();
         let shown = callout.is_some_and(|c| c.label.contains("EQ SP"));
-        let named = callout.map_or_else(|| format!("{} spacing", d.id), |c| c.id.clone());
+        let named = callout.map_or_else(|| format!("{} spacing", d.id), |c| c.id.to_string());
         let mut rows = equal_spacing_rows(&angles, shown);
         if let (Some(&first), true) = (
             angles.first(),
@@ -838,7 +1052,7 @@ impl Reader<'_> {
         ) {
             rows.push(Row::fixed(Says::Angle, first));
         }
-        out.push(stated(&named, rows, true));
+        out.push(stated(&named, rows, About::Circle));
         out
     }
 
@@ -851,7 +1065,8 @@ impl Reader<'_> {
             let c = &self.graph.stations.cones[n];
             let (axis, centre, ends, angle) = (c.axis, c.centre, c.ends, c.angle.clone());
             let axes = across(axis);
-            let face = self.cone_face(axis, centre, ends);
+            let own = self.cone_faces(axis, centre, ends);
+            let face = own.first().copied();
             let mut difference: Vec<(usize, i64)> = Vec::new();
             for (end, sign) in ends.into_iter().zip([1, -1]) {
                 let (along_at, radius) = end;
@@ -886,7 +1101,7 @@ impl Reader<'_> {
                                 terms,
                                 ..Row::distance(t, c)
                             };
-                            let basis = if self.is_outline_of(k, t, c) {
+                            let basis = if self.is_outline_of(k, t, c, &own) {
                                 Basis::Picture
                             } else {
                                 Basis::LinesUp
@@ -898,7 +1113,7 @@ impl Reader<'_> {
                 let size = |s: &&Said| (s.value - 2.0 * radius).abs() <= 2.0 * tol;
                 let sizing = face.and_then(|f| self.said_on(f, "diameter").find(size));
                 if let Some(id) = sizing.map(|s| s.id.clone()) {
-                    out.push(stated(&id, vec![Row::fixed(Says::Size, q)], false));
+                    out.push(stated(&id, vec![Row::fixed(Says::Size, q)], About::Size));
                 }
             }
             let lean = self.add(Quantity {
@@ -931,7 +1146,11 @@ impl Reader<'_> {
             let of_face = |kind| Some(self.said_on(face?, kind).next()?.id.clone());
             let chamfer = of_face("chamfer");
             if let Some(id) = angle.or_else(|| of_face("angle")) {
-                out.push(stated(&id, vec![Row::fixed(Says::Angle, lean)], false));
+                out.push(stated(
+                    &id,
+                    vec![Row::fixed(Says::Angle, lean)],
+                    About::Size,
+                ));
             }
             if let Some(id) = chamfer {
                 let name = format!("the 45\u{00B0} of chamfer {id}");
@@ -962,17 +1181,19 @@ impl Reader<'_> {
         Some((along_axis, apex, node.station_range?.map(at)))
     }
 
-    /// The face of a turned cone the station graph read.
-    fn cone_face(&self, axis: usize, centre: [f64; 3], ends: [(f64, f64); 2]) -> Option<u32> {
+    /// The faces of a turned cone the station graph read: one, or its halves.
+    fn cone_faces(&self, axis: usize, centre: [f64; 3], ends: [(f64, f64); 2]) -> BTreeSet<u32> {
         let tol = self.graph.stations.part.tol;
         let near = |a: f64, b: f64| (a - b).abs() <= tol;
-        self.aag.nodes.iter().map(|n| n.face).find(|&f| {
+        let on_it = |&f: &u32| {
             self.cone_ends(f).is_some_and(|(k, apex, at)| {
                 k == axis
                     && (0..3).all(|i| near(apex[i], centre[i]))
                     && (0..2).all(|i| near(at[i], ends[i].0))
             })
-        })
+        };
+        let faces = self.aag.nodes.iter().map(|n| n.face);
+        faces.filter(on_it).collect()
     }
 
     /// The length of every turned chamfer the sheet gives a size: from the
@@ -1098,7 +1319,7 @@ impl Reader<'_> {
             .map(|s| {
                 let of = s.faces.iter().filter_map(|f| leans.get(f));
                 let rows = of.map(|&q| Row::fixed(Says::Angle, q)).collect();
-                stated(&s.id, rows, false)
+                stated(&s.id, rows, About::Size)
             })
             .filter(|s| !s.statement.rows.is_empty())
             .collect()

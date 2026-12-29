@@ -89,7 +89,7 @@ fn kind(e: &TimelineEvent) -> &str {
 pub fn sheet_key(
     geometry: &[TimelineEvent],
     event: &TimelineEvent,
-    switch: Option<SheetSwitch>,
+    switch: Option<&SheetSwitch>,
 ) -> [u8; 32] {
     FrameCache::derived_key(
         &FrameCache::key_of(geometry),
@@ -154,7 +154,7 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
             .next();
         match k {
             "drawing.create_from_part" => {
-                let switch = target.and_then(|id| switches.get(&id).copied());
+                let switch = target.and_then(|id| switches.get(&id).cloned());
                 let followed = match with_followed_solid(events, e) {
                     Ok(f) => f,
                     Err(what) => {
@@ -168,7 +168,7 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
                 // The derived sheet depends only on the part's geometry, the
                 // event (its part followed to now), and the projection switch:
                 // reuse it when all three are unchanged (an edit-only undo).
-                let key = sheet_key(&geometry, &followed, switch);
+                let key = sheet_key(&geometry, &followed, switch.as_ref());
                 let derived = match frames.sheet(&key) {
                     Some(hit) => {
                         out.stats.sheets_reused += 1;
@@ -197,6 +197,16 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
                             sheet.name = name.to_string();
                         }
                         sheet.stabilize_view_ids();
+                        if let Some(why) = sheet
+                            .location_scheme
+                            .as_ref()
+                            .and_then(|s| s.not_applied.as_ref())
+                        {
+                            out.issues.push(format!(
+                                "drawing {id}: its location scheme no longer applies, and it is \
+                                 measured from the corner of the part: {why}"
+                            ));
+                        }
                         out.drawings.insert(id, sheet);
                     }
                     DrawingRederive::Dangling(what) => out.issues.push(format!(
@@ -493,6 +503,19 @@ pub fn rebuild_drawings(events: &[TimelineEvent], frames: &FrameCache) -> Drawin
             "drawing.delete" => {
                 if let Some(id) = target {
                     out.drawings.remove(&id);
+                }
+            }
+            // Applied at creation (`switches`); one that cannot be read was
+            // not, and is said.
+            crate::replay::DRAWING_SET_SCHEME_KIND => {
+                let read = params(e).map(|p| {
+                    serde_json::from_value::<crate::replay::ChosenScheme>(p.clone()).is_ok()
+                });
+                if target.is_none() || read != Some(true) {
+                    out.issues.push(format!(
+                        "sequence {}: a location scheme could not be read",
+                        e.sequence_number
+                    ));
                 }
             }
             // Projection switches and the paper chosen for a sheet

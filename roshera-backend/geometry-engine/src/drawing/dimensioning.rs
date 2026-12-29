@@ -167,8 +167,19 @@ pub(crate) fn convention_records(
     let drafting = super::arcs::drafting_dimensions(model, solid_id);
     let round = super::round_part::detect_round_part(model, solid_id, &drafting);
     let holes = super::hole_features::detect_hole_features(model, solid_id, round.as_ref());
-    let table = convention_from(model, drafting, round.as_ref(), holes.as_ref());
-    with_owed_stations(model, solid_id, table, holes.as_ref())
+    convention_table(model, solid_id, drafting, round.as_ref(), holes.as_ref())
+}
+
+/// [`convention_records`] of a drafting table and features already found.
+pub(crate) fn convention_table(
+    model: &BRepModel,
+    solid_id: SolidId,
+    drafting: Vec<crate::readable::DimensionRecord>,
+    round: Option<&super::round_part::RoundPartCallouts>,
+    holes: Option<&super::hole_features::HoleFeatures>,
+) -> Vec<crate::readable::DimensionRecord> {
+    let table = convention_from(model, drafting, round, holes);
+    with_owed_stations(model, solid_id, table, holes)
 }
 
 /// The table with the dimensions its station graph owes added
@@ -193,23 +204,69 @@ fn with_owed_stations(
 /// used to find them for every view and again in every sheet's tail.
 pub(crate) struct PartFeatures {
     pub(crate) drafting: Vec<crate::readable::DimensionRecord>,
+    /// [`Self::drafting`] measured from the corner of the part, when a scheme
+    /// has restated it: where a section goes is not the scheme's to say.
+    pub(crate) from_the_corner: Option<Vec<crate::readable::DimensionRecord>>,
     pub(crate) round: Option<super::round_part::RoundPartCallouts>,
     pub(crate) holes: Option<super::hole_features::HoleFeatures>,
     pub(crate) bore_faces: std::collections::HashSet<u32>,
     /// [`convention_records`] of the part.
     pub(crate) convention: Vec<crate::readable::DimensionRecord>,
+    /// The location scheme the tables above are stated by, or why they are
+    /// not ([`super::location_scheme`]).
+    pub(crate) scheme: Option<super::location_scheme::SheetScheme>,
+    /// The centre lines that scheme needs.
+    pub(crate) centre_planes: Vec<super::location_scheme::CentrePlane>,
 }
 
 impl PartFeatures {
-    pub(crate) fn find(model: &BRepModel, solid_id: SolidId) -> Self {
+    /// The part's features, its locations stated the way `scheme` says. A
+    /// scheme the part cannot take leaves the tables as they are without one,
+    /// and [`Self::scheme`] says why.
+    pub(crate) fn find(
+        model: &BRepModel,
+        solid_id: SolidId,
+        scheme: Option<&super::location_scheme::LocationScheme>,
+    ) -> Self {
+        let mut found = Self::of_part(model, solid_id);
+        let Some(scheme) = scheme else {
+            return found;
+        };
+        match super::location_scheme::restate(model, solid_id, &found, scheme) {
+            Ok(r) => {
+                let restated = std::mem::replace(&mut found.drafting, r.drafting);
+                found.from_the_corner = Some(restated);
+                found.convention = r.convention;
+                found.round = r.round;
+                found.holes = r.holes;
+                found.centre_planes = r.centre_planes;
+                found.scheme = Some(super::location_scheme::SheetScheme {
+                    scheme: scheme.clone(),
+                    not_applied: None,
+                    called_out: r.called_out,
+                });
+            }
+            Err(why) => {
+                found.scheme = Some(super::location_scheme::SheetScheme {
+                    scheme: scheme.clone(),
+                    not_applied: Some(why.to_string()),
+                    called_out: Vec::new(),
+                });
+            }
+        }
+        found
+    }
+
+    pub(crate) fn of_part(model: &BRepModel, solid_id: SolidId) -> Self {
         let drafting = super::arcs::drafting_dimensions(model, solid_id);
         let round = super::round_part::detect_round_part(model, solid_id, &drafting);
         let holes = super::hole_features::detect_hole_features(model, solid_id, round.as_ref());
         let bore_faces = super::arcs::closed_bore_faces(model, solid_id);
-        let convention = with_owed_stations(
+        let convention = convention_table(
             model,
             solid_id,
-            convention_from(model, drafting.clone(), round.as_ref(), holes.as_ref()),
+            drafting.clone(),
+            round.as_ref(),
             holes.as_ref(),
         );
         Self {
@@ -218,6 +275,9 @@ impl PartFeatures {
             holes,
             bore_faces,
             convention,
+            from_the_corner: None,
+            scheme: None,
+            centre_planes: Vec::new(),
         }
     }
 }
@@ -755,7 +815,7 @@ pub(crate) fn count_pattern_lengths(
         // instance of a pattern.
         if taken[i]
             || records[i].kind != "length"
-            || super::station_graph::is_owed_dimension(records[i].datum.as_ref())
+            || super::station_graph::is_made_location(records[i].datum.as_ref())
         {
             continue;
         }
@@ -768,7 +828,7 @@ pub(crate) fn count_pattern_lengths(
             let r = &records[j];
             if taken[j]
                 || r.kind != "length"
-                || super::station_graph::is_owed_dimension(r.datum.as_ref())
+                || super::station_graph::is_made_location(r.datum.as_ref())
                 || (r.value - records[i].value).abs() > 0.005
             {
                 continue;
@@ -1121,6 +1181,9 @@ pub fn dedup_dimensions_global(drawing: &mut super::types::Drawing) {
                     continue;
                 }
                 if (vi.value - vj.value).abs() > tol_val {
+                    continue;
+                }
+                if super::station_graph::is_place_beside_size(vi, vj) {
                     continue;
                 }
                 // Two equal balls side by side -- spans that project onto one
@@ -1543,7 +1606,7 @@ fn keep_ladders_together(
         let (Some(datum), Some(dir)) = (d.datum.as_ref(), d.dir3) else {
             continue;
         };
-        if !super::station_graph::is_owed_dimension(Some(datum)) {
+        if !super::station_graph::is_ladder_member(d) {
             continue;
         }
         let q = |v: f64| (v * 100.0).round() as i64;
@@ -2850,6 +2913,22 @@ pub fn standard_drawing_auto_with_projection(
     standard_drawing_auto_with_options(model, solid_id, part_uuid, angle, None)
 }
 
+/// [`standard_drawing_auto_with_options`] with its locations measured the way
+/// `scheme` says ([`super::location_scheme`]). When the part cannot take the
+/// scheme the sheet is the one drawn without it, and
+/// [`Drawing::location_scheme`](super::types::Drawing::location_scheme) keeps
+/// the scheme and says why.
+pub fn standard_drawing_auto_with_scheme(
+    model: &BRepModel,
+    solid_id: SolidId,
+    part_uuid: uuid::Uuid,
+    angle: super::types::ProjectionAngle,
+    orientation: Option<super::types::SheetOrientation>,
+    scheme: Option<&super::location_scheme::LocationScheme>,
+) -> Result<super::types::Drawing, super::projection::ProjectionError> {
+    searched_sheet(model, solid_id, part_uuid, angle, orientation, scheme)
+}
+
 /// [`standard_drawing_auto_with_projection`] with the paper's orientation
 /// chosen or left to the search.
 ///
@@ -2868,6 +2947,17 @@ pub fn standard_drawing_auto_with_options(
     part_uuid: uuid::Uuid,
     angle: super::types::ProjectionAngle,
     orientation: Option<super::types::SheetOrientation>,
+) -> Result<super::types::Drawing, super::projection::ProjectionError> {
+    searched_sheet(model, solid_id, part_uuid, angle, orientation, None)
+}
+
+fn searched_sheet(
+    model: &BRepModel,
+    solid_id: SolidId,
+    part_uuid: uuid::Uuid,
+    angle: super::types::ProjectionAngle,
+    orientation: Option<super::types::SheetOrientation>,
+    scheme: Option<&super::location_scheme::LocationScheme>,
 ) -> Result<super::types::Drawing, super::projection::ProjectionError> {
     use super::types::SheetOrientation;
     let home = orientation.unwrap_or(SheetOrientation::Landscape);
@@ -2948,7 +3038,7 @@ pub fn standard_drawing_auto_with_options(
             }
         }
     };
-    let plan = plan_sheet(model, solid_id, part_uuid, angle)?;
+    let plan = plan_sheet(model, solid_id, part_uuid, angle, scheme)?;
     let t = std::time::Instant::now();
     let mut views = Vec::new();
     let seed = build_sheet(
@@ -3058,6 +3148,20 @@ pub fn standard_drawing_on_sheet(
     sheet: super::types::Sheet,
     scale: f64,
 ) -> Result<super::types::Drawing, super::projection::ProjectionError> {
+    standard_drawing_on_sheet_with_scheme(model, solid_id, part_uuid, angle, sheet, scale, None)
+}
+
+/// [`standard_drawing_on_sheet`] with its locations measured the way `scheme`
+/// says, as [`standard_drawing_auto_with_scheme`] does.
+pub fn standard_drawing_on_sheet_with_scheme(
+    model: &BRepModel,
+    solid_id: SolidId,
+    part_uuid: uuid::Uuid,
+    angle: super::types::ProjectionAngle,
+    sheet: super::types::Sheet,
+    scale: f64,
+    scheme: Option<&super::location_scheme::LocationScheme>,
+) -> Result<super::types::Drawing, super::projection::ProjectionError> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(super::projection::ProjectionError::InvalidScale {
             scale,
@@ -3067,7 +3171,7 @@ pub fn standard_drawing_on_sheet(
     let _visibility = super::visibility::VisibilityCacheScope::enter(model);
     let _sections = super::section_view::SectionCacheScope::enter(model);
     let _adjacency = crate::readable::adjacency::AdjacencyCacheScope::enter(model);
-    let plan = plan_sheet(model, solid_id, part_uuid, angle)?;
+    let plan = plan_sheet(model, solid_id, part_uuid, angle, scheme)?;
     let placement = plan.placement_on(&sheet, scale, angle);
     if !placement.overflow_is_measurable() {
         return Err(super::projection::ProjectionError::InvalidScale {
@@ -3104,9 +3208,10 @@ pub fn largest_scale_on_sheet(
     part_uuid: uuid::Uuid,
     angle: super::types::ProjectionAngle,
     sheet: super::types::Sheet,
+    scheme: Option<&super::location_scheme::LocationScheme>,
 ) -> Result<Option<f64>, super::projection::ProjectionError> {
     let _adjacency = crate::readable::adjacency::AdjacencyCacheScope::enter(model);
-    let plan = plan_sheet(model, solid_id, part_uuid, angle)?;
+    let plan = plan_sheet(model, solid_id, part_uuid, angle, scheme)?;
     Ok(ISO_SCALES
         .iter()
         .copied()
@@ -4029,7 +4134,7 @@ fn auto_sheet(
     angle: super::types::ProjectionAngle,
 ) -> Result<super::types::Drawing, super::projection::ProjectionError> {
     let _adjacency = crate::readable::adjacency::AdjacencyCacheScope::enter(model);
-    let plan = plan_sheet(model, solid_id, part_uuid, angle)?;
+    let plan = plan_sheet(model, solid_id, part_uuid, angle, None)?;
     build_sheet(
         model,
         solid_id,
@@ -4055,6 +4160,7 @@ fn plan_sheet(
     solid_id: SolidId,
     part_uuid: uuid::Uuid,
     angle: super::types::ProjectionAngle,
+    scheme: Option<&super::location_scheme::LocationScheme>,
 ) -> Result<SheetPlan, super::projection::ProjectionError> {
     use super::types::{Drawing, ViewSource};
     let source = ViewSource::Part {
@@ -4076,7 +4182,7 @@ fn plan_sheet(
         }
     };
     let t = std::time::Instant::now();
-    let features = PartFeatures::find(model, solid_id);
+    let features = PartFeatures::find(model, solid_id, scheme);
     lap("part features", t);
     for (proj, name, dimensioned) in AUTO_VIEWS {
         let t = std::time::Instant::now();
@@ -4113,6 +4219,9 @@ fn plan_sheet(
             .unwrap_or_default();
         if let Some(h) = &features.holes {
             called_out.extend(h.callout_faces());
+        }
+        if let Some(s) = &features.scheme {
+            called_out.extend(s.called_out.iter().copied());
         }
         let tabled: std::collections::HashSet<u32> = features
             .bore_faces
@@ -4365,6 +4474,8 @@ fn build_sheet(
     // The part's features, found once by the plan for every sheet of the
     // search. Its holes are set first: the dedup asks them whether two
     // diameters that print on one circle are two holes.
+    drawing.location_scheme = plan.features.scheme.clone();
+    super::location_scheme::ink_centre_planes(&mut drawing, &plan.features.centre_planes);
     drawing.round_part = plan.features.round.clone();
     drawing.hole_features = plan.features.holes.clone();
     dedup_dimensions_global(&mut drawing);
@@ -4393,7 +4504,15 @@ fn build_sheet(
         SheetChoice::Capped(_, cap) => Some(cap),
         SheetChoice::Auto(_) | SheetChoice::Exact(..) => None,
     };
-    attach_section_view(model, solid_id, &mut drawing, dims, exact_scale, cap);
+    let section_dims = plan.features.from_the_corner.as_ref().unwrap_or(dims);
+    attach_section_view(
+        model,
+        solid_id,
+        &mut drawing,
+        section_dims,
+        exact_scale,
+        cap,
+    );
     step("attach_section_view");
 
     // ── GD&T sidecar bridge (Task 6 fix wave) ────────────────────────────────
@@ -5406,6 +5525,58 @@ pub(crate) fn line_of_sight(projection: &ProjectionType) -> Option<usize> {
     }
 }
 
+/// The records a hole table is built from: those of the part's bores, with
+/// the walls and floors of a recognised hole's entry left out (a counterbore
+/// is not a hole of its own), and everything that is no diameter.
+pub(crate) fn bore_records(
+    all_dims: &[crate::readable::DimensionRecord],
+    bore_faces: &std::collections::HashSet<u32>,
+    holes: Option<&super::hole_features::HoleFeatures>,
+) -> Vec<crate::readable::DimensionRecord> {
+    let secondary: std::collections::HashSet<u32> = holes
+        .map(|hf| {
+            hf.stacks
+                .iter()
+                .flat_map(|s| s.entry_faces.iter().chain(&s.floor_faces).copied())
+                .collect()
+        })
+        .unwrap_or_default();
+    all_dims
+        .iter()
+        .filter(|d| d.kind != "diameter" || d.entities.iter().any(|e| bore_faces.contains(e)))
+        .filter(|d| d.kind != "diameter" || !d.entities.iter().any(|e| secondary.contains(e)))
+        .cloned()
+        .collect()
+}
+
+/// The world axis most bores of `dims` ([`bore_records`]) run along: the one
+/// the hole table's view looks along.
+pub(crate) fn most_common_bore_axis(dims: &[crate::readable::DimensionRecord]) -> usize {
+    let mut axis_votes = [0usize; 3];
+    for d in dims {
+        if d.kind != "diameter" || d.entities.is_empty() {
+            continue;
+        }
+        if let Some(ax) = d.axis {
+            let abs = [ax[0].abs(), ax[1].abs(), ax[2].abs()];
+            let dom = if abs[0] >= abs[1] && abs[0] >= abs[2] {
+                0
+            } else if abs[1] >= abs[2] {
+                1
+            } else {
+                2
+            };
+            axis_votes[dom] += 1;
+        }
+    }
+    axis_votes
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &v)| v)
+        .map(|(i, _)| i)
+        .unwrap_or(2) // default Z
+}
+
 /// Populate `drawing.hole_sites` and `drawing.axial_view_idx` from
 /// pre-computed dimension records.  Called from `standard_drawing_auto`
 /// which extracts `dims` once and shares them with the section builder.
@@ -5432,22 +5603,7 @@ fn attach_hole_table_from_dims(
     //
     // A recognised hole stack is ONE row: its counterbore wall is not a
     // separate hole, so its diameter record does not seed a site.
-    let secondary: std::collections::HashSet<u32> = drawing
-        .hole_features
-        .as_ref()
-        .map(|hf| {
-            hf.stacks
-                .iter()
-                .flat_map(|s| s.entry_faces.iter().chain(&s.floor_faces).copied())
-                .collect()
-        })
-        .unwrap_or_default();
-    let dims: Vec<crate::readable::DimensionRecord> = all_dims
-        .iter()
-        .filter(|d| d.kind != "diameter" || d.entities.iter().any(|e| bore_faces.contains(e)))
-        .filter(|d| d.kind != "diameter" || !d.entities.iter().any(|e| secondary.contains(e)))
-        .cloned()
-        .collect();
+    let dims = bore_records(all_dims, bore_faces, drawing.hole_features.as_ref());
 
     // Part extents for THRU detection (see `whole_part_extents` for the
     // extraction contract this depends on).
@@ -5461,29 +5617,7 @@ fn attach_hole_table_from_dims(
 
     // Find the axial view. The bore axes are stored in the diameter records.
     // Collect the dominant bore axis (most common dominant axis among bore records).
-    let mut axis_votes = [0usize; 3];
-    for d in &dims {
-        if d.kind != "diameter" || d.entities.is_empty() {
-            continue;
-        }
-        if let Some(ax) = d.axis {
-            let abs = [ax[0].abs(), ax[1].abs(), ax[2].abs()];
-            let dom = if abs[0] >= abs[1] && abs[0] >= abs[2] {
-                0
-            } else if abs[1] >= abs[2] {
-                1
-            } else {
-                2
-            };
-            axis_votes[dom] += 1;
-        }
-    }
-    let dominant_bore_axis = axis_votes
-        .iter()
-        .enumerate()
-        .max_by_key(|&(_, &v)| v)
-        .map(|(i, _)| i)
-        .unwrap_or(2); // default Z
+    let dominant_bore_axis = most_common_bore_axis(&dims);
 
     // The table's view: the first that looks along the most common bore axis.
     let axial_view_idx = drawing
@@ -5502,7 +5636,7 @@ fn attach_hole_table_from_dims(
             called_out.extend(
                 sites
                     .iter()
-                    .filter(|s| !s.is_round_along(along))
+                    .filter(|s| !super::layout::may_have_a_row(drawing, s, along))
                     .flat_map(|s| s.face_entities.iter().copied()),
             );
         }
@@ -5673,7 +5807,7 @@ fn call_out_untabled_holes(drawing: &mut super::types::Drawing) {
     let stated: Vec<(Vec<u32>, String)> = drawing
         .hole_sites
         .iter()
-        .filter(|s| !s.is_round_along(along))
+        .filter(|s| !super::layout::may_have_a_row(drawing, s, along))
         .filter_map(|s| {
             let stack = drawing.hole_features.as_ref().and_then(|hf| {
                 s.face_entities
@@ -5717,9 +5851,7 @@ fn say_far_side(drawing: &mut super::types::Drawing) {
             continue;
         };
         for d in &mut view.dimensions {
-            // A bare diameter says nothing of a depth or a counterbore.
-            let full = states_whole_hole(d);
-            let far = full
+            let far = states_whole_hole(d)
                 && d.entities
                     .iter()
                     .find_map(|&f| hf.stack_of_drill_face(f))
@@ -6419,20 +6551,31 @@ fn choose_section_plane(
         // perpendicular axes. Pick the candidate with MORE qualifying
         // bores; ties keep the legacy default.
         let part_extents = whole_part_extents(dims);
+        // Both offsets from the corner of the part: the row's own, unless a
+        // location scheme measures the rows from somewhere else.
+        let by_scheme = super::location_scheme::applied(drawing).is_some();
+        let from_corner = |s: &super::hole_table::HoleSite| -> [f64; 2] {
+            match s.world_centre {
+                Some(c) if by_scheme => perps.map(|k| c[k] - datum_origin[k]),
+                _ => [s.x_mm, s.y_mm],
+            }
+        };
         let interior = |s: &super::hole_table::HoleSite| -> bool {
             let r = s.diameter_mm * 0.5;
-            s.x_mm - r >= -1e-6
-                && s.x_mm + r <= part_extents[perps[0]] + 1e-6
-                && s.y_mm - r >= -1e-6
-                && s.y_mm + r <= part_extents[perps[1]] + 1e-6
+            let [x, y] = from_corner(s);
+            x - r >= -1e-6
+                && x + r <= part_extents[perps[0]] + 1e-6
+                && y - r >= -1e-6
+                && y + r <= part_extents[perps[1]] + 1e-6
         };
         // Site offset along a world axis: x_mm is measured along perps[0],
         // y_mm along perps[1].
         let site_offset = |s: &super::hole_table::HoleSite, axis: usize| -> Option<f64> {
+            let [x, y] = from_corner(s);
             if axis == perps[0] {
-                Some(s.x_mm)
+                Some(x)
             } else if axis == perps[1] {
-                Some(s.y_mm)
+                Some(y)
             } else {
                 None
             }
@@ -7623,7 +7766,7 @@ mod tests {
             .expect("box"));
         let angle = ProjectionAngle::Third;
         let _scope = crate::readable::adjacency::AdjacencyCacheScope::enter(&m);
-        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle).expect("plan");
+        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle, None).expect("plan");
         let seed = build_sheet(
             &m,
             s,
@@ -8012,7 +8155,7 @@ mod tests {
         let (m, s) = bored_flange();
         let angle = ProjectionAngle::Third;
         let _scope = crate::readable::adjacency::AdjacencyCacheScope::enter(&m);
-        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle).expect("plan");
+        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle, None).expect("plan");
         for sheet_size in [SheetSize::A0.landscape(), SheetSize::A3.landscape()] {
             let sheet = build_sheet(
                 &m,
@@ -8051,7 +8194,7 @@ mod tests {
         let (m, s) = bored_flange();
         let angle = ProjectionAngle::Third;
         let _scope = crate::readable::adjacency::AdjacencyCacheScope::enter(&m);
-        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle).expect("plan");
+        let plan = plan_sheet(&m, s, uuid::Uuid::nil(), angle, None).expect("plan");
         let sheet = build_sheet(
             &m,
             s,
@@ -8164,7 +8307,7 @@ mod tests {
                 seed.views[0].scale
             );
             let _scope = crate::readable::adjacency::AdjacencyCacheScope::enter(m);
-            let plan = plan_sheet(m, *s, uuid::Uuid::nil(), angle).expect("plan");
+            let plan = plan_sheet(m, *s, uuid::Uuid::nil(), angle, None).expect("plan");
             let shape = SheetShape::of(&seed, &plan, angle, both_ways_up());
             let pref = |dr: &super::super::types::Drawing| {
                 // A pictorial drawn smaller than the views in the views'
@@ -9250,6 +9393,7 @@ pub(crate) mod dimension_find_counter {
             solid,
             uuid::Uuid::nil(),
             super::super::types::ProjectionAngle::default(),
+            None,
         )
         .expect("plan");
         assert_eq!(
@@ -9306,6 +9450,7 @@ pub(crate) mod dimension_find_counter {
             solid,
             uuid::Uuid::nil(),
             super::super::types::ProjectionAngle::default(),
+            None,
         )
         .expect("plan");
         let mut built = Vec::new();
@@ -9348,6 +9493,7 @@ pub(crate) mod dimension_find_counter {
             solid,
             uuid::Uuid::nil(),
             super::super::types::ProjectionAngle::default(),
+            None,
         )
         .expect("plan");
         assert_eq!(

@@ -154,7 +154,7 @@ fn a_scale_the_paper_cannot_hold_is_refused_with_its_overflow() {
     }
     // The refusal can be acted on: the largest scale that fits is named, it
     // is accepted, and the next ISO scale up is refused.
-    let fits = largest_scale_on_sheet(&m, s, uuid::Uuid::nil(), ProjectionAngle::Third, a4)
+    let fits = largest_scale_on_sheet(&m, s, uuid::Uuid::nil(), ProjectionAngle::Third, a4, None)
         .expect("measured")
         .expect("some ISO scale fits");
     assert!(fits < 1.0, "{fits}");

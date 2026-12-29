@@ -25,9 +25,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::dimension_edit::Waiver;
-use super::dimensioning::{
-    candidates_from_records, convention_records, dimension_identity as identity, Dimension2d,
-};
+use super::dimensioning::{candidates_from_records, dimension_identity as identity, Dimension2d};
 use super::layout::compute_layout;
 use super::types::{Drawing, ProjectionType, ViewSource};
 use crate::primitives::topology_builder::BRepModel;
@@ -292,7 +290,7 @@ pub fn dimension_omissions(model: &BRepModel, drawing: &Drawing) -> Vec<Dimensio
                 .collect()
         })
         .collect();
-    let records = convention_records(model, solid_id);
+    let records = super::location_scheme::sheet_records(model, solid_id, drawing);
     let mut covered: HashSet<String> = HashSet::new();
     // (identity, candidate, view name, view index)
     let mut missing: Vec<(String, Dimension2d, &str, Option<usize>)> = Vec::new();

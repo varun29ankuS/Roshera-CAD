@@ -216,6 +216,11 @@ impl Problem {
         p
     }
 
+    /// Is it the angle of a cone or of a slanted face?
+    pub(crate) fn is_lean(&self, q: usize) -> bool {
+        self.quantities.get(q).is_some_and(|q| q.kind == Kind::Lean)
+    }
+
     pub(crate) fn name(&self, q: usize) -> &str {
         self.quantities.get(q).map_or("", |q| q.name.as_str())
     }

@@ -17,6 +17,9 @@
  *   drawing_delete          DELETE /api/drawings/{id}   (confirm: true)
  *   drawing_rename          PATCH  /api/drawings/{id}/rename
  *
+ * What its locations are measured from:
+ *   drawing_scheme          GET, PATCH, DELETE /api/drawings/{id}/scheme
+ *
  * Every tool that changes a sheet answers the route's delta and warning
  * through deltaReport (drawing_delta.ts).
  */
@@ -34,6 +37,8 @@ const SHOWN_ISSUES = 40;
 const SHOWN_OMISSIONS = 20;
 /** How many missing station groups per axis the certificate's text lists. */
 const SHOWN_MISSING = 5;
+/** How many free or repeated places the certificate's text lists, of each. */
+const SHOWN_PLACES = 12;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -73,6 +78,32 @@ function stationsOf(sc: any) {
     synthetic_origin: sc.synthetic_origin ?? null,
   };
 }
+
+/** What is still free and what is said twice, as the certificate words it. */
+function locationsOf(l: any) {
+  if (!l || typeof l !== "object") return null;
+  const lines = (notes: any) => {
+    const all: any[] = Array.isArray(notes) ? notes : [];
+    return {
+      count: all.length,
+      first: all.slice(0, SHOWN_PLACES).map((n) => (n?.axis ? `${n.axis}: ${n.says}` : n?.says)),
+    };
+  };
+  return {
+    measured_by_a_scheme: l.by_scheme === true,
+    every_feature_placed_exactly_once: l.exactly_once === true,
+    still_free: lines(l.still_free),
+    said_twice: lines(l.said_twice),
+  };
+}
+
+/** A place as the tool takes it ([] corner, [face], [face, face] midway) for the route. */
+function placeOf(faces: number[]) {
+  if (faces.length === 0) return "part_end";
+  return faces.length === 1 ? { face: faces[0] } : { between: faces };
+}
+
+const placeArg = (what: string) => z.array(z.number().int()).max(2).describe(what);
 
 export function registerDrawingSheetTools(server: ToolHost): void {
   // ── drawing_layout_summary ─────────────────────────────────────────────
@@ -164,7 +195,8 @@ export function registerDrawingSheetTools(server: ToolHost): void {
       "states re-measures true), complete (it leaves nothing out unsigned), the verdict " +
       "counts, the first omissions (id, label, where, reason; waived ones name who), and " +
       "the station graph: per axis how many of the part's stations (planes, feature " +
-      "axes) the sheet locates, and the groups nothing locates (offsets, ids).",
+      "axes) the sheet locates, and the groups nothing locates (offsets, ids); and " +
+      "locations: what is still free and what is said twice, by feature name.",
     { drawing_id: drawingIdArg },
     async ({ drawing_id }) => {
       try {
@@ -199,6 +231,7 @@ export function registerDrawingSheetTools(server: ToolHost): void {
           })),
           omissions_more: Math.max(0, omissions.length - SHOWN_OMISSIONS),
           stations: stationsOf(r.station_completeness),
+          locations: locationsOf(r.locations),
           layout: { passed: r.quality?.passed ?? null, issues: (r.quality?.issues ?? []).length },
           missing_part: r.missing_part ?? null,
           solid_soundness: r.solid_soundness ?? [],
@@ -384,6 +417,116 @@ export function registerDrawingSheetTools(server: ToolHost): void {
           certificate: r?.feedback
             ? { before: r.feedback.certificate_before ?? null, after: r.feedback.certificate_after ?? null }
             : null,
+          delta,
+        });
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  // ── drawing_scheme ─────────────────────────────────────────────────────
+  server.tool(
+    "drawing_scheme",
+    "WHAT A DRAWING SHEET'S LOCATION DIMENSIONS ARE MEASURED FROM: set its datum faces " +
+      "and the hole table origin instead of the part's corner. `set` states every location " +
+      "of the drawing again, each feature once, from the faces you name: the ones the part " +
+      "is held or fitted by. Holes measured straight from the datums go in the hole table, " +
+      "whose 0,0 is there. Sizes and their tolerances stay. A place is a list of face ids: " +
+      "[] the corner, [face] a flat face or a round one's axis, [face, face] midway (drawn " +
+      "as a centre line). Groups say what is measured another way: chain, equal pitch, " +
+      "symmetric, polar. Refused, with the reason, when it is not so on the part or the " +
+      "sheet cannot show it. `clear` measures from the corner again. `read` gives the " +
+      "scheme, what is still free and what is said twice. Undoable; follows the part.",
+    {
+      drawing_id: drawingIdArg,
+      action: z.enum(["read", "set", "clear"]).describe("what to do"),
+      x: placeArg("set: the datum for X; omitted = the corner").optional(),
+      y: placeArg("set: the datum for Y; omitted = the corner").optional(),
+      z: placeArg("set: the datum for Z; omitted = the corner").optional(),
+      groups: z
+        .array(
+          z.object({
+            name: z.string().min(1).describe("what the group is called in answers"),
+            features: z.array(z.number().int()).min(1).describe("face ids of its features"),
+            along: z
+              .enum(["x", "y", "z"])
+              .optional()
+              .describe("the one axis this holds for; omitted = all"),
+            how: z
+              .enum(["from_datum", "chain", "equal_chain", "symmetric", "polar"])
+              .describe(
+                "chain: each from the one before; equal_chain: one counted pitch; symmetric: " +
+                  "pairs either side of `about`; polar: a full circle of equally spaced holes",
+              ),
+            about: placeArg("symmetric: the place they lie either side of").optional(),
+            centre: z.number().int().optional().describe("polar: the round face it goes round"),
+            angle_from: z
+              .enum(["x", "y", "z"])
+              .optional()
+              .describe("polar: the direction the first angle is read from; omitted = x"),
+          }),
+        )
+        .optional()
+        .describe("set: features not measured straight from the datums"),
+    },
+    async ({ drawing_id, action, x, y, z: up, groups }) => {
+      const route = `/api/drawings/${drawing_id}/scheme`;
+      try {
+        if (action !== "set" && [x, y, up, groups].some((v) => v !== undefined)) {
+          return fail(new Error(`datums and groups go with action "set", not "${action}"`));
+        }
+        if (action === "read") {
+          const r = await api("GET", route);
+          return ok({
+            warning: null,
+            drawing_id,
+            scheme: r?.scheme ?? null,
+            not_applied: r?.not_applied ?? null,
+            locations: locationsOf(r?.locations),
+          });
+        }
+        const measured = (g: NonNullable<typeof groups>[number]) => {
+          if (g.how === "symmetric") {
+            if (!g.about) throw new Error(`group "${g.name}" is symmetric: give its about`);
+            return { how: "symmetric_about", place: placeOf(g.about) };
+          }
+          if (g.how === "polar") {
+            return {
+              how: "polar",
+              centre: g.centre === undefined ? "of_members" : { axis: g.centre },
+              angle_from: { direction: g.angle_from ?? "x" },
+              equally_spaced: true,
+            };
+          }
+          return { how: g.how };
+        };
+        const r =
+          action === "clear"
+            ? await api("DELETE", route, undefined, 180_000)
+            : await api(
+                "PATCH",
+                route,
+                {
+                  scheme: {
+                    datums: [x ?? [], y ?? [], up ?? []].map(placeOf),
+                    groups: (groups ?? []).map((g) => ({
+                      name: g.name,
+                      features: g.features,
+                      direction: g.along,
+                      measured: measured(g),
+                    })),
+                  },
+                },
+                180_000,
+              );
+        const { warning, delta } = deltaReport(r);
+        return ok({
+          warning,
+          drawing_id,
+          locations: locationsOf(r?.locations),
+          not_applied: r?.not_applied ?? [],
+          certificate: r?.certificate ?? null,
           delta,
         });
       } catch (e) {

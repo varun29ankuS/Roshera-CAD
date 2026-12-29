@@ -667,11 +667,11 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
             && d.entities.iter().all(|e| table_faces.contains(e))
     };
     for v in &drawing.views {
-        struct Lin {
+        struct Lin<'a> {
             lo: f64,
             hi: f64,
             orient: char,
-            label: String,
+            stated: &'a super::dimensioning::Dimension2d,
         }
         let mut lins: Vec<Lin> = Vec::new();
         for d in v
@@ -698,7 +698,7 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
                 lo,
                 hi,
                 orient,
-                label: d.label.clone(),
+                stated: d,
             });
         }
         for i in 0..lins.len() {
@@ -711,14 +711,15 @@ fn check_redundant_dimensions(drawing: &Drawing, issues: &mut Vec<DrawingIssue>)
                 // that is what their drawn lines say, below).
                 let same = (lins[i].lo - lins[j].lo).abs() < SAME_INTERVAL_MM
                     && (lins[i].hi - lins[j].hi).abs() < SAME_INTERVAL_MM;
-                if !same {
+                let (a, b) = (lins[i].stated, lins[j].stated);
+                if !same || super::station_graph::is_place_beside_size(a, b) {
                     continue;
                 }
                 issues.push(error(
                     DrawingIssueKind::RedundantDimension,
                     format!(
                         "view '{}': '{}' and '{}' bracket the same interval",
-                        v.name, lins[i].label, lins[j].label
+                        v.name, a.label, b.label
                     ),
                     Some(v.name.clone()),
                 ));

@@ -341,6 +341,7 @@ const EXPERIMENTAL = new Set<string>([
   "drawing_score",
   "drawing_certificate",
   "drawing_add_view",
+  "drawing_scheme",
   "drawing_list",
   "drawing_get",
   "drawing_delete",
@@ -493,6 +494,7 @@ const BENCH_OF: Record<string, Bench> = {
   drawing_certificate: "drawing",
   // The sheet as a document: add a view, list, read, delete, rename.
   drawing_add_view: "drawing",
+  drawing_scheme: "drawing",
   drawing_list: "drawing",
   drawing_get: "drawing",
   drawing_delete: "drawing",
