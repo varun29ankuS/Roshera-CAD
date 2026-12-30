@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Roshera</title>
+    <style>
+      :root { color-scheme: light dark; --back: #f3f6f9; --text: #1c2733; --quiet: #566474; }
+      @media (prefers-color-scheme: dark) { :root { --back: #0f1620; --text: #e6edf4; --quiet: #93a3b5; } }
+      body { margin: 0; height: 100vh; display: grid; place-content: center; justify-items: center;
+             background: var(--back); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+      img { width: 72px; height: 72px; }
+      h1 { font-size: 18px; font-weight: 600; margin: 20px 0 4px; }
+      p { margin: 0; color: var(--quiet); max-width: 60ch; text-align: center; }
+      pre { max-width: 90ch; max-height: 40vh; overflow: auto; white-space: pre-wrap; font-size: 12px;
+            color: var(--quiet); user-select: text; }
+    </style>
+  </head>
+  <body>
+    <img src="logo.png" alt="" />
+    <h1 id="title" role="status">Opening Roshera</h1>
+    <p id="text"></p>
+    <pre id="log" hidden></pre>
+    <script src="page.js"></script>
+  </body>
+</html>
