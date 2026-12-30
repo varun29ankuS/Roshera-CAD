@@ -238,6 +238,7 @@ export const COMMAND_ICONS: Record<CommandId, IconRef> = {
   'help.getting-started': u('help'),
   'theme.toggle': u('moon'),
   'account.password': u('lock'),
+  'account.agent-keys': u('bot'),
   'account.sign-out': u('user'),
 
   ...(Object.fromEntries(SKETCH_DRAW.map(([tool]) => [`sketch.draw.${tool}`, DRAW_ICON[tool]])) as Record<`sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`, IconRef>),

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Eye, EyeOff } from '@/components/ui/icons'
 import { SignInHero } from '@/components/SignInHero'
-import { createFirstAccount, isAuthRequired, login, needsFirstAccount, onAuthChange } from '@/lib/auth'
+import { accountSetup, createFirstAccount, isAuthRequired, login, onAuthChange } from '@/lib/auth'
 import { PASSWORD_RULE, friendlyAccountError, friendlyLoginError } from '@/lib/first-run'
 
 const API_BASE = import.meta.env.VITE_API_URL || ''
@@ -28,7 +28,7 @@ export function LoginDialog() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [online, setOnline] = useState<boolean | null>(null)
-  const [first, setFirst] = useState(false)
+  const [{ first, only }, setSetup] = useState({ first: false, only: false })
   const screen = useRef<HTMLDivElement>(null)
   const nameField = useRef<HTMLInputElement>(null)
 
@@ -54,7 +54,7 @@ export function LoginDialog() {
   useEffect(() => {
     if (!open || online === false) return
     let live = true
-    void needsFirstAccount().then((yes) => live && setFirst(yes))
+    void accountSetup().then((is) => live && setSetup(is))
     return () => {
       live = false
     }
@@ -91,7 +91,7 @@ export function LoginDialog() {
     } else {
       const reason = result.error ?? ''
       setError(first ? friendlyAccountError(reason) : friendlyLoginError(reason))
-      if (first) setFirst(await needsFirstAccount())
+      if (first) setSetup(await accountSetup())
     }
   }
 
@@ -233,7 +233,7 @@ export function LoginDialog() {
               </svg>
             )}
           </button>
-          {!first && (
+          {!first && !only && (
             <p className="mt-3 text-center text-[12px] text-muted-foreground">Need an account? Ask your Roshera admin.</p>
           )}
         </form>

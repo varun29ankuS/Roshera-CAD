@@ -81,23 +81,24 @@ test('a wrong current password is told and does not end the session', async () =
 test('the first account is made and signed in with; a refusal keeps its code', async () => {
   auth.logout()
   sent.length = 0
-  answer = (url) => (url.endsWith('/setup') ? [200, { needs_first_account: true }] : [200, { success: true, token: 'T' }])
-  assert.equal(await auth.needsFirstAccount(), true)
+  answer = (url) => (url.endsWith('/setup') ? [200, { needs_first_account: true, one_account: true }] : [200, { success: true, token: 'T' }])
+  assert.deepEqual(await auth.accountSetup(), { first: true, only: true })
   assert.ok((await auth.createFirstAccount('asha', 'x')).success)
   assert.deepEqual(sent.map((s) => s.url.split('/').at(-1)), ['setup', 'register', 'login'])
   assert.ok(auth.isAuthenticated())
   answer = () => [200, { success: false, error: 'WEAK_PASSWORD' }]
   assert.equal((await auth.createFirstAccount('asha', 'x')).error, 'WEAK_PASSWORD')
   answer = () => [404, {}]
-  assert.equal(await auth.needsFirstAccount(), false, 'an older server gets the sign-in form')
+  assert.deepEqual(await auth.accountSetup(), { first: false, only: false }, 'an older server gets the sign-in form')
   auth.logout()
 })
 
-test('both commands are in the palette and reach the screen', () => {
+test('every account command is in the palette and reach the screen', () => {
   const src = (p) => readFileSync(join(here, '../src', p), 'utf8')
-  for (const id of ['account.password', 'account.sign-out']) {
+  for (const id of ['account.password', 'account.agent-keys', 'account.sign-out']) {
     assert.ok(src('lib/commands/catalog.ts').includes(`id: '${id}'`), id)
     assert.ok(src('lib/commands/app.ts').includes(`'${id}': () =>`), id)
   }
   assert.ok(src('App.tsx').includes('<PasswordDialog />'))
+  assert.ok(src('App.tsx').includes('<AgentKeysDialog />'))
 })

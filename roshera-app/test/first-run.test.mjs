@@ -96,7 +96,8 @@ test('every refusal of a first account says what to do', () => {
 
 test('the first start offers to make the account, on the server the page came from', () => {
   const login = src('components/LoginDialog.tsx')
-  assert.ok(login.includes('needsFirstAccount()') && login.includes('createFirstAccount'))
+  assert.ok(login.includes('accountSetup()') && login.includes('createFirstAccount'))
+  assert.match(login, /!first && !only && \(\s*<p[^>]*>Need an account\? Ask/, 'nobody to ask in a one-person app')
   assert.ok(login.includes("addEventListener('focusin'"), 'the message box behind cannot take the focus')
   assert.ok(src('components/settings/PasswordDialog.tsx').includes('initialFocus={firstField}'))
   const bridge = src('lib/viewport-bridge.tsx')

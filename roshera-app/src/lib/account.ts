@@ -1,11 +1,13 @@
 /**
- * The account commands: sign out, and the password dialog's open state.
+ * The account commands: sign out, and whether the password and agent key
+ * dialogs are open.
  */
 import { create } from 'zustand'
 import { isAuthenticated, signOut } from '@/lib/auth'
 import { alertDialog, confirmDialog } from '@/lib/app-dialog'
 
 export const usePasswordDialog = create<{ open: boolean }>(() => ({ open: false }))
+export const useAgentKeysDialog = create<{ open: boolean }>(() => ({ open: false }))
 
 /** Nobody is signed in on a development server that asks for no account. */
 function notSignedIn(): Promise<void> {
@@ -28,6 +30,11 @@ export async function runSignOut(): Promise<void> {
   }
   // Every panel and both sockets still hold the old session's data.
   window.location.reload()
+}
+
+export function openAgentKeysDialog(): void {
+  if (isAuthenticated()) useAgentKeysDialog.setState({ open: true })
+  else void notSignedIn()
 }
 
 export function openPasswordDialog(): void {

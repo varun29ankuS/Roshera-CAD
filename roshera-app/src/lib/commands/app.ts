@@ -55,7 +55,7 @@ import { exportSceneAs } from '@/lib/export-api'
 import { newDocument } from '@/lib/documents-api'
 import { runNewProject } from '@/lib/new-project'
 import { openGuide } from '@/lib/first-run'
-import { openPasswordDialog, runSignOut } from '@/lib/account'
+import { openAgentKeysDialog, openPasswordDialog, runSignOut } from '@/lib/account'
 import { confirmNewDocument } from '@/lib/confirm-new-document'
 import { deleteAllParts, deleteSelectedParts } from '@/lib/delete-parts-actions'
 import { WORKSPACES } from '@/lib/workspaces'
@@ -502,6 +502,7 @@ const RUNS: Record<CommandId, Run> = {
   'help.getting-started': () => openGuide(),
   'theme.toggle': () => useThemeStore.getState().toggleTheme(),
   'account.password': () => openPasswordDialog(),
+  'account.agent-keys': () => openAgentKeysDialog(),
   'account.sign-out': () => runSignOut(),
 }
 

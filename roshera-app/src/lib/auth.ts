@@ -285,16 +285,23 @@ export async function login(username: string, password: string): Promise<LoginRe
   }
 }
 
-/** Whether this server still waits for its first account. A server that does
- *  not answer, or an older one without the question, gets the sign-in form. */
-export async function needsFirstAccount(): Promise<boolean> {
+export interface AccountSetup {
+  /** Nobody has an account yet. */
+  first: boolean
+  /** One person's own app: nobody else can be given an account. */
+  only: boolean
+}
+
+/** What the sign-in screen offers. A server that does not answer, or an older
+ *  one without the question, gets the plain sign-in form. */
+export async function accountSetup(): Promise<AccountSetup> {
   try {
     const res = await originalFetch(`${API_BASE}/api/auth/setup`)
-    if (!res.ok) return false
-    const body = (await res.json()) as { needs_first_account?: boolean }
-    return body.needs_first_account === true
+    if (!res.ok) return { first: false, only: false }
+    const body = (await res.json()) as { needs_first_account?: boolean; one_account?: boolean }
+    return { first: body.needs_first_account === true, only: body.one_account === true }
   } catch {
-    return false
+    return { first: false, only: false }
   }
 }
 

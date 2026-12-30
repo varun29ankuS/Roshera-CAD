@@ -844,6 +844,7 @@ export type CommandId =
   | 'help.getting-started'
   | 'theme.toggle'
   | 'account.password'
+  | 'account.agent-keys'
   | 'account.sign-out'
   | `sketch.draw.${(typeof SKETCH_DRAW)[number][0]}`
   | `sketch.modify.${(typeof SKETCH_MODIFY)[number][0]}`
@@ -1033,6 +1034,7 @@ export const CATALOG: readonly CatalogEntry[] = [
   { id: 'help.getting-started', label: 'Getting started', group: 'Help', where: EVERYWHERE, keywords: ['help', 'guide', 'tour', 'how'] },
   { id: 'theme.toggle', label: 'Switch light or dark theme', group: 'Appearance', where: EVERYWHERE, keywords: ['dark', 'light', 'theme', 'colors'] },
   { id: 'account.password', label: 'Change password', group: 'Account', where: EVERYWHERE, keywords: ['password', 'account', 'security'] },
+  { id: 'account.agent-keys', label: 'Agent keys', group: 'Account', where: EVERYWHERE, keywords: ['api key', 'token', 'agent', 'claude', 'mcp', 'connect', 'access'] },
   { id: 'account.sign-out', label: 'Sign out', group: 'Account', where: EVERYWHERE, keywords: ['log out', 'logout', 'leave', 'account'] },
 
   // The sketch bench (its tools were a rail of their own with their own keys,
