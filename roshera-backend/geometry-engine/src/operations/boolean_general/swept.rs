@@ -45,7 +45,7 @@ use std::f64::consts::{FRAC_PI_4, PI, TAU};
 use super::curve::IntersectionCurve;
 use super::jet::{self, Jet, Jet6, Num};
 use super::ssi::sweep::Swept;
-use super::surface::{AnalyticSurface, Frame};
+use super::surface::{helicoid_form, AnalyticSurface, Frame};
 use super::tol;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
 use crate::primitives::curve::{
@@ -608,6 +608,14 @@ pub(crate) fn transform_surface(
             frame: map_frame(&frame, m, k)?,
             meridian: meridian.scaled(k),
         },
+        AnalyticSurface::Helicoid { frame, slope, rise } => {
+            let image = helicoid_form(&frame, slope, rise).similar(m, k, 0.0);
+            AnalyticSurface::Helicoid {
+                frame: Frame::new(image.origin, image.z, image.x)?,
+                slope: image.slope,
+                rise: image.rise,
+            }
+        }
     })
 }
 

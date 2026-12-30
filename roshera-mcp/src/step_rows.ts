@@ -133,7 +133,10 @@ export const STEP_ROW_TOOLS: Readonly<Record<string, Spec>> = {
     title: "Cone",
     value: join("Ø", num(twice(a?.base_radius)), " × ", num(a?.height)),
   }),
-  revolve: (a) => ({ op: "revolve", title: "Revolve profile", value: join(num(a?.angle_deg ?? 360), "°") }),
+  revolve: (a) =>
+    a?.pitch !== undefined
+      ? { op: "revolve", title: "Sweep thread", value: join(num(a.pitch), " mm pitch") }
+      : { op: "revolve", title: "Revolve profile", value: join(num(a?.angle_deg ?? 360), "°") },
   nurbs_loft: (a) => {
     const n = count(a?.sections);
     return { op: "other", title: "Loft", value: n === null ? null : plural(n, "section") };
@@ -160,12 +163,23 @@ export const STEP_ROW_TOOLS: Readonly<Record<string, Spec>> = {
   },
   fillet_edges: (a, d) => {
     const n = count(d?.filleted_edges) ?? count(a?.edge_ids);
-    return { op: "fillet", title: n === null ? "Fillet all edges" : `Fillet ${plural(n, "edge")}`, value: join("R", num(a?.radius)) };
+    const size = join("R", num(a?.radius)) ?? join("reach ", num(a?.reach));
+    if (count(a?.faces) !== null) {
+      return { op: "fillet", title: size === null ? "Full round" : "Fillet between faces", value: size };
+    }
+    return { op: "fillet", title: n === null ? "Fillet all edges" : `Fillet ${plural(n, "edge")}`, value: size };
   },
   chamfer_edges: (a, d) => {
     const n = count(d?.chamfered_edges) ?? count(a?.edge_ids);
-    return { op: "chamfer", title: n === null ? "Chamfer all edges" : `Chamfer ${plural(n, "edge")}`, value: join("C", num(a?.distance)) };
+    const own = Array.isArray(a?.distances) ? a.distances.map(num) : [];
+    const each = own.length > 0 && own.every((v: string | null) => v !== null) ? `C${own.join(" / ")}` : null;
+    return { op: "chamfer", title: n === null ? "Chamfer all edges" : `Chamfer ${plural(n, "edge")}`, value: join("C", num(a?.distance)) ?? each };
   },
+  extrude_face: (a) => ({
+    op: "extrude",
+    title: a?.distance < 0 ? "Push face in" : "Pull face out",
+    value: join(num(abs(a?.distance)), " mm"),
+  }),
   shell: (a) => ({ op: "shell", title: "Shell", value: join("wall ", num(abs(a?.thickness))) }),
   drill_pattern: (a, d) => {
     const n = typeof d?.holes === "number" ? d.holes : typeof a?.count === "number" ? a.count : null;

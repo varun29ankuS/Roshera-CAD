@@ -27,7 +27,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use super::surface::{AnalyticSurface, Frame};
+use super::surface::{helicoid_form, AnalyticSurface, Frame, ALL_TURNS};
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 
@@ -119,6 +119,9 @@ impl AnalyticSurface {
                     e * dr + frame.z * dz,
                 )
             }
+            AnalyticSurface::Helicoid { frame, slope, rise } => {
+                helicoid_form(&frame, slope, rise).partials(u, v)
+            }
         }
     }
 
@@ -144,13 +147,17 @@ impl AnalyticSurface {
                 let (nr, nz) = meridian.normal(v);
                 radial(&frame, u) * nr + frame.z * nz
             }
+            AnalyticSurface::Helicoid { frame, slope, rise } => {
+                helicoid_form(&frame, slope, rise).normal(u, v)
+            }
         }
     }
 
-    /// The period of `u`, where it is an angle.
+    /// The period of `u`, where it is an angle that comes back to where it
+    /// was: a helicoid's does not.
     pub(crate) fn u_period(&self) -> Option<f64> {
         match self {
-            AnalyticSurface::Plane { .. } => None,
+            AnalyticSurface::Plane { .. } | AnalyticSurface::Helicoid { .. } => None,
             _ => Some(TAU),
         }
     }
@@ -176,7 +183,9 @@ impl AnalyticSurface {
             AnalyticSurface::Sphere { radius, .. } => radius * uv.y.cos().abs(),
             AnalyticSurface::Torus { major, minor, .. } => (major + minor * uv.y.cos()).abs(),
             AnalyticSurface::Revolved { meridian, .. } => meridian.at(uv.y).0.abs(),
-            AnalyticSurface::Plane { .. } | AnalyticSurface::Cylinder { .. } => return false,
+            AnalyticSurface::Plane { .. }
+            | AnalyticSurface::Cylinder { .. }
+            | AnalyticSurface::Helicoid { .. } => return false,
         };
         radius <= tol::LINEAR
     }
@@ -231,6 +240,11 @@ impl AnalyticSurface {
             }
             AnalyticSurface::Revolved { meridian, .. } => {
                 Vector2::new(angle_of(l), meridian.nearest(l.x.hypot(l.y), l.z))
+            }
+            AnalyticSurface::Helicoid { frame, slope, rise } => {
+                let (u, v) =
+                    helicoid_form(&frame, slope, rise).nearest(p, ALL_TURNS.0, ALL_TURNS.1);
+                Vector2::new(u, v)
             }
         }
     }

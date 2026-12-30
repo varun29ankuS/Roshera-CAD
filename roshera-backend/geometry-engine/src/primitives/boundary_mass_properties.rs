@@ -97,7 +97,8 @@
 //!
 //! # Scope
 //!
-//! Planes, cylinders, cones and spheres, trimmed or not; and a torus,
+//! Planes, cylinders, cones and spheres, trimmed or not; a thread's flank
+//! (helicoid), whose angle has no period; and a torus,
 //! whole or trimmed by loops that each bound a disc on it (see
 //! `FacePrep::integrate_torus`). Turned, ruled and spline surfaces have no
 //! closed form to read `(u, v)` from and are measured in [`free`]. Every other
@@ -123,10 +124,12 @@ use std::f64::consts::{PI, TAU};
 use crate::math::{Point3, Vector3};
 use crate::primitives::curve::{Curve, Line};
 use crate::primitives::face::Face;
+use crate::primitives::helicoid::{Helicoid, HelicoidForm};
 use crate::primitives::mass_properties::{accumulate_node, assemble, FaceMoments};
 use crate::primitives::solid::{
     Exactness, MassPropMethod, MassPropertiesMethod, MassPropertiesProvenance, SolidMassProperties,
 };
+use crate::primitives::spiral::Spiral;
 use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, SurfaceType, Torus};
 use crate::primitives::topology_builder::BRepModel;
 
@@ -343,6 +346,9 @@ enum Param {
         big: f64,
         r: f64,
     },
+    /// A thread's flank: `u` the angle about the axis, going on from turn to
+    /// turn without a period, `v` the distance from it.
+    Helicoid(HelicoidForm),
 }
 
 impl Param {
@@ -385,6 +391,7 @@ impl Param {
                     (a * cv - radial * sv) * r,
                 )
             }
+            Param::Helicoid(form) => form.partials(u, v),
         }
     }
 
@@ -425,6 +432,7 @@ impl Param {
                 let (lx, ly, lz) = (d.dot(&x), d.dot(&y), d.dot(&a));
                 (ly.atan2(lx), lz.atan2(lx.hypot(ly) - big))
             }
+            Param::Helicoid(form) => form.invert(*p),
         }
     }
 
@@ -442,6 +450,7 @@ impl Param {
             Param::Cone { apex, x, y, a, .. } => (x, y, a, apex),
             Param::Sphere { c, x, y, z, .. } => (x, y, z, c),
             Param::Torus { c, x, y, a, .. } => (x, y, a, c),
+            Param::Helicoid(f) => (f.x, f.y(), f.z, f.origin),
         };
         let q = *p - from;
         let (lx, ly, lz) = (q.dot(&x), q.dot(&y), q.dot(&a));
@@ -456,7 +465,8 @@ impl Param {
                 (h * dz - lz * drho) / (h * h + lz * lz)
             }
             Param::Cone { tan, .. } => (dz + drho * tan) / (1.0 + tan * tan),
-            _ => dz,
+            Param::Helicoid(_) => drho,
+            Param::Plane { .. } | Param::Cylinder { .. } => dz,
         };
         (at, (du, dv))
     }
@@ -474,7 +484,7 @@ impl Param {
     }
 
     fn periodic(&self) -> bool {
-        !matches!(self, Param::Plane { .. })
+        !matches!(self, Param::Plane { .. } | Param::Helicoid(_))
     }
 
     /// A point and the direction of the axis `u` turns about, if it turns.
@@ -485,6 +495,7 @@ impl Param {
             Param::Cone { apex, a, .. } => Some((apex, a)),
             Param::Sphere { c, z, .. } => Some((c, z)),
             Param::Torus { c, a, .. } => Some((c, a)),
+            Param::Helicoid(f) => Some((f.origin, f.z)),
         }
     }
 
@@ -494,7 +505,11 @@ impl Param {
         match self {
             // Trigonometric sums of degree ≤ 5 in `v`.
             Param::Sphere { .. } | Param::Torus { .. } => PI / 4.0,
-            _ => f64::INFINITY,
+            // The area's `√((1 + slope²)v² + rise²)` has its singular points
+            // `rise / √(1 + slope²)` off the real axis: twice a half panel
+            // away, where fifteen nodes are at round-off.
+            Param::Helicoid(f) => f.rise.abs() / f.slope.hypot(1.0),
+            Param::Plane { .. } | Param::Cylinder { .. } | Param::Cone { .. } => f64::INFINITY,
         }
     }
 }
@@ -1137,14 +1152,35 @@ impl<'a> FacePrep<'a> {
                 if !closed {
                     segments.push(join(from, samples[0]));
                 }
-                segments.push(Segment {
-                    edge_id: eid,
-                    curve: Along::Edge(curve),
-                    s0,
-                    s1,
-                    loop_index,
-                    samples,
-                });
+                // A curve of many turns is followed turn by turn: the even
+                // samples of the whole would step past half a turn, and read
+                // it the wrong way round.
+                let turns = curve
+                    .as_any()
+                    .downcast_ref::<Spiral>()
+                    .map_or(1, |_| ((s1 - s0).abs() / TAU).ceil().max(1.0) as usize);
+                let cut = |k: usize| {
+                    if k == turns {
+                        s1
+                    } else {
+                        s0 + (s1 - s0) * (k as f64 / turns as f64)
+                    }
+                };
+                for k in 0..turns {
+                    let (a, b) = (cut(k), cut(k + 1));
+                    segments.push(Segment {
+                        edge_id: eid,
+                        curve: Along::Edge(curve),
+                        s0: a,
+                        s1: b,
+                        loop_index,
+                        samples: if turns == 1 {
+                            samples
+                        } else {
+                            sampled(curve, a, b)?
+                        },
+                    });
+                }
                 segments.push(join(last, if closed { samples[0] } else { to }));
             }
         }
@@ -1364,6 +1400,16 @@ impl<'a> FacePrep<'a> {
                     big: t.major_radius,
                     r: t.minor_radius,
                 })
+            }
+            SurfaceType::Helicoid => {
+                let h = any
+                    .downcast_ref::<Helicoid>()
+                    .ok_or(BoundaryRefusal::UnsupportedSurface("Helicoid"))?;
+                let f = h.form;
+                if !(unit(&f.z) && unit(&f.x) && f.z.dot(&f.x).abs() < 1e-9) || f.rise == 0.0 {
+                    return Err(BoundaryRefusal::NonOrthonormalFrame("Helicoid"));
+                }
+                Ok(Param::Helicoid(f))
             }
             _ => Err(BoundaryRefusal::UnsupportedSurface(
                 self.surface.type_name(),
@@ -1722,7 +1768,7 @@ impl<'a> FacePrep<'a> {
         let mut eps = vec![0.0_f64; self.loops];
         let v_ref = match (param, winding_loops.as_slice()) {
             (Param::Plane { .. }, []) => v_min,
-            (Param::Cylinder { .. }, []) => v_min,
+            (Param::Cylinder { .. } | Param::Helicoid(_), []) => v_min,
             (Param::Cone { .. }, []) => {
                 if touches_apex {
                     0.0
@@ -2706,13 +2752,19 @@ where
     if s1 < s0 {
         cuts.reverse();
     }
+    // A spiral's breakpoints are a quarter turn apart, which one rule resolves.
+    let pieces = if curve.as_any().is::<Spiral>() {
+        1
+    } else {
+        INITIAL_PIECES
+    };
     let total = s1 - s0;
     let mut sum = [0.0; N];
     let mut err = [0.0; N];
     let mut a = s0;
     for b in cuts.into_iter().chain(std::iter::once(s1)) {
         let share = ((b - a) / total).abs();
-        let (k, e) = adaptive(f, a, b, &tol.map(|t| t * share), &accuracy, INITIAL_PIECES)?;
+        let (k, e) = adaptive(f, a, b, &tol.map(|t| t * share), &accuracy, pieces)?;
         for i in 0..N {
             sum[i] += k[i];
             err[i] += e[i];

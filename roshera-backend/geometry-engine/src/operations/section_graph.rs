@@ -44,9 +44,12 @@ use crate::math::surface_plane_intersection::{
     intersect_surface_plane, ParametricIntersectionPoint, SurfacePlaneIntersectionConfig,
 };
 use crate::math::{Point3, Tolerance, Vector3};
+use crate::operations::section_flank::flank_curves;
 use crate::operations::{OperationError, OperationResult};
 use crate::primitives::edge::{Edge, EdgeId};
 use crate::primitives::face::{Face, FaceId};
+use crate::primitives::helicoid::Helicoid;
+use crate::primitives::spiral::{turns_in, Spiral};
 use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
@@ -217,10 +220,15 @@ fn edge_crossings(model: &BRepModel, eid: EdgeId, plane: &CutPlane) -> Vec<(Poin
     // (parameter, point, signed distance)
     type Sample = (f64, Point3, f64);
     let sample = |s: f64, p: Point3| -> Sample { (s, p, plane.g(&p)) };
-    let mut samples: Vec<Sample> = Vec::with_capacity(EDGE_SAMPLES + 1);
+    // To a turn, of a thread's edge.
+    let n = EDGE_SAMPLES
+        * model.curves.get(edge.curve_id).map_or(1, |c| {
+            turns_in(c, edge.param_range.start, edge.param_range.end)
+        });
+    let mut samples: Vec<Sample> = Vec::with_capacity(n + 1);
     samples.push(sample(0.0, a));
-    for k in 1..EDGE_SAMPLES {
-        let s = k as f64 / EDGE_SAMPLES as f64;
+    for k in 1..n {
+        let s = k as f64 / n as f64;
         if let Some(p) = eval(s) {
             samples.push(sample(s, p));
         }
@@ -659,6 +667,18 @@ fn closed_form_tracks(
     }
     if let Some(t) = any.downcast_ref::<Torus>() {
         return torus_tracks(t, plane);
+    }
+    if let Some(h) = any.downcast_ref::<Helicoid>() {
+        let curves = flank_curves(h, plane.origin, n, (MAX_TURN, MAX_SAG));
+        return Some(
+            curves
+                .into_iter()
+                .map(|points| Track::Traced {
+                    points,
+                    closed: false,
+                })
+                .collect(),
+        );
     }
     None
 }
@@ -1172,8 +1192,15 @@ impl Membership<'_> {
                 continue;
             };
             let at = |s: f64| along.at(s);
+            let r = along.edge.param_range;
+            let curve = self.model.curves.get(along.edge.curve_id);
+            // A thread's next turn lies as near as its own far side: a short
+            // step beside its edge, and a short piece of a turn along it.
+            let threaded = curve.is_some_and(|c| c.as_any().is::<Spiral>());
+            let turns = curve.map_or(1, |c| turns_in(c, r.start, r.end));
+            let (ahead, aside) = (0.02 / turns as f64, if threaded { 0.005 } else { 0.5 });
             for s in [0.31, 0.69] {
-                let (Some(p), Some(a), Some(b)) = (at(s), at(s - 0.02), at(s + 0.02)) else {
+                let (Some(p), Some(a), Some(b)) = (at(s), at(s - ahead), at(s + ahead)) else {
                     continue;
                 };
                 let run = (b - a) * if forward { 1.0 } else { -1.0 };
@@ -1190,7 +1217,7 @@ impl Membership<'_> {
                     let (u, v) = self.surface.exact_uv(&(p + left * k)).ok()?;
                     self.surface.point_at(u, v).ok()
                 };
-                let (Some(l), Some(r)) = (side(0.5), side(-0.5)) else {
+                let (Some(l), Some(r)) = (side(aside), side(-aside)) else {
                     continue;
                 };
                 let (Some(l), Some(r)) = (self.beside(&l), self.beside(&r)) else {
@@ -1222,8 +1249,11 @@ impl Membership<'_> {
                 continue;
             };
             let mut last: Option<(f64, f64)> = None;
-            for k in 0..=CHORDS {
-                let s = k as f64 / CHORDS as f64;
+            let r = run.edge.param_range;
+            let curve = self.model.curves.get(run.edge.curve_id);
+            let chords = CHORDS * curve.map_or(1, |c| turns_in(c, r.start, r.end));
+            for k in 0..=chords {
+                let s = k as f64 / chords as f64;
                 let s = if *forward { s } else { 1.0 - s };
                 let Some(at) = run.at(s).and_then(|p| self.surface.exact_uv(&p).ok()) else {
                     continue;

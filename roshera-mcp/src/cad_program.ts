@@ -105,6 +105,7 @@ const UNDO_DOES_NOT_REACH: Readonly<Record<string, string>> = {
   psketch_constrain: "the constraint, in the sketch session",
   psketch_solve: "the solved positions, in the sketch session",
   psketch_op: "the edit, in the sketch session",
+  psketch_edit: "the edit, in the sketch session",
   export_part: "the exported file",
   drawing_export_sheet: "the exported sheet file",
 };

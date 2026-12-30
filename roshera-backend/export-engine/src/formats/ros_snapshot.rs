@@ -15,6 +15,7 @@ use geometry_engine::primitives::{
     edge::{Edge, EdgeOrientation},
     face::{Face, FaceOrientation},
     fillet_surfaces::{CylindricalFillet, SphericalFillet, ToroidalFillet, VariableRadiusFillet},
+    helicoid::Helicoid,
     r#loop::{Loop, LoopType},
     shell::{Shell, ShellType as GeoShellType},
     solid::Solid,
@@ -1620,6 +1621,29 @@ fn extract_surface_data(surface: &dyn Surface) -> Result<SurfaceData, ExportErro
             knots_v: nurbs_surf.nurbs.knots_v.values().to_vec(),
             degree_u: nurbs_surf.nurbs.degree_u as u32,
             degree_v: nurbs_surf.nurbs.degree_v as u32,
+        });
+    }
+
+    // A thread's flank is no spline and STEP has no entity for it: a spline
+    // surface nearer to it everywhere (`SPLINE_ERROR`, 1e-8 mm) than the
+    // uncertainty the file states, as an edge no spline holds exactly is
+    // written.
+    if let Some(h) = any.downcast_ref::<Helicoid>() {
+        let (inner, outer) = h.spline().map_err(|e| ExportError::ExportFailed {
+            reason: format!("a thread's flank: {e}"),
+        })?;
+        let knots_u = inner.knots.clone();
+        return Ok(SurfaceData::BSpline {
+            degree_u: inner.degree as u32,
+            degree_v: 1,
+            control_points: inner
+                .control_points
+                .iter()
+                .zip(&outer.control_points)
+                .map(|(p, q)| vec![[p.x, p.y, p.z], [q.x, q.y, q.z]])
+                .collect(),
+            knots_u,
+            knots_v: vec![0.0, 0.0, 1.0, 1.0],
         });
     }
 

@@ -23,12 +23,13 @@ use super::edge_blend_topology::{
     coalesce_smooth_cocurve_chains, resolve_coalesced, splice_blend_edge,
     third_face_candidate_count, BlendEdgeSurgery,
 };
-use super::edge_room::{no_room_beside, short_across, short_beside};
+use super::edge_room::{no_room_beside, short_across, short_beside, Short};
 use super::feasibility;
 use super::lifecycle::{self, OpSpec};
 use super::mixed_kind_corner_cap::SeamContinuity;
 use super::narrow_face::{close_strips, swallow};
 use super::orientation::{orient_face_for_outward, orient_face_for_outward_at};
+use super::section_round::{self, Section};
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Matrix3, Point3, Tolerance, Vector3};
 use crate::primitives::{
@@ -49,7 +50,9 @@ use std::collections::{HashMap, HashSet};
 use super::fillet_clearance::{hole_under, into_face};
 use super::fillet_robust::*;
 use super::mixed_corner::{Corners, MixedCornerShape};
+use super::set_back_corner;
 use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_to_end_faces, Caps};
+use super::strip_round::{self, Bridge};
 use super::varying_round::{self, Course};
 use super::wedge::{drop_voids, hidden_under, Wedge};
 
@@ -139,6 +142,23 @@ pub struct FilletOptions {
     /// The shape taken where convex and concave filleted edges meet at one
     /// vertex. Default [`MixedCornerShape::Hollow`]. Recorded in the event.
     pub mixed_corner: MixedCornerShape,
+
+    /// What the blend is square to its edge: the ball's arc by default. Another
+    /// one starts on each face where the ball of the edge's radius touches it.
+    pub section: Section,
+
+    /// How far in along each face from the edge the blend starts, in place of a
+    /// radius: with it the sizes in `fillet_type` are not read.
+    pub reach: Option<f64>,
+
+    /// Whether the two edges given are the sides of a face that one ball goes
+    /// over, resting on the faces beyond.
+    pub bridge: Bridge,
+
+    /// How far short of a corner where three of the edges meet their fillets stop,
+    /// one smooth patch closing it. `None` closes it with the ball that rolled
+    /// along them.
+    pub setback: Option<f64>,
 }
 
 impl Default for FilletOptions {
@@ -154,6 +174,10 @@ impl Default for FilletOptions {
             seam_continuity: SeamContinuity::default(),
             graceful_corner_skip: false,
             mixed_corner: MixedCornerShape::default(),
+            section: Section::default(),
+            reach: None,
+            bridge: Bridge::default(),
+            setback: None,
         }
     }
 }
@@ -386,6 +410,9 @@ pub struct FilletReport {
     pub built_edges: Vec<EdgeId>,
     /// Requested (or propagated) edges that were not built, with reasons.
     pub skipped_edges: Vec<super::diagnostics::SkippedBlendEdge>,
+    /// How far at most a face that had to be fitted is off the shape it stands
+    /// for, measured; `None` where every face is exact.
+    pub deviation: Option<f64>,
 }
 
 /// Apply fillet to edges
@@ -411,6 +438,9 @@ pub fn fillet_edges_reported(
     edges: Vec<EdgeId>,
     options: FilletOptions,
 ) -> OperationResult<FilletReport> {
+    if options.bridge != Bridge::None {
+        return strip_round::bridge(model, solid_id, &edges, &options);
+    }
     // All or nothing: a refused fillet leaves the model exactly as it was.
     // The healing pass below (and any partial surgery) changes topology
     // before the blend can refuse; left in place, that change is in the live
@@ -463,6 +493,9 @@ fn fillet_edges_unguarded(
         }
         edges = working;
     }
+    section_round::check(&options)?;
+    set_back_corner::check(&options)?;
+    let unmeasured = section_round::measure_reach(model, solid_id, &mut edges, &mut options)?;
     // A face too narrow for the rounds of both its edges: the round goes over
     // it. The edge that is no more keeps its place in the recorded event.
     let mut bridged: Vec<(EdgeId, EdgeId, serde_json::Value)> = Vec::new();
@@ -472,7 +505,9 @@ fn fillet_edges_unguarded(
             .map(|&e| (e, edge_pid_value(model, e)))
             .collect();
         let kind = options.fillet_type.clone();
+        let circular = options.section == Section::Circular;
         let radius = |e: EdgeId| match &kind {
+            _ if !circular => None,
             FilletType::Constant(r) => Some(*r),
             FilletType::PerEdgeConstant(radii) => radii.get(&e).copied(),
             _ => None,
@@ -498,7 +533,11 @@ fn fillet_edges_unguarded(
     let explicit = !options.graceful_corner_skip;
     // Edges this call will not build, with reasons (working ids). Under the
     // explicit contract every entry naming a REQUESTED edge is a refusal.
-    let mut skipped: Vec<(EdgeId, BlendEdgeSkipReason)> = Vec::new();
+    let mut skipped: Vec<(EdgeId, BlendEdgeSkipReason)> = unmeasured
+        .into_iter()
+        .map(|e| (e, BlendEdgeSkipReason::ChordUnmeasurable))
+        .collect();
+    section_round::stand_alone(model, &edges, &options)?;
 
     // AUDIT 2026-09-03 — the chord → radius seam. Runs FIRST, before
     // any pre-filter, gate, graph build or surgery, so that from this
@@ -848,6 +887,7 @@ fn fillet_edges_unguarded(
             }
         }
 
+        section_round::stand_alone(model, &selected_edges, &options)?;
         if explicit {
             // The edges propagation added had no say before.
             fits_its_round_faces(model, &selected_edges, &options, &chord_radii)?;
@@ -1081,6 +1121,7 @@ fn fillet_edges_unguarded(
             })
             .collect();
 
+        let edge_lines = set_back_corner::lines_of(model, &selected_edges);
         let mut voids: Vec<ShellId> = Vec::new();
         for &e in &selected_edges {
             let under = voids_under(model, solid_id, e, &selected_edges, &options, &chord_radii);
@@ -1252,6 +1293,14 @@ fn fillet_edges_unguarded(
             pair.build(model, solid_id, &surgeries, &edge_to_face)?;
         }
         drop_voids(model, solid_id, &voids);
+        let deviation = set_back_corner::set_back(
+            model,
+            solid_id,
+            &edge_to_face,
+            &edge_lines,
+            &mut fillet_faces,
+            &options,
+        )?;
 
         // Persistent-id lineage (#11, slice 40-E): each roll face derives from
         // its source edge (via the two faces it bordered), corner patches from
@@ -1491,6 +1540,12 @@ fn fillet_edges_unguarded(
                     "propagation": format!("{:?}", options.propagation),
                     "graceful_corner_skip": options.graceful_corner_skip,
                     "mixed_corner": options.mixed_corner.name(),
+                    "section": options.section.name(),
+                    "rho": options.section.rho(),
+                    "center_radius": options.section.center_radius(),
+                    "reach": options.reach,
+                    "setback": options.setback,
+                    "deviation": deviation,
                     "edge_radii": edge_radii,
                     "preserve_edges": options.preserve_edges,
                     "quality": format!("{:?}", options.quality),
@@ -1519,6 +1574,7 @@ fn fillet_edges_unguarded(
             faces: fillet_faces,
             built_edges: report_built,
             skipped_edges: report_skipped,
+            deviation,
         })
     })
 }
@@ -1907,7 +1963,7 @@ fn radius_record(
     )
 }
 
-fn edge_pid_value(model: &BRepModel, edge: EdgeId) -> serde_json::Value {
+pub(super) fn edge_pid_value(model: &BRepModel, edge: EdgeId) -> serde_json::Value {
     model.edge_pid(edge).map_or(serde_json::Value::Null, |p| {
         serde_json::Value::String(p.as_u128().to_string())
     })
@@ -2298,8 +2354,16 @@ fn radius_refusal(
         .into_iter()
         .chain(across)
         .min_by(|a, b| (a.largest / a.radius).total_cmp(&(b.largest / b.radius)))?;
-    let refusal = no_room_beside(&short);
-    let reason = if short.across.is_some() {
+    let refusal = no_room_beside(&match options.reach {
+        // Said in what the caller gave: on one edge the two go up and down alike.
+        Some(reach) => Short {
+            radius: reach,
+            largest: reach * short.largest / short.radius,
+            ..short
+        },
+        None => short,
+    });
+    let reason = if short.across.is_some() || options.reach.is_some() {
         BlendEdgeSkipReason::Refused {
             detail: refusal.to_string(),
         }
@@ -2843,6 +2907,17 @@ fn create_fillet_chain(
 
         // Create fillet surface between the faces
         let (fillet_face, surgery) = match &options.fillet_type {
+            // Beside a set-back corner the section goes in when the corner does.
+            _ if options.section != Section::Circular && options.setback.is_none() => {
+                create_sectioned_fillet(
+                    model,
+                    edge_id,
+                    [face1_id, face2_id],
+                    options,
+                    chord_radii,
+                    blend_graph,
+                )?
+            }
             FilletType::Constant(radius) => create_constant_radius_fillet(
                 model,
                 edge_id,
@@ -3241,6 +3316,49 @@ fn create_changing_fillet(
     )
 }
 
+/// The blend of `edge_id` with the section of `options`.
+fn create_sectioned_fillet(
+    model: &mut BRepModel,
+    edge_id: EdgeId,
+    sides: [FaceId; 2],
+    options: &FilletOptions,
+    chord_radii: &HashMap<EdgeId, f64>,
+    blend_graph: &BlendGraph,
+) -> OperationResult<(FaceId, Option<BlendEdgeSurgery>)> {
+    let (section, tol) = (options.section, options.common.tolerance);
+    let radius = constant_radius(&options.fillet_type, edge_id, chord_radii)
+        .ok_or_else(|| section_round::changing(section))?;
+    let asked = options.reach.unwrap_or(radius);
+    if model.edges.get(edge_id).is_some_and(Edge::is_loop) {
+        let size = Size::Shaped {
+            radius,
+            section,
+            asked,
+        };
+        return coaxial_rim::blend(model, edge_id, sides, size, tol).map(|face| (face, None));
+    }
+    let made = section_round::round(
+        model,
+        edge_id,
+        sides,
+        section,
+        [radius, asked],
+        blend_graph,
+        tol,
+    )?;
+    let surface_id = model.surfaces.add(made.surface);
+    create_trimmed_fillet_face(
+        model,
+        surface_id,
+        edge_id,
+        sides[0],
+        sides[1],
+        made.feet,
+        made.ends,
+        Some(made.caps),
+    )
+}
+
 /// The radius along an edge given at stations, straight between them.
 fn course_through<'a>(samples: &[(f64, f64)], at: &'a dyn Fn(f64) -> f64) -> Course<'a> {
     Course {
@@ -3313,10 +3431,17 @@ fn voids_under(
     let wedge = Wedge {
         edge: edge_id,
         sides: [(f1, reach), (f2, reach)],
-        radius: Some(radius),
+        // Any other section lies between the chord of its contacts and the edge.
+        radius: (options.section == Section::Circular).then_some(radius),
     };
     let ends_at = |v: VertexId| edges.iter().filter(|&&e| touches(model, e, &[v])).count() == 1;
     let voids = hidden_under(model, solid_id, &wedge, &ends_at)?;
+    if !voids.is_empty() && options.section != Section::Circular {
+        return Err(format!(
+            "a fillet with a {} section on edge {edge_id} would cut into a void inside the solid",
+            options.section.name()
+        ));
+    }
     if !voids.is_empty() && constant_radius(&options.fillet_type, edge_id, chord_radii).is_none() {
         return Err(format!(
             "a fillet of changing radius on edge {edge_id} would cut into a void inside the solid"
@@ -8319,7 +8444,7 @@ fn in_order(edges: HashSet<EdgeId>) -> Vec<EdgeId> {
 }
 
 /// Propagate edge selection based on mode
-fn propagate_edge_selection(
+pub(super) fn propagate_edge_selection(
     model: &BRepModel,
     initial_edges: Vec<EdgeId>,
     mode: PropagationMode,
@@ -8699,7 +8824,7 @@ fn group_edges_into_chains(
 }
 
 /// Get faces adjacent to an edge in a solid
-fn get_adjacent_faces(
+pub(super) fn get_adjacent_faces(
     model: &BRepModel,
     solid_id: SolidId,
     edge_id: EdgeId,
@@ -8855,7 +8980,7 @@ fn get_edges_at_vertex(
 /// geometry rather than the stored loop-winding flag (Fix A), so a boolean
 /// Difference that left the loop flag inconsistent with the flipped normal
 /// no longer mis-signs the dihedral.
-fn compute_face_angle(
+pub(super) fn compute_face_angle(
     model: &BRepModel,
     edge_id: EdgeId,
     face1_id: FaceId,

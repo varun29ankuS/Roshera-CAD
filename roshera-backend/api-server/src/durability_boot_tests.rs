@@ -1134,6 +1134,50 @@ async fn typed_profile_segments_revolve_survives_reboot() {
     );
 }
 
+/// A thread comes back from a reboot as it was, from the one `helical_sweep`
+/// event it records: the kernel's own event inside the route must not be
+/// written beside the route's.
+#[tokio::test]
+async fn a_thread_survives_reboot_from_its_one_sweep() {
+    let path = temp_db_path();
+    let fp_before = {
+        let db = open_db(&path).await;
+        let state = build_state(db, true).await;
+        let (s, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/revolve",
+                json!({
+                    "profile": [[3.2, 0.0], [4.0, 0.45], [4.0, 0.6], [3.2, 1.05]],
+                    "pitch": 1.25, "turns": 2.5, "left_handed": true,
+                    "axis_origin": [20.0, 0.0, 5.0],
+                    "axis_direction": [0.0, 1.0, 0.0],
+                    "name": "ridge",
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "body = {body}");
+        state
+            .timeline_recorder
+            .flush()
+            .await
+            .expect("recorder flush must succeed");
+        geom_fingerprint(&state).await
+    };
+    assert_eq!(fp_before.0, 1);
+
+    let db = open_db(&path).await;
+    let state = build_state(db, true).await;
+    let (s, body) = dispatch(&state, get("/api/durability/status")).await;
+    assert_eq!(s, StatusCode::OK, "body = {body}");
+    assert_eq!(body["quarantined"], false, "body = {body}");
+    assert_eq!(body["status"]["state"], "active", "body = {body}");
+    // The sweep and its name, and no step of the sweep's own making.
+    assert_eq!(body["status"]["events_replayed"], 2, "body = {body}");
+    assert_eq!(geom_fingerprint(&state).await, fp_before);
+}
+
 /// (b) THE GALLERY SEQUENCE: create + boolean (plate) → `clear_parts` → typed
 /// revolve (nozzle) → drill (cylinder + boolean-difference on the nozzle) →
 /// second typed revolve (barrel) → reboot. Every part must come back, the log

@@ -49,6 +49,7 @@ use super::pcurve::{lift_onto, project_on, TrimCurve};
 use super::surface::{unit, AnalyticSurface};
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
+use crate::operations::thread::MOST_TURNS;
 
 /// How a trim's parameter-plane point follows from its curve parameter.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -957,7 +958,7 @@ impl<'a> Domain<'a> {
             let first = x + ((lo - eps - x) / p).ceil() * p;
             let mut all = Vec::new();
             let mut c = first;
-            while c <= hi + eps && all.len() < 64 {
+            while c <= hi + eps && (all.len() as f64) < MOST_TURNS + 2.0 {
                 all.push(c);
                 c += p;
             }

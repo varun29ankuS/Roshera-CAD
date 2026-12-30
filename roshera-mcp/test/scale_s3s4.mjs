@@ -85,7 +85,7 @@ console.log("(w1) WORKBENCH status shape");
   //   analysis 13→14 kb_lookup (policy-KB slice, 07-31).
   //   labels   10→11 ask_choice (closed-question slice, 08-02).
   const EXPECTED_BENCH_COUNTS = {
-    sketch: 15,
+    sketch: 16, // 15 -> 16 (2026-12-30): psketch_edit
     assembly: 12,
     // 8 -> 19 (2026-11-20). This pin sat stale at 8 while the bench grew to
     // 14 (drawing_set_dimension / _projection / _title, drawing_dimensions,

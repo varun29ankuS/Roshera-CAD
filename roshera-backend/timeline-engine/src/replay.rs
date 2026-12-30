@@ -44,6 +44,7 @@
 //!   legacy `revolve_face` event, whose `face_id` names a never-recorded
 //!   internal profile face, is fail-loud: it dangles (quarantines) rather than
 //!   revolve a coincidentally-numbered live face.
+//! - **Threads**: `helical_sweep`, whole in its own parameters.
 //! - **Self-contained creators** (Task 101): `extrude_polygon` (the polygon
 //!   `POST /api/geometry/extrude` records in place of its transient profile
 //!   face), `nurbs_loft` (its recorded `section_points`), `create_torus_3d`;
@@ -85,6 +86,8 @@ use geometry_engine::operations::{
     loft::{loft_profiles, LoftOptions, LoftType},
     mixed_corner::MixedCornerShape,
     revolve::{revolve_face, RevolveOptions},
+    section_round::Section,
+    strip_round::Bridge,
     sweep::{sweep_profile, SweepOptions, SweepQuality, SweepType},
     transform::{mirror, transform_edges, transform_faces, transform_solid, TransformOptions},
     OperationError,
@@ -1547,6 +1550,9 @@ fn dispatch_generic(
                 draft_angle,
                 twist_angle,
                 end_scale,
+                // Recorded before 2026-12-30: walls on the face's own rim,
+                // whatever they ran into.
+                stitch_only: inner.get("construction").is_none(),
                 ..ExtrudeOptions::default()
             };
             let new_solid =
@@ -2122,11 +2128,18 @@ fn dispatch_generic(
                         reason: format!("unknown mixed_corner {v}"),
                     })?,
             };
+            // Given by its reach along the faces, it is that again: the radii
+            // beside it are what it came to on the part as it was.
+            let reach = inner.get("reach").and_then(Value::as_f64);
             let options = FilletOptions {
                 fillet_type,
                 propagation,
                 graceful_corner_skip,
                 mixed_corner,
+                section: recorded_section(kind, inner)?,
+                reach,
+                bridge: recorded_bridge(kind, inner)?,
+                setback: inner.get("setback").and_then(Value::as_f64),
                 ..FilletOptions::default()
             };
             // An event recorded before fillets reported what they built (no
@@ -2207,7 +2220,7 @@ fn dispatch_generic(
             // it was renumbered/consumed (see fillet_edges above).
             let recorded_pids = parse_recorded_edge_pids(inner);
             let edge_ids = bind_blend_edges(model, kind, &edge_ids, &recorded_pids)?;
-            let chamfer_type = recorded_chamfer_type(kind, inner)?;
+            let chamfer_type = recorded_chamfer_type(kind, inner, &edge_ids)?;
             let first_faces = recorded_first_faces(model, kind, inner, &edge_ids, &chamfer_type)?;
             // An event that names the faces names every edge chamfered.
             let propagation = match inner.get("propagation").and_then(Value::as_str) {
@@ -2581,6 +2594,21 @@ fn dispatch_generic(
                 options,
             )
             .map_err(|e| kernel_err(kind, &e))?;
+            stamp_outputs(new_solid as u64, &recorded_outputs, id_remap);
+            Ok(())
+        }
+
+        // A profile turned about an axis and raised along it (a thread): the
+        // event holds the whole of the sweep, so the kernel's own entry makes it
+        // again from nothing else.
+        "helical_sweep" => {
+            let spec = geometry_engine::operations::thread::ThreadSpec::from_recorded(inner)
+                .map_err(|field| ReplayError::InvalidParameters {
+                    kind: kind.to_string(),
+                    reason: format!("missing/malformed `{field}`"),
+                })?;
+            let new_solid = geometry_engine::operations::thread::helical_sweep(model, &spec)
+                .map_err(|e| kernel_err(kind, &e))?;
             stamp_outputs(new_solid as u64, &recorded_outputs, id_remap);
             Ok(())
         }
@@ -3435,10 +3463,60 @@ impl EdgesThenAndNow<'_> {
     }
 }
 
+/// The section a fillet was made with. A step from before there was a choice has
+/// the ball's.
+fn recorded_section(kind: &str, inner: &Value) -> Result<Section, ReplayError> {
+    let refuse = |reason: String| ReplayError::InvalidParameters {
+        kind: kind.to_string(),
+        reason,
+    };
+    let name = match inner.get("section") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| refuse(format!("unknown section {v}")))?,
+        ),
+    };
+    let number = |key: &str| inner.get(key).and_then(Value::as_f64);
+    Section::from_parts(name, number("rho"), number("center_radius")).map_err(refuse)
+}
+
+/// What a fillet did with the face between its edges.
+fn recorded_bridge(kind: &str, inner: &Value) -> Result<Bridge, ReplayError> {
+    match inner.get("bridge") {
+        None | Some(Value::Null) => Ok(Bridge::None),
+        Some(v) => {
+            v.as_str()
+                .and_then(Bridge::named)
+                .ok_or_else(|| ReplayError::InvalidParameters {
+                    kind: kind.to_string(),
+                    reason: format!("unknown bridge {v}"),
+                })
+        }
+    }
+}
+
 /// The sort and sizes of a chamfer, from the text `chamfer_type`: the numbers
 /// beside it were once written as the caller left them. A step without the text
-/// has the one number `distance1`.
-fn recorded_chamfer_type(kind: &str, inner: &Value) -> Result<ChamferType, ReplayError> {
+/// has the one number `distance1`. A distance for every edge is in
+/// `edge_distances`, in the order of `edges`.
+fn recorded_chamfer_type(
+    kind: &str,
+    inner: &Value,
+    edges: &[EdgeId],
+) -> Result<ChamferType, ReplayError> {
+    if let Some(own) = inner.get("edge_distances").filter(|v| !v.is_null()) {
+        let own: Option<Vec<f64>> = own
+            .as_array()
+            .and_then(|a| a.iter().map(Value::as_f64).collect());
+        return own
+            .filter(|own| own.len() == edges.len())
+            .map(|own| ChamferType::PerEdge(edges.iter().copied().zip(own).collect()))
+            .ok_or_else(|| ReplayError::InvalidParameters {
+                kind: kind.to_string(),
+                reason: "edge_distances must give one distance per edge".to_string(),
+            });
+    }
     let Some(text) = inner.get("chamfer_type").and_then(Value::as_str) else {
         let distance = inner.get("distance1").and_then(Value::as_f64);
         return Ok(ChamferType::EqualDistance(distance.unwrap_or(1.0)));
@@ -3461,7 +3539,7 @@ fn recorded_first_faces(
     sort: &ChamferType,
 ) -> Result<HashMap<EdgeId, FaceId>, ReplayError> {
     match sort {
-        ChamferType::EqualDistance(_) => return Ok(HashMap::new()),
+        ChamferType::EqualDistance(_) | ChamferType::PerEdge(_) => return Ok(HashMap::new()),
         ChamferType::TwoDistances(a, b) if a == b => return Ok(HashMap::new()),
         _ => {}
     }

@@ -67,7 +67,7 @@ fn build_corner_chamfer(chamfer_type: ChamferType) -> (BRepModel, SolidId, Vec<F
         ChamferType::EqualDistance(d) => (d, d),
         ChamferType::TwoDistances(a, b) => (a, b),
         ChamferType::DistanceAngle(d, _) => (d, d),
-        ChamferType::Angle(_) => (CHAMFER_OFFSET, CHAMFER_OFFSET),
+        ChamferType::Angle(_) | ChamferType::PerEdge(_) => (CHAMFER_OFFSET, CHAMFER_OFFSET),
     };
 
     let opts = ChamferOptions {

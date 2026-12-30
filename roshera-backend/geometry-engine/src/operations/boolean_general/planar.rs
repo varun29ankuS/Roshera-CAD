@@ -76,7 +76,7 @@ use super::piece::{ChartGeo, PieceShape};
 use super::pool::VertexPool;
 use super::split::{split_curves, BaseCurve, Origin, Piece, Split};
 use super::ssi::{self, BranchCurve, SurfaceIntersection};
-use super::surface::{AnalyticSurface, Frame};
+use super::surface::{helicoid_form, AnalyticSurface, Frame};
 use super::tol;
 use super::whole::{self, Beside, Box3, Whole, WholeFace};
 use crate::math::{BBox, Point3, Tolerance, Vector2, Vector3};
@@ -579,6 +579,7 @@ fn surface_offset(x: &AnalyticSurface, y: &AnalyticSurface, reach: f64) -> Optio
                 meridian: mb,
             },
         ) => super::revolved::offset((fa, ma), (fb, mb), reach),
+        (A::Helicoid { .. }, A::Helicoid { .. }) => ssi::threads::offset(x, y, reach),
         _ => None,
     }
 }
@@ -1582,6 +1583,18 @@ impl<'m> Work<'m> {
                         tangent |= super::revolved::near(turned, &plane.surface);
                         let (cut, touched, points) = self.surface_pair(fa, fb)?;
                         tangent |= touched;
+                        extra.extend(points);
+                        for b in cut {
+                            branches.push(b);
+                            pairs.push((fa, fb));
+                        }
+                    }
+                    (A::Helicoid { .. }, _) | (_, A::Helicoid { .. }) => {
+                        let (cut, points) = thread_pair(x, y)?;
+                        // How near the two come to touching is not read: the
+                        // result is checked.
+                        tangent = true;
+                        curved |= !cut.is_empty();
                         extra.extend(points);
                         for b in cut {
                             branches.push(b);
@@ -2708,6 +2721,7 @@ impl<'m> Work<'m> {
                     },
                     AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
                     AnalyticSurface::Revolved { .. } => RaySurface::Turned(f.surface),
+                    AnalyticSurface::Helicoid { .. } => RaySurface::Helicoid(f.surface),
                     AnalyticSurface::Plane { .. } => RaySurface::Plane {
                         origin: f.origin,
                         normal: f.normal,
@@ -3278,9 +3292,42 @@ fn curved_branch_taken(c: &BranchCurve) -> bool {
     match c {
         BranchCurve::Line(_) | BranchCurve::Circle(_) | BranchCurve::Ellipse(_) => true,
         BranchCurve::Swept(b) => b.is_exact(),
-        BranchCurve::Solved(_) => true,
+        BranchCurve::Solved(_) | BranchCurve::Spiral(_) => true,
         _ => false,
     }
+}
+
+/// Two faces of which one is a thread's flank, by the closed forms over the
+/// window its face fills; with the ends of the open curves both faces' boxes
+/// reach, as [`Work::curved_pair`] gives them.
+fn thread_pair(x: &OpFace, y: &OpFace) -> Result<(Vec<Branch>, Vec<Point3>)> {
+    let part = |f: &OpFace| ssi::threads::Part {
+        surface: f.surface,
+        u: (f.dom.lo.x, f.dom.hi.x),
+        v: (f.dom.lo.y, f.dom.hi.y),
+        bbox: f.bbox,
+    };
+    let (own, other) = if matches!(x.surface, AnalyticSurface::Helicoid { .. }) {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let met = ssi::threads::intersect(&part(own), &part(other))?;
+    let (pb, cb) = (padded(x.bbox, tol::BAND), padded(y.bbox, tol::BAND));
+    let reached = |p: &Point3| overlap(&(*p, *p), &pb) && overlap(&(*p, *p), &cb);
+    let mut points = Vec::new();
+    let mut out = Vec::with_capacity(met.len());
+    for b in met {
+        if let (BranchCurve::Spiral(_), Some(ends)) = (&b.curve, b.ends) {
+            points.extend(ends.iter().filter(|p| reached(p)).copied());
+        }
+        out.push(Branch {
+            range: b.range(),
+            curve: b.curve,
+            closed: b.closed,
+        });
+    }
+    Ok((out, points))
 }
 
 /// The line where the planes of faces `x` and `y` meet, over the pair's
@@ -3484,6 +3531,16 @@ fn read_face<'m>(
                 )
             }
         }
+        AnalyticSurface::Helicoid { slope, rise, .. } => {
+            let form = helicoid_form(&frame, slope, rise);
+            let mid = (dom.lo + dom.hi) * 0.5;
+            let side_sign = if dom.reversed { -1.0 } else { 1.0 };
+            Chart::helicoid(form, mid.y).oriented(
+                form.point(mid.x, mid.y),
+                form.normal(mid.x, mid.y) * side_sign,
+                1e-3 * mid.y,
+            )
+        }
     };
     Ok(OpFace {
         side,
@@ -3653,6 +3710,9 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         let straight = hull.iter().all(|&q| on_chord(q));
         freeform = !(straight || r.degree == 2 && r.pw.len() == 2 * arcs + 1);
         straight
+    } else if matches!(e.form, Form::Spiral(_)) {
+        // Never, though the quarters of four turns stand in a line.
+        false
     } else {
         let mut straight = true;
         for f in [0.25, 0.5, 0.75] {
@@ -3666,22 +3726,28 @@ fn read_edge<'m>(model: &'m BRepModel, eid: u32, pool: &mut VertexPool) -> Resul
         let exact = match e.form {
             Form::Trig(_) => true,
             Form::Swept(b) => b.is_exact(),
-            Form::Solved(_) => true,
+            Form::Solved(_) | Form::Spiral(_) => true,
             _ => false,
         };
         if !exact {
             return Err(unsupported);
         }
-        const N: usize = 64;
-        let mut prev = c0;
-        let mut sag: f64 = 0.0;
-        for k in 1..=N {
-            let q = e.eval(r0 + (r1 - r0) * k as f64 / N as f64);
-            sag = sag.max(q.distance(&prev));
-            grow(&mut bbox, q);
-            prev = q;
+        if let Form::Spiral(s) = e.form {
+            // Its turns may outnumber any samples of it.
+            let s = s.over(r0, r1).map_err(|_| unsupported.clone())?;
+            bbox = s.bounding_box();
+        } else {
+            const N: usize = 64;
+            let mut prev = c0;
+            let mut sag: f64 = 0.0;
+            for k in 1..=N {
+                let q = e.eval(r0 + (r1 - r0) * k as f64 / N as f64);
+                sag = sag.max(q.distance(&prev));
+                grow(&mut bbox, q);
+                prev = q;
+            }
+            bbox = padded(bbox, sag);
         }
-        bbox = padded(bbox, sag);
     }
     let vp = |v: u32| -> Result<Point3> {
         Ok(model

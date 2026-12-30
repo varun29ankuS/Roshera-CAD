@@ -14,6 +14,8 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::deep_clone::deep_clone_faces;
+use super::delete::EntityType;
+use super::face_move::{cut_or_join, face_move, FaceMove};
 use super::lifecycle::{self, OpSpec};
 use super::orientation::orient_face_for_outward;
 use super::{CommonOptions, OperationError, OperationResult};
@@ -525,6 +527,11 @@ pub struct ExtrudeOptions {
 
     /// Scale factor at the end (1.0 = no scaling)
     pub end_scale: f64,
+
+    /// Always build the new walls on the moved face's own rim, whatever they
+    /// run into. Only for replaying a move recorded before moves into a part
+    /// were cut from it (2026-12-30): it must give the part it gave then.
+    pub stitch_only: bool,
 }
 
 impl Default for ExtrudeOptions {
@@ -538,6 +545,7 @@ impl Default for ExtrudeOptions {
             twist_angle: 0.0,
             cap_ends: true,
             end_scale: 1.0,
+            stitch_only: false,
         }
     }
 }
@@ -583,7 +591,33 @@ pub fn extrude_face(
             || options.twist_angle.abs() > 1e-10
             || (options.end_scale - 1.0).abs() > 1e-10;
 
+        // Walls built on the face's own rim are the right part only where the
+        // face moves through empty space (see `face_move`).
+        let moved = match parent_solid_id {
+            Some(parent) if options.cap_ends && !options.stitch_only => face_move(
+                model,
+                parent,
+                face_id,
+                direction,
+                options.distance,
+                options.common.tolerance.distance(),
+            )?,
+            _ => FaceMove::Stitched,
+        };
+        let mut gone: Vec<(EntityType, u32)> = Vec::new();
+
         let (unified_solid_id, path_label) = match (parent_solid_id, has_complex_options) {
+            (Some(_), true) if moved != FaceMove::Stitched => {
+                return Err(OperationError::NotImplemented(
+                    "extrude_face: a face moved into its part, or against another wall of it, \
+                     moves straight; draft, twist and taper are not supported there"
+                        .to_string(),
+                ))
+            }
+            (Some(parent), false) if moved != FaceMove::Stitched => {
+                gone = cut_or_join(model, parent, face_id, direction, options.distance, moved)?;
+                (parent, moved.word())
+            }
             (Some(parent), true) => (
                 create_complex_unified_extrusion(model, parent, &face, face_id, &options)?,
                 "unified/complex",
@@ -673,9 +707,11 @@ pub fn extrude_face(
                     "draft_angle": options.draft_angle,
                     "twist_angle": options.twist_angle,
                     "end_scale": options.end_scale,
+                    "construction": moved.word(),
                 }))
                 .with_input_faces([face_id as u64])
-                .with_output_solids([unified_solid_id as u64]),
+                .with_output_solids([unified_solid_id as u64])
+                .with_deleted_refs(super::delete::entity_refs(gone)),
         );
 
         Ok(unified_solid_id)
@@ -880,7 +916,7 @@ fn create_unified_extrusion(
 /// the hole, so material lies between the outer-loop side walls and the
 /// inner-loop side walls. See `validate_inner_loops_inside_outer` for the
 /// containment guard.
-fn create_fresh_extrusion(
+pub(super) fn create_fresh_extrusion(
     model: &mut BRepModel,
     base_face: &Face,
     base_face_id: FaceId,

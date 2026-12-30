@@ -399,8 +399,8 @@ export function registerCreateTools(server: ToolHost) {
       "axis, must be ≥0 and never cross it; z=along axis) — axisymmetric parts " +
       "watertight in one op. Give ONE of `profile` (sampled polyline) or " +
       "`profile_segments` (typed line/arc/nurbs, each revolved to an EXACT " +
-      "surface — the right mode for nozzles/vessels). Hollow = trace the wall " +
-      "section. Returns a NEW part_id + object_uuid.",
+      "surface — for nozzles/vessels). Hollow = trace the wall section. " +
+      "`pitch`+`turns` sweep a thread's ridge. Returns a NEW part_id + object_uuid.",
     {
       profile: z
         .array(z.array(z.number()).length(2))
@@ -444,7 +444,7 @@ export function registerCreateTools(server: ToolHost) {
         .optional()
         .describe(
           "typed [r,z] segments in loop order (auto-closes). Full-360° ONLY; " +
-            "exclusive with profile/smooth/bore_radius/wall_thickness",
+            "exclusive with the `profile` modes",
         ),
       axis_origin: z
         .array(z.number()).length(3)
@@ -454,17 +454,20 @@ export function registerCreateTools(server: ToolHost) {
         .array(z.number()).length(3)
         .default([0, 0, 1])
         .describe("axis direction [x,y,z]"),
-      angle_deg: z.number().default(360).describe("sweep degrees (profile_segments must be 360)"),
-      segments: z.number().int().min(3).max(512).default(96).describe("angular tessellation count"),
+      angle_deg: z.number().optional().describe("default 360"),
+      segments: z.number().int().min(3).max(512).optional(),
+      pitch: z.number().positive().optional().describe("mm a turn"),
+      turns: z.number().positive().optional(),
+      left_handed: z.boolean().optional(),
       smooth: z
         .boolean()
         .optional()
-        .describe("`profile` mode: fit a smooth NURBS wall (needs bore_radius)"),
+        .describe("fit a smooth NURBS wall to `profile` (needs bore_radius)"),
       bore_radius: z.number().optional().describe("hollow bore radius (mm) for smooth=true"),
       wall_thickness: z
         .number()
         .optional()
-        .describe("contoured mode: `profile` = inner contour, outer offset by this (mm)"),
+        .describe("`profile` = inner contour, outer offset by this (mm)"),
       name: z.string().optional().describe("display name"),
     },
     async ({
@@ -474,6 +477,9 @@ export function registerCreateTools(server: ToolHost) {
       axis_direction,
       angle_deg,
       segments,
+      pitch,
+      turns,
+      left_handed,
       smooth,
       bore_radius,
       wall_thickness,
@@ -487,11 +493,17 @@ export function registerCreateTools(server: ToolHost) {
           ...(profile_segments !== undefined ? { profile_segments } : {}),
           axis_origin,
           axis_direction,
-          angle_deg,
-          segments,
-          smooth: smooth ?? false,
-          bore_radius: bore_radius ?? 0,
-          wall_thickness: wall_thickness ?? 0,
+          // A thread takes none of what shapes a plain revolve: the server
+          // refuses one sent with it, so only what the caller gave goes.
+          ...(pitch !== undefined || turns !== undefined || left_handed !== undefined
+            ? { pitch, turns, left_handed, angle_deg, segments, smooth, bore_radius, wall_thickness }
+            : {
+                angle_deg: angle_deg ?? 360,
+                segments: segments ?? 96,
+                smooth: smooth ?? false,
+                bore_radius: bore_radius ?? 0,
+                wall_thickness: wall_thickness ?? 0,
+              }),
           name: name ?? null,
         });
         const id = r.solid_id ?? (await newestPartId());

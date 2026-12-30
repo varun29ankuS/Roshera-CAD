@@ -2298,6 +2298,20 @@ fn generate_steiner_candidates<S: MeshChart + ?Sized>(
     if u_span <= 0.0 || v_span <= 0.0 {
         return Vec::new();
     }
+    // A thread's flank is alike turn after turn: its grid is made for one, and
+    // laid down as often as it goes round. Read over all of them, its middle
+    // stands over its ends and it seems straight.
+    let flank = surface.type_name() == "Helicoid";
+    let turns = if flank {
+        (u_span / std::f64::consts::TAU).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    let (u_all, u_hi, u_span) = (
+        (u_hi, u_span),
+        u_lo + u_span / turns as f64,
+        u_span / turns as f64,
+    );
     let u_mid = (u_lo + u_hi) * 0.5;
     let v_mid = (v_lo + v_hi) * 0.5;
 
@@ -2459,6 +2473,8 @@ fn generate_steiner_candidates<S: MeshChart + ?Sized>(
             pos(u_mid, v_lo)
         );
     }
+    let (u_hi, u_span) = u_all;
+    nu = nu.saturating_mul(turns);
 
     // Keep-out band around every constraint edge: a Steiner point that lands
     // ON a fixed (boundary) segment makes the `cdt` crate reject the whole
@@ -2632,6 +2648,12 @@ fn generate_steiner_candidates<S: MeshChart + ?Sized>(
             .map(|k| trim_vs[k * (n - 1) / (trim_row_budget - 1)])
             .collect();
         trim_vs.dedup_by(|a, b| (*a - *b).abs() < v_eps);
+    }
+    // A thread's flank is refined wherever it needs points. A row at a height
+    // its run-out reaches would go round all of its turns for the one that
+    // runs out.
+    if flank {
+        trim_vs.clear();
     }
     for &v in &trim_vs {
         for i in 1..nu {
@@ -6312,6 +6334,28 @@ mod tests {
         assert!(
             (actual_end - expected_end).abs() < 1e-9,
             "two-revolution unwrap should reach ≈ {expected_end}; got {actual_end}"
+        );
+    }
+
+    /// A thread's flank of ten turns has ten times one turn's grid, whatever the
+    /// most segments a direction may have.
+    #[test]
+    fn a_flanks_grid_is_laid_turn_by_turn() {
+        use crate::primitives::helicoid::{Helicoid, HelicoidForm};
+        let form =
+            HelicoidForm::new(Point3::ORIGIN, (Vector3::X, Vector3::Z), 0.5, 0.2).expect("a flank");
+        let grid = |turns: f64| {
+            let u = turns * std::f64::consts::TAU;
+            let flank = Helicoid::new(form, (0.0, u), (3.2, 4.0)).expect("a flank");
+            let surface: &dyn Surface = &flank;
+            let outer = vec![(0.0, 3.2), (u, 3.2), (u, 4.0), (0.0, 4.0)];
+            let params = TessellationParams::default();
+            generate_steiner_candidates(surface, (0.0, u, 3.2, 4.0), &outer, &[], &params).len()
+        };
+        let (one, ten) = (grid(1.0), grid(10.0));
+        assert!(
+            one > 0 && ten >= 10 * one,
+            "{one} for one turn, {ten} for ten"
         );
     }
 

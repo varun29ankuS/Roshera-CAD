@@ -64,6 +64,8 @@ pub(crate) enum RaySurface<'a> {
     Torus(AnalyticSurface),
     /// A turned conic or spindle ([`super::revolved::ray`]).
     Turned(AnalyticSurface),
+    /// A thread's flank, which a ray may meet once on every turn.
+    Helicoid(AnalyticSurface),
     /// A freeform face something cuts, which counts its own crossings of the
     /// ray from a point along a unit direction; `None` where it is ambiguous.
     Freeform(Box<dyn Fn(Point3, Vector3) -> Option<usize> + 'a>),
@@ -134,6 +136,7 @@ fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vecto
         | RaySurface::Cone { .. }
         | RaySurface::Torus(_)
         | RaySurface::Turned(_)
+        | RaySurface::Helicoid(_)
         | RaySurface::Freeform(_)
         | RaySurface::Whole => return Some(Vec::new()),
     };
@@ -281,11 +284,27 @@ fn torus_hits(t: &AnalyticSurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Ve
 fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
     let mut count = 0;
     for f in faces {
-        if ray_box(p, d, &f.bbox).is_none() {
+        let Some((_, last)) = ray_box(p, d, &f.bbox) else {
             continue;
-        }
+        };
         let (origin, normal) = match &f.surface {
             RaySurface::Whole => return None,
+            RaySurface::Helicoid(s) => {
+                // From a hair before the ray's start, for a start on the face
+                // to be seen.
+                for (t, grazes) in super::screw::ray(s, p, d, (-2.0 * tol::LINEAR, last))? {
+                    match (f.locate)(p + d * t) {
+                        Where::Outside => continue,
+                        Where::Inside(_) => {}
+                        Where::Boundary => return None,
+                    }
+                    if grazes || t <= tol::LINEAR {
+                        return None;
+                    }
+                    count += 1;
+                }
+                continue;
+            }
             RaySurface::Freeform(crossings) => {
                 count += crossings(p, d)?;
                 continue;

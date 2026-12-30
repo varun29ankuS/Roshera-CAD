@@ -412,6 +412,57 @@ export function registerPsketchTools(server: ToolHost) {
   );
 
   server.tool(
+    "psketch_edit",
+    "Change or remove what a parametric sketch already has. list: its constraints " +
+      "with their ids and values; set_value: a new number for one dimension, solved " +
+      "at once, and put back with the reason if the sketch cannot take it; " +
+      "remove_constraint; delete: entities, with what only they used and every " +
+      "constraint on them.",
+    {
+      csketch_id: z.string().uuid().describe("csketch id (psketch_begin)"),
+      action: z.enum(["list", "set_value", "remove_constraint", "delete"]),
+      constraint_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe("for set_value and remove_constraint (from psketch_constrain or list)"),
+      value: z.number().optional().describe("for set_value: mm, or radians for an angle"),
+      entities: z
+        .array(z.record(z.string()))
+        .optional()
+        .describe("for delete: entity refs, e.g. [{Line:uuid}]"),
+    },
+    async ({ csketch_id, action, constraint_id, value, entities }) => {
+      const base = `/api/csketch/${csketch_id}`;
+      const missing = (field: string) =>
+        typedErrorResult({
+          refused: true,
+          error_code: "missing_field",
+          reason: `psketch_edit ${action} needs ${field}.`,
+          retryable: false,
+        });
+      try {
+        if (action === "list") {
+          return ok({ constraints: await api("GET", `${base}/constraints`) });
+        }
+        if (action === "delete") {
+          if (!entities || entities.length === 0) return missing("entities");
+          return ok(await api("POST", `${base}/delete`, { entities }));
+        }
+        if (constraint_id === undefined) return missing("constraint_id");
+        if (action === "remove_constraint") {
+          await api("DELETE", `${base}/constraint/${constraint_id}`);
+          return ok({ removed: constraint_id });
+        }
+        if (value === undefined) return missing("value");
+        return ok(await api("PATCH", `${base}/constraint/${constraint_id}/value`, { value }));
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.tool(
     "psketch_plane_from_face",
     "Derive a CUSTOM sketch plane from a planar face of an existing part " +
       "(sketch-on-face). Returns {origin,u_axis,v_axis}: pass as `plane` to " +

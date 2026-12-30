@@ -192,6 +192,7 @@ pub fn command_type_for_kind(kind: &str) -> CommandType {
         | "revolve_face"
         | "revolve_meridian"
         | "revolve_typed"
+        | "helical_sweep"
         | "loft_profiles"
         | "nurbs_loft"
         | "sweep_profile"

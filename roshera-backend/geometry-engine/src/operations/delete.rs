@@ -635,6 +635,22 @@ pub(crate) fn prune_boolean_orphan_topology(
     Ok(swept)
 }
 
+/// The recorded references of pruned entities. Shells and solids have none of
+/// their own there.
+pub(crate) fn entity_refs(pruned: Vec<(EntityType, u32)>) -> Vec<String> {
+    use super::recorder::{entity_ref, ENTITY_EDGE, ENTITY_FACE, ENTITY_LOOP, ENTITY_VERTEX};
+    pruned
+        .into_iter()
+        .filter_map(|(kind, id)| match kind {
+            EntityType::Face => Some(entity_ref(ENTITY_FACE, id as u64)),
+            EntityType::Loop => Some(entity_ref(ENTITY_LOOP, id as u64)),
+            EntityType::Edge => Some(entity_ref(ENTITY_EDGE, id as u64)),
+            EntityType::Vertex => Some(entity_ref(ENTITY_VERTEX, id as u64)),
+            EntityType::Shell | EntityType::Solid => None,
+        })
+        .collect()
+}
+
 /// Remove every FaceId-keyed sidecar entry for a face being dropped, so no
 /// dangling key survives its removal. `cap_apex_hint` is a direct
 /// `FaceId`-keyed map; the PID maps are cleaned in lock-step.

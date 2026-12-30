@@ -63,9 +63,10 @@
 use super::TessellationParams;
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::operations::boolean_general::tol;
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{Curve, NurbsCurve};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
+use crate::primitives::spiral::turns_in;
 use crate::primitives::surface::Surface;
 use crate::primitives::topology_builder::BRepModel;
 use dashmap::DashMap;
@@ -733,15 +734,37 @@ pub(crate) fn compute_curve_sample_count(
         (total_length, total_angle)
     };
 
-    // 16-point parametric probe.
-    let (mut total_length, mut total_angle) = measure(PROBE);
+    // 16-point parametric probe, to a turn of a thread's edge: sixteen points
+    // over sixteen turns stand in a line.
+    let probe = PROBE * turns_in(curve, t_start, t_end);
+    let (mut total_length, mut total_angle) = measure(probe);
     // A curve that winds round more than twice (a thread's helix: seven
     // turns in CADGenBench part 109) turns most of a radian between probe
     // points: sixteen points cut its arcs to chords 30% short and can read
     // its turning as anything. Only such a curve is probed again, more
     // finely, until the turning between probe points is under half a radian;
     // every other curve is measured exactly as before.
-    let mut steps = PROBE;
+    let mut steps = probe;
+    // Sixteen points can also land on nearly the same place of every other
+    // turn, and then the curve reads as a gentle arc: the crest of a screw
+    // thread, 32.4 turns in one spline, turned 10° between them and was cut to
+    // three chords a turn (CADGenBench part 238). A spline's own spans cannot
+    // be stepped over like that, so one of many spans is looked at span by
+    // span, and that reading is used where it finds the curve winding.
+    //
+    // How much it turns does not say so: an edge an import refits through
+    // hundreds of measured points turns a little one way and back, all along,
+    // and that adds up to several whole turns on an edge that goes nowhere
+    // round (parts 214 and 248). Turns one way and back cancel; a curve that
+    // winds keeps turning the same way.
+    let by_span = span_probe_steps(curve, t_start, t_end);
+    if by_span > probe && total_angle <= MULTI_TURN_ANGLE {
+        let (length, angle) = measure(by_span);
+        if angle > MULTI_TURN_ANGLE && winding_of(curve, t_start, t_end, by_span) > MULTI_TURN_ANGLE
+        {
+            (steps, total_length, total_angle) = (by_span, length, angle);
+        }
+    }
     while total_angle > MULTI_TURN_ANGLE
         && total_angle > 0.5 * steps as f64
         && steps < MAX_PROBE_STEPS
@@ -760,6 +783,65 @@ pub(crate) fn compute_curve_sample_count(
     };
     sample_count_from_length_angle(total_length, total_angle, closes, params)
 }
+
+/// How far a curve turns round in one sense over `steps` equal steps, radians:
+/// the turns between its chords are added as vectors along the axis each turns
+/// about, so that a turn and the turn back cancel, and the sum is taken where it
+/// is longest, so that a coil whose own axis bends round is still seen to wind.
+fn winding_of(curve: &dyn Curve, t_start: f64, t_end: f64, steps: usize) -> f64 {
+    let mut turned = Vector3::ZERO;
+    let mut most = 0.0_f64;
+    let mut before: Option<(Point3, Option<Vector3>)> = None;
+    for i in 0..=steps {
+        let t = t_start + (i as f64) * (t_end - t_start) / (steps as f64);
+        let Ok(at) = curve.point_at(t) else { continue };
+        let Some((from, last)) = before else {
+            before = Some((at, None));
+            continue;
+        };
+        let step = at - from;
+        if step.magnitude() <= 1e-12 {
+            continue;
+        }
+        if let Some(last) = last {
+            let across = last.cross(&step);
+            let sine = across.magnitude();
+            // Straight on turns nothing; straight back turns about no one axis.
+            if sine > 0.0 {
+                turned += across * (sine.atan2(last.dot(&step)) / sine);
+                most = most.max(turned.magnitude());
+            }
+        }
+        before = Some((at, Some(step)));
+    }
+    most
+}
+
+/// The probe steps that give each knot span of a spline between two parameters
+/// [`STEPS_PER_SPAN`] on average, up to [`MAX_PROBE_STEPS`]; 0 for a curve that
+/// is not a spline.
+fn span_probe_steps(curve: &dyn Curve, t_start: f64, t_end: f64) -> usize {
+    let Some(spline) = curve.as_any().downcast_ref::<NurbsCurve>() else {
+        return 0;
+    };
+    let (lo, hi) = (t_start.min(t_end), t_start.max(t_end));
+    // Knots repeat, and an imported file writes one knot several ways: spans
+    // shorter than this part of the range are one knot.
+    let least = 1e-6 * (hi - lo);
+    let mut at = lo;
+    let mut spans = 1_usize;
+    for &k in &spline.knots {
+        if k > at + least && k < hi - least {
+            spans += 1;
+            at = k;
+        }
+    }
+    spans.saturating_mul(STEPS_PER_SPAN).min(MAX_PROBE_STEPS)
+}
+
+/// Probe steps to a knot span: a span of a spline that winds is a part of a
+/// turn, a quarter in an exact arc.
+const STEPS_PER_SPAN: usize = 4;
 
 /// The probe's turning angle beyond which a curve is taken to wind round
 /// more than twice and is probed again more finely (two full turns).
@@ -890,6 +972,8 @@ fn compute_face_boundary_sample_count(
 ) -> usize {
     const PROBE: usize = 16;
     let tol = Tolerance::default();
+    // Of a thread's edge, each of these to a turn.
+    let turns = turns_in(curve, t_start, t_end);
 
     // Cheap pre-probe: the expensive part of this function is
     // `surface.closest_point` (an iterative solve) at 17 stations. But
@@ -901,8 +985,9 @@ fn compute_face_boundary_sample_count(
     // exactly at these 3 stations would be aliased — the same class of
     // aliasing the 17-uniform-probe scan itself accepts at higher
     // frequency, and the watertight/tessellation gates bound the blast
-    // radius.
-    {
+    // radius. A thread's edge comes back to one normal every turn, and is never
+    // straight.
+    if turns == 1 {
         let mut pre_normals: [Option<Vector3>; 3] = [None, None, None];
         for (slot, frac) in [(0usize, 0.0f64), (1, 0.5), (2, 1.0)] {
             let t = t_start + frac * (t_end - t_start);
@@ -922,10 +1007,11 @@ fn compute_face_boundary_sample_count(
         }
     }
 
-    let mut pts: Vec<Option<Point3>> = Vec::with_capacity(PROBE + 1);
-    let mut normals: Vec<Option<Vector3>> = Vec::with_capacity(PROBE + 1);
-    for i in 0..=PROBE {
-        let t = t_start + (i as f64) * (t_end - t_start) / (PROBE as f64);
+    let probe = PROBE * turns;
+    let mut pts: Vec<Option<Point3>> = Vec::with_capacity(probe + 1);
+    let mut normals: Vec<Option<Vector3>> = Vec::with_capacity(probe + 1);
+    for i in 0..=probe {
+        let t = t_start + (i as f64) * (t_end - t_start) / (probe as f64);
         match curve.point_at(t) {
             Ok(p) => {
                 let n = surface
@@ -1002,7 +1088,9 @@ fn compute_face_boundary_sample_count(
     } else {
         0
     };
-    n_angle.max(n_sag).min(params.max_segments)
+    n_angle
+        .max(n_sag)
+        .min(params.max_segments.saturating_mul(turns))
 }
 
 #[cfg(test)]
@@ -1291,7 +1379,7 @@ mod many_turn_curve_tests {
     //! (CADGenBench part 109).
     use super::*;
     use crate::math::nurbs::{interpolate_nurbs_curve, ParameterizationType};
-    use crate::primitives::curve::{Circle, NurbsCurve};
+    use crate::primitives::curve::Circle;
     use std::f64::consts::TAU;
 
     const RADIUS: f64 = 51.0;
@@ -1361,6 +1449,89 @@ mod many_turn_curve_tests {
             n <= 7 * params.max_segments,
             "and no more than the cap for each of its seven turns: {n}"
         );
+    }
+
+    /// A screw thread's crest as a STEP file writes it: quarter turns of a
+    /// rational quadratic, all of them in one curve.
+    fn crest(radius: f64, pitch: f64, quarters: usize) -> NurbsCurve {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let n = 2 * quarters;
+        let points = (0..=n)
+            .map(|k| {
+                let a = TAU * k as f64 / 8.0;
+                let r = if k % 2 == 1 { radius / half } else { radius };
+                Point3::new(r * a.cos(), r * a.sin(), pitch * a / TAU)
+            })
+            .collect();
+        let weights = (0..=n)
+            .map(|k| if k % 2 == 1 { half } else { 1.0 })
+            .collect();
+        let mut knots = vec![0.0; 3];
+        for q in 1..quarters {
+            knots.extend([q as f64; 2]);
+        }
+        knots.extend([quarters as f64; 3]);
+        NurbsCurve::new(2, points, weights, knots).expect("crest")
+    }
+
+    /// CADGenBench part 238: one edge along 32.4 turns of an M31 thread. The
+    /// sixteen even steps of the probe are 2.03 turns each, so they read half
+    /// a turn in all. Every tenth of a turn from three to forty is tried,
+    /// since each falls on the probe differently.
+    #[test]
+    fn a_thread_crest_is_sampled_to_the_chord_tolerance_however_many_turns_it_has() {
+        let params = TessellationParams {
+            chord_tolerance: 0.02,
+            max_edge_length: 1000.0,
+            max_angle_deviation: 1.0,
+            ..TessellationParams::default()
+        };
+        let curve = crest(15.812, 0.75, 160);
+        let mut wrong = Vec::new();
+        for tenths in 30..=400 {
+            let turns = f64::from(tenths) / 10.0;
+            let n = compute_curve_sample_count(&curve, 0.0, 4.0 * turns, &params);
+            let sag = worst_sag(&curve, 0.0, 4.0 * turns, n);
+            if sag > 1.5 * params.chord_tolerance {
+                wrong.push(format!("{turns} turns: {n} samples sag {sag:.3}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} lengths of thread are cut too coarsely: {wrong:?}",
+            wrong.len()
+        );
+    }
+
+    /// CADGenBench parts 214 and 248: an edge the import refitted through its
+    /// measured points wavers to either side all along, by enough to make it a
+    /// few percent longer. It is sampled as the edge it follows, not as a coil.
+    #[test]
+    fn an_edge_that_only_wavers_is_not_sampled_as_a_coil() {
+        let through = |waver: f64| {
+            let points: Vec<Point3> = (0..=256)
+                .map(|i| {
+                    let side = if i % 2 == 0 { waver } else { -waver };
+                    Point3::new(40.0 * f64::from(i) / 256.0, side, 0.0)
+                })
+                .collect();
+            let fit = interpolate_nurbs_curve(&points, 3, ParameterizationType::ChordLength)
+                .expect("interpolated");
+            let knots = fit.knots.values().to_vec();
+            let ends = (knots[0], knots[knots.len() - 1]);
+            let curve =
+                NurbsCurve::new(3, fit.control_points, fit.weights, knots).expect("the edge");
+            let params = TessellationParams::default();
+            compute_curve_sample_count(&curve, ends.0, ends.1, &params)
+        };
+        let straight = through(0.0);
+        for waver in [0.002, 0.008, 0.03] {
+            let n = through(waver);
+            assert!(
+                n <= straight + 1,
+                "{waver}: {n} samples, straight {straight}"
+            );
+        }
     }
 
     /// One turn of the same helix, and a plain circle, are sampled exactly

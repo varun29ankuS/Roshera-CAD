@@ -78,3 +78,4 @@ mod sphere_pole_projection;
 mod ssi_developable_seeding;
 mod ssi_marcher_hardening;
 mod ssi_sagitta_tolerance_contract_55;
+mod thread_boolean;

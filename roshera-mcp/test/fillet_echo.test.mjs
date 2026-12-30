@@ -14,6 +14,9 @@
  *        edge_ids sent, and skipped_edges carries the server's reasons;
  *   (f2) a server answer with no report gives filleted_edges null — no guess;
  *   (f4) the corner shape asked for (`mixed_corner`) reaches the server;
+ *   (f5) the section, reach, set-back and faces asked for reach the server,
+ *        and how far off a fitted face is comes back;
+ *   (f6) a chamfer sends one distance, or one per edge;
  *   (f3) the premise holds in the server source: the endpoint answers
  *        `filleted_edges` and `skipped_edges` from the kernel report.
  *
@@ -31,6 +34,7 @@ const UUID = "5a5a5a5a-0000-4000-8000-0000000000f1";
 
 let seen = [];
 let answerReport = true;
+let deviation;
 
 const stub = http.createServer((req, res) => {
   const url = req.url ?? "";
@@ -68,7 +72,11 @@ const stub = http.createServer((req, res) => {
           { edge: 9, reason: { kind: "radius_exceeds_neighbour", radius: 20, neighbour_edge: 21, neighbour_length: 14.142 } },
         ];
       }
+      if (deviation !== undefined) answer.deviation = deviation;
       return send(200, answer);
+    }
+    if (req.method === "POST" && url === "/api/geometry/chamfer") {
+      return send(200, { success: true, solid_id: 7, object: { id: UUID }, stats: {} });
     }
     send(404, {});
   });
@@ -131,6 +139,44 @@ await check("(f4) the corner shape asked for is sent, and none is sent when none
   };
   assert.equal((await sentFor({ mixed_corner: "raised" })).mixed_corner, "raised");
   assert.equal("mixed_corner" in (await sentFor({})), false);
+});
+
+await check("(f5) the shape asked for is sent, and how far off it is comes back", async () => {
+  const ask = async (args) => {
+    seen = [];
+    const r = await call("fillet_edges", { part_id: 7, ...args });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    return [seen.find((s) => s.url === "/api/geometry/fillet").body, jsonOf(r)];
+  };
+  const shape = { section: "conic", rho: 0.4, reach: 2 };
+  const [conic, plain] = await ask({ edge_ids: [5], ...shape });
+  for (const [k, v] of Object.entries(shape)) assert.equal(conic[k], v, k);
+  assert.equal("radius" in conic, false, "no radius was asked for");
+  assert.equal("deviation" in plain, false, "an exact face has none");
+  deviation = 0.0004;
+  const [corner, off] = await ask({
+    edge_ids: [5, 6, 8], radius: 1, setback: 3, section: "curvature_continuous", center_radius: 2,
+  });
+  deviation = undefined;
+  assert.deepEqual([corner.setback, corner.center_radius], [3, 2]);
+  assert.equal(off.deviation, 0.0004);
+  const [full] = await ask({ faces: [4, 5, 6] });
+  assert.deepEqual(full.faces, [4, 5, 6]);
+  assert.equal(full.all_edges, false);
+  assert.equal("edges" in full, false, "the kernel finds the edges of a round between faces");
+});
+
+await check("(f6) a chamfer sends one distance, or one for each edge", async () => {
+  const ask = async (args) => {
+    seen = [];
+    const r = await call("chamfer_edges", { part_id: 7, edge_ids: [5, 6], ...args });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    return seen.find((s) => s.url === "/api/geometry/chamfer").body;
+  };
+  const one = await ask({ distance: 2 });
+  assert.deepEqual([one.distance, "distances" in one], [2, false]);
+  const own = await ask({ distances: [2, 3] });
+  assert.deepEqual([own.distances, "distance" in own], [[2, 3], false]);
 });
 
 await check("(f3) the server answers the kernel's report", async () => {

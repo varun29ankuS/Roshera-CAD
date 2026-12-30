@@ -405,6 +405,7 @@ const MUTATES_SOLIDS = new Set<string>([
   "shell",
   "fillet_edges",
   "chamfer_edges",
+  "extrude_face",
   "drill_pattern",
   "transform",
   "sketch_extrude",

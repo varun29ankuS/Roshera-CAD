@@ -708,6 +708,7 @@ impl OperationsRegistry {
             seam_continuity: crate::operations::mixed_kind_corner_cap::SeamContinuity::C0,
             graceful_corner_skip: false,
             mixed_corner: crate::operations::mixed_corner::MixedCornerShape::default(),
+            ..FilletOptions::default()
         };
         // Get the solid_id from the first edge's parent face
         let solid_id = if !edge_ids.is_empty() {
@@ -926,6 +927,7 @@ impl OperationsRegistry {
             twist_angle: 0.0,
             cap_ends: true,
             end_scale: 1.0,
+            stitch_only: false,
         };
 
         let result = crate::operations::extrude::extrude_face(model, face_id, options)?;

@@ -1085,6 +1085,7 @@ fn format_surface_type(t: SurfaceType) -> &'static str {
         SurfaceType::NURBS => "nurbs",
         SurfaceType::Offset => "offset",
         SurfaceType::Ruled => "ruled",
+        SurfaceType::Helicoid => "helicoid",
     }
 }
 

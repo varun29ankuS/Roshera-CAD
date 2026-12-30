@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 
 use super::cci::Near;
-use super::edge_curve::EdgeCurve;
+use super::edge_curve::{EdgeCurve, Form};
 use super::error::CsiError;
 use super::pool::VertexPool;
 use super::tol;
@@ -147,6 +147,18 @@ fn read<'a>(b: &BaseCurve<'a>) -> Result<Read<'a>> {
         return Err(CsiError::NotFinite("a curve's tolerance"));
     }
     let e = EdgeCurve::read(b.curve)?;
+    if let Form::Spiral(s) = e.form {
+        // Its turns may outnumber any samples of it.
+        let part = s
+            .over(lo, hi)
+            .map_err(|_| CsiError::Numerical("a curve to split does not evaluate"))?;
+        let bbox = part.bounding_box();
+        return Ok(Read {
+            e,
+            range: (lo, hi),
+            bbox,
+        });
+    }
     const N: usize = 64;
     let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);

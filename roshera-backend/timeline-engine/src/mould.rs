@@ -629,6 +629,15 @@ fn restate_blend(command: &str, inner: &mut Value, key: &str, new: f64) -> Resul
 /// text where it is older than those, not from `radius`: one radius on every
 /// edge is set on every edge; different ones have no single radius to set.
 fn restate_fillet(obj: &mut Map<String, Value>, new: f64) -> Result<(), String> {
+    if obj.get("reach").is_some_and(Value::is_number) {
+        return Err("the fillet was given by its reach along the faces: edit reach".to_string());
+    }
+    if obj.get("bridge").and_then(Value::as_str) == Some("full") {
+        return Err(
+            "a full round has the one radius its three faces leave it: there is none to set"
+                .to_string(),
+        );
+    }
     if let Some(Value::Array(radii)) = obj.get_mut("edge_radii") {
         let one =
             radii.first().is_some_and(Value::is_number) && radii.iter().all(|r| *r == radii[0]);

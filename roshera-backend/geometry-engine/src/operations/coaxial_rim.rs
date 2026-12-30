@@ -14,6 +14,7 @@ use super::edge_classification::signed_tangent_of_two;
 use super::feasibility::validate_radius_against_curvature;
 use super::fillet::{get_face_oriented_normal, runs_round};
 use super::orientation::orient_face_for_outward_at;
+use super::section_round;
 use super::slanted_end::rounded_down;
 use super::spine_solver::effective_plane;
 use super::{OperationError, OperationResult};
@@ -22,7 +23,9 @@ use crate::primitives::curve::{Arc, Circle, Curve, Line, ParameterRange};
 use crate::primitives::edge::{Edge, EdgeId, EdgeOrientation};
 use crate::primitives::face::{Face, FaceId};
 use crate::primitives::r#loop::{Loop, LoopId, LoopType};
-use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
+use crate::primitives::surface::{
+    Cone, Cylinder, Plane, Sphere, Surface, SurfaceOfRevolution, Torus,
+};
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
 use std::f64::consts::{PI, TAU};
@@ -35,6 +38,13 @@ pub(super) enum Size {
     Bevel([f64; 2]),
     /// How far on the first face, and its angle to that face there.
     Slope(f64, f64),
+    /// Another curve from where the ball of `radius` touches the one face to where
+    /// it touches the other. `asked` is the number the caller gave for it.
+    Shaped {
+        radius: f64,
+        section: section_round::Section,
+        asked: f64,
+    },
 }
 
 impl Size {
@@ -43,6 +53,15 @@ impl Size {
             Size::Round(r) => Size::Round(r * by),
             Size::Bevel([a, b]) => Size::Bevel([a * by, b * by]),
             Size::Slope(d, angle) => Size::Slope(d * by, angle),
+            Size::Shaped {
+                radius,
+                section,
+                asked,
+            } => Size::Shaped {
+                radius: radius * by,
+                section,
+                asked: asked * by,
+            },
         }
     }
 
@@ -52,6 +71,7 @@ impl Size {
             Size::Round(r) => r,
             Size::Bevel([a, _]) => a,
             Size::Slope(d, _) => d,
+            Size::Shaped { asked, .. } => asked,
         }
     }
 }
@@ -174,6 +194,8 @@ struct Section {
     feet: [P; 2],
     /// The centre and radius of the ball; nothing for a bevel.
     ball: Option<(P, f64)>,
+    /// The curve it is, where neither the ball's arc nor a line.
+    shape: Option<section_round::Section>,
 }
 
 /// Why a size does not fit.
@@ -220,6 +242,12 @@ impl Rim {
             Size::Round(r) => self.ball(r),
             Size::Bevel(reach) => self.bevel(reach),
             Size::Slope(reach, angle) => self.slope(reach, angle),
+            Size::Shaped {
+                radius, section, ..
+            } => self.ball(radius).map(|s| Section {
+                shape: Some(section),
+                ..s
+            }),
         }?;
         // All of it on this side of the axis.
         let clear = section.feet.iter().all(|f| f[0] > self.tol);
@@ -249,6 +277,7 @@ impl Rim {
         Some(Section {
             feet,
             ball: Some((centre, r)),
+            shape: None,
         })
     }
 
@@ -316,7 +345,11 @@ impl Rim {
         let [a, b] = &self.sides;
         let leaves = dot(across, a.normal_at(feet[0])) * side > 0.0
             && dot(across, b.normal_at(feet[1])) * side < 0.0;
-        leaves.then_some(Section { feet, ball: None })
+        leaves.then_some(Section {
+            feet,
+            ball: None,
+            shape: None,
+        })
     }
 }
 
@@ -832,6 +865,19 @@ pub(super) fn blend(
     tol: Tolerance,
 ) -> OperationResult<FaceId> {
     let rim = read(model, edge, faces, tol)?.ok_or_else(|| not_coaxial(model, edge, faces))?;
+    if let Size::Shaped { section, .. } = size {
+        if rim
+            .sides
+            .iter()
+            .any(|s| matches!(s.track, Track::Arc { .. }))
+        {
+            return Err(OperationError::NotImplemented(format!(
+                "a {} section round a rim is made between planes, cylinders and cones: a face at \
+                 edge {edge} is a sphere or a torus. A circular one can be made there",
+                section.name()
+            )));
+        }
+    }
     let section = rim.fitted(model, size, rim.room(model, &|_, _| 0.0))?;
     let runs_round = runs_round(model, edge, rim.axis, rim.out)?;
 
@@ -984,7 +1030,16 @@ impl Rim {
     ) -> OperationResult<FaceId> {
         let feet = section.feet;
         let across = sub(feet[1], feet[0]);
-        let (surface, v, outward) = match section.ball {
+        // The section itself, from the first foot to the second, where it is
+        // neither an arc nor a line.
+        let shape = section.shape.map(|shape| {
+            let legs = [0, 1].map(|k| self.direction(sub(feet[k], self.sides[k].rim)));
+            shape.curve(self.point(self.sides[0].rim), legs)
+        });
+        let shape = shape.transpose()?;
+        // Its parameters run the other way about from the torus's: along the
+        // section, and round the axis.
+        let (surface, [u, v], outward) = match section.ball {
             Some((centre, r)) => {
                 // The middle of the arc, seen from the ball.
                 let chord = [
@@ -993,19 +1048,34 @@ impl Rim {
                 ];
                 let mid = sub(chord, centre);
                 let out = if self.raised { 1.0 } else { -1.0 };
-                let (surface, v) = self.ball_surface(centre, r, feet)?;
-                (surface, v, [mid[0] * out, mid[1] * out])
+                let outward = [mid[0] * out, mid[1] * out];
+                match &shape {
+                    Some(shape) => {
+                        let turned = SurfaceOfRevolution::new(
+                            self.centre,
+                            self.axis,
+                            Box::new(shape.clone()),
+                            TAU,
+                        );
+                        let turned = Box::new(turned.map_err(numeric)?) as Box<dyn Surface>;
+                        (turned, [0.5, 0.0], outward)
+                    }
+                    None => {
+                        let (surface, v) = self.ball_surface(centre, r, feet)?;
+                        (surface, [0.0, v], outward)
+                    }
+                }
             }
             None => {
                 let n = turned(across);
                 let sum = add(self.sides[0].normal, self.sides[1].normal, 1.0);
                 let n = if dot(n, sum) < 0.0 { [-n[0], -n[1]] } else { n };
                 let (surface, v) = self.bevel_surface(feet)?;
-                (surface, v, n)
+                (surface, [0.0, v], n)
             }
         };
         let outward3 = self.direction(outward);
-        let orientation = orient_face_for_outward_at(surface.as_ref(), outward3, 0.0, v)?;
+        let orientation = orient_face_for_outward_at(surface.as_ref(), outward3, u, v)?;
         let ring = surface.as_any().is::<Plane>();
         let surface = model.surfaces.add(surface);
 
@@ -1032,9 +1102,10 @@ impl Rim {
             return Ok(model.faces.add(face));
         }
         let [from, to] = feet.map(|f| self.point(f));
-        let seam: Box<dyn Curve> = match section.ball {
-            None => Box::new(Line::new(from, to)),
-            Some((centre, r)) => {
+        let seam: Box<dyn Curve> = match (section.ball, shape) {
+            (None, _) => Box::new(Line::new(from, to)),
+            (Some(_), Some(shape)) => Box::new(shape),
+            (Some((centre, r)), None) => {
                 let middle = self.point(centre);
                 let [x, y] = [from - middle, to - middle];
                 let normal = x.cross(&y).normalize().map_err(numeric)?;

@@ -38,6 +38,13 @@
 //!   and a tangent contact ([`GeneralBooleanError::UnsupportedContact`]) are
 //!   refused with a type. It is not yet called by `boolean_operation`.
 //!
+//! A thread's flank, a helicoid, is a surface of the pipeline too ([`screw`],
+//! [`ssi`]): cut in closed form by a plane that holds its axis or is square to
+//! it and by a cylinder, a cone or a helicoid about it, clear of any surface it
+//! is shown to stand apart from, and refused by name beside any other. An
+//! operand with one comes here from `boolean_operation`, whatever that one's
+//! own pipeline.
+//!
 //! The methods are ported from springrep (MIT OR Apache-2.0, Copyright (c)
 //! 2026 Springcraft, Inc.); each ported file names its source, and
 //! `geometry-engine/NOTICE` carries the licence.
@@ -70,6 +77,7 @@ pub(crate) mod planar;
 pub mod pool;
 pub(crate) mod recognise;
 pub(crate) mod revolved;
+pub(crate) mod screw;
 pub(crate) mod sew;
 pub mod sheet;
 pub(crate) mod sheet_draw;
@@ -111,7 +119,8 @@ use crate::primitives::solid::SolidId;
 use crate::primitives::topology_builder::BRepModel;
 
 /// The boolean `op` of solids `a` and `b`, by the general pipeline, for
-/// operands whose faces are planes, cylinders, cones, spheres and tori. Its signature follows
+/// operands whose faces are planes, cylinders, cones, spheres, tori and
+/// helicoids. Its signature follows
 /// `boolean_operation`'s, so that phase P4's switch of the dispatch is one
 /// line: the result is a new solid, the operands are retired, and the
 /// operation is recorded as `boolean_operation` records it. The result
@@ -127,8 +136,9 @@ use crate::primitives::topology_builder::BRepModel;
 /// empty result ([`GeneralBooleanError::EmptyResult`], as
 /// `boolean_operation`'s `OperationError::EmptyResult`), and every case the
 /// pipeline cannot decide.
-// gate: allow-ungated because its consumers are the P3c tests and the
-// brep-conformance suite adapter, until phase P4 switches the dispatch.
+// Called by `boolean_operation` where an operand has a thread; for all other
+// operands its consumers are the tests and the brep-conformance suite adapter,
+// until phase P4 switches the dispatch.
 #[doc(hidden)]
 pub fn boolean(
     model: &mut BRepModel,

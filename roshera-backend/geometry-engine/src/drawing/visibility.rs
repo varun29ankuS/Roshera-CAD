@@ -386,7 +386,11 @@ fn face_bounds(model: &BRepModel, face_id: FaceId, vm: &Matrix4) -> Option<FaceB
             };
             let (t0, t1) = (edge.param_range.start, edge.param_range.end);
             let is_linear = curve.is_linear(crate::math::Tolerance::default());
-            let n = if is_linear { 2 } else { 24 };
+            let n = if is_linear {
+                2
+            } else {
+                24 * crate::primitives::spiral::turns_in(curve, t0, t1)
+            };
             for i in 0..n {
                 let frac = i as f64 / (n - 1).max(1) as f64;
                 let t = t0 + (t1 - t0) * frac;
@@ -425,6 +429,22 @@ fn face_bounds(model: &BRepModel, face_id: FaceId, vm: &Matrix4) -> Option<FaceB
                 if let Ok(p) = surface.point_at(u, v) {
                     include(p);
                 }
+            }
+        }
+    }
+
+    // A thread's flank, whose turns the grid is too coarse for: the box round
+    // the piece of a cylinder it stands in.
+    if let Some(h) = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::helicoid::Helicoid>()
+    {
+        let f = &h.form;
+        let (low, high) =
+            crate::operations::boolean_general::screw::heights(f.slope, f.rise, h.u, h.v);
+        for up in [low, high] {
+            for (a, b) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                include(f.origin + f.z * up + (f.x * a + f.y() * b) * h.v.1);
             }
         }
     }
@@ -1220,6 +1240,23 @@ pub(super) fn face_outlines(
                 .is_ok_and(|(u, v)| on_face(u, v))
         });
     }
+    if let Some(flank) = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::helicoid::Helicoid>()
+    {
+        let mut lines = Vec::new();
+        for fold in flank_folds(flank, w) {
+            let point = |t: f64| {
+                let (u, v) = fold.at(t);
+                Some(flank.form.point(u, v))
+            };
+            lines.extend(trace(&point, &|t| {
+                let (u, v) = fold.at(t.clamp(1e-6, 1.0 - 1e-6));
+                on_face(u - ASIDE, v) && on_face(u + ASIDE, v)
+            }));
+        }
+        return lines;
+    }
     let segments = match surface.as_any().downcast_ref::<Torus>() {
         Some(torus) => torus_folds(torus, surface, w),
         None => ruled_generators(model, face, surface, w),
@@ -1250,6 +1287,134 @@ pub(super) fn face_outlines(
             )
         })
         .collect()
+}
+
+/// One outline of a thread's flank: a curve of the surface, by its distance `v`
+/// from the axis, from where it is nearest to where it is farthest or turns
+/// back.
+#[derive(Debug, Clone, Copy)]
+struct FlankFold {
+    /// The angle about the axis of the direction the viewer looks along.
+    toward: f64,
+    /// `(slope, rise, tilt)`: the flank's own two, and how steeply the viewer
+    /// looks along the axis for each unit across it.
+    of: (f64, f64, f64),
+    /// Which of the two outlines of a turn, and the turn.
+    second: bool,
+    turn: f64,
+    v: (f64, f64),
+    /// The two outlines of the turn meet at `v.1`, and turn back there.
+    folds: bool,
+}
+
+impl FlankFold {
+    /// The point at `t` of the way, `0 ..= 1`. Where the line turns back its
+    /// angle changes as a square root of the distance left, so the way is
+    /// measured by that root.
+    fn at(&self, t: f64) -> (f64, f64) {
+        let (lo, hi) = self.v;
+        let back = 1.0 - t;
+        let v = if self.folds {
+            hi - (hi - lo) * back * back
+        } else {
+            lo + (hi - lo) * t
+        };
+        let (slope, rise, tilt) = self.of;
+        // `rise·sin a − slope·v·cos a = −v·tilt`, `a` the angle from `toward`.
+        let (a, b) = (rise, slope * v);
+        let sine = (-v * tilt / a.hypot(b)).clamp(-1.0, 1.0).asin();
+        let lean = b.atan2(a);
+        let from = if self.second {
+            lean + std::f64::consts::PI - sine
+        } else {
+            lean + sine
+        };
+        (self.toward + from + std::f64::consts::TAU * self.turn, v)
+    }
+}
+
+/// The curves in which a thread's flank turns away from a viewer looking along
+/// `w`, in closed form. The normal is along `slope·v·e + rise·e′ − v·z`, so on
+/// such a curve `v·(slope·e·w − z·w) + rise·e′·w = 0`: at each distance `v` two
+/// angles a turn, up to the distance past which the flank is seen from one side
+/// alone. None looking along the axis.
+fn flank_folds(h: &crate::primitives::helicoid::Helicoid, w: Vector3) -> Vec<FlankFold> {
+    let f = &h.form;
+    let (wx, wy, wz) = (w.dot(&f.x), w.dot(&f.y()), w.dot(&f.z));
+    let across = wx.hypot(wy);
+    if across < 1e-9 {
+        return Vec::new();
+    }
+    let tilt = wz / across;
+    let past = tilt * tilt - f.slope * f.slope;
+    let limit = if past > 0.0 {
+        f.rise.abs() / past.sqrt()
+    } else {
+        f64::INFINITY
+    };
+    if limit <= h.v.0 {
+        return Vec::new();
+    }
+    let mut folds = Vec::new();
+    for second in [false, true] {
+        let mut fold = FlankFold {
+            toward: wy.atan2(wx),
+            of: (f.slope, f.rise, tilt),
+            second,
+            turn: 0.0,
+            v: (h.v.0, h.v.1.min(limit)),
+            folds: limit <= h.v.1,
+        };
+        // The angle runs one way along the curve, by less than half a turn.
+        let (a, b) = (fold.at(0.0).0, fold.at(1.0).0);
+        let (lo, hi) = (a.min(b), a.max(b));
+        let tau = std::f64::consts::TAU;
+        let mut turn = ((h.u.0 - hi) / tau).ceil();
+        while lo + tau * turn <= h.u.1 {
+            fold.turn = turn;
+            folds.push(fold);
+            turn += 1.0;
+        }
+    }
+    folds
+}
+
+/// Points to a thread's outline: it bends little between crest and root.
+const FLANK_POINTS: usize = 12;
+
+/// The stretches of `0 ..= 1` over which `on` holds, read at `n` points, their
+/// ends halved to.
+fn stretches(on: &dyn Fn(f64) -> bool, n: usize) -> Vec<(f64, f64)> {
+    let end = |mut yes: f64, mut no: f64| {
+        for _ in 0..24 {
+            let mid = 0.5 * (yes + no);
+            if on(mid) {
+                yes = mid;
+            } else {
+                no = mid;
+            }
+        }
+        yes
+    };
+    let n = n.max(2);
+    let t = |i: usize| i as f64 / (n - 1) as f64;
+    let mut out = Vec::new();
+    let mut open: Option<f64> = None;
+    for i in 0..n {
+        match (on(t(i)), open) {
+            (true, None) => open = Some(if i > 0 { end(t(i), t(i - 1)) } else { 0.0 }),
+            (false, Some(from)) => {
+                out.push((from, end(t(i - 1), t(i))));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = open {
+        out.push((from, 1.0));
+    }
+    out.retain(|(a, b)| b > a);
+    out
 }
 
 /// Emit an outline curve `t -> (u, v)`, `t ∈ [0, 1]`, of `surface` (sampled
@@ -1503,7 +1668,11 @@ fn face_axis_span(
             };
             let (t0, t1) = (edge.param_range.start, edge.param_range.end);
             let is_linear = curve.is_linear(crate::math::Tolerance::default());
-            let n = if is_linear { 2 } else { 24 };
+            let n = if is_linear {
+                2
+            } else {
+                24 * crate::primitives::spiral::turns_in(curve, t0, t1)
+            };
             for i in 0..n {
                 let frac = i as f64 / (n - 1).max(1) as f64;
                 let t = t0 + (t1 - t0) * frac;
@@ -1886,13 +2055,13 @@ fn sample_edge_for_view(
     samples_per_curve: usize,
     is_linear: bool,
 ) -> Option<(Vec<Point3>, Vec<[f64; 2]>, Vec<Point3>)> {
+    let t0 = edge.param_range.start;
+    let t1 = edge.param_range.end;
     let n = if is_linear {
         2
     } else {
-        samples_per_curve.max(2)
+        samples_per_curve.max(2) * crate::primitives::spiral::turns_in(curve, t0, t1)
     };
-    let t0 = edge.param_range.start;
-    let t1 = edge.param_range.end;
     let mut p3: Vec<Point3> = Vec::with_capacity(n);
     let mut p2: Vec<[f64; 2]> = Vec::with_capacity(n);
     for i in 0..n {
@@ -2044,6 +2213,32 @@ fn synthesize_face_silhouette(
             ctx,
             out,
         );
+        return;
+    }
+
+    if let Some(flank) = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::helicoid::Helicoid>()
+    {
+        for fold in flank_folds(flank, w) {
+            let on = |t: f64| {
+                let (u, v) = fold.at(t.clamp(1e-6, 1.0 - 1e-6));
+                crate::tessellation::surface::point_inside_face_uv(u, v, face, model)
+            };
+            for (a, b) in stretches(&on, FLANK_POINTS) {
+                emit_param_silhouette(
+                    model,
+                    *face_id,
+                    face,
+                    surface,
+                    vm,
+                    |t| fold.at(a + (b - a) * t),
+                    FLANK_POINTS,
+                    ctx,
+                    out,
+                );
+            }
+        }
         return;
     }
 
@@ -2929,6 +3124,65 @@ mod tests {
     }
 
     // ===== 2026-08-17 silhouette brief: synthesized curved-surface silhouettes =====
+
+    /// A flank's outlines are all of the places its normal is square to the
+    /// view, from any side: on each the normal is, and between two of them it
+    /// is not.
+    #[test]
+    fn a_flanks_outlines_are_where_it_turns_away() {
+        use crate::primitives::helicoid::{Helicoid, HelicoidForm};
+        for (slope, rise) in [(0.5625, 0.2), (-0.5625, 0.2), (0.0, -0.3), (1.2, -0.05)] {
+            let form =
+                HelicoidForm::new(Point3::ORIGIN, (Vector3::X, Vector3::Z), slope, rise).unwrap();
+            let h = Helicoid::new(form, (-1.0, 14.0), (3.2, 4.0)).unwrap();
+            for w in [
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(1.0, -2.0, 0.3),
+                Vector3::new(-1.0, 1.0, 1.0),
+                Vector3::new(0.2, 0.1, 0.13),
+                Vector3::new(0.3, 0.0, -1.0),
+                // Turns back between the root and the crest.
+                Vector3::new(1.0, 0.0, (slope * slope + rise * rise / 12.96_f64).sqrt()),
+            ] {
+                let w = w.normalize().unwrap();
+                let folds = flank_folds(&h, w);
+                for fold in &folds {
+                    for i in 0..=10 {
+                        let (u, v) = fold.at(f64::from(i) / 10.0);
+                        let square = form.normal(u, v).dot(&w).abs();
+                        assert!(square < 1e-7, "{slope} {rise} {w:?}: {square} at {u}, {v}");
+                    }
+                }
+                // At a distance, one outline through each change of side.
+                let v = 3.25;
+                let mut changes = 0;
+                let mut was = form.normal(h.u.0, v).dot(&w);
+                for i in 1..=30_000 {
+                    let u = h.u.0 + 15.0 * f64::from(i) / 30_000.0;
+                    let is = form.normal(u, v).dot(&w);
+                    changes += usize::from(is * was < 0.0);
+                    was = is;
+                }
+                let through = folds
+                    .iter()
+                    .filter(|f| {
+                        let (mut a, mut b) = (0.0, 1.0);
+                        for _ in 0..60 {
+                            let mid = 0.5 * (a + b);
+                            if f.at(mid).1 < v {
+                                a = mid;
+                            } else {
+                                b = mid;
+                            }
+                        }
+                        let (u, at) = f.at(b);
+                        (at - v).abs() < 1e-9 && u > h.u.0 && u < h.u.1
+                    })
+                    .count();
+                assert_eq!(through, changes, "{slope} {rise} {w:?}");
+            }
+        }
+    }
 
     /// A lone sphere's silhouette is its own great circle — a locus lying
     /// entirely ON the surface, so nothing on the SAME solid can occlude it.

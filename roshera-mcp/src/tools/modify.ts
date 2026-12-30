@@ -160,7 +160,8 @@ export function registerModifyTools(server: ToolHost) {
 
   server.tool(
     "fillet_edges",
-    "ROUND (fillet) edges with a constant radius. Identity-preserving. With " +
+    "ROUND (fillet) edges with a constant radius, or with faces a ball over the " +
+      "face between two others (full round). Identity-preserving. With " +
       "edge_ids, every listed edge is rounded or the call is refused naming each " +
       "edge it cannot build and why. OMIT edge_ids to blend ALL edges: edges it " +
       "cannot build are skipped, not refused, and come back in skipped_edges with " +
@@ -168,13 +169,46 @@ export function registerModifyTools(server: ToolHost) {
       "returned verdict before trusting it.",
     {
       part_id: z.number().int().describe(PART_ID_DOC),
-      radius: z.number().positive().describe("fillet radius (mm)"),
+      radius: z
+        .number()
+        .positive()
+        .optional()
+        .describe("fillet radius (mm); omit with reach or for a full round"),
       edge_ids: z
         .array(z.number().int().nonnegative())
         .optional()
         .describe(
           "edges to round (from select_edge or a render 'ids' legend); omit for ALL edges",
         ),
+      faces: z
+        .array(z.number().int().nonnegative())
+        .min(2)
+        .max(3)
+        .optional()
+        .describe(
+          "instead of edge_ids: the 2 faces to round between; or 3, the one between in the " +
+            "middle, and no radius for a full round",
+        ),
+      section: z
+        .enum(["circular", "conic", "curvature_continuous"])
+        .optional()
+        .describe("cross-section (default circular); conic needs rho"),
+      rho: z.number().optional().describe("conic fullness, 0 to 1 (0.5 = parabola)"),
+      center_radius: z
+        .number()
+        .positive()
+        .optional()
+        .describe("curvature_continuous: radius at the middle of the section (mm)"),
+      reach: z
+        .number()
+        .positive()
+        .optional()
+        .describe("size by the distance to where the round meets each face, instead of radius (mm)"),
+      setback: z
+        .number()
+        .positive()
+        .optional()
+        .describe("where three edges meet: start the corner patch this far along each edge (mm)"),
       mixed_corner: z
         .enum(["hollow", "raised"])
         .optional()
@@ -183,12 +217,13 @@ export function registerModifyTools(server: ToolHost) {
         ),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ part_id, radius, edge_ids, mixed_corner, acknowledge_unsound }) => {
+    async ({ part_id, radius, edge_ids, faces, section, rho, center_radius, reach, setback, mixed_corner, acknowledge_unsound }) => {
       try {
         const object = await uuidForPart(part_id);
-        const allEdges = !(edge_ids && edge_ids.length > 0);
-        const edges =
-          edge_ids && edge_ids.length > 0 ? edge_ids : await allEdgeIds(part_id);
+        const listed = edge_ids && edge_ids.length > 0 ? edge_ids : undefined;
+        const allEdges = !listed && !faces;
+        // With faces the kernel finds the edges itself; both given is refused there.
+        const edges = listed ?? (faces ? undefined : await allEdgeIds(part_id));
         // `all_edges` opts the kernel into "round what it can": edges incident to
         // a corner whose patch synthesis is unimplemented are SKIPPED (not a
         // whole-op refusal). Explicit `edge_ids` keep the honest-refuse contract.
@@ -196,6 +231,12 @@ export function registerModifyTools(server: ToolHost) {
           object,
           edges,
           radius,
+          faces,
+          section,
+          rho,
+          center_radius,
+          reach,
+          setback,
           all_edges: allEdges,
           ...(mixed_corner ? { mixed_corner } : {}),
           ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
@@ -211,6 +252,8 @@ export function registerModifyTools(server: ToolHost) {
             // kernel naming each edge; the ALL-edges mode returns the edges it
             // could not round, each with its reason, in skipped_edges.
             ...filletEcho(r),
+            // A face that had to be fitted: how far off its shape at most (mm).
+            ...(typeof r?.deviation === "number" ? { deviation: r.deviation } : {}),
             all_edges: allEdges,
             triangles: r?.stats?.triangle_count ?? null,
             placement: id !== null ? await placement(id) : null,
@@ -225,12 +268,20 @@ export function registerModifyTools(server: ToolHost) {
 
   server.tool(
     "chamfer_edges",
-    "BEVEL (chamfer) edges with an equal-distance flat set back on each adjacent " +
+    "BEVEL (chamfer) edges with a flat set back the same distance on each adjacent " +
       "face. Identity-preserving. OMIT edge_ids to chamfer ALL edges. Chamfers " +
       "can self-intersect at tight corners — check the returned verdict.",
     {
       part_id: z.number().int().describe(PART_ID_DOC),
-      distance: z.number().positive().describe("setback distance on each face (mm)"),
+      distance: z
+        .number()
+        .positive()
+        .optional()
+        .describe("setback distance on each face (mm), for every edge"),
+      distances: z
+        .array(z.number().positive())
+        .optional()
+        .describe("instead of distance: one per edge_ids entry, in the same order (mm)"),
       edge_ids: z
         .array(z.number().int().nonnegative())
         .optional()
@@ -239,7 +290,7 @@ export function registerModifyTools(server: ToolHost) {
         ),
       acknowledge_unsound: ACK_UNSOUND,
     },
-    async ({ part_id, distance, edge_ids, acknowledge_unsound }) => {
+    async ({ part_id, distance, distances, edge_ids, acknowledge_unsound }) => {
       try {
         const object = await uuidForPart(part_id);
         const edges =
@@ -248,6 +299,7 @@ export function registerModifyTools(server: ToolHost) {
           object,
           edges,
           distance,
+          distances,
           ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
         });
         const id = r.solid_id ?? part_id;
@@ -258,6 +310,57 @@ export function registerModifyTools(server: ToolHost) {
             ...stepOf(r),
             chamfered_edges: edges,
             all_edges: !(edge_ids && edge_ids.length > 0),
+            triangles: r?.stats?.triangle_count ?? null,
+            placement: id !== null ? await placement(id) : null,
+          },
+          id,
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.tool(
+    "extrude_face",
+    "Move one flat face of a part straight along its normal and take the walls " +
+      "round it along: a positive distance adds material, a negative one removes " +
+      "it. Thickens or thins a plate, lengthens a boss, deepens a pocket floor " +
+      "(negative there) without a sketch or a cutting body. The new walls are " +
+      "straight, also beside walls that lean. Refused when nothing would be " +
+      "left of the part. Identity-preserving. Check the returned verdict.",
+    {
+      part_id: z.number().int().optional().describe("integer part_id (list_parts); or object_uuid"),
+      object_uuid: z.string().uuid().optional().describe("the part's object_uuid; or part_id"),
+      face_id: z
+        .number()
+        .int()
+        .nonnegative()
+        .describe("the flat face to move (from select_face or a render 'ids' legend)"),
+      distance: z
+        .number()
+        .refine((d) => d !== 0, "distance must not be 0")
+        .describe("how far (mm): positive out of the part, negative into it"),
+      acknowledge_unsound: ACK_UNSOUND,
+    },
+    async ({ part_id, object_uuid, face_id, distance, acknowledge_unsound }) => {
+      try {
+        const ref = await resolvePartRef("extrude_face", "object_uuid", part_id, object_uuid);
+        if (!ref.ok) return typedErrorResult(ref.payload);
+        const r = await api("POST", "/api/geometry/face/extrude", {
+          object_uuid: ref.object_uuid,
+          face_id,
+          distance,
+          ...(acknowledge_unsound ? { acknowledge_unsound: true } : {}),
+        });
+        const id = r.solid_id ?? part_id ?? null;
+        return await okp(
+          {
+            object_uuid: r.object?.id ?? ref.object_uuid, // identity-preserving: same uuid
+            part_id: id,
+            ...stepOf(r),
+            moved_face: face_id,
+            distance,
             triangles: r?.stats?.triangle_count ?? null,
             placement: id !== null ? await placement(id) : null,
           },

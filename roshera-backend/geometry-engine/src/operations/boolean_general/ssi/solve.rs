@@ -681,10 +681,12 @@ pub(crate) fn intersect(
     lo: Point3,
     hi: Point3,
 ) -> Result<Found> {
-    if [a, b]
-        .iter()
-        .any(|s| matches!(s, AnalyticSurface::Revolved { .. }))
-    {
+    if [a, b].iter().any(|s| {
+        matches!(
+            s,
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. }
+        )
+    }) {
         return Err(GeneralSsiError::NoClosedForm {
             a: a.kind(),
             b: b.kind(),

@@ -177,8 +177,9 @@ const table = buildTable();
   // 171 -> 172 (2026-12-28): drawing_notes -- the sheet's written notes.
   // 172 -> 173 (2026-12-28): drawing_edits -- several sheet edits as one.
   // 173 -> 174 (2026-12-28): drawing_scheme -- what a sheet is measured from.
-  if (table.size === 174) pass("table holds 174 tools (169 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 174`);
+  // 174 -> 176 (2026-12-30): extrude_face, psketch_edit.
+  if (table.size === 176) pass("table holds 176 tools (171 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 176`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count
@@ -227,8 +228,10 @@ const table = buildTable();
   // 162 -> 167 (2026-12-08): the five part-graph tools.
   // 167 -> 168 (2026-12-27): gdt_thread.
   // 168 -> 169 (2026-12-28): drawing_scheme.
-  if (full.length === 169) pass("full surface exposes exactly 169 tools (meta excluded)");
-  else fail(`full surface exposes ${full.length}, expected 169`);
+  // 169 -> 171 (2026-12-28, counted 12-30): drawing_notes, drawing_edits.
+  // 171 -> 173 (2026-12-30): extrude_face, psketch_edit.
+  if (full.length === 173) pass("full surface exposes exactly 173 tools (meta excluded)");
+  else fail(`full surface exposes ${full.length}, expected 173`);
   if (!full.some((n) => META_SURFACE.includes(n)))
     pass("full surface omits the meta-tools (they are the minimal-surface mechanism)");
   else fail("full surface unexpectedly includes meta-tools");

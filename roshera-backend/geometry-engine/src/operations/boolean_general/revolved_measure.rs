@@ -136,7 +136,7 @@ impl On {
 
 /// Gauss–Legendre nodes along half-edge `h`, the way it runs, on `f`'s
 /// surface: points, rates and weights.
-fn nodes(
+pub(super) fn nodes(
     f: &KeptFace,
     sel: &Selected,
     h: &Half,
@@ -161,6 +161,7 @@ fn nodes(
         Some((at, t0, t1)) => {
             let cuts = match &sel.shapes[h.piece].curve {
                 PieceCurve::Kept { curve, .. } => smooth_spans(curve.as_ref(), t0, t1),
+                PieceCurve::Spiral { spiral, .. } => smooth_spans(spiral, t0, t1),
                 PieceCurve::Conic { curve, .. } => {
                     let mut cuts = vec![t0];
                     cuts.extend(curve.knots.iter().copied().filter(|&k| k > t0 && k < t1));

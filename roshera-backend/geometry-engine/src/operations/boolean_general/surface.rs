@@ -14,6 +14,7 @@ use super::error::GeneralSsiError;
 use super::meridian::Meridian;
 use super::revolved;
 use crate::math::{Point3, Vector3};
+use crate::primitives::helicoid::{Helicoid, HelicoidForm};
 use crate::primitives::surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 
 /// A right-handed orthonormal frame.
@@ -115,7 +116,35 @@ pub enum AnalyticSurface {
         /// What is turned.
         meridian: Meridian,
     },
+    /// The flank of a thread: `o + v·e(u) + (slope·v + rise·u)·z`, a line
+    /// turned about the axis through `frame.origin` along `frame.z` and raised
+    /// along it, `u` the angle from `frame.x` over any number of turns.
+    Helicoid {
+        /// Axis, and where `u` is measured from.
+        frame: Frame,
+        /// Height gained for each unit away from the axis.
+        slope: f64,
+        /// Height gained for each radian about it, not zero.
+        rise: f64,
+    },
 }
+
+/// The helicoid as the kernel's own surface has it.
+#[inline]
+pub(crate) fn helicoid_form(frame: &Frame, slope: f64, rise: f64) -> HelicoidForm {
+    HelicoidForm {
+        origin: frame.origin,
+        x: frame.x,
+        z: frame.z,
+        slope,
+        rise,
+    }
+}
+
+/// Everywhere: a helicoid's nearest point is sought over all its turns, on
+/// its own side of the axis.
+pub(crate) const ALL_TURNS: ((f64, f64), (f64, f64)) =
+    ((f64::NEG_INFINITY, f64::INFINITY), (0.0, f64::INFINITY));
 
 fn positive(x: f64, what: &'static str) -> Result<f64, GeneralSsiError> {
     if x.is_finite() && x > 0.0 {
@@ -265,6 +294,15 @@ impl AnalyticSurface {
                 minor: positive(t.minor_radius, "torus minor radius")?,
             });
         }
+        if let Some(h) = any.downcast_ref::<Helicoid>() {
+            let frame = Frame::new(h.form.origin, h.form.z, h.form.x)
+                .ok_or(GeneralSsiError::DegenerateSurface("helicoid axis"))?;
+            return Ok(AnalyticSurface::Helicoid {
+                frame,
+                slope: h.form.slope,
+                rise: h.form.rise,
+            });
+        }
         Err(GeneralSsiError::UnsupportedSurface(s.type_name()))
     }
 
@@ -276,7 +314,8 @@ impl AnalyticSurface {
             | AnalyticSurface::Cone { frame, .. }
             | AnalyticSurface::Sphere { frame, .. }
             | AnalyticSurface::Torus { frame, .. }
-            | AnalyticSurface::Revolved { frame, .. } => frame,
+            | AnalyticSurface::Revolved { frame, .. }
+            | AnalyticSurface::Helicoid { frame, .. } => frame,
         }
     }
 
@@ -289,6 +328,7 @@ impl AnalyticSurface {
             AnalyticSurface::Sphere { .. } => "sphere",
             AnalyticSurface::Torus { .. } => "torus",
             AnalyticSurface::Revolved { meridian, .. } => revolved::kind(meridian),
+            AnalyticSurface::Helicoid { .. } => "helicoid",
         }
     }
 
@@ -328,6 +368,7 @@ impl AnalyticSurface {
             AnalyticSurface::Revolved { frame, meridian } => {
                 revolved::signed_distance(&frame, &meridian, p).abs()
             }
+            AnalyticSurface::Helicoid { .. } => self.foot(p).distance(&p),
         }
     }
 
@@ -369,6 +410,11 @@ impl AnalyticSurface {
                 spine + unit(p - spine).unwrap_or(frame.z) * minor
             }
             AnalyticSurface::Revolved { frame, meridian } => revolved::foot(&frame, &meridian, p),
+            AnalyticSurface::Helicoid { frame, slope, rise } => {
+                let form = helicoid_form(&frame, slope, rise);
+                let (u, v) = form.nearest(p, ALL_TURNS.0, ALL_TURNS.1);
+                form.point(u, v)
+            }
         }
     }
 
@@ -400,6 +446,11 @@ impl AnalyticSurface {
             }
             AnalyticSurface::Revolved { frame, meridian } => {
                 revolved::normal_near(&frame, &meridian, p)
+            }
+            AnalyticSurface::Helicoid { frame, slope, rise } => {
+                let form = helicoid_form(&frame, slope, rise);
+                let (u, v) = form.nearest(p, ALL_TURNS.0, ALL_TURNS.1);
+                Some(form.normal(u, v))
             }
         }
     }

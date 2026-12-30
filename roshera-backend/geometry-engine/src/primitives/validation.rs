@@ -2562,6 +2562,7 @@ pub fn check_face_orientations(model: &BRepModel, shell_id: ShellId) -> Vec<Vali
             // The surface normal round the loop, for the geometric arm's
             // faithful-projection gate (`outward_walk_is_forward`).
             let loop_normals = loop_surface_normals(model, face, loop_polygon.as_deref());
+            let round_flank = flank_loop_turns_left(model, face, loop_polygon.as_deref());
 
             // --- Chain integrity: the loop's directed half-edges (each edge taken
             // in its stored sense, tail -> head) must form ONE closed walk — every
@@ -2736,15 +2737,22 @@ pub fn check_face_orientations(model: &BRepModel, shell_id: ShellId) -> Vec<Vali
                         continue;
                     }
                 }
-                if let Some(walk_fwd) = outward_walk_is_forward(
-                    model,
-                    face,
-                    edge_id,
-                    centroid.as_ref(),
-                    loop_polygon.as_deref(),
-                    &loop_normals,
-                    is_inner,
-                ) {
+                let walk = match round_flank {
+                    Some(left) => {
+                        let sense = loop_data.orientations.get(i).copied().unwrap_or(true);
+                        Some((sense == left) != is_inner)
+                    }
+                    None => outward_walk_is_forward(
+                        model,
+                        face,
+                        edge_id,
+                        centroid.as_ref(),
+                        loop_polygon.as_deref(),
+                        &loop_normals,
+                        is_inner,
+                    ),
+                };
+                if let Some(walk_fwd) = walk {
                     edge_walks
                         .entry(edge_id)
                         .or_default()
@@ -2827,6 +2835,29 @@ fn loop_surface_normals(
             (n.magnitude() > 0.5).then_some(n)
         })
         .collect()
+}
+
+/// Whether a loop on a thread's flank turns left as it is stored, seen from
+/// outside the part. A flank winds over itself and no projection pictures it;
+/// its own two parameters do, turn after turn, and `∂u × ∂v` is along its
+/// normal. `None` on any other surface, and for a loop of no area.
+fn flank_loop_turns_left(
+    model: &BRepModel,
+    face: &crate::primitives::face::Face,
+    polygon: Option<&[Vector3]>,
+) -> Option<bool> {
+    let flank = model
+        .surfaces
+        .get(face.surface_id)?
+        .as_any()
+        .downcast_ref::<crate::primitives::helicoid::Helicoid>()?;
+    let at: Vec<(f64, f64)> = polygon?.iter().map(|&p| flank.form.invert(p)).collect();
+    let twice: f64 = at
+        .iter()
+        .zip(at.iter().cycle().skip(1))
+        .map(|(a, b)| (a.0 - b.0) * (a.1 + b.1))
+        .sum();
+    (twice.abs() > 1e-12).then_some((twice > 0.0) == (face.orientation.sign() > 0.0))
 }
 
 /// Does `face` traverse `edge` in its `start_vertex -> end_vertex` direction

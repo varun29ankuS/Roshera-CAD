@@ -244,6 +244,12 @@ fn against_kernel(
     s: &AnalyticSurface,
     ks: &dyn crate::primitives::surface::Surface,
 ) -> Result<bool> {
+    // A thread's flank gives the kernel's own formula for its normal. Read at
+    // one point of the whole and at the nearest of the window, the two differ:
+    // a flank is steep by its axis and flat far from it.
+    if matches!(s, AnalyticSurface::Helicoid { .. }) {
+        return Ok(false);
+    }
     // A recognised surface is a window of its whole: read inside it.
     if AnalyticSurface::from_surface(ks).is_err() {
         return opposed(s, ks).ok_or(DomainError::Kernel("normal along the surface's own"));
@@ -490,7 +496,11 @@ fn lift_loop<'m>(
         };
         let p0 = c.eval(tr.t0);
         let hint = prev.unwrap_or_else(|| s.project(p0));
-        let mut uv0 = project_on(s, c, tr.t0, tr.t1, hint);
+        let line = c.line_image(s, (tr.t0, tr.t1), hint);
+        let mut uv0 = match line {
+            Some((origin, dir)) => origin + dir * tr.t0,
+            None => project_on(s, c, tr.t0, tr.t1, hint),
+        };
         if let Some(h) = prev {
             if !wide(k) && along_pole(s, h, uv0) {
                 trims.push(pole_trim(s, h, uv0));
@@ -510,10 +520,17 @@ fn lift_loop<'m>(
         // The end image followed exactly round the axis where the lift
         // applies, otherwise in halving steps (a curve through or along the
         // axis: a seam, a meridian through a pole).
-        tr.uv1 = match tr.lifted_image(s, (tr.t0, uv0), tr.t1) {
-            Some(uv) => uv,
-            None => follow(s, c, (tr.t0, tr.t1), uv0, &|_| 0.0),
+        tr.uv1 = if let Some((origin, dir)) = line {
+            origin + dir * tr.t1
+        } else {
+            match tr.lifted_image(s, (tr.t0, uv0), tr.t1) {
+                Some(uv) => uv,
+                None => follow(s, c, (tr.t0, tr.t1), uv0, &|_| 0.0),
+            }
         };
+        if let Some((origin, dir)) = line {
+            tr.map = UvMap::Affine { origin, dir };
+        }
         prev = Some(tr.uv1);
         trims.push(tr);
     }

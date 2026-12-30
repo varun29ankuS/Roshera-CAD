@@ -105,6 +105,12 @@ pub(crate) fn edge_curve(
             part.range = ParameterRange::new(t0, t1);
             Ok((Box::new(part), t0, t1))
         }
+        PieceCurve::Spiral { ref spiral, t0, t1 } => {
+            let part = spiral
+                .over(t0, t1)
+                .map_err(|_| bad("a thread's edge is degenerate"))?;
+            Ok((Box::new(part), t0, t1))
+        }
         PieceCurve::Kept { ref curve, t0, t1 } => Ok((curve.clone_box(), t0, t1)),
         PieceCurve::Solved { ref branch, t0, t1 } => {
             let part = branch
@@ -408,20 +414,7 @@ pub(crate) fn finish(
     if !recorded {
         return Ok(());
     }
-    use crate::operations::delete::EntityType as PrunedKind;
-    use crate::operations::recorder::{
-        entity_ref, ENTITY_EDGE, ENTITY_FACE, ENTITY_LOOP, ENTITY_VERTEX,
-    };
-    let pruned_refs: Vec<String> = pruned
-        .into_iter()
-        .filter_map(|(kind, id)| match kind {
-            PrunedKind::Face => Some(entity_ref(ENTITY_FACE, id as u64)),
-            PrunedKind::Loop => Some(entity_ref(ENTITY_LOOP, id as u64)),
-            PrunedKind::Edge => Some(entity_ref(ENTITY_EDGE, id as u64)),
-            PrunedKind::Vertex => Some(entity_ref(ENTITY_VERTEX, id as u64)),
-            PrunedKind::Shell | PrunedKind::Solid => None,
-        })
-        .collect();
+    let pruned_refs = crate::operations::delete::entity_refs(pruned);
     let mut parameters = serde_json::json!({
         "solid_a": a,
         "solid_b": b,

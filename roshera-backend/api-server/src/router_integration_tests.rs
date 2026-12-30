@@ -891,6 +891,146 @@ async fn fillet_echoes_built_edges_and_refuses_an_unbuildable_explicit_list() {
 }
 
 // =====================================================================
+// Tests — the other shapes a fillet and a chamfer can have
+// =====================================================================
+
+/// The part's exact volume in the live model.
+async fn volume_of(state: &AppState, uuid: Uuid) -> f64 {
+    let solid = state.get_local_id(&uuid).expect("solid");
+    let mut model = state.model.write().await;
+    model.calculate_solid_volume(solid).expect("volume")
+}
+
+/// The faces on either side of an edge.
+async fn faces_at(state: &AppState, edge: EdgeId) -> Vec<u32> {
+    let model = state.model.read().await;
+    model
+        .faces
+        .iter()
+        .filter(|(_, f)| {
+            let ring = model.loops.get(f.outer_loop);
+            ring.is_some_and(|l| l.edges.contains(&edge))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// A conic section sized by its reach is what the endpoint builds, and what it
+/// says it built. Mutation: drop `section` from `FilletShape::on` and the
+/// volume is the ball's.
+#[tokio::test]
+async fn a_fillet_takes_a_section_and_a_reach() {
+    let state = make_test_state().await;
+    let (uuid, edges) = seed_foot_prism(&state).await;
+    let before = volume_of(&state, uuid).await;
+    let asked = json!({
+        "object": uuid.to_string(), "edges": [edges[0]],
+        "section": "conic", "rho": 0.5, "reach": 3.0,
+    });
+    let (status, body) = dispatch(&state, fillet_post(asked)).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["section"], "conic", "body = {body}");
+    assert_eq!(body["reach"], 3.0, "body = {body}");
+    // Under a parabola with legs of 3 lie 3 * 3 / 6 of the corner, over 50.
+    let lost = before - volume_of(&state, uuid).await;
+    assert!((lost - 75.0).abs() < 1e-5, "took {lost}, not 75");
+}
+
+/// Three faces and no radius are a full round of the middle one; two of them
+/// with a radius that cannot touch both are refused.
+#[tokio::test]
+async fn a_fillet_goes_over_the_face_between_two() {
+    let state = make_test_state().await;
+    let (uuid, edges) = seed_foot_prism(&state).await;
+    let (low, high) = (
+        faces_at(&state, edges[1]).await,
+        faces_at(&state, edges[2]).await,
+    );
+    let middle = *low.iter().find(|f| high.contains(f)).expect("the end face");
+    let side = |of: &[u32]| *of.iter().find(|&&f| f != middle).expect("side");
+    let (a, b) = (side(&low), side(&high));
+
+    let two = json!({"object": uuid.to_string(), "faces": [a, b], "radius": 5.0});
+    let (status, body) = dispatch(&state, fillet_post(two)).await;
+    assert!(status.is_client_error(), "body = {body}");
+
+    let before = volume_of(&state, uuid).await;
+    let full = json!({"object": uuid.to_string(), "faces": [a, middle, b]});
+    let (status, body) = dispatch(&state, fillet_post(full)).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    let lost = before - volume_of(&state, uuid).await;
+    let want = 7.5 * 7.5 * (2.0 - std::f64::consts::FRAC_PI_2) * 50.0;
+    assert!((lost - want).abs() < 1e-5, "took {lost}, not {want}");
+}
+
+/// The three edges at the corner (0, 0, 0) of the foot prism.
+async fn corner_edges(state: &AppState) -> Vec<EdgeId> {
+    let model = state.model.read().await;
+    let at_origin = |v| {
+        model
+            .vertices
+            .get(v)
+            .is_some_and(|v| v.position.iter().all(|c| c.abs() < 1e-9))
+    };
+    model
+        .edges
+        .iter()
+        .filter(|(_, e)| at_origin(e.start_vertex) != at_origin(e.end_vertex))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// A set-back corner is a different corner from the ball's, and says so.
+#[tokio::test]
+async fn a_fillet_sets_its_corner_back() {
+    let mut lost = Vec::new();
+    for setback in [None, Some(3.0)] {
+        let state = make_test_state().await;
+        let (uuid, _) = seed_foot_prism(&state).await;
+        let edges = corner_edges(&state).await;
+        assert_eq!(edges.len(), 3);
+        let before = volume_of(&state, uuid).await;
+        let asked = json!({
+            "object": uuid.to_string(), "edges": edges, "radius": 1.0, "setback": setback,
+        });
+        let (status, body) = dispatch(&state, fillet_post(asked)).await;
+        assert_eq!(status, StatusCode::OK, "body = {body}");
+        assert_eq!(body["setback"], json!(setback), "body = {body}");
+        lost.push(before - volume_of(&state, uuid).await);
+    }
+    assert!((lost[0] - lost[1]).abs() > 1e-3, "one corner: {lost:?}");
+}
+
+/// Each edge takes its own chamfer distance, in the order given.
+#[tokio::test]
+async fn a_chamfer_takes_a_distance_for_each_edge() {
+    let state = make_test_state().await;
+    let (uuid, edges) = seed_foot_prism(&state).await;
+    let ask = |more: Value| {
+        let mut asked = json!({"object": uuid.to_string(), "edges": [edges[0], edges[5]]});
+        if let (Some(to), Some(from)) = (asked.as_object_mut(), more.as_object()) {
+            to.extend(from.clone());
+        }
+        chamfer_post(asked)
+    };
+    for bad in [
+        json!({"distances": [2.0]}),
+        json!({"distances": [2.0, -1.0]}),
+        json!({"distances": [2.0, 3.0], "distance": 2.0}),
+    ] {
+        let (status, body) = dispatch(&state, ask(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body = {body}");
+        assert_eq!(body["error_code"], "invalid_parameter", "body = {body}");
+    }
+    let before = volume_of(&state, uuid).await;
+    let (status, body) = dispatch(&state, ask(json!({"distances": [2.0, 3.0]}))).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    let lost = before - volume_of(&state, uuid).await;
+    let want = (4.0 + 9.0) / 2.0 * 50.0;
+    assert!((lost - want).abs() < 1e-6, "took {lost}, not {want}");
+}
+
+// =====================================================================
 // Tests — payload-validation negative paths through the router
 // =====================================================================
 
@@ -7699,12 +7839,10 @@ fn v_thread_meridian() -> Value {
 /// `RevolveOptions::pitch`. The caller asked for a thread, got a ring,
 /// and was told the ring was sound.
 ///
-/// The kernel's `create_helical_sweep` cannot honestly serve this yet
-/// (it emits an uncapped, unwelded quad soup — pinned by
-/// `helical_sweep_is_not_a_watertight_solid` in
-/// `geometry-engine/src/operations/revolve.rs`), so the contract is a
-/// TYPED REFUSAL that NAMES the gap. Silence is the one forbidden
-/// outcome.
+/// `pitch` and `turns` now build the thread
+/// (`revolve_with_pitch_and_turns_builds_the_thread`). This request still names
+/// `segments`, which says how a plain revolve is made: it is refused by name.
+/// Silence is the one forbidden outcome.
 #[tokio::test]
 async fn revolve_pitch_refuses_instead_of_silently_plain_revolving() {
     let state = make_test_state().await;
@@ -7748,9 +7886,7 @@ async fn revolve_pitch_refuses_instead_of_silently_plain_revolving() {
 
 /// `turns` alone is just as much a lie as `pitch`: `"turns": 6` means
 /// a 2160° sweep, which silently contradicts `angle_deg`'s 360°
-/// default. Refused on PRESENCE — there is no value of `turns` this
-/// endpoint honours, so accepting `turns: 1` because it happens to
-/// coincide with the default would be the same bug in miniature.
+/// default. A thread needs both, so one without the other is refused.
 #[tokio::test]
 async fn revolve_turns_alone_refuses() {
     let state = make_test_state().await;
@@ -7775,6 +7911,129 @@ async fn revolve_turns_alone_refuses() {
         err.contains("turns"),
         "refusal must name 'turns'; error = {err:?}"
     );
+}
+
+/// The ridge of an M8-like thread: its section, clear of the axis.
+fn thread_ridge() -> [[f64; 2]; 4] {
+    [[3.2, 0.0], [4.0, 0.45], [4.0, 0.6], [3.2, 1.05]]
+}
+
+/// What a point of the ridge's section sweeps is its angle times its distance
+/// from the axis, whatever the pitch: here ∫ρ·w(ρ)dρ over the trapezoid, by
+/// Simpson, which is exact for it.
+fn thread_ridge_volume(turns: f64) -> f64 {
+    let w = |r: f64| 1.05 + (0.15 - 1.05) * (r - 3.2) / 0.8;
+    let f = |r: f64| r * w(r);
+    0.8 / 6.0 * (f(3.2) + 4.0 * f(3.6) + f(4.0)) * turns * std::f64::consts::TAU
+}
+
+/// `pitch` and `turns` build the thread itself: whole turns and a part turn,
+/// either hand, its volume the closed form's and its height the pitch's.
+#[tokio::test]
+async fn revolve_with_pitch_and_turns_builds_the_thread() {
+    for (turns, left) in [(1.0, false), (8.5, false), (3.25, true)] {
+        let state = make_test_state().await;
+        let (status, body) = dispatch(
+            &state,
+            json_post(
+                "/api/geometry/revolve",
+                json!({
+                    "profile": thread_ridge(), "pitch": 1.25, "turns": turns,
+                    "left_handed": left, "name": "ridge",
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{turns} turns; body = {body}");
+        let volume = body["perception"]["volume"].as_f64().expect("a volume");
+        let oracle = thread_ridge_volume(turns);
+        assert!(
+            (volume - oracle).abs() <= 1e-9 * oracle,
+            "{turns} turns enclose {volume}, not {oracle}"
+        );
+        let model = state.model.read().await;
+        assert_eq!(model.solids.len(), 1);
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, v) in model.vertices.iter() {
+            low = low.min(v.position[2]);
+            high = high.max(v.position[2]);
+        }
+        let rise = 1.25 * turns;
+        let (l, h) = if left {
+            (-rise, 1.05)
+        } else {
+            (0.0, rise + 1.05)
+        };
+        assert!(
+            (low - l).abs() < 1e-9 && (high - h).abs() < 1e-9,
+            "{turns} turns, left {left}: z runs {low} to {high}, not {l} to {h}"
+        );
+    }
+}
+
+/// The recipe of a thread asks the route for the same thread again.
+#[tokio::test]
+async fn a_threads_recipe_makes_it_again() {
+    let state = make_test_state().await;
+    let asked = json!({
+        "profile": thread_ridge(), "pitch": 1.25, "turns": 2.5, "left_handed": true,
+        "axis_origin": [3.0, 0.0, 1.0], "axis_direction": [0.0, 1.0, 0.0],
+    });
+    let (status, first) = dispatch(&state, json_post("/api/geometry/revolve", asked)).await;
+    assert_eq!(status, StatusCode::OK, "body = {first}");
+    let _ = state.timeline_recorder.flush().await;
+    let (status, body) = dispatch(&state, json_get("/api/timeline/recipe/main")).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    let step = body["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["op_kind"] == "helical_sweep")
+        .unwrap_or_else(|| panic!("no thread in {body}"));
+    assert_eq!(step["reissue"]["path"], "/api/geometry/revolve", "{step}");
+    let again = make_test_state().await;
+    let (status, second) = dispatch(
+        &again,
+        json_post("/api/geometry/revolve", step["reissue"]["body"].clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body = {second}");
+    let read = |b: &Value| b["perception"]["volume"].as_f64().expect("a volume");
+    let (is, was) = (read(&second), read(&first));
+    assert!((is - was).abs() <= 1e-9 * was, "{is} against {was}");
+}
+
+/// A thread that cannot be made is refused by its reason, and leaves nothing.
+#[tokio::test]
+async fn a_thread_that_cannot_be_made_is_refused_by_its_reason() {
+    let touching = [[0.0, 0.0], [4.0, 0.45], [4.0, 0.6]];
+    for (body, reason) in [
+        (json!({"profile": thread_ridge(), "pitch": 1.25}), "'turns'"),
+        (
+            json!({"profile": thread_ridge(), "pitch": 0.0, "turns": 2}),
+            "'pitch'",
+        ),
+        (
+            json!({"profile": thread_ridge(), "pitch": 0.5, "turns": 2}),
+            "too small",
+        ),
+        (
+            json!({"profile": touching, "pitch": 1.25, "turns": 2}),
+            "clear of the axis",
+        ),
+        (
+            json!({"profile": thread_ridge(), "pitch": 1.25, "turns": 2, "angle_deg": 90}),
+            "'angle_deg'",
+        ),
+    ] {
+        let state = make_test_state().await;
+        let asked = body.to_string();
+        let (status, body) = dispatch(&state, json_post("/api/geometry/revolve", body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{asked}; body = {body}");
+        let err = body["error"].as_str().unwrap_or_default();
+        assert!(err.contains(reason), "{asked} was refused with {err:?}");
+        assert_eq!(state.model.read().await.solids.len(), 0, "{asked}");
+    }
 }
 
 /// The generic floor beneath the helical refusal: revolve had NO

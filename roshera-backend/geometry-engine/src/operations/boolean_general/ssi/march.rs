@@ -165,8 +165,9 @@ impl Param {
                     ..base
                 }
             }
-            // Not marched: `quadric::intersect` answers or refuses it.
-            AnalyticSurface::Revolved { .. } => base,
+            // Not marched: `quadric::intersect` and `threads::intersect` answer
+            // or refuse them.
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => base,
         }
     }
 
@@ -190,7 +191,9 @@ impl Param {
             AnalyticSurface::Torus { major, minor, .. } => {
                 self.o + self.radial(u) * (major + minor * v.cos()) + self.z * (minor * v.sin())
             }
-            AnalyticSurface::Revolved { .. } => self.s.eval(Vector2::new(u, v)),
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
+                self.s.eval(Vector2::new(u, v))
+            }
         }
     }
 
@@ -205,7 +208,9 @@ impl Param {
             AnalyticSurface::Sphere { .. } | AnalyticSurface::Torus { .. } => {
                 self.radial(u) * v.cos() + self.z * v.sin()
             }
-            AnalyticSurface::Revolved { .. } => self.s.normal_at(Vector2::new(u, v)),
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
+                self.s.normal_at(Vector2::new(u, v))
+            }
         }
     }
 
@@ -414,7 +419,7 @@ fn signed(s: &AnalyticSurface, p: Point3) -> f64 {
             let rho = (w - frame.z * z).magnitude();
             (rho - major).hypot(z) - minor
         }
-        AnalyticSurface::Revolved { .. } => {
+        AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
             crate::operations::boolean_general::csi::signed_distance(s, p)
         }
     }
@@ -755,6 +760,7 @@ fn step_at(s: &AnalyticSurface, p: Point3) -> f64 {
         AnalyticSurface::Torus { minor, .. } => minor,
         AnalyticSurface::Cone { frame, half_angle } => p.distance(&frame.origin) * half_angle.sin(),
         AnalyticSurface::Revolved { meridian, .. } => meridian.finest(),
+        AnalyticSurface::Helicoid { rise, .. } => rise.abs(),
     }
 }
 

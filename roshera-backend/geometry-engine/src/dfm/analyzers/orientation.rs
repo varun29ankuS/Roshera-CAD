@@ -609,6 +609,7 @@ pub(crate) fn to_surface_kind(surface_type: SurfaceType) -> SurfaceKind {
         SurfaceType::NURBS => SurfaceKind::Nurbs,
         SurfaceType::Offset => SurfaceKind::Offset,
         SurfaceType::Ruled => SurfaceKind::Ruled,
+        SurfaceType::Helicoid => SurfaceKind::Helicoid,
     }
 }
 

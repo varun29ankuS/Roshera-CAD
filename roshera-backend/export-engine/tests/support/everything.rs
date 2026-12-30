@@ -28,6 +28,7 @@ use geometry_engine::primitives::face::{Face, FaceMaterial, FaceOrientation, Tri
 use geometry_engine::primitives::fillet_surfaces::{
     CylindricalFillet, SphericalFillet, ToroidalFillet, VariableRadiusFillet,
 };
+use geometry_engine::primitives::helicoid::{Helicoid, HelicoidForm};
 use geometry_engine::primitives::p_curve::{PCurve, PCurve2dKind};
 use geometry_engine::primitives::persistent_id::PersistentId;
 use geometry_engine::primitives::provenance::{
@@ -39,6 +40,7 @@ use geometry_engine::primitives::shell::{Shell, ShellType};
 use geometry_engine::primitives::solid::{
     Feature, FeatureType, HistoryNode, Material, Solid, SolidId, SolidRole,
 };
+use geometry_engine::primitives::spiral::Spiral;
 use geometry_engine::primitives::surface::{
     Cone, Cylinder, GeneralNurbsSurface, Plane, RuledSurface, Sphere, Surface, SurfaceOfRevolution,
     Torus,
@@ -173,7 +175,16 @@ pub fn curves() -> Vec<(&'static str, Box<dyn Curve>)> {
         1e-6,
     )
     .expect("cylinder biting a sphere");
+    let spiral = Spiral::new(
+        c,
+        (odd(1.0, 1.0, 0.0), odd(1.0, -1.0, 3.0)),
+        (1.0 / 3.0, 0.07),
+        (0.1, -1.0 / 7.0),
+        (-1.3, 9.7),
+    )
+    .expect("spiral");
     vec![
+        ("spiral", Box::new(spiral)),
         ("line over part of its range", Box::new(l)),
         ("arc read clockwise", Box::new(backwards)),
         ("arc over part of its range", Box::new(limited)),
@@ -328,7 +339,20 @@ pub fn surfaces() -> Vec<(&'static str, Box<dyn Surface>)> {
         quality_metrics: quality(),
     };
     let nurbs = |nurbs| Box::new(GeneralNurbsSurface { nurbs });
+    let flank = Helicoid::new(
+        HelicoidForm::new(
+            c,
+            (odd(1.0, 1.0, 0.0), odd(1.0, -1.0, 3.0)),
+            1.0 / 3.0,
+            -1.25 / 7.0,
+        )
+        .expect("form"),
+        (-1.3, 50.0 / 3.0),
+        (3.1, 4.0 / 1.1),
+    )
+    .expect("flank");
     vec![
+        ("helicoid", Box::new(flank)),
         ("plane", Box::new(plane)),
         ("cylinder", Box::new(cylinder)),
         ("cone", Box::new(cone)),

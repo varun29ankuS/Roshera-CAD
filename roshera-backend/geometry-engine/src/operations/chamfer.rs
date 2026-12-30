@@ -20,6 +20,7 @@ use super::mixed_kind_corner_cap::SeamContinuity;
 use super::narrow_face::close_strips;
 use super::orientation::orient_face_for_outward;
 use super::slanted_end::{ends_on_flat_faces, leaves_no_sliver, run_bevel_to_end_faces};
+use super::uneven_corner;
 use super::wedge::{drop_voids, hidden_under, Wedge};
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Point3, Tolerance, Vector3};
@@ -117,6 +118,30 @@ pub enum ChamferType {
     DistanceAngle(f64, f64),
     /// Symmetric at specified angle (45° default)
     Angle(f64),
+    /// A distance for every edge, the same on both its faces
+    PerEdge(BTreeMap<EdgeId, f64>),
+}
+
+impl ChamferType {
+    /// The distance of an edge cut back alike on both its faces.
+    fn even_distance(&self, edge: EdgeId) -> Option<f64> {
+        match self {
+            ChamferType::EqualDistance(d) => Some(*d),
+            ChamferType::PerEdge(own) => own.get(&edge).copied(),
+            _ => None,
+        }
+    }
+
+    /// The distance [`ChamferType::PerEdge`] has for an edge.
+    fn own_distance(own: &BTreeMap<EdgeId, f64>, edge: EdgeId) -> OperationResult<f64> {
+        own.get(&edge)
+            .copied()
+            .ok_or_else(|| OperationError::InvalidInput {
+                parameter: "distances".to_string(),
+                expected: "a distance for every edge".to_string(),
+                received: format!("none for edge {edge}"),
+            })
+    }
 }
 
 /// How to propagate chamfer selection
@@ -168,6 +193,10 @@ pub fn chamfer_edges(
     // before the blend can refuse; left in place, that change is in the live
     // model but in no recorded event, so the model and its replay disagree.
     let before = crate::primitives::snapshot::ModelSnapshot::take(model);
+    let over = match &options.chamfer_type {
+        ChamferType::PerEdge(own) => uneven_corner::runs_over(model, own),
+        _ => None,
+    };
     // Weld only to this part's own vertices (see VertexReuseScope).
     let prior_scope = model.begin_vertex_reuse_scope(&[solid_id]);
     let result = chamfer_edges_unguarded(model, solid_id, edges, options);
@@ -175,14 +204,17 @@ pub fn chamfer_edges(
     if result.is_err() {
         before.restore(model);
     }
-    result
+    result.map_err(|e| match (e, over) {
+        (OperationError::InvalidGeometry(_) | OperationError::BlendFailed(_), Some(over)) => over,
+        (e, _) => e,
+    })
 }
 
 fn chamfer_edges_unguarded(
     model: &mut BRepModel,
     solid_id: SolidId,
     mut edges: Vec<EdgeId>,
-    options: ChamferOptions,
+    mut options: ChamferOptions,
 ) -> OperationResult<Vec<FaceId>> {
     // Heal over-split topology before the corner pre-flight — the SAME
     // shared healing `fillet_edges` runs at its own entry point. A boolean
@@ -201,6 +233,20 @@ fn chamfer_edges_unguarded(
     // refusal leaves a sound, normalized solid, never a torn one.
     let coalesced = coalesce_smooth_cocurve_chains(model, solid_id);
     if !coalesced.is_empty() {
+        if let ChamferType::PerEdge(own) = &mut options.chamfer_type {
+            let mut whole = BTreeMap::new();
+            for (e, d) in std::mem::take(own) {
+                let e = resolve_coalesced(&coalesced, e);
+                if whole.insert(e, d).is_some_and(|other| other != d) {
+                    return Err(OperationError::InvalidInput {
+                        parameter: "distances".to_string(),
+                        expected: "one distance along an edge".to_string(),
+                        received: format!("two for pieces of edge {e}"),
+                    });
+                }
+            }
+            *own = whole;
+        }
         let mut seen = HashSet::new();
         edges = edges
             .into_iter()
@@ -230,6 +276,7 @@ fn chamfer_edges_unguarded(
             ChamferType::TwoDistances(d1, d2) => d1.max(*d2),
             ChamferType::DistanceAngle(d, a) => d.max(*d * a.tan().abs()),
             ChamferType::Angle(_) => options.distance1.max(options.distance2),
+            ChamferType::PerEdge(own) => own.values().copied().fold(0.0, f64::max),
         };
         lifecycle::validate_can_apply(
             model,
@@ -450,20 +497,19 @@ fn chamfer_edges_unguarded(
         // uniform-offset chamfers (`identify_chamfer_corners` gates
         // `corner_set.corners` on that), and the canonical offset is
         // the one distance of the chamfer.
-        let miter_map = if let (ChamferType::EqualDistance(distance), false) =
-            (&options.chamfer_type, corner_set.corners.is_empty())
-        {
-            compute_corner_miter_overrides(
-                model,
-                solid_id,
-                &corner_set,
-                &selected_edges,
-                *distance,
-                options.common.tolerance,
-            )?
-        } else {
-            MiterOverrideMap::new()
-        };
+        let (miter_map, lone) =
+            if chamfer_offsets_uniform(&options) && !corner_set.corners.is_empty() {
+                compute_corner_miter_overrides(
+                    model,
+                    solid_id,
+                    &corner_set,
+                    &selected_edges,
+                    &options.chamfer_type,
+                    options.common.tolerance,
+                )?
+            } else {
+                (MiterOverrideMap::new(), LoneBevels::new())
+            };
         let miter_overrides: Option<&MiterOverrideMap> = if miter_map.is_empty() {
             None
         } else {
@@ -482,7 +528,7 @@ fn chamfer_edges_unguarded(
         // Where the two sides differ, the event has to say which face takes the
         // first distance, for every edge.
         let sided: Option<SidedEdges> = match options.chamfer_type {
-            ChamferType::EqualDistance(_) => None,
+            ChamferType::EqualDistance(_) | ChamferType::PerEdge(_) => None,
             _ => Some(sided_edges(model, solid_id, &selected_edges, &options)?),
         };
 
@@ -580,6 +626,7 @@ fn chamfer_edges_unguarded(
                 model,
                 solid_id,
                 &corner_set,
+                &lone,
                 &selected_edges,
                 &surgeries,
                 options.seam_continuity,
@@ -819,6 +866,16 @@ fn chamfer_edges_unguarded(
             ChamferType::TwoDistances(d1, d2) => (Some(d1), Some(d2), None),
             ChamferType::DistanceAngle(d, a) => (Some(d), None, Some(a)),
             ChamferType::Angle(a) => (None, None, Some(a)),
+            ChamferType::PerEdge(_) => (None, None, None),
+        };
+        let own_distances: Option<Vec<f64>> = match &options.chamfer_type {
+            ChamferType::PerEdge(own) => Some(
+                selected_edges
+                    .iter()
+                    .map(|&e| ChamferType::own_distance(own, e))
+                    .collect::<OperationResult<_>>()?,
+            ),
+            _ => None,
         };
         let (first_faces, first_face_pids) = match sided {
             None => (None, None),
@@ -832,6 +889,7 @@ fn chamfer_edges_unguarded(
                     "distance1": distance1,
                     "distance2": distance2,
                     "angle": angle,
+                    "edge_distances": own_distances,
                     "first_faces": first_faces,
                     "first_face_pids": first_face_pids,
                     "symmetric": options.symmetric,
@@ -1009,6 +1067,7 @@ fn setbacks(
 ) -> OperationResult<(f64, f64)> {
     match *chamfer_type {
         ChamferType::EqualDistance(d) => Ok((d, d)),
+        ChamferType::PerEdge(ref own) => ChamferType::own_distance(own, edge_id).map(|d| (d, d)),
         ChamferType::TwoDistances(d1, d2) => Ok((d1, d2)),
         ChamferType::DistanceAngle(distance, angle) => {
             let face_angle = compute_face_angle(model, edge_id, face1_id, face2_id)?;
@@ -1166,6 +1225,9 @@ fn rim_bevel(
     };
     Ok(match chamfer_type {
         ChamferType::EqualDistance(d) => Size::Bevel([distance(*d)?; 2]),
+        ChamferType::PerEdge(own) => {
+            Size::Bevel([distance(ChamferType::own_distance(own, edge_id)?)?; 2])
+        }
         ChamferType::TwoDistances(a, b) => Size::Bevel([distance(*a)?, distance(*b)?]),
         ChamferType::DistanceAngle(d, angle) => Size::Slope(distance(*d)?, slope(*angle)?),
         ChamferType::Angle(angle) => {
@@ -2385,14 +2447,17 @@ impl ChamferCornerSet {
     }
 }
 
-/// Chamfer-α — true iff every per-edge offset is a single value
-/// (`ChamferType::EqualDistance`).
+/// Chamfer-α — true iff every edge has a single offset for both its faces
+/// (`ChamferType::EqualDistance`, `ChamferType::PerEdge`).
 ///
 /// `TwoDistances`, `DistanceAngle`, and `Angle` modes are deferred to
 /// Chamfer-β.5. The kernel still emits the per-edge chamfer faces in
 /// those modes — the cap synthesis pass simply skips them.
 fn chamfer_offsets_uniform(options: &ChamferOptions) -> bool {
-    matches!(options.chamfer_type, ChamferType::EqualDistance(_))
+    matches!(
+        options.chamfer_type,
+        ChamferType::EqualDistance(_) | ChamferType::PerEdge(_)
+    )
 }
 
 /// Chamfer-α/β — true iff every adjacent original face around the
@@ -2750,6 +2815,10 @@ struct MiterKey {
 /// green). Empty for every non-corner chamfer call as well.
 type MiterOverrideMap = HashMap<MiterKey, Point3>;
 
+/// By corner, the edge whose bevel takes it on its own and the face opposite
+/// that edge, which the bevel reaches. See [`uneven_corner`].
+type LoneBevels = HashMap<VertexId, (EdgeId, FaceId)>;
+
 /// Chamfer-β — walk an N-edge convex corner in cyclic order around V.
 ///
 /// Returns a `Vec<(edge_id, shared_face_with_next)>` of length N in
@@ -2909,10 +2978,11 @@ fn compute_corner_miter_overrides(
     solid_id: SolidId,
     corner_set: &ChamferCornerSet,
     selected_edges: &[EdgeId],
-    distance: f64,
+    distances: &ChamferType,
     tol: Tolerance,
-) -> OperationResult<MiterOverrideMap> {
+) -> OperationResult<(MiterOverrideMap, LoneBevels)> {
     let mut overrides: MiterOverrideMap = HashMap::new();
+    let mut lone = LoneBevels::new();
 
     for corner in &corner_set.corners {
         if corner.edge_indices.len() < 3 {
@@ -2923,6 +2993,57 @@ fn compute_corner_miter_overrides(
             None => continue,
         };
         let n = cyclic.len();
+        let own = |e: EdgeId| {
+            distances
+                .even_distance(e)
+                .ok_or_else(|| OperationError::InvalidInput {
+                    parameter: "distances".to_string(),
+                    expected: "a distance for every edge".to_string(),
+                    received: format!("none for edge {e}"),
+                })
+        };
+        if matches!(distances, ChamferType::PerEdge(_)) {
+            let mut along = Vec::with_capacity(n);
+            let mut back = Vec::with_capacity(n);
+            for &(e, _) in &cyclic {
+                along.push(unit_dir_from_vertex(model, e, corner.vertex_id)?);
+                back.push(own(e)?);
+            }
+            let mut at = Vec::with_capacity(n);
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let (pair, back) = ([along[i], along[j]], [back[i], back[j]]);
+                let p = uneven_corner::where_lines_meet(corner.position, pair, back, tol);
+                at.push(p.ok_or_else(|| {
+                    OperationError::InvalidGeometry(format!(
+                        "the bevels of edges {} and {} do not meet on the face between them",
+                        cyclic[i].0, cyclic[j].0
+                    ))
+                })?);
+            }
+            // By edge: where its bevel starts on the face after it, and before it.
+            let mut starts: Vec<[Point3; 2]> =
+                (0..n).map(|i| [at[i], at[(i + n - 1) % n]]).collect();
+            if let Some((k, [p, q])) =
+                uneven_corner::reaches_across(corner.position, &along, &at, tol)?
+            {
+                let (j, l) = ((k + 1) % n, (k + 2) % n);
+                starts[j][0] = p;
+                starts[l][1] = q;
+                lone.insert(corner.vertex_id, (cyclic[k].0, cyclic[j].1));
+            }
+            for (i, [after, before]) in starts.into_iter().enumerate() {
+                let edge = cyclic[i].0;
+                let key = |face| MiterKey {
+                    edge,
+                    vertex: corner.vertex_id,
+                    face,
+                };
+                overrides.insert(key(cyclic[i].1), after);
+                overrides.insert(key(cyclic[(i + n - 1) % n].1), before);
+            }
+            continue;
+        }
         for i in 0..n {
             let (e_i, f_shared) = cyclic[i];
             let (e_next, _) = cyclic[(i + 1) % n];
@@ -2951,7 +3072,7 @@ fn compute_corner_miter_overrides(
                 Err(_) => continue,
             };
 
-            let miter_dist = distance / s;
+            let miter_dist = own(e_i)? / s;
             let m_pt: Point3 = corner.position + bisector * miter_dist;
 
             overrides.insert(
@@ -2972,7 +3093,7 @@ fn compute_corner_miter_overrides(
             );
         }
     }
-    Ok(overrides)
+    Ok((overrides, lone))
 }
 
 /// Chamfer-β — verify N cap edges close a polygon and recover
@@ -3316,6 +3437,7 @@ fn handle_chamfer_vertices(
     model: &mut BRepModel,
     solid_id: SolidId,
     corner_set: &ChamferCornerSet,
+    lone: &LoneBevels,
     selected_edges: &[EdgeId],
     surgeries: &[BlendEdgeSurgery],
     seam_continuity: SeamContinuity,
@@ -3366,6 +3488,20 @@ fn handle_chamfer_vertices(
                 )));
             };
             cap_edges_at_vertex.push(cap_edge);
+        }
+        if let Some(&(edge, opposite)) = lone.get(&corner.vertex_id) {
+            let own = corner
+                .edge_indices
+                .iter()
+                .position(|&i| selected_edges[i] == edge);
+            if let (Some(own), &[a, b, c]) = (own, cap_edges_at_vertex.as_slice()) {
+                let others = [[b, c], [a, c], [a, b]][own];
+                let rim = [a, b, c][own];
+                let tol = Tolerance::default();
+                uneven_corner::close(model, solid_id, rim, others, opposite, tol)?;
+                model.vertices.remove(corner.vertex_id);
+                continue;
+            }
         }
         // CF-β.3.4 — mixed-kind dispatch. If `corner.vertex_id`
         // already carries a recorded *fillet* blend on this solid
@@ -3857,6 +3993,16 @@ fn validate_chamfer_inputs(
                 return Err(OperationError::InvalidGeometry(
                     "Distance must be positive".to_string(),
                 ));
+            }
+        }
+        ChamferType::PerEdge(own) => {
+            for &e in edges {
+                let d = ChamferType::own_distance(own, e)?;
+                if !(d.is_finite() && d > 0.0) {
+                    return Err(OperationError::InvalidGeometry(format!(
+                        "Distance must be positive: edge {e} has {d}"
+                    )));
+                }
             }
         }
         ChamferType::TwoDistances(d1, d2) => {

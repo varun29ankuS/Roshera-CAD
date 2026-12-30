@@ -56,7 +56,7 @@ const CASES = [
   { query: "break the sharp corners so the part is safe to handle", expected: ["chamfer_edges", "fillet_edges"] },
   { query: "add a lead-in at the mouth of the bore", expected: "chamfer_edges" },
   { query: "put six holes evenly around the flange, 60 across", expected: "drill_pattern" },
-  { query: "skim 2 mm off the mating face", expected: "boolean" }, // machining talk for a material-removal cut = boolean difference
+  { query: "skim 2 mm off the mating face", expected: ["extrude_face", "boolean"] }, // machining talk for a material-removal cut: the face moved in (2026-12-30, the tool did not exist before), or a boolean difference
   { query: "take the pin shape out of the block", expected: "boolean" },
   // "three bodies" suggests the batch tool, but plain `boolean` applied twice is a legitimate reading.
   { query: "weld these three bodies into a single lump", expected: ["boolean_many", "boolean"] },

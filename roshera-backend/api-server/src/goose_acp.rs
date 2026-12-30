@@ -231,6 +231,24 @@ pub(crate) enum GooseAcpError {
     },
 }
 
+/// What runs the tools at `entry` (`<app>/roshera-mcp/dist/index.js`): the
+/// Node an installed app carries as `<app>/node/node.exe`, so that nobody has
+/// to install one, else the one on the PATH.
+fn node_program(entry: &std::path::Path) -> String {
+    entry
+        .ancestors()
+        .nth(3)
+        .map(|app| {
+            app.join("node")
+                .join(format!("node{}", std::env::consts::EXE_SUFFIX))
+        })
+        .filter(|node| node.is_file())
+        .map_or_else(
+            || "node".to_string(),
+            |node| node.to_string_lossy().into_owned(),
+        )
+}
+
 /// Resolve `roshera-mcp/dist/index.js`'s absolute path.
 ///
 /// Anchored on `env!("CARGO_MANIFEST_DIR")` (this crate's own directory,
@@ -1541,8 +1559,9 @@ fn apply_configured_model(explicit_model: Option<&str>) -> Result<(), String> {
 }
 
 /// Build the single `McpServer::Stdio`-shaped JSON entry Roshera
-/// injects as the entirety of `mcpServers`. `node <abs dist path>` per
-/// the verified wire contract — never the `roshera-mcp` bin name (npm
+/// injects as the entirety of `mcpServers`. `<node> <abs dist path>` (see
+/// [`node_program`]) per the verified wire contract — never the
+/// `roshera-mcp` bin name (npm
 /// ships `.ps1`/`.cmd` shims `Command::new` cannot resolve, and this
 /// command string is spawned by goose itself, not by this process).
 fn roshera_mcp_server_json(entry_path: &std::path::Path, api_key: &str) -> serde_json::Value {
@@ -1551,7 +1570,7 @@ fn roshera_mcp_server_json(entry_path: &std::path::Path, api_key: &str) -> serde
         std::env::var("ROSHERA_MCP_SURFACE").unwrap_or_else(|_| DEFAULT_MCP_SURFACE.to_string());
     serde_json::json!({
         "name": ROSHERA_MCP_EXTENSION_NAME,
-        "command": "node",
+        "command": node_program(entry_path),
         "args": [entry_path.to_string_lossy()],
         "env": [
             { "name": "ROSHERA_URL", "value": url },
@@ -1576,6 +1595,27 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    /// A session in an installed app runs the tools with the Node the app
+    /// brought; in a checkout, or where only a folder has that name, with the
+    /// PATH's.
+    #[test]
+    fn a_session_runs_the_tools_with_the_node_the_app_brought() {
+        let app = std::env::temp_dir().join(format!("roshera app {}", uuid::Uuid::new_v4()));
+        let entry = app.join("roshera-mcp").join("dist").join("index.js");
+        let node = app
+            .join("node")
+            .join(format!("node{}", std::env::consts::EXE_SUFFIX));
+        let command = || roshera_mcp_server_json(&entry, "k")["command"].clone();
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(command(), "node");
+        std::fs::create_dir_all(&node).unwrap();
+        assert_eq!(command(), "node", "a folder is no program");
+        std::fs::remove_dir(&node).unwrap();
+        std::fs::write(&node, b"").unwrap();
+        assert_eq!(command(), node.to_string_lossy().as_ref());
+        std::fs::remove_dir_all(&app).unwrap();
+    }
 
     /// Rebuilds the goose-side `ExtensionConfig::Stdio` that
     /// `mcp_server_to_extension_config` (`acp/server.rs`, private to

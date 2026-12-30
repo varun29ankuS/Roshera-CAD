@@ -46,7 +46,8 @@ use super::error::CsiError;
 use super::meridian::Meridian;
 use super::numeric::bisect;
 use super::revolved;
-use super::surface::{unit, AnalyticSurface, Frame};
+use super::screw;
+use super::surface::{helicoid_form, unit, AnalyticSurface, Frame, ALL_TURNS};
 use super::tol;
 use crate::math::{Point3, Vector3};
 use crate::primitives::curve::Curve;
@@ -67,7 +68,7 @@ pub const TOUCH: f64 = super::swept::EXACT;
 /// `LINEAR`, and dips by that much without meaning to.
 fn touch_limit(e: &EdgeCurve) -> f64 {
     match e.form {
-        Form::Line { .. } | Form::Trig(_) => TOUCH,
+        Form::Line { .. } | Form::Trig(_) | Form::Spiral(_) => TOUCH,
         _ => tol::LINEAR,
     }
 }
@@ -180,6 +181,12 @@ pub(crate) fn signed_distance(s: &AnalyticSurface, p: Point3) -> f64 {
         }
         AnalyticSurface::Revolved { frame, meridian } => {
             revolved::signed_distance(&frame, &meridian, p)
+        }
+        AnalyticSurface::Helicoid { frame, slope, rise } => {
+            let form = helicoid_form(&frame, slope, rise);
+            let (u, v) = form.nearest(p, ALL_TURNS.0, ALL_TURNS.1);
+            let off = p - form.point(u, v);
+            off.magnitude() * off.dot(&form.normal(u, v)).signum()
         }
     }
 }
@@ -994,6 +1001,8 @@ fn line_surface(o: Point3, d: Vector3, range: (f64, f64), s: &AnalyticSurface) -
             proved: true,
             ..Raw::default()
         },
+        // Asked of `screw::curve` before any route here.
+        AnalyticSurface::Helicoid { .. } => Raw::default(),
     }
 }
 
@@ -1212,6 +1221,19 @@ fn raw_meet(
     s: &AnalyticSurface,
     boxes: &mut CurveBoxes,
 ) -> Result<Raw> {
+    let found = match (&e.form, s) {
+        (_, AnalyticSurface::Helicoid { .. }) => Some(screw::curve(e, range, s)?),
+        (Form::Spiral(spiral), _) => screw::spiral_surface(spiral, range, s)?,
+        _ => None,
+    };
+    if let Some(found) = found {
+        return Ok(Raw {
+            ts: found.ts,
+            whole: found.whole,
+            proved: found.proved,
+            ..Raw::default()
+        });
+    }
     let raw = match &e.form {
         Form::Line { o, d } => Some(line_surface(*o, *d, range, s)),
         Form::Poly(pts) => Some(poly_surface(pts, range, s)),
@@ -1220,7 +1242,7 @@ fn raw_meet(
             None => piece_surface(e, range, s, boxes)?,
         },
         Form::Spline(_) => piece_surface(e, range, s, boxes)?,
-        Form::Swept(_) | Form::Solved(_) | Form::Sampled => None,
+        Form::Swept(_) | Form::Solved(_) | Form::Spiral(_) | Form::Sampled => None,
     };
     match raw {
         Some(r) => Ok(r),

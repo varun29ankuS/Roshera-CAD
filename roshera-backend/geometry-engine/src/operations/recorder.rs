@@ -1560,6 +1560,10 @@ mod tests {
             // `sections: Vec<Vec<Point3>>` — raw point rings, not model
             // entities, so there is nothing to reference.
             "nurbs_loft",
+            // `operations/thread.rs` — a thread swept from its own profile,
+            // axis, rise and turns, all in its parameters: it consumes no
+            // model entity.
+            "helical_sweep",
         ];
 
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

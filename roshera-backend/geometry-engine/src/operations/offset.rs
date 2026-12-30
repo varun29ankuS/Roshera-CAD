@@ -454,6 +454,7 @@ fn create_offset_surface(
         | SurfaceType::NURBS
         | SurfaceType::SurfaceOfRevolution
         | SurfaceType::Ruled
+        | SurfaceType::Helicoid
         | SurfaceType::Offset => {
             let moved = surface.offset_exact(distance, tolerance)?;
             if let OffsetQuality::BestEffort { estimated_error } = moved.quality {

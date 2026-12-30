@@ -68,4 +68,8 @@ mod mixed_corner_limits;
 mod narrow_face;
 mod pair_corner;
 mod room_beside_an_edge;
+mod round_over_a_face;
 mod second_call;
+mod section_rounds;
+mod set_back_corners;
+mod uneven_chamfer_corner;

@@ -84,7 +84,9 @@ fn distance(on: &AnalyticSurface, p: &P3) -> Q {
             let a = rho - q(major);
             (root(&(&a * &a + &h * &h)) - q(minor)).abs()
         }
-        AnalyticSurface::Revolved { .. } => unreachable!("no root of a square gives it"),
+        AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
+            unreachable!("no root of a square gives it")
+        }
     }
 }
 
@@ -325,7 +327,9 @@ fn moved(on: &AnalyticSurface, p: Point3, want: f64) -> AnalyticSurface {
             };
         }
         AnalyticSurface::Torus { minor, .. } => *minor += by,
-        AnalyticSurface::Revolved { .. } => unreachable!("not among the planted"),
+        AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
+            unreachable!("not among the planted")
+        }
     }
     on
 }
@@ -638,7 +642,9 @@ fn every_coefficient_holds_the_exact_one() {
                             vec![exact_sum(&[(-one.clone(), &of), (by(&one - &share), &ww)])],
                         ]
                     }
-                    AnalyticSurface::Revolved { .. } => unreachable!("not among the kinds"),
+                    AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {
+                        unreachable!("not among the kinds")
+                    }
                 };
                 assert_eq!(got.len(), want.len(), "{}", on.kind());
                 for (g, e) in got.iter().zip(&want) {

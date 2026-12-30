@@ -34,6 +34,8 @@ use super::edge_curve::{EdgeCurve, Form};
 use super::surface::{unit, AnalyticSurface};
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
+use crate::primitives::curve::{Curve, ParameterRange};
+use crate::primitives::spiral::Spiral;
 
 /// A curve a trim runs along: a kernel edge's curve in its form, or the
 /// surface's image of a parameter-plane segment, a seam the domain adds where
@@ -116,6 +118,23 @@ impl TrimCurve<'_> {
         }
     }
 
+    /// Its image on `s` between `t0` and `t1` where that is known to be a line
+    /// of the parameter plane ([`super::screw::image`]).
+    pub(crate) fn line_image(
+        &self,
+        s: &AnalyticSurface,
+        ends: (f64, f64),
+        hint: Vector2,
+    ) -> Option<(Vector2, Vector2)> {
+        match self {
+            TrimCurve::Edge(e) => match e.form {
+                Form::Spiral(spiral) => super::screw::image(s, spiral, ends, hint),
+                _ => None,
+            },
+            TrimCurve::Iso { .. } => None,
+        }
+    }
+
     /// Whether it is a spline: polynomial pieces of any shape and length,
     /// where a line's or a conic's lie evenly.
     pub(crate) fn is_spline(&self) -> bool {
@@ -156,6 +175,10 @@ impl TrimCurve<'_> {
             if let Form::Line { .. } = e.form {
                 let (a, b) = (e.eval(lo), e.eval(hi));
                 return (a.min(&b), a.max(&b));
+            }
+            if let Form::Spiral(s) = e.form {
+                let range = ParameterRange::new(lo, hi);
+                return Spiral { range, ..*s }.bounding_box();
             }
         }
         const N: usize = 16;

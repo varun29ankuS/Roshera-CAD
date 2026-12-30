@@ -33,6 +33,9 @@
 //!   on it is two nodes of the arrangement ([`super::planar`]). A torus is of
 //!   genus one: no chart of a whole torus face is one-to-one onto a plane
 //!   region without such a cut.
+//! - **Helicoid:** `(u, v) ↦ (k·u, v)`, `k` a radius of the face, so that a
+//!   step round it is as long as on the surface. The angle runs on from turn
+//!   to turn, so the whole face has one image with no seam and no cut.
 //!
 //! A curved chart is mirrored where it is needed to keep the material on
 //! the left of loops traced counter-clockwise seen from outside
@@ -43,8 +46,9 @@
 use super::meridian::Meridian;
 use super::param::to_local;
 use super::revolved;
-use super::surface::{unit, Frame};
+use super::surface::{unit, Frame, ALL_TURNS};
 use crate::math::{Point3, Vector2, Vector3};
+use crate::primitives::helicoid::HelicoidForm;
 
 /// A face's chart.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +106,12 @@ pub(crate) enum Chart {
         major: f64,
         minor: f64,
         u_cut: f64,
+        mirror: bool,
+    },
+    /// The helicoid unrolled: `(k·u, v)`.
+    Helicoid {
+        form: HelicoidForm,
+        k: f64,
         mirror: bool,
     },
 }
@@ -225,6 +235,15 @@ impl Chart {
         }
     }
 
+    /// The chart of the helicoid `form` for a face about `k` from the axis.
+    pub(crate) fn helicoid(form: HelicoidForm, k: f64) -> Chart {
+        Chart::Helicoid {
+            form,
+            k,
+            mirror: false,
+        }
+    }
+
     /// On a torus chart, `p`'s angles: `u′` from the cut in `[0, 2π)` and
     /// `v` round the tube; `None` on any other chart.
     pub(crate) fn torus_angles(&self, p: Point3) -> Option<(f64, f64)> {
@@ -331,6 +350,10 @@ impl Chart {
                 let y = l.y * grow;
                 Vector2::new(l.x * grow, if mirror { -y } else { y })
             }
+            Chart::Helicoid { form, k, mirror } => {
+                let (u, v) = form.nearest(p, ALL_TURNS.0, ALL_TURNS.1);
+                Vector2::new(k * u, if mirror { -v } else { v })
+            }
             // Read by `torus_angles` above.
             Chart::Torus { .. } => Vector2::new(0.0, 0.0),
         }
@@ -415,6 +438,9 @@ impl Chart {
                 let e = frame.x * cu + frame.y * su;
                 frame.origin + e * (major + minor * cv) + frame.z * (minor * sv)
             }
+            Chart::Helicoid { form, k, mirror } => {
+                form.point(q.x / k, if mirror { -q.y } else { q.y })
+            }
         }
     }
 
@@ -486,6 +512,11 @@ impl Chart {
                 major,
                 minor,
                 u_cut,
+                mirror: !mirror,
+            },
+            Chart::Helicoid { form, k, mirror } => Chart::Helicoid {
+                form,
+                k,
                 mirror: !mirror,
             },
         }

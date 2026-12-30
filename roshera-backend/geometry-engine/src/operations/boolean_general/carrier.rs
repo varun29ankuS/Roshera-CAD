@@ -24,7 +24,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::sync::Arc;
 
-use super::surface::{unit, AnalyticSurface};
+use super::surface::{helicoid_form, unit, AnalyticSurface};
 use super::swept::transform_surface;
 use crate::math::{Matrix4, Point3, Vector2, Vector3};
 
@@ -191,7 +191,7 @@ impl Carrier for AnalyticSurface {
                 (d - minor, (e? * (rho - major) + f.z * h) * k)
             }
             // Not read until its bend is bounded: a pair with it is refused.
-            AnalyticSurface::Revolved { .. } => return None,
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => return None,
         };
         Some(Local {
             value,
@@ -235,7 +235,7 @@ impl Carrier for AnalyticSurface {
                 let t = f.z * c - e * s;
                 t * (d.dot(&t) * k) + round(rho, e)? * c
             }
-            AnalyticSurface::Revolved { .. } => return None,
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => return None,
         })
     }
 
@@ -257,7 +257,7 @@ impl Carrier for AnalyticSurface {
                 let d = (rho - major).hypot(h);
                 Some(over(d - radius)?.max(over(rho - radius)?))
             }
-            AnalyticSurface::Revolved { .. } => None,
+            AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => None,
         }
     }
 
@@ -356,6 +356,25 @@ impl Patch for AnalyticSurface {
                 };
                 (turn.collect(), vec![vs])
             }
+            AnalyticSurface::Helicoid { slope, rise, .. } => {
+                // The angles whose rulings pass between the box's heights, as
+                // far out as the box reaches.
+                let far = |d| {
+                    let (s0, s1) = along(d);
+                    s0.abs().max(s1.abs())
+                };
+                let v = far(f.x).hypot(far(f.y));
+                let (h0, h1) = along(f.z);
+                let lean = (slope * v).abs();
+                let ends = [(h0 - lean) / rise, (h1 + lean) / rise];
+                let (u0, u1) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+                let quarters = ((u1 - u0) / FRAC_PI_2).ceil().max(1.0);
+                let step = (u1 - u0) / quarters;
+                let us = (0..quarters as usize)
+                    .map(|k| (u0 + step * k as f64, u0 + step * (k + 1) as f64))
+                    .collect();
+                (us, vec![(0.0, v)])
+            }
         };
         us.iter()
             .flat_map(|&u| vs.iter().map(move |&v| Cell { u, v }))
@@ -393,6 +412,9 @@ impl Patch for AnalyticSurface {
                 let ((dr, _), (ddr, ddz)) = (meridian.rate(uv.y), meridian.turn(uv.y));
                 [e * -meridian.at(uv.y).0, de * dr, e * ddr + f.z * ddz]
             }
+            AnalyticSurface::Helicoid { slope, rise, .. } => {
+                helicoid_form(f, slope, rise).seconds(uv.x, uv.y)
+            }
         }
     }
 
@@ -421,6 +443,10 @@ impl Patch for AnalyticSurface {
             AnalyticSurface::Revolved { .. } => {
                 let any = f64::INFINITY;
                 reach(any, any, any, any, any)
+            }
+            AnalyticSurface::Helicoid { slope, rise, .. } => {
+                let v = cell.v.0.abs().max(cell.v.1.abs());
+                reach(v.hypot(rise), slope.hypot(1.0), v, 1.0, 0.0)
             }
         }
     }

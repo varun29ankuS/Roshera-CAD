@@ -515,8 +515,9 @@ pub(crate) fn face_box(model: &BRepModel, fid: FaceId) -> Option<Box3> {
             return None;
         }
         match known {
-            // Within its edges' hull.
-            AnalyticSurface::Plane { .. } => {}
+            // Within its edges' hull: a helicoid's every point is on a ruling
+            // between two points of its edges.
+            AnalyticSurface::Plane { .. } | AnalyticSurface::Helicoid { .. } => {}
             AnalyticSurface::Cylinder { frame, radius } => join(
                 &mut bb,
                 round_box(

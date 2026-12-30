@@ -32,6 +32,7 @@ use super::surface::AnalyticSurface;
 use super::swept::SweptBranch;
 use crate::math::{Point3, Vector3};
 use crate::primitives::curve::{Arc, Circle, Curve, Ellipse, Line, NurbsCurve, Polyline};
+use crate::primitives::spiral::Spiral;
 
 type Result<T> = std::result::Result<T, CsiError>;
 
@@ -248,6 +249,8 @@ pub(crate) enum Form<'a> {
     Swept(&'a SweptBranch),
     /// A branch solved for on both surfaces, its position read alone.
     Solved(&'a SolvedBranch),
+    /// A thread's edge: a helix, or a spiral on a plane or a cone.
+    Spiral(&'a Spiral),
     /// Any other curve, through the kernel's trait.
     Sampled,
 }
@@ -341,6 +344,8 @@ impl<'a> EdgeCurve<'a> {
             Form::Swept(b)
         } else if let Some(b) = any.downcast_ref::<SolvedBranch>() {
             Form::Solved(b)
+        } else if let Some(s) = any.downcast_ref::<Spiral>() {
+            Form::Spiral(s)
         } else {
             Form::Sampled
         };
@@ -376,6 +381,7 @@ impl<'a> EdgeCurve<'a> {
             Form::Spline(r) => self.flag(r.eval(t)),
             Form::Swept(b) => self.flag(b.position(t)),
             Form::Solved(b) => self.flag(b.position(t)),
+            Form::Spiral(s) => s.at(t),
             Form::Sampled => match self.src.point_at(t) {
                 Ok(p) => self.flag(p),
                 Err(_) => {
@@ -394,6 +400,7 @@ impl<'a> EdgeCurve<'a> {
                 let (s, c) = g.angle(t).sin_cos();
                 (g.v * c - g.u * s) * g.w
             }
+            Form::Spiral(s) => s.derivative(t, 1),
             Form::Poly(pts) => {
                 let n = pts.len() - 1;
                 let (i, _) = poly_locate(n, t);
@@ -423,6 +430,7 @@ impl<'a> EdgeCurve<'a> {
                 let (s, c) = g.angle(t).sin_cos();
                 (g.u * c + g.v * s) * (-g.w * g.w)
             }
+            Form::Spiral(s) => s.derivative(t, 2),
             Form::Spline(_) | Form::Swept(_) | Form::Solved(_) | Form::Sampled => {
                 if let Ok(Some(d2)) = self.src.evaluate(t).map(|e| e.derivative2) {
                     if d2.is_finite() {
@@ -442,7 +450,7 @@ impl<'a> EdgeCurve<'a> {
 
     /// The parameters inside `(lo, hi)` where the curve is not smooth or a
     /// polynomial piece ends: a NURBS curve's knots, a polyline's vertices,
-    /// a conic's quarter turns, a solved branch's stations.
+    /// a conic's and a spiral's quarter turns, a solved branch's stations.
     pub(crate) fn breakpoints(&self, lo: f64, hi: f64) -> Vec<f64> {
         match &self.form {
             Form::Line { .. } | Form::Swept(_) | Form::Sampled => Vec::new(),
@@ -465,6 +473,12 @@ impl<'a> EdgeCurve<'a> {
             }
             Form::Spline(r) => r.breakpoints(lo, hi),
             Form::Solved(b) => b.stations_within(lo, hi),
+            Form::Spiral(_) => {
+                let n = ((hi - lo) / FRAC_PI_2).ceil().max(1.0) as usize;
+                (1..n)
+                    .map(|i| lo + (hi - lo) * i as f64 / n as f64)
+                    .collect()
+            }
         }
     }
 
@@ -746,5 +760,8 @@ pub(crate) fn implicit_along(s: &AnalyticSurface, piece: &Piece) -> Vec<f64> {
             // Every other meridian is a quadric's.
             (None, _) => rho2,
         },
+        // It has none: the angle about its axis is in its equation. A curve
+        // meets it through `screw::curve` instead.
+        AnalyticSurface::Helicoid { .. } => rho2,
     }
 }

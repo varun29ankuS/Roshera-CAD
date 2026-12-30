@@ -90,6 +90,7 @@ pub enum SurfaceKind {
     Nurbs,
     Offset,
     Ruled,
+    Helicoid,
 }
 
 impl SurfaceKind {

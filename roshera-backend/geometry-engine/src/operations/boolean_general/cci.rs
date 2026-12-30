@@ -27,11 +27,13 @@ use super::csi::{self, foot, minimise, signed_distance, CurveSurfaceMeet, HitKin
 use super::edge_curve::{EdgeCurve, Form, Trig};
 use super::error::CsiError;
 use super::numeric::bisect;
+use super::screw;
 use super::surface::{unit, AnalyticSurface};
 use super::tol;
 use crate::math::{Point3, Tolerance, Vector3};
-use crate::primitives::curve::Curve;
+use crate::primitives::curve::{Curve, ParameterRange};
 use crate::primitives::curve_meet;
+use crate::primitives::spiral::Spiral;
 
 type Result<T> = std::result::Result<T, CsiError>;
 
@@ -258,6 +260,11 @@ impl<'a, 'b> Near<'a, 'b> {
                 take(lo);
                 take(hi);
                 best
+            }
+            Form::Spiral(s) => {
+                let r = ParameterRange::new(lo, hi);
+                let t = Spiral { range: r, ..**s }.nearest(p);
+                (s.at(t).distance(&p), t)
             }
             _ => {
                 let read = self
@@ -671,6 +678,60 @@ pub(crate) fn proved_curve_curve(
     meetings(c1, r1, c2, r2, true)
 }
 
+/// The meetings of a thread's edge with another about the same axis, or with
+/// a line in a plane with it: in closed form, `None` for any other pair.
+fn threads(
+    (e1, r1): (&EdgeCurve, (f64, f64)),
+    (e2, r2): (&EdgeCurve, (f64, f64)),
+    out: &mut CurveCurveMeet,
+) -> Option<Vec<Spot>> {
+    match (&e1.form, &e2.form) {
+        (Form::Spiral(a), Form::Spiral(b)) => {
+            let (hits, runs) = screw::spiral_spiral((a, r1), (b, r2))?;
+            out.overlaps
+                .extend(runs.into_iter().map(|(t1, t2)| CurveOverlap { t1, t2 }));
+            Some(
+                hits.into_iter()
+                    .map(|(t, u)| Spot {
+                        p: a.at(t) + (b.at(u) - a.at(t)) * 0.5,
+                        t1: Some(t.clamp(r1.0, r1.1)),
+                        t2: Some(u.clamp(r2.0, r2.1)),
+                    })
+                    .collect(),
+            )
+        }
+        (Form::Spiral(s), Form::Line { o, d }) => {
+            let line = Near::new(e2, r2);
+            Some(
+                screw::spiral_line(s, r1, (*o, *d))?
+                    .into_iter()
+                    .filter(|&t| t >= r1.0 - tol::ANGULAR && t <= r1.1 + tol::ANGULAR)
+                    .map(|t| t.clamp(r1.0, r1.1))
+                    .filter(|&t| line.distance(s.at(t)).0 <= tol::LINEAR)
+                    .map(|t| Spot {
+                        t1: Some(t),
+                        ..Spot::from(s.at(t))
+                    })
+                    .collect(),
+            )
+        }
+        (Form::Line { .. }, Form::Spiral(_)) => {
+            let found = threads((e2, r2), (e1, r1), out)?;
+            Some(
+                found
+                    .into_iter()
+                    .map(|s| Spot {
+                        t1: s.t2,
+                        t2: s.t1,
+                        ..s
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 /// The meetings; with `proved`, `None` in place of a sampled search.
 fn meetings(
     c1: &dyn Curve,
@@ -686,7 +747,9 @@ fn meetings(
     let on2 = |p: Point3| i2.distance(p).0 <= tol::LINEAR;
     let mut out = CurveCurveMeet::default();
     let looked_up = |v: Vec<Point3>| v.into_iter().map(Spot::from).collect::<Vec<Spot>>();
+    let of_a_thread = threads((&e1, r1), (&e2, r2), &mut out);
     let points: Vec<Spot> = match (&e1.form, &e2.form) {
+        _ if of_a_thread.is_some() => of_a_thread.unwrap_or_default(),
         (Form::Line { .. }, Form::Line { .. }) => {
             looked_up(line_line(&e1, r1, &e2, r2, &mut out).unwrap_or_default())
         }

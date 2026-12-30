@@ -251,7 +251,7 @@ fn caps_from_closed_loops(
 /// both sides of the plane (beyond `tolerance`), or that have no proven
 /// enclosure. Empty means every face lies on one side: the plane misses.
 ///
-/// A plane, cylinder, cone or sphere face is not asked: its curve in the
+/// A plane, cylinder, cone, sphere or helicoid face is not asked: its curve in the
 /// plane is known in closed form, so a cut there cannot go unfound.
 fn faces_the_plane_may_cut(
     model: &BRepModel,
@@ -270,7 +270,11 @@ fn faces_the_plane_may_cut(
             .and_then(|face| model.surfaces.get(face.surface_id));
         let any = surface.map(|s| s.as_any());
         if any.is_some_and(|a| {
-            a.is::<Plane>() || a.is::<Cylinder>() || a.is::<Cone>() || a.is::<Sphere>()
+            a.is::<Plane>()
+                || a.is::<Cylinder>()
+                || a.is::<Cone>()
+                || a.is::<Sphere>()
+                || a.is::<crate::primitives::helicoid::Helicoid>()
         }) {
             return false;
         }

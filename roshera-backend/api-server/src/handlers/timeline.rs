@@ -7799,6 +7799,35 @@ fn recipe_reissue(
                 symbolic_operands: Vec::new(),
             })
         }
+        "helical_sweep" => {
+            use geometry_engine::operations::{revolve::axis_frame, thread::ThreadSpec};
+            let spec = ThreadSpec::from_recorded(params)
+                .map_err(|field| format!("recorded thread carries no usable {field}"))?;
+            // The route draws the profile in the axis's own frame, from no angle.
+            let framed = axis_frame(spec.axis)
+                .is_ok_and(|(_, out, _)| (out - spec.out).magnitude() <= 1e-12);
+            if !framed || spec.from != 0.0 {
+                return Err(
+                    "recorded thread starts at an angle POST /api/geometry/revolve does not \
+                     take; the recorded params are still exact"
+                        .to_string(),
+                );
+            }
+            let sweep = spec.to;
+            Ok(RecipeReissue {
+                method: "POST",
+                path: "/api/geometry/revolve",
+                body: serde_json::json!({
+                    "profile": spec.profile,
+                    "axis_origin": [spec.origin.x, spec.origin.y, spec.origin.z],
+                    "axis_direction": [spec.axis.x, spec.axis.y, spec.axis.z],
+                    "pitch": (spec.rise * std::f64::consts::TAU).abs(),
+                    "turns": sweep.abs() / std::f64::consts::TAU,
+                    "left_handed": spec.rise * sweep.signum() < 0.0,
+                }),
+                symbolic_operands: Vec::new(),
+            })
+        }
         "revolve_typed" => {
             let segments = params
                 .get("profile_segments")

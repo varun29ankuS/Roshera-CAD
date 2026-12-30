@@ -369,6 +369,20 @@ await check("a tick is earned: done only on a SOUND verdict, or for an operation
   assert.equal(stepRowFor("fillet_edges", { part_id: 7, radius: 3 }, crashed)?.status, "failed");
 });
 
+await check("a round between faces, one sized by its reach, and a distance per edge say so", async () => {
+  const { stepRowFor } = await loadRows();
+  const row = (tool, args, out) => {
+    const r = stepRowFor(tool, { part_id: 7, ...args }, resultOf({ part_id: 7, ...out }));
+    return [r?.title, r?.value];
+  };
+  const built = { filleted_edges: [1, 2], skipped_edges: [] };
+  assert.deepEqual(row("fillet_edges", { faces: [4, 6], radius: 3 }, built), ["Fillet between faces", "R3"]);
+  assert.equal(row("fillet_edges", { faces: [4, 5, 6] }, built)[0], "Full round");
+  assert.deepEqual(row("fillet_edges", { edge_ids: [1, 2], reach: 2 }, built), ["Fillet 2 edges", "reach 2"]);
+  const own = row("chamfer_edges", { edge_ids: [1, 2], distances: [2, 3] }, { chamfered_edges: [1, 2] });
+  assert.deepEqual(own, ["Chamfer 2 edges", "C2 / 3"]);
+});
+
 await check("a delete row does not name the part it removed as the part the work ended on", async () => {
   const { stepRowFor } = await loadRows();
   const del = stepRowFor("delete_part", { part_id: 7 }, resultOf({ deleted: true }));

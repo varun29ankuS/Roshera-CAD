@@ -21,6 +21,7 @@ use super::swept::SweptBranch;
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::{Curve, NurbsCurve};
+use crate::primitives::spiral::Spiral;
 use crate::tessellation::edge_cache::plane_axis;
 use std::sync::Arc;
 
@@ -71,6 +72,9 @@ pub enum PieceCurve {
         t0: f64,
         t1: f64,
     },
+    /// A spiral about a thread's axis over `t0..t1` of its own parameter, the
+    /// angle about that axis, `t1 > t0`.
+    Spiral { spiral: Spiral, t0: f64, t1: f64 },
     /// The curve of an operand's edge no cut comes near, over the edge's own
     /// range `t0..t1`: written back as it is. Its ends may stand off the
     /// piece's vertices, as a STEP file's do.
@@ -81,9 +85,9 @@ pub enum PieceCurve {
     },
 }
 
-/// The parameters in `t0..t1` a curve is measured between: its ends, and a
+/// The parameters in `t0..t1` a curve is measured between: its ends, a
 /// spline's knots or a solved branch's stations, across which it is not
-/// smooth.
+/// smooth, and every turn of a spiral.
 pub(crate) fn smooth_spans(curve: &dyn Curve, t0: f64, t1: f64) -> Vec<f64> {
     let mut cuts = vec![t0];
     if let Some(n) = curve.as_any().downcast_ref::<NurbsCurve>() {
@@ -92,9 +96,18 @@ pub(crate) fn smooth_spans(curve: &dyn Curve, t0: f64, t1: f64) -> Vec<f64> {
     if let Some(b) = curve.as_any().downcast_ref::<SolvedBranch>() {
         cuts.extend(b.stations_within(t0, t1));
     }
+    if curve.as_any().is::<Spiral>() {
+        cuts.extend(turns_within(t0, t1));
+    }
     cuts.push(t1);
     cuts.dedup();
     cuts
+}
+
+/// Every whole turn past `t0` short of `t1`.
+fn turns_within(t0: f64, t1: f64) -> impl Iterator<Item = f64> {
+    let whole = ((t1 - t0) / std::f64::consts::TAU).ceil().max(1.0) as usize;
+    (1..whole).map(move |k| t0 + std::f64::consts::TAU * k as f64)
 }
 
 impl PartialEq for PieceCurve {
@@ -188,6 +201,14 @@ impl PartialEq for PieceCurve {
                     && curve.knots == c2.knots
             }
             (
+                P::Spiral { spiral, t0, t1 },
+                P::Spiral {
+                    spiral: s2,
+                    t0: s0,
+                    t1: s1,
+                },
+            ) => t0 == s0 && t1 == s1 && [*t0, *t1].iter().all(|&t| spiral.at(t) == s2.at(t)),
+            (
                 P::Kept { curve, t0, t1 },
                 P::Kept {
                     curve: c2,
@@ -232,14 +253,33 @@ pub(crate) const SAMPLES: usize = 64;
 /// their chords stood off the arcs by a hundred times the gap, and the
 /// crescent was read as a hole. `None` for an ellipse.
 fn matched_stations(g: &Trig, t0: f64, t1: f64) -> Option<Vec<f64>> {
+    g.circle_radius()?;
+    let axis = plane_axis(g.normal()?)?;
+    let first = axis.dot(&g.v).atan2(axis.dot(&g.u));
+    stations_from(first, (g.angle(t0), g.angle(t1)), &|a| g.param(a), (t0, t1))
+}
+
+/// [`matched_stations`] of a spiral: the angles of the circles about its axis,
+/// so that a thread's edge and a circle it runs into are drawn along each
+/// other.
+fn spiral_stations(s: &Spiral, t0: f64, t1: f64) -> Option<Vec<f64>> {
+    let axis = plane_axis(s.z)?;
+    let first = axis.dot(&s.y()).atan2(axis.dot(&s.x));
+    stations_from(first, (t0, t1), &|a| a, (t0, t1))
+}
+
+/// The angles a whole number of steps on from `first` between `a` and `b`, as
+/// the parameters `param` gives them, and the ends `t0` and `t1`.
+fn stations_from(
+    first: f64,
+    (a, b): (f64, f64),
+    param: &dyn Fn(f64) -> f64,
+    (t0, t1): (f64, f64),
+) -> Option<Vec<f64>> {
     const TURN: f64 = 2.0 * SAMPLES as f64;
     const FEWEST: f64 = 8.0;
     /// A station this share of a step from an end is the end.
     const AT_END: f64 = 1e-6;
-    g.circle_radius()?;
-    let axis = plane_axis(g.normal()?)?;
-    let first = axis.dot(&g.v).atan2(axis.dot(&g.u));
-    let (a, b) = (g.angle(t0), g.angle(t1));
     let (lo, hi) = (a.min(b), a.max(b));
     let round = std::f64::consts::TAU;
     let halved = (FEWEST * round / (TURN * (hi - lo))).log2().ceil().max(0.0);
@@ -250,7 +290,7 @@ fn matched_stations(g: &Trig, t0: f64, t1: f64) -> Option<Vec<f64>> {
     let (from, to) = ((lo - first) / step, (hi - first) / step);
     let mut ts = vec![t0];
     let ks = (from + AT_END).ceil() as i64..=(to - AT_END).floor() as i64;
-    ts.extend(ks.map(|k| g.param(first + k as f64 * step)));
+    ts.extend(ks.map(|k| param(first + k as f64 * step)));
     if b < a {
         ts[1..].reverse();
     }
@@ -402,6 +442,11 @@ impl PieceShape {
                 t0,
                 t1,
             },
+            Form::Spiral(s) => PieceCurve::Spiral {
+                spiral: **s,
+                t0,
+                t1,
+            },
             Form::Spline(_) => match curve.as_any().downcast_ref::<NurbsCurve>() {
                 Some(n) => PieceCurve::Conic {
                     curve: Box::new(n.clone()),
@@ -416,12 +461,13 @@ impl PieceShape {
             },
             _ => {
                 return Err(GeneralBooleanError::Arrangement(
-                    "a piece's curve is not a line, circle, ellipse, conic, swept or solved branch",
+                    "a piece's curve is not a line, circle, ellipse, conic, spiral, swept or solved branch",
                 ))
             }
         };
         let stations = match &e.form {
             Form::Trig(g) => matched_stations(g, t0, t1),
+            Form::Spiral(s) => spiral_stations(s, t0, t1),
             _ => None,
         };
         let samples: Vec<Point3> = match stations {

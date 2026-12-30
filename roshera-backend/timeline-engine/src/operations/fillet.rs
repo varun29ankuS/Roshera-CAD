@@ -178,6 +178,8 @@ impl OperationImpl for FilletOp {
                 // This record has no field for the choice, so it means what it
                 // meant when it was written: such a corner is refused.
                 mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape::Refuse,
+                // Nor for a section, a reach, a face to go over or a corner set back.
+                ..GeomFilletOptions::default()
             };
 
             // Get the solid ID from the BRep (there should be one solid)

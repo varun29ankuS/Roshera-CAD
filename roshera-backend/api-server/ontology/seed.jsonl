@@ -72,6 +72,7 @@
 {"type":"Tool","data":{"name":"drawing_suppressed_dimensions","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"drill_pattern","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"export_part","bench":"core","effects":"additive"}}
+{"type":"Tool","data":{"name":"extrude_face","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"fillet_edges","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"find_tool","bench":"meta","effects":"read"}}
 {"type":"Tool","data":{"name":"gdt_datum","bench":"drawing","effects":"additive"}}
@@ -128,6 +129,7 @@
 {"type":"Tool","data":{"name":"psketch_certify","bench":"sketch","effects":"read"}}
 {"type":"Tool","data":{"name":"psketch_constrain","bench":"sketch","effects":"additive"}}
 {"type":"Tool","data":{"name":"psketch_dof","bench":"sketch","effects":"read"}}
+{"type":"Tool","data":{"name":"psketch_edit","bench":"sketch","effects":"changes"}}
 {"type":"Tool","data":{"name":"psketch_extrude","bench":"sketch","effects":"additive"}}
 {"type":"Tool","data":{"name":"psketch_op","bench":"sketch","effects":"changes"}}
 {"type":"Tool","data":{"name":"psketch_plane_from_face","bench":"sketch","effects":"additive"}}

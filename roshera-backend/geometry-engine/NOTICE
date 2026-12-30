@@ -59,3 +59,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+src/operations/section_round.rs, src/operations/set_back_smooth.rs
+-----------------------------------------------------------------
+
+Parts of these files are ported from springrep, `src/blend/shaped.rs` and
+`src/blend/shaped/corner.rs`, and changed, as each says in its header comment.
+Copyright (c) 2026 Springcraft, Inc.; used under the MIT licence above.

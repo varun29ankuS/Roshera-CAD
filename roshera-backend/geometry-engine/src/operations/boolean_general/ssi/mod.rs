@@ -14,7 +14,8 @@
 //! solution on both surfaces ([`SolvedBranch`]), each proved and none missed,
 //! or the pair is refused, typed ([`GeneralSsiError::Unproved`]).
 //! [`intersect`] marches the same pairs ([`march`]) to fitted branches; the
-//! boolean does not take those.
+//! boolean does not take those. A helicoid is met over a face's own window of
+//! it, in closed form or not at all ([`threads`]).
 //!
 //! Each result is a set of branches: an exact line, circle, ellipse or conic
 //! where there is one; an exact swept or ruled branch ([`SweptBranch`]);
@@ -35,6 +36,7 @@ use super::surface::{AnalyticSurface, Frame};
 use super::swept::SweptBranch;
 use crate::math::{BBox, Point3, Vector3};
 use crate::primitives::curve::{Circle, Curve, Ellipse, Line, NurbsCurve};
+use crate::primitives::spiral::Spiral;
 use crate::primitives::surface::Surface;
 
 type Result<T> = std::result::Result<T, GeneralSsiError>;
@@ -59,6 +61,8 @@ pub enum BranchCurve {
     /// A branch no closed form holds, solved for on both surfaces wherever
     /// it is read.
     Solved(Box<SolvedBranch>),
+    /// A spiral about a thread's axis.
+    Spiral(Spiral),
 }
 
 impl BranchCurve {
@@ -72,6 +76,7 @@ impl BranchCurve {
             BranchCurve::Fitted(c) => &c.approx,
             BranchCurve::Swept(c) => c.as_ref(),
             BranchCurve::Solved(c) => c.as_ref(),
+            BranchCurve::Spiral(c) => c,
         }
     }
 
@@ -146,6 +151,7 @@ mod quadric;
 mod ruled;
 pub mod solve;
 pub(crate) mod sweep;
+pub(crate) mod threads;
 mod tori;
 
 use super::tol;
@@ -304,6 +310,9 @@ pub fn same_domain(a: &AnalyticSurface, b: &AnalyticSurface) -> bool {
             AnalyticSurface::Revolved { meridian: q, .. },
         ) => super::revolved::offset((fa, p), (fb, q), tol::MODEL_SIZE)
             .is_some_and(|off| off <= tol::LINEAR),
+        (AnalyticSurface::Helicoid { .. }, AnalyticSurface::Helicoid { .. }) => {
+            threads::offset(a, b, tol::MODEL_SIZE).is_some_and(|off| off <= tol::LINEAR)
+        }
         _ => false,
     }
 }
@@ -578,7 +587,9 @@ fn meridian(s: &AnalyticSurface, axis: Axis) -> Option<Meridian> {
             c: [major, z_of(frame.origin)],
             r: minor,
         }),
-        AnalyticSurface::Plane { .. } | AnalyticSurface::Revolved { .. } => None,
+        AnalyticSurface::Plane { .. }
+        | AnalyticSurface::Revolved { .. }
+        | AnalyticSurface::Helicoid { .. } => None,
     }
 }
 

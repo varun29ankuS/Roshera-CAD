@@ -44,7 +44,7 @@ use super::domain::Where;
 use super::error::GeneralBooleanError;
 use super::piece::{smooth_spans, ChartGeo, PieceCurve, PieceShape};
 use super::planar::{loop_centre, KeptFace, Part, Selected};
-use super::surface::{AnalyticSurface, Frame};
+use super::surface::{helicoid_form, AnalyticSurface, Frame};
 use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 use crate::primitives::curve::Curve;
@@ -52,6 +52,9 @@ use crate::primitives::face::FaceId;
 
 #[path = "revolved_measure.rs"]
 mod revolved_measure;
+
+#[path = "helicoid_measure.rs"]
+mod helicoid_measure;
 
 type Result<T> = std::result::Result<T, GeneralBooleanError>;
 
@@ -216,7 +219,9 @@ fn bend(f: &KeptFace, at: Point3, into: Vector3, turn: Vector3) -> f64 {
         AnalyticSurface::Cylinder { radius, .. } | AnalyticSurface::Sphere { radius, .. } => {
             *radius
         }
-        AnalyticSurface::Cone { frame, .. } => round(frame),
+        AnalyticSurface::Cone { frame, .. } | AnalyticSurface::Helicoid { frame, .. } => {
+            round(frame)
+        }
         AnalyticSurface::Torus { minor, .. } => *minor,
         AnalyticSurface::Revolved { meridian, .. } => meridian.finest(),
     };
@@ -449,6 +454,9 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             gone[i] = true;
             gone[j] = true;
         }
+        if !base.is_plane() {
+            keep_seams_whole(&hs, &mut gone, sel);
+        }
         let mut k = 0;
         hs.retain(|_| {
             k += 1;
@@ -482,6 +490,49 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
         }
     }
     Ok(out)
+}
+
+/// Puts back the pieces of a merged face's seam that were taken out
+/// (`gone`) because two of its regions met along them. A seam runs from one
+/// edge of its face to another; where something lay over half of it, that
+/// half had a region on either side and the other half one region on both, and
+/// what was left ended in the middle of the face. From each such end the piece
+/// that runs straight on is the seam's own.
+fn keep_seams_whole(hs: &[Half], gone: &mut [bool], sel: &Selected) {
+    /// The sine of the angle two pieces of one seam may turn by.
+    const STRAIGHT: f64 = 1e-6;
+    // The way a half sets out from its first vertex.
+    let sets_out = |h: &Half| -> Option<Vector3> {
+        let shape = &sel.shapes[h.piece];
+        let near = shape.near[usize::from(!h.fwd)][0];
+        (near - sel.points[h.from]).normalize().ok()
+    };
+    let twin = |i: usize| hs.iter().position(|h| *h == hs[i].reversed());
+    let mut open: Vec<usize> = (0..hs.len())
+        .filter(|&i| !gone[i] && twin(i).is_some_and(|j| !gone[j]))
+        .collect();
+    // Each turn follows one end, and puts back a piece or drops the end.
+    while let Some(i) = open.pop() {
+        let end = hs[i].to;
+        let ends_here = |h: &Half| h.from == end || h.to == end;
+        if (0..hs.len()).any(|k| !gone[k] && hs[k].piece != hs[i].piece && ends_here(&hs[k])) {
+            continue;
+        }
+        let Some(back) = sets_out(&hs[i].reversed()) else {
+            continue;
+        };
+        let on = (0..hs.len()).find(|&k| {
+            gone[k]
+                && hs[k].from == end
+                && sets_out(&hs[k])
+                    .is_some_and(|d| d.dot(&back) < 0.0 && d.cross(&back).magnitude() <= STRAIGHT)
+        });
+        if let Some((k, j)) = on.and_then(|k| Some((k, twin(k)?))) {
+            gone[k] = false;
+            gone[j] = false;
+            open.push(k);
+        }
+    }
 }
 
 /// The parts of a face merged from `members`, whose loops are now `loops`:
@@ -785,6 +836,9 @@ fn foot_rate(surface: &AnalyticSurface, p: Point3, d: Vector3) -> Option<(Point3
         AnalyticSurface::Revolved { frame, meridian } => {
             super::revolved::foot_rate(&frame, &meridian, p, d)?
         }
+        AnalyticSurface::Helicoid { frame, slope, rise } => {
+            helicoid_measure::foot_rate(&helicoid_form(&frame, slope, rise), p, d)?
+        }
     })
 }
 
@@ -847,6 +901,7 @@ fn off_nodes(f: &KeptFace, sel: &Selected, piece: usize, parts: usize) -> Option
     }
     let cuts = match &sel.shapes[piece].curve {
         PieceCurve::Kept { curve, .. } => smooth_spans(curve.as_ref(), t0, t1),
+        PieceCurve::Spiral { spiral, .. } => smooth_spans(spiral, t0, t1),
         PieceCurve::Solved { branch, .. } => smooth_spans(branch.as_ref(), t0, t1),
         PieceCurve::Conic { curve, .. } => {
             let mut cuts = vec![t0];
@@ -952,6 +1007,9 @@ fn measure_bound(f: &KeptFace, sel: &Selected, c: Point3, measured: (f64, f64)) 
         AnalyticSurface::Sphere { .. } => sphere_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS / 2),
         AnalyticSurface::Revolved { .. } => revolved_measure::at(f, sel, c, CURVE_PARTS / 2),
+        AnalyticSurface::Helicoid { .. } => {
+            helicoid_measure::at(f, sel, c, turn_parts(CURVE_PARTS) / 2)
+        }
         _ => None,
     };
     match (exact_measure(f, sel, c), coarse) {
@@ -988,7 +1046,10 @@ fn exact_measure(f: &KeptFace, sel: &Selected, c: Point3) -> Option<(f64, f64)> 
         AnalyticSurface::Sphere { .. } => sphere_measure(f, sel, c),
         AnalyticSurface::Torus { .. } => torus_measure_at(f, sel, c, CURVE_PARTS),
         AnalyticSurface::Revolved { .. } => revolved_measure::at(f, sel, c, CURVE_PARTS),
-        _ => None,
+        AnalyticSurface::Helicoid { .. } => {
+            helicoid_measure::at(f, sel, c, turn_parts(CURVE_PARTS))
+        }
+        AnalyticSurface::Plane { .. } => None,
     }
 }
 
@@ -1217,6 +1278,14 @@ fn cylinder_measure_at(
                     i_volume += along * v;
                 }
             }
+            PieceCurve::Spiral { spiral, t0, t1 } => {
+                let at = |t: f64| Some((spiral.at(t), spiral.derivative(t, 1)));
+                for w in smooth_spans(spiral, *t0, *t1).windows(2) {
+                    let (a, v) = along_cylinder(&at, w[0], w[1], turn_parts(parts), 0.0)?;
+                    i_area += along * a;
+                    i_volume += along * v;
+                }
+            }
             PieceCurve::Kept { curve, t0, t1 } => {
                 let at = |t: f64| {
                     let q = curve.evaluate(t).ok()?;
@@ -1312,6 +1381,11 @@ fn piece_curve(
                 let q = curve.evaluate(t).ok()?;
                 Some((q.position, q.derivative1))
             }),
+            *t0,
+            *t1,
+        )),
+        PieceCurve::Spiral { spiral, t0, t1 } => Some((
+            Box::new(move |t: f64| Some((spiral.at(t), spiral.derivative(t, 1)))),
             *t0,
             *t1,
         )),
@@ -1451,6 +1525,12 @@ fn span_parts(parts: usize) -> usize {
     (parts / 8).max(1)
 }
 
+/// The parts each turn of a spiral is given where a whole curved piece is
+/// given `parts`.
+fn turn_parts(parts: usize) -> usize {
+    (parts / 4).max(1)
+}
+
 /// `∫ (p − o) × dp` along half-edge `h`, from its first vertex to its last:
 /// closed form on a segment and on a circle's arc, Gauss–Legendre along the
 /// curve's own parameter on an ellipse, a conic (span by span: smooth within
@@ -1537,6 +1617,14 @@ fn loop_moment(sel: &Selected, h: &Half, o: Point3, parts: usize) -> Option<Vect
             let mut sum = Vector3::ZERO;
             for w in cuts.windows(2) {
                 sum = sum + gauss(&at, w[0], w[1], (parts / 4).max(1))?;
+            }
+            sum
+        }
+        PieceCurve::Spiral { spiral, t0, t1 } => {
+            let at = |t: f64| Some((spiral.at(t), spiral.derivative(t, 1)));
+            let mut sum = Vector3::ZERO;
+            for w in smooth_spans(spiral, *t0, *t1).windows(2) {
+                sum = sum + gauss(&at, w[0], w[1], turn_parts(parts))?;
             }
             sum
         }
@@ -1765,6 +1853,8 @@ fn loop_cap_angle(
             };
             gauss(&at, *t0, *t1)?
         }
+        // No spiral about an axis lies in a sphere.
+        PieceCurve::Spiral { .. } => return None,
         PieceCurve::Kept { curve, t0, t1 } => {
             let at = |t: f64| {
                 let q = curve.evaluate(t).ok()?;
@@ -2068,6 +2158,7 @@ fn ray_surface(f: &KeptFace) -> RaySurface<'static> {
         },
         AnalyticSurface::Torus { .. } => RaySurface::Torus(f.surface),
         AnalyticSurface::Revolved { .. } => RaySurface::Turned(f.surface),
+        AnalyticSurface::Helicoid { .. } => RaySurface::Helicoid(f.surface),
         AnalyticSurface::Plane { .. } => RaySurface::Plane {
             origin: f.origin,
             normal: f.normal,

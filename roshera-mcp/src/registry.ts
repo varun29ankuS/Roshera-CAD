@@ -392,6 +392,7 @@ const BENCH_OF: Record<string, Bench> = {
   shell: "core",
   fillet_edges: "core",
   chamfer_edges: "core",
+  extrude_face: "core",
   transform: "core",
   drill_pattern: "core",
   delete_part: "core",
@@ -451,6 +452,7 @@ const BENCH_OF: Record<string, Bench> = {
   psketch_certify: "sketch",
   psketch_dof: "sketch",
   psketch_op: "sketch",
+  psketch_edit: "sketch",
   psketch_extrude: "sketch",
   psketch_revolve: "sketch",
   // Sketch-on-face. Belongs on the sketch bench, not the meta fallback: an

@@ -579,7 +579,7 @@ fn kind_of(s: &Step, tool: Option<&Step>) -> String {
             _ if c.starts_with("chamfer") => "chamfer",
             _ if c.starts_with("shell") || c.starts_with("offset") => "shell",
             _ if c.starts_with("loft") => "loft",
-            _ if c.starts_with("sweep") => "sweep",
+            _ if c.starts_with("sweep") || c == "helical_sweep" => "sweep",
             other => other,
         }
         .to_string()

@@ -255,6 +255,9 @@ pub enum SurfaceType {
     Torus,
     // Swept surfaces
     SurfaceOfRevolution,
+    /// A line turned about an axis and raised along it: a thread's flank
+    /// ([`crate::primitives::helicoid::Helicoid`]).
+    Helicoid,
     // Parametric surfaces
     BSpline,
     NURBS,
@@ -329,7 +332,7 @@ fn fitted_offset(
 
 /// The greater and the lesser principal curvature about `normal`, from the
 /// first and second derivatives. Zero where the surface has no area.
-fn principal_curvatures(
+pub(crate) fn principal_curvatures(
     du: &Vector3,
     dv: &Vector3,
     duu: &Vector3,
@@ -5605,7 +5608,8 @@ impl Surface for RuledSurface {
         // polyline rails the sketch pipeline produces (≤ 64-gon
         // circles); a ternary refinement around the best sample then
         // converges within the winning bracket, where the distance is
-        // piecewise-smooth.
+        // piecewise-smooth. Rails of few smooth spans need no more than a few
+        // looks at each.
         let ruling_proj = |u: f64| -> Option<(f64, f64)> {
             let p1 = self.curve1.point_at(u).ok()?;
             let p2 = self.curve2.point_at(u).ok()?;
@@ -5620,12 +5624,22 @@ impl Surface for RuledSurface {
             Some((v, (*point - q).magnitude_squared()))
         };
 
-        const U_SAMPLES: usize = 64;
+        let spans_known = |c: &dyn Curve| {
+            let c = c.as_any();
+            c.is::<crate::primitives::curve::Line>()
+                || c.is::<crate::primitives::curve::Arc>()
+                || c.is::<crate::primitives::curve::NurbsCurve>()
+        };
+        let looks = if spans_known(self.curve1.as_ref()) && spans_known(self.curve2.as_ref()) {
+            (8 * self.breakpoints().0.len()).clamp(16, 64)
+        } else {
+            64
+        };
         let mut best_u = 0.0;
         let mut best_v = 0.0;
         let mut best_d2 = f64::MAX;
-        for i in 0..=U_SAMPLES {
-            let u = i as f64 / U_SAMPLES as f64;
+        for i in 0..=looks {
+            let u = i as f64 / looks as f64;
             if let Some((v, d2)) = ruling_proj(u) {
                 if d2 < best_d2 {
                     best_d2 = d2;
@@ -5635,8 +5649,17 @@ impl Surface for RuledSurface {
             }
         }
 
+        let h = 1.0 / looks as f64;
+        if let Some((u, v, d2)) = self.foot_between(point, (best_u - h, best_u + h)) {
+            // The two distances are computed apart, so one point may give both
+            // with a rounding between them.
+            let rounding = 1e-14 * (1.0 + point.to_vec().magnitude());
+            if d2.sqrt() <= best_d2.sqrt() + rounding {
+                return Ok((u, v));
+            }
+        }
+
         // Ternary refinement in the bracket around the winning sample.
-        let h = 1.0 / U_SAMPLES as f64;
         let mut lo = (best_u - h).max(0.0);
         let mut hi = (best_u + h).min(1.0);
         for _ in 0..60 {
@@ -5675,6 +5698,70 @@ impl Surface for RuledSurface {
         _tolerance: Tolerance,
     ) -> Vec<SurfaceIntersectionResult> {
         vec![]
+    }
+}
+
+impl RuledSurface {
+    /// The foot of `point` with `u` in `around`, and its distance squared, where
+    /// the way to the surface turns from ahead to behind there: Newton's steps on
+    /// that, kept within the bracket.
+    fn foot_between(&self, point: &Point3, around: (f64, f64)) -> Option<(f64, f64, f64)> {
+        // How far the surface has gone past the point along `u`, with `v` the best
+        // for that `u`, and the rate of that.
+        let look = |u: f64| -> Option<(f64, f64, f64, f64)> {
+            let (a, b) = (self.curve1.evaluate(u).ok()?, self.curve2.evaluate(u).ok()?);
+            let across = b.position - a.position;
+            let long = across.dot(&across);
+            let free = if long > 0.0 {
+                (*point - a.position).dot(&across) / long
+            } else {
+                0.0
+            };
+            let v = free.clamp(0.0, 1.0);
+            let off = a.position + across * v - *point;
+            let turn = b.derivative1 - a.derivative1;
+            let along = a.derivative1 + turn * v;
+            let (bend_a, bend_b) = (a.derivative2?, b.derivative2?);
+            let mut rate = along.dot(&along) + (bend_a + (bend_b - bend_a) * v).dot(&off);
+            if v == free && long > 0.0 {
+                let mixed = turn.dot(&off) + along.dot(&across);
+                rate -= mixed * mixed / long;
+            }
+            Some((along.dot(&off), rate, v, off.magnitude_squared()))
+        };
+        let (mut lo, mut hi) = (around.0.max(0.0), around.1.min(1.0));
+        let (first, last) = (look(lo)?, look(hi)?);
+        // At an end of the surface with the point beyond it, or right across.
+        if lo == 0.0 && first.0 >= 0.0 {
+            return Some((lo, first.2, first.3));
+        }
+        if hi == 1.0 && last.0 <= 0.0 {
+            return Some((hi, last.2, last.3));
+        }
+        if !(first.0 < 0.0 && last.0 > 0.0) {
+            return None;
+        }
+        let mut u = 0.5 * (lo + hi);
+        for _ in 0..80 {
+            let (past, rate, v, d2) = look(u)?;
+            if past < 0.0 {
+                lo = u;
+            } else {
+                hi = u;
+            }
+            let step = u - past / rate;
+            let next = if step > lo && step < hi {
+                step
+            } else {
+                0.5 * (lo + hi)
+            };
+            if past == 0.0 || (next - u).abs() <= 1e-15 {
+                return Some((u, v, d2));
+            }
+            u = next;
+        }
+        let (_, _, v, d2) = look(u)?;
+        Some((u, v, d2))
     }
 }
 
@@ -6274,6 +6361,45 @@ mod tests {
             !partial.is_closed_v(),
             "Partial revolution should not be closed in v"
         );
+    }
+
+    /// The foot on a surface between two sections is to rounding: from on the
+    /// surface, from off it along its normal, and from past its ends.
+    #[test]
+    fn the_foot_on_a_ruled_surface_is_to_rounding() {
+        use crate::primitives::curve::NurbsCurve;
+        let section = |z: f64, lean: f64| {
+            NurbsCurve::new(
+                2,
+                vec![
+                    Point3::new(3.0, 0.0, z),
+                    Point3::new(3.0, 3.0, z + lean),
+                    Point3::new(0.0, 3.0, z + 2.0 * lean),
+                ],
+                vec![1.0, 1.7, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let s = RuledSurface::new(Box::new(section(0.0, 0.0)), Box::new(section(9.0, 0.6)));
+        for i in 0..=20 {
+            for v in [0.0, 0.31, 0.77, 1.0] {
+                let u = i as f64 / 20.0;
+                let at = s.evaluate_full(u, v).unwrap();
+                let n = at.du.cross(&at.dv).normalize().unwrap();
+                for off in [0.0, 0.4, -0.4] {
+                    let p = at.position + n * off;
+                    let (cu, cv) = s.closest_point(&p, Tolerance::default()).unwrap();
+                    assert!(
+                        (cu - u).abs() < 1e-12 && (cv - v).abs() < 1e-12,
+                        "({u}, {v}) + {off} came back as ({cu}, {cv})"
+                    );
+                }
+            }
+        }
+        let past = Point3::new(3.5, -2.0, 4.0);
+        let (u, _) = s.closest_point(&past, Tolerance::default()).unwrap();
+        assert!(u < 1e-12, "{u}");
     }
 
     /// Every sampled surface point must project back onto itself.

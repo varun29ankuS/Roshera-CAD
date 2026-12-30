@@ -42,6 +42,7 @@ mod drawing_sheet_search;
 mod drawing_slants;
 mod drawing_station_graph;
 mod drawing_text_height;
+mod drawing_thread_outline;
 mod drawing_threads;
 mod drawing_title_block;
 mod drawing_tolerance_in_band;

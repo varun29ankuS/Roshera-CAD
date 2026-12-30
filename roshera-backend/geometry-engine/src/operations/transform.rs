@@ -626,6 +626,17 @@ fn transform_surfaces(
         let Some(current) = model.surfaces.get(surface_id) else {
             continue;
         };
+        if current
+            .as_any()
+            .is::<crate::primitives::helicoid::Helicoid>()
+            && crate::operations::boolean_general::swept::similarity_scale(transform).is_none()
+        {
+            return Err(OperationError::NotImplemented(
+                "a thread scaled one way more than another: its flanks are then no thread's, and \
+                 no exact surface is kept for them. Sweep it again with the profile and pitch wanted"
+                    .to_string(),
+            ));
+        }
         let transformed = current.transform(transform);
         if model.surfaces.replace(surface_id, transformed).is_none() {
             return Err(OperationError::InvalidGeometry(format!(
@@ -633,8 +644,55 @@ fn transform_surfaces(
             )));
         }
     }
+    scale_measured_uv_bounds(model, face_ids, transform);
 
     Ok(())
+}
+
+/// A face's measured domain, read again where its surface measures a length in
+/// it and the transform changes lengths: a plane both ways, a cylinder, a cone
+/// and a thread's flank along `v`. Angles stay, and so do a spline's
+/// parameters. Under a transform that scales one way more than another a plane
+/// alone keeps its kind, and is measured afresh.
+fn scale_measured_uv_bounds(model: &mut BRepModel, faces: &[FaceId], transform: &Matrix4) {
+    use crate::primitives::surface::SurfaceType;
+    let scale = crate::operations::boolean_general::swept::similarity_scale(transform);
+    if scale.is_some_and(|k| (k - 1.0).abs() <= 1e-12) {
+        return;
+    }
+    for &id in faces {
+        let Some(face) = model.faces.get(id) else {
+            continue;
+        };
+        let Some([u0, u1, v0, v1]) = face.measured_uv_bounds() else {
+            continue;
+        };
+        let Some(kind) = model
+            .surfaces
+            .get(face.surface_id)
+            .map(|s| s.surface_type())
+        else {
+            continue;
+        };
+        let (along_u, along_v) = match kind {
+            SurfaceType::Plane => (true, true),
+            SurfaceType::Cylinder | SurfaceType::Cone | SurfaceType::Helicoid => (false, true),
+            _ => (false, false),
+        };
+        match scale {
+            Some(k) => {
+                let by = |on: bool| if on { k } else { 1.0 };
+                let (ku, kv) = (by(along_u), by(along_v));
+                if let Some(face) = model.faces.get_mut(id) {
+                    face.set_uv_bounds(u0 * ku, u1 * ku, v0 * kv, v1 * kv);
+                }
+            }
+            None if along_u => {
+                crate::tessellation::surface::measure_and_set_face_uv_bounds(model, id);
+            }
+            None => {}
+        }
+    }
 }
 
 /// Detach a target solid's vertices from any other solid that shares them.

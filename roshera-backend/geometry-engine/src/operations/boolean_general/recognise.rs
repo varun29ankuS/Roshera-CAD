@@ -189,6 +189,9 @@ pub(crate) fn kernel_surface(on: &AnalyticSurface) -> Option<Box<dyn Surface>> {
         }
         // The kernel's own kind for these is the turned profile `s` is.
         AnalyticSurface::Revolved { .. } => return None,
+        // A thread's flank is a part of a helicoid, of its own turns: only the
+        // surface it came from knows which.
+        AnalyticSurface::Helicoid { .. } => return None,
     })
 }
 

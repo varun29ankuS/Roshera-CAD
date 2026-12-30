@@ -255,14 +255,14 @@ pub fn project_solid_edges(
                 // linear via the trait predicate so non-trivial Lines
                 // with offset/rotation are still recognised.
                 let is_linear = curve.is_linear(crate::math::Tolerance::default());
+                let t0 = edge.param_range.start;
+                let t1 = edge.param_range.end;
                 let n_samples = if is_linear {
                     2
                 } else {
-                    samples_per_curve.max(2)
+                    samples_per_curve.max(2) * crate::primitives::spiral::turns_in(curve, t0, t1)
                 };
 
-                let t0 = edge.param_range.start;
-                let t1 = edge.param_range.end;
                 let mut pts: Vec<[f64; 2]> = Vec::with_capacity(n_samples);
                 let mut sample_ok = true;
                 for i in 0..n_samples {

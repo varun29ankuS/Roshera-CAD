@@ -363,7 +363,10 @@ fn raw_tools() -> Vec<ToolSpec> {
                     },
                     "axis_origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "default": [0, 0, 0], "description": "point on the revolution axis [x,y,z] mm"},
                     "axis_direction": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "default": [0, 0, 1], "description": "revolution axis direction [x,y,z]"},
-                    "angle_deg": {"type": "number", "default": 360, "description": "sweep angle in degrees (profile_segments must be 360)"},
+                    "angle_deg": {"type": "number", "description": "sweep angle in degrees, 360 if omitted (profile_segments must be 360)"},
+                    "pitch": {"type": "number", "exclusiveMinimum": 0, "description": "with turns: sweep a thread instead, raised this many mm a turn; profile (straight sides, clear of the axis) is the section of its ridge or groove"},
+                    "turns": {"type": "number", "exclusiveMinimum": 0, "description": "with pitch: turns of the thread, whole or not"},
+                    "left_handed": {"type": "boolean", "description": "with pitch: a left-hand thread"},
                     "segments": {"type": "integer", "minimum": 3, "maximum": 512, "default": 96, "description": "angular tessellation count for the sampled path"},
                     "smooth": {"type": "boolean", "description": "sampled-profile mode: fit a smooth NURBS wall (needs bore_radius)"},
                     "bore_radius": {"type": "number", "description": "hollow bore radius (mm) for a smooth-walled tube (with smooth=true)"},
@@ -411,16 +414,22 @@ fn raw_tools() -> Vec<ToolSpec> {
             Core,
             Stable,
             Kernel,
-            "Round (fillet) edges with a constant radius; omit edge_ids to blend all edges. Identity-preserving.",
+            "Round (fillet) edges with a constant radius, a conic or a curvature-continuous section, or a ball over the face between two others; omit edge_ids to blend all edges. Identity-preserving.",
             json!({
                 "type": "object",
                 "properties": {
                     "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
-                    "radius": {"type": "number", "exclusiveMinimum": 0, "description": "fillet radius (mm)"},
+                    "radius": {"type": "number", "exclusiveMinimum": 0, "description": "fillet radius (mm); omit with reach or for a full round"},
                     "edge_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "edges to round (from select_edge or a render 'ids' legend); omit for ALL edges"},
+                    "faces": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 3, "description": "instead of edge_ids: the 2 faces to round between; or 3, the one between in the middle, and no radius for a full round"},
+                    "section": {"type": "string", "enum": ["circular", "conic", "curvature_continuous"], "description": "cross-section (default circular); conic needs rho"},
+                    "rho": {"type": "number", "description": "conic fullness, 0 to 1 (0.5 = parabola)"},
+                    "center_radius": {"type": "number", "exclusiveMinimum": 0, "description": "curvature_continuous: radius at the middle of the section (mm)"},
+                    "reach": {"type": "number", "exclusiveMinimum": 0, "description": "size by the distance to where the round meets each face, instead of radius (mm)"},
+                    "setback": {"type": "number", "exclusiveMinimum": 0, "description": "where three edges meet: start the corner patch this far along each edge (mm)"},
                     "mixed_corner": {"type": "string", "enum": ["hollow", "raised"], "description": "shape where convex and concave edges meet at one vertex: hollow (default) or raised"}
                 },
-                "required": ["part_id", "radius"]
+                "required": ["part_id"]
             }),
         ),
         t(
@@ -433,10 +442,29 @@ fn raw_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "part_id": {"type": "integer", "description": "kernel part id from list_parts"},
-                    "distance": {"type": "number", "exclusiveMinimum": 0, "description": "setback distance on each face (mm)"},
+                    "distance": {"type": "number", "exclusiveMinimum": 0, "description": "setback distance on each face (mm), for every edge"},
+                    "distances": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "description": "instead of distance: one per edge_ids entry, in the same order (mm)"},
                     "edge_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "edges to bevel; omit for ALL edges"}
                 },
-                "required": ["part_id", "distance"]
+                "required": ["part_id"]
+            }),
+        ),
+        t(
+            "extrude_face",
+            Core,
+            Stable,
+            Curated,
+            "Move one flat face of a part along its normal, the walls round it with it: a positive distance adds material, a negative one removes it. Identity-preserving.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {"type": "integer", "description": "integer part_id; or object_uuid"},
+                    "object_uuid": {"type": "string", "format": "uuid", "description": "part object uuid; or part_id"},
+                    "face_id": {"type": "integer", "minimum": 0, "description": "the flat face to move (from select_face or a render 'ids' legend)"},
+                    "distance": {"type": "number", "description": "how far (mm), not 0: positive out of the part, negative into it"},
+                    "acknowledge_unsound": {"type": "boolean", "description": "proceed on a part whose certificate is not sound"}
+                },
+                "required": ["face_id", "distance"]
             }),
         ),
         t(
@@ -1230,6 +1258,24 @@ fn raw_tools() -> Vec<ToolSpec> {
                     "params": {"type": "object", "description": "op params (lengths mm, angles radians)"}
                 },
                 "required": ["csketch_id", "op", "params"]
+            }),
+        ),
+        t(
+            "psketch_edit",
+            Sketch,
+            Stable,
+            Curated,
+            "Change or remove what a parametric sketch already has: list its constraints, set the value of one dimension, remove a constraint, delete entities.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "csketch_id": {"type": "string", "format": "uuid", "description": "csketch_id from psketch_begin"},
+                    "action": {"type": "string", "enum": ["list", "set_value", "remove_constraint", "delete"]},
+                    "constraint_id": {"type": "string", "format": "uuid", "description": "for set_value and remove_constraint"},
+                    "value": {"type": "number", "description": "for set_value: mm, or radians for an angle"},
+                    "entities": {"type": "array", "items": {"type": "object"}, "description": "for delete: entity refs, e.g. [{Line: uuid}]"}
+                },
+                "required": ["csketch_id", "action"]
             }),
         ),
         t(
@@ -3197,7 +3243,9 @@ mod tests {
         // (POST /api/drawings/{id}/edits).
         // 158 -> 159 (2026-12-28): drawing_scheme -- what a sheet's locations are
         // measured from (GET, PATCH, DELETE /api/drawings/{id}/scheme).
-        assert_eq!(tools.len(), 159, "expected 159 tools, got {}", tools.len());
+        // 159 -> 161 (2026-12-30): extrude_face (POST /api/geometry/face/extrude) and
+        // psketch_edit (a sketch's constraints and entities, changed or removed).
+        assert_eq!(tools.len(), 161, "expected 161 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3219,7 +3267,8 @@ mod tests {
         // 162 -> 167 (2026-12-08, part graph): 155 table rows.
         // 168 -> 170 (2026-12-28, written notes, several edits at once): 158 table rows.
         // 170 -> 171 (2026-12-28, drawing_scheme): 159 table rows.
-        assert_eq!(tools.len(), 171, "159 table rows + 12 assembly definitions");
+        // 171 -> 173 (2026-12-30, extrude_face, psketch_edit): 161 table rows.
+        assert_eq!(tools.len(), 173, "161 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

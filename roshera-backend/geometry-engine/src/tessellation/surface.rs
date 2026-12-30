@@ -13460,6 +13460,21 @@ struct LoopChord {
     tb: f64,
 }
 
+/// Whether an edge of a face on `surface` is a thread's edge that is straight in
+/// its `(u, v)`: a spiral about the surface's own axis, the only one that lies in
+/// a helicoid, a cylinder or a cone.
+fn thread_edge_is_straight(
+    surface: &dyn Surface,
+    curve: &dyn crate::primitives::curve::Curve,
+) -> bool {
+    use crate::primitives::surface::SurfaceType;
+    curve.as_any().is::<crate::primitives::spiral::Spiral>()
+        && matches!(
+            surface.surface_type(),
+            SurfaceType::Helicoid | SurfaceType::Cylinder | SurfaceType::Cone
+        )
+}
+
 /// The chords [`get_loop_polygon_2d`] samples every loop of `face` into,
 /// [`LOOP_SAMPLES_PER_EDGE`] equal steps per edge, each with its edge's
 /// `(u, v)` deviation from it at the step's middle (the middle and the far
@@ -13513,7 +13528,9 @@ fn loop_chords(
             // A line on a plane, a cylinder or a cone is straight in their
             // `(u, v)` (a ruling, on the two round ones): its chords are the
             // edge itself.
-            if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>() {
+            if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>()
+                || thread_edge_is_straight(surface, curve)
+            {
                 continue;
             }
             // In the loop's direction, as the polygon runs.
@@ -14330,7 +14347,9 @@ impl<'a> FaceMembership<'a> {
                 else {
                     continue;
                 };
-                if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>() {
+                if straight_in_uv && curve.as_any().is::<crate::primitives::curve::Line>()
+                    || thread_edge_is_straight(surface, curve)
+                {
                     continue;
                 }
                 let forward = loop_data.orientations.get(k).copied().unwrap_or(true);
@@ -15173,9 +15192,13 @@ pub(crate) fn project_loop_uv_unwrapped(
         edge_store,
         curve_store,
         surface,
-        |_, t_a, t_b| {
+        |curve, t_a, t_b| {
+            // To a turn, of a thread's edge: unwrapping needs less than half a
+            // turn between two samples.
+            let turns = crate::primitives::spiral::turns_in(curve, t_a, t_b);
+            let (n, upper) = (intervals * turns, intervals * (turns - 1) + upper);
             (0..upper)
-                .map(|i| t_a + (i as f64) * (t_b - t_a) / (intervals as f64))
+                .map(|i| t_a + (i as f64) * (t_b - t_a) / (n as f64))
                 .collect()
         },
     )
@@ -15362,10 +15385,11 @@ pub(crate) fn polygon_signed_area_uv(polygon: &[(f64, f64)]) -> f64 {
 /// Largest number of periodic lifts of a query parameter this module will
 /// ever test against one loop polygon. A trim loop that spans more than a
 /// couple of periods in one parameter is not something any construction path
-/// in this kernel mints (a full-circle face spans exactly one), so the cap is
-/// pure defence against a corrupt polygon turning the shift enumeration into
-/// an unbounded loop — it is never reached by real geometry.
-const MAX_PERIODIC_LIFTS: usize = 8;
+/// in this kernel mints but a thread's (a full-circle face spans exactly one),
+/// whose crest runs on for as many turns as it has. The cap is pure defence
+/// against a corrupt polygon turning the shift enumeration into an unbounded
+/// loop — it is never reached by real geometry.
+const MAX_PERIODIC_LIFTS: usize = crate::operations::thread::MOST_TURNS as usize + 2;
 
 /// Every lift `q + k * period` of `q` that lands inside `[lo, hi]`, in
 /// increasing `k`.

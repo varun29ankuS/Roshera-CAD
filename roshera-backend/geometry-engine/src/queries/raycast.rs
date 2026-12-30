@@ -2,7 +2,8 @@
 //! channel's foundation.
 //!
 //! A ray is intersected with each face's surface EXACTLY -- closed forms for
-//! plane / sphere / cylinder / cone (quadratics) and torus (quartic), the same
+//! plane / sphere / cylinder / cone (quadratics) and torus (quartic), the
+//! stretches a helicoid (a thread's flank) crosses the ray once each on, the same
 //! closed forms for blend surfaces that lie on one of those (a spherical
 //! fillet on its sphere, a toroidal fillet round a circle on its torus, a
 //! fillet along a straight edge on its cylinder), and subdivision of the
@@ -99,6 +100,12 @@ fn surface_ray_roots(
                 on_carrier: false,
             })
             .collect());
+    }
+    if let Some(h) = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::helicoid::Helicoid>()
+    {
+        return helicoid_ray_roots(h, o, d);
     }
     if ruled_between_closed_rails(surface) {
         return Err(
@@ -924,6 +931,60 @@ fn ruled_nurbs(
     .ok()
 }
 
+/// The crossings of the ray with a thread's flank. The flank stands within a
+/// piece of a cylinder about its axis; over the stretch of the ray in that piece
+/// every meeting is found
+/// ([`line`](crate::operations::boolean_general::screw::line)). A ray that runs
+/// in the surface crosses it nowhere, as one in a plane.
+fn helicoid_ray_roots(
+    h: &crate::primitives::helicoid::Helicoid,
+    o: Point3,
+    d: Vector3,
+) -> Result<Vec<RayRoot>, &'static str> {
+    use crate::operations::boolean_general::{screw, surface::AnalyticSurface};
+    let f = &h.form;
+    let (low, high) = screw::heights(f.slope, f.rise, h.u, h.v);
+    // A little over, so that no meeting is at an end of the stretch.
+    let over = 1e-3 * (h.v.1 + high - low);
+    let w = o - f.origin;
+    let (up, along) = (w.dot(&f.z), d.dot(&f.z));
+    let (out, away) = (w - f.z * up, d - f.z * along);
+    let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+    if along != 0.0 {
+        let (a, b) = ((low - over - up) / along, (high + over - up) / along);
+        (from, to) = (a.min(b), a.max(b));
+    } else if up < low - over || up > high + over {
+        return Ok(Vec::new());
+    }
+    let (a, b) = (away.dot(&away), out.dot(&away));
+    let reach = h.v.1 + over;
+    let c = out.dot(&out) - reach * reach;
+    if a > 0.0 && b * b - a * c > 0.0 {
+        let half = (b * b - a * c).sqrt();
+        (from, to) = (from.max((-b - half) / a), to.min((-b + half) / a));
+    } else if c > 0.0 {
+        return Ok(Vec::new());
+    }
+    if !(to > from) {
+        return Ok(Vec::new());
+    }
+    let s = AnalyticSurface::from_surface(h).map_err(|_| "not a sound helicoid")?;
+    let found = screw::line(o, d, (from, to), &s)
+        .map_err(|_| "the ray crosses more turns than are searched")?;
+    if found.whole {
+        return Ok(Vec::new());
+    }
+    Ok(found
+        .ts
+        .into_iter()
+        .map(|(t, _)| RayRoot {
+            t,
+            uv: Some(f.invert(o + d * t)),
+            on_carrier: false,
+        })
+        .collect())
+}
+
 /// The parameters of a point found ON `surface` (or on its carrier), and
 /// whether they place it there: `None` when the surface cannot invert the
 /// point or, for a carrier point, when its parameters do not give the point
@@ -1230,6 +1291,19 @@ pub fn raycast_all(
     direction: Vector3,
 ) -> Result<Vec<RayHit>, RayUndecided> {
     raycast_all_in(&FaceTrimCache::new(model), solid_id, origin, direction)
+}
+
+/// [`raycast_all`] for each of `rays`, in order, the solid's faces prepared once
+/// for all of them.
+pub fn raycast_all_many(
+    model: &BRepModel,
+    solid_id: SolidId,
+    rays: &[(Point3, Vector3)],
+) -> Result<Vec<Vec<RayHit>>, RayUndecided> {
+    let cache = FaceTrimCache::new(model);
+    rays.iter()
+        .map(|&(o, d)| raycast_all_in(&cache, solid_id, o, d))
+        .collect()
 }
 
 /// [`raycast_all`] through a [`FaceTrimCache`] kept across many rays of one

@@ -12,6 +12,7 @@ use geometry_engine::primitives::curve::{
     Arc, Circle, Curve, Ellipse, Line, NurbsCurve, ParameterRange, Polyline,
 };
 use geometry_engine::primitives::qsic_curve::{Chart, QsicCurve, ResolvedQuadric};
+use geometry_engine::primitives::spiral::Spiral;
 use serde::{Deserialize, Serialize};
 use shared_types::ExportError;
 use std::f64::consts::TAU;
@@ -165,6 +166,16 @@ pub enum CurveRow {
     /// Where two surfaces meet and no closed form holds: the points it is
     /// solved between, proved again on the way in.
     Solved(Box<KeptBranch>),
+    /// A spiral about an axis: `radius[0] + radius[1]·t` from it and
+    /// `height[0] + height[1]·t` along it, `t` the angle from `x_axis`.
+    Spiral {
+        origin: Num3,
+        axis: Num3,
+        x_axis: Num3,
+        radius: [f64; 2],
+        height: [f64; 2],
+        range: [f64; 2],
+    },
     /// The place of a curve an operation left behind: no edge and no face
     /// uses it, and it is of a kind the file has no row for. It keeps the
     /// ids of the curves after it. See [`stand_in`].
@@ -291,6 +302,15 @@ impl CurveRow {
             }
         } else if let Some(q) = any.downcast_ref::<QsicCurve>() {
             Self::Quartic(Box::new(QuarticRow::of(q)))
+        } else if let Some(s) = any.downcast_ref::<Spiral>() {
+            Self::Spiral {
+                origin: xyz(s.origin),
+                axis: xyz(s.z),
+                x_axis: xyz(s.x),
+                radius: [s.r0, s.r1],
+                height: [s.z0, s.z1],
+                range: [s.range.start, s.range.end],
+            }
         } else if let Some(b) = any.downcast_ref::<SweptBranch>() {
             Self::Swept(Box::new(b.clone()))
         } else if let Some(b) = any.downcast_ref::<SolvedBranch>() {
@@ -454,6 +474,23 @@ impl CurveRow {
             Self::Solved(b) => Box::new(SolvedBranch::from_kept(b).ok_or_else(|| {
                 refused("a solved curve is not proved to join its points".to_string())
             })?),
+            Self::Spiral {
+                origin,
+                axis,
+                x_axis,
+                radius,
+                height,
+                range,
+            } => Box::new(
+                Spiral::new(
+                    vec3(*origin),
+                    (vec3(*x_axis), vec3(*axis)),
+                    (radius[0], radius[1]),
+                    (height[0], height[1]),
+                    (range[0], range[1]),
+                )
+                .map_err(|e| refused(e.to_string()))?,
+            ),
             Self::Unused => Box::new(stand_in()),
         })
     }
@@ -466,7 +503,7 @@ impl CurveRow {
             | Self::BSpline { range, .. }
             | Self::Nurbs { range, .. }
             | Self::Polyline { range, .. } => range.as_ref(),
-            Self::Ellipse { range, .. } => Some(range),
+            Self::Ellipse { range, .. } | Self::Spiral { range, .. } => Some(range),
             Self::Quartic(_) | Self::Swept(_) | Self::Solved(_) | Self::Unused => None,
         }
     }

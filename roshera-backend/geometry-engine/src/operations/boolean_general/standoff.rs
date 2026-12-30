@@ -973,7 +973,7 @@ fn ways(net: &Net, on: &AnalyticSurface, margin: f64) -> Option<Vec<Way>> {
             }
         }
         // No proof is worked out for the others: only their boxes tell.
-        AnalyticSurface::Revolved { .. } => {}
+        AnalyticSurface::Revolved { .. } | AnalyticSurface::Helicoid { .. } => {}
     }
     Some(out)
 }

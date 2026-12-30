@@ -520,6 +520,38 @@ enum FaceClassification {
     OnBoundary,
 }
 
+/// Whether a face of `solid` is a thread's flank. This pipeline has no such
+/// surface: it would read one through its samples and answer with a part a
+/// little off.
+fn has_a_thread(model: &BRepModel, solid: SolidId) -> bool {
+    let Some(s) = model.solids.get(solid) else {
+        return false;
+    };
+    std::iter::once(s.outer_shell)
+        .chain(s.inner_shells.iter().copied())
+        .chain(s.peer_shells.iter().copied())
+        .filter_map(|shell| model.shells.get(shell))
+        .flat_map(|shell| shell.faces.iter())
+        .filter_map(|&f| model.surfaces.get(model.faces.get(f)?.surface_id))
+        .any(|on| on.as_any().is::<crate::primitives::helicoid::Helicoid>())
+}
+
+/// A thread's boolean, by the pipeline that has its surface. What it refuses is
+/// refused by its reason, nothing changed: there is no other way to try.
+fn threaded(
+    model: &mut BRepModel,
+    a: SolidId,
+    b: SolidId,
+    operation: BooleanOp,
+    options: BooleanOptions,
+) -> OperationResult<SolidId> {
+    use super::boolean_general::{boolean, GeneralBooleanError};
+    boolean(model, a, b, operation, options).map_err(|e| match e {
+        GeneralBooleanError::EmptyResult => OperationError::EmptyResult,
+        other => OperationError::NotImplemented(format!("this cut of a threaded part: {other}")),
+    })
+}
+
 pub fn boolean_operation(
     model: &mut BRepModel,
     solid_a: SolidId,
@@ -532,6 +564,9 @@ pub fn boolean_operation(
         "boolean_operation: ENTRY op={:?} solid_a={} solid_b={}",
         operation, solid_a, solid_b,
     );
+    if has_a_thread(model, solid_a) || has_a_thread(model, solid_b) {
+        return threaded(model, solid_a, solid_b, operation, options);
+    }
 
     // Drop any GWN operand triangles cached for this model by a previous op
     // (SolidIds may be reused after the model mutates), and again however

@@ -21,6 +21,7 @@ pub mod delete;
 pub mod draft;
 mod edge_room;
 pub mod extrude;
+mod face_move;
 pub mod fillet;
 mod fillet_clearance;
 pub mod fillet_robust;
@@ -38,9 +39,19 @@ pub mod pattern;
 pub mod profile_check;
 pub(crate) mod result_names;
 pub mod revolve;
+// The shapes a blend can have square to its edge: conic and G2 sections.
+pub mod section_round;
+// One ball over a whole face: between two faces that do not touch, and full rounds.
+pub mod strip_round;
+// Corners where three fillets stop short and one smooth patch takes over.
+mod set_back_corner;
+mod set_back_smooth;
+// Chamfer corners where every edge has a distance of its own.
 mod slanted_end;
 pub mod sweep;
+pub mod thread;
 pub mod transform;
+mod uneven_corner;
 mod varying_round;
 mod wedge;
 
@@ -50,6 +61,7 @@ pub mod intersect;
 pub mod project;
 pub mod section;
 mod section_fill;
+mod section_flank;
 mod section_graph;
 pub mod sew;
 

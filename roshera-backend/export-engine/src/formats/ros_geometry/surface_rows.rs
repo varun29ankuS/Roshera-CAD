@@ -12,6 +12,7 @@ use geometry_engine::primitives::blending_surfaces::{
 use geometry_engine::primitives::fillet_surfaces::{
     CylindricalFillet, SphericalFillet, ToroidalFillet, VariableRadiusFillet,
 };
+use geometry_engine::primitives::helicoid::{Helicoid, HelicoidForm};
 use geometry_engine::primitives::surface::{
     Cone, ContinuityAnalysis, Cylinder, GeneralNurbsSurface, Plane, RuledSurface, Sphere, Surface,
     SurfaceOfRevolution, Torus,
@@ -98,6 +99,17 @@ pub enum SurfaceRow {
     Ruled {
         curve1: CurveRow,
         curve2: CurveRow,
+    },
+    /// A thread's flank: the point at the angle `u` from `x_axis` and the
+    /// distance `v` from the axis is `slope·v + rise·u` along it.
+    Helicoid {
+        origin: Num3,
+        axis: Num3,
+        x_axis: Num3,
+        slope: f64,
+        rise: f64,
+        u: [f64; 2],
+        v: [f64; 2],
     },
     /// The kernel's `CylindricalFillet`.
     RollingFillet {
@@ -343,6 +355,16 @@ impl SurfaceRow {
                 curve1: CurveRow::of(&*r.curve1)?,
                 curve2: CurveRow::of(&*r.curve2)?,
             }
+        } else if let Some(h) = any.downcast_ref::<Helicoid>() {
+            Self::Helicoid {
+                origin: xyz(h.form.origin),
+                axis: xyz(h.form.z),
+                x_axis: xyz(h.form.x),
+                slope: h.form.slope,
+                rise: h.form.rise,
+                u: h.u.into(),
+                v: h.v.into(),
+            }
         } else {
             return Self::read_blend(surface, depth);
         })
@@ -504,6 +526,21 @@ impl SurfaceRow {
                     height_limits: *height_limits,
                     angle_limits: *angle_limits,
                 })
+            }
+            Self::Helicoid {
+                origin,
+                axis,
+                x_axis,
+                slope,
+                rise,
+                u,
+                v,
+            } => {
+                let bad = |e: geometry_engine::math::MathError| refused(e.to_string());
+                let form =
+                    HelicoidForm::new(vec3(*origin), (vec3(*x_axis), vec3(*axis)), *slope, *rise)
+                        .map_err(bad)?;
+                Box::new(Helicoid::new(form, (u[0], u[1]), (v[0], v[1])).map_err(bad)?)
             }
             Self::Sphere {
                 center,

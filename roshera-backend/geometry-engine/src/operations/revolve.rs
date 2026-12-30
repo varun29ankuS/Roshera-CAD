@@ -42,7 +42,8 @@ pub struct RevolveOptions {
     /// Number of segments for discretization
     pub segments: u32,
 
-    /// Helical pitch (0 for pure rotation)
+    /// Helical pitch: how far each whole turn goes along the axis (0 for pure
+    /// rotation). `angle` may then be many turns.
     pub pitch: f64,
 
     /// Whether to create end caps for partial revolutions
@@ -108,12 +109,12 @@ pub fn revolve_face(
         }
 
         // Create revolved solid
-        let solid_id = if options.pitch.abs() < 1e-10 {
+        let solid_id = if options.pitch == 0.0 {
             // Pure revolution
             create_revolution(model, &face, face_id, &options)?
         } else {
             // Helical sweep
-            create_helical_sweep(model, &face, face_id, &options)?
+            create_helical_sweep(model, &face, &options)?
         };
 
         // PILLAR 1: a revolution is a designed surface.
@@ -2603,185 +2604,101 @@ fn build_revolution_cap(
     Ok(face_id)
 }
 
-/// Create a helical sweep — revolve with axial translation (pitch per revolution)
+/// A revolve with a pitch: the face's outline turned about the axis and raised
+/// along it ([`super::thread`]). Its outline must be straight-sided, whole, and
+/// in one half plane through the axis.
 fn create_helical_sweep(
     model: &mut BRepModel,
     base_face: &Face,
-    _base_face_id: FaceId,
     options: &RevolveOptions,
 ) -> OperationResult<SolidId> {
-    let segments = options.segments.max(4);
-    let angle_step = options.angle / segments as f64;
-    // Axial translation per angle step
-    let pitch_step = options.pitch * (angle_step / (2.0 * std::f64::consts::PI));
-
-    let outer_loop = model
+    let refuse = |what: &str| {
+        Err(OperationError::InvalidGeometry(format!(
+            "revolve with a pitch: {what}"
+        )))
+    };
+    if !options.cap_ends {
+        return refuse("the ends cannot be left open; the sweep is a closed solid");
+    }
+    if !base_face.inner_loops.is_empty() {
+        return refuse("a profile with holes in it is not swept");
+    }
+    let outline = model
         .loops
         .get(base_face.outer_loop)
-        .ok_or_else(|| OperationError::InvalidGeometry("Face loop not found".into()))?
-        .clone();
-
-    let mut shell_faces = Vec::new();
-
-    // Generate faces for each segment by composing rotation + translation
-    for seg in 0..segments {
-        let angle = angle_step * seg as f64;
-        let next_angle = angle_step * (seg + 1) as f64;
-        let axial_offset = pitch_step * seg as f64;
-        let next_axial = pitch_step * (seg + 1) as f64;
-
-        // Build combined transforms: rotate then translate along axis
-        let rot = Matrix4::from_axis_angle(&options.axis_direction, angle)?;
-        let next_rot = Matrix4::from_axis_angle(&options.axis_direction, next_angle)?;
-        let translate = Matrix4::from_translation(&(options.axis_direction * axial_offset));
-        let next_translate = Matrix4::from_translation(&(options.axis_direction * next_axial));
-        let xform = translate * rot;
-        let next_xform = next_translate * next_rot;
-
-        // Create faces for each edge in the profile loop. The loop index
-        // `i` is folded into error messages so revolve failures point to a
-        // specific profile edge rather than the abstract "edge not found".
-        for (i, &edge_id) in outer_loop.edges.iter().enumerate() {
-            let edge = model
-                .edges
-                .get(edge_id)
-                .ok_or_else(|| {
-                    OperationError::InvalidGeometry(format!(
-                        "revolve: edge {} (profile slot {}) not found",
-                        edge_id, i
-                    ))
-                })?
-                .clone();
-
-            // Get edge endpoints and transform them
-            let ps_arr = model
-                .vertices
-                .get_position(edge.start_vertex)
-                .ok_or_else(|| {
-                    OperationError::InvalidGeometry(format!(
-                        "revolve: start vertex {} of edge {} (profile slot {}) not found",
-                        edge.start_vertex, edge_id, i
-                    ))
-                })?;
-            let pe_arr = model
-                .vertices
-                .get_position(edge.end_vertex)
-                .ok_or_else(|| {
-                    OperationError::InvalidGeometry(format!(
-                        "revolve: end vertex {} of edge {} (profile slot {}) not found",
-                        edge.end_vertex, edge_id, i
-                    ))
-                })?;
-            let p_start = Vector3::new(ps_arr[0], ps_arr[1], ps_arr[2]);
-            let p_end = Vector3::new(pe_arr[0], pe_arr[1], pe_arr[2]);
-
-            let p1 = xform.transform_point(&p_start);
-            let p2 = xform.transform_point(&p_end);
-            let p3 = next_xform.transform_point(&p_end);
-            let p4 = next_xform.transform_point(&p_start);
-
-            // Create quad face from these 4 points
-            let v1 = model.vertices.add(p1.x, p1.y, p1.z);
-            let v2 = model.vertices.add(p2.x, p2.y, p2.z);
-            let v3 = model.vertices.add(p3.x, p3.y, p3.z);
-            let v4 = model.vertices.add(p4.x, p4.y, p4.z);
-
-            use crate::primitives::curve::Line;
-            use crate::primitives::edge::EdgeOrientation;
-            use crate::primitives::r#loop::LoopType;
-            use crate::primitives::surface::Plane;
-
-            let l1 = model.curves.add(Box::new(Line::new(p1, p2)));
-            let l2 = model.curves.add(Box::new(Line::new(p2, p3)));
-            let l3 = model.curves.add(Box::new(Line::new(p3, p4)));
-            let l4 = model.curves.add(Box::new(Line::new(p4, p1)));
-
-            let e1 = model.edges.add(Edge::new_auto_range(
-                0,
-                v1,
-                v2,
-                l1,
-                EdgeOrientation::Forward,
-            ));
-            let e2 = model.edges.add(Edge::new_auto_range(
-                0,
-                v2,
-                v3,
-                l2,
-                EdgeOrientation::Forward,
-            ));
-            let e3 = model.edges.add(Edge::new_auto_range(
-                0,
-                v3,
-                v4,
-                l3,
-                EdgeOrientation::Forward,
-            ));
-            let e4 = model.edges.add(Edge::new_auto_range(
-                0,
-                v4,
-                v1,
-                l4,
-                EdgeOrientation::Forward,
-            ));
-
-            let mut face_loop = Loop::new(0, LoopType::Outer);
-            face_loop.add_edge(e1, true);
-            face_loop.add_edge(e2, true);
-            face_loop.add_edge(e3, true);
-            face_loop.add_edge(e4, true);
-            let loop_id = model.loops.add(face_loop);
-
-            // Create planar surface from the quad normal
-            let n = (p2 - p1).cross(&(p4 - p1));
-            let normal = if n.magnitude_squared() > 1e-20 {
-                n.normalize()?
-            } else {
-                Vector3::Z
-            };
-            let surf = Plane::from_point_normal(p1, normal)?;
-
-            // Outward target: radially outward from the revolution axis
-            // at the quad centroid. Project the centroid onto the axis
-            // line; the perpendicular component is the radial outward
-            // direction. Fall back to `normal` if the quad straddles the
-            // axis (radius below tolerance) so the orientation pick
-            // degrades gracefully.
-            let centroid = (p1 + p2 + p3 + p4) * 0.25;
-            let to_centroid = centroid - options.axis_origin;
-            let axial = to_centroid.dot(&options.axis_direction) * options.axis_direction;
-            let radial = to_centroid - axial;
-            let outward_target = if radial.magnitude_squared() > 1e-20 {
-                radial
-            } else {
-                normal
-            };
-            let surf_box: Box<dyn Surface> = Box::new(surf);
-            let orientation = orient_face_for_outward(surf_box.as_ref(), outward_target)?;
-            let surf_id = model.surfaces.add(surf_box);
-
-            let face = Face::new(0, surf_id, loop_id, orientation);
-            let face_id = model.faces.add(face);
-            // Measure the minted face's parametric domain from its own boundary
-            // loop - see `measure_and_set_face_uv_bounds`.
-            crate::tessellation::surface::measure_and_set_face_uv_bounds(model, face_id);
-            shell_faces.push(face_id);
+        .ok_or_else(|| OperationError::InvalidGeometry("Face loop not found".into()))?;
+    let mut corners = Vec::with_capacity(outline.edges.len());
+    for (&id, &along) in outline.edges.iter().zip(&outline.orientations) {
+        let edge = model
+            .edges
+            .get(id)
+            .ok_or_else(|| OperationError::InvalidGeometry("Edge not found".into()))?;
+        let straight = model
+            .curves
+            .get(edge.curve_id)
+            .is_some_and(|c| c.is_linear(options.common.tolerance));
+        if !straight {
+            return refuse("only straight-sided profiles are swept; this one has a curved side");
         }
+        let first = if along {
+            edge.start_vertex
+        } else {
+            edge.end_vertex
+        };
+        let at = model
+            .vertices
+            .get_position(first)
+            .ok_or_else(|| OperationError::InvalidGeometry("Vertex not found".into()))?;
+        corners.push(Point3::from(at));
     }
-
-    // Build shell and solid
-    let shell_type = if options.cap_ends {
-        ShellType::Closed
-    } else {
-        ShellType::Open
+    let axis = options.axis_direction.normalize()?;
+    let split = |p: Point3| {
+        let w = p - options.axis_origin;
+        let h = w.dot(&axis);
+        (w - axis * h, h)
     };
-    let mut shell = Shell::new(0, shell_type);
-    for &fid in &shell_faces {
-        shell.add_face(fid);
+    // The way out is towards the farthest corner.
+    let out = corners
+        .iter()
+        .map(|&p| split(p).0)
+        .fold(Vector3::ZERO, |far, w| {
+            if w.magnitude() > far.magnitude() {
+                w
+            } else {
+                far
+            }
+        })
+        .normalize()?;
+    let across = axis.cross(&out);
+    if corners
+        .iter()
+        .any(|&p| split(p).0.dot(&across).abs() > options.common.tolerance.distance())
+    {
+        return refuse("the profile does not lie in a plane through the axis");
     }
-    let shell_id = model.shells.add(shell);
-    let solid = Solid::new(0, shell_id);
-    Ok(model.solids.add(solid))
+    let from = if options.symmetric {
+        -0.5 * options.angle
+    } else {
+        0.0
+    };
+    let spec = super::thread::ThreadSpec {
+        origin: options.axis_origin,
+        axis,
+        out,
+        profile: corners
+            .iter()
+            .map(|&p| {
+                let (w, h) = split(p);
+                [w.dot(&out), h]
+            })
+            .collect(),
+        rise: options.pitch / std::f64::consts::TAU,
+        from,
+        to: from + options.angle,
+    };
+    let solid = super::thread::sweep(model, &spec)?;
+    super::thread::verified(model, solid, &spec)?;
+    Ok(solid)
 }
 
 /// Create surface(s) by revolving an edge
@@ -3416,7 +3333,13 @@ fn validate_revolve_inputs(
     }
 
     // Check angle is valid
-    if options.angle <= 0.0 || options.angle > std::f64::consts::TAU * 2.0 {
+    // A plain part closes on itself after a turn; a thread goes on.
+    let most = if options.pitch == 0.0 {
+        std::f64::consts::TAU * 2.0
+    } else {
+        std::f64::consts::TAU * super::thread::MOST_TURNS
+    };
+    if options.angle <= 0.0 || options.angle > most {
         return Err(OperationError::InvalidGeometry(
             "Invalid revolution angle".to_string(),
         ));
@@ -3808,100 +3731,63 @@ mod tests {
         assert!(matches!(result, Err(OperationError::InvalidGeometry(_))));
     }
 
+    /// A pitched revolve is a closed solid of shared faces, of the volume the
+    /// profile sweeps: 2 by 0.5 at a mean radius of 3, over three turns.
     #[test]
-    fn revolve_profile_helical_sweep_creates_solid() {
-        // Non-zero pitch routes through create_helical_sweep.
+    fn a_revolve_with_a_pitch_is_a_watertight_solid() {
         let mut model = BRepModel::new();
         let edges = make_offset_rectangle(&mut model);
+        let turns = 3.0;
         let opts = RevolveOptions {
-            angle: std::f64::consts::TAU,
-            pitch: 1.0,
-            segments: 8,
-            cap_ends: false,
-            common: CommonOptions {
-                validate_result: false,
-                ..Default::default()
-            },
+            angle: std::f64::consts::TAU * turns,
+            pitch: 1.5,
             ..Default::default()
         };
-        let solid_id = revolve_profile(&mut model, edges, opts).expect("helical");
-        assert!(model.solids.get(solid_id).is_some());
-    }
-
-    /// TRIPWIRE — what `create_helical_sweep` actually produces, MEASURED,
-    /// so the api-server's typed refusal of `pitch`/`turns` on
-    /// `POST /api/geometry/revolve` rests on evidence and not on a reading
-    /// of the code. Two independent defects:
-    ///
-    ///   1. Every quad mints FRESH vertices (`model.vertices.add`) and four
-    ///      fresh edges, so adjacent angular steps and adjacent profile
-    ///      slots share NOTHING — each edge belongs to exactly one face.
-    ///      That is a face soup, not a shell.
-    ///   2. No start/end cap is ever built, and for a helix the two end
-    ///      profiles are axially displaced, so the tube cannot close on
-    ///      itself the way a 360° pure revolution does.
-    ///
-    /// Consequently `validate_result: true` REFUSES the output. If this
-    /// test ever goes red because the sweep started producing a watertight
-    /// welded solid, that is the signal to replace the api-server refusal
-    /// with a real helical route — not to weaken this assertion.
-    #[test]
-    fn helical_sweep_is_not_a_watertight_solid() {
-        // (1) Validation refuses the helical output.
-        let mut model = BRepModel::new();
-        let edges = make_offset_rectangle(&mut model);
-        let opts = RevolveOptions {
-            angle: std::f64::consts::TAU,
-            pitch: 1.0,
-            segments: 8,
-            cap_ends: true,
-            ..Default::default() // common.validate_result defaults to true
-        };
-        let err = revolve_profile(&mut model, edges, opts)
-            .expect_err("a helical sweep must NOT pass solid validation");
-        assert!(
-            matches!(err, OperationError::InvalidBRep(_)),
-            "helical sweep must fail B-Rep validation, got {err:?}"
-        );
-
-        // (2) The unvalidated shell is a face soup: no edge is shared.
-        let mut model = BRepModel::new();
-        let edges = make_offset_rectangle(&mut model);
-        let segments = 8_u32;
-        let opts = RevolveOptions {
-            angle: std::f64::consts::TAU,
-            pitch: 1.0,
-            segments,
-            cap_ends: true,
-            common: CommonOptions {
-                validate_result: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let solid_id = revolve_profile(&mut model, edges, opts).expect("unvalidated helical build");
-        let solid = model.solids.get(solid_id).expect("solid");
-        let shell = model.shells.get(solid.outer_shell).expect("shell");
+        let solid = revolve_profile(&mut model, edges, opts).expect("a thread");
+        let shell = model.solids.get(solid).expect("solid").outer_shell;
+        let faces = &model.shells.get(shell).expect("shell").faces;
         assert_eq!(
-            shell.faces.len(),
-            (segments as usize) * 4,
-            "one free quad per profile slot per angular step, and no caps"
+            faces.len(),
+            6,
+            "four walls and two ends, whatever the turns"
         );
-        let mut edge_uses: std::collections::HashMap<EdgeId, usize> =
-            std::collections::HashMap::new();
-        for &fid in &shell.faces {
-            let f = model.faces.get(fid).expect("face");
-            let l = model.loops.get(f.outer_loop).expect("loop");
-            for &eid in &l.edges {
-                *edge_uses.entry(eid).or_insert(0) += 1;
+        let mut uses = std::collections::HashMap::new();
+        for &f in faces {
+            let lp = model.faces.get(f).expect("face").outer_loop;
+            for &e in &model.loops.get(lp).expect("loop").edges {
+                *uses.entry(e).or_insert(0) += 1;
             }
         }
-        assert!(
-            edge_uses.values().all(|&n| n == 1),
-            "a closed shell needs every edge used TWICE; the helical sweep \
-             uses each of its {} edges exactly once (nothing is welded)",
-            edge_uses.len()
-        );
+        assert_eq!(uses.len(), 12);
+        assert!(uses.values().all(|&n| n == 2), "every edge is shared");
+        let is = crate::primitives::boundary_mass_properties::integrate_solid_exact_boundary(
+            solid, &model, 1.0,
+        )
+        .expect("measured")
+        .properties
+        .volume;
+        let should = std::f64::consts::TAU * turns * 3.0 * 2.0;
+        assert!((is - should).abs() < 1e-9 * should, "{is} against {should}");
+    }
+
+    /// The rectangle is one high: a pitch of one makes each turn touch the
+    /// next, and open ends are not a solid.
+    #[test]
+    fn a_pitched_revolve_that_is_no_solid_is_refused() {
+        for (pitch, cap_ends, says) in [(1.0, true, "runs into"), (1.5, false, "open")] {
+            let mut model = BRepModel::new();
+            let edges = make_offset_rectangle(&mut model);
+            let opts = RevolveOptions {
+                pitch,
+                cap_ends,
+                ..Default::default()
+            };
+            let why = revolve_profile(&mut model, edges, opts)
+                .expect_err("refused")
+                .to_string();
+            assert!(why.contains(says), "{why}");
+            assert_eq!(model.solids.len(), 0, "the model is as it was");
+        }
     }
 
     #[test]

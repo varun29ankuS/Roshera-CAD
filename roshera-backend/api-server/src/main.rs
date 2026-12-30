@@ -75,6 +75,7 @@ mod failed_ops_tests;
 mod fillet_payload;
 #[cfg(test)]
 mod fillet_radius_harness;
+mod fillet_shape;
 mod frame;
 #[cfg(test)]
 mod gate3_drift_set_equality_tests;
@@ -3092,6 +3093,9 @@ async fn mirror_solid(
 ///   ] }
 /// ```
 ///
+/// Other sections, sizes, corners and rounds between faces: see
+/// [`fillet_shape`].
+///
 /// The wire shape mirrors `timeline_engine::BlendRadiusDto` exactly so
 /// the same payload survives a timeline replay round-trip. Backward
 /// compatibility for bare-number radii is baked into the DTO's manual
@@ -3269,6 +3273,9 @@ struct FilletPlan {
     seam_continuity: geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity,
     graceful_corner_skip: bool,
     mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape,
+    /// Section, reach, set-back corners, and the faces of a round between faces
+    /// (which has no `edges`: they are looked up on the model).
+    shape: fillet_shape::FilletShape,
 }
 
 /// Read a fillet request into its plan (every wire-shape check).
@@ -3290,11 +3297,14 @@ fn fillet_plan(
         )
     })?;
 
-    let edges_raw = payload
-        .get("edges")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ApiError::missing_field("edges"))?;
-    if edges_raw.is_empty() {
+    let shape = fillet_shape::FilletShape::read(payload)?;
+    let none = Vec::new();
+    let edges_raw = match payload.get("edges").and_then(|v| v.as_array()) {
+        Some(edges) => edges,
+        None if !shape.faces.is_empty() => &none,
+        None => return Err(ApiError::missing_field("edges")),
+    };
+    if edges_raw.is_empty() && shape.faces.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
             "'edges' must contain at least one EdgeId".to_string(),
@@ -3350,7 +3360,13 @@ fn fillet_plan(
     // mutual-exclusion) is encapsulated in
     // `fillet_payload::parse_fillet_radii`. See that module's
     // `tests/` for the full shape harness.
-    let radii_parsed = fillet_payload::parse_fillet_radii(&payload, edges.len())?;
+    let radii_parsed = match shape.stand_in() {
+        Some(radius) => fillet_payload::parse_fillet_radii(
+            &serde_json::json!({ "radius": radius }),
+            edges.len().max(1),
+        )?,
+        None => fillet_payload::parse_fillet_radii(payload, edges.len().max(1))?,
+    };
 
     // F5-β.5.9 — reject `per_edge_overrides` keys that aren't in the
     // `edges` selection. The parser can't do this itself (it doesn't
@@ -3402,6 +3418,7 @@ fn fillet_plan(
         seam_continuity,
         graceful_corner_skip,
         mixed_corner,
+        shape,
     })
 }
 
@@ -3424,6 +3441,7 @@ fn fillet_apply(
         seam_continuity,
         graceful_corner_skip,
         mixed_corner,
+        shape,
         ..
     } = plan;
     let (solid_id, seam_continuity, graceful_corner_skip, mixed_corner) = (
@@ -3433,6 +3451,17 @@ fn fillet_apply(
         *mixed_corner,
     );
     let mut reports: Vec<FilletReport> = Vec::new();
+    if !shape.faces.is_empty() {
+        use geometry_engine::operations::strip_round::rails_between;
+        let edges = rails_between(model, solid_id, &shape.faces).map_err(ApiError::from)?;
+        let opts = shape.on(FilletOptions {
+            fillet_type: radii_parsed.to_fillet_type(0),
+            propagation: PropagationMode::None,
+            ..FilletOptions::default()
+        });
+        reports.push(kernel_fillet(model, solid_id, edges.to_vec(), opts).map_err(ApiError::from)?);
+        return Ok(reports);
+    }
     if radii_parsed.per_edge_overrides.is_some() {
         // F5-β.5.9 — Mixed{default, overrides} → PerEdgeProfile.
         // The expansion fills every edge in `edges` with either
@@ -3451,7 +3480,7 @@ fn fillet_apply(
                 geometry_engine::operations::blend_graph::EdgeFilletProfile::Chord(c) => *c,
             })
             .fold(0.0_f64, f64::max);
-        let opts = FilletOptions {
+        let opts = shape.on(FilletOptions {
             fillet_type: FilletType::PerEdgeProfile(expanded),
             radius: conservative_radius,
             propagation: PropagationMode::None,
@@ -3460,10 +3489,10 @@ fn fillet_apply(
             graceful_corner_skip,
             mixed_corner,
             ..FilletOptions::default()
-        };
+        });
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
     } else if radii_parsed.uniform_constant {
-        let opts = FilletOptions {
+        let opts = shape.on(FilletOptions {
             fillet_type: radii_parsed.to_fillet_type(0),
             propagation: PropagationMode::None,
             partial_corner_vertices: partial_corner_vertices.clone(),
@@ -3471,7 +3500,7 @@ fn fillet_apply(
             graceful_corner_skip,
             mixed_corner,
             ..FilletOptions::default()
-        };
+        });
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
     } else if radii_parsed.all_constant {
         // F5-β.5.3 — distinct per-edge constants in one atomic
@@ -3488,7 +3517,7 @@ fn fillet_apply(
                 )
             })?;
         let radius_repr = map.values().copied().fold(f64::INFINITY, f64::min);
-        let opts = FilletOptions {
+        let opts = shape.on(FilletOptions {
             fillet_type: FilletType::PerEdgeConstant(map),
             radius: radius_repr,
             propagation: PropagationMode::None,
@@ -3497,7 +3526,7 @@ fn fillet_apply(
             graceful_corner_skip,
             mixed_corner,
             ..FilletOptions::default()
-        };
+        });
         reports.push(kernel_fillet(model, solid_id, edges.clone(), opts).map_err(ApiError::from)?);
     } else {
         // Per-edge variable-profile loop. The opt-in vector is
@@ -3506,7 +3535,7 @@ fn fillet_apply(
         // F2-γ.1, and the surgery-side dedup is idempotent for
         // already-pending vertices.
         for (i, &edge_id) in edges.iter().enumerate() {
-            let opts = FilletOptions {
+            let opts = shape.on(FilletOptions {
                 fillet_type: radii_parsed.to_fillet_type(i),
                 propagation: PropagationMode::None,
                 partial_corner_vertices: partial_corner_vertices.clone(),
@@ -3514,7 +3543,7 @@ fn fillet_apply(
                 graceful_corner_skip,
                 mixed_corner,
                 ..FilletOptions::default()
-            };
+            });
             reports
                 .push(kernel_fillet(model, solid_id, vec![edge_id], opts).map_err(ApiError::from)?);
         }
@@ -3625,6 +3654,13 @@ async fn fillet_edges_endpoint(
             "source": object_uuid.to_string(),
         })
     };
+    if let Some(obj) = parameters.as_object_mut() {
+        if plan.shape.stand_in().is_some() {
+            // The size asked for is not a radius.
+            obj.remove("radius");
+        }
+        obj.extend(plan.shape.said.clone());
+    }
     // CF-β.5.2-C — echo the opt-in vector so timeline replay /
     // chat subscribers can reproduce the exact partial-mixed contract.
     // Omitted when empty to keep the legacy CF-α broadcast shape
@@ -3711,6 +3747,14 @@ async fn fillet_edges_endpoint(
             "tessellation_ms": tessellation_ms,
         }
     });
+    if let Some(obj) = reply.as_object_mut() {
+        obj.extend(plan.shape.said.clone());
+        // How far a face that had to be fitted is off its shape, at most.
+        let off = reports.iter().filter_map(|r| r.deviation).reduce(f64::max);
+        if let Some(off) = off {
+            obj.insert("deviation".to_string(), serde_json::json!(off));
+        }
+    }
     // The timeline step this request recorded (`recorded_step`): the board
     // row of this operation shows the part at that step.
     crate::recorded_step::attach_recorded_step(&state, &mut reply).await;
@@ -3723,6 +3767,8 @@ struct ChamferPlan {
     object_uuid: Uuid,
     solid_id: geometry_engine::primitives::solid::SolidId,
     distance: f64,
+    /// A distance for each of `edges`, where they are not the same.
+    distances: Option<Vec<f64>>,
     edges: Vec<geometry_engine::primitives::edge::EdgeId>,
     partial_corner_vertices: Vec<geometry_engine::primitives::vertex::VertexId>,
     seam_continuity: geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity,
@@ -3746,10 +3792,35 @@ fn chamfer_plan(
         )
     })?;
 
-    let distance = payload
-        .get("distance")
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ApiError::missing_field("distance"))?;
+    let distances: Option<Vec<f64>> = match payload.get("distances").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if payload.get("distance").is_some_and(|v| !v.is_null()) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidParameter,
+                "give 'distance' for every edge alike or 'distances' for each, not both"
+                    .to_string(),
+            ))
+        }
+        Some(v) => Some(
+            v.as_array()
+                .and_then(|a| a.iter().map(|d| d.as_f64()).collect())
+                .filter(|d: &Vec<f64>| !d.is_empty() && d.iter().all(|d| *d > 0.0))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidParameter,
+                        format!("'distances' must be numbers above 0, one per edge, got {v}"),
+                    )
+                })?,
+        ),
+    };
+    // The largest: what the limit below is on.
+    let distance = match &distances {
+        Some(own) => own.iter().copied().fold(0.0, f64::max),
+        None => payload
+            .get("distance")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| ApiError::missing_field("distance"))?,
+    };
     if !distance.is_finite() || distance <= 0.0 {
         return Err(ApiError::new(
             ErrorCode::InvalidParameter,
@@ -3803,6 +3874,17 @@ fn chamfer_plan(
         edges.push(n as EdgeId);
     }
 
+    if let Some(own) = distances.as_ref().filter(|own| own.len() != edges.len()) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidParameter,
+            format!(
+                "'distances' has {} numbers for {} edges",
+                own.len(),
+                edges.len()
+            ),
+        ));
+    }
+
     // CF-β.5.2-C — same opt-in surface as fillet. See
     // `parse_partial_corner_vertices` doc-comment for the contract.
     let partial_corner_vertices = parse_partial_corner_vertices(&payload)?;
@@ -3822,6 +3904,7 @@ fn chamfer_plan(
         object_uuid,
         solid_id,
         distance,
+        distances,
         edges,
         partial_corner_vertices,
         seam_continuity,
@@ -3838,7 +3921,16 @@ fn chamfer_apply(
         chamfer_edges as kernel_chamfer, ChamferOptions, ChamferType, PropagationMode,
     };
     let opts = ChamferOptions {
-        chamfer_type: ChamferType::EqualDistance(plan.distance),
+        chamfer_type: match &plan.distances {
+            Some(own) => ChamferType::PerEdge(
+                plan.edges
+                    .iter()
+                    .copied()
+                    .zip(own.iter().copied())
+                    .collect(),
+            ),
+            None => ChamferType::EqualDistance(plan.distance),
+        },
         distance1: plan.distance,
         distance2: plan.distance,
         symmetric: true,
@@ -3892,10 +3984,16 @@ async fn chamfer_edges_endpoint(
     // discards it in favour of the existing name (see
     // `ws-bridge.ts::case 'ObjectUpdated'`).
     let display_name = format!("Chamfer {}", solid_id);
-    let mut parameters = serde_json::json!({
-        "distance": distance,
-        "source": object_uuid.to_string(),
-    });
+    let mut parameters = match &plan.distances {
+        Some(own) => serde_json::json!({
+            "distances": own,
+            "source": object_uuid.to_string(),
+        }),
+        None => serde_json::json!({
+            "distance": distance,
+            "source": object_uuid.to_string(),
+        }),
+    };
     // CF-β.5.2-C — echo opt-in. Omitted when empty for back-compat.
     if !partial_corner_vertices.is_empty() {
         if let Some(obj) = parameters.as_object_mut() {
@@ -5655,6 +5753,78 @@ fn parse_revolve_profile_segments(
     Ok(edges)
 }
 
+/// The thread `POST /api/geometry/revolve` is asked for by `pitch` and `turns`;
+/// `None` where it names neither. One without the other, or beside a key that
+/// says how a plain revolve is made, is refused: ignoring either would answer
+/// with another part than the one asked for.
+fn thread_spec(
+    payload: &serde_json::Value,
+    arr3: &dyn Fn(&str, [f64; 3]) -> Result<[f64; 3], error_catalog::ApiError>,
+) -> Result<Option<geometry_engine::operations::thread::ThreadSpec>, error_catalog::ApiError> {
+    use error_catalog::{ApiError, ErrorCode};
+    let bad = |what: String| ApiError::new(ErrorCode::InvalidParameter, what);
+    let given = |key: &str| payload.get(key).filter(|v| !v.is_null());
+    if !["pitch", "turns", "left_handed"]
+        .iter()
+        .any(|k| given(k).is_some())
+    {
+        return Ok(None);
+    }
+    let above_zero = |key: &str| {
+        given(key)
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| {
+                bad(format!(
+                    "a helical revolve (a thread) needs both 'pitch' (mm a turn) and 'turns', each \
+                     a number above zero; '{key}' is not one"
+                ))
+            })
+    };
+    let (pitch, turns) = (above_zero("pitch")?, above_zero("turns")?);
+    let left = match given("left_handed") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| bad("'left_handed' must be true or false".to_string()))?,
+    };
+    for key in [
+        "profile_segments",
+        "angle_deg",
+        "segments",
+        "smooth",
+        "bore_radius",
+        "wall_thickness",
+    ] {
+        if given(key).is_some() {
+            return Err(bad(format!(
+                "'{key}' says how a plain revolve is made and has no meaning for a helical one (a thread): give \
+                 'profile' (straight sides), 'pitch' and 'turns'"
+            )));
+        }
+    }
+    let profile: Vec<[f64; 2]> = given("profile")
+        .ok_or_else(|| ApiError::missing_field("profile"))
+        .and_then(|v| {
+            serde::Deserialize::deserialize(v)
+                .map_err(|_| bad("'profile' must be a list of [r, z] points".to_string()))
+        })?;
+    let [ox, oy, oz] = arr3("axis_origin", [0.0; 3])?;
+    let [ax, ay, az] = arr3("axis_direction", [0.0, 0.0, 1.0])?;
+    let (axis, out, _) = geometry_engine::operations::revolve::axis_frame(Vector3::new(ax, ay, az))
+        .map_err(|e| bad(format!("revolve axis_direction invalid: {e:?}")))?;
+    let rise = pitch / std::f64::consts::TAU;
+    Ok(Some(geometry_engine::operations::thread::ThreadSpec {
+        origin: Point3::new(ox, oy, oz),
+        axis,
+        out,
+        profile,
+        rise: if left { -rise } else { rise },
+        from: 0.0,
+        to: turns * std::f64::consts::TAU,
+    }))
+}
+
 /// POST /api/geometry/revolve — build a SOLID OF REVOLUTION from a closed
 /// meridian profile. This is the correct primitive for any axisymmetric part
 /// (nozzles, pulleys, bottles, rocket engines): one profile revolved 360°
@@ -5680,11 +5850,13 @@ fn parse_revolve_profile_segments(
 /// intersecting. A hollow part is one profile whose outline traces the wall
 /// cross-section (outer contour out, inner contour back).
 ///
-/// Unknown keys are REFUSED (`refuse_unknown_keys`), and so are the helical
-/// keys `pitch` / `turns`: there is no honest helical path behind this
-/// endpoint (the refusal below carries the measurement), and until
-/// 2026-08-09 both were accepted, ignored, and answered with a plain
-/// revolution carrying a SOUND certificate.
+/// `pitch` (mm a turn) with `turns` (any number above zero, whole or not), and
+/// `left_handed` where it is, raise the profile along the axis as it turns: a
+/// thread's ridge or the groove that cuts one, its flanks helicoids and its
+/// edges helices ([`thread_spec`]). The profile is then the section of the one
+/// ridge, clear of the axis.
+///
+/// Unknown keys are REFUSED (`refuse_unknown_keys`).
 async fn create_revolve_primitive(
     State(state): State<AppState>,
     ActiveModel(model_handle): ActiveModel,
@@ -5712,10 +5884,7 @@ async fn create_revolve_primitive(
 
     // Unknown-key guard (see `refuse_unknown_keys`). Revolve shipped
     // without one, so every plausible misspelling — `pitch_mm`, `axis`,
-    // `profile_points` — was accepted and silently defaulted. `pitch`
-    // and `turns` are listed here NOT because they are honoured but so
-    // that the dedicated refusal below can name the capability gap
-    // instead of the generic "unknown parameter" message.
+    // `profile_points` — was accepted and silently defaulted.
     refuse_unknown_keys(
         &payload,
         &[
@@ -5730,50 +5899,13 @@ async fn create_revolve_primitive(
             "wall_thickness",
             "pitch",
             "turns",
+            "left_handed",
             "name",
             "fast",
         ],
     )?;
 
-    // HELICAL REFUSAL — the accepted-but-ignored class, measured
-    // 2026-08-09: a V-thread profile with `"pitch": 2.0, "turns": 6`
-    // returned HTTP 200 with a SOUND certificate and the volume of the
-    // PLAIN revolution (177.994 against a 178.024 pure-revolution
-    // oracle). Neither key was read by anything: `pitch`/`turns` existed
-    // nowhere in this crate, and the sampled arm reaches
-    // `revolve_meridian`, which never consults `RevolveOptions::pitch`.
-    //
-    // The kernel's `create_helical_sweep` is NOT a usable substitute
-    // here, and that is measured rather than assumed
-    // (`helical_sweep_is_not_a_watertight_solid`, geometry-engine
-    // `operations/revolve.rs`): it emits one free-standing quad per
-    // profile edge per angular step with freshly-minted vertices, so
-    // adjacent steps share no vertex and no edge, and it never builds
-    // start/end caps — a face soup whose "volume" no certificate can
-    // honestly sign. Routing to it would swap one lie for a louder one.
-    //
-    // So: refuse, and NAME the gap. Refused on PRESENCE — `turns: 6`
-    // redefines the total sweep to 2160°, contradicting `angle_deg`, and
-    // honouring `turns: 1` merely because it coincides with the default
-    // would be this same bug in miniature.
-    let helical_keys: Vec<&str> = ["pitch", "turns"]
-        .into_iter()
-        .filter(|k| payload.get(*k).is_some_and(|v| !v.is_null()))
-        .collect();
-    if !helical_keys.is_empty() {
-        return Err(ApiError::new(
-            ErrorCode::InvalidParameter,
-            format!(
-                "helical revolve is not exposed on this endpoint: {helical_keys:?} \
-                 would sweep the profile along the axis (a thread), but the only \
-                 kernel helical path builds an uncapped, unwelded quad shell whose \
-                 volume cannot be certified. Refused rather than silently returning \
-                 the PLAIN revolution certified sound (which is what a 'pitch' \
-                 sent here used to produce). Drop 'pitch'/'turns' for the \
-                 axisymmetric solid of revolution."
-            ),
-        ));
-    }
+    let thread = thread_spec(&payload, &arr3)?;
 
     // Typed piecewise-analytic profile (spec 2026-07-19 Slice B): each
     // segment revolves to its EXACT surface (line → cylinder/cone/plane,
@@ -5916,7 +6048,11 @@ async fn create_revolve_primitive(
         },
         |model| {
             let solid_id = atomic_op::without_inner_records(model, |model| {
-                let built = if let Some(edges) = &profile_segments {
+                let built = if let Some(spec) = &thread {
+                    geometry_engine::operations::thread::helical_sweep(model, spec).map_err(
+                        |e| ApiError::new(ErrorCode::InvalidParameter, format!("thread: {e}")),
+                    )?
+                } else if let Some(edges) = &profile_segments {
                     // Piecewise-analytic revolve (spec 2026-07-19 Slice B): lift the
                     // [r,z] segments through the SAME axis frame as revolve_meridian
                     // (r along ê1, z along the axis; axis at r = 0) and dispatch to the
@@ -5996,7 +6132,15 @@ async fn create_revolve_primitive(
             // The typed path records `revolve_typed` (piecewise-analytic strict); the
             // sampled path records `revolve_meridian` (carrying the mode flags so replay
             // selects the identical `revolve_sampled_dispatch` branch).
-            let record = if let Some(edges) = &profile_segments {
+            let record = if let Some(spec) = &thread {
+                let mut params = spec.recorded();
+                if let (Some(p), Some(name)) = (params.as_object_mut(), &display_name) {
+                    p.insert("name".into(), serde_json::json!(name));
+                }
+                geometry_engine::operations::recorder::RecordedOperation::new("helical_sweep")
+                    .with_parameters(params)
+                    .with_output_solids([solid_id as u64])
+            } else if let Some(edges) = &profile_segments {
                 geometry_engine::operations::recorder::RecordedOperation::new("revolve_typed")
                     .with_parameters(serde_json::json!({
                         "profile_segments": edges,
@@ -6040,7 +6184,8 @@ async fn create_revolve_primitive(
     // via GET /api/agent/parts/{id}/profile for the edit→regenerate loop. A
     // typed-segment part carries no sampled polyline — persisting a fake one
     // would misrepresent the part, so only the polyline path registers here.
-    if let Some(profile) = &profile {
+    // Nor does a thread: turned from its profile alone it would be a ring.
+    if let Some(profile) = profile.as_ref().filter(|_| thread.is_none()) {
         state.solid_profiles.insert(
             result_solid_id,
             profile.iter().map(|&(r, z)| [r, z]).collect(),
@@ -6049,6 +6194,8 @@ async fn create_revolve_primitive(
     let parameters = serde_json::json!({
         "profile": profile,
         "profile_segments": profile_segments,
+        "pitch": payload.get("pitch"), "turns": payload.get("turns"),
+        "left_handed": payload.get("left_handed"),
         "axis_origin": axis_origin, "axis_direction": axis_dir,
         "angle_deg": angle_deg, "segments": segments,
     });
